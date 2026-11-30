@@ -1357,23 +1357,7 @@ export class MonitorPropagator {
 						if (disposition.kind === "resume") resumeTurn = disposition.turn;
 						else if (disposition.kind === "terminal")
 							this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, saved.eventIds, disposition.raw));
-						else if (disposition.kind === "hold") {
-							// A pending turn on a retry: check if it's past a bounded window
-							// (#910). If the turn has been unresolved for longer than one retry
-							// period, forget it and author a fresh turn instead of re-reading
-							// the pending opRef indefinitely.
-							if (disposition.reason === "unresolved" && row.dispatch_attempts >= 1) {
-								const timeSinceLastUpdate = this.#now() - Date.parse(row.updated_at);
-								const firstRetryBackoff = MONITOR_EVENT_RETRY_BACKOFF_MS[1] ?? 0;
-								// If we're on attempt 2 or later and the turn has been pending for
-								// longer than the first retry backoff, forget and re-author.
-								if (timeSinceLastUpdate > firstRetryBackoff) {
-									this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, saved.eventIds, raw));
-									break;
-								}
-							}
-							throw new AuthoringResultUnavailableError("output_pending");
-						} else throw new AuthoringResultUnavailableError("output_pending");
+						else throw new AuthoringResultUnavailableError("output_pending");
 						break;
 					}
 				}
