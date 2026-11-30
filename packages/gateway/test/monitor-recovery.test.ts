@@ -7,7 +7,7 @@ import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
 import { initializeMemory } from "../src/memory/doctrine";
-import { failureDetail, MonitorPropagator } from "../src/monitors/propagate";
+import { failureDetail, MonitorPropagator, PROMPT_ADMISSION_WINDOW_MS } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { MonitorRuntime } from "../src/monitors/runtime";
 import {
@@ -2761,6 +2761,95 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		if (eventRow) {
 			expect(eventRow.stage).toBe("failed");
 		}
+	});
+
+	// #910: production pointer state — the prompt was journaled, its send timed out
+	// before the runtime accepted it, and the runtime reports the op `unknown` forever.
+	async function neverAcceptedPointer(ageMs: number) {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		let prompts = 0;
+		const sessionPort = fakeSessionPort(async (_sessionId, text) => {
+			prompts++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "followup" })));
+		});
+		attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+		const authority = db.bindings.brokerAuthority();
+		if (authority === null) throw new Error("test broker authority missing");
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "hourly-followup",
+			trigger: { kind: "cron", schedule: "35 * * * *" },
+			eventTypes: ["repo.followup"],
+		});
+		const eventId = crypto.randomUUID();
+		const priorOpRef = `gw-m-${crypto.randomUUID().replaceAll("-", "")}`;
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "repo.followup",
+				payloadJson: JSON.stringify({}),
+				firedAt: new Date().toISOString(),
+			});
+			db.monitors.eventUpdate(tx, eventId, "admitted");
+			db.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId: "s1", opRef: priorOpRef, eventIds: [eventId] }),
+			);
+			db.bindings.beginBrokerOperation(tx, authority, {
+				operation: "turn.prompt",
+				scope: JSON.stringify(["s1", priorOpRef]),
+				operationRef: priorOpRef,
+				requestJson: "{}",
+			});
+		});
+		const statusRefs: string[] = [];
+		const status = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			statusRefs.push(input.opRef ?? "");
+			if (input.opRef !== priorOpRef) return await status(input);
+			return { operationRef: priorOpRef, status: { status: "unknown" as const }, summaryCompleted: false };
+		};
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			// A running clock: the journal entry above was written at the real now.
+			now: () => Date.now() + ageMs,
+		});
+		propagators.push(propagator);
+		await propagator.reconcile();
+		const pointer = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
+		return {
+			prompts,
+			statusRefs,
+			priorOpRef,
+			pointerOpRef: pointer === undefined ? undefined : (JSON.parse(pointer) as { opRef: string }).opRef,
+			stage: db.monitors.eventGet(eventId)?.stage,
+			failure: db.monitors.failure(eventId)?.code,
+		};
+	}
+
+	test("#910: a journaled prompt the runtime never accepted is re-authored once the admission window has passed", async () => {
+		const result = await neverAcceptedPointer(PROMPT_ADMISSION_WINDOW_MS + 60_000);
+		expect(result.statusRefs).toContain(result.priorOpRef);
+		expect(result.prompts).toBe(1);
+		expect(result.pointerOpRef).not.toBe(result.priorOpRef);
+		expect(result.failure).toBeUndefined();
+		// Authored once; this monitor has no delivery target configured.
+		expect(result.stage).toBe("authored_no_delivery");
+	});
+
+	test("#910: an unknown prompt still inside the admission window is held, not re-sent", async () => {
+		const result = await neverAcceptedPointer(30_000);
+		expect(result.prompts).toBe(0);
+		expect(result.pointerOpRef).toBe(result.priorOpRef);
+		expect(result.failure).toBe("authoring_result_unreadable");
 	});
 
 	test("dispatch does not author fresh when existing pointer status throws", async () => {
