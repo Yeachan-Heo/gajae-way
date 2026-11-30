@@ -3518,4 +3518,3 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		expect(db.monitors.failure(held)?.code).toBe("authoring_result_unreadable");
 	});
 });
-

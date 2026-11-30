@@ -1493,7 +1493,9 @@ export class MonitorPropagator {
 										}
 									}
 								} catch {
-									// Unable to check status: permit fresh authoring instead of holding (#910)
+									// Unable to check status: hold the pointer instead
+									shouldThrowOutputPending = true;
+									break;
 								}
 							}
 						}
