@@ -2765,7 +2765,10 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 
 	// #910: production pointer state — the prompt was journaled, its send timed out
 	// before the runtime accepted it, and the runtime reports the op `unknown` forever.
-	async function neverAcceptedPointer(ageMs: number) {
+	// `watermark` places the runtime's `evictedThrough` relative to the journal entry:
+	// "before" is the never-accepted case, "after" an accepted prompt the capacity
+	// trim removed, and "absent" a runtime without the watermark.
+	async function neverAcceptedPointer(ageMs: number, watermark: "before" | "after" | "absent" = "before") {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
@@ -2805,12 +2808,17 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 				requestJson: "{}",
 			});
 		});
+		const journaledMs = Date.parse(
+			db.bindings.brokerOperationJournaledAt(authority, "turn.prompt", JSON.stringify(["s1", priorOpRef])) ?? "",
+		);
+		const evicted =
+			watermark === "absent" ? {} : { evictedThrough: journaledMs + (watermark === "before" ? -60_000 : 60_000) };
 		const statusRefs: string[] = [];
 		const status = sessionPort.status.bind(sessionPort);
 		sessionPort.status = async (input) => {
 			statusRefs.push(input.opRef ?? "");
 			if (input.opRef !== priorOpRef) return await status(input);
-			return { operationRef: priorOpRef, status: { status: "unknown" as const }, summaryCompleted: false };
+			return { operationRef: priorOpRef, status: { status: "unknown" as const, ...evicted }, summaryCompleted: false };
 		};
 		const propagator = new MonitorPropagator({
 			database: db,
@@ -2847,6 +2855,21 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 
 	test("#910: an unknown prompt still inside the admission window is held, not re-sent", async () => {
 		const result = await neverAcceptedPointer(30_000);
+		expect(result.prompts).toBe(0);
+		expect(result.pointerOpRef).toBe(result.priorOpRef);
+		expect(result.failure).toBe("authoring_result_unreadable");
+	});
+
+	test("#910: an unknown prompt the runtime may have trimmed after accepting it is held, not re-sent", async () => {
+		const result = await neverAcceptedPointer(PROMPT_ADMISSION_WINDOW_MS + 60_000, "after");
+		expect(result.statusRefs).toContain(result.priorOpRef);
+		expect(result.prompts).toBe(0);
+		expect(result.pointerOpRef).toBe(result.priorOpRef);
+		expect(result.failure).toBe("authoring_result_unreadable");
+	});
+
+	test("#910: an unknown prompt without an eviction watermark is held, not re-sent", async () => {
+		const result = await neverAcceptedPointer(PROMPT_ADMISSION_WINDOW_MS + 60_000, "absent");
 		expect(result.prompts).toBe(0);
 		expect(result.pointerOpRef).toBe(result.priorOpRef);
 		expect(result.failure).toBe("authoring_result_unreadable");

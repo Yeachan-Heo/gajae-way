@@ -15,6 +15,7 @@ import {
 import {
 	envelopeErrorCode,
 	GjcCliError,
+	type PromptStatusBody,
 	projectOpState,
 	requiresOperatorHold,
 	type StatusReport,
@@ -933,7 +934,7 @@ export class MonitorPropagator {
 		// pointer and leave the event held for operator judgement.
 		if (state === "terminal_ok" && projected !== "completed") return { kind: "hold", reason: "unresolved" };
 		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
-			if (this.#promptNeverAccepted(turn, state)) return { kind: "terminal", raw };
+			if (this.#promptNeverAccepted(turn, report.status)) return { kind: "terminal", raw };
 			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
 			// HOWEVER: verify the failure belongs to this pointer's operation (#742).
@@ -1486,7 +1487,7 @@ export class MonitorPropagator {
 									const state = report.status?.status;
 									if (state === "failed" && !isUnaccountedTerminal(report.status)) {
 										// A proven failure or an ended attempt permits fresh authoring
-									} else if (this.#promptNeverAccepted(prior, state)) {
+									} else if (this.#promptNeverAccepted(prior, report.status)) {
 										// The runtime never accepted it and it can no longer be (#910)
 									} else {
 										// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
@@ -1566,7 +1567,7 @@ export class MonitorPropagator {
 								if (state === "failed" && !isUnaccountedTerminal(report.status)) {
 									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
-								} else if (this.#promptNeverAccepted(prior, state)) {
+								} else if (this.#promptNeverAccepted(prior, report.status)) {
 									// The old session never accepted it and it can no longer be (#910).
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
@@ -2173,17 +2174,21 @@ export class MonitorPropagator {
 		return undefined;
 	}
 	/**
-	 * Whether an `unknown` status read from the op's own session proves the prompt
-	 * can never produce an authoring result (#910). gjc persists a prompt's accepted
-	 * record before it acknowledges the prompt and evicts only terminal records
-	 * (session-runtime.ts `noteAccepted`, terminal-capacity eviction, `lookup`), so
-	 * `unknown` means it was never accepted or ended long ago. A prompt still being
-	 * admitted also reads `unknown`, so the answer counts only once the prompt's
-	 * journaled intent is older than the admission window. A thrown or missing
-	 * status proves nothing and still holds.
+	 * True when broker evidence proves the session never accepted this prompt, so
+	 * it can never produce an authoring result and the event may be authored
+	 * again (#910). The runtime answers `unknown` both for a clientRef it never
+	 * accepted and for an accepted one whose terminal record its capacity trim
+	 * removed; `evictedThrough` is the latest point it may have trimmed through,
+	 * never earlier than its ledger's creation. A prompt terminates after it is
+	 * accepted and it is accepted after its intent is journaled, so `unknown` with
+	 * a watermark older than the journal entry proves non-acceptance. A prompt
+	 * still being admitted also reads `unknown`, so the answer counts only once
+	 * the journaled intent is older than the admission window. A thrown status, a
+	 * missing watermark (older gjc) or a newer one proves nothing and still holds
+	 * (#742, #827).
 	 */
-	#promptNeverAccepted(turn: AuthoringTurnPointer, state: string | undefined): boolean {
-		if (state !== "unknown") return false;
+	#promptNeverAccepted(turn: AuthoringTurnPointer, status: PromptStatusBody | undefined): boolean {
+		if (status?.status !== "unknown" || status.evictedThrough === undefined) return false;
 		const authority = this.#database.bindings.brokerAuthority();
 		if (authority === null) return false;
 		const journaledAt = this.#database.bindings.brokerOperationJournaledAt(
@@ -2192,7 +2197,11 @@ export class MonitorPropagator {
 			JSON.stringify([turn.sessionId, turn.opRef]),
 		);
 		const journaledMs = journaledAt === undefined ? Number.NaN : Date.parse(journaledAt);
-		return Number.isFinite(journaledMs) && this.#now() - journaledMs >= PROMPT_ADMISSION_WINDOW_MS;
+		return (
+			Number.isFinite(journaledMs) &&
+			status.evictedThrough < journaledMs &&
+			this.#now() - journaledMs >= PROMPT_ADMISSION_WINDOW_MS
+		);
 	}
 
 	/** Exact authority-scoped no-send evidence for this session and prompt. */

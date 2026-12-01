@@ -54,6 +54,12 @@ export type PromptStatusBody = {
 	readonly startedAt?: number;
 	readonly terminalAt?: number;
 	readonly receiptState?: ReceiptState;
+	/**
+	 * On `unknown` (gjc with the eviction watermark): epoch ms through which the
+	 * session's records may have been trimmed or predate its running host. An
+	 * `unknown` op submitted after this was never accepted by that session.
+	 */
+	readonly evictedThrough?: number;
 	readonly outcome?: PromptOutcomeBody;
 	/** Failure detail. A lease/deadline kill is distinctly resumable, not a work-verdict. */
 	readonly error?: FailureBody;
@@ -120,6 +126,7 @@ export function parseStatusReport(result: Parameters<typeof parseEnvelope>[0]): 
 			...pickNumber(payload.status, "acceptedAt"),
 			...pickNumber(payload.status, "startedAt"),
 			...pickNumber(payload.status, "terminalAt"),
+			...pickNumber(payload.status, "evictedThrough"),
 			...(typeof receiptState === "string" && RECEIPT_STATES.has(receiptState as ReceiptState)
 				? { receiptState: receiptState as ReceiptState }
 				: {}),
