@@ -1040,6 +1040,18 @@ export class BindingsGroup {
 		return row ? brokerOperationRecord(row) : undefined;
 	}
 
+	/** When this operation's intent was journaled, before the broker saw it (ISO-8601). */
+	brokerOperationJournaledAt(
+		authority: BrokerAuthority,
+		operation: BrokerOperationKind,
+		scope: string,
+	): string | undefined {
+		const row = this.#db
+			.prepare("SELECT created_at FROM broker_operations WHERE authority_key = ? AND operation = ? AND scope = ?")
+			.get(brokerAuthorityKey(authority), operation, scope) as { created_at: string } | null;
+		return row?.created_at;
+	}
+
 	/** Observation only (#688): whether any authority holds a durable `busy` refusal for this prompt op-ref. */
 	promptBusyRefused(operationRef: string): boolean {
 		return (
