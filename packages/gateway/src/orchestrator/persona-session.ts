@@ -1684,6 +1684,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	lifecycle: PersonaTurnLifecycle;
 	/** Only steers issued into this bound turn can arm steer-response delivery. */
 	injectedSteerMessageIds: Set<string>;
+	/** Original message bodies of human steers injected into this bound turn for mid-work speech gating. */
+	injectedSteerTexts: Set<string>;
 	retired: boolean;
 	detached: boolean;
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
@@ -2826,6 +2828,7 @@ class OriginActor {
 			...(tail ? { tail } : {}),
 			lifecycle,
 			injectedSteerMessageIds: new Set(),
+			injectedSteerTexts: new Set(),
 			retired,
 			detached,
 			tailTerminalObserved: false,
@@ -3311,6 +3314,7 @@ class OriginActor {
 			tail,
 			lifecycle,
 			injectedSteerMessageIds: new Set(),
+			injectedSteerTexts: new Set(),
 			retired: false,
 			detached: false,
 			tailTerminalObserved: false,
@@ -3971,6 +3975,11 @@ class OriginActor {
 			let failure: unknown;
 			// Register before transport: an echo may arrive before its acceptance receipt.
 			current.injectedSteerMessageIds.add(row.message_id);
+			// Record human-steer texts for mid-work speech gating. Gate checks if a user message text
+			// contains/equals the recorded text to identify steers, since gjc may not preserve message IDs.
+			if (row.source !== "lane_report") {
+				current.injectedSteerTexts.add(row.body);
+			}
 			// The transport can fail AFTER the request landed (CLI killed mid-print,
 			// socket reset). The clientRef is durable on the gjc side, so replaying
 			// it returns the recorded outcome instead of delivering twice. Only an
@@ -4007,6 +4016,9 @@ class OriginActor {
 			}
 			if (outcome === "refused") {
 				current.injectedSteerMessageIds.delete(row.message_id);
+				if (row.source !== "lane_report") {
+					current.injectedSteerTexts.delete(row.body);
+				}
 				// Keep the row pending for the next turn in this session. Do not
 				// repeatedly offer a refused row on each running-turn tick.
 				this.#deferredSteerOpRef = current.turn.opRef;
@@ -4778,14 +4790,34 @@ class OriginActor {
 			return;
 		}
 		// Validate steerEcho: only user messages matching injected steers should deliver mid-turn.
-		// Fail-closed: if the message ID is not in injectedSteerMessageIds, it is not a steer.
+		// A steer is recognized by message ID or by matching the original message body (since gjc may
+		// not preserve the message ID). Extract text from user message content and check if it matches
+		// a recorded human-steer text. Consume matched steer once.
+		let steerEcho = false;
+		if (frame.kind === "message_end" && frame.payload.role === "user") {
+			// Check if message ID matches an injected steer
+			if (frame.eventId !== undefined && bound.injectedSteerMessageIds.has(frame.eventId)) {
+				steerEcho = true;
+			} else {
+				// Check if user message text contains or equals a recorded steer text
+				const content = frame.payload.content as unknown;
+				const userText = extractMessageText(content);
+				if (userText) {
+					// Look for a matching steer text (by exact match or substring containment)
+					for (const steerText of bound.injectedSteerTexts) {
+						if (userText === steerText || userText.includes(steerText) || steerText.includes(userText)) {
+							steerEcho = true;
+							// Consume the steer text: it should only match once
+							bound.injectedSteerTexts.delete(steerText);
+							break;
+						}
+					}
+				}
+			}
+		}
 		frame = {
 			...frame,
-			steerEcho:
-				frame.kind === "message_end" &&
-				frame.payload.role === "user" &&
-				frame.eventId !== undefined &&
-				bound.injectedSteerMessageIds.has(frame.eventId),
+			steerEcho,
 		};
 		if ((bound.retired || retired) && !bound.answerWanted) {
 			if (frame.assistantText) this.#recordStaleOutput(bound);
@@ -5563,6 +5595,7 @@ class OriginActor {
 
 	async #settleAfterTerminal(bound: BoundTurn, resetApplied = false): Promise<void> {
 		bound.injectedSteerMessageIds.clear();
+		bound.injectedSteerTexts.clear();
 		if (this.#observer && this.#observer.epoch !== this.#epoch()) await this.#closeObserver("epoch_changed");
 		if (this.#observer?.sessionId === bound.sessionId && (bound.stallHostTerminated || bound.stallHostTerminating))
 			await this.#closeObserver("host_terminated");
@@ -5929,6 +5962,7 @@ class OriginActor {
 	/** Drops actor tracking for a turn that is already closed durably, then serves anything queued behind it. */
 	async #forgetClosed(bound: BoundTurn): Promise<void> {
 		bound.injectedSteerMessageIds.clear();
+		bound.injectedSteerTexts.clear();
 		this.#holdSweeps.delete(bound.turn.opRef);
 		this.#producerPresentLogged.delete(bound.turn.opRef);
 		this.#clearStallReconciliation(bound);
@@ -6667,6 +6701,26 @@ function ownedTerminalFrame(frame: TailFrame): boolean {
 		(frame.rawKind === "agent_end" || frame.rawKind === "agent_failed") &&
 		(frame.commandId !== undefined || frame.turnId !== undefined)
 	);
+}
+
+/**
+ * Extracts plain text from a message content block (from a message_end frame).
+ * Content can be a string or an array of content objects with text.
+ */
+function extractMessageText(content: unknown): string | undefined {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+	const parts = content.flatMap((block) => {
+		if (typeof block === "string") return [block];
+		if (typeof block === "object" && block !== null) {
+			const obj = block as Record<string, unknown>;
+			if (typeof obj.text === "string") {
+				return !obj.type || obj.type === "text" ? [obj.text] : [];
+			}
+		}
+		return [];
+	});
+	return parts.length > 0 ? parts.join("") : undefined;
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {
