@@ -3614,9 +3614,9 @@ async function createInboundTurnLifecycle(
 	let assistantDeliveryStarted = false;
 	let reactionTokensSeen = false;
 	const maxTurnParts = 10;
-	// Mid-work speech gate (issue #71/#351): holds back pure procedural narration and
-	// near-repeats; count/pacing limits apply only when configured.
-	const interimSpeech = new InterimSpeechGate(options.interimSpeech);
+	// Mid-work speech gate (issue #71/#914): delivers mid-work assistant text only
+	// when it responds to a human steer echoed in frame.steerEcho.
+	const interimSpeech = new InterimSpeechGate();
 	/**
 	 * Raw messages whose reaction tokens have already been claimed this turn. The
 	 * terminal path re-runs over text the tail already shipped as interim (to
@@ -4304,10 +4304,12 @@ async function createInboundTurnLifecycle(
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
-		// Every assistant message the owned relay delivers before the final answer
-		// is mid-work speech. The persona's own instructions decide what it says
-		// mid-turn; the gateway delivers it. The stream delivers each message
-		// once, so there is nothing to de-duplicate here.
+		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
+		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
+		// true, and the next assistant message is delivered as a response.
+		if (frame.steerEcho) {
+			interimSpeech.notifySteered();
+		}
 		if (frame.assistantText?.trim() && !frame.steerEcho) {
 			lastKnown = {
 				toolCalls: lastKnown.toolCalls,

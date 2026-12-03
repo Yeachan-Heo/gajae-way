@@ -162,7 +162,7 @@ export interface GatewayConfigFile {
 	readonly sessions?: SessionHostConfig;
 	/** Global default bot-audience budget; channel entries override it field by field. */
 	readonly botAudience?: BotAudienceConfig;
-	/** Mid-work speech limits (issue #71); unset means every non-narration mid-work message ships. */
+	/** Mid-work speech gate (issue #71/#914); reserved for future use. */
 	readonly interimSpeech?: InterimSpeechConfig;
 	/** Named `[HANDOFF:<alias>]` targets (issue #72): alias -> the chat origin whose session takes the work. */
 	readonly handoffTargets?: Readonly<Record<string, OriginRef>>;
@@ -201,15 +201,21 @@ export interface MonitorCatchUpConfig {
 export const MONITOR_CATCH_UP_MAX_SLOTS = 1000;
 export const MONITOR_CATCH_UP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
+/**
+ * Configuration for mid-work speech delivery (issue #71/#914).
+ * Delivery is now steer-driven: mid-work messages are delivered only when they
+ * answer a human steer echoed in frame.steerEcho. Configuration is reserved for
+ * future use and currently has no configurable fields.
+ */
 export interface InterimSpeechConfig {
 	/**
-	 * Hard cap on delivered mid-work messages within one turn; unset means no cap
-	 * beyond the turn's part budget. 0 delivers no mid-work messages at all.
+	 * @deprecated maxPerTurn is no longer used; delivery is steer-driven.
+	 * Retained for config compatibility but ignored.
 	 */
 	readonly maxPerTurn?: number;
 	/**
-	 * Minimum spacing between delivered mid-work messages in milliseconds.
-	 * The first message is never delayed.
+	 * @deprecated minGapMs is no longer used; delivery is steer-driven.
+	 * Retained for config compatibility but ignored.
 	 */
 	readonly minGapMs?: number;
 }
