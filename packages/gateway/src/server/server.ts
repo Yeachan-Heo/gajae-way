@@ -342,8 +342,7 @@ export interface GatewayServerOptions {
 	readonly personaNow?: () => number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
-	/** Mid-work speech gating configuration (issue #71). */
-	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
+
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
 }
@@ -3614,9 +3613,9 @@ async function createInboundTurnLifecycle(
 	let assistantDeliveryStarted = false;
 	let reactionTokensSeen = false;
 	const maxTurnParts = 10;
-	// Mid-work speech gate (issue #71/#351): holds back pure procedural narration and
-	// near-repeats; count/pacing limits apply only when configured.
-	const interimSpeech = new InterimSpeechGate(options.interimSpeech);
+	// Mid-work speech gate (issue #71/#914): delivers mid-work assistant text only
+	// when it responds to a human steer echoed in frame.steerEcho.
+	const interimSpeech = new InterimSpeechGate();
 	/**
 	 * Raw messages whose reaction tokens have already been claimed this turn. The
 	 * terminal path re-runs over text the tail already shipped as interim (to
@@ -3916,7 +3915,12 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal") => {
+	/**
+	 * `held` is mid-work text the speech gate suppressed: its reactions still
+	 * apply and its [POST:] parts are held for the turn's end, but none of its
+	 * text or files reach this conversation.
+	 */
+	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		if (!nonLoopback) return;
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
@@ -4129,7 +4133,7 @@ async function createInboundTurnLifecycle(
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
-				if (source === "interim") {
+				if (source !== "terminal") {
 					heldPosts.set(postKey, { body: step.body, post: step.post });
 					continue;
 				}
@@ -4142,6 +4146,7 @@ async function createInboundTurnLifecycle(
 				postElsewhere(step.body, step.post, postId);
 				continue;
 			}
+			if (source === "held") continue;
 			// Interim parts are keyed on (trigger, text, part): distinct findings get
 			// distinct rows, a replayed finding (stream backfill, id-less frame after
 			// restart) collides. The terminal reply owns ONE slot per part keyed on
@@ -4180,7 +4185,8 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held")
+			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
 	};
 	/**
@@ -4218,7 +4224,7 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal") => {
+	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
@@ -4304,19 +4310,24 @@ async function createInboundTurnLifecycle(
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
-		// Every assistant message the owned relay delivers before the final answer
-		// is mid-work speech. The persona's own instructions decide what it says
-		// mid-turn; the gateway delivers it. The stream delivers each message
-		// once, so there is nothing to de-duplicate here.
+		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
+		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
+		// true, and the next assistant message is delivered as a response.
+		if (frame.steerEcho) {
+			interimSpeech.notifySteered();
+		}
 		if (frame.assistantText?.trim() && !frame.steerEcho) {
 			lastKnown = {
 				toolCalls: lastKnown.toolCalls,
 				outputTokens: lastKnown.outputTokens + Math.ceil(frame.assistantText.length / 4),
 			};
 			try {
-				const decision = interimSpeech.admit(frame.assistantText, Date.now());
+				const decision = interimSpeech.admit(frame.assistantText);
 				if (decision.deliver) await deliverAssistantText(frame.assistantText, "interim");
-				else console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+				else {
+					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					await deliverAssistantText(frame.assistantText, "held");
+				}
 			} catch (error) {
 				console.error(`gateway intermediate delivery failed (${turnId}): ${diagnostic(error)}`);
 			}
@@ -5082,6 +5093,7 @@ export function currentConversationNotice(origin: OriginRef): string {
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		"Only answers to user messages injected as steers into the running turn are delivered mid-turn. Other mid-work assistant text is not shown; put the result in your final answer instead of relying on progress narration reaching the user.",
 		'Answer in words first. Never block a conversation turn on a foreground wait: no `gh run watch`, `gh pr checks --watch`, `sleep N; <poll>` loops, or repeated `gajaeway work jobs` / `work status` polling. Run a long wait as a background job (bash with async), or delegate to a lane with `gajaeway work start <name> --cwd "$PWD" "<task>"` from the target checkout, or use `--repo <path-or-url>` to create an isolated repository worktree. Its result returns here as an internal report, not a chat post. Say what you started and end the turn.',
 		`When a new message arrives while you are working, it interrupts you: any foreground command is moved to the background so you can answer. Always answer it in words, right away; a reaction alone is never the whole answer to a message from the owner.${isChatPlatform(origin.platform) ? " The gateway already marks the message 👀 when it lands, so do not spend your reply on another reaction." : ""}`,
 	].join("\n");

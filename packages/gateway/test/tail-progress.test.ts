@@ -471,8 +471,7 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 		database,
 		sessionPort: port,
 		progress: { firstAfterMs: 0, intervalMs: 5 },
-		// Stream one finding, then exercise the final answer through the terminal path.
-		interimSpeech: { maxPerTurn: 1, minGapMs: 0 },
+
 		onStop: () => database.close(),
 	});
 	const posts: unknown[][] = [];
@@ -534,6 +533,22 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 		await eventually(() => port.sends.length === 1, "turn was not sent");
 		const send = port.sends[0]!;
 		port.emitTool(send.sessionId);
+		// Mid-work text streams only as the answer to a steered human message (#914).
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: "follow-up",
+				verb: "chat.send",
+				params: {
+					origin: { platform: "slack", kind: "channel", conversationId: "C1" },
+					messageId: "C1:2.0",
+					text: "found anything?",
+					engagement: { mentioned: true, group: true, authorId: "U1" },
+				},
+			})}\n`,
+		);
+		await eventually(() => port.steers.length === 1, "follow-up was not steered");
 		port.emitAssistant(send.sessionId, "The first finding is a timeout", "finding", send.opRef);
 		await eventually(() => posts.length === 1, "first streamed part was not posted");
 		port.complete(send.opRef, "The fix is ready\n[BREAK]\nThe rollout is complete");
@@ -547,7 +562,7 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 			"final progress missing",
 		);
 		const messages = frames
-			.filter((frame) => frame.event === "chat.message" && frame.payload.text)
+			.filter((frame) => frame.event === "chat.message" && frame.payload.text && !frame.payload.reaction)
 			.map((frame) => frame.payload);
 		expect(messages.map((message) => message.text)).toEqual([
 			"The first finding is a timeout",

@@ -26,13 +26,6 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
 	expect(predicate(), message).toBe(true);
 }
 
-class SteeringTranscriptPort extends ScriptedSessionPort {
-	async steer(input: Parameters<ScriptedSessionPort["steer"]>[0]): Promise<void> {
-		await super.steer(input);
-		this.emitSteerEcho(input.sessionId, input.text, `steer-${input.clientRef}`);
-	}
-}
-
 function enqueue(
 	messageId: string,
 	body: string,
@@ -68,7 +61,7 @@ test("a mid-turn message issues one steer, keeps one send, and is attributed in 
 	database = await Store.open(join(home, "gateway.db"));
 	const port = attachTestBrokerOwnership(
 		database,
-		new SteeringTranscriptPort({
+		new ScriptedSessionPort({
 			onBind: (input) => `session-${input.originKey}-${input.epoch}`,
 		}),
 		join(home, "agent"),
@@ -116,7 +109,10 @@ test("a mid-turn message issues one steer, keeps one send, and is attributed in 
 		expect.arrayContaining([
 			expect.objectContaining({
 				steerEcho: true,
-				payload: { role: "user", content: [{ text: expect.stringMatching(/\nmention the rollback caveat$/) }] },
+				payload: {
+					role: "user",
+					content: [{ type: "text", text: expect.stringMatching(/\nmention the rollback caveat$/) }],
+				},
 			}),
 		]),
 	);

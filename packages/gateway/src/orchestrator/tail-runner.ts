@@ -86,7 +86,7 @@ export interface TailFrame {
 	readonly payload: Record<string, unknown>;
 	/** Assistant speech of a `message_end` frame. */
 	readonly assistantText?: string;
-	/** True for user/tool/custom rows: attribution evidence, never chat output. */
+	/** User-message candidate; the owning actor verifies it against this turn's injected steers. */
 	readonly steerEcho: boolean;
 	readonly idle: boolean;
 }
@@ -1295,7 +1295,7 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 			...(id ? { eventId: id } : {}),
 			payload: { role, ...(message.content === undefined ? {} : { content: message.content }) },
 			...(text ? { assistantText: text } : {}),
-			steerEcho: role !== "assistant",
+			steerEcho: role === "user",
 			idle: false,
 		};
 	}

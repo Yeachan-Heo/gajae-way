@@ -111,27 +111,33 @@ function sendChannelMessage(client: { send(value: unknown): void }, id: string, 
 test("tail frames deliver an assistant finding before the persistent operation reaches terminal", async () => {
 	const sessionPort = new ScriptedSessionPort();
 	const { client } = await startGateway({ sessionPort });
+	const spoken = () =>
+		client.frames.filter(
+			(frame: any) => frame.type === "event" && frame.event === "chat.message" && !frame.payload.reaction,
+		);
 	sendChannelMessage(client, "c1", "hey, dig into this");
 	for (let attempt = 0; attempt < 100 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
 	const send = sessionPort.sends[0]!;
 	sessionPort.emitTool(send.sessionId);
+	// Only an answer to a human message steered into the running turn ships mid-work (#914).
+	sendChannelMessage(client, "c2", "anything yet?");
+	for (let attempt = 0; attempt < 100 && sessionPort.steers.length === 0; attempt++) await Bun.sleep(5);
 	sessionPort.emitAssistant(send.sessionId, "the 500s hit every 3 minutes, not randomly");
 	for (let attempt = 0; attempt < 100; attempt++) {
-		if (client.frames.some((frame: any) => frame.type === "event" && frame.event === "chat.message")) break;
+		if (spoken().length > 0) break;
 		await Bun.sleep(5);
 	}
-	const midTurn = client.frames.filter((frame: any) => frame.type === "event" && frame.event === "chat.message");
+	const midTurn = spoken();
 	expect(midTurn).toHaveLength(1);
 	expect(midTurn[0].payload.text).toContain("every 3 minutes");
 	// Mid-work speech must not end the adapter's working status: the turn runs on.
 	expect(midTurn[0].payload.final).toBe(false);
 	sessionPort.complete(send.opRef, "done: found the culprit");
 	for (let attempt = 0; attempt < 100; attempt++) {
-		const count = client.frames.filter((frame: any) => frame.type === "event" && frame.event === "chat.message").length;
-		if (count >= 2) break;
+		if (spoken().length >= 2) break;
 		await Bun.sleep(5);
 	}
-	const messages = client.frames.filter((frame: any) => frame.type === "event" && frame.event === "chat.message");
+	const messages = spoken();
 	expect(messages).toHaveLength(2);
 	expect(messages[1].payload.text).toContain("found the culprit");
 	// The answer reached the gateway on the tail first, so it shipped as a

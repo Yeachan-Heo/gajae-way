@@ -1682,6 +1682,12 @@ type BoundTurn = PersonaTurnIdentity & {
 	brokerGeneration: number;
 	tail?: TailHandle;
 	lifecycle: PersonaTurnLifecycle;
+	/**
+	 * Exact texts of human messages steered into this turn (#914). Only a user
+	 * row echoing one of them arms mid-work delivery; tool results, the turn's
+	 * own prompt and lane reports never do.
+	 */
+	humanSteerTexts: Set<string>;
 	retired: boolean;
 	detached: boolean;
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
@@ -2823,6 +2829,7 @@ class OriginActor {
 			turn,
 			...(tail ? { tail } : {}),
 			lifecycle,
+			humanSteerTexts: new Set(),
 			retired,
 			detached,
 			tailTerminalObserved: false,
@@ -3307,6 +3314,7 @@ class OriginActor {
 			turn,
 			tail,
 			lifecycle,
+			humanSteerTexts: new Set(),
 			retired: false,
 			detached: false,
 			tailTerminalObserved: false,
@@ -3965,6 +3973,9 @@ class OriginActor {
 			};
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
 			let failure: unknown;
+			// Registered before transport: the echo may arrive before the acceptance receipt.
+			const humanSteerText = row.source === "lane_report" ? undefined : steer.text.trim();
+			if (humanSteerText) current.humanSteerTexts.add(humanSteerText);
 			// The transport can fail AFTER the request landed (CLI killed mid-print,
 			// socket reset). The clientRef is durable on the gjc side, so replaying
 			// it returns the recorded outcome instead of delivering twice. Only an
@@ -4000,6 +4011,7 @@ class OriginActor {
 				return false;
 			}
 			if (outcome === "refused") {
+				if (humanSteerText) current.humanSteerTexts.delete(humanSteerText);
 				// Keep the row pending for the next turn in this session. Do not
 				// repeatedly offer a refused row on each running-turn tick.
 				this.#deferredSteerOpRef = current.turn.opRef;
@@ -4769,6 +4781,13 @@ class OriginActor {
 					"warn",
 				);
 			return;
+		}
+		// The tail marks every user row as a steer candidate; only the echo of a
+		// human message this turn injected is one (consumed once).
+		if (frame.steerEcho) {
+			const echoed = messageText(frame.payload.content)?.trim();
+			const human = echoed !== undefined && bound.humanSteerTexts.delete(echoed);
+			if (!human) frame = { ...frame, steerEcho: false };
 		}
 		if ((bound.retired || retired) && !bound.answerWanted) {
 			if (frame.assistantText) this.#recordStaleOutput(bound);
@@ -5545,6 +5564,7 @@ class OriginActor {
 	}
 
 	async #settleAfterTerminal(bound: BoundTurn, resetApplied = false): Promise<void> {
+		bound.humanSteerTexts.clear();
 		if (this.#observer && this.#observer.epoch !== this.#epoch()) await this.#closeObserver("epoch_changed");
 		if (this.#observer?.sessionId === bound.sessionId && (bound.stallHostTerminated || bound.stallHostTerminating))
 			await this.#closeObserver("host_terminated");
@@ -5663,9 +5683,11 @@ class OriginActor {
 			const message =
 				"the session running this turn produced no terminal event before the stall deadline; the request was not resent";
 			try {
-				// A delivered reply that properly concluded (stopReason "stop", probed
-				// before the host was stopped) already answered the user: no notice.
-				// An unreadable or non-"stop" transcript keeps the notice (fail safe).
+				// A reply that properly concluded (stopReason "stop", probed before the
+				// host was stopped) is the turn's answer: it is delivered through the
+				// terminal slot (mid-work text no longer reached chat on its own, #914)
+				// and no notice follows. An unreadable or non-"stop" transcript keeps
+				// the notice (fail safe).
 				const forceFailureNotice = bound.stallReplyConcluded !== true;
 				if (!forceFailureNotice)
 					this.#manager.log(
@@ -5674,6 +5696,7 @@ class OriginActor {
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: new GjcRuntimeError(`session_unavailable: ${message}`, { code: "session_unavailable", message }),
+					...(!forceFailureNotice && bound.lastAssistantText ? { recoveredText: bound.lastAssistantText } : {}),
 					forceFailureNotice,
 				});
 			} catch (error) {
@@ -5910,6 +5933,7 @@ class OriginActor {
 
 	/** Drops actor tracking for a turn that is already closed durably, then serves anything queued behind it. */
 	async #forgetClosed(bound: BoundTurn): Promise<void> {
+		bound.humanSteerTexts.clear();
 		this.#holdSweeps.delete(bound.turn.opRef);
 		this.#producerPresentLogged.delete(bound.turn.opRef);
 		this.#clearStallReconciliation(bound);
@@ -6465,7 +6489,10 @@ function isRetryableError(status: StatusReport, openTool?: boolean): boolean {
  * the turn's single final answer: batched messages then all got one late reply
  * instead of an answer to each as it arrived. It therefore asks for the
  * steered message to be answered in its own (mid-work) reply first, and only
- * then to resume the original request. #167 still closes the steer window the
+ * then to resume the original request. When a steer is injected and the
+ * assistant responds, that response is delivered mid-turn. All other
+ * mid-work assistant text is suppressed; the final answer is delivered at
+ * turn end. #167 still closes the steer window the
  * moment that reply is consumer-visible, so the next message starts its own
  * turn instead of piling onto this one.
  *
@@ -6645,6 +6672,17 @@ function ownedTerminalFrame(frame: TailFrame): boolean {
 		(frame.rawKind === "agent_end" || frame.rawKind === "agent_failed") &&
 		(frame.commandId !== undefined || frame.turnId !== undefined)
 	);
+}
+
+/** The text blocks of a message_end row's content, joined. */
+function messageText(content: unknown): string | undefined {
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return undefined;
+	const texts = content.flatMap((block) => {
+		const record = block as { type?: unknown; text?: unknown } | null;
+		return record?.type === "text" && typeof record.text === "string" ? [record.text] : [];
+	});
+	return texts.length > 0 ? texts.join("") : undefined;
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {
