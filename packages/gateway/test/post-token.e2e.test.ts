@@ -234,7 +234,7 @@ test("a [POST:] part goes to the configured target once, recorded there as the p
 	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["여기 답"]);
 });
 
-test.skip("a refused target keeps the part here with the token stripped", async () => {
+test("a refused target keeps the part here with the token stripped", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
 	const send = await startTurn(port, client, "f1");
@@ -242,6 +242,7 @@ test.skip("a refused target keeps the part here with the token stripped", async 
 	const original = console.error;
 	console.error = (...args: unknown[]) => {
 		logged.push(args.map(String).join(" "));
+		original(...args);
 	};
 	try {
 		port.complete(
@@ -306,7 +307,7 @@ test("mid-work speech holds a [POST:] part; the terminal answer posts it exactly
 	expect(messages(client).filter((frame) => frame.payload.origin.conversationId === "report-room")).toHaveLength(2);
 });
 
-test("suppressed tool-result narration defers embedded POST and leading reactions until turn end", async () => {
+test("suppressed mid-work narration still applies its reaction and holds its POST for the turn end (#914)", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
 	const send = await startTurn(port, client, "p1");
@@ -315,7 +316,8 @@ test("suppressed tool-result narration defers embedded POST and leading reaction
 	port.emitAssistant(send.sessionId, "Now edit write.ts. [POST:report-room] look at this", "post-mid", send.opRef);
 	port.emitAssistant(send.sessionId, "[REACT:eyes] Now edit write.ts.  \n", "reaction-mid", send.opRef);
 	await Bun.sleep(100);
-	expect(database!.outbox.rows()).toHaveLength(0);
+	// The reaction is not narration; no narration text and no post leave before the end.
+	expect(database!.outbox.rows().map((row) => Boolean(JSON.parse(row.payload_json).reaction))).toEqual([true]);
 	port.complete(send.opRef, "Finished editing.");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
 	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["look at this"]);

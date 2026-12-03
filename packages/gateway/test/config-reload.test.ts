@@ -271,7 +271,6 @@ test("bot audience budgets parse, default to unset, and reject non-positive coun
 	);
 });
 
-
 test("sessions host limits parse, omit absent fields, and reload live", async () => {
 	const sessions = { maxLiveHosts: 4, idleRetireMs: 3_600_000, idleResetMs: 86_400_000 };
 	expect(parseConfigFile({ schemaVersion: 1, sessions }).sessions).toEqual(sessions);

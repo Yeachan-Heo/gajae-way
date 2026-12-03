@@ -20,18 +20,22 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
 type WireFrame = {
 	type: string;
 	event?: string;
-	payload?: { text?: string; final?: boolean };
+	payload?: { text?: string; final?: boolean; reaction?: unknown };
 };
 
-async function withRunningTurn(run: (harness: {
-	message(role: string, id: string, text: string): Promise<TailFrame>;
-	tool(): Promise<TailFrame>;
-	steer(): Promise<void>;
-	finish(text: string): Promise<void>;
-	messages(): string[];
-	notifications(): number;
-	decisions(): unknown[];
-}) => Promise<void>): Promise<void> {
+async function withRunningTurn(
+	run: (harness: {
+		message(role: string, id: string, text: string): Promise<TailFrame>;
+		tool(): Promise<TailFrame>;
+		steer(): Promise<void>;
+		/** The host's user-row echo of the steer exactly as the gateway injected it. */
+		echoSteer(id?: string): Promise<TailFrame>;
+		finish(text: string): Promise<void>;
+		messages(): string[];
+		notifications(): number;
+		decisions(): unknown[];
+	}) => Promise<void>,
+): Promise<void> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-mid-work-steer-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -42,6 +46,7 @@ async function withRunningTurn(run: (harness: {
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
 		dmPolicy: "open",
+		channels: { "mid-work": { engagement: "open" } },
 	};
 	const database = await Store.open(config.dbPath);
 	const relay = scriptedRelay(async () => ({ ok: true, result: {} }));
@@ -80,13 +85,22 @@ async function withRunningTurn(run: (harness: {
 		});
 		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
 		await eventually(() => received.length > 0, "gateway handshake did not complete");
-		const sendChat = (messageId: string, text: string) => socket?.write(`${JSON.stringify({
-			v: "0.1", type: "request", id: messageId, verb: "chat.send",
-			params: {
-				origin: { platform: "loopback", kind: "loopback", conversationId: "mid-work" },
-				messageId, text,
-			},
-		})}\n`);
+		const sendChat = (messageId: string, text: string) =>
+			socket?.write(
+				`${JSON.stringify({
+					v: "0.1",
+					type: "request",
+					id: messageId,
+					verb: "chat.send",
+					params: {
+						// Loopback writes only the terminal reply to the requester; chat platforms broadcast mid-work parts.
+						origin: { platform: "discord", kind: "channel", conversationId: "mid-work" },
+						messageId,
+						text,
+						engagement: { mentioned: true, group: true, authorId: "human-1" },
+					},
+				})}\n`,
+			);
 		sendChat("initial-prompt", "Please fix the issue.");
 		await eventually(() => port.sends.length === 1, "initial turn was not accepted");
 		const send = port.sends[0]!;
@@ -99,18 +113,33 @@ async function withRunningTurn(run: (harness: {
 			await eventually(() => processed.length > count, `tail did not process ${kind}`);
 			return processed[count]!;
 		};
-		const messages = () => received.filter((frame) => frame.event === "chat.message").map((frame) => frame.payload?.text ?? "");
+		const messages = () =>
+			received
+				.filter((frame) => frame.event === "chat.message" && !frame.payload?.reaction)
+				.map((frame) => frame.payload?.text ?? "");
 		await run({
 			message: (role, id, text) => emit("message_end", { message: { role, id, content: [{ type: "text", text }] } }),
-			tool: () => emit("tool_execution_start", { toolName: "read", toolCallId: "read-write-ts", args: { path: "write.ts" } }),
+			tool: () =>
+				emit("tool_execution_start", { toolName: "read", toolCallId: "read-write-ts", args: { path: "write.ts" } }),
 			steer: async () => {
 				sendChat("human-steer", "Explain the fix before continuing.");
 				await eventually(() => port.steers.length === 1, "mid-turn message was not injected as a steer");
-				await eventually(() => database.inbox.turnRows(send.opRef).some((row) => row.message_id === "human-steer" && row.turn_state === "done"), "steer acceptance was not persisted");
+				await eventually(
+					() =>
+						database.inbox
+							.turnRows(send.opRef)
+							.some((row) => row.message_id === "human-steer" && row.turn_state === "done"),
+					"steer acceptance was not persisted",
+				);
 				expect(port.sends).toHaveLength(1);
 			},
+			echoSteer: (id = "steer-echo") =>
+				emit("message_end", { message: { role: "user", id, content: [{ type: "text", text: port.steers[0]!.text }] } }),
 			finish: async (text) => {
-				// Fake only the broker status/body; terminal bytes still traverse the real TailRunner.
+				// The terminal answer is the turn's last assistant message on the real tail.
+				await emit("message_end", {
+					message: { role: "assistant", id: "final-answer", content: [{ type: "text", text }] },
+				});
 				port.complete(send.opRef, text);
 				stream.host({ type: "agent_end", ...correlation, outcome: { reason: "end_turn" } });
 				await eventually(() => messages().includes(text), "terminal answer was not delivered");
@@ -128,7 +157,7 @@ async function withRunningTurn(run: (harness: {
 	}
 }
 
-test.skip("real tail: tool call and toolResult do not unlock mid-work narration", async () => {
+test("real tail: tool call and toolResult do not unlock mid-work narration", async () => {
 	await withRunningTurn(async (h) => {
 		expect((await h.tool()).steerEcho).toBe(false);
 		expect((await h.message("toolResult", "tool-result", "contents of write.ts")).steerEcho).toBe(false);
@@ -140,30 +169,33 @@ test.skip("real tail: tool call and toolResult do not unlock mid-work narration"
 	});
 });
 
-test.skip("real tail: an injected human steer unlocks its assistant answer", async () => {
+test("real tail: an injected human steer unlocks its assistant answer", async () => {
 	await withRunningTurn(async (h) => {
 		await h.steer();
-		// Even a matching ID cannot turn a tool result into a human steer.
-		expect((await h.message("toolResult", "human-steer", "tool output")).steerEcho).toBe(false);
+		// A tool result, or a user row the gateway did not inject, is not the steer.
+		expect((await h.message("toolResult", "tool-result", "tool output")).steerEcho).toBe(false);
 		await h.message("user", "unrelated-user", "A user row that was not injected.");
 		expect(h.notifications()).toBe(0);
-		// The contract requires the host's message.id to identify the injected inbound row.
-		const echo = await h.message("user", "human-steer", "Explain the fix before continuing.");
-		expect(echo.eventId).toBe("human-steer");
-		expect(echo.steerEcho).toBe(true);
+		await h.echoSteer();
 		expect(h.notifications()).toBe(1);
 		expect((await h.message("assistant", "steer-answer", "The fix preserves the write order.")).steerEcho).toBe(false);
 		expect(h.decisions()).toContainEqual({ deliver: true });
-		await eventually(() => h.messages().includes("The fix preserves the write order."), "steer answer was not delivered before turn end");
+		await eventually(
+			() => h.messages().includes("The fix preserves the write order."),
+			"steer answer was not delivered before turn end",
+		);
 		await h.finish("Done.");
 		expect(h.messages()).toEqual(["The fix preserves the write order.", "Done."]);
 	});
 });
 
-test.skip("real tail: one steer delivers only one answer, not subsequent narration", async () => {
+test("real tail: one steer delivers only one answer, not subsequent narration", async () => {
 	await withRunningTurn(async (h) => {
 		await h.steer();
-		await h.message("user", "human-steer", "Explain the fix before continuing.");
+		await h.echoSteer();
+		// The same echo replayed cannot arm a second answer.
+		await h.echoSteer("steer-echo-replay");
+		expect(h.notifications()).toBe(1);
 		await h.message("assistant", "answer", "The fix preserves ordering.");
 		await eventually(() => h.messages().includes("The fix preserves ordering."), "steer answer was not delivered");
 		await h.message("assistant", "after-answer", "Now edit write.ts.");
@@ -174,7 +206,7 @@ test.skip("real tail: one steer delivers only one answer, not subsequent narrati
 	});
 });
 
-test.skip("real tail: initial prompt does not arm a steer or suppress its terminal answer", async () => {
+test("real tail: initial prompt does not arm a steer or suppress its terminal answer", async () => {
 	await withRunningTurn(async (h) => {
 		await h.message("user", "initial-prompt", "Please fix the issue.");
 		expect(h.notifications()).toBe(0);
@@ -185,7 +217,7 @@ test.skip("real tail: initial prompt does not arm a steer or suppress its termin
 	});
 });
 
-test.skip("real tail: final answer is unconditional even when no steer unlocked interim delivery", async () => {
+test("real tail: final answer is unconditional even when no steer unlocked interim delivery", async () => {
 	await withRunningTurn(async (h) => {
 		await h.message("user", "unrelated-user", "Not an injected steer.");
 		await h.message("custom", "custom-row", "Not a human steer either.");

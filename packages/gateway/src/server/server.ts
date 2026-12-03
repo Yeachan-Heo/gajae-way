@@ -3866,24 +3866,6 @@ async function createInboundTurnLifecycle(
 	};
 	/** [POST:] parts seen in mid-work speech, keyed `<target key>\n<body>`, posted at the turn's end. */
 	const heldPosts = new Map<string, { body: string; post: NonNullable<PlannedPart["post"]> }>();
-	/** Explicit delivery directives survive suppressed narration, but run only at turn end. */
-	const heldDirectives = new Set<string>();
-	const holdSuppressedDirectives = (rawMessage: string) => {
-		const wakeOutput = extractWakeLines(rawMessage);
-		const watchOutput = extractWatchLines(wakeOutput.text);
-		let message = extractRoutingBlocks(watchOutput.text).text;
-		const reactionReply = parseReactionReply(message);
-		if (reactionReply) {
-			// Keep the validated leading tokens, never their narration body.
-			const tokens = message.trimEnd();
-			heldDirectives.add(tokens.slice(0, tokens.length - reactionReply.body.length).trim());
-			message = reactionReply.body;
-		}
-		for (const part of message.split(/\n\s*\[BREAK\]\s*\n?/)) {
-			const trimmed = part.trim();
-			if (POST_TOKEN.test(trimmed)) heldDirectives.add(trimmed);
-		}
-	};
 	/** [POST:] parts the final answer itself carried; a held copy of one is not posted twice. */
 	const terminalPosts = new Set<string>();
 	/** A refused [POST:] part is logged once, not on every pass over the same text. */
@@ -3933,7 +3915,12 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal") => {
+	/**
+	 * `held` is mid-work text the speech gate suppressed: its reactions still
+	 * apply and its [POST:] parts are held for the turn's end, but none of its
+	 * text or files reach this conversation.
+	 */
+	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		if (!nonLoopback) return;
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
@@ -4140,12 +4127,13 @@ async function createInboundTurnLifecycle(
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
 			// answer always records its claim: with an ungated stream a chatty turn
 			// could otherwise exhaust the budget on interims and lose its final.
+			if (source === "interim" && deliveredParts.length >= maxTurnParts) break;
 			const step = planned[index] as PlannedPart;
 			if (step.post) {
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
-				if (source === "interim") {
+				if (source !== "terminal") {
 					heldPosts.set(postKey, { body: step.body, post: step.post });
 					continue;
 				}
@@ -4158,7 +4146,7 @@ async function createInboundTurnLifecycle(
 				postElsewhere(step.body, step.post, postId);
 				continue;
 			}
-			if (source === "interim" && deliveredParts.length >= maxTurnParts) continue;
+			if (source === "held") continue;
 			// Interim parts are keyed on (trigger, text, part): distinct findings get
 			// distinct rows, a replayed finding (stream backfill, id-less frame after
 			// restart) collides. The terminal reply owns ONE slot per part keyed on
@@ -4197,7 +4185,8 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held")
+			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
 	};
 	/**
@@ -4235,11 +4224,7 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal") => {
-		if (source === "terminal") {
-			for (const directive of heldDirectives) await deliverTurnText(directive, "interim");
-			heldDirectives.clear();
-		}
+	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
@@ -4340,8 +4325,8 @@ async function createInboundTurnLifecycle(
 				const decision = interimSpeech.admit(frame.assistantText);
 				if (decision.deliver) await deliverAssistantText(frame.assistantText, "interim");
 				else {
-					if (decision.reason === "narration") holdSuppressedDirectives(frame.assistantText);
 					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					await deliverAssistantText(frame.assistantText, "held");
 				}
 			} catch (error) {
 				console.error(`gateway intermediate delivery failed (${turnId}): ${diagnostic(error)}`);
