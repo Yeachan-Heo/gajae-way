@@ -471,8 +471,7 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 		database,
 		sessionPort: port,
 		progress: { firstAfterMs: 0, intervalMs: 5 },
-		// Stream one finding, then exercise the final answer through the terminal path.
-		interimSpeech: { maxPerTurn: 1, minGapMs: 0 },
+
 		onStop: () => database.close(),
 	});
 	const posts: unknown[][] = [];

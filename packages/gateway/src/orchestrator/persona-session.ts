@@ -1682,6 +1682,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	brokerGeneration: number;
 	tail?: TailHandle;
 	lifecycle: PersonaTurnLifecycle;
+	/** Only steers issued into this bound turn can arm steer-response delivery. */
+	injectedSteerMessageIds: Set<string>;
 	retired: boolean;
 	detached: boolean;
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
@@ -2823,6 +2825,7 @@ class OriginActor {
 			turn,
 			...(tail ? { tail } : {}),
 			lifecycle,
+			injectedSteerMessageIds: new Set(),
 			retired,
 			detached,
 			tailTerminalObserved: false,
@@ -3307,6 +3310,7 @@ class OriginActor {
 			turn,
 			tail,
 			lifecycle,
+			injectedSteerMessageIds: new Set(),
 			retired: false,
 			detached: false,
 			tailTerminalObserved: false,
@@ -3965,6 +3969,8 @@ class OriginActor {
 			};
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
 			let failure: unknown;
+			// Register before transport: an echo may arrive before its acceptance receipt.
+			current.injectedSteerMessageIds.add(row.message_id);
 			// The transport can fail AFTER the request landed (CLI killed mid-print,
 			// socket reset). The clientRef is durable on the gjc side, so replaying
 			// it returns the recorded outcome instead of delivering twice. Only an
@@ -4000,6 +4006,7 @@ class OriginActor {
 				return false;
 			}
 			if (outcome === "refused") {
+				current.injectedSteerMessageIds.delete(row.message_id);
 				// Keep the row pending for the next turn in this session. Do not
 				// repeatedly offer a refused row on each running-turn tick.
 				this.#deferredSteerOpRef = current.turn.opRef;
@@ -4770,6 +4777,14 @@ class OriginActor {
 				);
 			return;
 		}
+		frame = {
+			...frame,
+			steerEcho:
+				frame.kind === "message_end" &&
+				frame.payload.role === "user" &&
+				frame.eventId !== undefined &&
+				bound.injectedSteerMessageIds.has(frame.eventId),
+		};
 		if ((bound.retired || retired) && !bound.answerWanted) {
 			if (frame.assistantText) this.#recordStaleOutput(bound);
 		} else {
@@ -5545,6 +5560,7 @@ class OriginActor {
 	}
 
 	async #settleAfterTerminal(bound: BoundTurn, resetApplied = false): Promise<void> {
+		bound.injectedSteerMessageIds.clear();
 		if (this.#observer && this.#observer.epoch !== this.#epoch()) await this.#closeObserver("epoch_changed");
 		if (this.#observer?.sessionId === bound.sessionId && (bound.stallHostTerminated || bound.stallHostTerminating))
 			await this.#closeObserver("host_terminated");
@@ -5910,6 +5926,7 @@ class OriginActor {
 
 	/** Drops actor tracking for a turn that is already closed durably, then serves anything queued behind it. */
 	async #forgetClosed(bound: BoundTurn): Promise<void> {
+		bound.injectedSteerMessageIds.clear();
 		this.#holdSweeps.delete(bound.turn.opRef);
 		this.#producerPresentLogged.delete(bound.turn.opRef);
 		this.#clearStallReconciliation(bound);
@@ -6465,7 +6482,10 @@ function isRetryableError(status: StatusReport, openTool?: boolean): boolean {
  * the turn's single final answer: batched messages then all got one late reply
  * instead of an answer to each as it arrived. It therefore asks for the
  * steered message to be answered in its own (mid-work) reply first, and only
- * then to resume the original request. #167 still closes the steer window the
+ * then to resume the original request. When a steer is injected and the
+ * assistant responds, that response is delivered mid-turn. All other
+ * mid-work assistant text is suppressed; the final answer is delivered at
+ * turn end. #167 still closes the steer window the
  * moment that reply is consumer-visible, so the next message starts its own
  * turn instead of piling onto this one.
  *

@@ -24,41 +24,41 @@ afterEach(async () => {
 
 test("empty text is never delivered", () => {
 	const gate = new InterimSpeechGate();
-	expect(gate.admit("", 0)).toEqual({ deliver: false, reason: "empty" });
-	expect(gate.admit("   ", 0)).toEqual({ deliver: false, reason: "empty" });
+	expect(gate.admit("")).toEqual({ deliver: false, reason: "empty" });
+	expect(gate.admit("   ")).toEqual({ deliver: false, reason: "empty" });
 });
 
 test("without a steer, mid-work assistant text is suppressed as narration", () => {
 	const gate = new InterimSpeechGate();
-	expect(gate.admit("Now edit write.ts.", 0)).toEqual({ deliver: false, reason: "narration" });
-	expect(gate.admit("I found the issue in auth.ts", 0)).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("Now edit write.ts.")).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("I found the issue in auth.ts")).toEqual({ deliver: false, reason: "narration" });
 });
 
 test("after notifySteered, the next mid-work assistant text IS delivered", () => {
 	const gate = new InterimSpeechGate();
 	gate.notifySteered();
-	expect(gate.admit("I found the issue in auth.ts", 0)).toEqual({ deliver: true });
+	expect(gate.admit("I found the issue in auth.ts")).toEqual({ deliver: true });
 });
 
 test("the first text after a steer is delivered, subsequent text without a new steer is suppressed", () => {
 	const gate = new InterimSpeechGate();
 	gate.notifySteered();
-	expect(gate.admit("response to steer", 0)).toEqual({ deliver: true });
+	expect(gate.admit("response to steer")).toEqual({ deliver: true });
 	// No new steer, so this is suppressed
-	expect(gate.admit("more work narration", 0)).toEqual({ deliver: false, reason: "narration" });
-	expect(gate.admit("even more work", 0)).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("more work narration")).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("even more work")).toEqual({ deliver: false, reason: "narration" });
 });
 
 test("multiple steers reset the state: each steer unlocks one delivery", () => {
 	const gate = new InterimSpeechGate();
 	// First steer
 	gate.notifySteered();
-	expect(gate.admit("first response", 0)).toEqual({ deliver: true });
-	expect(gate.admit("not delivered", 0)).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("first response")).toEqual({ deliver: true });
+	expect(gate.admit("not delivered")).toEqual({ deliver: false, reason: "narration" });
 	// Second steer
 	gate.notifySteered();
-	expect(gate.admit("second response", 0)).toEqual({ deliver: true });
-	expect(gate.admit("not delivered again", 0)).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("second response")).toEqual({ deliver: true });
+	expect(gate.admit("not delivered again")).toEqual({ deliver: false, reason: "narration" });
 });
 
 // ---------------------------------------------------------------------------

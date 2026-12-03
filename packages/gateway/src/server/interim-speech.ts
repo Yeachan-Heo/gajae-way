@@ -13,13 +13,6 @@
  * unconditionally outside this gate.
  */
 
-/**
- * Configuration for interim speech delivery.
- * Since delivery is now steer-driven, limits are not applicable and this
- * type is kept empty for future extensibility.
- */
-export type InterimSpeechLimits = Record<string, never>;
-
 export type InterimSuppressionReason =
 	/** Nothing left after trimming. */
 	| "empty"
@@ -41,10 +34,6 @@ export type InterimSpeechDecision =
 export class InterimSpeechGate {
 	#shouldDeliverNext = false;
 
-	constructor(_limits?: Partial<InterimSpeechLimits>) {
-		// Limits parameter kept for API compatibility; not used in steer-driven mode.
-	}
-
 	/**
 	 * Signal that a steer was received. The next call to admit() will deliver,
 	 * and all subsequent admit() calls suppress with reason 'narration' until
@@ -59,7 +48,7 @@ export class InterimSpeechGate {
 	 * Only call this for MID-WORK messages: the final answer is delivered by the
 	 * caller unconditionally and must never pass through here.
 	 */
-	admit(text: string, _nowMs: number): InterimSpeechDecision {
+	admit(text: string): InterimSpeechDecision {
 		const trimmed = text.trim();
 		if (!trimmed) return { deliver: false, reason: "empty" };
 		if (this.#shouldDeliverNext) {

@@ -295,16 +295,39 @@ test("mid-work speech holds a [POST:] part; the terminal answer posts it exactly
 	// Speech that only appeared mid-work, and the final answer streamed ahead of its terminal.
 	port.emitAssistant(send.sessionId, `작업 중\n[BREAK]\n[POST:${REPORT}] 중간에만 쓴 보고`, null, send.opRef);
 	port.emitAssistant(send.sessionId, `[POST:${REPORT}] 최종 보고`, "evt-final", send.opRef);
-	await eventually(() => messages(client).length === 1, "the local interim part was not delivered");
 	await Bun.sleep(100);
 	expect(rows(REPORT)).toHaveLength(0);
-	expect(messages(client).map((frame) => frame.payload.text)).toEqual(["작업 중"]);
+	expect(messages(client)).toHaveLength(0);
 	port.complete(send.opRef, `[POST:${REPORT}] 최종 보고`);
 	await eventually(() => rows(REPORT).length === 2, "held and final posts were not sent");
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
 	await Bun.sleep(50);
 	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["최종 보고", "중간에만 쓴 보고"]);
 	expect(messages(client).filter((frame) => frame.payload.origin.conversationId === "report-room")).toHaveLength(2);
+});
+
+test("suppressed tool-result narration defers embedded POST and leading reactions until turn end", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "p1");
+	port.emitTool(send.sessionId, { toolName: "read" });
+	port.emitToolEnd(send.sessionId, "read");
+	port.emitAssistant(send.sessionId, "Now edit write.ts. [POST:report-room] look at this", "post-mid", send.opRef);
+	port.emitAssistant(send.sessionId, "[REACT:eyes] Now edit write.ts.  \n", "reaction-mid", send.opRef);
+	await Bun.sleep(100);
+	expect(database!.outbox.rows()).toHaveLength(0);
+	port.complete(send.opRef, "Finished editing.");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["look at this"]);
+	const localPayloads = rows(HERE).map((row) => JSON.parse(row.payload_json));
+	expect(localPayloads.filter((payload) => !payload.reaction).map((payload) => payload.text)).toEqual([
+		"Finished editing.",
+	]);
+	expect(localPayloads.filter((payload) => payload.reaction)).toHaveLength(1);
+	expect(localPayloads.find((payload) => payload.reaction)?.reaction).toMatchObject({
+		emojiName: "eyes",
+		targetMessageId: testIdToSnowflake("p1"),
+	});
 });
 
 test("a second terminal pass or a regenerated answer for the same trigger posts nothing again", async () => {
@@ -338,7 +361,8 @@ test("the post survives a gateway restart exactly once: held before the crash, p
 	const send = await startTurn(port, client, "s1");
 	port.emitTool(send.sessionId);
 	port.emitAssistant(send.sessionId, `로컬 답\n[BREAK]\n[POST:${REPORT}] 재시작 보고`, "evt-final-s1", send.opRef);
-	await eventually(() => messages(client).length === 1, "local part was not delivered");
+	await Bun.sleep(100);
+	expect(messages(client)).toHaveLength(0);
 	expect(rows(REPORT)).toHaveLength(0);
 	await server!.stop();
 	server = undefined;
@@ -350,6 +374,6 @@ test("the post survives a gateway restart exactly once: held before the crash, p
 	expect(rows(REPORT).map((row) => [row.delivery_id, JSON.parse(row.payload_json).text])).toEqual([
 		[deterministicPostDeliveryId(HERE, REPORT, testIdToSnowflake("s1"), 1), "재시작 보고"],
 	]);
-	// The local part kept its pre-restart row.
+	// The recovered final answer delivers the previously suppressed local part.
 	expect(rows(HERE)).toHaveLength(1);
 }, 20_000);

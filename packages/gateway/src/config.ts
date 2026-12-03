@@ -162,8 +162,6 @@ export interface GatewayConfigFile {
 	readonly sessions?: SessionHostConfig;
 	/** Global default bot-audience budget; channel entries override it field by field. */
 	readonly botAudience?: BotAudienceConfig;
-	/** Mid-work speech gate (issue #71/#914); reserved for future use. */
-	readonly interimSpeech?: InterimSpeechConfig;
 	/** Named `[HANDOFF:<alias>]` targets (issue #72): alias -> the chat origin whose session takes the work. */
 	readonly handoffTargets?: Readonly<Record<string, OriginRef>>;
 	/** Memory-maintenance settings. */
@@ -200,25 +198,6 @@ export interface MonitorCatchUpConfig {
 /** Bounds for monitorCatchUp: 1–1000 slots and 1 minute–7 days of age. */
 export const MONITOR_CATCH_UP_MAX_SLOTS = 1000;
 export const MONITOR_CATCH_UP_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
-
-/**
- * Configuration for mid-work speech delivery (issue #71/#914).
- * Delivery is now steer-driven: mid-work messages are delivered only when they
- * answer a human steer echoed in frame.steerEcho. Configuration is reserved for
- * future use and currently has no configurable fields.
- */
-export interface InterimSpeechConfig {
-	/**
-	 * @deprecated maxPerTurn is no longer used; delivery is steer-driven.
-	 * Retained for config compatibility but ignored.
-	 */
-	readonly maxPerTurn?: number;
-	/**
-	 * @deprecated minGapMs is no longer used; delivery is steer-driven.
-	 * Retained for config compatibility but ignored.
-	 */
-	readonly minGapMs?: number;
-}
 
 export interface MemoryConfig {
 	/** Seed built-in memory monitors at boot; unset defaults to true. Does not change existing monitors. */
@@ -463,32 +442,11 @@ function parseBotAudience(value: unknown): BotAudienceConfig | undefined {
 	};
 }
 
-function parseNonNegativeInteger(value: unknown, field: string): number | undefined {
-	if (value === undefined) return undefined;
-	if (!Number.isSafeInteger(value) || (value as number) < 0)
-		throw new ConfigError("config_invalid", `${field} must be a non-negative integer`);
-	return value as number;
-}
-
 function parsePositiveInteger(value: unknown, field: string): number | undefined {
 	if (value === undefined) return undefined;
 	if (!Number.isSafeInteger(value) || (value as number) <= 0)
 		throw new ConfigError("config_invalid", `${field} must be a positive integer`);
 	return value as number;
-}
-
-function parseInterimSpeech(value: unknown): InterimSpeechConfig | undefined {
-	if (value === undefined) return undefined;
-	const input = requireObject(value, "interimSpeech");
-	for (const key of Object.keys(input))
-		if (key !== "maxPerTurn" && key !== "minGapMs")
-			throw new ConfigError("config_invalid", "interimSpeech contains an unknown field");
-	const maxPerTurn = parseNonNegativeInteger(input.maxPerTurn, "interimSpeech.maxPerTurn");
-	const minGapMs = parseNonNegativeInteger(input.minGapMs, "interimSpeech.minGapMs");
-	return {
-		...(maxPerTurn === undefined ? {} : { maxPerTurn }),
-		...(minGapMs === undefined ? {} : { minGapMs }),
-	};
 }
 
 function parseMemory(value: unknown): MemoryConfig {
@@ -871,7 +829,6 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 					),
 				}),
 		...(input.monitorCatchUp === undefined ? {} : { monitorCatchUp: parseMonitorCatchUp(input.monitorCatchUp) }),
-		...(parseInterimSpeech(input.interimSpeech) ? { interimSpeech: parseInterimSpeech(input.interimSpeech) } : {}),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
 	};
@@ -1015,7 +972,6 @@ export const RESTART_REQUIRED_FIELDS = [
 	"monitorCatchUp",
 	"memory",
 	"work",
-	"interimSpeech",
 	"gjc",
 	"sqlite",
 ] as const;
