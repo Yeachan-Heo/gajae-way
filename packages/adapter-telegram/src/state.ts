@@ -18,7 +18,7 @@ export interface TelegramReplyRoute extends PersistedRoute {}
 
 export interface TelegramUpdateRejection {
 	readonly updateId: number;
-	readonly verb: "chat.send" | "engagement.reaction";
+	readonly verb: "chat.send" | "engagement.reaction" | "engagement.callback";
 	readonly code: "invalid_params";
 }
 
@@ -43,7 +43,9 @@ export class TelegramAdapterState {
 				rejection.updateId >= 0 &&
 				state.#updateId !== undefined &&
 				rejection.updateId <= state.#updateId &&
-				(rejection.verb === "chat.send" || rejection.verb === "engagement.reaction") &&
+				(rejection.verb === "chat.send" ||
+					rejection.verb === "engagement.reaction" ||
+					rejection.verb === "engagement.callback") &&
 				rejection.code === "invalid_params"
 			)
 				state.#lastRejection = { updateId: rejection.updateId, verb: rejection.verb, code: rejection.code };

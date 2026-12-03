@@ -393,7 +393,7 @@ test("asks Telegram for message_reaction updates while keeping plain messages", 
 		return Response.json({ ok: true, result: [] });
 	});
 	await bot.getUpdates(12);
-	expect(bodies[0]).toEqual({ timeout: 30, allowed_updates: ["message", "message_reaction"], offset: 12 });
+	expect(bodies[0]).toEqual({ timeout: 30, allowed_updates: ["message", "message_reaction", "callback_query"], offset: 12 });
 });
 
 test("describes an added reaction, a removed reaction, and ignores our own bot", () => {
