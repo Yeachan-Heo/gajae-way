@@ -102,10 +102,38 @@ export interface TelegramMessageReactionUpdated {
 	readonly new_reaction: readonly TelegramReactionType[];
 }
 
+/**
+ * Telegram callback_query update when a user presses an inline button.
+ * Only messages sent by the bot fire callback_query; Telegram itself filters by origin.
+ */
+export interface TelegramCallbackQuery {
+	readonly id: string;
+	readonly from: {
+		readonly id: number | string;
+		readonly username?: string;
+		readonly first_name?: string;
+		readonly is_bot?: boolean;
+	};
+	readonly chat_instance: string;
+	/** Callback query fires on any message with inline keyboard buttons. */
+	readonly message?: {
+		readonly message_id: number;
+		readonly date: number;
+		readonly chat: TelegramMessageOriginShape["chat"];
+		readonly is_topic_message?: boolean;
+		readonly message_thread_id?: number;
+	};
+	/** Inline mode callbacks have only inline_message_id, which we cannot answer. */
+	readonly inline_message_id?: string;
+	/** Button data as configured; at most 64 bytes. */
+	readonly data?: string;
+}
+
 export interface TelegramUpdate {
 	readonly update_id: number;
 	readonly message?: TelegramMessage;
 	readonly message_reaction?: TelegramMessageReactionUpdated;
+	readonly callback_query?: TelegramCallbackQuery;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -265,7 +293,7 @@ export class TelegramBotApi implements TelegramFileApi {
 			"getUpdates",
 			{
 				timeout: TELEGRAM_POLL_SECONDS,
-				allowed_updates: ["message", "message_reaction"],
+				allowed_updates: ["message", "message_reaction", "callback_query"],
 				...(offset === undefined ? {} : { offset }),
 			},
 			undefined,
@@ -297,6 +325,14 @@ export class TelegramBotApi implements TelegramFileApi {
 			chat_id: chatId,
 			message_id: Number(messageId),
 			reaction: emoji ? [{ type: "emoji", emoji }] : [],
+		});
+	}
+
+	/** Answers a callback query to stop the client spinning; always succeeds. */
+	answerCallbackQuery(callbackQueryId: string, text?: string): Promise<unknown> {
+		return this.call("answerCallbackQuery", {
+			callback_query_id: callbackQueryId,
+			...(text ? { text } : {}),
 		});
 	}
 
@@ -800,9 +836,41 @@ export class TelegramAdapter {
 		readonly attachments: TelegramAttachmentSaver,
 	) {}
 
-	async handleUpdate(gateway: Pick<GatewayClientLike, "request">, update: TelegramUpdate): Promise<boolean> {
+	async handleUpdate(
+		gateway: Pick<GatewayClientLike, "request">,
+		update: TelegramUpdate,
+		bot?: Pick<TelegramBotApi, "answerCallbackQuery">,
+	): Promise<boolean> {
 		if (!Number.isSafeInteger(update.update_id)) throw new Error("Telegram update_id must be a safe integer");
 		if (this.state.updateId !== undefined && update.update_id <= this.state.updateId) return false;
+		// An inbound callback_query: a user pressed an inline button.
+		// Answer it immediately (even if rejected/offline) so the client stops spinning.
+		const callback = describeTelegramCallback(update.callback_query, this.botUserId);
+		if (callback) {
+			const chatId =
+				callback.origin.kind === "dm"
+					? callback.origin.conversationId
+					: (callback.origin.parentId ?? callback.origin.conversationId);
+			if (this.config.chats?.[chatId]?.engagement === "open") {
+				try {
+					await gateway.request("engagement.callback", callback);
+				} catch (error) {
+					if (!(error instanceof ProtocolError) || error.code !== "invalid_params") throw error;
+					// Gateway rejected the callback, but we still answer it below
+				}
+			}
+			// Always answer the callback to stop the client spinning, even if rejected.
+			// Treat acknowledgement as best-effort: if it fails, don't block polling.
+			if (bot && update.callback_query) {
+				try {
+					await bot.answerCallbackQuery(update.callback_query.id);
+				} catch (error) {
+					// Log but don't re-throw; acknowledgement failure must not stall the adapter.
+					console.error("Failed to acknowledge callback_query:", error);
+				}
+			}
+			return this.state.acceptUpdate(update.update_id);
+		}
 		// An inbound reaction is engagement metadata, never a turn: it is reported via
 		// engagement.reaction and must never reach chat.send.
 		const reaction = describeTelegramReaction(update.message_reaction, this.botUserId);
@@ -927,6 +995,17 @@ export interface TelegramReactionEvent {
 }
 
 /**
+ * Telegram callback_query event: a user pressed an inline button on a message.
+ * When forwarded to the gateway, it becomes engagement.callback — not a turn.
+ */
+export interface TelegramCallbackEvent {
+	readonly origin: OriginRef;
+	readonly targetMessageId: string;
+	readonly data: string;
+	readonly engagement: EngagementContext;
+}
+
+/**
  * Diffs `old_reaction` against `new_reaction` to describe what the reacting user
  * just did. An emoji that appeared is an "add", one that disappeared is a
  * "remove"; nothing changed (or a non-emoji custom/paid reaction) yields
@@ -971,6 +1050,41 @@ export function describeTelegramReaction(
 
 function emojiReactions(reactions: readonly TelegramReactionType[]): string[] {
 	return reactions.flatMap((reaction) => (reaction.type === "emoji" && reaction.emoji ? [reaction.emoji] : []));
+}
+
+/**
+ * Describes a callback_query update: a user pressed an inline button on a message.
+ * Callback queries on messages the bot did not send are silently ignored (Telegram's
+ * own filter), and queries without data are discarded. Queries from the bot itself
+ * are ignored. Only the message path reports the callback (inline_message_id queries
+ * have no message, so they cannot be answered by adapters).
+ */
+export function describeTelegramCallback(
+	update: TelegramCallbackQuery | undefined,
+	botUserId: string,
+): { origin: OriginRef; targetMessageId: string; data: string; engagement: EngagementContext } | undefined {
+	if (!update?.data || !update.message) return undefined;
+	const actorId = String(update.from?.id ?? "");
+	if (!actorId || actorId === botUserId) return undefined;
+	const origin = telegramMessageOrigin({
+		chat: update.message.chat,
+		from: update.from,
+		is_topic_message: update.message.is_topic_message,
+		message_thread_id: update.message.message_thread_id,
+	});
+	const authorName = update.from?.username ?? update.from?.first_name;
+	return {
+		origin,
+		targetMessageId: telegramInboundMessageId(update.message.chat.id, update.message.message_id),
+		data: update.data,
+		engagement: {
+			mentioned: false,
+			group: origin.kind !== "dm",
+			authorId: actorId,
+			...(authorName ? { authorName } : {}),
+			...(update.message.chat.title ? { channelLabel: update.message.chat.title } : {}),
+		},
+	};
 }
 
 export function engagementForMessage(
@@ -1025,7 +1139,7 @@ export async function startTelegramAdapter(config: LoadedTelegramAdapterConfig):
 	for (;;) {
 		try {
 			for (const update of await bot.getUpdates(state.updateId === undefined ? undefined : state.updateId + 1))
-				await adapter.handleUpdate(gateway, update);
+				await adapter.handleUpdate(gateway, update, bot);
 		} catch {
 			await Bun.sleep(1_000);
 		}

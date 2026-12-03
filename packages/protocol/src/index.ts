@@ -19,6 +19,8 @@ export {
 	type DeliveryConfirmParams,
 	type DeliveryErrorCode,
 	type DeliveryFailParams,
+	type EngagementCallbackParams,
+	type EngagementCallbackResult,
 	type EngagementContext,
 	type EngagementPanelResponseParams,
 	type EngagementPanelResponseResult,
