@@ -2594,6 +2594,25 @@ async function handleRequest(
 					body: `[callback] pressed button on message ${targetMessageId}: ${data}`,
 				}),
 			);
+
+			// Emit monitor events for monitors that subscribe to callbacks.
+			// Monitors can filter by data prefix in their instruction.
+			const callbackEventPayload = {
+				data,
+				messageId: targetMessageId,
+				origin,
+				author: { authorId, ...(actor ? { authorName: actor } : {}) },
+			};
+			for (const monitor of runtime.registry.list().filter((m) => m.enabled && m.eventTypes.includes("callback"))) {
+				try {
+					runtime.monitors.submit(monitor.monitorId, "callback", callbackEventPayload);
+				} catch (error) {
+					console.error(
+						`Failed to emit callback event to monitor ${monitor.monitorId}: ${error instanceof Error ? error.message : String(error)}`,
+					);
+				}
+			}
+
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",

@@ -861,7 +861,7 @@ export class TelegramAdapter {
 			}
 			// Always answer the callback to stop the client spinning, even if rejected.
 			// Treat acknowledgement as best-effort: if it fails, don't block polling.
-			if (bot) {
+			if (bot && update.callback_query) {
 				try {
 					await bot.answerCallbackQuery(update.callback_query.id);
 				} catch (error) {
