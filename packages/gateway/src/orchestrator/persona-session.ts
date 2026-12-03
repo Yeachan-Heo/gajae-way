@@ -4778,16 +4778,15 @@ class OriginActor {
 			return;
 		}
 		// Validate steerEcho: only user messages matching injected steers should deliver mid-turn.
-		// If we have injected steers, verify the message ID matches; if not, trust the frame's initial value.
-		if (bound.injectedSteerMessageIds.size > 0 && frame.kind === "message_end" && frame.steerEcho) {
-			const payloadRole = typeof (frame.payload as unknown as { role?: string }).role === "string"
-				? (frame.payload as unknown as { role: string }).role
-				: undefined;
-			if (payloadRole === "user" && frame.eventId !== undefined && !bound.injectedSteerMessageIds.has(frame.eventId)) {
-				// User message that doesn't match a tracked steer: not a valid steer echo
-				frame = { ...frame, steerEcho: false };
-			}
-		}
+		// Fail-closed: if the message ID is not in injectedSteerMessageIds, it is not a steer.
+		frame = {
+			...frame,
+			steerEcho:
+				frame.kind === "message_end" &&
+				frame.payload.role === "user" &&
+				frame.eventId !== undefined &&
+				bound.injectedSteerMessageIds.has(frame.eventId),
+		};
 		if ((bound.retired || retired) && !bound.answerWanted) {
 			if (frame.assistantText) this.#recordStaleOutput(bound);
 		} else {

@@ -3617,12 +3617,6 @@ async function createInboundTurnLifecycle(
 	// when it responds to a human steer echoed in frame.steerEcho.
 	const interimSpeech = new InterimSpeechGate();
 	/**
-	 * Message IDs of steers that have been accepted by the persona session.
-	 * When a frame arrives with a user message matching an accepted steer ID,
-	 * it signals frame.steerEcho to unlock interim narration delivery.
-	 */
-	const acceptedSteers = new Set<string>();
-	/**
 	 * Raw messages whose reaction tokens have already been claimed this turn. The
 	 * terminal path re-runs over text the tail already shipped as interim (to
 	 * record the per-part terminal claim); its reactions were claimed on that
@@ -4334,9 +4328,7 @@ async function createInboundTurnLifecycle(
 		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
 		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
 		// true, and the next assistant message is delivered as a response.
-		// A user message is a steer only if it was accepted as one (tracked in acceptedSteers).
-		const isSteer = frame.steerEcho && (frame.eventId ? acceptedSteers.has(frame.eventId) : false);
-		if (isSteer) {
+		if (frame.steerEcho) {
 			interimSpeech.notifySteered();
 		}
 		if (frame.assistantText?.trim() && !frame.steerEcho) {
@@ -4412,7 +4404,6 @@ async function createInboundTurnLifecycle(
 			options.database.transaction((tx) => options.database.inbox.muteThread(tx, muteKey));
 	};
 	const onSteerAccepted = ({ row: steered }: PersonaSteerInput) => {
-		acceptedSteers.add(steered.message_id);
 		if (steered.source !== "lane_report" && steered.engagement_json)
 			muteEngagement = JSON.parse(steered.engagement_json) as EngagementContext;
 		runtime.inbound.delete(steered.message_id);
