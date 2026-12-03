@@ -91,7 +91,16 @@ function sendChannelMessage(client: { send(value: unknown): void }, id: string, 
 }
 
 function messages(client: { frames: any[] }): any[] {
-	return client.frames.filter((frame: any) => frame.type === "event" && frame.event === "chat.message");
+	return client.frames.filter(
+		(frame: any) => frame.type === "event" && frame.event === "chat.message" && !frame.payload.reaction,
+	);
+}
+
+/** Text rows in a conversation's ledger; the 👀 steer acknowledgement is a reaction row. */
+function textRows(originKey: string) {
+	return database!.outbox
+		.rows()
+		.filter((row) => row.origin_key === originKey && !JSON.parse(row.payload_json).reaction);
 }
 
 async function eventually(predicate: () => boolean, message: string, attempts = 400): Promise<void> {
@@ -170,11 +179,14 @@ test("red-team B2: the answer ships on the tail, the gateway restarts, status re
 	await eventually(() => port.sends.length === 1, "turn was not sent");
 	const send = port.sends[0]!;
 	// Finalized answer arrives as a tail transcript row after a tool call and
-	// passes the interim gate: it is delivered NOW under the trigger identity.
+	// answers a human message steered into the turn, so it passes the interim
+	// gate (#914): it is delivered NOW under the trigger identity.
 	port.emitTool(send.sessionId);
+	sendChannelMessage(client, "r2", "아직이야?");
+	await eventually(() => port.steers.length === 1, "follow-up was not steered");
 	port.emitAssistant(send.sessionId, "재시작해도 한 번만", "evt-final-1", send.opRef);
 	await eventually(() => messages(client).length === 1, "tail answer was not delivered");
-	const before = database!.outbox.rows().filter((row) => row.origin_key === "discord/channel/chan-1");
+	const before = textRows("discord/channel/chan-1");
 	expect(before).toHaveLength(1);
 	expect(before[0]!.delivery_id.startsWith("gw-i-")).toBe(true);
 	// The gateway dies before the batch completes; the daemon finishes the op.
@@ -204,7 +216,7 @@ test("red-team B2: the answer ships on the tail, the gateway restarts, status re
 		"recovered batch never completed",
 		2_000,
 	);
-	const after = database!.outbox.rows().filter((row) => row.origin_key === "discord/channel/chan-1");
+	const after = textRows("discord/channel/chan-1");
 	expect(after.map((row) => row.delivery_id)).toEqual(before.map((row) => row.delivery_id));
 }, 20_000);
 
@@ -218,19 +230,16 @@ test("red-team I2/I5: [BREAK] parts own per-part terminal slots; a regenerated D
 	await eventually(() => messages(client).length === 3, "three parts were not delivered");
 	const rows = () => database!.outbox.rows().filter((row) => row.origin_key === "discord/channel/chan-1");
 	expect(rows().map((row) => JSON.parse(row.payload_json).text)).toEqual(["하나", "둘", "셋"]);
-	// Each part landed exactly once. The finalized text reached the gateway on
-	// the tail first, so the rows are the interim ones; the terminal path then
-	// ran and pointed every part's claim at them. Which id a part landed
-	// under is an implementation detail; the claim is the contract.
+	// Each part landed exactly once under its own terminal slot. Which id a
+	// part landed under is an implementation detail; the claim is the contract.
 	expect(rows()).toHaveLength(3);
 	// A second onTerminal for the SAME trigger with DIFFERENT text must post
-	// nothing: every part's slot is already owned, so a regenerated
-	// answer's claim returns the existing owner and the server skips the
-	// part. Exercise the real claim with the real op-ref.
+	// nothing: every part's slot is already owned by a delivered row, so a
+	// regenerated answer's claim returns that row and its ledger id is taken.
+	// Exercise the real claim with the real op-ref.
 	for (let part = 0; part < 3; part++) {
 		const regenerated = deterministicTerminalDeliveryId("discord/channel/chan-1", "m-b1", part);
 		const owner = database!.transaction((tx) => database!.inbox.claimTerminal(tx, send.opRef, part, regenerated));
-		expect(owner).not.toBe(regenerated);
 		expect(rows().some((row) => row.delivery_id === owner)).toBe(true);
 	}
 	expect(rows()).toHaveLength(3);
@@ -302,7 +311,7 @@ test("red-team G2-B3: a message that arrived mid-turn and dispatched later never
 	}
 });
 
-test("red-team I4: two different id-less interim texts get distinct ids; the same interim text replayed collides", async () => {
+test("red-team I4: id-less interim parts get distinct ids; the same text at the terminal pass collides", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-terminal-interim-"));
 	const config: GatewayConfig = {
@@ -330,17 +339,19 @@ test("red-team I4: two different id-less interim texts get distinct ids; the sam
 	await eventually(() => port.sends.length === 1, "turn was not sent");
 	const send = port.sends[0]!;
 	port.emitTool(send.sessionId);
+	// Mid-work text ships only as the answer to a steered human message (#914).
+	sendChannelMessage(client, "i2", "뭐 찾았어?");
+	await eventually(() => port.steers.length === 1, "follow-up was not steered");
 	// gjc 0.16 synthesizes ids the runner treats as absent; model that with none.
-	port.emitAssistant(send.sessionId, "첫 번째 발견: 500이 3분마다 찍힘", null, send.opRef);
-	port.emitAssistant(send.sessionId, "두 번째 발견: 토큰 갱신이 실패함", null, send.opRef);
+	const answer = "첫 번째 발견: 500이 3분마다 찍힘\n[BREAK]\n두 번째 발견: 토큰 갱신이 실패함";
+	port.emitAssistant(send.sessionId, answer, null, send.opRef);
 	await eventually(() => messages(client).length === 2, "two interim findings were not delivered");
-	const rows = database!.outbox.rows().filter((row) => row.origin_key === "discord/channel/chan-1");
-	expect(new Set(rows.map((row) => row.delivery_id)).size).toBe(2);
-	// Replaying the first interim text (e.g. after a stream reopen backfill) is a ledger no-op.
-	port.emitAssistant(send.sessionId, "첫 번째 발견: 500이 3분마다 찍힘", null, send.opRef);
-	await Bun.sleep(100);
-	expect(database!.outbox.rows().filter((row) => row.origin_key === "discord/channel/chan-1")).toHaveLength(2);
-	port.complete(send.opRef, "끝");
+	expect(new Set(textRows("discord/channel/chan-1").map((row) => row.delivery_id)).size).toBe(2);
+	// The same text reaching the terminal pass collides with the text-keyed
+	// interim ids: each part's slot points at the row already delivered.
+	port.complete(send.opRef, answer);
+	await eventually(() => database!.inbox.nonterminalTurns("discord/channel/chan-1").length === 0, "turn never settled");
+	expect(textRows("discord/channel/chan-1")).toHaveLength(2);
 });
 
 test("a tail-less reconcile never reposts a previous turn's answer as the current turn's reply", async () => {
@@ -664,12 +675,12 @@ test("a stalled turn reconciles terminal status after duplicate mid-work speech 
 		const send = port.sends.at(0);
 		if (!send) throw new Error("initial persona send disappeared");
 
-		// The first update is delivered; the duplicate is suppressed by the gateway's
-		// real interim gate. Neither update is a terminal frame.
+		// Unsteered work narration never reaches chat (#914). Neither update is a
+		// terminal frame.
 		port.emitAssistant(send.sessionId, "Starting the work now", "work-update-1", send.opRef);
 		port.emitAssistant(send.sessionId, "Starting the work now", "work-update-2", send.opRef);
-		await eventually(() => messages(client).length === 1, "first mid-work update was not delivered");
-		expect(messages(client).map((frame) => frame.payload.text)).toEqual(["Starting the work now"]);
+		await Bun.sleep(50);
+		expect(messages(client)).toEqual([]);
 
 		// Model the real failure shape: the operation is terminal, but the owner's
 		// relay never delivers agent_end. A lane completion report waits in the same
@@ -704,10 +715,7 @@ test("a stalled turn reconciles terminal status after duplicate mid-work speech 
 			() => port.sends.length === 2,
 			"queued lane report remained blocked after terminal reconciliation",
 		);
-		expect(messages(client).map((frame) => frame.payload.text)).toEqual([
-			"Starting the work now",
-			"The work is complete.",
-		]);
+		expect(messages(client).map((frame) => frame.payload.text)).toEqual(["The work is complete."]);
 		const laneSend = port.sends.at(1);
 		if (!laneSend) throw new Error("lane report send disappeared");
 		expect(laneSend.text).toContain("lane complete");
@@ -731,8 +739,9 @@ test("a genuinely in-flight stalled turn sends one cutoff notice and releases th
 		if (!send) throw new Error("persona send disappeared");
 		port.emitAssistant(send.sessionId, "The lane is running", "lane-running", send.opRef);
 		port.emitAssistant(send.sessionId, "The lane is running", "lane-running-duplicate", send.opRef);
-		await eventually(() => messages(client).length === 1, "mid-work update was not delivered");
-		expect(messages(client).map((frame) => frame.payload.text)).toEqual(["The lane is running"]);
+		// Unsteered work narration never reaches chat (#914).
+		await Bun.sleep(50);
+		expect(messages(client)).toEqual([]);
 
 		expect(
 			db.transaction((tx) =>
@@ -755,10 +764,10 @@ test("a genuinely in-flight stalled turn sends one cutoff notice and releases th
 		clock.now += STALLED_TURN_TERMINAL_TIMEOUT_MS;
 		await eventually(() => db.inbox.turnRow(send.opRef)?.turn_state === "done", "stalled turn did not close");
 		await eventually(() => port.sends.length === 2, "queued lane report was not dispatched");
+		await eventually(() => messages(client).length === 1, "cutoff notice was not delivered");
 		const replies = messages(client).map((frame) => frame.payload.text as string);
-		expect(replies).toHaveLength(2);
-		expect(replies[1]).toContain("[turn failed] This message was not answered.");
-		expect(replies.filter((text) => text.startsWith("[turn failed]"))).toHaveLength(1);
+		expect(replies).toHaveLength(1);
+		expect(replies[0]).toContain("[turn failed] This message was not answered.");
 		const laneSend = port.sends.at(1);
 		if (!laneSend) throw new Error("lane report send disappeared");
 		expect(laneSend.text).toContain("lane complete");
@@ -770,7 +779,7 @@ test("a genuinely in-flight stalled turn sends one cutoff notice and releases th
 	}
 });
 
-test("a stalled turn that delivered a reply with stopReason stop does not post a failure notice", async () => {
+test("a stalled turn whose reply ended with stopReason stop delivers that reply, not a failure notice", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const clock = { now: Date.now() };
 	const { client } = await startGateway(port, () => clock.now);
@@ -784,8 +793,9 @@ test("a stalled turn that delivered a reply with stopReason stop does not post a
 		// Set up the transcript with a reply that ended with stopReason "stop"
 		port.appendAssistant(send.sessionId, "Here is my answer", clock.now, "stop");
 		port.emitAssistant(send.sessionId, "Here is my answer", "answer-frame", send.opRef);
-		await eventually(() => messages(client).length === 1, "assistant response was not delivered");
-		expect(messages(client).map((frame) => frame.payload.text)).toEqual(["Here is my answer"]);
+		// Unsteered mid-work text stays off chat (#914) until the turn settles.
+		await Bun.sleep(50);
+		expect(messages(client)).toEqual([]);
 
 		// Simulate stall without emitting agent_end
 		port.setActivity(send.sessionId, "tool", clock.now);
@@ -798,7 +808,8 @@ test("a stalled turn that delivered a reply with stopReason stop does not post a
 		clock.now += STALLED_TURN_TERMINAL_TIMEOUT_MS;
 		await eventually(() => db.inbox.turnRow(send.opRef)?.turn_state === "done", "stalled turn did not close");
 
-		// Verify that no failure notice was posted (only the original answer remains)
+		// The concluded reply is the answer; no failure notice follows it.
+		await eventually(() => messages(client).length === 1, "concluded reply was not delivered at cutoff");
 		const replies = messages(client).map((frame) => frame.payload.text as string);
 		expect(replies).toHaveLength(1);
 		expect(replies[0]).toBe("Here is my answer");

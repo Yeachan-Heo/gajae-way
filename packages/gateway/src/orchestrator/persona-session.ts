@@ -5683,9 +5683,11 @@ class OriginActor {
 			const message =
 				"the session running this turn produced no terminal event before the stall deadline; the request was not resent";
 			try {
-				// A delivered reply that properly concluded (stopReason "stop", probed
-				// before the host was stopped) already answered the user: no notice.
-				// An unreadable or non-"stop" transcript keeps the notice (fail safe).
+				// A reply that properly concluded (stopReason "stop", probed before the
+				// host was stopped) is the turn's answer: it is delivered through the
+				// terminal slot (mid-work text no longer reached chat on its own, #914)
+				// and no notice follows. An unreadable or non-"stop" transcript keeps
+				// the notice (fail safe).
 				const forceFailureNotice = bound.stallReplyConcluded !== true;
 				if (!forceFailureNotice)
 					this.#manager.log(
@@ -5694,6 +5696,7 @@ class OriginActor {
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: new GjcRuntimeError(`session_unavailable: ${message}`, { code: "session_unavailable", message }),
+					...(!forceFailureNotice && bound.lastAssistantText ? { recoveredText: bound.lastAssistantText } : {}),
 					forceFailureNotice,
 				});
 			} catch (error) {

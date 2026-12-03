@@ -163,14 +163,15 @@ test("successful intentional silence advances the context cursor", async () => {
 
 test("a delivered intermediate reply followed by runtime failure consumes the selected context and posts no failure notice", async () => {
 	// The user saw an answer; the context it was written from is read, and a
-	// "[turn failed]" after a visible reply would only be noise. (Under the
-	// former mid-work gate this text was suppressed as pre-tool and the test
-	// asserted the opposite; the gate is gone - 2026-09-18.)
+	// "[turn failed]" after a visible reply would only be noise. Mid-work text
+	// is visible only as the answer to a steered human message (#914).
 	const gatewayConfig = await config();
 	const database = await Store.open(gatewayConfig.dbPath);
+	const steered = Promise.withResolvers<void>();
 	const sessionPort = sessionPortFromScript({
 		bind: async (key, epoch) => ({ sessionId: `session-${key}-${epoch}` }),
 		respond: async (_session, _text, _preamble, _progress, options) => {
+			await steered.promise;
 			options?.onAssistantText?.("delivered intermediate reply");
 			throw new Error("runtime failed after visible reply");
 		},
@@ -181,16 +182,21 @@ test("a delivered intermediate reply followed by runtime failure consumes the se
 		);
 	});
 	send(client, "intermediate-trigger", "owner request");
-	await waitUntil(() => client.frames.some((frame) => frame.event === "chat.message"));
+	await waitUntil(() => sessionPort.sends.length === 1);
+	send(client, "intermediate-steer", "any update?");
+	await waitUntil(() => sessionPort.steers.length === 1);
+	steered.resolve();
+	const spoken = () => client.frames.filter((frame) => frame.event === "chat.message" && !frame.payload.reaction);
+	await waitUntil(() => spoken().length > 0);
 	await waitUntil(() => database.inbox.contextUnread(ORIGIN_KEY).length === 0);
-	const messages = client.frames.filter((frame) => frame.event === "chat.message");
+	const messages = spoken();
 	expect(messages.map((frame) => frame.payload.text)).toEqual(["delivered intermediate reply"]);
 	client.close();
 });
 
 test("a chatty turn past the mid-work part budget still delivers its final answer and settles", async () => {
-	// The per-turn part budget caps mid-work speech; it must never eat the
-	// terminal slot. With the interim gate gone a 12-message turn is ordinary.
+	// Twelve unsteered progress notes are work narration: none reaches chat
+	// (#914), and the final answer still claims the terminal slot.
 	const gatewayConfig = await config();
 	const database = await Store.open(gatewayConfig.dbPath);
 	const sessionPort = sessionPortFromScript({
@@ -207,7 +213,7 @@ test("a chatty turn past the mid-work part budget still delivers its final answe
 	);
 	await waitUntil(() => database.inbox.pendingCount(ORIGIN_KEY) === 0);
 	const texts = client.frames.filter((frame) => frame.event === "chat.message").map((frame) => frame.payload.text);
-	expect(texts.filter((text) => text.startsWith("progress note"))).toHaveLength(10);
+	expect(texts.filter((text) => text.startsWith("progress note"))).toEqual([]);
 	expect(texts.filter((text) => text === "the final answer")).toHaveLength(1);
 	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)?.terminal_delivery_id).not.toBeNull();
 	client.close();
@@ -216,10 +222,13 @@ test("a chatty turn past the mid-work part budget still delivers its final answe
 test("#247: every done trigger names the delivery that closed it or why none did", async () => {
 	const gatewayConfig = await config();
 	const database = await Store.open(gatewayConfig.dbPath);
+	const steered = Promise.withResolvers<void>();
 	const sessionPort = sessionPortFromScript({
 		bind: async (key, epoch) => ({ sessionId: `session-${key}-${epoch}` }),
 		respond: async (_session, text, _preamble, _progress, options) => {
 			if (text.includes("interim then silent")) {
+				// Visible mid-work only as the answer to a steered human message (#914).
+				await steered.promise;
 				options?.onAssistantText?.("visible interim answer");
 				return "[SILENT]";
 			}
@@ -229,10 +238,15 @@ test("#247: every done trigger names the delivery that closed it or why none did
 		},
 	});
 	const { client } = await start(gatewayConfig, database, sessionPort);
-	const settle = async (id: string, text: string) => {
+	const settle = async (id: string, text: string, steer?: string) => {
 		const turn = sessionPort.sends.length;
 		send(client, id, text);
 		await waitUntil(() => sessionPort.sends.length > turn);
+		if (steer) {
+			send(client, `${id}-steer`, steer);
+			await waitUntil(() => sessionPort.steers.length === 1);
+			steered.resolve();
+		}
 		const opRef = sessionPort.sends[turn]?.opRef ?? "";
 		await waitUntil(() => database.inbox.turnRow(opRef)?.turn_state === "done");
 		return database.inbox.turnRow(opRef)?.terminal_delivery_id ?? null;
@@ -240,7 +254,7 @@ test("#247: every done trigger names the delivery that closed it or why none did
 	const deliveryIdOf = (body: string) =>
 		client.frames.find((frame) => frame.event === "chat.message" && frame.payload.text === body)?.payload.deliveryId;
 
-	const interim = await settle("interim-silent", "interim then silent");
+	const interim = await settle("interim-silent", "interim then silent", "any update?");
 	expect(JSON.parse(interim ?? "null")).toEqual({ 0: deliveryIdOf("visible interim answer") });
 	const reaction = await settle("react-only", "react only");
 	expect(JSON.parse(reaction ?? "null")).toEqual({ 0: deliveryIdOf("👍") });
