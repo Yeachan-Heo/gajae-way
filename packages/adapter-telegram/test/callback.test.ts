@@ -2,21 +2,15 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatMessagePayload } from "@gajae-gateway/protocol";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import {
 	describeTelegramCallback,
 	type GatewayClientLike,
 	TelegramAdapter,
-	TelegramApiError,
 	TelegramBotApi,
 	type TelegramCallbackQuery,
 } from "../src/main";
-import { telegramMessageOrigin } from "../src/origin";
 import { TelegramAdapterState } from "../src/state";
-
-const groupChat = { id: -100123, type: "supergroup", title: "war room" } as const;
-const dmOrigin = telegramMessageOrigin({ chat: { id: 22, type: "private" }, from: { id: 44 } });
 
 test("asks Telegram for callback_query updates while keeping plain messages and reactions", async () => {
 	const bodies: Array<Record<string, unknown>> = [];
@@ -33,10 +27,7 @@ test("asks Telegram for callback_query updates while keeping plain messages and 
 });
 
 test("describes a callback_query on a bot message", () => {
-	const callback = describeTelegramCallback(
-		callbackUpdate(555, "approve:light"),
-		"900",
-	);
+	const callback = describeTelegramCallback(callbackUpdate(555, "approve:light"), "900");
 	expect(callback).toEqual({
 		origin: { platform: "telegram", kind: "dm", conversationId: "22", peerId: "44" },
 		targetMessageId: "22:555",
@@ -151,7 +142,7 @@ test("answerCallbackQuery is sent even when the gateway request fails", async ()
 	}
 });
 
-test("answerCallbackQuery is sent even when the bot API fails", async () => {
+test("answerCallbackQuery failure does not block polling", async () => {
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
@@ -163,7 +154,6 @@ test("answerCallbackQuery is sent even when the bot API fails", async () => {
 			{ save: async () => Promise.reject(new Error("callback never carries an attachment")) },
 		);
 		const answered: Array<{ callbackQueryId: string }> = [];
-		let apiError: Error | undefined;
 		const bot = {
 			answerCallbackQuery: async (callbackQueryId: string) => {
 				answered.push({ callbackQueryId });
@@ -171,19 +161,15 @@ test("answerCallbackQuery is sent even when the bot API fails", async () => {
 			},
 		};
 		const requests: Array<{ verb: string; params: unknown }> = [];
-		try {
-			await adapter.handleUpdate(
-				mockGateway(requests),
-				{
-					update_id: 5,
-					callback_query: callbackUpdate(555, "approve:light"),
-				} as any,
-				bot as any,
-			);
-		} catch (error) {
-			apiError = error as Error;
-		}
-		expect(apiError?.message).toBe("network error");
+		const accepted = await adapter.handleUpdate(
+			mockGateway(requests),
+			{
+				update_id: 5,
+				callback_query: callbackUpdate(555, "approve:light"),
+			} as any,
+			bot as any,
+		);
+		expect(accepted).toBe(true);
 		expect(answered.length).toBe(1);
 		expect(requests.length).toBe(1);
 	} finally {
@@ -256,6 +242,36 @@ test("duplicate callback_query update_id is not redelivered", async () => {
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
+});
+
+test("callback in a forum topic preserves the topic origin", async () => {
+	const callback = describeTelegramCallback(
+		{
+			id: "callback_1",
+			from: { id: 44, username: "caller" },
+			chat_instance: "-9999999999999",
+			message: {
+				message_id: 555,
+				date: Math.floor(Date.now() / 1000),
+				chat: { id: -100123, type: "supergroup" },
+				is_topic_message: true,
+				message_thread_id: 789,
+			},
+			data: "approve:light",
+		},
+		"900",
+	);
+	expect(callback).toEqual({
+		origin: {
+			platform: "telegram",
+			kind: "topic",
+			conversationId: "-100123.789",
+			parentId: "-100123",
+		},
+		targetMessageId: "-100123:555",
+		data: "approve:light",
+		engagement: { mentioned: false, group: true, authorId: "44", authorName: "caller" },
+	});
 });
 
 function callbackUpdate(messageId: number, data: string): TelegramCallbackQuery {

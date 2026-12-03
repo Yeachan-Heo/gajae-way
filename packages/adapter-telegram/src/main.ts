@@ -108,13 +108,20 @@ export interface TelegramMessageReactionUpdated {
  */
 export interface TelegramCallbackQuery {
 	readonly id: string;
-	readonly from: { readonly id: number | string; readonly username?: string; readonly first_name?: string; readonly is_bot?: boolean };
+	readonly from: {
+		readonly id: number | string;
+		readonly username?: string;
+		readonly first_name?: string;
+		readonly is_bot?: boolean;
+	};
 	readonly chat_instance: string;
 	/** Callback query fires on any message with inline keyboard buttons. */
 	readonly message?: {
 		readonly message_id: number;
 		readonly date: number;
 		readonly chat: TelegramMessageOriginShape["chat"];
+		readonly is_topic_message?: boolean;
+		readonly message_thread_id?: number;
 	};
 	/** Inline mode callbacks have only inline_message_id, which we cannot answer. */
 	readonly inline_message_id?: string;
@@ -840,7 +847,10 @@ export class TelegramAdapter {
 		// Answer it immediately (even if rejected/offline) so the client stops spinning.
 		const callback = describeTelegramCallback(update.callback_query, this.botUserId);
 		if (callback) {
-			const chatId = callback.origin.kind === "dm" ? callback.origin.conversationId : callback.origin.parentId ?? callback.origin.conversationId;
+			const chatId =
+				callback.origin.kind === "dm"
+					? callback.origin.conversationId
+					: (callback.origin.parentId ?? callback.origin.conversationId);
 			if (this.config.chats?.[chatId]?.engagement === "open") {
 				try {
 					await gateway.request("engagement.callback", callback);
@@ -850,8 +860,14 @@ export class TelegramAdapter {
 				}
 			}
 			// Always answer the callback to stop the client spinning, even if rejected.
+			// Treat acknowledgement as best-effort: if it fails, don't block polling.
 			if (bot) {
-				await bot.answerCallbackQuery(update.callback_query!.id);
+				try {
+					await bot.answerCallbackQuery(update.callback_query.id);
+				} catch (error) {
+					// Log but don't re-throw; acknowledgement failure must not stall the adapter.
+					console.error("Failed to acknowledge callback_query:", error);
+				}
 			}
 			return this.state.acceptUpdate(update.update_id);
 		}
@@ -1050,7 +1066,12 @@ export function describeTelegramCallback(
 	if (!update?.data || !update.message) return undefined;
 	const actorId = String(update.from?.id ?? "");
 	if (!actorId || actorId === botUserId) return undefined;
-	const origin = telegramMessageOrigin({ chat: update.message.chat, from: update.from });
+	const origin = telegramMessageOrigin({
+		chat: update.message.chat,
+		from: update.from,
+		is_topic_message: update.message.is_topic_message,
+		message_thread_id: update.message.message_thread_id,
+	});
 	const authorName = update.from?.username ?? update.from?.first_name;
 	return {
 		origin,

@@ -2549,6 +2549,59 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "engagement.callback": {
+			// Inbound callback: user pressed an inline button on a message.
+			// Engagement metadata, NEVER a turn. It is recorded in the conversation-context
+			// ledger so the next engaged turn reads it as part of the unread diff.
+			const params = request.params as
+				| {
+						origin?: unknown;
+						targetMessageId?: unknown;
+						data?: unknown;
+						engagement?: { authorId?: unknown; authorName?: unknown };
+				  }
+				| undefined;
+			let origin: ReturnType<typeof validateOriginRef>;
+			try {
+				origin = validateOriginRef(params?.origin as typeof LOOPBACK_ORIGIN);
+			} catch {
+				throw new ProtocolError("invalid_params", "engagement.callback requires a valid origin");
+			}
+			if (!isChatPlatform(origin.platform))
+				throw new ProtocolError("invalid_params", `engagement.callback requires a ${describeChatPlatforms()} origin`);
+			if (typeof params?.targetMessageId !== "string" || !isPlatformMessageId(params.targetMessageId.trim()))
+				throw new ProtocolError(
+					"invalid_params",
+					"engagement.callback requires targetMessageId to be a platform message id ([A-Za-z0-9._:-], 1-64 chars)",
+				);
+			if (typeof params?.data !== "string" || !params.data.trim())
+				throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			if (typeof params.engagement?.authorId !== "string" || !params.engagement.authorId)
+				throw new ProtocolError("invalid_params", "engagement.callback requires engagement.authorId");
+			// The button's data is untrusted text that ends up in the turn's context block:
+			// bound it and strip control characters so it cannot forge extra lines.
+			const data = clipByCodePoints(stripControlCharacters(params.data).trim(), 256);
+			if (!data) throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			const targetMessageId = params.targetMessageId.trim();
+			const authorId = params.engagement.authorId;
+			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			options.database.transaction((tx) =>
+				options.database.inbox.contextRecord(tx, {
+					messageId: `callback/${targetMessageId}/${authorId}/${new Date().toISOString()}/${crypto.randomUUID().slice(0, 8)}`,
+					originKey: originKey(origin),
+					authorId,
+					...(actor ? { authorName: actor } : {}),
+					body: `[callback] pressed button on message ${targetMessageId}: ${data}`,
+				}),
+			);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { recorded: true, engaged: false },
+			});
+			return;
+		}
 		case "engagement.panel_response": {
 			// Inbound panel response: user answered an interactive panel question.
 			// Validates authorization, resolves the pending gjc coordinator question,
