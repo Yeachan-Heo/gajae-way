@@ -3296,7 +3296,12 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 	 * original result, but reads as raw `failed`/`receiptState: "missing"` until the
 	 * test releases the late receipt.
 	 */
-	async function failedTurn(options: { attempts: number; batchSize?: number; errorCode?: string }) {
+	async function failedTurn(options: {
+		attempts: number;
+		batchSize?: number;
+		errorCode?: string;
+		receiptState?: "missing" | "unknown";
+	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-827-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
@@ -3346,7 +3351,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 						operationRef: opRef,
 						status: {
 							status: "failed",
-							receiptState: "missing",
+							receiptState: options.receiptState ?? "missing",
 							...(options.errorCode === undefined ? {} : { error: { code: options.errorCode } }),
 						},
 						summaryCompleted: true,
@@ -3400,6 +3405,27 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 			expect(stage(db, eventId)).toBe("failed");
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
 			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	// #910 production shape: the runtime accepted the turn, a provider error ended
+	// it `failed` with `agent_error`, and it left no reportable content. gjc never
+	// turns such a record into `terminal_ok`, so the retry must author afresh.
+	for (const receiptState of ["missing", "unknown"] as const) {
+		test(`#910: normal retry re-authors a coded agent failure with ${receiptState} receipt`, async () => {
+			const { db, eventIds, pointer, propagator, prompts, advance } = await failedTurn({
+				attempts: 1,
+				errorCode: "agent_error",
+				receiptState,
+			});
+			const eventId = eventIds[0] as string;
+			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
+			await propagator.reconcile();
+			expect(prompts()).toBe(1);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).not.toBe(pointer);
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+			// The fake answers "[]", so the fresh turn fails on protocol, not on readback.
+			expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_result_unreadable");
 		});
 	}
 
