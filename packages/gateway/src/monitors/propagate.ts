@@ -15,6 +15,7 @@ import {
 import {
 	envelopeErrorCode,
 	GjcCliError,
+	isAttemptEndedCode,
 	projectOpState,
 	requiresOperatorHold,
 	type StatusReport,
@@ -915,12 +916,11 @@ export class MonitorPropagator {
 		}
 		const state = report.status?.status;
 		const projected = projectOpState(report.status);
-		// A raw `failed` report with a missing/unknown receipt is not a proven failure:
-		// canonically it projects to `terminal_missing_receipt`/`terminal_uncertain`, the
-		// operator-hold states. It keeps the saved operation identity until a
-		// correlated receipt or definitive no-send evidence resolves it (#827).
-		if (state === "failed" && !isUnaccountedTerminal(report.status) && !turn.sizeRolled)
-			return { kind: "terminal", raw };
+		// A `failed` report settles the turn unless it can still become `terminal_ok`
+		// (a deadline kill or a code-less failure without a receipt): that one keeps
+		// the saved operation identity until a correlated receipt or definitive
+		// no-send evidence resolves it (#827, #910).
+		if (isResolvedFailure(report.status) && !turn.sizeRolled) return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
 		// A terminal transition that did not complete the turn (refusal, max_tokens,
 		// cancellation, missing/unknown receipt) has no result to recover: keep the
@@ -1045,11 +1045,10 @@ export class MonitorPropagator {
 				continue;
 			}
 			const state = report.status?.status;
-			// Only a resolved end retires the pointer. A raw `failed` report whose receipt
-			// is still missing/unknown is unresolved: keep it for a late correlated
-			// receipt instead of forgetting an identity that may still become readable
-			// (#827).
-			if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+			// Only a resolved end retires the pointer. A `failed` report that may still
+			// become `terminal_ok` is unresolved: keep it for a late correlated receipt
+			// instead of forgetting an identity that may still become readable (#827).
+			if (isResolvedFailure(report.status)) {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
@@ -1477,7 +1476,7 @@ export class MonitorPropagator {
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
-									if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+									if (isResolvedFailure(report.status)) {
 										// A proven failure or an ended attempt permits fresh authoring
 									} else {
 										// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
@@ -1544,7 +1543,7 @@ export class MonitorPropagator {
 								heldUnresolvedStatus =
 									state === "terminal_ok"
 										? !completedAuthoringTurn(report.status)
-										: state === "failed" && isUnaccountedTerminal(report.status);
+										: state === "failed" && !isResolvedFailure(report.status);
 								if (state === "accepted" || state === "in_flight") {
 									// Old turn still running: hold this dispatch, keep the pointer.
 									throw new AuthoringResultUnavailableError("output_pending");
@@ -1554,7 +1553,7 @@ export class MonitorPropagator {
 									// For safety, hold instead of attempting cross-session harvest.
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
-								if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+								if (isResolvedFailure(report.status)) {
 									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
@@ -2130,12 +2129,12 @@ export class MonitorPropagator {
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
 			if (state === "failed") {
-				// A raw `failed` report whose receipt is missing/unknown is not proof the
+				// A `failed` report that may still become `terminal_ok` is not proof the
 				// turn failed. Hold the saved operation instead of resending a prompt that
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (isUnaccountedTerminal(report.status)) {
+				if (!isResolvedFailure(report.status)) {
 					const authority = this.#database.bindings.brokerAuthority();
 					const neverAdmitted =
 						authority !== null &&
@@ -2943,6 +2942,24 @@ function completedAuthoringTurn(status: StatusReport["status"]): boolean {
  */
 function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
 	return requiresOperatorHold(projectOpState(status));
+}
+
+/**
+ * A `failed` report that settles the authoring turn. With a correlated receipt it
+ * is a proven failure. Without one (gjc records `missing`/`unknown` for a failed
+ * turn that left no reportable content) it still settles when its error code is
+ * anything but `prompt_deadline_exceeded`: gjc moves a `failed` record to
+ * `terminal_ok` only when a deadline kill is followed by a stopped `agent_end`,
+ * and a later receipt on any other failure leaves the status `failed`, which this
+ * predicate already resolves. Holding such a turn waits for nothing and loses the
+ * event once its attempts run out (#910). A deadline kill or a failure without a
+ * code keeps the #827 hold.
+ */
+function isResolvedFailure(status: StatusReport["status"]): boolean {
+	if (status.status !== "failed") return false;
+	if (!isUnaccountedTerminal(status)) return true;
+	const code = status.error?.code;
+	return code !== undefined && !isAttemptEndedCode(code);
 }
 
 /**
