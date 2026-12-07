@@ -19,9 +19,9 @@ import type {
 	WorkJobsResult,
 	WorkQueueAddParams,
 	WorkQueueAddResult,
+	WorkQueueLimitResult,
 	WorkQueueListResult,
 	WorkQueueRemoveResult,
-	WorkQueueLimitResult,
 	WorkRetireResult,
 	WorkRunResult,
 	WorkStartParams,
@@ -1074,7 +1074,8 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				if (command === "queue") {
-					const usage = 'usage: gajaeway work queue add <name> [--cwd DIR | --repo PATH|URL [--base REF]] [--model ID|--preset NAME] [--notify originKey] <task text>|list [--json]|remove <name>|limit [N]';
+					const usage =
+						"usage: gajaeway work queue add <name> [--cwd DIR | --repo PATH|URL [--base REF]] [--model ID|--preset NAME] [--notify originKey] <task text>|list [--json]|remove <name>|limit [N]";
 					const [action, ...rest] = args;
 					const callerSessionId = process.env.GJC_SESSION_ID?.trim();
 					const context = callerSessionId ? { callerSessionId } : {};
@@ -1113,16 +1114,29 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							else textParts.push(arg);
 						}
 						const text = textParts.join(" ").trim();
-						if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || !text ||
-							(base !== undefined && repo === undefined) || (cwd !== undefined && repo !== undefined)) throw new Error(usage);
-						addParams = { name, text, ...context,
-							...(cwd === undefined ? {} : { cwd }), ...(repo === undefined ? {} : { repo }),
-							...(base === undefined ? {} : { base }), ...(model === undefined ? {} : { model }),
-							...(notifyOriginKey === undefined ? {} : { notifyOriginKey }) };
+						if (
+							!name ||
+							!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ||
+							!text ||
+							(base !== undefined && repo === undefined) ||
+							(cwd !== undefined && repo !== undefined)
+						)
+							throw new Error(usage);
+						addParams = {
+							name,
+							text,
+							...context,
+							...(cwd === undefined ? {} : { cwd }),
+							...(repo === undefined ? {} : { repo }),
+							...(base === undefined ? {} : { base }),
+							...(model === undefined ? {} : { model }),
+							...(notifyOriginKey === undefined ? {} : { notifyOriginKey }),
+						};
 					} else if (action === "list") {
 						if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--json")) throw new Error(usage);
 					} else if (action === "remove") {
-						if (rest.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(rest[0] as string)) throw new Error(usage);
+						if (rest.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(rest[0] as string))
+							throw new Error(usage);
 					} else if (action === "limit") {
 						if (rest.length > 1) throw new Error(usage);
 						if (rest.length === 1) {
@@ -1134,24 +1148,37 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					try {
 						if (action === "add") {
 							const result = await client.request<WorkQueueAddResult>("work.queue.add", addParams);
-							console.log(result.queued ? `queued: ${addParams?.name} id=${result.id}` : `not queued: ${result.reason}`);
+							console.log(
+								result.queued ? `queued: ${addParams?.name} id=${result.id}` : `not queued: ${result.reason}`,
+							);
 							if (!result.queued) process.exitCode = 1;
 						} else if (action === "list") {
 							const result = await client.request<WorkQueueListResult>("work.queue.list", context);
 							if (rest[0] === "--json") console.log(JSON.stringify(result));
-							else for (const line of renderTable<WorkQueueListResult["entries"][number]>([
-								{ name: "name", value: (entry) => entry.name },
-								{ name: "state", value: (entry) => entry.state },
-								{ name: "createdAt", value: (entry) => entry.createdAt },
-								{ name: "laneAttemptName", value: (entry) => entry.laneAttemptName },
-								{ name: "lastError", value: (entry) => entry.lastError },
-							], result.entries.map((row, index) => ({ row, index })))) console.log(line);
+							else
+								for (const line of renderTable<WorkQueueListResult["entries"][number]>(
+									[
+										{ name: "name", value: (entry) => entry.name },
+										{ name: "state", value: (entry) => entry.state },
+										{ name: "createdAt", value: (entry) => entry.createdAt },
+										{ name: "laneAttemptName", value: (entry) => entry.laneAttemptName },
+										{ name: "lastError", value: (entry) => entry.lastError },
+									],
+									result.entries.map((row, index) => ({ row, index })),
+								))
+									console.log(line);
 						} else if (action === "remove") {
-							const result = await client.request<WorkQueueRemoveResult>("work.queue.remove", { name: rest[0], ...context });
+							const result = await client.request<WorkQueueRemoveResult>("work.queue.remove", {
+								name: rest[0],
+								...context,
+							});
 							console.log(result.removed ? `removed: ${rest[0]}` : `not removed: ${result.reason}`);
 							if (!result.removed) process.exitCode = 1;
 						} else {
-							const result = await client.request<WorkQueueLimitResult>("work.queue.limit", { ...context, ...(limit === undefined ? {} : { limit }) });
+							const result = await client.request<WorkQueueLimitResult>("work.queue.limit", {
+								...context,
+								...(limit === undefined ? {} : { limit }),
+							});
 							if ("current" in result) console.log(`limit: ${result.current}`);
 							else {
 								console.log(result.set ? `limit: ${result.limit}` : `limit not set: ${result.reason}`);

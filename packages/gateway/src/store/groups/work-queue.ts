@@ -44,7 +44,20 @@ export class WorkQueueGroup {
 			.prepare(
 				"INSERT INTO work_queue (id, conversation_origin_key, name, text, cwd, repo, base_ref, model, notify_origin_key, state, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
-			.run(tx, entry.id, entry.originKey, entry.name, entry.text, entry.cwd ?? null, entry.repo ?? null, entry.base ?? null, entry.model ?? null, entry.notify ?? null, entry.state, entry.createdAt);
+			.run(
+				tx,
+				entry.id,
+				entry.originKey,
+				entry.name,
+				entry.text,
+				entry.cwd ?? null,
+				entry.repo ?? null,
+				entry.base ?? null,
+				entry.model ?? null,
+				entry.notify ?? null,
+				entry.state,
+				entry.createdAt,
+			);
 	}
 
 	list(tx: WriteTx, originKey: string): WorkQueueRow[] {
@@ -55,19 +68,27 @@ export class WorkQueueGroup {
 
 	getQueued(originKey: string): WorkQueueRow[] {
 		return this.#db
-			.prepare("SELECT * FROM work_queue WHERE conversation_origin_key = ? AND state = 'queued' ORDER BY created_at, rowid")
+			.prepare(
+				"SELECT * FROM work_queue WHERE conversation_origin_key = ? AND state = 'queued' ORDER BY created_at, rowid",
+			)
 			.all(originKey) as WorkQueueRow[];
 	}
 
 	listQueuedOrigins(): string[] {
-		return (this.#db
-			.prepare("SELECT conversation_origin_key FROM work_queue WHERE state = 'queued' GROUP BY conversation_origin_key ORDER BY MIN(created_at), conversation_origin_key")
-			.all() as Array<{ conversation_origin_key: string }>).map((row) => row.conversation_origin_key);
+		return (
+			this.#db
+				.prepare(
+					"SELECT conversation_origin_key FROM work_queue WHERE state = 'queued' GROUP BY conversation_origin_key ORDER BY MIN(created_at), conversation_origin_key",
+				)
+				.all() as Array<{ conversation_origin_key: string }>
+		).map((row) => row.conversation_origin_key);
 	}
 
 	updateState(tx: WriteTx, id: string, state: "started" | "removed", laneAttempt?: string, error?: string): void {
 		this.#db
-			.prepare("UPDATE work_queue SET state = ?, lane_attempt_name = ?, last_error = ? WHERE id = ? AND state = 'queued'")
+			.prepare(
+				"UPDATE work_queue SET state = ?, lane_attempt_name = ?, last_error = ? WHERE id = ? AND state = 'queued'",
+			)
 			.run(tx, state, laneAttempt ?? null, error ?? null, id);
 	}
 
@@ -76,27 +97,40 @@ export class WorkQueueGroup {
 	}
 
 	getByName(tx: WriteTx, originKey: string, name: string): WorkQueueRow | undefined {
-		return (this.#db
-			.prepare("SELECT * FROM work_queue WHERE conversation_origin_key = ? AND name = ? AND state = 'queued'")
-			.getWithWrite(tx, originKey, name) as WorkQueueRow | null) ?? undefined;
+		return (
+			(this.#db
+				.prepare("SELECT * FROM work_queue WHERE conversation_origin_key = ? AND name = ? AND state = 'queued'")
+				.getWithWrite(tx, originKey, name) as WorkQueueRow | null) ?? undefined
+		);
 	}
 
 	removeByName(tx: WriteTx, originKey: string, name: string): boolean {
-		return this.#db
-			.prepare("UPDATE work_queue SET state = 'removed' WHERE conversation_origin_key = ? AND name = ? AND state = 'queued'")
-			.run(tx, originKey, name).changes === 1;
+		return (
+			this.#db
+				.prepare(
+					"UPDATE work_queue SET state = 'removed' WHERE conversation_origin_key = ? AND name = ? AND state = 'queued'",
+				)
+				.run(tx, originKey, name).changes === 1
+		);
 	}
 
 	setLimit(tx: WriteTx, originKey: string, limit: number): void {
-		if (!Number.isSafeInteger(limit) || limit < 1) throw new TypeError("work queue limit must be a positive safe integer");
+		if (!Number.isSafeInteger(limit) || limit < 1)
+			throw new TypeError("work queue limit must be a positive safe integer");
 		this.#db
-			.prepare('INSERT INTO work_queue_limit (conversation_origin_key, "limit") VALUES (?, ?) ON CONFLICT(conversation_origin_key) DO UPDATE SET "limit" = excluded."limit"')
+			.prepare(
+				'INSERT INTO work_queue_limit (conversation_origin_key, "limit") VALUES (?, ?) ON CONFLICT(conversation_origin_key) DO UPDATE SET "limit" = excluded."limit"',
+			)
 			.run(tx, originKey, limit);
 	}
 
 	getLimit(tx: WriteTx, originKey: string): number | null {
-		return (this.#db
-			.prepare('SELECT "limit" FROM work_queue_limit WHERE conversation_origin_key = ?')
-			.getWithWrite(tx, originKey) as { limit: number } | null)?.limit ?? null;
+		return (
+			(
+				this.#db
+					.prepare('SELECT "limit" FROM work_queue_limit WHERE conversation_origin_key = ?')
+					.getWithWrite(tx, originKey) as { limit: number } | null
+			)?.limit ?? null
+		);
 	}
 }

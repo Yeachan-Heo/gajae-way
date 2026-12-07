@@ -39,17 +39,18 @@ async function fixture(maxLanes = 20) {
 	for (const target of [origin, otherOrigin]) {
 		db.transaction((tx) => db.bindings.rotateEpoch(tx, originKey(target), JSON.stringify(target)));
 	}
-	const createManager = () => new WorkLaneManager({
-		database: db,
-		port,
-		lanes: new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes }),
-		gajaewayHome,
-		serviceDirectory,
-		ownerTarget: () => owner,
-		pollMs: 5,
-		brokerWait: { deadlineMs: 0 },
-		deliverFallback: () => {},
-	});
+	const createManager = () =>
+		new WorkLaneManager({
+			database: db,
+			port,
+			lanes: new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes }),
+			gajaewayHome,
+			serviceDirectory,
+			ownerTarget: () => owner,
+			pollMs: 5,
+			brokerWait: { deadlineMs: 0 },
+			deliverFallback: () => {},
+		});
 	let manager = createManager();
 	cleanups.push(async () => {
 		await manager.stop();
@@ -58,17 +59,28 @@ async function fixture(maxLanes = 20) {
 	});
 	const entries = (target = origin) => db.transaction((tx) => db.workQueue.list(tx, originKey(target)));
 	return {
-		get db() { return db; },
-		get manager() { return manager; },
+		get db() {
+			return db;
+		},
+		get manager() {
+			return manager;
+		},
 		port,
 		directory,
 		entries,
 		seed(name: string, target = origin) {
 			const id = crypto.randomUUID();
-			db.transaction((tx) => db.workQueue.add(tx, {
-				id, name, text: `task ${name}`, originKey: originKey(target), cwd: directory,
-				state: "queued", createdAt: new Date().toISOString(),
-			}));
+			db.transaction((tx) =>
+				db.workQueue.add(tx, {
+					id,
+					name,
+					text: `task ${name}`,
+					originKey: originKey(target),
+					cwd: directory,
+					state: "queued",
+					createdAt: new Date().toISOString(),
+				}),
+			);
 			return id;
 		},
 		limit(limit: number, target = origin) {
@@ -200,7 +212,9 @@ test("queue names are unique within a conversation but independent across conver
 	await f.start("active");
 	f.seed("same-name");
 	expect(() => f.seed("same-name")).toThrow();
-	expect(await f.manager.queueAdd({ name: "same-name", text: "duplicate", cwd: f.directory })).toMatchObject({ queued: false });
+	expect(await f.manager.queueAdd({ name: "same-name", text: "duplicate", cwd: f.directory })).toMatchObject({
+		queued: false,
+	});
 	expect(() => f.seed("same-name", otherOrigin)).not.toThrow();
 	expect(f.entries()).toHaveLength(1);
 	expect(f.entries(otherOrigin)).toHaveLength(1);

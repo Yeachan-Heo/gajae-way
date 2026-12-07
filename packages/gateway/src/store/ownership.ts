@@ -1,4 +1,13 @@
-export type OwnerGroup = "core" | "bindings" | "outbox" | "inbox" | "work" | "work-queue" | "monitors" | "memory" | "journal";
+export type OwnerGroup =
+	| "core"
+	| "bindings"
+	| "outbox"
+	| "inbox"
+	| "work"
+	| "work-queue"
+	| "monitors"
+	| "memory"
+	| "journal";
 
 export const TABLE_OWNER = {
 	meta: "core",

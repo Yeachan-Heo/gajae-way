@@ -4896,16 +4896,22 @@ test("socket work.queue supports limit reads, retained removals, and duplicate r
 	expect(await request("work.queue.add", { name: "waiting", text: "duplicate", cwd: directory })).toMatchObject({
 		result: { queued: false },
 	});
-	expect(await request("work.queue.list")).toMatchObject({ result: { entries: [{ name: "waiting", state: "queued" }] } });
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "queued" }] },
+	});
 	const otherSessionId = crypto.randomUUID();
-	f.database.transaction((tx) => f.database.bindings.recordOwnedBinding(tx, {
-		authority: f.database.bindings.brokerAuthority()!,
-		sessionId: otherSessionId,
-		originKey: "discord/channel/other-conversation",
-		epoch: 0,
-		repo: directory,
-	}));
-	expect(await request("work.queue.list", { callerSessionId: otherSessionId })).toMatchObject({ result: { entries: [] } });
+	f.database.transaction((tx) =>
+		f.database.bindings.recordOwnedBinding(tx, {
+			authority: f.database.bindings.brokerAuthority()!,
+			sessionId: otherSessionId,
+			originKey: "discord/channel/other-conversation",
+			epoch: 0,
+			repo: directory,
+		}),
+	);
+	expect(await request("work.queue.list", { callerSessionId: otherSessionId })).toMatchObject({
+		result: { entries: [] },
+	});
 	expect(await request("work.queue.remove", { name: "waiting", callerSessionId: otherSessionId })).toMatchObject({
 		result: { removed: false },
 	});
@@ -4914,7 +4920,9 @@ test("socket work.queue supports limit reads, retained removals, and duplicate r
 	});
 	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
 	expect(await request("work.queue.remove", { name: "waiting" })).toMatchObject({ result: { removed: true } });
-	expect(await request("work.queue.list")).toMatchObject({ result: { entries: [{ name: "waiting", state: "removed" }] } });
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "removed" }] },
+	});
 	f.client.close();
 });
 

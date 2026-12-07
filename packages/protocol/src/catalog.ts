@@ -824,9 +824,7 @@ export interface WorkQueueRemoveParams {
 	readonly callerSessionId?: string;
 }
 
-export type WorkQueueRemoveResult =
-	| { readonly removed: true }
-	| { readonly removed: false; readonly reason: string };
+export type WorkQueueRemoveResult = { readonly removed: true } | { readonly removed: false; readonly reason: string };
 
 export interface WorkQueueLimitParams {
 	readonly limit?: number;
