@@ -1937,6 +1937,35 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.queue.add": {
+			const result = await runtime.work.queueAdd(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.list": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const result = await runtime.work.queueList(key);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.remove": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { name?: unknown } | undefined;
+			if (typeof params?.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(params.name))
+				throw new ProtocolError("invalid_params", "work.queue.remove requires name matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}");
+			const result = await runtime.work.queueRemove(key, params.name);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.limit": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { limit?: unknown } | undefined;
+			if (params?.limit !== undefined && (typeof params.limit !== "number" || !Number.isSafeInteger(params.limit) || params.limit < 1))
+				throw new ProtocolError("invalid_params", "work.queue.limit requires a positive integer limit");
+			const result = await runtime.work.queueSetLimit(key, params?.limit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });

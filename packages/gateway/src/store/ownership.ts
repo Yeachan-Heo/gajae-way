@@ -1,4 +1,4 @@
-export type OwnerGroup = "core" | "bindings" | "outbox" | "inbox" | "work" | "monitors" | "memory" | "journal";
+export type OwnerGroup = "core" | "bindings" | "outbox" | "inbox" | "work" | "work-queue" | "monitors" | "memory" | "journal";
 
 export const TABLE_OWNER = {
 	meta: "core",
@@ -23,6 +23,8 @@ export const TABLE_OWNER = {
 	lane_jobs: "work",
 	work_attempt_runtime: "work",
 	lane_reports: "work",
+	work_queue: "work-queue",
+	work_queue_limit: "work-queue",
 	monitors: "monitors",
 	monitor_events: "monitors",
 	authored_outputs: "monitors",
@@ -41,6 +43,7 @@ export const OWNER_FILE: Readonly<Record<OwnerGroup, string>> = {
 	outbox: "store/groups/outbox.ts",
 	inbox: "store/groups/inbox.ts",
 	work: "store/groups/work.ts",
+	"work-queue": "store/groups/work-queue.ts",
 	monitors: "store/groups/monitors.ts",
 	memory: "store/groups/memory.ts",
 	journal: "store/groups/journal.ts",

@@ -787,6 +787,57 @@ export type WorkStartResult =
 			readonly reason: string;
 	  };
 
+export interface WorkQueueAddParams {
+	readonly name: string;
+	readonly text: string;
+	readonly cwd?: string;
+	readonly repo?: string;
+	readonly base?: string;
+	readonly model?: WorkRunParams["model"];
+	readonly notifyOriginKey?: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueAddResult =
+	| { readonly queued: true; readonly id: string }
+	| { readonly queued: false; readonly reason: string };
+
+export interface WorkQueueListParams {
+	readonly callerSessionId?: string;
+}
+
+export interface WorkQueueListItem {
+	readonly id: string;
+	readonly name: string;
+	readonly state: "queued" | "started" | "removed";
+	readonly createdAt: string;
+	readonly laneAttemptName?: string;
+	readonly lastError?: string;
+}
+
+export interface WorkQueueListResult {
+	readonly entries: readonly WorkQueueListItem[];
+}
+
+export interface WorkQueueRemoveParams {
+	readonly name: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueRemoveResult =
+	| { readonly removed: true }
+	| { readonly removed: false; readonly reason: string };
+
+export interface WorkQueueLimitParams {
+	readonly limit?: number;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueLimitResult =
+	| { readonly current: number }
+	| { readonly set: true; readonly limit: number }
+	| { readonly set: false; readonly reason: string };
+
 /** Public structural projection; protocol must not depend on subsession. */
 export interface PromptStatusBody {
 	readonly status: "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
@@ -1431,6 +1482,10 @@ export interface VerbCatalogV01 {
 	"work.run": { params: WorkRunParams; result: WorkRunResult };
 
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
+	"work.queue.add": { params: WorkQueueAddParams; result: WorkQueueAddResult };
+	"work.queue.list": { params: WorkQueueListParams; result: WorkQueueListResult };
+	"work.queue.remove": { params: WorkQueueRemoveParams; result: WorkQueueRemoveResult };
+	"work.queue.limit": { params: WorkQueueLimitParams; result: WorkQueueLimitResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
@@ -1484,6 +1539,10 @@ export const VERBS_V01 = [
 	"ops.deliveries",
 	"work.run",
 	"work.start",
+	"work.queue.add",
+	"work.queue.list",
+	"work.queue.remove",
+	"work.queue.limit",
 	"work.status",
 	"work.steer",
 	"work.jobs",
