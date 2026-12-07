@@ -63,6 +63,8 @@ SQLite records one active private broker authority and immutable gateway-created
 | `lane_jobs` | `work` | `store/groups/work.ts` |
 | `work_attempt_runtime` | `work` | `store/groups/work.ts` |
 | `lane_reports` | `work` | `store/groups/work.ts` |
+| `work_queue` | `work-queue` | `store/groups/work-queue.ts` |
+| `work_queue_limit` | `work-queue` | `store/groups/work-queue.ts` |
 | `monitors` | `monitors` | `store/groups/monitors.ts` |
 | `monitor_events` | `monitors` | `store/groups/monitors.ts` |
 | `authored_outputs` | `monitors` | `store/groups/monitors.ts` |
@@ -72,7 +74,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 43 (the broker operation journal admits the idle-fenced `session.close_if_idle` kind) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 44 (schema 44 adds the per-conversation `work_queue` and `work_queue_limit` tables; schema 43 let the broker operation journal admit the idle-fenced `session.close_if_idle` kind) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
 
 ### Transaction boundary
 
