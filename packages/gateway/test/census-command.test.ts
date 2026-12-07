@@ -137,6 +137,7 @@ test("census handles pre-v36 database without work_journal table", async () => {
 	try {
 		// Remove v36 migration to simulate pre-v36 database
 		raw.exec("DROP TABLE work_journal");
+		raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 		raw.exec("DELETE FROM schema_migrations WHERE version >= 36");
 		raw.close();
 		// Census should still work and report null/0 for journal metrics

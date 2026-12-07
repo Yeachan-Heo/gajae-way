@@ -313,6 +313,28 @@ export function validateSpec(spec: MonitorSpec): void {
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
 	}
 	if (spec.publication !== undefined && spec.publication !== null) {
+		// Reject ambiguous configs where both publication and channelTarget are specified and they conflict.
+		// If only one is specified, that's fine (the other is derived/inferred).
+		// If both are specified and consistent, that's also fine (both point to the same destination).
+		if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
+			// Both are specified. Check if they're consistent.
+			if (
+				spec.publication.kind === "target" &&
+				spec.publication.target &&
+				JSON.stringify(spec.publication.target.origin) !== JSON.stringify(spec.channelTarget.origin)
+			) {
+				// publication targets a different origin than channelTarget
+				throw new Error(
+					"monitor publication.target and channelTarget must specify the same destination; use publication and remove channelTarget",
+				);
+			}
+			if (spec.publication.kind === "none" || spec.publication.kind === "owner") {
+				// publication is not a target, but channelTarget is specified
+				throw new Error(
+					`monitor publication kind '${spec.publication.kind}' conflicts with specified channelTarget; use publication and remove channelTarget`,
+				);
+			}
+		}
 		if (typeof spec.publication !== "object" || Array.isArray(spec.publication))
 			throw new Error("monitor publication must be an object");
 		if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
