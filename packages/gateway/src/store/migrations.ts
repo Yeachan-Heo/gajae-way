@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 43;
+export const LATEST_SCHEMA_VERSION = 44;
 
 export interface MigrationHost {
 	readonly database: {
@@ -20,6 +20,21 @@ export interface MigrationHost {
 	readonly instanceId: string;
 	withTransaction(operation: () => void): void;
 	assertNotQuarantined(kind: string, id: string): void;
+}
+
+export function inferMonitorPublication(channelTargetJson: string | null): string {
+	// Infer publication from legacy channelTarget for backward compatibility.
+	// - channelTarget present -> { kind: "target", target: channelTarget }
+	// - channelTarget null/absent -> { kind: "owner" }
+	if (channelTargetJson) {
+		try {
+			const target = JSON.parse(channelTargetJson) as unknown;
+			return JSON.stringify({ kind: "target", target });
+		} catch {
+			return JSON.stringify({ kind: "owner" });
+		}
+	}
+	return JSON.stringify({ kind: "owner" });
 }
 
 export function runMigrations(host: MigrationHost): void {
@@ -961,6 +976,19 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(43, new Date().toISOString());
+		});
+	}
+	if (current < 44) {
+		host.withTransaction(() => {
+			// Add explicit publication choice for monitor external delivery.
+			// publication_json defaults to null; monitors are read with inferred
+			// publication from channelTarget during compatibility phase:
+			// channelTarget present -> { kind: "target", target: channelTarget }
+			// channelTarget null/absent -> { kind: "owner" }
+			host.database.execute("ALTER TABLE monitors ADD COLUMN publication_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+				.run(44, new Date().toISOString());
 		});
 	}
 }

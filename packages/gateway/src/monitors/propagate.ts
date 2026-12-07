@@ -5,6 +5,7 @@ import {
 	isSilentOutput,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
+	type MonitorPublication,
 	type MonitorRecord,
 	monitorSessionOrigin,
 	type OriginRef,
@@ -290,6 +291,30 @@ export interface MonitorSessionSafetyState {
 	pendingRoll: SessionRollReason | undefined;
 	/** Reason of the last roll actually performed. */
 	lastRoll: SessionRollReason | undefined;
+}
+
+/**
+ * Determine the effective external publication target based on the monitor's publication mode.
+ * Returns undefined if publication should not happen (kind: "none").
+ */
+function resolvePublicationTarget(
+	publication: MonitorPublication | undefined,
+	ownerTarget: { readonly origin: OriginRef } | undefined,
+): { readonly origin: OriginRef } | undefined {
+	if (!publication) {
+		// Backward compatibility: if no publication is set, infer from presence of owner target.
+		// This path only happens for very old monitors created before migration 44.
+		return ownerTarget;
+	}
+
+	switch (publication.kind) {
+		case "none":
+			return undefined;
+		case "owner":
+			return ownerTarget;
+		case "target":
+			return publication.target;
+	}
 }
 
 export class MonitorPropagator {
@@ -1830,12 +1855,13 @@ export class MonitorPropagator {
 						});
 					}
 				dispatchPhase = "delivery";
-				// A monitor without its own channel target reports to the configured owner
-				// target when one exists: a personal agent's maintenance and event notes go
-				// to the owner by default rather than vanishing into the logs. With no
-				// target at all the event settles terminally as `authored_no_delivery`
-				// instead of pretending a delivery is still pending (issue #29 defect 3).
-				const target = monitor.channelTarget ?? this.#ownerTarget;
+				// Resolve the external publication target based on the monitor's publication mode.
+				// publication: "none" -> no external delivery (but internal reportTo still fires)
+				// publication: "owner" -> deliver to the configured owner target when one exists
+				// publication: "target" -> deliver to the explicitly named channel target
+				// Legacy monitors without publication migrate deterministically:
+				// channelTarget present -> { kind: "target" }, channelTarget null -> { kind: "owner" }
+				const target = resolvePublicationTarget(monitor.publication, this.#ownerTarget);
 				if (!target) {
 					let noDeliveryRecorded = false;
 					for (const row of fenced) {

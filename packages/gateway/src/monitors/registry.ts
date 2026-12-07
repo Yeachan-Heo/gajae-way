@@ -63,6 +63,7 @@ export class MonitorRegistry {
 			procedureFiles,
 			createdAt: new Date().toISOString(),
 		};
+		const publicationJson = record.publication ? JSON.stringify(record.publication) : null;
 		this.#database.transaction((tx) => {
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -78,6 +79,7 @@ export class MonitorRegistry {
 				serviceTier: record.serviceTier ?? null,
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
 			});
 			if (record.reportTo)
 				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
@@ -143,6 +145,7 @@ export class MonitorRegistry {
 			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			const publicationJson = updated.publication ? JSON.stringify(updated.publication) : null;
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -156,6 +159,7 @@ export class MonitorRegistry {
 				serviceTier: updated.serviceTier ?? null,
 				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
 			});
 			if (!persisted) return undefined;
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
@@ -235,8 +239,26 @@ export class MonitorRegistry {
 	}
 }
 
+function inferPublicationFromChannelTarget(channelTargetJson: string | null): unknown {
+	// Infer publication from legacy channelTarget for backward compatibility.
+	// - channelTarget present -> { kind: "target", target: channelTarget }
+	// - channelTarget null/absent -> { kind: "owner" }
+	if (channelTargetJson) {
+		try {
+			const target = JSON.parse(channelTargetJson);
+			return { kind: "target", target };
+		} catch {
+			return { kind: "owner" };
+		}
+	}
+	return { kind: "owner" };
+}
+
 function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
+	const publication = row.publication_json
+		? JSON.parse(row.publication_json)
+		: inferPublicationFromChannelTarget(row.channel_target_json);
 	const record: MonitorRecord = {
 		monitorId: row.monitor_id,
 		name: row.name,
@@ -253,6 +275,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
+		publication: publication as unknown as MonitorRecord["publication"],
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
@@ -294,6 +317,25 @@ export function validateSpec(spec: MonitorSpec): void {
 		validateOriginRef(spec.reportTo);
 		if (!isChatPlatform(spec.reportTo.platform) && spec.reportTo.platform !== "loopback")
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
+	}
+	if (spec.publication !== undefined) {
+		if (!spec.publication || typeof spec.publication !== "object" || !Array.isArray(spec.publication))
+			if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
+		switch (spec.publication.kind) {
+			case "none":
+				// No additional validation needed
+				break;
+			case "owner":
+				// No additional validation needed
+				break;
+			case "target":
+				if (!spec.publication.target) throw new Error("monitor publication kind 'target' requires a target field");
+				validateOriginRef(spec.publication.target.origin);
+				if (spec.publication.target.mentionUserIds) validateMentionUserIds(spec.publication.target);
+				break;
+			default:
+				throw new Error(`monitor publication has unknown kind: ${(spec.publication as { kind?: unknown }).kind}`);
+		}
 	}
 	if (spec.model !== undefined) {
 		const valid =
