@@ -21,6 +21,10 @@ function monitor(overrides: Partial<MonitorRecord> = {}): MonitorRecord {
 		enabled: true,
 		channelTarget: { origin: { platform: "discord", kind: "channel", conversationId: "999" } },
 		reportTo: { platform: "discord", kind: "channel", conversationId: "111" },
+		publication: {
+			kind: "target",
+			target: { origin: { platform: "discord", kind: "channel", conversationId: "999" } },
+		},
 		...overrides,
 	} as MonitorRecord;
 }
@@ -121,7 +125,7 @@ describe("monitors list rendering", () => {
 		const lines = renderList(MONITOR_COLUMNS, rows, parseListOptions([], MONITOR_COLUMNS), monitorEnvelope(rows));
 		expect(lines).toHaveLength(3);
 		expect(lines[0]).toBe(
-			"ID        NAME           SCHEDULE     TIMEZONE    NEXT_FIRE                                EVENTS      TARGET               REPORT_TO            CONTEXT_ROLL_TOKENS  ENABLED",
+			"ID        NAME           SCHEDULE     TIMEZONE    NEXT_FIRE                                EVENTS      PUBLICATION          TARGET               REPORT_TO            CONTEXT_ROLL_TOKENS  ENABLED",
 		);
 		expect(lines[1]).toContain("mon-1234");
 		expect(lines[1]).toContain("0 3 * * *");
@@ -168,7 +172,7 @@ describe("monitors list rendering", () => {
 
 	test("empty list renders a header plus an explicit (none) marker", () => {
 		expect(renderList(MONITOR_COLUMNS, [], parseListOptions([], MONITOR_COLUMNS), monitorEnvelope([]))).toEqual([
-			"ID  NAME  SCHEDULE  TIMEZONE  NEXT_FIRE  EVENTS  TARGET  REPORT_TO  CONTEXT_ROLL_TOKENS  ENABLED",
+			"ID  NAME  SCHEDULE  TIMEZONE  NEXT_FIRE  EVENTS  PUBLICATION  TARGET  REPORT_TO  CONTEXT_ROLL_TOKENS  ENABLED",
 			"(none)",
 		]);
 	});
