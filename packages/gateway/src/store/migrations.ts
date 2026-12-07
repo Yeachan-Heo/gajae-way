@@ -981,11 +981,27 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 	if (current < 44) {
 		host.withTransaction(() => {
 			// Add explicit publication choice for monitor external delivery.
-			// publication_json defaults to null; monitors are read with inferred
-			// publication from channelTarget during compatibility phase:
-			// channelTarget present -> { kind: "target", target: channelTarget }
-			// channelTarget null/absent -> { kind: "owner" }
-			host.database.execute("ALTER TABLE monitors ADD COLUMN publication_json TEXT");
+			// Deterministically convert every existing monitor:
+			// - channelTarget present -> { kind: "target", target: channelTarget }
+			// - channelTarget null/absent -> { kind: "owner" }
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("publication_json")) {
+				host.database.execute("ALTER TABLE monitors ADD COLUMN publication_json TEXT");
+				// Populate publication for all existing monitors based on their channelTarget.
+				host.database.execute(`
+					UPDATE monitors
+					SET publication_json = CASE
+						WHEN channel_target_json IS NOT NULL
+							THEN json_object('kind', 'target', 'target', json(channel_target_json))
+						ELSE json_object('kind', 'owner')
+					END
+				`);
+			}
 			host.database
 				.statement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
 				.run(44, new Date().toISOString());

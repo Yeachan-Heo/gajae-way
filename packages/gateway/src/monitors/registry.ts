@@ -33,6 +33,7 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"reportTo",
 	"enabled",
 	"procedureFiles",
+	"publication",
 ]);
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
@@ -52,6 +53,10 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
+		// Derive explicit publication for new monitors: explicit publication > inferred from channelTarget > default to owner.
+		const publication: unknown =
+			spec.publication ??
+			(spec.channelTarget ? { kind: "target" as const, target: spec.channelTarget } : { kind: "owner" as const });
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -61,6 +66,7 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			instruction,
 			procedureFiles,
+			publication: publication as MonitorRecord["publication"],
 			createdAt: new Date().toISOString(),
 		};
 		const publicationJson = record.publication ? JSON.stringify(record.publication) : null;
@@ -239,26 +245,14 @@ export class MonitorRegistry {
 	}
 }
 
-function inferPublicationFromChannelTarget(channelTargetJson: string | null): unknown {
-	// Infer publication from legacy channelTarget for backward compatibility.
-	// - channelTarget present -> { kind: "target", target: channelTarget }
-	// - channelTarget null/absent -> { kind: "owner" }
-	if (channelTargetJson) {
-		try {
-			const target = JSON.parse(channelTargetJson);
-			return { kind: "target", target };
-		} catch {
-			return { kind: "owner" };
-		}
-	}
-	return { kind: "owner" };
-}
-
 function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
+	// Derive explicit publication: stored publication > inferred from channelTarget > default to owner
 	const publication = row.publication_json
 		? JSON.parse(row.publication_json)
-		: inferPublicationFromChannelTarget(row.channel_target_json);
+		: row.channel_target_json
+			? { kind: "target" as const, target: JSON.parse(row.channel_target_json) }
+			: { kind: "owner" as const };
 	const record: MonitorRecord = {
 		monitorId: row.monitor_id,
 		name: row.name,
@@ -318,15 +312,20 @@ export function validateSpec(spec: MonitorSpec): void {
 		if (!isChatPlatform(spec.reportTo.platform) && spec.reportTo.platform !== "loopback")
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
 	}
-	if (spec.publication !== undefined) {
-		if (!spec.publication || typeof spec.publication !== "object" || !Array.isArray(spec.publication))
-			if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
+	if (spec.publication !== undefined && spec.publication !== null) {
+		if (typeof spec.publication !== "object" || Array.isArray(spec.publication))
+			throw new Error("monitor publication must be an object");
+		if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
 		switch (spec.publication.kind) {
 			case "none":
-				// No additional validation needed
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'none' must not have a target field");
 				break;
 			case "owner":
-				// No additional validation needed
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'owner' must not have a target field");
 				break;
 			case "target":
 				if (!spec.publication.target) throw new Error("monitor publication kind 'target' requires a target field");

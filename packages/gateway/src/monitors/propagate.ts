@@ -1942,7 +1942,10 @@ export class MonitorPropagator {
 					// Typed mentions (issue #180) are added here, in code: the author is
 					// never asked to remember who to ping, and the recipient list never
 					// has to be recovered from the event type or the instruction prose.
-					const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+					// Mentions come from the selected publication target, not from legacy channelTarget.
+					const mentionUserIds =
+						monitor.publication?.kind === "target" ? (monitor.publication.target.mentionUserIds ?? []) : [];
+					const mentions = mentionUserIds.map((id) => `<@${id}>`).join(" ");
 					const payload: ChatMessagePayload = {
 						turnId: batchId,
 						origin,
