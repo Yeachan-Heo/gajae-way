@@ -21,6 +21,9 @@ import {
 	resetFailedTurn,
 	retryInboundTurn,
 	STALLED_TURN_TERMINAL_TIMEOUT_MS,
+	TERMINAL_TEXT_LATE_DEADLINE_MS,
+	TERMINAL_TEXT_LOST,
+	TERMINAL_TEXT_PENDING,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../src/orchestrator/persona-session";
 import { formatFailureNotice } from "../src/orchestrator/rebind";
@@ -44,6 +47,7 @@ import {
 } from "../src/orchestrator/tail-runner";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
+import { terminalDeliveryIds } from "../src/store/groups/inbox";
 import { attachTestBrokerOwnership, ScriptedSessionPort, scriptedRelay, steerRefused } from "./session-port.fake";
 
 let home = "";
@@ -147,6 +151,7 @@ async function harness(
 		setTimeout?: (work: () => void, delayMs: number) => unknown;
 		clearTimeout?: (timer: unknown) => void;
 		now?: () => number;
+		onBindHold?: ConstructorParameters<typeof PersonaSessionManager>[0]["onBindHold"];
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-persona-session-"));
@@ -2832,6 +2837,7 @@ async function wedgedHarness(port: WedgedSessionPort) {
 	const terminal: string[] = [];
 	const recorded: string[] = [];
 	const failures: string[] = [];
+	const holds: string[] = [];
 	await harness(
 		port,
 		{
@@ -2839,18 +2845,31 @@ async function wedgedHarness(port: WedgedSessionPort) {
 			failure: (message) => failures.push(message),
 		},
 		(line) => logs.push(line),
-		{ now: () => Date.now() + clock.offsetMs },
+		{
+			now: () => Date.now() + clock.offsetMs,
+			onBindHold: ({ reason, trigger }) => {
+				holds.push(`${reason}:${trigger.message_id}`);
+			},
+		},
 	);
 	enqueue("m-1", "question");
 	await manager?.notifyInbound(KEY);
 	await eventually(() => port.sends.length === 1, "turn did not start");
 	const first = port.sends[0]!;
 	expect(database?.inbox.turnRow(first.opRef)?.turn_state).toBe("accepted");
-	return { clock, logs, terminal, recorded, failures, first };
+	return { clock, logs, terminal, recorded, failures, holds, first };
 }
 
 const MINUTE = 60_000;
 const OLD_IDLE_REGISTRY_AGE_MS = 10 * MINUTE;
+
+/** The durable late-result watch of a settled turn, if any. */
+function lateWatch(opRef: string) {
+	const raw = database!.core.metaGet(`terminal-text-late:${KEY}#${opRef}`);
+	return raw === undefined
+		? undefined
+		: (JSON.parse(raw) as { since: number; probes: number; nextProbeAt: number; noticed: boolean });
+}
 
 for (const lostAck of [false, true])
 	test(`a stall retains unknown operation tracking (lostAck=${lostAck})`, async () => {
@@ -3090,14 +3109,14 @@ test("case B: terminal_ok with pending output uses a late exact output inside th
 
 test("case B with only [SILENT] in the transcript never substitutes it for the missing receipt", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
-	const { clock, logs, terminal, failures, first } = await caseB(port);
+	const { clock, logs, terminal, failures, holds, first } = await caseB(port);
 	port.appendAssistant(first.sessionId, "[SILENT]");
 	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
 	await manager!.tick(KEY);
 	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
-	expect(terminal).toHaveLength(1);
-	expect(terminal[0]).toContain("[turn completed]");
-	expect(terminal[0]).not.toContain("[SILENT]");
+	// Settled without an answer: the transcript's [SILENT] is not taken for one.
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
 	expect(failures).toEqual([]);
 	expect(logs.some((line) => line.startsWith("accepted_turn_closed"))).toBe(false);
 	expect(port.closes).toHaveLength(0);
@@ -3105,7 +3124,7 @@ test("case B with only [SILENT] in the transcript never substitutes it for the m
 
 test("an unrelated confirmed delivery cannot settle a terminal operation with pending output", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
-	const { clock, logs, terminal, recorded, failures, first } = await caseB(port);
+	const { clock, logs, terminal, recorded, failures, holds, first } = await caseB(port);
 	port.appendAssistant(first.sessionId, "already posted");
 	database!.transaction((tx) => {
 		database!.outbox.create(tx, {
@@ -3119,22 +3138,25 @@ test("an unrelated confirmed delivery cannot settle a terminal operation with pe
 	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
 	await manager!.tick(KEY);
 	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
-	expect(terminal).toHaveLength(1);
-	expect(terminal[0]).toContain("[turn completed]");
-	expect(terminal[0]).not.toContain("already posted");
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
 	expect(recorded).toEqual([]);
 	expect(failures).toEqual([]);
 	expect(logs.some((line) => line.startsWith("accepted_turn_closed"))).toBe(false);
 });
 
-test("case B with no transcript settles with one notice after the recovery window", async () => {
+test("case B with no transcript settles with a pending notice after the recovery window and keeps the answer slot free", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
-	const { clock, logs, terminal, failures, first } = await caseB(port);
+	const { clock, logs, terminal, failures, holds, first } = await caseB(port);
 	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
 	await manager!.tick(KEY);
 	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
-	expect(terminal).toHaveLength(1);
-	expect(terminal[0]).toContain("[turn completed]");
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+	// No terminal part is claimed: the late answer still owns the trigger's slot.
+	expect(terminalDeliveryIds(database!.inbox.turnRow(first.opRef)?.terminal_delivery_id ?? null)).toEqual([]);
+	expect(lateWatch(first.opRef)).toMatchObject({ probes: 0, noticed: true });
+	expect(logs.some((line) => line.startsWith("terminal_text_late_watch") && line.includes(first.opRef))).toBe(true);
 	expect(failures).toEqual([]);
 	expect(logs.some((line) => line.startsWith("accepted_turn_closed"))).toBe(false);
 	expect(port.closes).toHaveLength(0);
@@ -3143,17 +3165,18 @@ test("case B with no transcript settles with one notice after the recovery windo
 
 test("terminal text recovery is bounded by attempts and rechecks, then stops", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
-	const { terminal, first } = await caseB(port);
+	const { terminal, holds, first } = await caseB(port);
 	const reads = () => port.workerOutputReads.filter((read) => read.opRef === first.opRef).length;
-	for (let attempt = 0; attempt < 12 && terminal.length === 0; attempt++) await manager!.tick(KEY);
-	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
-	expect(terminal).toHaveLength(1);
-	expect(terminal[0]).toContain("[turn completed]");
+	const settled = () => database!.inbox.turnRow(first.opRef)?.turn_state === "done";
+	for (let attempt = 0; attempt < 12 && !settled(); attempt++) await manager!.tick(KEY);
+	expect(settled()).toBe(true);
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
 	const settledReads = reads();
 	expect(settledReads).toBeLessThanOrEqual(12);
 	await manager!.tick(KEY);
 	expect(reads()).toBe(settledReads);
-	expect(terminal).toHaveLength(1);
+	expect(holds).toHaveLength(1);
 });
 
 test("terminal text recovery window survives a gateway restart instead of restarting", async () => {
@@ -3231,10 +3254,212 @@ test("terminal text recovery window survives a gateway restart instead of restar
 	clock.offsetMs = MINUTE + 1_000;
 	await manager.tick(KEY);
 	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "window did not expire");
-	expect(terminal).toHaveLength(1);
-	expect(terminal[0]).toContain("[turn completed]");
+	// Settled without an answer; the pending result moves to the late watch.
+	expect(terminal).toEqual([]);
 	expect(failures).toEqual([]);
 	expect(database.core.metaGet(missKey)).toBeUndefined();
+	expect(lateWatch(first.opRef)).toMatchObject({ since: Number(firstMissAt), probes: 0 });
+});
+
+/** A case B turn settled past the recovery window with its result still pending. */
+async function settledPendingTurn(port: WedgedSessionPort) {
+	const fixture = await caseB(port);
+	fixture.clock.offsetMs = 2 * MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(fixture.first.opRef)?.turn_state).toBe("done");
+	expect(fixture.holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+	expect(fixture.terminal).toEqual([]);
+	return fixture;
+}
+
+test("a result saved after the recovery window is posted once by the late probe, on its backoff", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, failures, first } = await settledPendingTurn(port);
+	const reads = () => port.statusReads.filter((read) => read.opRef === first.opRef).length;
+	const settledReads = reads();
+	// The first late probe waits for its backoff: an immediate sweep reads nothing.
+	await manager!.recover();
+	expect(reads()).toBe(settledReads);
+
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late answer");
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(terminal).toEqual(["late answer"]);
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(logs.some((line) => line.startsWith("terminal_text_late_delivered") && line.includes(first.opRef))).toBe(true);
+
+	// Later sweeps neither read nor post again.
+	const deliveredReads = reads();
+	clock.offsetMs += 10 * MINUTE;
+	await manager!.recover();
+	await manager!.recover();
+	expect(reads()).toBe(deliveredReads);
+	expect(terminal).toEqual(["late answer"]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+	expect(failures).toEqual([]);
+	expect(port.sends).toHaveLength(1);
+});
+
+test("a late answer replayed after a crash and restart reuses the trigger's terminal slot and posts once", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, first } = await settledPendingTurn(port);
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late answer");
+	clock.offsetMs += 2 * MINUTE;
+
+	// Stands in for the server lifecycle: the terminal part claims the trigger's
+	// slot and writes one ledger row under an id derived from the trigger.
+	const identities: string[] = [];
+	const lateManager = (crashAfterDelivery: boolean) =>
+		new PersonaSessionManager({
+			database: database!,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			submissionRetryDelayMs: 1,
+			log: (line) => logs.push(line),
+			now: () => Date.now() + clock.offsetMs,
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onTerminal: ({ turn, text }) => {
+					identities.push(`${turn.opRef}|${turn.triggerMessageId}`);
+					const deliveryId = `terminal:${turn.triggerMessageId}:0`;
+					database!.transaction((tx) => {
+						if (database!.inbox.claimTerminal(tx, turn.opRef, 0, deliveryId) !== deliveryId) return;
+						database!.outbox.create(tx, {
+							deliveryId,
+							turnId: turn.opRef,
+							originKey: KEY,
+							payloadJson: JSON.stringify({ origin: ORIGIN, role: "assistant", text, final: true }),
+						});
+					});
+					if (crashAfterDelivery) throw new Error("crashed before the watch was cleared");
+				},
+			}),
+		});
+	await manager!.stop();
+	manager = lateManager(true);
+	await manager.recover();
+	expect(logs.some((line) => line.startsWith("terminal_text_late_probe_failed"))).toBe(true);
+	expect(lateWatch(first.opRef)).toBeDefined();
+
+	await manager.stop();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = lateManager(false);
+	await manager.recover();
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	// The replay carried the same turn identity, so its delivery collided with the first one.
+	expect(identities).toEqual([`${first.opRef}|m-1`, `${first.opRef}|m-1`]);
+	const answers = database!.outbox
+		.list({})
+		.filter((row) => row.originKey === KEY && JSON.parse(row.payloadJson).text === "late answer");
+	expect(answers.map((row) => row.deliveryId)).toEqual(["terminal:m-1:0"]);
+});
+
+test("a result that never arrives ends the late watch at the deadline with one final notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
+	const reads = () => port.statusReads.filter((read) => read.opRef === first.opRef).length;
+	const settledReads = reads();
+	for (let minute = 3; minute <= TERMINAL_TEXT_LATE_DEADLINE_MS / MINUTE + 1; minute++) {
+		clock.offsetMs = minute * MINUTE;
+		await manager!.recover();
+	}
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	// Backed off: a handful of probes across the whole deadline, not one per sweep.
+	const probes = reads() - settledReads;
+	expect(probes).toBeGreaterThanOrEqual(3);
+	expect(probes).toBeLessThanOrEqual(8);
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("terminal_text_late_expired") && line.includes(first.opRef) && line.includes("reason=deadline"),
+		),
+	).toBe(true);
+
+	// The watch is gone: a result saved afterwards is no longer posted.
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "too late");
+	clock.offsetMs += 10 * MINUTE;
+	await manager!.recover();
+	expect(terminal).toEqual([]);
+	expect(reads() - settledReads).toBe(probes);
+});
+
+test("a result the runtime proves lost ends the late watch early with the final notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, holds, first } = await settledPendingTurn(port);
+	port.pending.delete(first.opRef);
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(lateWatch(first.opRef)).toBeUndefined();
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	expect(
+		logs.some((line) => line.startsWith("terminal_text_late_expired") && line.includes("reason=result_lost")),
+	).toBe(true);
+});
+
+test("a definitively lost result settles with the unrecoverable notice and starts no late watch", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable", definitiveLoss: true });
+	const { clock, terminal, holds, first } = await wedgedHarness(port);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(() => database!.core.metaGet(`terminal_text_miss:${first.opRef}`) !== undefined, "no first miss");
+	clock.offsetMs = 2 * MINUTE;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "lost result did not settle");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("was not recoverable");
+	expect(holds).toEqual([]);
+	expect(lateWatch(first.opRef)).toBeUndefined();
+});
+
+test("a pending notice the hook refused is re-sent by the late probe before the answer", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	let refuse = true;
+	const holds: string[] = [];
+	const terminal: string[] = [];
+	const clock = { offsetMs: 0 };
+	await harness(port, { terminal: (text) => terminal.push(text) }, undefined, {
+		now: () => Date.now() + clock.offsetMs,
+		onBindHold: ({ reason }) => {
+			if (refuse) throw new Error("adapter offline");
+			holds.push(reason);
+		},
+	});
+	enqueue("m-1", "question");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "turn did not start");
+	const first = port.sends[0]!;
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(() => database!.core.metaGet(`terminal_text_miss:${first.opRef}`) !== undefined, "no first miss");
+	clock.offsetMs = 2 * MINUTE;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "turn did not settle");
+	expect(lateWatch(first.opRef)).toMatchObject({ noticed: false });
+
+	refuse = false;
+	await manager!.recover();
+	expect(holds).toEqual([TERMINAL_TEXT_PENDING]);
+	expect(lateWatch(first.opRef)).toMatchObject({ noticed: true });
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late answer");
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(holds).toEqual([TERMINAL_TEXT_PENDING]);
+	expect(terminal).toEqual(["late answer"]);
 });
 
 test("a live session that is busy (not idle) past the bound is never released", async () => {
@@ -4307,16 +4532,16 @@ test("an unanswerable liveness probe is not wedge evidence: the turn stays held"
 
 test("a throwing liveness probe on a terminal_ok turn with pending output still posts one notice", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
-	const { clock, logs, failures, terminal, first } = await caseB(port);
+	const { clock, logs, failures, terminal, holds, first } = await caseB(port);
 	port.appendAssistant(first.sessionId, "the real answer");
 	port.livenessFails = true;
 	clock.offsetMs = 3 * OLD_IDLE_REGISTRY_AGE_MS;
 	await manager!.tick(KEY);
 	expect(logs.some((line) => line.startsWith("wedged_turn_released"))).toBe(false);
 	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
-	expect(terminal).toHaveLength(1);
-	expect(terminal[0]).toContain("[turn completed]");
-	expect(terminal[0]).not.toContain("the real answer");
+	// A transcript row is not the op's receipt: nothing is posted as its answer.
+	expect(terminal).toEqual([]);
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
 	// A completed operation is not relabelled as a failed one by the recovery notice.
 	expect(failures).toEqual([]);
 });
