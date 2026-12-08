@@ -1106,15 +1106,27 @@ export class WorkLaneManager {
 			else if (!context.checksRetry && context.wakeReportId === undefined) parent = linked.parent;
 			context = { ...context, parent, authorizationOwner: owner };
 		} else if (job && mode === "start" && job.attempts.length > 0) {
-			// Issue #924 Ask (2): Preserve the original parent when restarting a lane
-			const firstAttempt = job.attempts[0];
-			if (firstAttempt) {
-				const firstAttemptRuntime = this.#db.work.workAttemptGet(firstAttempt.opRef);
-				if (firstAttemptRuntime?.parent && context.parent) {
-					// Pin the parent to the original attempt
-					context = { ...context, parent: firstAttemptRuntime.parent };
+			// Issue #924 Ask (2): Report each attempt to the origin that started it
+			const open = job.attempts.find((attempt) => attempt.endedAt === undefined);
+			if (open && context.parent) {
+				// Attempt is open. Check if the new caller is from a different conversation.
+				const openRuntime = this.#db.work.workAttemptGet(open.opRef);
+				if (openRuntime?.parent?.kind === "persona" && context.parent.kind === "persona") {
+					if (openRuntime.parent.originKey !== (context.parent as any).originKey) {
+						// Different conversation tried to restart an open attempt
+						throw new ProtocolError(
+							"invalid_params",
+							"cannot restart open attempt from a different conversation; wait for the attempt to end or use work.start successorOf",
+							{
+								reasonCode: "attempt_open_different_origin",
+								jobId,
+								opRef: open.opRef,
+							},
+						);
+					}
 				}
 			}
+			// Otherwise use context.parent (either same conversation restart or new attempt after first ended)
 		}
 		// A supplied repository identifies a repo-backed lane; otherwise an explicit
 		// cwd must match the durable worktree path. Omitting both resumes by lane name.
@@ -2407,25 +2419,17 @@ export class WorkLaneManager {
 			if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 				decision = "wake_unaccepted";
 			} else if (runtime.output.knownSilence !== null && runtime.parent === null) {
-				// Issue #924 Ask (1): [SILENT] lane without parent is suppressed
+				// Issue #924 Ask (1): [SILENT] lane without parent is suppressed (internal lane-report); with parent, it reports
 				decision = "suppressed";
 			} else if (runtime.parent === null) {
 				decision = "no_target";
 			} else {
 				decision = "report";
 				if (runtime.parent.kind === "persona") {
-					let fallbackPayload = buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId);
-					// Issue #924: For silent output, create a placeholder fallbackPayload
-					if (!fallbackPayload) {
-						fallbackPayload = {
-							turnId: runtime.opRef,
-							origin: runtime.parent.origin,
-							role: "assistant",
-							text: "[lane ended]" ,
-							final: true,
-							deliveryId: runtime.deliveryId,
-						};
-					}
+					// Issue #924 Ask (1): Silent lanes report internally without fallbackPayload
+					const fallbackPayload = runtime.output.knownSilence !== null
+						? null
+						: buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId);
 					const holdReason = this.#options.personaHold?.(runtime.parent.originKey);
 					admission = {
 						kind: "persona",
@@ -2436,7 +2440,7 @@ export class WorkLaneManager {
 							body: text,
 							receivedAt: at,
 						},
-						fallbackPayload,
+						...(fallbackPayload ? { fallbackPayload } : {}),
 						...(holdReason ? { holdReason } : {}),
 					};
 				} else {

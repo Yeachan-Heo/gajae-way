@@ -1167,7 +1167,7 @@ for (const type of [12, undefined] as const) {
 }
 
 // Issue #924 Ask (1): Lane ending with [SILENT] should reach parent as a report, not suppressed
-test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to its parent", async () => {
+test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to its parent (not chat message)", async () => {
 	const origin: OriginRef = {
 		platform: "discord",
 		kind: "thread",
@@ -1185,12 +1185,12 @@ test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to it
 	// Lane ends with [SILENT]
 	await settleLane(f, work.opRef, "[SILENT]");
 	const runtime = f.database.work.workAttemptGet(work.opRef)!;
-	// Ask (1) requirement: decision should be "reported" not "suppressed"
-	// This ensures the silent-end notice reaches the parent
+	// Ask (1) requirement: decision should be "reported" (not "suppressed")
+	// This ensures the silent-end notice reaches the parent as internal lane-report
 	expect(runtime.decision).toBe("reported");
 	expect(runtime.output.disposition).toBe("silent");
 	expect(runtime.output.knownSilence).not.toBe(null);
-	// Verify the report reaches the parent
+	// Verify the report reaches the parent as internal lane-report (not chat)
 	const reportRow = await eventually(
 		() => f.database.inbox.turnRows(persona.opRef),
 		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
@@ -1204,60 +1204,151 @@ test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to it
 			turn_state: "done",
 		}),
 	]);
+	// Verify no chat.message was posted (silent reports don't have fallbackPayload)
+	expect(chatMessages(f)).toHaveLength(0);
 	f.client.close();
 });
 
-// Issue #924 Ask (2): Report parent pinned to original origin, not last caller
-test("#924 Ask (2): lane restart from same conversation preserves original parent", async () => {
+// Issue #924 Ask (1): Parentless [SILENT] lane is suppressed
+test("#924 Ask (1): lane ending with [SILENT] without parent is suppressed (internal only)", async () => {
 	const origin: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "orphan-channel",
+	};
+	const f = await fixture({
+		ownerTarget: false, // No ownerTarget, so report will have no parent
+	});
+	// Start a lane with no parent (no persona caller)
+	const lane = await startLane(f, "orphan-silent-lane");
+	expect(lane.error).toBeUndefined();
+	const work = lane.result;
+	// Lane ends with [SILENT]
+	await settleLane(f, work.opRef, "[SILENT]");
+	const runtime = f.database.work.workAttemptGet(work.opRef)!;
+	// Ask (1) requirement: parentless [SILENT] lane is suppressed
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.output.disposition).toBe("silent");
+	expect(runtime.output.knownSilence).not.toBe(null);
+	// Verify no report was posted
+	const reportRows = f.database.inbox.turnRows(runtime.reportId);
+	expect(reportRows).toHaveLength(0);
+	f.client.close();
+});
+
+// Issue #924 Ask (2): Refuse restart from different conversation while attempt is open
+test("#924 Ask (2): refuse work.start from different conversation while attempt is open", async () => {
+	const thread1Origin: OriginRef = {
 		platform: "discord",
 		kind: "thread",
 		conversationId: "thread-1",
 		parentId: "channel-1",
 	};
+	const thread2Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-2",
+		parentId: "channel-1",
+	};
 	const f = await fixture({
-		ownerTarget: origin,
+		ownerTarget: thread1Origin,
 		channels: { "channel-1": { engagement: "open", audience: "all" } },
 	});
-	// First persona starts the lane
-	const persona = await startPersonaTurn(f, origin, "lane-starter");
-	const firstLane = await startLane(f, "parent-pinned-lane", persona.sessionId);
+	// First persona (thread-1) starts the lane
+	const thread1Persona = await startPersonaTurn(f, thread1Origin, "lane-starter");
+	const firstLane = await startLane(f, "ask2-test-lane", thread1Persona.sessionId);
 	expect(firstLane.error).toBeUndefined();
 	const firstOpRef = firstLane.result.opRef;
 	let runtime = f.database.work.workAttemptGet(firstOpRef)!;
-	const originalParent = runtime.parent;
-	expect(originalParent?.kind).toBe("persona");
-	if (originalParent?.kind !== "persona") throw new Error("parent must be persona");
-	expect(originalParent.originKey).toBe(originKey(origin));
+	expect(runtime.parent?.kind).toBe("persona");
+	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
+	expect(runtime.parent.originKey).toBe(originKey(thread1Origin));
+	// Attempt is still open
+	const laneKey = `work-ask2-test-lane`;
+	const openAttempt = f.database.work.workAttemptOpenByLane(laneKey);
+	expect(openAttempt).toBeDefined();
+	// Different conversation (thread-2) tries to restart - should be refused
+	const thread2Persona = await startPersonaTurn(f, thread2Origin, "thread2-requester");
+	const secondLane = await startLane(f, "ask2-test-lane", thread2Persona.sessionId);
+	// Ask (2) requirement: should be refused with attempt_open_different_origin error
+	expect(secondLane.error).toBeDefined();
+	expect(secondLane.error?.code).toBe("invalid_params");
+	expect((secondLane.error as any)?.detail?.reasonCode).toBe("attempt_open_different_origin");
+	f.client.close();
+});
+
+// Issue #924 Ask (2): After attempt ends, restart from different conversation reports to new caller
+test("#924 Ask (2): after attempt ends, restart from different conversation reports to that conversation", async () => {
+	const thread3Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-3",
+		parentId: "channel-3",
+	};
+	const thread4Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-4",
+		parentId: "channel-3",
+	};
+	const f = await fixture({
+		ownerTarget: thread3Origin,
+		channels: { "channel-3": { engagement: "open", audience: "all" } },
+	});
+	// First persona (thread-3) starts and settles the lane
+	const thread3Persona = await startPersonaTurn(f, thread3Origin, "lane-starter-2");
+	const firstLane = await startLane(f, "ask2-test-lane-2", thread3Persona.sessionId);
+	expect(firstLane.error).toBeUndefined();
+	const firstOpRef = firstLane.result.opRef;
+	let runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	expect(runtime.parent?.kind).toBe("persona");
+	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
+	const firstParentOriginKey = runtime.parent.originKey;
+	expect(firstParentOriginKey).toBe(originKey(thread3Origin));
 	// First attempt settles
 	await settleLane(f, firstOpRef, "first result");
 	runtime = f.database.work.workAttemptGet(firstOpRef)!;
-	const firstReportId = runtime.reportId;
 	expect(runtime.decision).toBe("reported");
-	// Same persona restarts the lane (simulating owner re-asking for work)
-	const secondLane = await startLane(f, "parent-pinned-lane", persona.sessionId);
+	// Verify first attempt's report went to thread-3 origin
+	const firstReportRows = await eventually(
+		() => f.database.inbox.turnRows(thread3Persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"first lane report",
+	);
+	expect(firstReportRows.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
+		expect.objectContaining({
+			source: "lane_report",
+			origin_key: originKey(thread3Origin),
+		}),
+	]);
+	// Different conversation (thread-4) restarts the lane after first attempt ended
+	const thread4Persona = await startPersonaTurn(f, thread4Origin, "thread4-requester-2");
+	const secondLane = await startLane(f, "ask2-test-lane-2", thread4Persona.sessionId);
 	expect(secondLane.error).toBeUndefined();
 	const secondOpRef = secondLane.result.opRef;
 	runtime = f.database.work.workAttemptGet(secondOpRef)!;
-	// Ask (2) requirement: parent should still be the original origin
+	// Ask (2) requirement: second attempt should report to thread-4 origin (new caller)
 	expect(runtime.parent?.kind).toBe("persona");
 	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
-	expect(runtime.parent.originKey).toBe(originKey(origin));
-	// Settle the restarted lane
-	await settleLane(f, secondOpRef, "restarted result");
+	expect(runtime.parent.originKey).toBe(originKey(thread4Origin));
+	// Settle the second attempt
+	await settleLane(f, secondOpRef, "second result");
 	runtime = f.database.work.workAttemptGet(secondOpRef)!;
-	// Verify report goes to the same parent (not to a different caller)
-	const reportRows = await eventually(
-		() => f.database.inbox.turnRows(persona.opRef),
+	// Verify second attempt's report went to thread-4 origin (not thread-3 origin)
+	const secondReportRows = await eventually(
+		() => f.database.inbox.turnRows(thread4Persona.opRef),
 		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
-		"restarted lane report to original parent",
+		"second lane report to thread4",
 	);
-	const reportRow = reportRows.filter((row) => row.message_id === runtime.reportId);
-	expect(reportRow).toMatchObject([
+	expect(secondReportRows.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
 		expect.objectContaining({
 			source: "lane_report",
-			origin_key: originKey(origin),
+			origin_key: originKey(thread4Origin),
 		}),
 	]);
+	// Verify thread-3 persona DID NOT receive the second attempt's report
+	const thread3Reports = f.database.inbox.turnRows(thread3Persona.opRef);
+	const secondReportInThread3 = thread3Reports.find((row) => row.message_id === runtime.reportId);
+	expect(secondReportInThread3).toBeUndefined();
 	f.client.close();
 });

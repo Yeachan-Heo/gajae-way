@@ -231,7 +231,7 @@ export interface WorkAttemptAdmissionPersona {
 		readonly body: string;
 		readonly receivedAt: string;
 	};
-	readonly fallbackPayload: ChatMessagePayload;
+	readonly fallbackPayload?: ChatMessagePayload;
 	readonly holdReason?: string;
 }
 
@@ -957,15 +957,20 @@ export class WorkGroup {
 							admission.row.messageId === draft.reportId &&
 								admission.row.originKey === draft.parent.originKey &&
 								originKey(draft.parent.origin) === draft.parent.originKey &&
-								Buffer.byteLength(admission.row.body, "utf8") <= 2048 &&
-								admission.fallbackPayload.turnId === opRef &&
-								admission.fallbackPayload.deliveryId === draft.deliveryId &&
-								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
+								Buffer.byteLength(admission.row.body, "utf8") <= 2048,
 						);
-					const refused =
-						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
-					decision = refused ? "fallback" : "reported";
-					if (refused) fallbackPayload = admission.fallbackPayload;
+						// For silent ends, fallbackPayload is optional (not sent to chat)
+						if (admission.fallbackPayload) {
+							workAssert(
+								admission.fallbackPayload.turnId === opRef &&
+									admission.fallbackPayload.deliveryId === draft.deliveryId &&
+									originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
+							);
+						}
+						const refused =
+							Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
+						decision = refused ? "fallback" : "reported";
+						if (refused && admission.fallbackPayload) fallbackPayload = admission.fallbackPayload;
 				} else {
 					workAssert(draft.parent.kind === "lane");
 					const report = admission.report;
