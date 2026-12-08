@@ -1106,16 +1106,13 @@ export class WorkLaneManager {
 			else if (!context.checksRetry && context.wakeReportId === undefined) parent = linked.parent;
 			context = { ...context, parent, authorizationOwner: owner };
 		} else if (job && mode === "start" && job.attempts.length > 0) {
-			// Log if the parent changes when re-starting an existing lane
-			const lastAttempt = job.attempts[job.attempts.length - 1];
-			if (lastAttempt) {
-				const previous = this.#db.work.workAttemptGet(lastAttempt.opRef);
-				if (previous?.parent && context.parent) {
-					const prevOriginKey = previous.parent.kind === "persona" ? previous.parent.originKey : previous.parent.kind === "lane" ? `lane:${previous.parent.name}` : "none";
-					const currOriginKey = context.parent.kind === "persona" ? context.parent.originKey : context.parent.kind === "lane" ? `lane:${context.parent.name}` : "none";
-					if (prevOriginKey !== currOriginKey) {
-						console.error(`lane_parent_changed name=${input.name} previous=${prevOriginKey} current=${currOriginKey}`);
-					}
+			// Issue #924 Ask (2): Preserve the original parent when restarting a lane
+			const firstAttempt = job.attempts[0];
+			if (firstAttempt) {
+				const firstAttemptRuntime = this.#db.work.workAttemptGet(firstAttempt.opRef);
+				if (firstAttemptRuntime?.parent && context.parent) {
+					// Pin the parent to the original attempt
+					context = { ...context, parent: firstAttemptRuntime.parent };
 				}
 			}
 		}
@@ -2409,14 +2406,26 @@ export class WorkLaneManager {
 			let admission: WorkAttemptAdmission | undefined;
 			if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 				decision = "wake_unaccepted";
-			} else if (runtime.output.knownSilence !== null) {
+			} else if (runtime.output.knownSilence !== null && runtime.parent === null) {
+				// Issue #924 Ask (1): [SILENT] lane without parent is suppressed
 				decision = "suppressed";
 			} else if (runtime.parent === null) {
 				decision = "no_target";
 			} else {
 				decision = "report";
 				if (runtime.parent.kind === "persona") {
-					const fallbackPayload = buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId)!;
+					let fallbackPayload = buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId);
+					// Issue #924: For silent output, create a placeholder fallbackPayload
+					if (!fallbackPayload) {
+						fallbackPayload = {
+							turnId: runtime.opRef,
+							origin: runtime.parent.origin,
+							role: "assistant",
+							text: "[lane ended]" ,
+							final: true,
+							deliveryId: runtime.deliveryId,
+						};
+					}
 					const holdReason = this.#options.personaHold?.(runtime.parent.originKey);
 					admission = {
 						kind: "persona",
@@ -2664,7 +2673,7 @@ export class WorkLaneManager {
 		const settled = settleAwaitingChecks(job, at, outcome);
 		const last = job.attempts.at(-1);
 		const runtime = last ? this.#attemptByOpRef(last.opRef) : undefined;
-		const parent = runtime?.parent ?? null;
+		const parent = runtime?.output.knownSilence === null ? runtime.parent : null;
 		const text = checksReportText(name, cycle, outcome, facts);
 		const reportRef = newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);

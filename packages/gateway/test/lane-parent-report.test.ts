@@ -1165,3 +1165,99 @@ for (const type of [12, undefined] as const) {
 		expect(settlements).toEqual(["delivery.fail"]);
 	});
 }
+
+// Issue #924 Ask (1): Lane ending with [SILENT] should reach parent as a report, not suppressed
+test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to its parent", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-1",
+		parentId: "channel-1",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "channel-1": { engagement: "open", audience: "all" } },
+	});
+	const persona = await startPersonaTurn(f, origin, "silent-lane-trigger");
+	const lane = await startLane(f, "silent-worker", persona.sessionId);
+	expect(lane.error).toBeUndefined();
+	const work = lane.result;
+	// Lane ends with [SILENT]
+	await settleLane(f, work.opRef, "[SILENT]");
+	const runtime = f.database.work.workAttemptGet(work.opRef)!;
+	// Ask (1) requirement: decision should be "reported" not "suppressed"
+	// This ensures the silent-end notice reaches the parent
+	expect(runtime.decision).toBe("reported");
+	expect(runtime.output.disposition).toBe("silent");
+	expect(runtime.output.knownSilence).not.toBe(null);
+	// Verify the report reaches the parent
+	const reportRow = await eventually(
+		() => f.database.inbox.turnRows(persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"silent lane report admission",
+	);
+	expect(reportRow.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
+		expect.objectContaining({
+			source: "lane_report",
+			origin_key: originKey(origin),
+			turn_role: "steer",
+			turn_state: "done",
+		}),
+	]);
+	f.client.close();
+});
+
+// Issue #924 Ask (2): Report parent pinned to original origin, not last caller
+test("#924 Ask (2): lane restart from same conversation preserves original parent", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-1",
+		parentId: "channel-1",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "channel-1": { engagement: "open", audience: "all" } },
+	});
+	// First persona starts the lane
+	const persona = await startPersonaTurn(f, origin, "lane-starter");
+	const firstLane = await startLane(f, "parent-pinned-lane", persona.sessionId);
+	expect(firstLane.error).toBeUndefined();
+	const firstOpRef = firstLane.result.opRef;
+	let runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	const originalParent = runtime.parent;
+	expect(originalParent?.kind).toBe("persona");
+	if (originalParent?.kind !== "persona") throw new Error("parent must be persona");
+	expect(originalParent.originKey).toBe(originKey(origin));
+	// First attempt settles
+	await settleLane(f, firstOpRef, "first result");
+	runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	const firstReportId = runtime.reportId;
+	expect(runtime.decision).toBe("reported");
+	// Same persona restarts the lane (simulating owner re-asking for work)
+	const secondLane = await startLane(f, "parent-pinned-lane", persona.sessionId);
+	expect(secondLane.error).toBeUndefined();
+	const secondOpRef = secondLane.result.opRef;
+	runtime = f.database.work.workAttemptGet(secondOpRef)!;
+	// Ask (2) requirement: parent should still be the original origin
+	expect(runtime.parent?.kind).toBe("persona");
+	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
+	expect(runtime.parent.originKey).toBe(originKey(origin));
+	// Settle the restarted lane
+	await settleLane(f, secondOpRef, "restarted result");
+	runtime = f.database.work.workAttemptGet(secondOpRef)!;
+	// Verify report goes to the same parent (not to a different caller)
+	const reportRows = await eventually(
+		() => f.database.inbox.turnRows(persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"restarted lane report to original parent",
+	);
+	const reportRow = reportRows.filter((row) => row.message_id === runtime.reportId);
+	expect(reportRow).toMatchObject([
+		expect.objectContaining({
+			source: "lane_report",
+			origin_key: originKey(origin),
+		}),
+	]);
+	f.client.close();
+});

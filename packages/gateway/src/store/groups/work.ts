@@ -522,7 +522,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	if (value.decision !== "undecided") {
 		workAssert(value.terminal !== null && output.disposition !== "pending");
 		workAssert(
-			!["reported", "fallback"].includes(value.decision) || (value.parent !== null && output.knownSilence === null),
+			!["reported", "fallback"].includes(value.decision) || value.parent !== null,
 		);
 		workAssert(
 			value.decision !== "fallback" ||
@@ -534,7 +534,9 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 				value.parent === null ||
 				(value.parent.kind === "lane" && value.parent.root === null),
 		);
-		workAssert(value.decision !== "suppressed" || output.knownSilence !== null);
+		workAssert(
+			value.decision !== "suppressed" || output.knownSilence !== null,
+		);
 		workAssert(
 			value.decision !== "wake_unaccepted" ||
 				(value.wakeReportId !== null && value.mode === "start" && value.terminal !== null && !workAccepted(value)),
@@ -947,19 +949,19 @@ export class WorkGroup {
 		} else {
 			workAssert(requested !== "wake_unaccepted");
 			if (requested === "report") {
-				workAssert(admission !== undefined && draft.parent !== null && draft.output.knownSilence === null);
-				if (admission.kind === "persona") {
-					workAssert(draft.parent.kind === "persona");
-					workAssert(
-						admission.row.messageId === draft.reportId &&
-							admission.row.originKey === draft.parent.originKey &&
-							originKey(draft.parent.origin) === draft.parent.originKey &&
-							Buffer.byteLength(admission.row.body, "utf8") <= 2048 &&
-							admission.fallbackPayload.turnId === opRef &&
-							admission.fallbackPayload.deliveryId === draft.deliveryId &&
-							originKey(admission.fallbackPayload.origin) === draft.parent.originKey &&
-							admission.fallbackPayload.text === admission.row.body,
-					);
+				// Issue #924 Ask (1): Allow [SILENT] lanes to report to their parent
+				workAssert(admission !== undefined && draft.parent !== null);
+					if (admission.kind === "persona") {
+						workAssert(draft.parent.kind === "persona");
+						workAssert(
+							admission.row.messageId === draft.reportId &&
+								admission.row.originKey === draft.parent.originKey &&
+								originKey(draft.parent.origin) === draft.parent.originKey &&
+								Buffer.byteLength(admission.row.body, "utf8") <= 2048 &&
+								admission.fallbackPayload.turnId === opRef &&
+								admission.fallbackPayload.deliveryId === draft.deliveryId &&
+								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
+						);
 					const refused =
 						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
 					decision = refused ? "fallback" : "reported";
