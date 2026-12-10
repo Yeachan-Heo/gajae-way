@@ -169,6 +169,7 @@ import {
 	watchWakeMessageId,
 } from "./handoff";
 import { InterimSpeechGate } from "./interim-speech";
+import { captureOwnerFields, handleMemoryRecordRequest, memoryTurnTokenLine } from "./memory-records";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -2251,6 +2252,16 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "memory.ingest":
+		case "memory.query":
+		case "memory.grants":
+		case "memory.decide":
+		case "memory.revoke":
+		case "memory.retract": {
+			const result = await handleMemoryRecordRequest(request.verb, request.params, options.config.home);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "memory.status": {
 			const params = (request.params ?? {}) as { opRef?: unknown };
 			if (typeof params.opRef !== "string") throw new ProtocolError("invalid_params", "memory.status requires opRef");
@@ -3557,6 +3568,13 @@ async function createInboundTurnLifecycle(
 	if (promptImages.length > 0) {
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
+	turnText += await memoryTurnTokenLine(runtime.config.home, {
+		origin,
+		authorId: engagement?.authorId,
+		authorIsBot: engagement?.authorIsBot,
+		laneReport,
+	});
+	const captureOwner = captureOwnerFields(origin, engagement);
 
 	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
 	// without awaiting it. An index-policy upgrade (an axis moving from `recent` to
@@ -4446,6 +4464,7 @@ async function createInboundTurnLifecycle(
 						originRefJson: JSON.stringify(origin),
 						userText: capturedUser,
 						replyText: text,
+						...captureOwner,
 					});
 				return;
 			}
@@ -4454,6 +4473,7 @@ async function createInboundTurnLifecycle(
 				originRefJson: JSON.stringify(origin),
 				userText: capturedUser,
 				replyText,
+				...captureOwner,
 			});
 		} catch (error) {
 			threw = true;

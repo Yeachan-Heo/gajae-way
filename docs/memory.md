@@ -177,4 +177,16 @@ Search reads `.md` pointers from `MEMORY.md`, then includes canonical axis files
 
 Maintain a small golden-query benchmark beside operational practice: representative queries should name the expected canonical file(s) and be checked after a reorganization. This is a human quality benchmark for retrieval relevance, not a replacement for `memory audit`’s structural gate.
 
+## Provenance-scoped records (prototype)
+
+The Markdown corpus above has no per-reader access control: any session, and any shell running as the gateway user, can read all of it. Provenance-scoped records are a separate, encrypted store for memory that must not leak across conversations. It is off unless `GAJAEWAY_MEMORY_KEY_FILE` names an operator-provisioned 32-byte key (`head -c 32 /dev/urandom > key; chmod 600 key`); records live in `GAJAEWAY_MEMORY_RECORD_DIR` (default `$GAJAEWAY_HOME/records`). The store refuses a key or record directory inside `workspace/` or `memory/`.
+
+- **Write**: every record carries one `owner`, `created_at`, `source {kind: public_channel|private_channel|dm|local, id}`, `participants_snapshot`, `body` and `refs`. A captured chat turn with a verified human author is also written as a record (an origin whose public visibility is unknown is stamped `private_channel`). No access check runs on write.
+- **Read**: `canView(audience, record)` in `packages/gateway/src/memory/records.ts` is the only decision. The audience is everyone who will read the answer, derived by the gateway from the turn's verified trigger, never supplied by the agent: a DM's human participant, known channel members, or the whole organisation for a public or unknown-membership channel. A public-channel record is visible to all; otherwise every reader must be the owner or hold an unexpired, unrevoked grant from the owner. Bot, lane and monitor turns have no audience and see public records only.
+- **Query**: `gajaeway memory query --turn-token <token> <query>`. The gateway adds the token to each human-triggered turn when the store is configured. The response is `ok`, `not_shared` (matches exist but are not shared; no reason is given) or `empty`, plus a `withheld` count. Withheld bodies, ids and owners are never returned. `hint: deliver_via_dm` means the requester alone could see it.
+- **Access requests**: a withheld match opens one pending request per owner scope (the project, or the record). The owner approves with `gajaeway memory approve <requestId>`, which issues an expiring, revocable grant and emits an `access_granted` event, or denies it with `gajaeway memory deny <requestId>`. `gajaeway memory grants` lists both; `revoke <grantId>` and `retract <recordId>` (crypto-shredding) are owner-only. Owner verbs need `GAJAEWAY_MEMORY_OWNER_TOKEN_FILE` plus `GAJAEWAY_MEMORY_OWNER` on the gateway.
+- **Local sessions**: `gajaeway memory ingest --source local --session <id> [--tool codex|claude-code] [--project P] --file summary.md` stores an owner-only summary. Code blocks are stripped, and a secret-shaped value rejects the whole summary. Example session-end hooks are in `scripts/memory-hooks/`.
+
+See `mem-acl-1210/DESIGN.md` for the threat model and the remaining same-uid bypass.
+
 See [monitors](monitors.md) for monitor mechanics and the [operator runbook](runbooks/gajaeway-v1.md) for recovery.

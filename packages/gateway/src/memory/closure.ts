@@ -1,4 +1,4 @@
-import { originKey, validateOriginRef } from "@gajae-gateway/protocol";
+import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import {
 	appendDaily,
@@ -8,12 +8,18 @@ import {
 	MemoryGitTimeoutError,
 	memoryGit,
 } from "./doctrine";
+import { configuredRecordStore, sourceFromOrigin } from "./records";
 
 export interface DailyCaptureMutation {
 	readonly kind: "daily_capture" | "monitor-event";
 	readonly originRefJson: string;
 	readonly userText: string;
 	readonly replyText: string;
+	/** Verified human author of the captured turn (`platform:id`); the record's single owner. */
+	readonly owner?: string;
+	readonly ownerName?: string;
+	/** Readers known at write time. Informational: never an access grant. */
+	readonly participants?: readonly string[];
 }
 export type MemoryMutation = DailyCaptureMutation;
 type Intent = {
@@ -185,6 +191,7 @@ export class MemoryClosureQueue {
 		// appendDaily regenerates the map; the enclosing FIFO task keeps its file
 		// write and later commit together with all other memory writes.
 		if (state === "queued") {
+			await this.#writeRecord(intent.id, mutation);
 			await appendDaily(root, mutation.originRefJson, mutation.userText, mutation.replyText, intent.id);
 			this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "written"));
 			state = "written";
@@ -211,6 +218,27 @@ export class MemoryClosureQueue {
 		}
 
 		this.#database.transaction((tx) => this.#database.memory.update(tx, intent.id, "receipted"));
+	}
+
+	/**
+	 * Provenance record for a capture with a verified owner, when the record store
+	 * is configured. Keyed by the intent id, so recovery rewrites the same record.
+	 * No access judgement happens on this write path.
+	 */
+	async #writeRecord(id: string, mutation: DailyCaptureMutation): Promise<void> {
+		if (!mutation.owner) return;
+		const records = await configuredRecordStore(this.#home);
+		if (!records) return;
+		const origin = validateOriginRef(JSON.parse(mutation.originRefJson) as OriginRef);
+		await records.write({
+			id,
+			owner: mutation.owner,
+			source: sourceFromOrigin(origin),
+			participants_snapshot: mutation.participants ?? [mutation.owner],
+			body: `user: ${mutation.userText}\nreply: ${mutation.replyText}`,
+			refs: [`origin:${originKey(origin)}`],
+			...(mutation.ownerName ? { owner_name: mutation.ownerName } : {}),
+		});
 	}
 
 	#parse(intent: Intent): DailyCaptureMutation {

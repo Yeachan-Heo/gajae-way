@@ -14,7 +14,7 @@ export interface MemoryHit {
 // Korean queries silently missed. CJK words therefore index their character
 // bigrams alongside the whole word, symmetrically for documents and queries.
 const CJK_RE = /[\u1100-\u11ff\u3040-\u30ff\u3130-\u318f\u4e00-\u9fff\uac00-\ud7af]/u;
-const words = (text: string): string[] => {
+export const memoryTerms = (text: string): string[] => {
 	const terms = text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
 	const out: string[] = [];
 	for (const term of terms) {
@@ -67,7 +67,7 @@ export async function searchMemory(
 	const mapped = await pointers(root);
 	const mappedSet = new Set(mapped);
 	const files = [...mapped, ...(await axisFiles(resolved, root)).filter((path) => !mappedSet.has(path))];
-	const terms = words(query);
+	const terms = memoryTerms(query);
 	if (!terms.length) return [];
 	// A pointer the map still advertises may already be gone; the audit reports
 	// that as `map_dangling`, which means the corpus is stale rather than corrupt.
@@ -89,8 +89,8 @@ export async function searchMemory(
 	// query naming a tag ranks tagged notes above ones that merely mention it.
 	const tags = documents.map((document) => documentTags(document.text));
 	const tokens = documents.map((document, index) => {
-		const base = words(document.text);
-		for (const tag of tags[index] as string[]) for (let boost = 0; boost < 2; boost++) base.push(...words(tag));
+		const base = memoryTerms(document.text);
+		for (const tag of tags[index] as string[]) for (let boost = 0; boost < 2; boost++) base.push(...memoryTerms(tag));
 		return base;
 	});
 	const averageLength = tokens.reduce((sum, document) => sum + document.length, 0) / (tokens.length || 1);

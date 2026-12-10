@@ -524,6 +524,51 @@ export interface MemorySearchParams {
 	readonly limit?: number;
 }
 
+/**
+ * Provenance-scoped memory records. A query never names its asker: it carries
+ * the gateway-minted turn token (or the owner credential) and is answered for
+ * the audience bound to it. Owner operations require the owner credential.
+ */
+export interface MemoryRecordQueryParams {
+	readonly query: string;
+	readonly limit?: number;
+	readonly turnToken?: string;
+	readonly ownerToken?: string;
+}
+
+export interface MemoryRecordQueryResult {
+	readonly status: "ok" | "not_shared" | "empty";
+	readonly records: readonly {
+		readonly record: {
+			readonly id: string;
+			readonly owner: string;
+			readonly created_at: string;
+			readonly source: { readonly kind: string; readonly id: string };
+			readonly participants_snapshot: readonly string[];
+			readonly body: string;
+			readonly refs: readonly string[];
+			readonly project?: string;
+		};
+		readonly access: "owner" | "public" | "granted";
+		readonly label: string;
+	}[];
+	readonly withheld: number;
+	readonly hint?: "deliver_via_dm";
+}
+
+export interface MemoryIngestParams {
+	readonly ownerToken: string;
+	readonly summary: string;
+	readonly sessionId: string;
+	readonly tool?: string;
+	readonly ownerName?: string;
+	readonly project?: string;
+	readonly refs?: readonly string[];
+	readonly share?: "none" | "session" | "project";
+	readonly shareWith?: string;
+	readonly ttlDays?: number;
+}
+
 export interface MemorySearchResult {
 	readonly hits: readonly {
 		readonly path: string;
@@ -1392,6 +1437,29 @@ export interface VerbCatalogV01 {
 	"memory.autolink": { params: undefined; result: MemoryOperationAccepted };
 	"memory.status": { params: { readonly opRef: string }; result: MemoryOperationStatusResult };
 	"memory.search": { params: MemorySearchParams; result: MemorySearchResult };
+	"memory.query": { params: MemoryRecordQueryParams; result: MemoryRecordQueryResult };
+	"memory.ingest": { params: MemoryIngestParams; result: { readonly recordId: string; readonly grantId?: string } };
+	"memory.grants": {
+		params: { readonly ownerToken: string };
+		result: { readonly grants: unknown[]; readonly requests: unknown[] };
+	};
+	"memory.decide": {
+		params: {
+			readonly ownerToken: string;
+			readonly requestId: string;
+			readonly decision: "approve" | "deny";
+			readonly ttlDays?: number;
+		};
+		result: { readonly grantId?: string; readonly expiresAt?: string; readonly denied?: boolean };
+	};
+	"memory.revoke": {
+		params: { readonly ownerToken: string; readonly grantId: string };
+		result: { readonly revoked: true };
+	};
+	"memory.retract": {
+		params: { readonly ownerToken: string; readonly recordId: string };
+		result: { readonly retracted: true };
+	};
 	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string } };
 	"monitor.update": { params: MonitorUpdateParams; result: { readonly monitorId: string } };
 	"monitor.list": {
@@ -1470,6 +1538,12 @@ export const VERBS_V01 = [
 	"memory.autolink",
 	"memory.search",
 	"memory.status",
+	"memory.query",
+	"memory.ingest",
+	"memory.grants",
+	"memory.decide",
+	"memory.revoke",
+	"memory.retract",
 	"monitor.add",
 	"monitor.update",
 	"monitor.list",

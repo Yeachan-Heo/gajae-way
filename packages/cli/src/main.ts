@@ -47,6 +47,7 @@ import {
 	SESSION_COLUMNS,
 	type SessionListRow,
 } from "./list";
+import { memoryRecordRequest, RECORD_SUBCOMMANDS } from "./memory-records";
 import { migrate, parseMigrateArgs } from "./migrate";
 import {
 	effectiveRestartState,
@@ -942,7 +943,18 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				break;
 			}
 			case "memory": {
-				const usage = "usage: gajaeway memory audit|autolink|search <query>|status <opRef>";
+				const usage =
+					"usage: gajaeway memory audit|autolink|search <query>|status <opRef>|query [--turn-token T] <query>|ingest --source local --session ID [--tool T] [--project P] [--share none|session|project] [--file PATH]|grants|approve <requestId> [--ttl-days N]|deny <requestId>|revoke <grantId>|retract <recordId>";
+				if (RECORD_SUBCOMMANDS.has(parsed.rest[0] ?? "")) {
+					const [verb, params] = await memoryRecordRequest(parsed.rest, usage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						console.log(JSON.stringify(await client.request(verb as "memory.query", params as never)));
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				// An unrecognised argument is refused before the socket is opened rather
 				// than ignored: a run of `memory audit --fix` that silently degraded to a
 				// plain audit would read as a repair attempt that reproduced the failure.
