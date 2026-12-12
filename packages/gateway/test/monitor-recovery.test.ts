@@ -3057,6 +3057,29 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		expectOldPointerStatus(result);
 	});
 
+	for (const currentSessionId of ["s1", "s2"]) {
+		for (const receiptState of ["missing", "unknown"] as const) {
+			test(`#918: coded failure without execution-end proof holds ${receiptState} receipt in ${currentSessionId}`, async () => {
+				const result = await dispatchWithPriorPointer({
+					priorStatus: "failed",
+					priorReceiptState: receiptState,
+					priorErrorCode: "agent_error",
+					priorSessionId: "s1",
+					currentSessionId,
+				});
+				expectOldPointerStatus(result);
+				expect(result.prompts()).toBe(0);
+				expect(result.sessionPort.sendAttempts).toHaveLength(0);
+				expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+					JSON.stringify({ sessionId: "s1", opRef: result.priorOpRef, eventIds: [result.eventId] }),
+				);
+				expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+				expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+				expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+			});
+		}
+	}
+
 	test("moved binding with failed old-session missing receipt holds the pointer without prompting", async () => {
 		const result = await dispatchWithPriorPointer({
 			priorStatus: "failed",
@@ -3408,12 +3431,11 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		});
 	}
 
-	// #910 production shape: the runtime accepted the turn, a provider error ended
-	// it `failed` with `agent_error`, and it left no reportable content. gjc never
-	// turns such a record into `terminal_ok`, so the retry must author afresh.
+	// #918: a coded provider failure without a receipt does not prove execution
+	// ended. Even a normal retry must retain the original operation identity.
 	for (const receiptState of ["missing", "unknown"] as const) {
-		test(`#910: normal retry re-authors a coded agent failure with ${receiptState} receipt`, async () => {
-			const { db, eventIds, pointer, propagator, prompts, advance } = await failedTurn({
+		test(`#910: normal retry holds a coded agent failure with ${receiptState} receipt`, async () => {
+			const { db, eventIds, pointer, sessionPort, propagator, prompts, advance } = await failedTurn({
 				attempts: 1,
 				errorCode: "agent_error",
 				receiptState,
@@ -3421,11 +3443,11 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 			const eventId = eventIds[0] as string;
 			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
 			await propagator.reconcile();
-			expect(prompts()).toBe(1);
-			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).not.toBe(pointer);
+			expect(prompts()).toBe(0);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
-			// The fake answers "[]", so the fresh turn fails on protocol, not on readback.
-			expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_result_unreadable");
+			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
 		});
 	}
 
