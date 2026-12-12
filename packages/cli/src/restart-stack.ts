@@ -904,7 +904,9 @@ async function runRestartStackWithLease(
 				const stopStatus = await runServiceCommand(stopCommand);
 				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
 					throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
-				brokerStopSucceeded = true;
+				// An absent launchd job permits normal provisioning, but a failed
+				// bootout is not evidence that this update stopped the broker.
+				brokerStopSucceeded = stopStatus === 0;
 
 				const provisionCommand = [
 					join(binDir, "gajaeway-gateway"),

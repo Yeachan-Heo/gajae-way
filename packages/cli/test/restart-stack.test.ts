@@ -2038,6 +2038,44 @@ test("broker restart restores and verifies the broker when drain fails after a s
 	}
 });
 
+test("a missing launchd job after failed bootout is not a confirmed stop for drain recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[] = [];
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "unconfirmed-stop",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => undefined,
+			runner: async (command) => {
+				commands.push(command[1] ?? "");
+				return 3;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (commands.includes("bootout")) throw new Error("drain rejected before provision");
+				},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+		});
+		expect(commands).toEqual(["bootout"]);
+		expect(receipt.state).toBe("failed");
+		const broker = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(broker?.detail).toContain("drain rejected before provision");
+		expect(broker?.brokerRecoveryState).toBe("not_attempted");
+	} finally {
+		await cleanup();
+	}
+});
+
 test("a timed-out launchd broker restore retains the drain and persists the restart fence", async () => {
 	const { home, cleanup } = await tempHome();
 	const commands: string[] = [];
