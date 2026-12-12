@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 44;
+export const LATEST_SCHEMA_VERSION = 46;
 
 export interface MigrationHost {
 	readonly database: {
@@ -963,54 +963,14 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(43, new Date().toISOString());
 		});
 	}
-	if (current < 44) {
+	// Leave 44–45 available for the pending broker and store migrations.
+	if (current < 46) {
 		host.withTransaction(() => {
-			// Add explicit publication choice for monitor external delivery.
-			// Deterministically convert every existing monitor:
-			// - channelTarget present -> { kind: "target", target: channelTarget }
-			// - channelTarget null/absent -> { kind: "owner" }
-			host.database.execute(`
-				CREATE TABLE monitors_v44 (
-					monitor_id TEXT PRIMARY KEY,
-					name TEXT NOT NULL,
-					trigger_json TEXT NOT NULL,
-					event_types_json TEXT NOT NULL,
-					burst_policy TEXT NOT NULL,
-					overlap TEXT NOT NULL DEFAULT 'queue' CHECK(overlap IN ('queue','skip')),
-					channel_target_json TEXT,
-					publication_json TEXT,
-					instruction TEXT,
-					procedure_files_json TEXT,
-					model_json TEXT,
-					service_tier TEXT,
-					context_roll_tokens INTEGER,
-					report_to_json TEXT,
-					enabled INTEGER NOT NULL,
-					created_at TEXT NOT NULL
-				);
-				INSERT INTO monitors_v44 (
-					monitor_id, name, trigger_json, event_types_json, burst_policy, overlap,
-					channel_target_json, instruction, procedure_files_json, model_json,
-					service_tier, context_roll_tokens, enabled, created_at,
-					publication_json, report_to_json
-				)
-				SELECT
-					monitor_id, name, trigger_json, event_types_json, burst_policy, overlap,
-					channel_target_json, instruction, procedure_files_json, model_json,
-					service_tier, context_roll_tokens, enabled, created_at,
-					CASE
-						WHEN channel_target_json IS NOT NULL
-							THEN json_object('kind', 'target', 'target', json(channel_target_json))
-						ELSE json_object('kind', 'owner')
-					END,
-					NULL
-				FROM monitors;
-				DROP TABLE monitors;
-				ALTER TABLE monitors_v44 RENAME TO monitors;
-			`);
+			// NULL keeps legacy rows untouched; the registry infers their effective mode.
+			host.database.execute("ALTER TABLE monitors ADD COLUMN publication_json TEXT");
 			host.database
 				.statement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
-				.run(44, new Date().toISOString());
+				.run(46, new Date().toISOString());
 		});
 	}
 }

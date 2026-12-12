@@ -1671,6 +1671,7 @@ CREATE TRIGGER lane_jobs_quarantine_delete BEFORE DELETE ON lane_jobs
 	WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
 	BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
 INSERT INTO broker_quarantine (kind, subject_id, cutover_id) VALUES ('work', '${f.record.jobId}', 'cutover-v35');
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 34;
 `);
 
@@ -1735,6 +1736,7 @@ ALTER TABLE memory_intents DROP COLUMN attempts;
 DROP TABLE work_attempt_runtime;
 ALTER TABLE inbound_messages DROP COLUMN source;
 DROP TABLE lane_reports;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version >= 21;
 `);
 		const migrated = await Store.open(f.path);

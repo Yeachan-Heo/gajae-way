@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	eventTypeOrigin,
 	isChatPlatform,
 	type MonitorChannelTarget,
+	type MonitorPublication,
 	type MonitorRecord,
 	type MonitorSpec,
 	type MonitorUpdateParams,
@@ -38,6 +40,10 @@ const MONITOR_UPDATE_FIELDS = new Set([
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
 
+function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublication {
+	return target ? { kind: "target", target } : { kind: "owner" };
+}
+
 export class MonitorRegistry {
 	readonly #database: Store;
 	constructor(database: Store) {
@@ -53,10 +59,7 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
-		// Derive explicit publication for new monitors: explicit publication > inferred from channelTarget > default to owner.
-		const publication: unknown =
-			spec.publication ??
-			(spec.channelTarget ? { kind: "target" as const, target: spec.channelTarget } : { kind: "owner" as const });
+		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -66,7 +69,7 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			instruction,
 			procedureFiles,
-			publication: publication as MonitorRecord["publication"],
+			publication,
 			createdAt: new Date().toISOString(),
 		};
 		const publicationJson = record.publication ? JSON.stringify(record.publication) : null;
@@ -148,7 +151,22 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
-			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
+			// A routing patch replaces the old choice. Validate both fields when supplied together.
+			const routing =
+				patch.publication !== undefined
+					? { channelTarget: patch.channelTarget ?? null }
+					: patch.channelTarget !== undefined
+						? { publication: legacyPublication(patch.channelTarget) }
+						: {};
+			const updated: MonitorRecord = {
+				...current,
+				...patch,
+				...routing,
+				trigger,
+				instruction,
+				procedureFiles,
+				contextRollTokens,
+			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
 			const publicationJson = updated.publication ? JSON.stringify(updated.publication) : null;
@@ -247,12 +265,7 @@ export class MonitorRegistry {
 
 function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
-	// Derive explicit publication: stored publication > inferred from channelTarget > default to owner
-	const publication = row.publication_json
-		? JSON.parse(row.publication_json)
-		: row.channel_target_json
-			? { kind: "target" as const, target: JSON.parse(row.channel_target_json) }
-			: { kind: "owner" as const };
+	const channelTarget = row.channel_target_json ? JSON.parse(row.channel_target_json) : null;
 	const record: MonitorRecord = {
 		monitorId: row.monitor_id,
 		name: row.name,
@@ -261,7 +274,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		eventTypes: JSON.parse(row.event_types_json),
 		burstPolicy: row.burst_policy as MonitorRecord["burstPolicy"],
 		overlap: row.overlap as MonitorRecord["overlap"],
-		channelTarget: row.channel_target_json ? JSON.parse(row.channel_target_json) : null,
+		channelTarget,
 		enabled: Boolean(row.enabled),
 		instruction: row.instruction ?? undefined,
 		model: row.model_json ? JSON.parse(row.model_json) : undefined,
@@ -269,7 +282,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
-		publication: publication as unknown as MonitorRecord["publication"],
+		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
@@ -312,7 +325,9 @@ export function validateSpec(spec: MonitorSpec): void {
 		if (!isChatPlatform(spec.reportTo.platform) && spec.reportTo.platform !== "loopback")
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
 	}
-	if (spec.publication !== undefined && spec.publication !== null) {
+	if (spec.publication !== undefined) {
+		if (!spec.publication || typeof spec.publication !== "object" || Array.isArray(spec.publication))
+			throw new Error("monitor publication must be an object");
 		// Reject ambiguous configs where both publication and channelTarget are specified and they conflict.
 		// If only one is specified, that's fine (the other is derived/inferred).
 		// If both are specified and consistent, that's also fine (both point to the same destination).
@@ -321,12 +336,9 @@ export function validateSpec(spec: MonitorSpec): void {
 			if (
 				spec.publication.kind === "target" &&
 				spec.publication.target &&
-				JSON.stringify(spec.publication.target.origin) !== JSON.stringify(spec.channelTarget.origin)
+				!isDeepStrictEqual(spec.publication.target, spec.channelTarget)
 			) {
-				// publication targets a different origin than channelTarget
-				throw new Error(
-					"monitor publication.target and channelTarget must specify the same destination; use publication and remove channelTarget",
-				);
+				throw new Error("monitor publication.target and channelTarget must specify the same destination and audience");
 			}
 			if (spec.publication.kind === "none" || spec.publication.kind === "owner") {
 				// publication is not a target, but channelTarget is specified
@@ -335,8 +347,6 @@ export function validateSpec(spec: MonitorSpec): void {
 				);
 			}
 		}
-		if (typeof spec.publication !== "object" || Array.isArray(spec.publication))
-			throw new Error("monitor publication must be an object");
 		if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
 		switch (spec.publication.kind) {
 			case "none":
@@ -352,7 +362,7 @@ export function validateSpec(spec: MonitorSpec): void {
 			case "target":
 				if (!spec.publication.target) throw new Error("monitor publication kind 'target' requires a target field");
 				validateOriginRef(spec.publication.target.origin);
-				if (spec.publication.target.mentionUserIds) validateMentionUserIds(spec.publication.target);
+				validateMentionUserIds(spec.publication.target);
 				break;
 			default:
 				throw new Error(`monitor publication has unknown kind: ${(spec.publication as { kind?: unknown }).kind}`);
