@@ -1,7 +1,9 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	eventTypeOrigin,
 	isChatPlatform,
 	type MonitorChannelTarget,
+	type MonitorPublication,
 	type MonitorRecord,
 	type MonitorSpec,
 	type MonitorUpdateParams,
@@ -33,9 +35,14 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"reportTo",
 	"enabled",
 	"procedureFiles",
+	"publication",
 ]);
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
+
+function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublication {
+	return target ? { kind: "target", target } : { kind: "owner" };
+}
 
 export class MonitorRegistry {
 	readonly #database: Store;
@@ -52,6 +59,7 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
+		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -61,8 +69,10 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			instruction,
 			procedureFiles,
+			publication,
 			createdAt: new Date().toISOString(),
 		};
+		const publicationJson = record.publication ? JSON.stringify(record.publication) : null;
 		this.#database.transaction((tx) => {
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -78,6 +88,7 @@ export class MonitorRegistry {
 				serviceTier: record.serviceTier ?? null,
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
 			});
 			if (record.reportTo)
 				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
@@ -140,9 +151,25 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
-			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
+			// A routing patch replaces the old choice. Validate both fields when supplied together.
+			const routing =
+				patch.publication !== undefined
+					? { channelTarget: patch.channelTarget ?? null }
+					: patch.channelTarget !== undefined
+						? { publication: legacyPublication(patch.channelTarget) }
+						: {};
+			const updated: MonitorRecord = {
+				...current,
+				...patch,
+				...routing,
+				trigger,
+				instruction,
+				procedureFiles,
+				contextRollTokens,
+			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			const publicationJson = updated.publication ? JSON.stringify(updated.publication) : null;
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -156,6 +183,7 @@ export class MonitorRegistry {
 				serviceTier: updated.serviceTier ?? null,
 				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
 			});
 			if (!persisted) return undefined;
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
@@ -237,6 +265,7 @@ export class MonitorRegistry {
 
 function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
+	const channelTarget = row.channel_target_json ? JSON.parse(row.channel_target_json) : null;
 	const record: MonitorRecord = {
 		monitorId: row.monitor_id,
 		name: row.name,
@@ -245,7 +274,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		eventTypes: JSON.parse(row.event_types_json),
 		burstPolicy: row.burst_policy as MonitorRecord["burstPolicy"],
 		overlap: row.overlap as MonitorRecord["overlap"],
-		channelTarget: row.channel_target_json ? JSON.parse(row.channel_target_json) : null,
+		channelTarget,
 		enabled: Boolean(row.enabled),
 		instruction: row.instruction ?? undefined,
 		model: row.model_json ? JSON.parse(row.model_json) : undefined,
@@ -253,6 +282,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
+		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
@@ -294,6 +324,49 @@ export function validateSpec(spec: MonitorSpec): void {
 		validateOriginRef(spec.reportTo);
 		if (!isChatPlatform(spec.reportTo.platform) && spec.reportTo.platform !== "loopback")
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
+	}
+	if (spec.publication !== undefined) {
+		if (!spec.publication || typeof spec.publication !== "object" || Array.isArray(spec.publication))
+			throw new Error("monitor publication must be an object");
+		// Reject ambiguous configs where both publication and channelTarget are specified and they conflict.
+		// If only one is specified, that's fine (the other is derived/inferred).
+		// If both are specified and consistent, that's also fine (both point to the same destination).
+		if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
+			// Both are specified. Check if they're consistent.
+			if (
+				spec.publication.kind === "target" &&
+				spec.publication.target &&
+				!isDeepStrictEqual(spec.publication.target, spec.channelTarget)
+			) {
+				throw new Error("monitor publication.target and channelTarget must specify the same destination and audience");
+			}
+			if (spec.publication.kind === "none" || spec.publication.kind === "owner") {
+				// publication is not a target, but channelTarget is specified
+				throw new Error(
+					`monitor publication kind '${spec.publication.kind}' conflicts with specified channelTarget; use publication and remove channelTarget`,
+				);
+			}
+		}
+		if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
+		switch (spec.publication.kind) {
+			case "none":
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'none' must not have a target field");
+				break;
+			case "owner":
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'owner' must not have a target field");
+				break;
+			case "target":
+				if (!spec.publication.target) throw new Error("monitor publication kind 'target' requires a target field");
+				validateOriginRef(spec.publication.target.origin);
+				validateMentionUserIds(spec.publication.target);
+				break;
+			default:
+				throw new Error(`monitor publication has unknown kind: ${(spec.publication as { kind?: unknown }).kind}`);
+		}
 	}
 	if (spec.model !== undefined) {
 		const valid =

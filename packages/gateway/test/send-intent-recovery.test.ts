@@ -317,6 +317,7 @@ test("upgrading to schema 39 stamps legacy bound/accepted turns so recovery reco
 	raw.exec(
 		"ALTER TABLE inbound_messages DROP COLUMN send_attempted_at; ALTER TABLE inbound_messages DROP COLUMN send_context_json",
 	);
+	raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 	raw.exec("DELETE FROM schema_migrations WHERE version >= 39");
 	raw.close();
 
@@ -329,6 +330,7 @@ test("upgrading to schema 39 stamps legacy bound/accepted turns so recovery reco
 	// Idempotent: a rerun keeps the existing stamps.
 	upgraded.close();
 	const rerun = new Database(path);
+	rerun.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 	rerun.exec("DELETE FROM schema_migrations WHERE version >= 39");
 	rerun.close();
 	database = await Store.open(path);
@@ -398,6 +400,7 @@ test("upgrading to schema 39 leaves a quarantined legacy turn untouched instead 
 	raw.exec(
 		"ALTER TABLE inbound_messages DROP COLUMN send_attempted_at; ALTER TABLE inbound_messages DROP COLUMN send_context_json",
 	);
+	raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 	raw.exec("DELETE FROM schema_migrations WHERE version >= 39");
 	raw.exec(
 		"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES ('inbound', 'm-retired', 'cutover-old')",

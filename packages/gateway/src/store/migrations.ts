@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 43;
+export const LATEST_SCHEMA_VERSION = 46;
 
 export interface MigrationHost {
 	readonly database: {
@@ -961,6 +961,16 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(43, new Date().toISOString());
+		});
+	}
+	// Leave 44–45 available for the pending broker and store migrations.
+	if (current < 46) {
+		host.withTransaction(() => {
+			// NULL keeps legacy rows untouched; the registry infers their effective mode.
+			host.database.execute("ALTER TABLE monitors ADD COLUMN publication_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)")
+				.run(46, new Date().toISOString());
 		});
 	}
 }

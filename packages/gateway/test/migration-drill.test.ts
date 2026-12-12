@@ -79,7 +79,7 @@ test("migration 40 preserves existing monitors with unset context roll tokens an
 		initial.close();
 		const legacy = new Database(path);
 		legacy.exec(
-			"ALTER TABLE monitors DROP COLUMN context_roll_tokens; DELETE FROM schema_migrations WHERE version >= 40",
+			"ALTER TABLE monitors DROP COLUMN context_roll_tokens; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 40",
 		);
 		legacy.close();
 
@@ -111,7 +111,9 @@ test("migration 40 is idempotent when context roll tokens already exist", async 
 		});
 		initial.close();
 		const partial = new Database(path);
-		partial.exec("DELETE FROM schema_migrations WHERE version >= 40");
+		partial.exec(
+			"ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 40",
+		);
 		partial.close();
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
@@ -132,7 +134,9 @@ test("migration 38 is idempotent when a partially upgraded database already has 
 		initial.close();
 
 		const partial = new Database(path);
-		partial.exec("DELETE FROM schema_migrations WHERE version >= 38");
+		partial.exec(
+			"ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 38",
+		);
 		partial.close();
 
 		const upgraded = await Store.open(path);
@@ -185,6 +189,7 @@ CREATE TABLE monitor_events_v10 (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT 
 INSERT INTO monitor_events_v10 (event_id, monitor_id, event_type, payload_json, fired_at, stage, batch_id, updated_at) SELECT event_id, monitor_id, event_type, payload_json, fired_at, CASE WHEN stage IN ('authored_no_delivery','failed_no_retry') THEN 'failed' ELSE stage END, batch_id, updated_at FROM monitor_events;
 DROP TABLE monitor_events;
 ALTER TABLE monitor_events_v10 RENAME TO monitor_events;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 10;
 `);
 		v10.close();
@@ -235,6 +240,7 @@ INSERT INTO monitor_events (event_id, monitor_id, event_type, payload_json, fire
 INSERT INTO monitor_slots (monitor_id, slot_at, created_at, event_id) VALUES ('monitor-v12', '2026-08-28T00:00:00.000Z', '2026-08-28T00:00:00.000Z', 'event-v12');
 DROP TABLE conversation_context_state;
 DROP TABLE work_attempt_runtime;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 12;
 `);
 		v12.close();
@@ -338,6 +344,7 @@ test("upgrades a schema 15 database to 16 and keeps a per-conversation model ove
 	v15.exec(`
 DROP TABLE work_attempt_runtime;
 DROP TABLE IF EXISTS conversation_model;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 15;
 `);
 	v15.close();
@@ -376,6 +383,7 @@ ALTER TABLE inbound_messages ADD COLUMN bound_session_id TEXT;
 CREATE UNIQUE INDEX inbound_messages_nonterminal_trigger ON inbound_messages (origin_key, batch_epoch) WHERE batch_role = 'trigger' AND batch_state IN ('settled', 'accepted');
 ALTER TABLE inbound_messages ADD COLUMN dispatched_at TEXT;
 ALTER TABLE inbound_messages ADD COLUMN terminal_delivery_id TEXT;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 18;
 INSERT INTO inbound_messages (message_id, origin_key, origin_ref_json, body, engagement_json, state, received_at, batch_key, batch_role, batch_epoch, batch_state, attributed_op_ref, accepted_at, bound_session_id, dispatched_at, terminal_delivery_id) VALUES
  ('live-trigger', 'o1', '{}', 'q1', NULL, 'pending', '2026-09-02T00:00:00.000Z', 'b1', 'trigger', 3, 'accepted', 'gw-p-live', '2026-09-02T00:00:02.000Z', 's-live', '2026-09-02T00:00:01.000Z', '{"0":"gw-t-x"}'),
@@ -512,6 +520,7 @@ ALTER TABLE monitors DROP COLUMN procedure_files_json;
 ALTER TABLE deliveries DROP COLUMN last_error;
 INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, channel_target_json, enabled, created_at) VALUES ('m1', 'watch', '{"kind":"cron","schedule":"*/30 * * * *"}', '["backlog.watch"]', 'serialize', NULL, 1, '2026-09-01T00:00:00.000Z');
 INSERT INTO monitor_events (event_id, monitor_id, event_type, payload_json, fired_at, stage, batch_id, dispatch_attempts, updated_at) VALUES ('e1', 'm1', 'backlog.watch', '{}', '2026-09-01T10:00:00.000Z', 'failed', 'b1', 2, '2026-09-01T11:31:48.000Z');
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 23;
 `);
 		raw.close();
@@ -554,7 +563,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 		// recorded, the columns are missing, and no migration below 31 adds them.
 		const raw = new Database(path);
 		raw.exec(
-			"ALTER TABLE sessions DROP COLUMN agents_md_epoch; ALTER TABLE sessions DROP COLUMN agents_md_digest; DELETE FROM schema_migrations WHERE version > 30;",
+			"ALTER TABLE sessions DROP COLUMN agents_md_epoch; ALTER TABLE sessions DROP COLUMN agents_md_digest; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version > 30;",
 		);
 		raw.close();
 
