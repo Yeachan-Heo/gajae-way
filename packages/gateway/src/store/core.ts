@@ -57,6 +57,7 @@ const AUTHORITY_CENSUS_TABLES = [
 	"session_tail_cursors",
 	"work_attempt_runtime",
 	"lane_reports",
+	"requester_answers",
 	"broker_owned_bindings",
 	"broker_tail_cursors",
 	"broker_retired_sessions",

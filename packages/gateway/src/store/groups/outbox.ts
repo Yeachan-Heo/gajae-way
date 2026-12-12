@@ -19,6 +19,8 @@ import {
  */
 const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
+const UNLINKED_REQUESTER_ANSWER =
+	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
 
 export type DeliveryState = "pending" | "inflight" | "confirmed" | "failed_ambiguous" | "expired";
 export type LedgerOutcome = "unknown" | "transitioned" | "already_terminal";
@@ -219,6 +221,9 @@ export class OutboxGroup {
 	listUndelivered(freshnessMs: number, now = Date.now(), ignoreBackoff = false): DeliveryRow[] {
 		return this.unsettledRows().filter(
 			(row) =>
+				!(row.state === "inflight" || row.state === "failed_ambiguous"
+					? this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(row.deliveryId)
+					: false) &&
 				now - Date.parse(row.createdAt) <= freshnessMs &&
 				(ignoreBackoff || row.attempts === 0 || now - Date.parse(row.updatedAt) >= retryBackoffMs(row.attempts)) &&
 				(row.state !== "inflight" || ignoreBackoff || now - Date.parse(row.updatedAt) >= ACK_TIMEOUT_MS),
@@ -230,13 +235,13 @@ export class OutboxGroup {
 		const expiredAt = new Date(now).toISOString();
 		const rows = this.#db
 			.prepare(
-				"SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
+				`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
 			)
 			.all(before) as Array<{ delivery_id: string; origin_key: string; attempts: number; last_error: string | null }>;
 		if (rows.length === 0) return [];
 		this.#db
 			.prepare(
-				"UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
+				`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
 			)
 			.run(tx, expiredAt, before);
 		for (const row of rows) this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
@@ -412,7 +417,7 @@ export class OutboxGroup {
 	sweep(tx: WriteTx, cutoffs: { deliveryCutoff: string; historyCutoff: string; batch: number }): number {
 		const ids = this.#db
 			.prepare(
-				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}) OR (state = 'expired' AND updated_at < ?)) ORDER BY rowid LIMIT ?`,
+				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}) OR (state = 'expired' AND updated_at < ?)) AND ${UNLINKED_REQUESTER_ANSWER} ORDER BY rowid LIMIT ?`,
 			)
 			.all(cutoffs.deliveryCutoff, cutoffs.historyCutoff, cutoffs.batch) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);

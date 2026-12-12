@@ -1,0 +1,210 @@
+import { createHash } from "node:crypto";
+import {
+	isSilentOutput,
+	originKey,
+	ProtocolError,
+	type RequesterAnswer,
+	validateOriginRef,
+} from "@gajae-gateway/protocol";
+import type { GroupDb, StoreCore } from "../core";
+import type { WriteTx } from "../tx";
+import { resolveLaneReportOrigin } from "./work";
+
+export const ANSWER_CHECK_MS = 15 * 60_000;
+const MAX_RECOVERY_ROWS = 50;
+
+/** Request obligations are independent of attempts, parent inbox consumption, and human acknowledgement. */
+export class AnswersGroup {
+	readonly #db: GroupDb;
+	constructor(core: StoreCore) {
+		this.#db = core.groupDb("answers");
+	}
+
+	get(requestId: string): RequesterAnswer | undefined {
+		const row = this.#db.prepare("SELECT record_json FROM requester_answers WHERE request_id = ?").get(requestId) as {
+			record_json: string;
+		} | null;
+		return row ? (JSON.parse(row.record_json) as RequesterAnswer) : undefined;
+	}
+
+	quarantined(requestId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM broker_quarantine q WHERE (q.kind = 'inbound' AND q.subject_id = ?) OR (q.kind = 'work' AND EXISTS (SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link WHERE a.request_id = ? AND json_extract(link.value, '$.jobId') = q.subject_id)) LIMIT 1",
+				)
+				.get(requestId, requestId) !== null
+		);
+	}
+
+	openCount(): number {
+		return (this.#db.prepare("SELECT COUNT(*) AS n FROM requester_answers WHERE state = 'open'").get() as { n: number })
+			.n;
+	}
+
+	list(origin: string, offset = 0): RequesterAnswer[] {
+		return (
+			this.#db
+				.prepare(
+					"SELECT record_json FROM requester_answers WHERE origin_key = ? ORDER BY created_at, request_id LIMIT 100 OFFSET ?",
+				)
+				.all(origin, offset) as Array<{ record_json: string }>
+		).map((row) => JSON.parse(row.record_json) as RequesterAnswer);
+	}
+
+	validateRequest(requestId: string, owner: string): { originRefJson: string; answerOriginKey: string } {
+		const request = this.#db
+			.prepare(
+				"SELECT origin_ref_json, origin_key, source, turn_state FROM inbound_messages WHERE message_id = ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = inbound_messages.message_id)",
+			)
+			.get(requestId) as {
+			origin_ref_json: string;
+			origin_key: string;
+			source: string;
+			turn_state: string | null;
+		} | null;
+		if (
+			request?.source !== "platform" ||
+			request.origin_key !== owner ||
+			!["accepted", "done"].includes(request.turn_state ?? "")
+		)
+			throw new ProtocolError(
+				"unauthorized",
+				"request must be an accepted platform message in the caller conversation",
+			);
+		const existing = this.get(requestId);
+		if (existing && this.quarantined(requestId))
+			throw new ProtocolError("unauthorized", "request evidence is quarantined");
+		if (existing && existing.state !== "open")
+			throw new ProtocolError("invalid_params", "request answer is already closed");
+		const origin = validateOriginRef(JSON.parse(request.origin_ref_json));
+		if (originKey(origin) !== owner)
+			throw new ProtocolError("unauthorized", "request origin evidence does not match its owner");
+		const originRefJson = resolveLaneReportOrigin(
+			{ kind: "persona", originKey: owner, origin, triggerMessageId: requestId },
+			request.origin_ref_json,
+		);
+		return { originRefJson, answerOriginKey: originKey(validateOriginRef(JSON.parse(originRefJson))) };
+	}
+
+	admit(tx: WriteTx, requestId: string, owner: string, jobId: string, opRef: string, at: string): void {
+		const route = this.validateRequest(requestId, owner);
+		const existing = this.get(requestId);
+		if (existing) {
+			if (!existing.work.some((link) => link.opRef === opRef))
+				this.put(tx, { ...existing, work: [...existing.work, { jobId, opRef }], lastProgressAt: at });
+			return;
+		}
+		this.put(tx, {
+			requestId,
+			originKey: owner,
+			...route,
+			work: [{ jobId, opRef }],
+			state: "open",
+			createdAt: at,
+			lastProgressAt: at,
+			nextCheckAt: new Date(Date.parse(at) + ANSWER_CHECK_MS).toISOString(),
+			lastRecoveryAt: null,
+			recoverySequence: 0,
+			blocker: null,
+			nextAction: "await_work",
+			deliveryId: null,
+			deliveredAt: null,
+			acknowledgedAt: null,
+		});
+	}
+
+	put(tx: WriteTx, row: RequesterAnswer): void {
+		this.#db
+			.prepare(
+				"INSERT INTO requester_answers (request_id, origin_key, state, created_at, next_check_at, delivery_id, record_json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO UPDATE SET state=excluded.state, next_check_at=excluded.next_check_at, delivery_id=excluded.delivery_id, record_json=excluded.record_json",
+			)
+			.run(
+				tx,
+				row.requestId,
+				row.originKey,
+				row.state,
+				row.createdAt,
+				row.nextCheckAt,
+				row.deliveryId,
+				JSON.stringify(row),
+			);
+	}
+
+	correlate(tx: WriteTx, owner: string, requestIds: readonly string[], deliveryId: string, at: string): void {
+		if (
+			requestIds.every((id) => {
+				const row = this.get(id);
+				return row?.originKey === owner && row.deliveryId === deliveryId && row.state === "delivered";
+			})
+		)
+			return;
+		const delivery = this.#db
+			.prepare("SELECT origin_key, state, payload_json, updated_at FROM deliveries WHERE delivery_id = ?")
+			.get(deliveryId) as { origin_key: string; state: string; payload_json: string; updated_at: string } | null;
+		if (!delivery) throw new ProtocolError("invalid_params", "unknown answer delivery");
+		const payload = JSON.parse(delivery.payload_json) as { text?: unknown; reaction?: unknown; origin?: unknown };
+		if (
+			!payload.origin ||
+			originKey(validateOriginRef(payload.origin as Parameters<typeof validateOriginRef>[0])) !== delivery.origin_key
+		)
+			throw new ProtocolError("invalid_params", "answer delivery origin evidence is inconsistent");
+		if (
+			typeof payload.text !== "string" ||
+			!payload.text.trim() ||
+			isSilentOutput(payload.text) ||
+			payload.reaction !== undefined
+		)
+			throw new ProtocolError("invalid_params", "answer delivery must contain a coordinator response");
+		const rows = requestIds.map((id) => {
+			const row = this.get(id);
+			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== delivery.origin_key)
+				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
+			if (row.deliveryId && row.deliveryId !== deliveryId)
+				throw new ProtocolError(
+					"invalid_params",
+					"request already has a correlated delivery; reconcile it rather than resend",
+				);
+			return row;
+		});
+		for (const row of rows) {
+			const confirmed = delivery.state === "confirmed";
+			this.put(tx, {
+				...row,
+				deliveryId,
+				state: confirmed ? "delivered" : "open",
+				deliveredAt: confirmed ? delivery.updated_at : null,
+				nextCheckAt: at,
+				blocker: confirmed ? null : "delivery_unconfirmed",
+				nextAction: confirmed ? "none" : "reconcile_delivery",
+			});
+		}
+	}
+
+	/** Receipt reconciliation never sends or requeues a delivery. Closure is persisted before retention can remove proof. */
+	reconcileConfirmed(tx: WriteTx): void {
+		const rows = this.#db
+			.prepare(
+				"SELECT a.record_json, d.updated_at FROM requester_answers a JOIN deliveries d ON d.delivery_id = a.delivery_id WHERE a.state = 'open' AND d.state = 'confirmed'",
+			)
+			.all() as Array<{ record_json: string; updated_at: string }>;
+		for (const row of rows) {
+			const answer = JSON.parse(row.record_json) as RequesterAnswer;
+			this.put(tx, { ...answer, state: "delivered", deliveredAt: row.updated_at, blocker: null, nextAction: "none" });
+		}
+	}
+
+	due(at: string): RequesterAnswer[] {
+		return (
+			this.#db
+				.prepare(
+					"SELECT record_json FROM requester_answers WHERE state = 'open' AND next_check_at <= ? ORDER BY next_check_at, request_id LIMIT ?",
+				)
+				.all(at, MAX_RECOVERY_ROWS) as Array<{ record_json: string }>
+		).map((row) => JSON.parse(row.record_json) as RequesterAnswer);
+	}
+
+	nudgeId(row: RequesterAnswer): string {
+		return `requester-answer/${createHash("sha256").update(row.requestId).digest("hex")}/${row.recoverySequence + 1}`;
+	}
+}

@@ -1,5 +1,6 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { StoreCore, type StoreOpenOptions } from "./core";
+import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
 import { InboxGroup, RETENTION_BATCH_ROWS } from "./groups/inbox";
 import { JournalGroup } from "./groups/journal";
@@ -42,6 +43,7 @@ export class Store {
 	readonly outbox: OutboxGroup;
 	readonly inbox: InboxGroup;
 	readonly work: WorkGroup;
+	readonly answers: AnswersGroup;
 	readonly monitors: MonitorsGroup;
 	readonly memory: MemoryGroup;
 	readonly journal: JournalGroup;
@@ -52,6 +54,7 @@ export class Store {
 		this.outbox = new OutboxGroup(core);
 		this.inbox = new InboxGroup(core);
 		this.work = new WorkGroup(core);
+		this.answers = new AnswersGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);
 		this.journal = new JournalGroup(core);
@@ -122,6 +125,7 @@ export class Store {
 				if (runtime?.settledAt === null) openWork++;
 			}
 			openWork += this.work.laneReportOpenCount();
+			openWork += this.answers.openCount();
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}
@@ -149,6 +153,7 @@ export class Store {
 		};
 		return this.transaction((tx) => {
 			const deleted: Record<string, number> = {};
+			this.answers.reconcileConfirmed(tx);
 			let more = false;
 			const note = (table: string, count: number) => {
 				deleted[table] = count;

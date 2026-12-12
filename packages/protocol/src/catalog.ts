@@ -748,6 +748,8 @@ export function isWorkRefusalCause(value: unknown): value is string {
 
 /** A worker gjc session run: an isolated coding-register session doing delegated work. */
 export interface WorkRunParams {
+	/** Explicit accepted inbound message whose final answer this work owes. work.start only. */
+	readonly requestId?: string;
 	/** Stable worker name; the same name resumes the same gjc session. */
 	readonly name: string;
 	readonly text: string;
@@ -784,6 +786,39 @@ export interface WorkRunParams {
 
 /** Asynchronous starts and synchronous runs share the same caller metadata. */
 export type WorkStartParams = WorkRunParams;
+
+export interface RequesterAnswer {
+	readonly requestId: string;
+	readonly originKey: string;
+	readonly originRefJson: string;
+	readonly answerOriginKey: string;
+	readonly work: readonly { readonly jobId: string; readonly opRef: string }[];
+	readonly state: "open" | "delivered";
+	readonly createdAt: string;
+	readonly lastProgressAt: string;
+	readonly nextCheckAt: string;
+	readonly lastRecoveryAt: string | null;
+	readonly recoverySequence: number;
+	readonly blocker: string | null;
+	readonly nextAction: "await_work" | "retrieve_result_or_blocker" | "reconcile_delivery" | "restore_owner" | "none";
+	readonly deliveryId: string | null;
+	readonly deliveredAt: string | null;
+	/** Delivery confirmation is not human acknowledgement. */
+	readonly acknowledgedAt: string | null;
+}
+
+export interface WorkAnswersParams {
+	readonly action: "list" | "resolve";
+	readonly callerSessionId: string;
+	readonly requestIds?: readonly string[];
+	readonly deliveryId?: string;
+	/** Concise coordinator-authored answer, atomically linked before delivery. Mutually exclusive with deliveryId. */
+	readonly text?: string;
+	readonly offset?: number;
+}
+export interface WorkAnswersResult {
+	readonly answers: readonly RequesterAnswer[];
+}
 
 export type WorkStartResult =
 	| {
@@ -1449,6 +1484,7 @@ export interface VerbCatalogV01 {
 	"work.run": { params: WorkRunParams; result: WorkRunResult };
 
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
+	"work.answers": { params: WorkAnswersParams; result: WorkAnswersResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
@@ -1502,6 +1538,7 @@ export const VERBS_V01 = [
 	"ops.deliveries",
 	"work.run",
 	"work.start",
+	"work.answers",
 	"work.status",
 	"work.steer",
 	"work.jobs",
