@@ -2475,6 +2475,116 @@ test("broker restore succeeds but verification fails records recovery_required s
 	}
 });
 
+test("non-zero provision exit after successful stop does not attempt drain-path recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+
+	// Set up gjc symlinks and versions
+	const gjcPrefix = join(home, "gjc");
+	await mkdir(gjcPrefix);
+	const version = "0.19.0";
+
+	const versionDir = join(gjcPrefix, version, "bin");
+	await mkdir(versionDir, { recursive: true });
+	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+
+	const currentLink = join(gjcPrefix, "current");
+	await symlink(version, currentLink, "dir");
+
+	// Create the binary and provision manifest
+	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
+	await mkdir(join(home, "broker", "provision"), { recursive: true });
+	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
+
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	const commands: string[][] = [];
+	let brokerStopped = false;
+	let brokerRunning = true;
+	let provisionCalled = false;
+	let clock = Date.now();
+
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-provision-nonzero",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					brokerStopped = true;
+					brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) {
+					provisionCalled = true;
+					// Return non-zero status (not 1, 3, or 4; use 2 as an unexpected error)
+					return 2;
+				}
+				if (command[1] === "bootstrap") {
+					// Should not be called if provision fails
+					brokerRunning = true;
+					await brokerLease?.release();
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") {
+					return brokerRunning ? { pid: process.pid } : undefined;
+				}
+				return undefined;
+			},
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			now: () => clock,
+			sleep: async (ms: number) => {
+				clock += ms;
+			},
+			binaryModifiedAt: async () => clock - 10_000,
+			verifyTimeoutMs: 5_000,
+			pollMs: 1_000,
+			prepareRestartDrain: async () => {
+				const drainController = new AbortController();
+				const obj = {
+					superseded: drainController.signal,
+					assertActive: async () => {
+						// Should not throw since provision fails before drain is checked
+					},
+					cancel: async () => {},
+					close: async () => {},
+				};
+				return obj;
+			},
+		});
+
+		// Verify that broker stop succeeded
+		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
+		expect(stopCommand).toBeDefined();
+
+		// Verify that provision was attempted
+		expect(provisionCalled).toBe(true);
+
+		// Verify that bootstrap was NOT attempted (provision failed)
+		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
+		expect(bootstrapCommand).toBeUndefined();
+
+		// Verify receipt shows not_attempted state (failure was not drain-related)
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.brokerRecoveryState).toBe("not_attempted");
+		expect(brokerStep?.brokerRecoveryReason).toBe("failure was not a drain-deadline failure");
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
 test("broker restart on linux systemd with drain failure after stop", async () => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");

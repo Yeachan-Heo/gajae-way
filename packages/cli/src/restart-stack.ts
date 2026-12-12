@@ -784,6 +784,8 @@ async function runRestartStackWithLease(
 	let brokerStepStartedNewBroker = false;
 	/** True once the broker stop command for an update has succeeded. */
 	let brokerStopSucceeded = false;
+	/** True when a drain-deadline failure occurs after broker stop (not supersession). */
+	let hadDrainDeadlineFailure = false;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -965,6 +967,16 @@ async function runRestartStackWithLease(
 				receipt.state = "indeterminate";
 				receipt.detail = step.detail;
 			}
+			// Track if this was a drain-deadline failure (after broker stop, not supersession)
+			if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update" && brokerStopSucceeded) {
+				if (restartDrain?.superseded.aborted) {
+					// Superseded drain, not a drain-deadline failure
+					hadDrainDeadlineFailure = false;
+				} else {
+					// Error after broker stop that's not from supersession = drain-deadline failure
+					hadDrainDeadlineFailure = true;
+				}
+			}
 		}
 		if (step.label === "dev.gajaeway.gateway" && step.result === "ok") gatewayRestarted = true;
 		if (
@@ -983,16 +995,12 @@ async function runRestartStackWithLease(
 			// (from assertActive, not from superseded). Only restore if the new broker
 			// hasn't been started yet (#929). Only attempt recovery for drain-deadline failures,
 			// not for other command failures or superseded drains (#929).
-			const isDrainDeadlineFailure =
-				step.detail !== undefined &&
-				step.detail.includes("persona turn delivery was not confirmed") &&
-				!step.detail.includes("superseded");
 			if (
 				step.label === "dev.gajaeway.broker" &&
 				brokerStopSucceeded &&
 				!brokerStepStartedNewBroker &&
 				receipt.trigger === "update" &&
-				isDrainDeadlineFailure
+				hadDrainDeadlineFailure
 			) {
 				const originalFailure = step.detail;
 				step.brokerRecoveryState = "recovery_required";
@@ -1016,7 +1024,22 @@ async function runRestartStackWithLease(
 					// Call runner directly (not runServiceCommand) to bypass drain checks,
 					// as the drain may still be in a failed state (#929).
 					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
-					const restoreStatus = await runner(restoreCommand);
+					const controller = new AbortController();
+					let timedOut = false;
+					const timeout = setTimeout(() => {
+						timedOut = true;
+						controller.abort();
+					}, commandTimeoutMs);
+					let restoreStatus: number;
+					try {
+						restoreStatus = await runner(restoreCommand, { signal: controller.signal });
+					} catch (error) {
+						clearTimeout(timeout);
+						if (!timedOut) throw error;
+						throw new Error(`broker restore timed out after ${commandTimeoutMs}ms: ${restoreCommand.join(" ")}`);
+					} finally {
+						clearTimeout(timeout);
+					}
 					if (restoreStatus !== 0) {
 						step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
 						step.brokerRecoveryState = "recovery_required";
@@ -1031,7 +1054,8 @@ async function runRestartStackWithLease(
 							// Capture the thrown verify error (P3)
 							verifyError = error instanceof Error ? error.message : String(error);
 						}
-						if (step.result === "ok") {
+						// After verifyStep, step.result could be any RestartStepResult; check if restoration succeeded
+						if ((step.result as RestartStepResult) === "ok") {
 							// Broker successfully restored and verified; mark it as recovered
 							step.result = "failed"; // Keep result as failed since the step failed initially
 							step.detail = `${originalFailure}; broker recovered and verified`;
@@ -1060,7 +1084,7 @@ async function runRestartStackWithLease(
 				} else if (brokerStepStartedNewBroker) {
 					step.brokerRecoveryState = "not_attempted";
 					step.brokerRecoveryReason = "new broker was already started";
-				} else if (!isDrainDeadlineFailure) {
+				} else if (!hadDrainDeadlineFailure) {
 					step.brokerRecoveryState = "not_attempted";
 					step.brokerRecoveryReason = "failure was not a drain-deadline failure";
 				}
