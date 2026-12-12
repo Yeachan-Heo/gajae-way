@@ -1,0 +1,49 @@
+import { Database } from "bun:sqlite";
+import { expect, test } from "bun:test";
+import { runMigrations } from "../src/store/migrations";
+
+test("v44 disposition upgrade preserves lane rows and journal sequence with closed state constraints", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
+		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);`);
+		const states = ["running", "attempt_ended", "awaiting_operator", "awaiting_checks", "stalled", "done", "aborted"];
+		for (const [index, state] of states.entries()) {
+			db.query("INSERT INTO lane_jobs VALUES (?, ?, 'work/test', '/tmp/test', ?, '{}', 'created', 'updated')").run(
+				`job-${index}`,
+				`lane-${index}`,
+				state,
+			);
+			db.query(
+				"INSERT INTO work_journal (entity,entity_key,event_type,row_json,recorded_at) VALUES ('lane_job', ?, ?, '{}', 'recorded')",
+			).run(`job-${index}`, `lane_job_${state}`);
+		}
+		db.exec(
+			"INSERT INTO work_journal VALUES (99, 'lane_job', 'pruned', 'baseline', '{}', 'old'); DELETE FROM work_journal WHERE seq = 99",
+		);
+		const lanes = db.query("SELECT * FROM lane_jobs ORDER BY job_id").all();
+		const events = db.query("SELECT * FROM work_journal ORDER BY seq").all();
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 43,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
+		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
+		db.exec("UPDATE lane_jobs SET state = 'disposed' WHERE job_id = 'job-0'");
+		db.exec(
+			"INSERT INTO work_journal (entity,entity_key,event_type,row_json,recorded_at) VALUES ('lane_job','job-0','lane_job_disposed','{}','disposed')",
+		);
+		expect(db.query("SELECT MAX(seq) AS seq FROM work_journal").get()).toEqual({ seq: 100 });
+		expect(() => db.exec("UPDATE lane_jobs SET state = 'unknown'")).toThrow();
+		expect(() => db.exec("UPDATE work_journal SET event_type = 'unknown'")).toThrow();
+		db.exec("INSERT INTO broker_quarantine VALUES ('work', 'job-0')");
+		expect(() => db.exec("DELETE FROM lane_jobs WHERE job_id = 'job-0'")).toThrow("quarantined");
+	} finally {
+		db.close();
+	}
+});

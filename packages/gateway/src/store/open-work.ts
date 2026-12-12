@@ -218,7 +218,7 @@ export function collectOpenWork(read: OpenWorkRead, options: { scope: OpenWorkSc
 			continue;
 		}
 		const openAttempts = record.attempts.filter((attempt) => attempt.endedAt === undefined);
-		if (openAttempts.length > 0 || !["done", "aborted"].includes(record.state)) {
+		if (openAttempts.length > 0 || !["done", "aborted", "disposed"].includes(record.state)) {
 			laneJobs.push({
 				jobId: row.job_id,
 				laneKey: row.lane_key,

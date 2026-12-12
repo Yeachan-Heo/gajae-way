@@ -68,12 +68,236 @@ afterEach(async () => {
 });
 const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "work-results" };
 
+async function disposableFixture(broker = false) {
+	const f = await fixture();
+	if (broker) initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
+	const opRef = `op-${crypto.randomUUID()}`;
+	const sessionId = crypto.randomUUID();
+	const record = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({
+				jobId: laneJobIdentity("dispose").jobId,
+				branch: "work/dispose",
+				worktreePath: f.directory,
+			}),
+			{ opRef, sessionId, startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "terminal_uncertain",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) => {
+		if (!broker) f.db.bindings.bind(tx, workSessionKey("dispose"), "");
+		f.db.work.putLaneJob(tx, {
+			...record,
+			state: "awaiting_operator",
+			laneKey: laneJobIdentity("dispose").laneKey,
+			json: JSON.stringify({ ...record, state: "awaiting_operator" }),
+		});
+	});
+	return {
+		...f,
+		params: {
+			name: "dispose",
+			opRef,
+			reason: "Superseded by verified successor",
+			evidence: "https://example.test/decision/1",
+			key: "decision-1",
+		},
+	};
+}
+
+test("dispose unbound hold is durable, preserves evidence and repeats across restart", async () => {
+	const f = await disposableFixture();
+	expect(await f.lanes.retire("dispose", "operator")).toMatchObject({ retired: false });
+	const result = await f.manager.dispose(f.params);
+	expect(result.disposition).toMatchObject({ actor: "local-operator", opRef: f.params.opRef, reason: f.params.reason });
+	expect(f.job("dispose")).toMatchObject({ state: "disposed", attempts: [{ endState: "terminal_uncertain" }] });
+	const restarted = await f.restart();
+	expect(await restarted.dispose(f.params)).toEqual(result);
+	expect((await restarted.status({ name: "dispose" })).disposition).toEqual(result.disposition);
+	expect(f.port.closes).toHaveLength(0);
+});
+
+test("dispose rejects missing reason, stale attempt, conflicting replay and unauthorized actor", async () => {
+	const f = await disposableFixture();
+	for (const patch of [
+		{ reason: " " },
+		{ opRef: `op-${crypto.randomUUID()}` },
+		{ callerSessionId: crypto.randomUUID() },
+	])
+		await expect(f.manager.dispose({ ...f.params, ...patch })).rejects.toThrow();
+	await f.manager.dispose(f.params);
+	await expect(f.manager.dispose({ ...f.params, reason: "different" })).rejects.toThrow();
+});
+
+test("dispose dry-run leaves journal state unchanged and live bindings reject", async () => {
+	const f = await disposableFixture();
+	const before = f.db.work.projectionRows();
+	expect(await f.manager.dispose({ ...f.params, dryRun: true })).toMatchObject({ eligible: true });
+	expect(f.db.work.projectionRows()).toEqual(before);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("dispose"), crypto.randomUUID()));
+	await expect(f.manager.dispose(f.params)).rejects.toThrow();
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose rechecks binding under shared execution lock", async () => {
+	const f = await disposableFixture();
+	const gate = deferred<void>();
+	const entered = deferred<void>();
+	const rebind = f.port.runExclusive(workSessionKey("dispose"), async () => {
+		entered.resolve();
+		await gate.promise;
+		f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("dispose"), crypto.randomUUID()));
+	});
+	await entered.promise;
+	const disposing = f.manager.dispose(f.params);
+	gate.resolve();
+	await rebind;
+	await expect(disposing).rejects.toThrow();
+	expect(f.port.closes).toHaveLength(0);
+});
+
 test("managed repository and worktree paths preserve exact lane-name identity", () => {
 	const root = "/tmp/gajaeway";
 	expect(managedLaneRepositoryPath(root, "Foo")).not.toBe(managedLaneRepositoryPath(root, "foo"));
 	expect(managedLaneRepositoryPath(root, "Foo")).toBe(join(root, "repositories", Buffer.from("Foo").toString("hex")));
 	expect(managedLaneWorktreePath(root, "Foo")).not.toBe(managedLaneWorktreePath(root, "foo"));
 	expect(managedLaneWorktreePath(root, "Foo")).toBe(join(root, "lanes", Buffer.from("Foo").toString("hex")));
+});
+
+test("dispose refuses unsettled and concurrently superseded attempts", async () => {
+	const f = await disposableFixture();
+	const original = f.job("dispose");
+	const gate = deferred<void>();
+	const entered = deferred<void>();
+	const next = appendAttempt(original, {
+		opRef: `op-${crypto.randomUUID()}`,
+		sessionId: crypto.randomUUID(),
+		startedAt: new Date().toISOString(),
+	});
+	const advance = f.port.runExclusive(workSessionKey("dispose"), async () => {
+		entered.resolve();
+		await gate.promise;
+		f.db.transaction((tx) =>
+			f.db.work.putLaneJob(tx, { ...next, laneKey: laneJobIdentity("dispose").laneKey, json: JSON.stringify(next) }),
+		);
+	});
+	await entered.promise;
+	const disposing = f.manager.dispose(f.params);
+	gate.resolve();
+	await advance;
+	await expect(disposing).rejects.toThrow("attempt changed");
+	await expect(f.manager.dispose({ ...f.params, opRef: next.attempts.at(-1)!.opRef })).rejects.toThrow("settled");
+	expect(f.job("dispose").attempts).toEqual(next.attempts);
+	expect(f.port.closes).toHaveLength(0);
+});
+
+test("dispose owner authorization rejects a different known conversation", async () => {
+	const f = await disposableFixture();
+	f.setOwnerTarget(origin);
+	const ownerSession = crypto.randomUUID();
+	const otherSession = crypto.randomUUID();
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, originKey(origin), ownerSession);
+		f.db.bindings.bind(tx, "discord/channel/other", otherSession);
+	});
+	await expect(f.manager.dispose({ ...f.params, callerSessionId: otherSession })).rejects.toThrow("owning");
+	expect((await f.manager.dispose({ ...f.params, callerSessionId: ownerSession })).disposition.actor).toBe(
+		originKey(origin),
+	);
+});
+
+test("dispose journal rollback, replay and retries retain exactly one audit event", async () => {
+	const f = await disposableFixture();
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		raw.exec(
+			"CREATE TRIGGER reject_disposition BEFORE INSERT ON work_journal WHEN NEW.event_type = 'lane_job_disposed' BEGIN SELECT RAISE(ABORT, 'simulated crash before commit'); END",
+		);
+		await expect(f.manager.dispose(f.params)).rejects.toThrow("simulated crash");
+		expect(f.job("dispose").state).toBe("awaiting_operator");
+		raw.exec("DROP TRIGGER reject_disposition");
+		const result = await f.manager.dispose(f.params);
+		raw.exec("DELETE FROM lane_jobs");
+		f.db.replayJournal();
+		expect(f.job("dispose").disposition).toEqual(result.disposition);
+		await f.manager.dispose(f.params);
+		expect(
+			raw.query("SELECT COUNT(*) AS count FROM work_journal WHERE event_type = 'lane_job_disposed'").get(),
+		).toEqual({ count: 1 });
+	} finally {
+		raw.close();
+	}
+});
+
+test("dispose rejects live uncertain operation and unknown liveness", async () => {
+	const f = await disposableFixture();
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	f.port.liveness = async () => ({ live: undefined, disowned: false });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose rejects quarantined ownership", async () => {
+	const f = await disposableFixture();
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, laneJobIdentity("dispose").jobId));
+	await expect(f.manager.dispose(f.params)).rejects.toThrow();
+	expect(f.job("dispose").state).toBe("awaiting_operator");
+});
+
+test("dispose rejects durable pending attempt dispatch", async () => {
+	const f = await disposableFixture(true);
+	const authority = f.db.bindings.brokerAuthority();
+	if (!authority) throw new Error("fixture authority missing");
+	const attempt = f.job("dispose").attempts[0];
+	if (!attempt) throw new Error("fixture attempt missing");
+	f.db.transaction((tx) =>
+		f.db.bindings.beginBrokerOperation(tx, authority, {
+			operation: "turn.prompt",
+			scope: JSON.stringify([attempt.sessionId, attempt.opRef]),
+			operationRef: attempt.opRef,
+			requestJson: "{}",
+		}),
+	);
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("dispatch pending");
+});
+
+test("dispose fixture batch accounts for 401 decisions and leaves 16 retained lanes untouched", async () => {
+	const f = await fixture();
+	const states = ["completed", "failed", "terminal_missing_receipt", "terminal_uncertain"] as const;
+	const records = Array.from({ length: 417 }, (_, i) => {
+		const name = `batch-${i}`;
+		const opRef = `op-${crypto.randomUUID()}`;
+		const record = closeAttempt({
+			record: appendAttempt(
+				createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: `work/${name}`, worktreePath: f.directory }),
+				{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+			),
+			opRef,
+			endState: states[i % states.length] ?? "failed",
+			endedAt: new Date().toISOString(),
+		});
+		return { name, record: { ...record, state: "awaiting_operator" as const } };
+	});
+	f.db.transaction((tx) => {
+		for (const { name, record } of records)
+			f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) });
+	});
+	for (const { name, record } of records.slice(0, 401)) {
+		await f.manager.dispose({
+			name,
+			opRef: record.attempts[0]?.opRef,
+			reason: "reviewed supersession",
+			evidence: `review:${name}`,
+			key: `decision:${name}`,
+		});
+		expect(f.job(name).attempts).toEqual(record.attempts);
+	}
+	expect(f.db.work.laneJobRows().filter((row) => row.state === "disposed")).toHaveLength(401);
+	expect(f.db.work.laneJobRows().filter((row) => row.state === "awaiting_operator")).toHaveLength(16);
+	for (const { name, record } of records.slice(401)) expect(f.job(name)).toEqual(record);
 });
 
 async function until(predicate: () => boolean): Promise<void> {
