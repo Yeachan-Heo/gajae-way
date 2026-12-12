@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 39;
+export const LATEST_SCHEMA_VERSION = 44;
 
 export interface MigrationHost {
 	readonly database: {
@@ -233,8 +233,7 @@ ALTER TABLE monitor_slots ADD COLUMN event_id TEXT;`,
 		host.withTransaction(() => {
 			// Issue #20: per-conversation model override. This lives beside session
 			// state rather than in config.json, because config is the owner's file
-			// (a slash command must not race their editor) and `model` is not a
-			// reloadable field, so a config write would not be read until restart.
+			// (a slash command must not race their editor).
 			host.database.execute(
 				"CREATE TABLE IF NOT EXISTS conversation_model (origin_key TEXT PRIMARY KEY, selection_json TEXT NOT NULL, set_by TEXT, updated_at TEXT NOT NULL)",
 			);
@@ -884,6 +883,127 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(39, new Date().toISOString());
+		});
+	}
+	if (current < 40) {
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("context_roll_tokens"))
+				host.database.execute("ALTER TABLE monitors ADD COLUMN context_roll_tokens INTEGER");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(40, new Date().toISOString());
+		});
+	}
+	if (current < 41) {
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+					.all()
+					.map((row) => row.name),
+			);
+			const additions: Array<[string, string]> = [
+				["session_id", "TEXT"],
+				["op_ref", "TEXT"],
+			];
+			for (const [name, declaration] of additions)
+				if (!columns.has(name)) host.database.execute(`ALTER TABLE monitor_failures ADD COLUMN ${name} ${declaration}`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(41, new Date().toISOString());
+		});
+	}
+	if (current < 42) {
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(inbound_messages)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("images_json"))
+				host.database.execute("ALTER TABLE inbound_messages ADD COLUMN images_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(42, new Date().toISOString());
+		});
+	}
+	if (current < 43) {
+		// Follow-up to #738: the idle-fenced close (`session.close` with `ifIdle: true`)
+		// is journaled as its own operation kind, distinct from the forced close.
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE broker_operations_v43 (
+					authority_key TEXT NOT NULL,
+					operation TEXT NOT NULL CHECK(operation IN ('session.create','turn.prompt','session.close','session.close_if_idle')),
+					scope TEXT NOT NULL,
+					operation_ref TEXT NOT NULL,
+					request_json TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+					result_json TEXT,
+					created_at TEXT NOT NULL,
+					completed_at TEXT,
+					PRIMARY KEY(authority_key, operation, scope),
+					CHECK((state = 'complete' AND result_json IS NOT NULL AND completed_at IS NOT NULL) OR (state = 'pending' AND result_json IS NULL AND completed_at IS NULL))
+				);
+				INSERT INTO broker_operations_v43 (authority_key, operation, scope, operation_ref, request_json, state, result_json, created_at, completed_at)
+					SELECT authority_key, operation, scope, operation_ref, request_json, state, result_json, created_at, completed_at FROM broker_operations;
+				DROP TABLE broker_operations;
+				ALTER TABLE broker_operations_v43 RENAME TO broker_operations;
+				CREATE INDEX IF NOT EXISTS broker_operations_completed ON broker_operations(state, completed_at);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(43, new Date().toISOString());
+		});
+	}
+	if (current < 44) {
+		host.withTransaction(() => {
+			const sequence =
+				host.database.statement<{ seq: number }>("SELECT seq FROM sqlite_sequence WHERE name = 'work_journal'").get()
+					?.seq ?? 0;
+			host.database.execute(`
+				CREATE TABLE lane_jobs_v44 (
+					job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted','disposed')),
+					record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+				);
+				INSERT INTO lane_jobs_v44 SELECT * FROM lane_jobs;
+				DROP TABLE lane_jobs;
+				ALTER TABLE lane_jobs_v44 RENAME TO lane_jobs;
+				CREATE TRIGGER lane_jobs_quarantine_update BEFORE UPDATE ON lane_jobs
+				WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
+				BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+				CREATE TRIGGER lane_jobs_quarantine_delete BEFORE DELETE ON lane_jobs
+				WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
+				BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
+				CREATE TABLE work_journal_v44 (
+					seq INTEGER PRIMARY KEY AUTOINCREMENT,
+					entity TEXT NOT NULL CHECK(entity IN ('attempt','lane_job','delivery')),
+					entity_key TEXT NOT NULL,
+					event_type TEXT NOT NULL CHECK(event_type IN (
+						'baseline','attempt_started','attempt_accepted','attempt_terminal','attempt_updated','attempt_settled','attempt_reconciled',
+						'lane_job_running','lane_job_attempt_ended','lane_job_awaiting_operator','lane_job_awaiting_checks','lane_job_stalled','lane_job_done','lane_job_aborted','lane_job_disposed',
+						'delivery_queued','delivery_inflight','delivery_confirmed','delivery_failed','delivery_expired','delivery_requeued','delivery_deleted'
+					)),
+					row_json TEXT CHECK(row_json IS NULL OR json_valid(row_json)), recorded_at TEXT NOT NULL
+				);
+				INSERT INTO work_journal_v44 SELECT * FROM work_journal;
+				DROP TABLE work_journal;
+				ALTER TABLE work_journal_v44 RENAME TO work_journal;
+				CREATE INDEX work_journal_entity_key ON work_journal(entity, entity_key, seq);
+				CREATE INDEX work_journal_recorded_at ON work_journal(recorded_at);
+			`);
+			host.database.statement("UPDATE sqlite_sequence SET seq = MAX(seq, ?) WHERE name = 'work_journal'").run(sequence);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(44, new Date().toISOString());
 		});
 	}
 }
