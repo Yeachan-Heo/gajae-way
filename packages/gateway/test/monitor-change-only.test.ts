@@ -1,0 +1,247 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { OriginRef } from "@gajae-gateway/protocol";
+import type { GatewayConfig } from "../src/config";
+import { MONITOR_AUTHORING_HEADER } from "../src/monitors/propagate";
+import { MonitorRegistry } from "../src/monitors/registry";
+import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { Store } from "../src/store";
+import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
+
+let directory = "";
+let database: Store | undefined;
+let server: GatewayServer | undefined;
+let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+
+afterEach(async () => {
+	socket?.end();
+	socket = undefined;
+	await server?.stop();
+	server = undefined;
+	database?.close();
+	database = undefined;
+	if (directory) await rm(directory, { recursive: true, force: true });
+	directory = "";
+});
+
+const target: OriginRef = { platform: "slack", kind: "channel", conversationId: "change-only-test" };
+type Fact = { factKey: string; revision: string; note: string };
+const fact = (key: string, revision = "v1"): Fact => ({
+	factKey: `repo/pr/${key}`,
+	revision,
+	note: `Pull request ${key} has outcome ${revision}.`,
+});
+
+async function waitFor<T>(read: () => T | undefined, label: string): Promise<T> {
+	for (let attempt = 0; attempt < 400; attempt++) {
+		const value = read();
+		if (value !== undefined) return value;
+		await Bun.sleep(5);
+	}
+	throw new Error(`timed out waiting for ${label}`);
+}
+
+async function setupTestGateway() {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-change-only-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+	};
+	const db = await Store.open(config.dbPath);
+	database = db;
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => `${key}-session-${epoch}`,
+		respond: async (_sessionId, text) => {
+			if (!text.startsWith(MONITOR_AUTHORING_HEADER)) return "[SILENT]";
+			const match = text.match(/\[.*\]$/s);
+			if (!match) throw new Error("monitor prompt has no event array");
+			const events = JSON.parse(match[0]) as Array<{ eventId: string; payload: Fact }>;
+			return JSON.stringify(events.map(({ eventId, payload }) => ({ eventId, ...payload })));
+		},
+	});
+	attachTestBrokerOwnership(db, sessionPort, config.gjc.agentDir);
+	const monitor = new MonitorRegistry(db).add({
+		name: "change-only-watch",
+		trigger: { kind: "cron", schedule: "0 0 1 1 *" },
+		eventTypes: ["status.changed"],
+		channelTarget: { origin: target },
+		changeOnlyPolicy: true,
+		burstPolicy: "coalesce",
+	});
+	server = await startUnixServer({ config, database: db, sessionPort, onStop: () => db.close() });
+	const frames: Array<Record<string, unknown>> = [];
+	let buffered = "";
+	const connected = await Bun.connect({
+		unix: config.socketPath,
+		socket: {
+			data(_socket, data) {
+				buffered += Buffer.from(data).toString("utf8");
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line));
+			},
+		},
+	});
+	socket = connected;
+	connected.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+	await waitFor(() => frames.find((frame) => frame.type === "negotiated"), "negotiation");
+	const request = (verb: string, params: unknown) => ({
+		v: "0.1",
+		type: "request",
+		id: crypto.randomUUID(),
+		verb,
+		params,
+	});
+	const response = async (id: string) => {
+		const frame = await waitFor(() => frames.find((entry) => entry.id === id), `response ${id}`);
+		expect(frame.type).toBe("response");
+		return frame.result as Record<string, unknown>;
+	};
+	const call = async (verb: string, params: unknown) => {
+		const frame = request(verb, params);
+		connected.write(`${JSON.stringify(frame)}\n`);
+		return response(frame.id);
+	};
+	const deliveries = () =>
+		db.outbox.rows().filter((row) => JSON.parse(row.payload_json).origin?.conversationId === target.conversationId);
+	const submit = async (...facts: Fact[]) => {
+		// One write admits the whole burst before the existing 250ms coalesce window closes.
+		const requests = facts.map((payload) => request("monitor.test", { monitorId: monitor.monitorId, payload }));
+		connected.write(requests.map((frame) => `${JSON.stringify(frame)}\n`).join(""));
+		const eventIds = await Promise.all(requests.map(async ({ id }) => (await response(id)).eventId as string));
+		await waitFor(
+			() =>
+				eventIds.every((id) => {
+					const stage = db.monitors.eventGet(id)?.stage;
+					return (
+						stage === "authored" ||
+						stage === "authored_no_delivery" ||
+						stage === "failed" ||
+						stage === "failed_no_retry"
+					);
+				})
+					? true
+					: undefined,
+			"authoring settlement",
+		);
+		return eventIds;
+	};
+	const confirm = async (deliveryId: string) => {
+		expect(await call("delivery.confirm", { deliveryId })).toEqual({ settled: true });
+	};
+	return { db, monitor, config, call, submit, deliveries, confirm };
+}
+
+test("authored key/revision delivers once while both poll observations remain recorded", async () => {
+	const ctx = await setupTestGateway();
+	const [first] = await ctx.submit(fact("42"));
+	expect(ctx.deliveries()).toHaveLength(1);
+	expect(JSON.parse(ctx.deliveries()[0]!.payload_json).text).toBe(fact("42").note);
+	await ctx.confirm(ctx.deliveries()[0]!.delivery_id);
+	const repeat = { ...fact("42"), note: "The same pull request remains merged, with more explanation." };
+	const [second] = await ctx.submit(repeat);
+	expect(ctx.deliveries()).toHaveLength(1);
+	expect(ctx.db.monitors.eventGet(first!)?.stage).toBe("delivered");
+	expect(ctx.db.monitors.eventGet(second!)?.stage).toBe("authored_no_delivery");
+	expect(ctx.db.monitors.authoredOutput(first!)).toBe(fact("42").note);
+	expect(ctx.db.monitors.authoredOutput(second!)).toBe(repeat.note);
+	expect(ctx.db.monitors.eventRows().filter((row) => row.monitor_id === ctx.monitor.monitorId)).toHaveLength(2);
+});
+
+test("changed revision and regression after resolution are each reportable", async () => {
+	const ctx = await setupTestGateway();
+	for (const [index, revision] of ["v1", "v2", "v1"].entries()) {
+		const [eventId] = await ctx.submit(fact("42", revision));
+		expect(ctx.deliveries()).toHaveLength(index + 1);
+		const delivery = ctx.deliveries().find((row) => row.state !== "confirmed")!;
+		expect(JSON.parse(delivery.payload_json).text).toBe(fact("42", revision).note);
+		await ctx.confirm(delivery.delivery_id);
+		expect(ctx.db.monitors.eventGet(eventId!)?.stage).toBe("delivered");
+	}
+});
+
+test("an unconfirmed terminal failure does not suppress the next report", async () => {
+	const ctx = await setupTestGateway();
+	const [failed] = await ctx.submit(fact("42"));
+	const deliveryId = ctx.deliveries()[0]!.delivery_id;
+	for (let attempt = 0; attempt < 5; attempt++) {
+		expect(await ctx.call("delivery.fail", { deliveryId, reason: "adapter unavailable", ambiguous: false })).toEqual({
+			recorded: true,
+		});
+	}
+	expect(ctx.deliveries()[0]!.state).toBe("expired");
+	expect(ctx.db.monitors.eventGet(failed!)?.stage).toBe("failed_no_retry");
+	// A stale confirmation must not turn an expired report into confirmed fact state.
+	await ctx.confirm(deliveryId);
+	const [retry] = await ctx.submit(fact("42"));
+	expect(ctx.deliveries()).toHaveLength(2);
+	const replacement = ctx.deliveries().find((row) => row.delivery_id !== deliveryId)!;
+	expect(JSON.parse(replacement.payload_json).text).toBe(fact("42").note);
+	await ctx.confirm(replacement.delivery_id);
+	expect(ctx.db.monitors.eventGet(retry!)?.stage).toBe("delivered");
+});
+
+test("confirmation tracks both facts in a coalesced delivery", async () => {
+	const ctx = await setupTestGateway();
+	await ctx.submit(fact("A"), fact("B"));
+	expect(ctx.deliveries()).toHaveLength(1);
+	expect(JSON.parse(ctx.deliveries()[0]!.payload_json).text.split("\n").sort()).toEqual([
+		fact("A").note,
+		fact("B").note,
+	]);
+	await ctx.confirm(ctx.deliveries()[0]!.delivery_id);
+	const repeats = await ctx.submit(fact("A"), fact("B"));
+	expect(ctx.deliveries()).toHaveLength(1);
+	for (const id of repeats) expect(ctx.db.monitors.eventGet(id)?.stage).toBe("authored_no_delivery");
+});
+
+test("overlapping pending batches A+B then B+C admit only C in the second delivery", async () => {
+	const ctx = await setupTestGateway();
+	await ctx.submit(fact("A"), fact("B"));
+	expect(ctx.deliveries()).toHaveLength(1);
+	const first = ctx.deliveries()[0]!;
+	expect(first.state).not.toBe("confirmed");
+	const [duplicateB, newC] = await ctx.submit(fact("B"), fact("C"));
+	expect(ctx.deliveries()).toHaveLength(2);
+	const second = ctx.deliveries().find((row) => row.delivery_id !== first.delivery_id)!;
+	expect(JSON.parse(second.payload_json).text).toBe(fact("C").note);
+	expect(ctx.db.monitors.eventGet(duplicateB!)?.stage).toBe("authored_no_delivery");
+	await ctx.confirm(second.delivery_id);
+	expect(ctx.db.monitors.eventGet(newC!)?.stage).toBe("delivered");
+	await ctx.confirm(first.delivery_id);
+	const repeats = await ctx.submit(fact("A"), fact("B"), fact("C"));
+	expect(ctx.deliveries()).toHaveLength(2);
+	for (const id of repeats) expect(ctx.db.monitors.eventGet(id)?.stage).toBe("authored_no_delivery");
+});
+
+test("change-only policy survives closing the server and reopening its store", async () => {
+	const ctx = await setupTestGateway();
+	await ctx.submit(fact("42"));
+	await ctx.confirm(ctx.deliveries()[0]!.delivery_id);
+	socket?.end();
+	socket = undefined;
+	await server!.stop();
+	server = undefined;
+	database = undefined;
+	database = await Store.open(ctx.config.dbPath);
+	expect(new MonitorRegistry(database).get(ctx.monitor.monitorId)).toMatchObject({
+		changeOnlyPolicy: true,
+		channelTarget: { origin: target },
+	});
+});
+
+test("invalid authored fact key is rejected without admitting a delivery", async () => {
+	const ctx = await setupTestGateway();
+	const [eventId] = await ctx.submit({ ...fact("42"), factKey: "invalid key with spaces" });
+	expect(ctx.deliveries()).toHaveLength(0);
+	expect(ctx.db.monitors.eventGet(eventId!)?.stage).toBe("failed");
+	expect(ctx.db.monitors.failure(eventId!)).toBeDefined();
+	expect(ctx.db.monitors.authoredOutput(eventId!)).toBeUndefined();
+});

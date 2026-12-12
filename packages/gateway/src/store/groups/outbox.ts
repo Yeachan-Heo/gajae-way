@@ -97,6 +97,34 @@ export class OutboxGroup {
 		this.#journal = new JournalGroup(core);
 	}
 
+	/** Cross-owner cascades are forbidden. Remove both sets in the monitor deletion transaction. */
+	forgetMonitorFacts(tx: WriteTx, monitorId: string): void {
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE monitor_id = ?").run(tx, monitorId);
+		this.#db.prepare("DELETE FROM monitor_delivered_facts WHERE monitor_id = ?").run(tx, monitorId);
+	}
+
+	/** Reserve before composing the message. The deferred FK requires enqueue in this transaction. */
+	reserveMonitorFact(
+		tx: WriteTx,
+		deliveryId: string,
+		monitorId: string,
+		originKey: string,
+		factKey: string,
+		revision: string,
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					`INSERT INTO monitor_fact_reservations (monitor_id, origin_key, fact_key, revision, delivery_id)
+					 SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+					     SELECT 1 FROM monitor_delivered_facts WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?
+					 ) ON CONFLICT(monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+				)
+				.run(tx, monitorId, originKey, factKey, revision, deliveryId, monitorId, originKey, factKey, revision)
+				.changes === 1
+		);
+	}
+
 	/** Strict deduplicating enqueue used by composites: a reused id must name the same obligation. */
 	enqueue(
 		tx: WriteTx,
@@ -164,7 +192,23 @@ export class OutboxGroup {
 		if (!row) return "unknown";
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
+		// Use admission order, not ACK order: a late confirm must not undo a newer revision.
+		this.#db
+			.prepare(
+				`INSERT INTO monitor_delivered_facts (monitor_id, origin_key, fact_key, revision, admission)
+			 SELECT monitor_id, origin_key, fact_key, revision, admission FROM monitor_fact_reservations
+			 WHERE delivery_id = ?
+			 ON CONFLICT(monitor_id, origin_key, fact_key) DO UPDATE
+			 SET revision = excluded.revision, admission = excluded.admission
+			 WHERE excluded.admission > monitor_delivered_facts.admission`,
+			)
+			.run(tx, deliveryId);
+		this.#releaseFacts(tx, deliveryId);
 		return "transitioned";
+	}
+
+	#releaseFacts(tx: WriteTx, deliveryId: string): void {
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}
 
 	fail(tx: WriteTx, deliveryId: string, ambiguous = false, reason?: string): LedgerOutcome {
@@ -178,6 +222,7 @@ export class OutboxGroup {
 				? "expired"
 				: "pending";
 		this.#update(tx, deliveryId, "delivery_failed", state, attempts, classifyDeliveryError(reason));
+		if (state === "expired") this.#releaseFacts(tx, deliveryId);
 		return "transitioned";
 	}
 
@@ -239,7 +284,10 @@ export class OutboxGroup {
 				"UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
 			)
 			.run(tx, expiredAt, before);
-		for (const row of rows) this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
+		for (const row of rows) {
+			this.#releaseFacts(tx, row.delivery_id);
+			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
+		}
 		return rows.map((row) => ({
 			deliveryId: row.delivery_id,
 			originKey: row.origin_key,

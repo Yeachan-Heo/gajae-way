@@ -33,6 +33,7 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"reportTo",
 	"enabled",
 	"procedureFiles",
+	"changeOnlyPolicy",
 ]);
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
@@ -78,6 +79,7 @@ export class MonitorRegistry {
 				serviceTier: record.serviceTier ?? null,
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				changeOnlyPolicy: record.changeOnlyPolicy,
 			});
 			if (record.reportTo)
 				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
@@ -140,7 +142,14 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
-			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
+			const updated: MonitorRecord = {
+				...current,
+				...patch,
+				trigger,
+				instruction,
+				procedureFiles,
+				contextRollTokens,
+			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
 			const persisted = this.#database.monitors.update(tx, {
@@ -156,6 +165,7 @@ export class MonitorRegistry {
 				serviceTier: updated.serviceTier ?? null,
 				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				changeOnlyPolicy: updated.changeOnlyPolicy,
 			});
 			if (!persisted) return undefined;
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
@@ -175,6 +185,7 @@ export class MonitorRegistry {
 	 */
 	remove(monitorId: string): boolean {
 		return this.#database.transaction((tx) => {
+			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
@@ -253,6 +264,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
+		changeOnlyPolicy: Boolean(row.change_only_policy),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
@@ -313,6 +325,8 @@ export function validateSpec(spec: MonitorSpec): void {
 		(!Number.isInteger(spec.contextRollTokens) || spec.contextRollTokens < 10_000 || spec.contextRollTokens > 2_000_000)
 	)
 		throw new Error("monitor contextRollTokens is invalid");
+	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
+		throw new Error("monitor changeOnlyPolicy must be a boolean");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)

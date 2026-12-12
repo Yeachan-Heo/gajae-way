@@ -14,6 +14,8 @@ export const TABLE_OWNER = {
 	broker_cutovers: "bindings",
 	broker_operations: "bindings",
 	deliveries: "outbox",
+	monitor_delivered_facts: "outbox",
+	monitor_fact_reservations: "outbox",
 	inbound_messages: "inbox",
 	thread_mutes: "inbox",
 	cross_session_watches: "inbox",

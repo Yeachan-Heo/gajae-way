@@ -613,6 +613,13 @@ export interface MonitorSpec {
 	readonly contextRollTokens?: number;
 	/** Inject each reportable authored result as an internal report into this conversation session. */
 	readonly reportTo?: OriginRef | null;
+	/**
+	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
+	 * The authoring turn should provide structured `factKey` and `revision` fields in each
+	 * JSON response entry when enabled. Pending and last confirmed revisions are
+	 * suppressed per monitor, target origin and fact. See issue #930.
+	 */
+	readonly changeOnlyPolicy?: boolean;
 	readonly enabled?: boolean;
 }
 
