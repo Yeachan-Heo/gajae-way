@@ -376,11 +376,11 @@ test("legacy context floors survive vacuum and future inserts after deleted high
 			CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
 			CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);
 			CREATE INDEX conversation_context_retention ON conversation_context (consumed_at, received_at);
-			DELETE FROM schema_migrations WHERE version >= 43;
+			DELETE FROM schema_migrations WHERE version >= 45;
 		`);
 		expect(
 			legacy.query<{ version: number }, []>("SELECT MAX(version) AS version FROM schema_migrations").get()?.version,
-		).toBe(42);
+		).toBe(44);
 		legacy
 			.query(
 				"INSERT INTO conversation_context (rowid, message_id, origin_key, body, received_at) VALUES (?, ?, ?, ?, ?)",
@@ -401,7 +401,7 @@ test("legacy context floors survive vacuum and future inserts after deleted high
 
 		const store = await Store.open(path);
 		try {
-			expect(store.schemaVersion).toBe(43);
+			expect(store.schemaVersion).toBe(45);
 			expect(store.inbox.recentContext(origin, 10, floorAt).map((row) => row.id)).toEqual(["after"]);
 			const window = store.transaction((tx) => store.inbox.contextWindow(tx, origin, "trigger", new Date(floorAt)));
 			expect(window.selectedMessageIds).toEqual(["after"]);
@@ -428,7 +428,7 @@ test("legacy context floors survive vacuum and future inserts after deleted high
 		try {
 			expect(
 				migrated
-					.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 43")
+					.query<{ count: number }, []>("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 45")
 					.get()?.count,
 			).toBe(1);
 			expect(

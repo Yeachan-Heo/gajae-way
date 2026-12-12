@@ -45,7 +45,7 @@ test("stdio retention logs successful deletions as info, failures as errors, and
 	const script = `
 		import { join } from "node:path";
 		import { installStructuredLogging } from "./packages/log/src/index.ts";
-		import { bootGateway, prepareStdioConsole } from "./packages/gateway/src/boot.ts";
+		import { bootGateway } from "./packages/gateway/src/boot.ts";
 		import { Store } from "./packages/gateway/src/store/index.ts";
 		import { testOnlyBrokerDependencies } from "./packages/gateway/src/orchestrator/test-broker.ts";
 		const home = process.env.GAJAEWAY_HOME;
@@ -61,9 +61,8 @@ test("stdio retention logs successful deletions as info, failures as errors, and
 			if (calls === 3) throw new Error("injected retention failure");
 			return { deleted: { deliveries: calls === 1 ? 2 : 0 }, more: false };
 		};
-		prepareStdioConsole();
-		const dispose = installStructuredLogging({ path: join(home, "gateway.log"), heartbeatIntervalMs: 0 });
-		const gateway = await bootGateway({ stdio: true, stdioConsolePrepared: true, home, broker: testOnlyBrokerDependencies() });
+		const dispose = installStructuredLogging({ path: join(home, "gateway.log"), heartbeatIntervalMs: 0, stdio: true });
+		const gateway = await bootGateway({ stdio: true, home, broker: testOnlyBrokerDependencies() });
 		globalThis.setTimeout = originalTimeout;
 		if (!runRetention) throw new Error("retention boot timer missing");
 		for (let i = 0; i < 3; i++) { runRetention(); await Bun.sleep(10); }
