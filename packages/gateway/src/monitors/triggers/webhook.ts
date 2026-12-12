@@ -1,4 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { type WebhookAdmissionReceipt, WebhookIdempotencyConflict } from "../../store/groups/monitors";
 
 export interface WebhookMonitor {
 	readonly monitorId: string;
@@ -11,7 +12,8 @@ export function startWebhook(options: {
 	port: number;
 	exposeNonLoopback?: boolean;
 	monitors: () => readonly WebhookMonitor[];
-	submit: (monitorId: string, eventType: string, payload: unknown) => string;
+	submit: (monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string) => string;
+	lookup?: (monitorId: string, idempotencyKey: string) => WebhookAdmissionReceipt | undefined;
 }): ReturnType<typeof Bun.serve> {
 	const bind = options.bind ?? "127.0.0.1";
 	const nonLoopback = bind !== "127.0.0.1" && bind !== "::1";
@@ -23,24 +25,49 @@ export function startWebhook(options: {
 		port: options.port,
 		fetch: async (request) => {
 			const url = new URL(request.url);
-			if (request.method !== "POST" || !url.pathname.startsWith("/hook/"))
+			const key = request.headers.get("idempotency-key");
+			const lookup = request.method === "GET" && key !== null;
+			if ((request.method !== "POST" && !lookup) || !url.pathname.startsWith("/hook/"))
 				return new Response("not found", { status: 404 });
 			const monitor = options.monitors().find((item) => item.route === url.pathname.slice(6));
 			if (!monitor) return new Response("not found", { status: 404 });
+			if (key !== null && !/^[\x21-\x7e]{1,256}$/.test(key))
+				return new Response("idempotency-key must be 1–256 visible ASCII characters without spaces", { status: 400 });
+			if (key !== null && !monitor.auth)
+				return new Response("keyed admission and receipt lookup require configured webhook authentication", {
+					status: 401,
+				});
 			const length = Number(request.headers.get("content-length"));
 			if (Number.isFinite(length) && length > 256 * 1024) return new Response("too large", { status: 413 });
 			const body = new Uint8Array(await request.arrayBuffer());
 			if (body.byteLength > 256 * 1024) return new Response("too large", { status: 413 });
 			if ((nonLoopback && !monitor.auth) || (monitor.auth && !authenticated(request, body, monitor.auth, nonces)))
 				return new Response("unauthorized", { status: 401 });
+			if (lookup) {
+				if (!options.lookup) return new Response("receipt lookup unavailable", { status: 503 });
+				try {
+					const receipt = options.lookup(monitor.monitorId, key);
+					return receipt ? Response.json(receipt) : new Response("not admitted", { status: 404 });
+				} catch {
+					return new Response("receipt lookup unavailable", { status: 503 });
+				}
+			}
 			let payload: unknown;
 			try {
 				payload = JSON.parse(new TextDecoder().decode(body));
 			} catch {
 				payload = new TextDecoder().decode(body);
 			}
-			options.submit(monitor.monitorId, monitor.eventType, payload);
-			return new Response(null, { status: 202 });
+			try {
+				const eventId = options.submit(monitor.monitorId, monitor.eventType, payload, key ?? undefined);
+				return key === null
+					? new Response(null, { status: 202 })
+					: Response.json({ eventId, state: "admitted" }, { status: 202 });
+			} catch (error) {
+				if (key === null) throw error;
+				if (error instanceof WebhookIdempotencyConflict) return new Response(error.message, { status: 409 });
+				return new Response("admission unavailable; reconcile receipt before retrying", { status: 503 });
+			}
 		},
 	});
 }
@@ -57,7 +84,12 @@ function authenticated(
 	if (!Number.isFinite(timestamp) || !nonce || Math.abs(Date.now() / 1000 - timestamp) > 300 || nonces.has(nonce))
 		return false;
 	const signature = request.headers.get("x-gajaeway-signature") ?? "";
-	const expected = createHmac("sha256", auth.secret).update(`${timestamp}.${nonce}.`).update(body).digest("hex");
+	const key = request.headers.get("idempotency-key");
+	const scope = key === null ? "" : `${JSON.stringify([request.method, new URL(request.url).pathname, key])}.`;
+	const expected = createHmac("sha256", auth.secret)
+		.update(`${timestamp}.${nonce}.${scope}`)
+		.update(body)
+		.digest("hex");
 	if (!equal(signature, expected)) return false;
 	nonces.set(nonce, Date.now());
 	for (const [key, at] of nonces) if (Date.now() - at > 300_000) nonces.delete(key);
