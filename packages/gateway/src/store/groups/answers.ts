@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+	isChatPlatform,
 	isSilentOutput,
 	type OriginRef,
 	originKey,
@@ -100,6 +101,8 @@ export class AnswersGroup {
 		const origin = validateOriginRef(JSON.parse(request.origin_ref_json));
 		if (originKey(origin) !== owner)
 			throw new ProtocolError("unauthorized", "request origin evidence does not match its owner");
+		if (!isChatPlatform(origin.platform))
+			throw new ProtocolError("invalid_params", "requester answers require a chat adapter");
 		const engagement = request.engagement_json ? JSON.parse(request.engagement_json) : undefined;
 		const routedOrigin = answerDeliveryOrigin(origin, engagement?.replyTo?.messageId);
 		const originRefJson = resolveLaneReportOrigin(

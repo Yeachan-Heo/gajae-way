@@ -120,6 +120,21 @@ async function settled(f: Awaited<ReturnType<typeof fixture>>, opRef: string) {
 	expect(f.db.work.workAttemptGet(opRef)?.settledAt).toBeTruthy();
 }
 
+test("loopback rejects requester obligations before admitting work but allows ordinary work", async () => {
+	const f = await fixture({ platform: "loopback", kind: "loopback", conversationId: "loopback" });
+	await expect(f.start()).rejects.toThrow("requester answers require a chat adapter");
+	expect(f.db.answers.get("request-1")).toBeUndefined();
+	expect(f.db.work.laneJobRows()).toHaveLength(0);
+	expect(f.port.binds).toHaveLength(0);
+	const result = await f.manager.start({
+		name: "review",
+		text: "Review",
+		cwd: f.cwd,
+		callerSessionId: f.callerSessionId,
+	});
+	expect(result.started).toBe(true);
+});
+
 test("Slack DM threaded requests answer the engagement root, not the triggering reply", async () => {
 	const dm: OriginRef = { platform: "slack", kind: "dm", conversationId: "D123", peerId: "U123" };
 	const f = await fixture(dm);
