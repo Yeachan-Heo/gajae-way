@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { existsSync, statfsSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -587,8 +587,7 @@ test("squash-merged lane is reclaimed against a base that moved on (issue #833)"
 		// GitHub-style squash-merge onto the base; the lane branch is deleted after.
 		await squashMergeLaneToBase(paths);
 		persistJob(f.database, "true-squash-merged", paths, "attempt_ended", NOW - DAY * 7);
-		// Reclaimed via rule 3: the combined lane diff's patch-id equals the
-		// single squashed commit's patch-id on the base.
+		// The combined lane changes match the single squash commit on base.
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 		expect(existsSync(paths.worktreePath)).toBe(false);
 		const job = savedJob(f.database, "true-squash-merged");
@@ -598,7 +597,7 @@ test("squash-merged lane is reclaimed against a base that moved on (issue #833)"
 	}
 });
 
-test("two-commit lane rebase-merged onto a moved base is reclaimed via git cherry (issue #834)", async () => {
+test("two-commit lane rebase-merged onto a moved base is reclaimed (issue #834)", async () => {
 	const f = await fixture();
 	try {
 		const paths = await managedWorktree(f, "rebase-merged");
@@ -944,15 +943,55 @@ test("branch-recorded lane whose work only landed on origin/HEAD is NOT reclaime
 	}
 });
 
+for (const scenario of ["merge-resolution", "indentation", "squash-indentation"]) {
+	test(`unpublished ${scenario} changes keep the lane resumable (#834)`, async () => {
+		const f = await fixture();
+		try {
+			const paths = await managedWorktree(f, scenario);
+			const cwd = paths.worktreePath;
+			const seed = join(f.directory, `seed-${scenario}`);
+			const commit = async (dir: string, file: string, text: string) => {
+				await writeFile(join(dir, file), text);
+				git(["add", file], dir);
+				git(["commit", "-m", file], dir);
+			};
+			if (scenario === "merge-resolution") {
+				git(["checkout", "-b", "side"], cwd);
+				await commit(cwd, "side", "side\n");
+				git(["checkout", paths.branch], cwd);
+				await commit(cwd, "first", "first\n");
+				git(["merge", "--no-commit", "side"], cwd);
+				await commit(cwd, "unique", "merge only\n");
+				await commit(seed, "first", "first\n");
+				await commit(seed, "side", "side\n");
+			} else {
+				const prefix = "def f(x):\n    if x:\n        x += 1\n";
+				if (scenario === "squash-indentation") await commit(cwd, "f.py", prefix);
+				await commit(cwd, "f.py", `${prefix}        return 1\n`);
+				await commit(seed, "f.py", `${prefix}    return 1\n`);
+			}
+			git(["push", "origin", "main"], seed);
+			await pushHead(paths);
+			persistJob(f.database, scenario, paths, "attempt_ended", NOW - 8 * DAY);
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(existsSync(cwd)).toBe(true);
+			expect(savedJob(f.database, scenario)?.reclaimedAt).toBeUndefined();
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${scenario} reason=work_not_merged_into_base`);
+		} finally {
+			await f.close();
+		}
+	});
+}
+
 test("census over the entry budget reports unknown instead of a partial number (issue #834 review, finding 2)", async () => {
-	const f = await fixture();
+	const f = await fixture({ censusMaxEntries: 2 });
 	try {
-		const paths = await managedWorktree(f, "census-budget");
-		// A high-fanout tree inside the lane worktree blows the entry budget.
-		const fanDir = join(paths.worktreePath, "fan");
-		await mkdir(join(fanDir, "keep"), { recursive: true });
-		for (let i = 0; i < 25_000; i++) await writeFile(join(fanDir, `f${i}`), "x");
-		persistJob(f.database, "census-budget", paths, "done", NOW - DAY - 1);
+		const fanDir = join(f.laneRoot, "lanes");
+		await writeFile(join(fanDir, "one"), "x");
+		await writeFile(join(fanDir, "two"), "x");
+		await f.governor.reclaimTerminalWorktrees(NOW);
+		expect(f.governor.laneDiskSnapshot?.totalBytes).toBeNumber();
+		await writeFile(join(fanDir, "three"), "x");
 		await f.governor.reclaimTerminalWorktrees(NOW);
 		const snapshot = f.governor.laneDiskSnapshot;
 		expect(snapshot?.totalBytes).toBeNull();
@@ -986,18 +1025,20 @@ test("census does not follow symlinks and counts the link itself (issue #834 rev
 });
 
 test("capacity is probed on the lanes path, not its parent (issue #834 review, finding 3)", async () => {
-	const f = await fixture({ lowDiskFreeBytes: Number.MAX_SAFE_INTEGER });
+	const probes: string[] = [];
+	const f = await fixture({
+		statfs: (path) => {
+			probes.push(path);
+			return { blocks: 100, bavail: 7, bsize: 4096 };
+		},
+	});
 	try {
-		const paths = await managedWorktree(f, "fs-probe");
-		persistJob(f.database, "fs-probe", paths, "done", NOW - DAY - 1);
 		await f.governor.reclaimTerminalWorktrees(NOW);
-		// The probe path equals the snapshot's lanes path; the numbers must be
-		// the filesystem that holds the worktrees.
 		const snapshot = f.governor.laneDiskSnapshot;
 		expect(snapshot?.path).toBe(join(f.laneRoot, "lanes"));
-		const stats = statfsSync(join(f.laneRoot, "lanes"));
-		expect(snapshot?.filesystemTotalBytes).toBe(stats.blocks * stats.bsize);
-		expect(snapshot?.filesystemFreeBytes).toBe(stats.bavail * stats.bsize);
+		expect(probes).toEqual([join(f.laneRoot, "lanes")]);
+		expect(snapshot?.filesystemTotalBytes).toBe(100 * 4096);
+		expect(snapshot?.filesystemFreeBytes).toBe(7 * 4096);
 	} finally {
 		await f.close();
 	}

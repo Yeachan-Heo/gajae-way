@@ -426,6 +426,51 @@ async function started(f: Awaited<ReturnType<typeof fixture>>, name = "a", paren
 	return result;
 }
 
+test("work.start rechecks reclamation after recovery while waiting for the mutation lock", async () => {
+	const f = await fixture();
+	const name = "a";
+	const opRef = `op-${crypto.randomUUID()}`;
+	const record = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity(name).jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId: crypto.randomUUID(), startedAt: new Date().toISOString() },
+		),
+		opRef,
+		endState: "completed",
+		endedAt: new Date().toISOString(),
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...record, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(record) }),
+	);
+	const reclaimedAt = new Date().toISOString();
+	const reclaimed = { ...record, reclaimedAt };
+	// Simulate a reclaimer winning the lock after admission, before start's callback.
+	const recover = f.manager.recover.bind(f.manager);
+	const recovery = spyOn(f.manager, "recover").mockImplementationOnce(async () => {
+		await recover();
+		await f.port.runExclusive(workSessionKey(name), async () => {
+			expect(f.job().reclaimedAt).toBeUndefined();
+			f.db.transaction((tx) =>
+				f.db.work.putLaneJob(tx, {
+					...reclaimed,
+					laneKey: laneJobIdentity(name).laneKey,
+					json: JSON.stringify(reclaimed),
+				}),
+			);
+		});
+	});
+	cleanups.push(async () => recovery.mockRestore());
+	await expect(f.manager.start({ name, text: "must not resume", cwd: f.directory })).rejects.toMatchObject({
+		code: "invalid_params",
+		detail: { reasonCode: "lane_reclaimed", name, reclaimedAt },
+	});
+	expect(f.job()).toEqual(reclaimed);
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sendAttempts).toHaveLength(0);
+	expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+});
+
 test("work.start during a broker restart waits for broker readiness and starts the lane", async () => {
 	const logs: string[] = [];
 	const sleeps: number[] = [];

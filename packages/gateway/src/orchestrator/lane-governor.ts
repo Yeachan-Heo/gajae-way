@@ -114,6 +114,8 @@ export interface LaneGovernorOptions {
 	readonly attemptEndedReclaimAfterMs?: number;
 	readonly lowDiskFreeBytes?: number;
 	readonly lowDiskFreeRatio?: number;
+	readonly censusMaxEntries?: number;
+	readonly statfs?: (path: string) => { blocks: number; bavail: number; bsize: number };
 	readonly now?: () => number;
 	readonly log?: (line: string, level?: LogLevel) => void;
 }
@@ -156,12 +158,16 @@ export class LaneGovernor {
 	readonly #attemptEndedReclaimAfterMs: number;
 	readonly #lowDiskFreeBytes: number;
 	readonly #lowDiskFreeRatio: number;
+	readonly #censusMaxEntries: number;
+	readonly #statfs: NonNullable<LaneGovernorOptions["statfs"]>;
 	#laneDiskSnapshot: LaneDiskSnapshot | null = null;
 	#reclaimPass: Promise<number> | undefined;
 
 	constructor(options: LaneGovernorOptions) {
 		this.#database = options.database;
 		this.#port = options.sessionPort;
+		this.#censusMaxEntries = positiveInteger(options.censusMaxEntries, CENSUS_MAX_ENTRIES, "censusMaxEntries");
+		this.#statfs = options.statfs ?? statfsSync;
 		this.#laneRoot = options.laneRoot === undefined ? undefined : resolve(options.laneRoot);
 		this.maxLanes = positiveInteger(options.maxLanes, DEFAULT_WORK_MAX_LANES, "maxLanes");
 		this.idleRetireMs = positiveInteger(options.idleRetireMs, DEFAULT_WORK_IDLE_RETIRE_MS, "idleRetireMs");
@@ -621,7 +627,7 @@ export class LaneGovernor {
 		try {
 			// A fresh gateway probes capacity before its first worktree exists.
 			await mkdir(lanesPath, { recursive: true, mode: 0o700 });
-			tree = await scanLaneTree(lanesPath);
+			tree = await scanLaneTree(lanesPath, this.#censusMaxEntries);
 		} catch (error) {
 			this.#log(`lane_disk_scan_failed path=${lanesPath} reason=${sanitizeDiagnostic(diagnostic(error))}`, "warn");
 		}
@@ -631,7 +637,7 @@ export class LaneGovernor {
 			// Probe the filesystem that holds the worktrees (`lanes`), not the
 			// lane root's parent: the two can be different mounts, and a full
 			// lane mount must never report healthy headroom (issue #834 review).
-			const stats = statfsSync(lanesPath);
+			const stats = this.#statfs(lanesPath);
 			filesystemFreeBytes = stats.bavail * stats.bsize;
 			filesystemTotalBytes = stats.blocks * stats.bsize;
 		} catch {
@@ -735,11 +741,9 @@ export class LaneGovernor {
 	 * merged only when one of these holds, checked in order:
 	 *
 	 * 1. the lane head is an ancestor of the base tip (regular merge), or
-	 * 2. `git cherry` lists every lane commit `-` against the base (each commit's
-	 *    patch-id exists on the base side; rebase/cherry-pick merges), or
-	 * 3. the combined `git diff merge-base..lane-head` patch-id equals the
-	 *    patch-id of a single commit introduced on base since the merge-base
-	 *    (a squash of several lane commits).
+	 * 2. every lane-only commit is single-parent and has an exact counterpart
+	 *    on the base (rebase/cherry-pick), or
+	 * 3. the combined lane changes exactly match a base commit (squash).
 	 *
 	 * Anything else — including a clean push to the lane's own remote branch —
 	 * fails closed: the worktree keeps its commits and stays resumable. A lane
@@ -792,40 +796,22 @@ export class LaneGovernor {
 		const mergeBaseSha = mergeBase.stdout.trim();
 		if (mergeBase.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(mergeBaseSha))
 			return { ok: false, reason: "head_not_in_base_history" };
-		// Patch-id equivalence per lane commit: every `-` line means that commit's
-		// changes already exist on the base side of the merge-base. The lane's
-		// commits are compared against the BASE side (`baseSha`, not the
-		// merge-base): `git cherry <merge-base> <head>` has no upstream commits to
-		// subtract and marks every lane commit `+` forever, so the per-commit
-		// patch-id path could never succeed.
-		const cherry = await runGit(["cherry", baseSha, headSha], { cwd: repositoryPath });
-		if (cherry.exitCode !== 0) return { ok: false, reason: "git_cherry_failed" };
-		const laneCommits = cherry.stdout
-			.split("\n")
-			.map((line) => line.trim())
-			.filter((line) => line.length > 0);
-		if (laneCommits.length > 0 && laneCommits.every((line) => line.startsWith("-"))) return { ok: true };
-		// Squash of several lane commits: the combined diff since the merge-base
-		// must equal the patch-id of a single commit introduced on base.
-		const laneDiff = await runGit(["diff", `${mergeBaseSha}..${headSha}`], { cwd: repositoryPath });
+		// Unlike cherry/patch-id, raw changes include exact before/after blob
+		// IDs, modes and paths, retaining significant whitespace and binary data.
+		const raw = ["--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none"];
+		const log = ["log", "--format=%x00", "--no-notes", "--diff-merges=off", ...raw];
+		const baseLog = await runGit([...log, "--no-merges", `${mergeBaseSha}..${baseSha}`], { cwd: repositoryPath });
+		const laneLog = await runGit([...log, `${baseSha}..${headSha}`], { cwd: repositoryPath });
+		if (baseLog.exitCode !== 0 || laneLog.exitCode !== 0) return { ok: false, reason: "git_log_failed" };
+		const known = new Set(commitChanges(baseLog.stdout).filter(Boolean));
+		// Keep merge commits as empty entries: only a whole-lane comparison
+		// can account for changes introduced during conflict resolution.
+		const laneCommits = commitChanges(laneLog.stdout);
+		if (laneCommits.length > 0 && laneCommits.every((change) => known.has(change))) return { ok: true };
+		const laneDiff = await runGit(["diff", ...raw, mergeBaseSha, headSha], { cwd: repositoryPath });
 		if (laneDiff.exitCode !== 0) return { ok: false, reason: "lane_diff_failed" };
-		const lanePatch = await runGit(["patch-id", "--stable"], { stdin: laneDiff.stdout, cwd: repositoryPath });
-		if (lanePatch.exitCode !== 0 || lanePatch.stdout.trim().length === 0)
-			return { ok: false, reason: "git_patch_id_failed" };
-		const lanePatchId = lanePatch.stdout.trim().split(/\s+/)[0];
-		if (!lanePatchId) return { ok: false, reason: "git_patch_id_failed" };
-		const baseLog = await runGit(["log", "--no-merges", "--format=medium", "-p", `${mergeBaseSha}..${baseSha}`], {
-			cwd: repositoryPath,
-		});
-		if (baseLog.exitCode !== 0) return { ok: false, reason: "git_patch_id_failed" };
-		const basePatchIds = await runGit(["patch-id", "--stable"], { stdin: baseLog.stdout, cwd: repositoryPath });
-		if (basePatchIds.exitCode !== 0) return { ok: false, reason: "git_patch_id_failed" };
-		const known = patchIdsFromGitLog(basePatchIds.stdout);
-		if (known.has(lanePatchId)) return { ok: true };
-		this.#log(
-			`lane_reclaim_merged_check name=${name} lane_commits=${laneCommits.length} lane_patch_id=${lanePatchId.slice(0, 12)}`,
-			"info",
-		);
+		if (known.has(laneDiff.stdout)) return { ok: true };
+		this.#log(`lane_reclaim_merged_check name=${name} lane_commits=${laneCommits.length}`, "info");
 		return { ok: false, reason: "work_not_merged_into_base" };
 	}
 
@@ -1262,7 +1248,7 @@ const CENSUS_MAX_ENTRIES = 20_000;
 const CENSUS_MAX_DEPTH = 32;
 const CENSUS_BUDGET_MS = 2_000;
 
-async function scanLaneTree(path: string): Promise<LaneTreeBytes> {
+async function scanLaneTree(path: string, maxEntries: number): Promise<LaneTreeBytes> {
 	let rootStat: Awaited<ReturnType<typeof lstat>>;
 	try {
 		rootStat = await lstat(path);
@@ -1282,7 +1268,7 @@ async function scanLaneTree(path: string): Promise<LaneTreeBytes> {
 	const stack: Frame[] = [{ dir: path, depth: 0, owner: "" }];
 	const owners = new Map<string, number>([["", 0]]);
 	while (stack.length > 0) {
-		if (visited >= CENSUS_MAX_ENTRIES || Date.now() > deadline) {
+		if (visited >= maxEntries || Date.now() > deadline) {
 			exhausted = true;
 			break;
 		}
@@ -1293,7 +1279,7 @@ async function scanLaneTree(path: string): Promise<LaneTreeBytes> {
 			break;
 		}
 		for (const entry of entries) {
-			if (visited >= CENSUS_MAX_ENTRIES || Date.now() > deadline) {
+			if (visited >= maxEntries || Date.now() > deadline) {
 				exhausted = true;
 				break;
 			}
@@ -1419,19 +1405,12 @@ function canonicalPathIncludingMissing(target: string): string {
 	}
 }
 
-/**
- * Patch ids from a `git patch-id --stable` run over a `git log -p` feed:
- * the leading hash of every line whose second field (the commit it came
- * from) is a full 40-hex sha. Empty-diff lines (`0000…`) carry no commit
- * and are dropped.
- */
-function patchIdsFromGitLog(stdout: string): Set<string> {
-	const ids = new Set<string>();
-	for (const line of stdout.split("\n")) {
-		const [patchId, commit] = line.trim().split(/\s+/);
-		if (patchId && commit && /^[0-9a-f]{40}$/.test(commit)) ids.add(patchId);
-	}
-	return ids;
+/** NUL separates commits; remove only leading log separators, never path whitespace. */
+function commitChanges(stdout: string): string[] {
+	return stdout
+		.split("\0")
+		.slice(1)
+		.map((change) => change.replace(/^\n+/, ""));
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {

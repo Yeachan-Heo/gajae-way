@@ -1046,10 +1046,8 @@ export class WorkLaneManager {
 	}
 	async #startLocked(input: WorkInput, mode: "start" | "run", context: StartContext): Promise<WorkStartResult> {
 		this.#live();
-		// Recheck reclaimedAt inside the lock to prevent race with reclamation.
-		// A start may have read an unmarked record before reclamation acquired the lock,
-		// then reclamation removes the worktree and sets reclaimedAt, and then start acquires
-		// the lock. We must reject this stale view before proceeding.
+		// Admission precedes recovery and lock acquisition; reclamation may have won
+		// the mutation lock meanwhile. Reject before binding or appending an attempt.
 		const currentRecord = this.#job(input.name);
 		if (currentRecord?.reclaimedAt !== undefined)
 			throw new ProtocolError("invalid_params", "work lane worktree was reclaimed; use a new lane name", {
