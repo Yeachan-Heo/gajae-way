@@ -121,6 +121,7 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import { SweepLimiter, singleFlight } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
@@ -349,6 +350,8 @@ export interface GatewayServerOptions {
 	readonly personaNow?: () => number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
+	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
+	readonly reconcileIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
@@ -1028,6 +1031,9 @@ export async function sweepIdleSessions(
 
 function createRuntime(options: GatewayServerOptions): Runtime {
 	const sessionPort = options.sessionPort;
+	// One sweep read bound for every periodic sweep in this process (persona,
+	// observers, work lanes, lane retirement, monitors).
+	const sweep = new SweepLimiter();
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
@@ -1069,6 +1075,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const personaSessions = new PersonaSessionManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		instanceId: options.database.instanceId,
 		repo: workspace,
 		brokerAgentDir: options.broker?.agentDir,
@@ -1193,6 +1200,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		database: options.database,
 		registry,
 		sessionPort,
+		sweep,
 		memory,
 		delivery,
 		ownerTarget: options.config.ownerTarget,
@@ -1239,6 +1247,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const lanes = new LaneGovernor({
 		database: options.database,
 		sessionPort,
+		sweep,
 		laneRoot: options.config.home,
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
@@ -1246,6 +1255,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		lanes,
 		gajaewayHome: options.config.home,
 		serviceDirectory: getServiceDirectory(),
@@ -1260,33 +1270,40 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		checkStatusClient: ghCheckStatusClient(),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
-	// The persona sweep and the lane sweep are independent: each skips a tick only
-	// while its own previous run is unsettled, so a slow one never holds the other.
-	const personaReconcile = skipWhileInFlight(
-		async () => {
-			await personaSessions.recover();
-			await personaSessions.sweepIdleHosts();
-			await sweepIdleSessions(runtime, options.database);
-		},
-		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+	// Each chain runs at most once at a time: a sweep still in flight when the
+	// next tick fires is not started a second time (the slow sweep is the load).
+	const personaSweep = singleFlight(
+		"persona",
+		async () =>
+			await personaSessions
+				.recover()
+				.then(async () => {
+					await personaSessions.sweepIdleHosts();
+					await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
+				})
+				.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`)),
+		console.info,
 	);
-	const laneReconcile = skipWhileInFlight(
-		async () => {
-			await work.recover();
-			await lanes.sweep();
-			// Also release dead/disowned lanes via reconciliation
-			await lanes.retireAllDead();
-		},
-		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+	const laneSweep = singleFlight(
+		"lane",
+		async () =>
+			await work
+				.recover()
+				.then(async () => {
+					await lanes.sweep();
+					// Also release dead/disowned lanes via reconciliation; its liveness
+					// probes are sweep reads, its retirements ordinary work.
+					await sweep.run(async () => await lanes.retireAllDead());
+				})
+				.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`)),
+		console.info,
 	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void personaReconcile().catch((error: unknown) =>
-			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
-		);
-		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
-	}, 60_000);
+		personaSweep();
+		laneSweep();
+	}, options.reconcileIntervalMs ?? 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
 			// The age TTL runs with or without an adapter: an unsettled row must reach
