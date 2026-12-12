@@ -36,7 +36,9 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 	recordChecksRetry,
+	recordHoldEvent,
 	settleAwaitingChecks,
+	shouldEmitHoldEvent,
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection } from "../config";
@@ -2472,6 +2474,15 @@ export class WorkLaneManager {
 					`work_report decision=wake_unaccepted reportId=${settled.wakeReportId} childReportId=${child.report_id} outcome=${outcome}`,
 				);
 			}
+
+			// Emit a hold event if the job entered a hold state (issue #934)
+			try {
+				const finalJob = this.#job(name, true);
+				await this.#emitHoldEventIfNeeded(name, finalJob, runtime, at);
+			} catch (error) {
+				console.error(`hold_event_emission_failed opRef=${runtime.opRef} reason=${failureReason(error)}`);
+			}
+
 			for (const payload of [result.fallbackPayload, result.childFallback]) {
 				if (!payload) continue;
 				try {
@@ -2609,6 +2620,21 @@ export class WorkLaneManager {
 			}
 		}
 		if (effects.laneParent) await this.#drainLaneReports(effects.laneParent);
+
+		// Emit hold event if the job entered a hold state due to checks failure (issue #934)
+		if (effects.checksFailed) {
+			try {
+				const finalJob = this.#job(effects.checksFailed.laneName, true);
+				await this.#emitHoldEventIfNeeded(
+					effects.checksFailed.laneName,
+					finalJob,
+					undefined, // No runtime for checks failure
+					this.#at(),
+				);
+			} catch (error) {
+				console.error(`hold_event_emission_failed_for_checks_failure reason=${failureReason(error)}`);
+			}
+		}
 	}
 	/** Spends one retry, then continues the lane's session with the failing check names. */
 	async #resteerRedChecks(
@@ -2658,6 +2684,9 @@ export class WorkLaneManager {
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const effects = this.#db.transaction((tx): ChecksReportEffects => {
 			this.#putJob(name, settled, tx);
+			const baseEffects = (): ChecksReportEffects => ({
+				...(settled.state === "awaiting_operator" ? { checksFailed: { laneName: name } } : {}),
+			});
 			if (parent?.kind === "persona") {
 				const refused =
 					Boolean(this.#options.personaHold?.(parent.originKey)) ||
@@ -2673,9 +2702,9 @@ export class WorkLaneManager {
 							source: "lane_report",
 						}),
 					);
-					return { persona: parent.originKey };
+					return { persona: parent.originKey, ...baseEffects() };
 				}
-				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId) };
+				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId), ...baseEffects() };
 			}
 			if (parent?.kind === "lane") {
 				if (this.#db.work.laneParentAvailable(parent.name)) {
@@ -2691,12 +2720,12 @@ export class WorkLaneManager {
 						},
 						at,
 					);
-					return { laneParent: parent.name };
+					return { laneParent: parent.name, ...baseEffects() };
 				}
 				if (parent.root)
-					return { fallback: this.#enqueueFallback(tx, reportRef, parent.root.origin, text, deliveryId) };
+					return { fallback: this.#enqueueFallback(tx, reportRef, parent.root.origin, text, deliveryId), ...baseEffects() };
 			}
-			return {};
+			return baseEffects();
 		});
 		console.error(
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
@@ -2725,6 +2754,80 @@ export class WorkLaneManager {
 		if (tx) write(tx);
 		else this.#db.transaction(write);
 	}
+
+	/**
+	 * Emits a hold event to the owner when a lane enters a hold state (issue #934).
+	 * This is called after an attempt settles to notify the owner that continuation has stopped.
+	 */
+	async #emitHoldEventIfNeeded(
+		name: string,
+		job: LaneJobRecord,
+		runtime: WorkAttemptRuntime | undefined,
+		at: string,
+	): Promise<void> {
+		// Check if we need to emit a hold event
+		if (!shouldEmitHoldEvent({ record: job })) return;
+
+		// Get the parent that should receive the hold event
+		const parent = runtime?.output.knownSilence === null ? runtime?.parent : null;
+		if (!parent) return; // No parent to notify
+
+		// Create the hold event report
+		const holdEventRef = newOpRef(`hold-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
+		const holdEventMessage = holdEventText(name, job, job.state as "awaiting_operator" | "stalled");
+		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, holdEventRef);
+		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, holdEventRef);
+
+		this.#db.transaction((tx): void => {
+			// Update the job to record that we sent the hold event
+			const jobWithHoldEvent = recordHoldEvent({
+				record: job,
+				holdEventRef,
+				at,
+			});
+			this.#putJob(name, jobWithHoldEvent, tx);
+
+			// Send the hold event to the parent
+			if (parent?.kind === "persona") {
+				const refused =
+					Boolean(this.#options.personaHold?.(parent.originKey)) ||
+					this.#db.bindings.getSessionRecord(parent.originKey) === undefined;
+				if (!refused) {
+					workAssert(
+						this.#db.inbox.enqueue(tx, {
+							messageId: reportId,
+							originKey: parent.originKey,
+							originRefJson: resolveLaneReportOrigin(parent, JSON.stringify(parent.origin)),
+							body: holdEventMessage,
+							receivedAt: at,
+							source: "lane_report",
+						}),
+					);
+				} else {
+					// If persona hold is in effect, enqueue fallback
+					this.#enqueueFallback(tx, holdEventRef, parent.origin, holdEventMessage, deliveryId);
+				}
+			} else if (parent?.kind === "lane") {
+				if (this.#db.work.laneParentAvailable(parent.name)) {
+					this.#db.work.laneReportInsert(
+						tx,
+						{
+							reportId,
+							parentName: parent.name,
+							childName: name,
+							childOpRef: holdEventRef,
+							body: holdEventMessage,
+							root: parent.root,
+						},
+						at,
+					);
+				} else if (parent.root) {
+					this.#enqueueFallback(tx, holdEventRef, parent.root.origin, holdEventMessage, deliveryId);
+				}
+			}
+		});
+	}
+
 	async #drainLaneReports(parentName: string): Promise<void> {
 		if (this.#stopped) return;
 		await this.#port.runExclusive(workSessionKey(parentName), async () => {
@@ -3957,6 +4060,7 @@ interface ChecksReportEffects {
 	readonly fallback?: ChatMessagePayload;
 	readonly persona?: string;
 	readonly laneParent?: string;
+	readonly checksFailed?: { readonly laneName: string };
 }
 
 /** The parent's report for a concluded checks cycle. */
@@ -3979,6 +4083,32 @@ function checksReportText(
 	].join(" ");
 	const suffix = ` ${observedFacts}`;
 	return utf8Prefix(lead, 2048 - Buffer.byteLength(suffix, "utf8")) + suffix;
+}
+
+/**
+ * Generates a hold event report when a lane enters awaiting_operator or stalled.
+ * This is an actionable event that tells the owner why continuation stopped (issue #934).
+ */
+function holdEventText(
+	name: string,
+	job: LaneJobRecord,
+	state: "awaiting_operator" | "stalled",
+): string {
+	const lastEscalation = job.escalations.at(-1) || "unknown hold reason";
+	const holdReason = lastEscalation.split(" ").slice(1).join(" "); // Skip timestamp
+
+	if (state === "stalled") {
+		return (
+			`[lane ${name}] action required: lane has stalled and requires operator resume. ` +
+			`Reason: ${holdReason}. ` +
+			`No further automation will occur until explicitly resumed.`
+		);
+	}
+	return (
+		`[lane ${name}] action required: lane has entered a hold state and requires operator decision. ` +
+		`Reason: ${holdReason}. ` +
+		`Review the work and explicitly resume or retire the lane.`
+	);
 }
 
 async function collectRepoFacts(

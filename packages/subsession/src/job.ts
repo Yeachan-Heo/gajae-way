@@ -165,6 +165,14 @@ export type LaneJobRecord = {
 	 * and kept through a re-steered attempt so its retries carry over.
 	 */
 	readonly awaitingChecks?: AwaitingChecks;
+	/**
+	 * Tracks the most recent hold event emitted to the owner to avoid re-announcing
+	 * the same hold on restart or repeated polling (issue #934).
+	 * holdEventRef: opRef of the hold event report sent to parent
+	 * holdEventSequence: escalation array length when this hold was detected, for idempotency
+	 */
+	readonly holdEventRef?: string;
+	readonly holdEventSequence?: number;
 };
 
 export type CreateLaneJobInput = {
@@ -330,6 +338,12 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
 		escalations,
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
+		...(record.holdEventRef === undefined ? {} : { holdEventRef: asString(record.holdEventRef) }),
+		...(record.holdEventSequence === undefined
+			? {}
+			: {
+					holdEventSequence: parseCounter(record.holdEventSequence, "holdEventSequence"),
+				}),
 	});
 }
 
@@ -835,6 +849,56 @@ export function settleAwaitingChecks(record: LaneJobRecord, at: string, outcome:
 		updatedAt: at,
 		escalations: Object.freeze([...record.escalations, `${at} awaiting_checks ${outcome.kind}: ${outcome.reason}`]),
 	});
+}
+
+export type RecordHoldEventInput = {
+	readonly record: LaneJobRecord;
+	readonly holdEventRef: string;
+	readonly at: string;
+};
+
+/**
+ * Records that a hold event has been sent to the owner, ensuring it won't be
+ * re-announced on restart or repeated polling (issue #934). The sequence number
+ * is based on the current escalation array length to detect new holds after
+ * explicit resume.
+ */
+export function recordHoldEvent(input: RecordHoldEventInput): LaneJobRecord {
+	if (input.record.state !== "awaiting_operator" && input.record.state !== "stalled") {
+		return input.record;
+	}
+	return Object.freeze({
+		...input.record,
+		holdEventRef: input.holdEventRef,
+		holdEventSequence: input.record.escalations.length,
+		updatedAt: input.at,
+	});
+}
+
+export type ShouldEmitHoldEventInput = {
+	readonly record: LaneJobRecord;
+};
+
+/**
+ * Determines if a new hold event should be emitted to the owner.
+ * Returns true if the job is in a hold state and no event has been sent for
+ * this hold sequence yet.
+ */
+export function shouldEmitHoldEvent(input: ShouldEmitHoldEventInput): boolean {
+	const { record } = input;
+	if (record.state !== "awaiting_operator" && record.state !== "stalled") {
+		return false;
+	}
+	// If no event has been sent yet, emit one
+	if (record.holdEventRef === undefined) {
+		return true;
+	}
+	// If the escalation array has grown since the last event, we have a new hold
+	// (possible after explicit resume by operator)
+	if (record.holdEventSequence !== undefined && record.escalations.length > record.holdEventSequence) {
+		return true;
+	}
+	return false;
 }
 
 export function planContinuation(input: PlanContinuationInput): ContinuationPlan {
