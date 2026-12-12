@@ -1100,6 +1100,22 @@ for (const ownerTarget of [false, rootOrigin] as const) {
 			});
 			if (state === "busy") await silencePersona(f, report.opRef);
 			await settleLane(f, followup.result.opRef, "[SILENT]");
+			const followupRuntime = f.database.work.workAttemptGet(followup.result.opRef)!;
+			const followupReport = await eventually(
+				() =>
+					f.port.sends.find((send) =>
+						f.database.inbox.turnRows(send.opRef).some((row) => row.message_id === followupRuntime.reportId),
+					),
+				Boolean,
+				"Slack follow-up silent-end report wake",
+			);
+			const followupRow = f.database.inbox
+				.turnRows(followupReport!.opRef)
+				.find((row) => row.message_id === followupRuntime.reportId)!;
+			expect(followupRow.body).toContain("lane ended with no text");
+			expect(followupRow.body).not.toContain("[SILENT]");
+			expect(chatMessages(f)).toHaveLength(0);
+			await silencePersona(f, followupReport!.opRef);
 		});
 	}
 }
@@ -1185,28 +1201,32 @@ test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to it
 	// Lane ends with [SILENT]
 	await settleLane(f, work.opRef, "[SILENT]");
 	const runtime = f.database.work.workAttemptGet(work.opRef)!;
-	// Ask (1) requirement: decision should be "reported" (not "suppressed")
-	// This ensures the silent-end notice reaches the parent as internal lane-report
-	expect(runtime.decision).toBe("reported");
-	expect(runtime.output.disposition).toBe("silent");
-	expect(runtime.output.knownSilence).not.toBe(null);
-	// Verify the report reaches the parent as internal lane-report (not chat)
-	const reportRow = await eventually(
-		() => f.database.inbox.turnRows(persona.opRef),
-		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
-		"silent lane report admission",
-	);
-	expect(reportRow.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
-		expect.objectContaining({
-			source: "lane_report",
-			origin_key: originKey(origin),
-			turn_role: "steer",
-			turn_state: "done",
-		}),
-	]);
-	// Verify no chat.message was posted (silent reports don't have fallbackPayload)
-	expect(chatMessages(f)).toHaveLength(0);
-	f.client.close();
+	try {
+		expect(runtime.decision).toBe("reported");
+		expect(runtime.output.disposition).toBe("silent");
+		expect(runtime.output.knownSilence).not.toBe(null);
+		// Verify the report reaches the parent as internal lane-report (not chat)
+		const reportRow = await eventually(
+			() => f.database.inbox.turnRows(persona.opRef),
+			(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+			"silent lane report admission",
+		);
+		expect(reportRow.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
+			expect.objectContaining({
+				source: "lane_report",
+				origin_key: originKey(origin),
+				turn_role: "steer",
+				turn_state: "done",
+			}),
+		]);
+		// Verify no chat.message was posted (silent reports don't have fallbackPayload)
+		const silentReport = reportRow.find((row) => row.message_id === runtime.reportId)!;
+		expect(silentReport.body).toContain("lane ended with no text");
+		expect(silentReport.body).not.toContain("[SILENT]");
+		expect(chatMessages(f)).toHaveLength(0);
+	} finally {
+		await silencePersona(f, persona.opRef);
+	}
 });
 
 // Issue #924 Ask (1): Parentless [SILENT] lane is suppressed
@@ -1259,22 +1279,35 @@ test("#924 Ask (2): refuse work.start from different conversation while attempt 
 	const firstLane = await startLane(f, "ask2-test-lane", thread1Persona.sessionId);
 	expect(firstLane.error).toBeUndefined();
 	const firstOpRef = firstLane.result.opRef;
-	let runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	const runtime = f.database.work.workAttemptGet(firstOpRef)!;
 	expect(runtime.parent?.kind).toBe("persona");
 	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
 	expect(runtime.parent.originKey).toBe(originKey(thread1Origin));
 	// Attempt is still open
 	const laneKey = `work-ask2-test-lane`;
 	const openAttempt = f.database.work.workAttemptOpenByLane(laneKey);
-	expect(openAttempt).toBeDefined();
+	expect(openAttempt?.opRef).toBe(firstOpRef);
 	// Different conversation (thread-2) tries to restart - should be refused
 	const thread2Persona = await startPersonaTurn(f, thread2Origin, "thread2-requester");
 	const secondLane = await startLane(f, "ask2-test-lane", thread2Persona.sessionId);
 	// Ask (2) requirement: should be refused with attempt_open_different_origin error
 	expect(secondLane.error).toBeDefined();
 	expect(secondLane.error?.code).toBe("invalid_params");
-	expect((secondLane.error as any)?.detail?.reasonCode).toBe("attempt_open_different_origin");
-	f.client.close();
+	expect(f.database.work.workAttemptOpenByLane(laneKey)?.opRef).toBe(firstOpRef);
+	expect(f.database.work.workAttemptGet(firstOpRef)?.parent).toEqual(runtime.parent);
+	await settleLane(f, firstOpRef, "original caller result");
+	const firstReportRows = await eventually(
+		() => f.database.inbox.turnRows(thread1Persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"original pinned recipient report after refused restart",
+	);
+	expect(firstReportRows.find((row) => row.message_id === runtime.reportId)?.origin_key).toBe(originKey(thread1Origin));
+	expect(f.database.inbox.turnRows(thread2Persona.opRef).some((row) => row.message_id === runtime.reportId)).toBe(
+		false,
+	);
+	await silencePersona(f, thread1Persona.opRef);
+	await silencePersona(f, thread2Persona.opRef);
+	expect(secondLane.error?.detail?.reasonCode).toBe("attempt_open_different_origin");
 });
 
 // Issue #924 Ask (2): After attempt ends, restart from different conversation reports to new caller
@@ -1326,6 +1359,7 @@ test("#924 Ask (2): after attempt ends, restart from different conversation repo
 	const secondLane = await startLane(f, "ask2-test-lane-2", thread4Persona.sessionId);
 	expect(secondLane.error).toBeUndefined();
 	const secondOpRef = secondLane.result.opRef;
+	expect(secondOpRef).not.toBe(firstOpRef);
 	runtime = f.database.work.workAttemptGet(secondOpRef)!;
 	// Ask (2) requirement: second attempt should report to thread-4 origin (new caller)
 	expect(runtime.parent?.kind).toBe("persona");
@@ -1350,5 +1384,12 @@ test("#924 Ask (2): after attempt ends, restart from different conversation repo
 	const thread3Reports = f.database.inbox.turnRows(thread3Persona.opRef);
 	const secondReportInThread3 = thread3Reports.find((row) => row.message_id === runtime.reportId);
 	expect(secondReportInThread3).toBeUndefined();
-	f.client.close();
+	expect(f.database.work.workAttemptGet(firstOpRef)?.parent).toMatchObject({
+		kind: "persona",
+		originKey: firstParentOriginKey,
+	});
+	expect(f.database.work.workAttemptGet(firstOpRef)?.reportId).not.toBe(runtime.reportId);
+	expect(f.database.work.workAttemptGet(secondOpRef)?.decision).toBe("reported");
+	await silencePersona(f, thread3Persona.opRef);
+	await silencePersona(f, thread4Persona.opRef);
 });

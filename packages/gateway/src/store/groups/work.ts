@@ -522,6 +522,10 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	if (value.decision !== "undecided") {
 		workAssert(value.terminal !== null && output.disposition !== "pending");
 		workAssert(!["reported", "fallback"].includes(value.decision) || value.parent !== null);
+		if (output.knownSilence !== null) {
+			workAssert(value.decision !== "fallback");
+			if (value.decision === "reported") workAssert(output.disposition === "silent");
+		}
 		workAssert(
 			value.decision !== "fallback" ||
 				value.parent?.kind === "persona" ||
@@ -945,8 +949,8 @@ export class WorkGroup {
 		} else {
 			workAssert(requested !== "wake_unaccepted");
 			if (requested === "report") {
-				// Issue #924 Ask (1): Allow [SILENT] lanes to report to their parent
 				workAssert(admission !== undefined && draft.parent !== null);
+				const silent = draft.output.knownSilence !== null;
 				if (admission.kind === "persona") {
 					workAssert(draft.parent.kind === "persona");
 					workAssert(
@@ -955,18 +959,21 @@ export class WorkGroup {
 							originKey(draft.parent.origin) === draft.parent.originKey &&
 							Buffer.byteLength(admission.row.body, "utf8") <= 2048,
 					);
-					// For silent ends, fallbackPayload is optional (not sent to chat)
+					workAssert(silent === (admission.fallbackPayload === undefined));
 					if (admission.fallbackPayload) {
 						workAssert(
 							admission.fallbackPayload.turnId === opRef &&
 								admission.fallbackPayload.deliveryId === draft.deliveryId &&
+								admission.fallbackPayload.text === admission.row.body &&
 								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
 						);
 					}
 					const refused =
 						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
+					// Keep the staged output open for the reconciliation loop to retry.
+					if (silent && refused) return undefined;
 					decision = refused ? "fallback" : "reported";
-					if (refused && admission.fallbackPayload) fallbackPayload = admission.fallbackPayload;
+					if (refused) fallbackPayload = admission.fallbackPayload;
 				} else {
 					workAssert(draft.parent.kind === "lane");
 					const report = admission.report;
@@ -976,7 +983,7 @@ export class WorkGroup {
 							report.childOpRef === opRef &&
 							report.childName === draft.sessionKey.slice("work/task/".length) &&
 							Buffer.byteLength(report.body, "utf8") <= 2048 &&
-							JSON.stringify(report.root) === JSON.stringify(draft.parent.root),
+							JSON.stringify(report.root) === JSON.stringify(silent ? null : draft.parent.root),
 					);
 					if (report.root === null) workAssert(admission.fallbackPayload === null);
 					else
@@ -987,6 +994,7 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === report.root.originKey &&
 								admission.fallbackPayload.text === report.body,
 						);
+					if (silent && !checks.laneParentAvailable) return undefined;
 					decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
 					if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
 				}
