@@ -192,14 +192,28 @@ export class OriginSilentAlerter {
 			};
 			const itemNotices = new Set<string>();
 			for (const row of database.inbox.reconciliationCandidates(new Date(nowMs - this.#thresholdMs).toISOString())) {
-				if (inMutedThread(database, row)) continue;
+				const muted = inMutedThread(database, row);
 				if (row.turn_epoch === null || row.turn_op_ref === null) continue;
 				const key = inboxReconciliationKey(row.message_id, row.turn_epoch);
 				const binding = database.bindings.getSessionRecord(row.origin_key);
 				const sendAttempted = database.inbox.sendAttempted(row.turn_op_ref);
+				const promptJournalPresent = database.inbox.promptJournalPresent(row.turn_op_ref);
 				const ids = terminalDeliveryIds(row.terminal_delivery_id);
+				// A filtered subset of malformed claims is not proof that every terminal part arrived.
+				let completeClaims = false;
+				try {
+					const claims: unknown = JSON.parse(row.terminal_delivery_id ?? "null");
+					completeClaims =
+						typeof claims === "object" &&
+						claims !== null &&
+						!Array.isArray(claims) &&
+						Object.keys(claims).length === ids.length;
+				} catch {
+					// Retain corrupt accounting as an intervention, never permission to replay.
+				}
 				const delivered =
 					row.turn_role === "trigger" &&
+					completeClaims &&
 					ids.length > 0 &&
 					ids.every((id) => {
 						const delivery = database.outbox.get(id);
@@ -207,17 +221,19 @@ export class OriginSilentAlerter {
 					});
 				const sameOwner = binding?.epoch === row.turn_epoch && binding?.sessionId === row.bound_session_id;
 				let outcome: InboxReconciliationReceipt["outcome"] = "held";
-				let reason = sameOwner ? "admission_unknown" : "ownership_changed";
+				let reason = muted ? "thread_muted" : sameOwner ? "admission_unknown" : "ownership_changed";
 				if (delivered) {
 					database.inbox.turnComplete(tx, row.turn_op_ref);
 					outcome = "delivered";
 					reason = "exact_terminal_deliveries_confirmed";
 				} else if (
 					sameOwner &&
+					!muted &&
 					row.turn_role === "trigger" &&
 					row.turn_state === "bound" &&
 					!sendAttempted &&
-					ids.length === 0 &&
+					!promptJournalPresent &&
+					row.terminal_delivery_id === null &&
 					core.metaGet(`persona-local-preflight-rejection:${row.turn_op_ref}`) === undefined
 				) {
 					retryInboundTurn(database, tx, row.turn_op_ref);
@@ -244,11 +260,12 @@ export class OriginSilentAlerter {
 						sessionId: row.bound_session_id,
 						turnState: row.turn_state,
 						sendAttempted,
+						promptJournalPresent,
 						terminalDeliveryIds: ids,
 					},
 				};
 				core.metaSet(key, JSON.stringify(receipt));
-				if (outcome === "held") {
+				if (outcome === "held" && !muted) {
 					const block = blockingTurn(database, row.origin_key);
 					queue(
 						"silent",

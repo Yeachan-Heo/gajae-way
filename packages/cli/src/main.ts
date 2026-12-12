@@ -447,6 +447,10 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 		}
 		lines.push(silentLine);
 	}
+	for (const item of cycle.inboxReconciliations)
+		lines.push(
+			`inbox reconciliation: ${item.originKey} message=${item.messageId} epoch=${item.sourceEpoch} op=${item.opRef} outcome=${item.outcome} reason=${item.reason} checked=${item.checkedAt} owner=${item.owner ?? "unconfigured"} semanticCompletion=${item.semanticCompletion}${item.intervention ? ` next=${item.intervention}` : ""}`,
+		);
 	if (cycle.monitorAuthoringLost.length > 0)
 		lines.push(
 			`monitor authoring lost: ${cycle.monitorAuthoringLost.map((m) => `${m.eventType}=${m.consecutive} (last ${m.lastFiredAt})`).join(" ")}`,

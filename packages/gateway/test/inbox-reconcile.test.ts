@@ -2,8 +2,10 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { OriginSilentAlerter } from "../src/ops/origin-silent";
 import { Store } from "../src/store";
+import { createOwnedSessionFixture, initializeTestBrokerAuthority } from "./session-port.fake";
 
 const NOW = Date.parse("2026-12-01T12:00:00Z");
 const ORIGIN = "discord/channel/source";
@@ -14,9 +16,17 @@ afterEach(async () => {
 	db?.close();
 	if (home) await rm(home, { recursive: true, force: true });
 });
-async function seed(state: "bound" | "accepted", attempted = true): Promise<void> {
+async function seed(state: "bound" | "accepted", attempted = true, withJournal = false): Promise<void> {
 	home = await mkdtemp(join(tmpdir(), "inbox-reconcile-"));
 	db = await Store.open(join(home, "gateway.db"));
+	const authority = withJournal ? initializeTestBrokerAuthority(db, join(home, "agent")) : undefined;
+	if (authority)
+		await createOwnedSessionFixture(db, authority, {
+			sessionId: "session",
+			originKey: ORIGIN,
+			epoch: 0,
+			repo: join(home, "workspace"),
+		});
 	db.transaction((tx) => {
 		db.inbox.enqueue(tx, {
 			messageId: "old",
@@ -25,7 +35,14 @@ async function seed(state: "bound" | "accepted", attempted = true): Promise<void
 			body: "private task",
 			receivedAt: "2026-11-01T00:00:00Z",
 		});
-		db.bindings.bindAtEpoch(tx, ORIGIN, "session", 0);
+		if (!authority) db.bindings.bindAtEpoch(tx, ORIGIN, "session", 0);
+		if (authority)
+			db.bindings.beginBrokerOperation(tx, authority, {
+				operation: "turn.prompt",
+				scope: JSON.stringify(["session", "op-old"]),
+				operationRef: "op-old",
+				requestJson: "{}",
+			});
 		db.inbox.bindTurn(tx, { messageId: "old", originKey: ORIGIN, epoch: 0, opRef: "op-old", sessionId: "session" });
 		if (attempted) db.inbox.markSendAttempted(tx, "op-old");
 		if (state === "accepted") db.inbox.turnAccept(tx, "op-old");
@@ -37,6 +54,13 @@ function sweep() {
 function receipt() {
 	return db.inbox.reconciliationReceipts()[0];
 }
+
+test("#935 journal evidence overrides a missing send stamp", async () => {
+	await seed("bound", false, true);
+	sweep();
+	expect(receipt()).toMatchObject({ outcome: "held", evidence: { promptJournalPresent: true } });
+	expect(db.inbox.pendingOldest(ORIGIN)).toBeUndefined();
+});
 
 test("#935 exact confirmed terminal delivery reconciles accepted item without replay", async () => {
 	await seed("accepted");
@@ -119,4 +143,63 @@ test("#935 partial delivery proof and unavailable owner retain actionable item",
 			"Inspect the original operation and terminal delivery evidence; do not replay without proven non-admission.",
 	});
 	expect(db.inbox.turnRow("op-old")?.state).toBe("pending");
+	const cycle = new RuntimeCycleProjector(db, { queueDepth: 0 }).project(new Date(NOW));
+	expect(cycle.inboxReconciliations).toEqual(db.inbox.reconciliationReceipts());
+	expect(JSON.stringify(cycle.inboxReconciliations)).not.toContain("private task");
 });
+
+test("#935 accepted state without send marker is still ambiguous, never replayed", async () => {
+	await seed("accepted", false);
+	sweep();
+	expect(receipt()).toMatchObject({ outcome: "held", reason: "admission_unknown" });
+	expect(db.inbox.pendingOldest(ORIGIN)).toBeUndefined();
+});
+
+test("#935 preflight policy rejection is never replayed", async () => {
+	await seed("bound", false);
+	db.core.metaSet("persona-local-preflight-rejection:op-old", "prompt_too_large");
+	sweep();
+	expect(receipt()?.outcome).toBe("held");
+	expect(db.inbox.turnRow("op-old")?.turn_state).toBe("bound");
+});
+
+test("#935 retired epoch is held without redirecting to its replacement", async () => {
+	await seed("bound", false);
+	db.transaction((tx) => db.bindings.rotateEpoch(tx, ORIGIN));
+	sweep();
+	expect(receipt()).toMatchObject({ outcome: "held", reason: "ownership_changed" });
+	expect(db.inbox.turnRow("op-old")?.turn_epoch).toBe(0);
+});
+
+test("#935 private notice ledger failure rolls back item receipt and retries once", async () => {
+	await seed("accepted");
+	const create = db.outbox.create.bind(db.outbox);
+	db.outbox.create = () => {
+		throw new Error("disk full");
+	};
+	expect(() => sweep()).toThrow("disk full");
+	expect(db.inbox.reconciliationReceipts()).toHaveLength(0);
+	db.outbox.create = create;
+	expect(sweep()).toHaveLength(1);
+	expect(sweep()).toHaveLength(0);
+});
+
+for (const mode of ["cross-origin", "inflight"] as const) {
+	test(`#935 ${mode} delivery is not exact confirmed proof`, async () => {
+		await seed("accepted");
+		db.transaction((tx) => {
+			db.inbox.claimTerminal(tx, "op-old", 0, "wrong");
+			db.outbox.create(tx, {
+				deliveryId: "wrong",
+				turnId: "op-old",
+				originKey: mode === "cross-origin" ? "discord/channel/other" : ORIGIN,
+				payloadJson: "{}",
+			});
+			if (mode === "cross-origin") db.outbox.confirm(tx, "wrong");
+			else db.outbox.markInflight(tx, "wrong");
+		});
+		sweep();
+		expect(receipt()?.outcome).toBe("held");
+		expect(db.inbox.turnRow("op-old")?.state).toBe("pending");
+	});
+}

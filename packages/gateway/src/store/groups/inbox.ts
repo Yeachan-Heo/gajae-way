@@ -1,3 +1,4 @@
+import type { OpsCycleResult } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -8,25 +9,7 @@ export const INBOUND_TURN_ROLES = ["trigger", "steer"] as const;
 export type InboundTurnRole = (typeof INBOUND_TURN_ROLES)[number];
 
 export const INBOX_RECONCILIATION_PREFIX = "inbox_reconciliation:";
-export interface InboxReconciliationReceipt {
-	readonly messageId: string;
-	readonly originKey: string;
-	readonly opRef: string;
-	readonly sourceEpoch: number;
-	readonly checkedAt: string;
-	readonly outcome: "delivered" | "requeued" | "held";
-	readonly semanticCompletion: "unverified";
-	readonly reason: string;
-	readonly nextCheckAt: null;
-	readonly intervention: string | null;
-	readonly owner: string | null;
-	readonly evidence: {
-		readonly sessionId: string | null;
-		readonly turnState: string | null;
-		readonly sendAttempted: boolean;
-		readonly terminalDeliveryIds: readonly string[];
-	};
-}
+export type InboxReconciliationReceipt = OpsCycleResult["inboxReconciliations"][number];
 
 export function inboxReconciliationKey(messageId: string, epoch: number): string {
 	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify([messageId, epoch])}`;
@@ -439,6 +422,15 @@ export class InboxGroup {
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
+	}
+
+	/** Any prompt journal entry contradicts a missing send stamp; fail closed across authorities. */
+	promptJournalPresent(opRef: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM broker_operations WHERE operation = 'turn.prompt' AND operation_ref = ? LIMIT 1")
+				.get(opRef) !== null
+		);
 	}
 
 	/** Bounded, durable worklist. Age triggers inspection, never permission to replay. */

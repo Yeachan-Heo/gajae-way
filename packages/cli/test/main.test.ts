@@ -941,6 +941,7 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 		monitorFailures: [],
 		monitorAuthoringLost: [],
 		silentOrigins: [],
+		inboxReconciliations: [],
 		deliveries: { pending: 0, inflight: 0, confirmed: 0, failedAmbiguous: 0, expired: 0 },
 		inFlightInbound: 0,
 		pendingInbound: 0,
@@ -1136,6 +1137,39 @@ describe("cycle rendering", () => {
 		expect(renderCycle(cycleResult())).toContain("origin silence: none");
 		const older = { ...cycleResult(), silentOrigins: undefined } as unknown as OpsCycleResult;
 		expect(renderCycle(older)).toContain("origin silence: not reported by the running gateway");
+	});
+
+	test("cycle renderer exposes no-owner per-item intervention metadata (#935)", () => {
+		const lines = renderCycle(
+			cycleResult({
+				inboxReconciliations: [
+					{
+						messageId: "old",
+						originKey: "discord/channel/source",
+						opRef: "op-old",
+						sourceEpoch: 0,
+						checkedAt: "2026-12-01T12:00:00.000Z",
+						outcome: "held",
+						semanticCompletion: "unverified",
+						reason: "admission_unknown",
+						nextCheckAt: null,
+						intervention: "Inspect original operation; do not replay.",
+						owner: null,
+						evidence: {
+							sessionId: "session",
+							turnState: "accepted",
+							sendAttempted: true,
+							promptJournalPresent: false,
+							terminalDeliveryIds: [],
+						},
+					},
+				],
+			}),
+		);
+		expect(lines.join("\n")).toContain("message=old epoch=0 op=op-old outcome=held reason=admission_unknown");
+		expect(lines.join("\n")).toContain(
+			"owner=unconfigured semanticCompletion=unverified next=Inspect original operation; do not replay.",
+		);
 	});
 
 	test("cycle renderer explicitly rejects gateways without monitor failure diagnostics", () => {
