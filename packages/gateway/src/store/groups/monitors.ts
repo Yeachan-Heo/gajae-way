@@ -254,7 +254,8 @@ export class MonitorsGroup {
 			procedureFilesJson?: string | null;
 			contextRollTokens?: number | null;
 		},
-	): void {
+	): string {
+		const createdAt = new Date().toISOString();
 		this.#db
 			.prepare(
 				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -269,13 +270,14 @@ export class MonitorsGroup {
 				row.overlap ?? "queue",
 				row.channelTargetJson,
 				row.enabled ? 1 : 0,
-				new Date().toISOString(),
+				createdAt,
 				row.instruction,
 				row.modelJson,
 				row.serviceTier,
 				row.procedureFilesJson ?? null,
 				row.contextRollTokens ?? null,
 			);
+		return createdAt;
 	}
 
 	rows(): Array<{

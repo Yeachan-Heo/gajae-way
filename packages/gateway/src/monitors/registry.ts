@@ -55,7 +55,7 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
-		const record: MonitorRecord = {
+		const record: Omit<MonitorRecord, "createdAt"> = {
 			...spec,
 			trigger,
 			monitorId: crypto.randomUUID(),
@@ -64,10 +64,10 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			instruction,
 			procedureFiles,
-			createdAt: new Date().toISOString(),
 		};
-		this.#database.transaction((tx) => {
-			this.#database.monitors.create(tx, {
+		// Slot admission clamps to the persisted timestamp, including the first millisecond.
+		const createdAt = this.#database.transaction((tx) => {
+			const insertedAt = this.#database.monitors.create(tx, {
 				id: record.monitorId,
 				name: record.name,
 				triggerJson: JSON.stringify(record.trigger),
@@ -84,8 +84,9 @@ export class MonitorRegistry {
 			});
 			if (record.reportTo)
 				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
+			return insertedAt;
 		});
-		return record;
+		return { ...record, createdAt };
 	}
 	list(): MonitorRecord[] {
 		return this.#scan().records;

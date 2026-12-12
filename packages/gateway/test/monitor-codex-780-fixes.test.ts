@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -150,6 +150,30 @@ test("contract failures escalate under their admission epoch after a pre-dispatc
 		expect(f.alerts()).toHaveLength(1);
 		expect(f.database.core.metaGet(`monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`)).toBeDefined();
 	} finally {
+		await f.close();
+	}
+});
+
+test("slot admission uses the exact creation boundary returned by add even across a delayed insert", async () => {
+	const f = await reviewFixture();
+	const insert = f.database.monitors.create.bind(f.database.monitors);
+	const delayed = spyOn(f.database.monitors, "create").mockImplementation((tx, row) => {
+		Bun.sleepSync(5);
+		return insert(tx, row);
+	});
+	try {
+		const monitor = f.registry.add({
+			name: "delayed-insert",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.review"],
+			burstPolicy: "serialize",
+		});
+		const boundary = Date.parse(monitor.createdAt);
+		expect(f.pipeline.submitSlot(monitor.monitorId, "test.review", {}, new Date(boundary - 1))).toBeNull();
+		expect(f.pipeline.submitSlot(monitor.monitorId, "test.review", {}, new Date(boundary))).toBeString();
+		expect(f.registry.get(monitor.monitorId)?.createdAt).toBe(monitor.createdAt);
+	} finally {
+		delayed.mockRestore();
 		await f.close();
 	}
 });
