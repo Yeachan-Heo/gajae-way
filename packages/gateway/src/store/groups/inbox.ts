@@ -15,6 +15,7 @@ export interface InboundMessageRow {
 	readonly origin_ref_json: string;
 	readonly body: string;
 	readonly engagement_json: string | null;
+	readonly images_json: string | null;
 	readonly state: "pending" | "processing" | "done";
 	readonly received_at: string;
 	readonly turn_role: InboundTurnRole | null;
@@ -30,6 +31,9 @@ export interface InboundMessageRow {
 export function editedOriginalId(inboundMessageId: string): string | undefined {
 	return /^edit:(.+):[0-9a-f]{16}$/.exec(inboundMessageId)?.[1];
 }
+
+/** Characters an edit row id adds around the original id: `edit:` plus `:` and the 16-hex hash. */
+const EDIT_ID_AFFIX_LENGTH = "edit:".length + 1 + 16;
 
 export interface CrossSessionWatchRow {
 	readonly watch_id: string;
@@ -125,7 +129,7 @@ const REPLAYABLE_INBOUND =
 const ESCALATION_NOTICE_KEY_SQL =
 	"'escalation-notice:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref";
 const INBOUND_COLUMNS =
-	"message_id, source, origin_key, origin_ref_json, body, engagement_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
+	"message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at, turn_role, turn_epoch, turn_state, turn_op_ref, bound_session_id, dispatched_at, terminal_delivery_id";
 
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
@@ -143,13 +147,23 @@ export class InboxGroup {
 		);
 	}
 
+	/**
+	 * Whether `messageId` joined a turn on this origin, either as itself or through an edit of
+	 * it. An edit is stored as its own row (`edit:<id>:<hash>`, see `editedOriginalId`), so a
+	 * message that only became a turn once the user edited a mention into it has no row under
+	 * its platform id; the edit row is the evidence that the persona answered it.
+	 */
 	messageJoinedTurn(originKey: string, messageId: string): boolean {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 AS n FROM inbound_messages WHERE origin_key = ? AND message_id = ? AND turn_role IN ('trigger', 'steer') LIMIT 1",
+					`SELECT 1 AS n FROM inbound_messages
+					 WHERE origin_key = ? AND turn_role IN ('trigger', 'steer')
+					   AND (message_id = ? OR (substr(message_id, 1, 5) = 'edit:'
+					        AND substr(message_id, 6, length(message_id) - ${EDIT_ID_AFFIX_LENGTH}) = ?))
+					 LIMIT 1`,
 				)
-				.get(originKey, messageId) !== null
+				.get(originKey, messageId, messageId) !== null
 		);
 	}
 
@@ -223,6 +237,7 @@ export class InboxGroup {
 			readonly originRefJson: string;
 			readonly body: string;
 			readonly engagementJson?: string | null;
+			readonly imagesJson?: string | null;
 			readonly receivedAt?: string;
 			readonly source?: "platform" | "lane_report";
 		},
@@ -232,10 +247,23 @@ export class InboxGroup {
 		const source = row.source ?? "platform";
 		if (source === "lane_report" && row.engagementJson !== undefined && row.engagementJson !== null)
 			throw new Error("lane report inbound rows cannot carry engagement metadata");
+		let imagesJson = row.imagesJson ?? null;
+		if (imagesJson !== null) {
+			let images: unknown;
+			try {
+				images = JSON.parse(imagesJson);
+			} catch {
+				throw new Error("inbound imagesJson must be valid JSON");
+			}
+			if (!Array.isArray(images)) throw new Error("inbound imagesJson must contain a JSON array");
+			if (images.length === 0) imagesJson = null;
+		}
+		if (source === "lane_report" && imagesJson !== null)
+			throw new Error("lane report inbound rows cannot carry images");
 		return (
 			this.#db
 				.prepare(
-					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
+					"INSERT INTO inbound_messages (message_id, source, origin_key, origin_ref_json, body, engagement_json, images_json, state, received_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?) ON CONFLICT(message_id) DO NOTHING",
 				)
 				.run(
 					tx,
@@ -245,6 +273,7 @@ export class InboxGroup {
 					row.originRefJson,
 					row.body,
 					row.engagementJson ?? null,
+					imagesJson,
 					receivedAt,
 				).changes > 0
 		);
@@ -618,7 +647,8 @@ export class InboxGroup {
 	 * Closes the origin's pending, unbound inbound rows whose exact message a
 	 * held op's prompt carried as context: they may already have been acted on
 	 * by that op, so they become its done input instead of a fresh trigger
-	 * (#686, #698 review). An edit row carries new text and stays pending.
+	 * (#686, #698 review). An edit row carries new text, and an image row carries
+	 * media absent from the text context; both stay pending.
 	 */
 	closeClaimedPending(
 		tx: WriteTx,
@@ -638,6 +668,7 @@ export class InboxGroup {
 				.get(messageId, input.originKey) as InboundMessageRow | null;
 			if (!row) continue;
 			this.#assertNotQuarantined(messageId);
+			if (row.images_json !== null) continue;
 			this.#db
 				.prepare(
 					"UPDATE inbound_messages SET state = 'done', turn_role = 'steer', turn_epoch = ?, turn_state = 'done', turn_op_ref = ? WHERE message_id = ? AND state = 'pending' AND turn_state IS NULL",
@@ -814,7 +845,7 @@ export class InboxGroup {
 						WHERE d.origin_key = inbound_messages.origin_key AND d.state = 'confirmed'
 							AND d.created_at >= inbound_messages.received_at
 							AND d.delivery_id NOT LIKE 'gw-h-%' AND d.delivery_id NOT LIKE 'gw-s-%'
-					)
+				)
 				ORDER BY origin_key, received_at, rowid`,
 			)
 			.all(cutoff) as Array<{
@@ -823,6 +854,28 @@ export class InboxGroup {
 			message_id: string;
 			received_at: string;
 			engagement_json: string | null;
+		}>;
+	}
+
+	/** Lane reports pending past the cutoff that may contribute to origin_silent (#766). */
+	unansweredLaneReports(cutoff: string): Array<{
+		readonly origin_key: string;
+		readonly origin_ref_json: string;
+		readonly message_id: string;
+		readonly received_at: string;
+	}> {
+		return this.#db
+			.prepare(
+				`SELECT origin_key, origin_ref_json, message_id, received_at
+				FROM inbound_messages
+				WHERE source = 'lane_report' AND state = 'pending' AND received_at <= ? AND ${REPLAYABLE_INBOUND}
+				ORDER BY origin_key, received_at, rowid`,
+			)
+			.all(cutoff) as Array<{
+			origin_key: string;
+			origin_ref_json: string;
+			message_id: string;
+			received_at: string;
 		}>;
 	}
 
@@ -1263,8 +1316,24 @@ export class InboxGroup {
 		);
 	}
 
+	/** The inbound row of one message in this origin, whatever its state. */
+	messageRow(messageId: string, originKey: string): InboundMessageRow | undefined {
+		const row = this.#db
+			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE message_id = ? AND origin_key = ?`)
+			.get(messageId, originKey) as InboundMessageRow | null;
+		return row ?? undefined;
+	}
+
 	messageExists(messageId: string): boolean {
 		return this.#db.prepare("SELECT 1 FROM inbound_messages WHERE message_id = ?").get(messageId) !== null;
+	}
+
+	/** Undefined means absent in this origin; null means an existing text-only message. */
+	messageImagesJson(messageId: string, originKey: string): string | null | undefined {
+		const row = this.#db
+			.prepare("SELECT images_json FROM inbound_messages WHERE message_id = ? AND origin_key = ?")
+			.get(messageId, originKey) as { images_json: string | null } | null;
+		return row?.images_json;
 	}
 
 	hasQuarantinedTurn(opRef: string): boolean {
@@ -1300,6 +1369,41 @@ export class InboxGroup {
 		return this.#db
 			.prepare("SELECT origin_key, origin_ref_json, text, at FROM recall_snippets ORDER BY id DESC")
 			.all() as Array<{ origin_key: string; origin_ref_json: string; text: string; at: string }>;
+	}
+
+	/**
+	 * Get a specific message from conversation context.
+	 * Returns undefined if the message is not found in the conversation context.
+	 */
+	contextRowByMessage(originKey: string, messageId: string): ConversationContextRow | undefined {
+		const row = this.#db
+			.prepare(
+				"SELECT message_id, author_id, author_name, body, received_at FROM conversation_context WHERE origin_key = ? AND message_id = ?",
+			)
+			.get(originKey, messageId) as ConversationContextRow | null;
+		return row ?? undefined;
+	}
+
+	/**
+	 * Check if an origin has had any trigger or steer turns whose prompts were actually sent
+	 * (send_attempted_at is stamped immediately before the prompt is handed to the broker).
+	 * A bound trigger without send_attempted_at provably never reached turn.prompt and was
+	 * requeued; local preflight rejections do not stamp it. Only when a prompt was actually
+	 * sent should root insertion be suppressed on subsequent turns.
+	 * Optionally exclude a specific message (useful when checking on the first turn).
+	 */
+	hasThreadTurns(originKey: string, excludeMessageId?: string): boolean {
+		const params: [string, ...string[]] = [originKey];
+		const whereClause = excludeMessageId ? "AND message_id != ?" : "";
+		if (excludeMessageId) params.push(excludeMessageId);
+
+		return (
+			this.#db
+				.prepare(
+					`SELECT 1 AS n FROM inbound_messages WHERE origin_key = ? ${whereClause} AND turn_role IN ('trigger', 'steer') AND send_attempted_at IS NOT NULL LIMIT 1`,
+				)
+				.get(...params) !== null
+		);
 	}
 
 	#assertNotQuarantined(messageId: string): void {

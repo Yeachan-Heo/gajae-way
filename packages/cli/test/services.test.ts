@@ -8,11 +8,10 @@ import {
 	BROKER_UNIT,
 	discoverLoginPath,
 	GATEWAY_UNIT,
-	homeForEnvironment,
 	installPinnedGjcForServices,
 	installServices,
 	restartStackCommands,
-	servicePinCandidates,
+	servicePinManifest,
 	serviceSpecs,
 	systemdUnitName,
 } from "../src/services";
@@ -56,7 +55,10 @@ test("a linux install writes one bound systemd user unit per service", async () 
 			expect(unit).toContain(`Environment="GAJAEWAY_HOME=${home}"`);
 			if (spec.id === "broker") {
 				expect(unit).toContain(`ConditionPathExists=${join(home, "broker", "provision", "manifest.json")}\n`);
-				expect(unit).toContain(`EnvironmentFile=-${join(home, "broker.env")}\n`);
+				// broker.env reaches the child only through the host's validated read, never the
+				// service manager, so it cannot replace GAJAEWAY_HOME before config loads.
+				expect(unit).not.toContain("EnvironmentFile");
+				expect(unit).not.toContain("broker.env");
 				expect(unit).toContain("Restart=always");
 				expect(unit).toContain("RestartSec=2s");
 				expect(unit).toContain("KillMode=control-group");
@@ -166,27 +168,49 @@ test("an unsupported platform is refused by name", async () => {
 	try {
 		await expect(
 			installServices({
-				binDir: "bin",
-				platform: "windows" as never,
+				binDir: join(home, "bin"),
 				env: { HOME: home, GAJAEWAY_HOME: home },
+				platform: "plan9" as never,
+				writeFile: () => {},
 			}),
-		).rejects.toThrow("unsupported service platform");
+		).rejects.toThrow("unsupported service platform: plan9");
 	} finally {
 		await cleanup();
 	}
 });
 
-test("restart-stack is ordered systemctl calls on linux and an ordered kickstart chain on darwin", () => {
-	const linuxCmds = restartStackCommands("linux");
-	expect(linuxCmds).toEqual([
-		["systemctl", "--user", "restart", "gajaeway-broker.service"],
-		["systemctl", "--user", "restart", "gajaeway-gateway.service"],
+test("restart-stack is one systemctl call on linux and an ordered kickstart chain on darwin", () => {
+	expect(restartStackCommands("linux")).toEqual([
+		["systemctl", "--user", "restart", BROKER_UNIT],
+		["systemctl", "--user", "restart", GATEWAY_UNIT],
 	]);
-	const darwinCmds = restartStackCommands("darwin");
-	expect(darwinCmds[0][0]).toBe("launchctl");
-	expect(darwinCmds[0][3]).toContain("dev.gajaeway.broker");
-	const darwinCmds42 = restartStackCommands("darwin", 42);
-	expect(darwinCmds42[0]).toEqual(["launchctl", "kickstart", "-k", "gui/42/dev.gajaeway.broker"]);
+
+	const darwin = restartStackCommands("darwin", 501);
+	expect(darwin[0]).toEqual(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+	expect(darwin.at(-1)).toEqual(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.gateway"]);
+	expect(darwin).toHaveLength(serviceSpecs().length);
+	const gatewayIndex = darwin.findIndex((command) => command[3] === "gui/501/dev.gajaeway.gateway");
+	for (const spec of serviceSpecs().filter((candidate) => candidate.dependsOnGateway)) {
+		expect(darwin).toContainEqual(["launchctl", "kickstart", "-k", `gui/501/${spec.label}`]);
+		expect(darwin.findIndex((command) => command[3] === `gui/501/${spec.label}`)).toBeLessThan(gatewayIndex);
+	}
+	// bootout removes the job and leaves the bot offline with no automatic recovery.
+	expect(darwin.flat()).not.toContain("bootout");
+});
+
+test("discoverLoginPath uses SHELL when set and executable", async () => {
+	const env = { SHELL: "/bin/sh" };
+	let ranCommand: string[] | undefined;
+	const runner = async (command: readonly string[]) => {
+		ranCommand = [...command];
+		if (command[0] === "/bin/sh") return "exported PATH value";
+		throw new Error("not reached");
+	};
+
+	const result = await discoverLoginPath(env, runner);
+
+	expect(result).toBe("exported PATH value");
+	expect(ranCommand).toEqual(["/bin/sh", "-lc", 'printf %s "$PATH"']);
 });
 
 function recordingRunner(succeedOn?: string) {
@@ -199,13 +223,6 @@ function recordingRunner(succeedOn?: string) {
 	};
 	return { ran, runner };
 }
-
-test("discoverLoginPath uses SHELL when set and executable", async () => {
-	const { ran, runner } = recordingRunner("/bin/bash");
-	const result = await discoverLoginPath({ SHELL: "/bin/bash" }, runner);
-	expect(result).toBe("PATH from /bin/bash");
-	expect(ran).toEqual(["/bin/bash"]);
-});
 
 test("discoverLoginPath with SHELL unset uses the passwd shell, never /bin/zsh", async () => {
 	const { ran, runner } = recordingRunner("/usr/bin/fish");
@@ -294,26 +311,25 @@ async function pinFile(dir: string, name: string, version?: string): Promise<str
 	return path;
 }
 
-test("installPinnedGjcForServices installs the first candidate that carries a pin", async () => {
+test("installPinnedGjcForServices installs the manifest's pin into the private prefix", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gajaeway-service-pin-"));
 	try {
 		const installed: string[] = [];
-		const candidates = [
-			join(dir, "missing.json"),
-			await pinFile(dir, "nopin.json"),
-			await pinFile(dir, "checkout.json", "0.19.3"),
-			await pinFile(dir, "release.json", "0.19.0"),
-		];
-		const version = await installPinnedGjcForServices({ home: dir, candidates, runner: stubGjcRunner(installed) });
-		expect(version).toBe("0.19.3");
-		expect(installed).toEqual(["0.19.3"]);
-		expect(await readlink(homeLayout(dir).gjcCurrent)).toBe("0.19.3");
+		const manifestPath = await pinFile(dir, "release.json", "0.19.0");
+		const version = await installPinnedGjcForServices({
+			home: dir,
+			manifestPath,
+			runner: stubGjcRunner(installed),
+		});
+		expect(version).toBe("0.19.0");
+		expect(installed).toEqual(["0.19.0"]);
+		expect(await readlink(homeLayout(dir).gjcCurrent)).toBe("0.19.0");
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-test("installPinnedGjcForServices does not fall through to a later pin when the install fails", async () => {
+test("installPinnedGjcForServices propagates an install failure instead of retrying elsewhere", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gajaeway-service-pin-"));
 	try {
 		const commands: string[][] = [];
@@ -321,8 +337,8 @@ test("installPinnedGjcForServices does not fall through to a later pin when the 
 			commands.push([...command]);
 			return { exitCode: 1, stdout: "", stderr: "registry unavailable" };
 		};
-		const candidates = [await pinFile(dir, "checkout.json", "0.19.3"), await pinFile(dir, "release.json", "0.19.0")];
-		await expect(installPinnedGjcForServices({ home: dir, candidates, runner: failing })).rejects.toThrow(
+		const manifestPath = await pinFile(dir, "release.json", "0.19.0");
+		await expect(installPinnedGjcForServices({ home: dir, manifestPath, runner: failing })).rejects.toThrow(
 			"registry unavailable",
 		);
 		expect(commands).toHaveLength(1);
@@ -331,61 +347,62 @@ test("installPinnedGjcForServices does not fall through to a later pin when the 
 	}
 });
 
-test("installPinnedGjcForServices names every candidate when none carries a pin", async () => {
+test("installPinnedGjcForServices refuses a manifest without a pin instead of using another one", async () => {
 	const dir = await mkdtemp(join(tmpdir(), "gajaeway-service-pin-"));
 	try {
-		const candidates = [join(dir, "missing.json"), await pinFile(dir, "nopin.json")];
-		await expect(installPinnedGjcForServices({ home: dir, candidates, runner: stubGjcRunner([]) })).rejects.toThrow(
-			`could not find a pinned gjc version in any of: ${candidates.join(", ")}`,
-		);
+		for (const manifestPath of [join(dir, "missing.json"), await pinFile(dir, "nopin.json")]) {
+			const installed: string[] = [];
+			await expect(
+				installPinnedGjcForServices({ home: dir, manifestPath, runner: stubGjcRunner(installed) }),
+			).rejects.toThrow(manifestPath);
+			expect(installed).toEqual([]);
+		}
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}
 });
 
-test("servicePinCandidates checks the binDir package before the checkout gateway package (Finding 1)", () => {
-	const [binDirCandidate, checkoutCandidate] = servicePinCandidates("~/bin", { HOME: "/home/op" });
-	expect(binDirCandidate).toBe("/home/op/bin/package.json");
-	expect(checkoutCandidate).toBe(join(import.meta.dir, "..", "..", "gateway", "package.json"));
+test("servicePinManifest names the release manifest beside the target binaries", () => {
+	expect(servicePinManifest("~/bin", { HOME: "/home/op" })).toBe("/home/op/bin/package.json");
 });
 
-test("servicePinCandidates uses the bin directory from the passed environment (Finding 1 - env-based fallback)", () => {
-	const candidates = servicePinCandidates("/opt/binaries", { HOME: "/nonstandard" });
-	expect(candidates[0]).toBe("/opt/binaries/package.json");
-});
-
-test("installPinnedGjcForServices uses binDir pin when available, falls back to checkout only when no manifest (Finding 1)", async () => {
-	const dir = await mkdtemp(join(tmpdir(), "gajaeway-service-pin-order-"));
+test("service repair installs the target release manifest's pin, not the checkout pin", async () => {
+	const binDir = await mkdtemp(join(tmpdir(), "gajaeway-service-target-"));
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-service-home-"));
 	try {
+		await writeFile(join(binDir, "package.json"), JSON.stringify({ name: "gajaeway", gjc: { version: "0.19.3" } }));
 		const installed: string[] = [];
-		// Test case: binDir has a pin, should be used
-		const binDirCandidatePath = await pinFile(dir, "bindir.json", "0.19.5");
-		const checkoutCandidatePath = await pinFile(dir, "checkout.json", "0.19.3");
 		const version = await installPinnedGjcForServices({
-			home: dir,
-			candidates: [binDirCandidatePath, checkoutCandidatePath],
+			home,
+			manifestPath: servicePinManifest(binDir, { HOME: "/home/op" }),
 			runner: stubGjcRunner(installed),
 		});
-		expect(version).toBe("0.19.5");
-		expect(installed).toEqual(["0.19.5"]);
+		expect(version).toBe("0.19.3");
+		expect(installed).toEqual(["0.19.3"]);
 	} finally {
-		await rm(dir, { recursive: true, force: true });
+		await rm(binDir, { recursive: true, force: true });
+		await rm(home, { recursive: true, force: true });
 	}
 });
 
-test("homeForEnvironment resolves from GAJAEWAY_HOME when set (Finding 3)", () => {
-	const home = homeForEnvironment({ GAJAEWAY_HOME: "/custom/gajaeway" });
-	expect(home).toBe("/custom/gajaeway");
-});
-
-test("homeForEnvironment falls back to HOME/.gajaeway when GAJAEWAY_HOME is not set (Finding 3)", () => {
-	const home = homeForEnvironment({ HOME: "/home/user" });
-	expect(home).toBe("/home/user/.gajaeway");
-});
-
-test("homeForEnvironment uses default home dir when both GAJAEWAY_HOME and HOME are missing (Finding 3)", () => {
-	const home = homeForEnvironment({});
-	expect(home).toMatch(/\.gajaeway$/);
-	// We can't check the exact path since homedir() depends on the system,
-	// but we can verify it ends with .gajaeway
+test("service repair fails closed when a bin dir other than this checkout has no release manifest", async () => {
+	const binDir = await mkdtemp(join(tmpdir(), "gajaeway-service-target-"));
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-service-home-"));
+	try {
+		// The checkout still carries its own pin; it must not be installed for a target
+		// that cannot supply one, because that target's broker would refuse to start.
+		const installed: string[] = [];
+		await expect(
+			installPinnedGjcForServices({
+				home,
+				manifestPath: servicePinManifest(binDir, { HOME: "/home/op" }),
+				runner: stubGjcRunner(installed),
+			}),
+		).rejects.toThrow(join(binDir, "package.json"));
+		expect(installed).toEqual([]);
+		expect(await Bun.file(homeLayout(home).gjcCurrent).exists()).toBe(false);
+	} finally {
+		await rm(binDir, { recursive: true, force: true });
+		await rm(home, { recursive: true, force: true });
+	}
 });
