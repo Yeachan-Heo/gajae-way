@@ -2393,6 +2393,7 @@ test("broker restore succeeds but verification fails records recovery_required s
 	let brokerStopped = false;
 	let brokerRunning = false; // Start stopped
 	let assertActiveCallsSinceStop = 0;
+	let brokerPidAfterRestore: number | undefined;
 	let clock = Date.now();
 
 	try {
@@ -2417,16 +2418,19 @@ test("broker restore succeeds but verification fails records recovery_required s
 				}
 				if (command[1] === "bootstrap") {
 					// Restore succeeds but broker won't come up verified
+					// Return a different PID than current process so verification fails on PID mismatch
+					brokerPidAfterRestore = 99999; // Different PID than process.pid
 					brokerRunning = true;
-					await brokerLease?.release();
-					// Don't re-acquire the lease so it fails verification
+					// Don't re-acquire the lease so verification fails
 					return 0;
 				}
 				return 0;
 			},
 			probe: async (label) => {
 				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
+					if (!brokerRunning) return undefined;
+					// Return the PID set during restore (which won't match the lease owner)
+					return { pid: brokerPidAfterRestore ?? process.pid };
 				}
 				return undefined;
 			},
@@ -2436,8 +2440,8 @@ test("broker restore succeeds but verification fails records recovery_required s
 				clock += ms;
 			},
 			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 100,
-			pollMs: 50,
+			verifyTimeoutMs: 5_000,
+			pollMs: 1_000,
 			prepareRestartDrain: async () => {
 				const drainController = new AbortController();
 				const obj = {
@@ -2525,8 +2529,8 @@ test("non-zero provision exit after successful stop does not attempt drain-path 
 				}
 				if (command.includes("provision")) {
 					provisionCalled = true;
-					// Return non-zero status (not 1, 3, or 4; use 2 as an unexpected error)
-					return 2;
+					// Throw an error during provision (simulating a spawn/command failure)
+					throw new Error("provision command failed: subprocess error");
 				}
 				if (command[1] === "bootstrap") {
 					// Should not be called if provision fails
@@ -2578,7 +2582,121 @@ test("non-zero provision exit after successful stop does not attempt drain-path 
 		// Verify receipt shows not_attempted state (failure was not drain-related)
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.brokerRecoveryState).toBe("not_attempted");
-		expect(brokerStep?.brokerRecoveryReason).toBe("failure was not a drain-deadline failure");
+		expect(brokerStep?.brokerRecoveryReason).toBe("failure was not a drain-rejection error");
+		// Verify that the step detail contains the provision error
+		expect(brokerStep?.detail).toContain("provision command failed");
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("provision spawn error after successful stop does not attempt drain-path recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+
+	// Set up gjc symlinks and versions
+	const gjcPrefix = join(home, "gjc");
+	await mkdir(gjcPrefix);
+	const version = "0.19.0";
+
+	const versionDir = join(gjcPrefix, version, "bin");
+	await mkdir(versionDir, { recursive: true });
+	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+
+	const currentLink = join(gjcPrefix, "current");
+	await symlink(version, currentLink, "dir");
+
+	// Create the binary and provision manifest
+	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
+	await mkdir(join(home, "broker", "provision"), { recursive: true });
+	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
+
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	const commands: string[][] = [];
+	let brokerStopped = false;
+	let brokerRunning = true;
+	let provisionCalled = false;
+	let clock = Date.now();
+
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-provision-spawn-error",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					brokerStopped = true;
+					brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) {
+					provisionCalled = true;
+					// Throw a spawn/execution error during provision
+					throw new Error("command failed: ENOENT - cannot spawn process");
+				}
+				if (command[1] === "bootstrap") {
+					// Should not be called if provision fails
+					brokerRunning = true;
+					await brokerLease?.release();
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") {
+					return brokerRunning ? { pid: process.pid } : undefined;
+				}
+				return undefined;
+			},
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			now: () => clock,
+			sleep: async (ms: number) => {
+				clock += ms;
+			},
+			binaryModifiedAt: async () => clock - 10_000,
+			verifyTimeoutMs: 5_000,
+			pollMs: 1_000,
+			prepareRestartDrain: async () => {
+				const drainController = new AbortController();
+				const obj = {
+					superseded: drainController.signal,
+					assertActive: async () => {
+						// Should not throw since provision fails before drain is checked
+					},
+					cancel: async () => {},
+					close: async () => {},
+				};
+				return obj;
+			},
+		});
+
+		// Verify that broker stop succeeded
+		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
+		expect(stopCommand).toBeDefined();
+
+		// Verify that provision was attempted
+		expect(provisionCalled).toBe(true);
+
+		// Verify that bootstrap was NOT attempted (provision failed)
+		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
+		expect(bootstrapCommand).toBeUndefined();
+
+		// Verify receipt shows not_attempted state (failure was not drain-related)
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.brokerRecoveryState).toBe("not_attempted");
+		expect(brokerStep?.brokerRecoveryReason).toBe("failure was not a drain-rejection error");
+		// Verify that the step detail contains the spawn error
+		expect(brokerStep?.detail).toContain("ENOENT");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();

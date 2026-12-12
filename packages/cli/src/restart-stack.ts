@@ -180,6 +180,13 @@ class CommandUnsettledError extends Error {
 	}
 }
 
+class RestartDrainRejectedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "RestartDrainRejectedError";
+	}
+}
+
 export function restartReceiptPath(home: string): string {
 	return join(home, RECEIPT_FILE);
 }
@@ -710,7 +717,11 @@ async function runRestartStackWithLease(
 			throw restartDrain.superseded.reason instanceof Error
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
-		if (restartDrain !== undefined && !gatewayRestarted) await restartDrain.assertActive();
+		try {
+			if (restartDrain !== undefined && !gatewayRestarted) await restartDrain.assertActive();
+		} catch (error) {
+			throw new RestartDrainRejectedError(error instanceof Error ? error.message : String(error));
+		}
 		if (restartDrain?.superseded.aborted)
 			throw restartDrain.superseded.reason instanceof Error
 				? restartDrain.superseded.reason
@@ -784,8 +795,8 @@ async function runRestartStackWithLease(
 	let brokerStepStartedNewBroker = false;
 	/** True once the broker stop command for an update has succeeded. */
 	let brokerStopSucceeded = false;
-	/** True when a drain-deadline failure occurs after broker stop (not supersession). */
-	let hadDrainDeadlineFailure = false;
+	/** Drain error that occurred after broker stop (used to decide on recovery). */
+	let drainRejectionError: RestartDrainRejectedError | undefined;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -967,14 +978,15 @@ async function runRestartStackWithLease(
 				receipt.state = "indeterminate";
 				receipt.detail = step.detail;
 			}
-			// Track if this was a drain-deadline failure (after broker stop, not supersession)
-			if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update" && brokerStopSucceeded) {
-				if (restartDrain?.superseded.aborted) {
-					// Superseded drain, not a drain-deadline failure
-					hadDrainDeadlineFailure = false;
-				} else {
-					// Error after broker stop that's not from supersession = drain-deadline failure
-					hadDrainDeadlineFailure = true;
+			// Track if this was a drain-rejection error (after broker stop, not supersession)
+			if (
+				step.label === "dev.gajaeway.broker" &&
+				receipt.trigger === "update" &&
+				brokerStopSucceeded &&
+				error instanceof RestartDrainRejectedError
+			) {
+				if (!restartDrain?.superseded.aborted) {
+					drainRejectionError = error;
 				}
 			}
 		}
@@ -991,16 +1003,16 @@ async function runRestartStackWithLease(
 		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
 			receipt.state = step.result === "stale" ? "stale" : "failed";
 
-			// Restore the broker if it was successfully stopped but a drain-deadline failure occurred
+			// Restore the broker if it was successfully stopped but a drain-rejection occurred
 			// (from assertActive, not from superseded). Only restore if the new broker
-			// hasn't been started yet (#929). Only attempt recovery for drain-deadline failures,
+			// hasn't been started yet (#929). Only attempt recovery for drain-rejection errors,
 			// not for other command failures or superseded drains (#929).
 			if (
 				step.label === "dev.gajaeway.broker" &&
 				brokerStopSucceeded &&
 				!brokerStepStartedNewBroker &&
 				receipt.trigger === "update" &&
-				hadDrainDeadlineFailure
+				drainRejectionError
 			) {
 				const originalFailure = step.detail;
 				step.brokerRecoveryState = "recovery_required";
@@ -1048,14 +1060,16 @@ async function runRestartStackWithLease(
 						// Restore command succeeded, verify the broker came back
 						const restoreIssuedAt = now();
 						let verifyError: string | undefined;
+						let restored: RestartStepResult | undefined;
 						try {
 							await verifyStep(step, restoreIssuedAt);
+							restored = step.result;
 						} catch (error) {
 							// Capture the thrown verify error (P3)
 							verifyError = error instanceof Error ? error.message : String(error);
 						}
 						// After verifyStep, step.result could be any RestartStepResult; check if restoration succeeded
-						if ((step.result as RestartStepResult) === "ok") {
+						if (restored === "ok") {
 							// Broker successfully restored and verified; mark it as recovered
 							step.result = "failed"; // Keep result as failed since the step failed initially
 							step.detail = `${originalFailure}; broker recovered and verified`;
@@ -1084,9 +1098,9 @@ async function runRestartStackWithLease(
 				} else if (brokerStepStartedNewBroker) {
 					step.brokerRecoveryState = "not_attempted";
 					step.brokerRecoveryReason = "new broker was already started";
-				} else if (!hadDrainDeadlineFailure) {
+				} else if (!drainRejectionError) {
 					step.brokerRecoveryState = "not_attempted";
-					step.brokerRecoveryReason = "failure was not a drain-deadline failure";
+					step.brokerRecoveryReason = "failure was not a drain-rejection error";
 				}
 			}
 
