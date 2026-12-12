@@ -2427,9 +2427,10 @@ export class WorkLaneManager {
 				decision = "report";
 				if (runtime.parent.kind === "persona") {
 					// Issue #924 Ask (1): Silent lanes report internally without fallbackPayload
-					const fallbackPayload = runtime.output.knownSilence !== null
-						? null
-						: buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId);
+					const fallbackPayload =
+						runtime.output.knownSilence !== null
+							? null
+							: buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId);
 					const holdReason = this.#options.personaHold?.(runtime.parent.originKey);
 					admission = {
 						kind: "persona",
