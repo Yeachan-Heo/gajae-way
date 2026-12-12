@@ -8385,7 +8385,7 @@ test("#439 relay non-transport failure is not caught as transport failure", asyn
 	expect(f.port.statusReads.filter((read) => read.opRef === result.opRef).every((read) => read.relayUsed)).toBe(true);
 });
 
-test("work.start resolves origin bases from local remote-tracking refs", async () => {
+test.each(["origin/dev", "refs/heads/dev"])("work.start persists dev as the integration ref for %s", async (base) => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("remote-tracking-base");
 	const env = {
 		...process.env,
@@ -8408,22 +8408,23 @@ test("work.start resolves origin bases from local remote-tracking refs", async (
 		git("push", "-q", "-u", "origin", "dev");
 		const remoteDevSha = git("rev-parse", "refs/remotes/origin/dev");
 		git("checkout", "-q", defaultBranch);
-		git("branch", "-D", "dev");
+		if (base === "origin/dev") git("branch", "-D", "dev");
 		const localDevBranch = Bun.spawnSync(["git", "-C", repoDir, "show-ref", "--verify", "refs/heads/dev"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
-		expect(localDevBranch.exitCode).not.toBe(0);
+		expect(localDevBranch.exitCode === 0).toBe(base === "refs/heads/dev");
 
 		const f = await fixture();
 		const result = await f.manager.start({
 			name: "remote-tracking-base",
 			text: "work",
 			repo: repoDir,
-			base: "origin/dev",
+			base,
 		});
 		if (!result.started) throw new Error("work did not start");
 		const job = f.job("remote-tracking-base");
+		expect(job.integrationRef).toBe("dev");
 		expect(job.baselineSha).toBe(remoteDevSha);
 		expect(git("rev-parse", "refs/remotes/origin/dev")).toBe(remoteDevSha);
 		const worktreeHead = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "rev-parse", "HEAD"], {

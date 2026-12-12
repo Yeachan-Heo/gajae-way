@@ -1,5 +1,5 @@
 import { existsSync, lstatSync, realpathSync, rmSync, statfsSync } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
+import { lstat, mkdir, readdir } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
@@ -619,6 +619,8 @@ export class LaneGovernor {
 		}
 		let tree: LaneTreeBytes | undefined;
 		try {
+			// A fresh gateway probes capacity before its first worktree exists.
+			await mkdir(lanesPath, { recursive: true, mode: 0o700 });
 			tree = await scanLaneTree(lanesPath);
 		} catch (error) {
 			this.#log(`lane_disk_scan_failed path=${lanesPath} reason=${sanitizeDiagnostic(diagnostic(error))}`, "warn");

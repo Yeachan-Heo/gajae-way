@@ -379,7 +379,7 @@ test("a clean, pushed stale attempt_ended lane merged into the base is removed a
 		await pushHead(paths);
 		// Land the pushed work on the integration base via squash-merge.
 		await advanceBaseWithUnrelatedCommit(paths);
-		squashMergeLaneToBase(paths);
+		await squashMergeLaneToBase(paths);
 		persistJob(f.database, "ended-pushed", paths, "attempt_ended", NOW - 8 * DAY);
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 		expect(existsSync(paths.worktreePath)).toBe(false);
@@ -404,6 +404,18 @@ test("resumed and live lanes are kept", async () => {
 		expect(existsSync(held.worktreePath)).toBe(true);
 		expect(existsSync(live.worktreePath)).toBe(true);
 		expect(f.logs).toContain("lane_reclaim_skipped name=live-ended reason=live");
+	} finally {
+		await f.close();
+	}
+});
+
+test("a fresh gateway measures headroom before the first lane without a spurious alert", async () => {
+	const f = await fixture({ lowDiskFreeBytes: 1, lowDiskFreeRatio: Number.EPSILON });
+	try {
+		await rm(join(f.laneRoot, "lanes"), { recursive: true });
+		await f.governor.reclaimTerminalWorktrees(NOW);
+		expect(f.governor.laneDiskSnapshot?.filesystemFreeBytes).toBeGreaterThan(0);
+		expect(f.governor.laneDiskSnapshot?.lowFreeDisk).toBe(false);
 	} finally {
 		await f.close();
 	}
@@ -573,7 +585,7 @@ test("squash-merged lane is reclaimed against a base that moved on (issue #833)"
 		// The base moves on with unrelated work BEFORE the squash lands.
 		await advanceBaseWithUnrelatedCommit(paths);
 		// GitHub-style squash-merge onto the base; the lane branch is deleted after.
-		squashMergeLaneToBase(paths);
+		await squashMergeLaneToBase(paths);
 		persistJob(f.database, "true-squash-merged", paths, "attempt_ended", NOW - DAY * 7);
 		// Reclaimed via rule 3: the combined lane diff's patch-id equals the
 		// single squashed commit's patch-id on the base.
@@ -621,7 +633,7 @@ test("squash-merged lane created from dev is reclaimed against dev while main st
 		await addCommit(paths.worktreePath, "dev lane work");
 		await pushHead(paths);
 		await advanceBaseWithUnrelatedCommit(paths, "dev");
-		squashMergeLaneToBase(paths, "dev");
+		await squashMergeLaneToBase(paths, "dev");
 		// Default branch (`main`) never advances past the dev fork point.
 		git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], paths.repositoryPath);
 		expect(git(["rev-parse", "refs/remotes/origin/main"], paths.repositoryPath).trim()).toBe(paths.baselineSha);
@@ -704,7 +716,7 @@ test("packed-refs base ref is resolved and a no-op fetch keeps it fresh (issue #
 		// Land the lane work on the integration base before packing refs, so the
 		// only remaining merged-signal evidence is the packed base ref.
 		await advanceBaseWithUnrelatedCommit(paths);
-		squashMergeLaneToBase(paths);
+		await squashMergeLaneToBase(paths);
 		// Pack every ref in the lane repository (origin-fresh/HEAD included): the
 		// merged signal must resolve the base through packed-refs, not ref files.
 		git(["pack-refs", "--all"], paths.repositoryPath);
@@ -725,7 +737,7 @@ test("dirty lane prevents reclaim even if work is merged (issue #833)", async ()
 		await addCommit(paths.worktreePath, "squashed work");
 		await pushHead(paths);
 		await advanceBaseWithUnrelatedCommit(paths);
-		squashMergeLaneToBase(paths);
+		await squashMergeLaneToBase(paths);
 		// Add untracked files to dirty the worktree
 		await writeFile(join(paths.worktreePath, "untracked.txt"), "dirty content\n");
 		persistJob(f.database, "dirty-merged", paths, "attempt_ended", NOW - DAY * 7);
@@ -790,7 +802,7 @@ test("SHA-base lane with no recorded branch is NOT reclaimed even when origin/HE
 		// The work IS squash-merged onto origin/HEAD's target, and the lane repo
 		// also carries a first tracking ref — the old fallbacks would accept both.
 		await advanceBaseWithUnrelatedCommit(paths);
-		squashMergeLaneToBase(paths);
+		await squashMergeLaneToBase(paths);
 		// Legacy record: a SHA base and no baseline match at all (the base commit
 		// is not any local branch tip), so nothing identifies an integration ref.
 		persistJob(f.database, "sha-base-unrecorded", paths, "attempt_ended", NOW - DAY * 7, {
@@ -890,7 +902,7 @@ test("branch-recorded lane squash-merged onto its RECORDED branch is reclaimed w
 		await addCommit(paths.worktreePath, "recorded-dev lane work");
 		await pushHead(paths);
 		await advanceBaseWithUnrelatedCommit(paths, "dev");
-		squashMergeLaneToBase(paths, "dev");
+		await squashMergeLaneToBase(paths, "dev");
 		git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], paths.repositoryPath);
 		// main (the remote default) never advanced past the fork point.
 		expect(git(["rev-parse", "refs/remotes/origin/main"], paths.repositoryPath).trim()).toBe(paths.baselineSha);
@@ -919,7 +931,7 @@ test("branch-recorded lane whose work only landed on origin/HEAD is NOT reclaime
 		await addCommit(paths.worktreePath, "landed-on-main-only work");
 		await pushHead(paths);
 		// Squash-merge onto `main` (origin/HEAD), leaving `dev` untouched.
-		squashMergeLaneToBase(paths, "main");
+		await squashMergeLaneToBase(paths, "main");
 		git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], paths.repositoryPath);
 		persistJob(f.database, "recorded-vs-head", paths, "attempt_ended", NOW - DAY * 7, {
 			integrationRef: "dev",

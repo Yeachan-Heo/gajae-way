@@ -4241,14 +4241,16 @@ type CreatedRepoWorktree = {
  * instead of fetching an unrelated tip.
  */
 async function branchWithSha(repositoryPath: string, baseRef: string): Promise<string | undefined> {
+	const branchName = baseRef.startsWith("refs/heads/") ? baseRef.slice("refs/heads/".length) : baseRef;
+	if (!isValidIntegrationRef(branchName)) return undefined;
 	const baseSha = (
 		await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], { cwd: repositoryPath })
 	).stdout.trim();
 	if (!/^[0-9a-f]{40}$/.test(baseSha)) return undefined;
 	const branchSha = (
-		await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${baseRef}^{commit}`], { cwd: repositoryPath })
+		await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branchName}^{commit}`], { cwd: repositoryPath })
 	).stdout.trim();
-	return branchSha === baseSha ? baseRef : undefined;
+	return branchSha === baseSha ? branchName : undefined;
 }
 
 function isGitRemoteUrl(value: string): boolean {
@@ -4601,7 +4603,7 @@ async function createWorktreeFromRepo(
 		// SHA or tag. The reclaimer re-fetches exactly this remote branch ref,
 		// so only a clean ref name that also resolves as refs/heads/<name> is
 		// recorded; SHA and tag bases stay unrecorded and fail closed later.
-		const baseBranchRef = isValidIntegrationRef(baseRef) ? await branchWithSha(repositoryPath, baseRef) : undefined;
+		const baseBranchRef = await branchWithSha(repositoryPath, baseRef);
 		const baseResult = await runGit(["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`], {
 			cwd: repositoryPath,
 			timeoutMs: timeouts.local,
