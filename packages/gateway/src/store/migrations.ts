@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 43;
+export const LATEST_SCHEMA_VERSION = 44;
 
 export interface MigrationHost {
 	readonly database: {
@@ -961,6 +961,27 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(43, new Date().toISOString());
+		});
+	}
+	if (current < 44) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS requester_answers (
+					request_id TEXT PRIMARY KEY,
+					origin_key TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('open', 'delivered')),
+					created_at TEXT NOT NULL,
+					next_check_at TEXT NOT NULL,
+					delivery_id TEXT,
+					record_json TEXT NOT NULL CHECK(json_valid(record_json))
+				);
+				CREATE INDEX IF NOT EXISTS requester_answers_due ON requester_answers(state, next_check_at, request_id);
+				CREATE INDEX IF NOT EXISTS requester_answers_origin ON requester_answers(origin_key, created_at, request_id);
+				CREATE INDEX IF NOT EXISTS requester_answers_delivery ON requester_answers(delivery_id);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(44, new Date().toISOString());
 		});
 	}
 }

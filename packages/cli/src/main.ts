@@ -14,6 +14,7 @@ import type {
 	OpsDeliveriesResult,
 	OpsSloParams,
 	OpsSloResult,
+	WorkAnswersResult,
 	WorkDirectiveResult,
 	WorkJobsParams,
 	WorkJobsResult,
@@ -35,7 +36,6 @@ import {
 
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
-
 import type { GjcInstallRunner } from "./gjc-install";
 import {
 	columnNames,
@@ -68,6 +68,7 @@ import {
 } from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
 import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+import { parseWorkAnswersArgs } from "./work-answers";
 
 async function connectGatewaySocket(
 	path: string,
@@ -1068,7 +1069,23 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>';
+				if (command === "answers") {
+					const params = parseWorkAnswersArgs(args, process.env.GJC_SESSION_ID?.trim());
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const result = await client.request<WorkAnswersResult>("work.answers", params);
+						if (args.includes("--json")) console.log(JSON.stringify(result));
+						else
+							for (const answer of result.answers)
+								console.log(
+									`${answer.requestId} ${answer.state} created=${answer.createdAt} progress=${answer.lastProgressAt} next=${answer.nextAction}@${answer.nextCheckAt} recovery=${answer.lastRecoveryAt ?? "-"} blocker=${answer.blocker ?? "-"} delivery=${answer.deliveryId ?? "-"} acknowledged=${answer.acknowledgedAt ?? "-"}`,
+								);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
@@ -1226,6 +1243,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				let base: string | undefined;
 				let model: string | { preset: string } | undefined;
 				let sourceName: string | undefined;
+				let requestId: string | undefined;
 				let sourceOpRef: string | undefined;
 				let sourceSessionId: string | undefined;
 				let acknowledgeUnresolved = false;
@@ -1248,6 +1266,11 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							if (model !== undefined) throw new Error(`${usage}\n--model and --preset are mutually exclusive`);
 							model = arg === "--preset" ? { preset: value } : value;
 						}
+					} else if (arg === "--request") {
+						const value = args[++i];
+						if (command !== "start" || requestId !== undefined || !value?.trim() || value.startsWith("--"))
+							throw new Error(usage);
+						requestId = value;
 					} else if (arg === "--successor-of" || arg === "--source-op" || arg === "--source-session") {
 						const value = args[++i];
 						if (!value?.trim() || value.startsWith("--")) throw new Error(usage);
@@ -1315,6 +1338,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						...(base ? { base } : {}),
 						...(resume ? { resume: true } : {}),
 						...(successorOf === undefined ? {} : { successorOf }),
+						...(requestId === undefined ? {} : { requestId }),
 						...(model === undefined ? {} : { model }),
 						...(callerSessionId ? { callerSessionId } : {}),
 					};

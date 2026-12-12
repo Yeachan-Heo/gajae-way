@@ -1525,9 +1525,11 @@ function confirmAndSettleMonitorDelivery(
 		if (!delivery) return "unknown";
 		if (delivery.state === "confirmed" || delivery.state === "expired") {
 			if (delivery.state === "confirmed") store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			store.answers.reconcileConfirmed(tx);
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
+		store.answers.reconcileConfirmed(tx);
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";
 	});
@@ -1950,6 +1952,11 @@ async function handleRequest(
 				id: request.id,
 				result: { requeued: result.requeued },
 			});
+			return;
+		}
+		case "work.answers": {
+			const result = runtime.work.answers(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
 		case "work.start":
@@ -2692,7 +2699,11 @@ async function handleRequest(
 	}
 }
 function isInternalReportMessageId(messageId: string): boolean {
-	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
+	return (
+		messageId.startsWith("lane-report-") ||
+		messageId.startsWith("requester-answer/") ||
+		messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX)
+	);
 }
 async function sendChat(
 	connection: Connection,
@@ -5134,6 +5145,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',
 		'Answer in words first. Never block a conversation turn on a foreground wait: no `gh run watch`, `gh pr checks --watch`, `sleep N; <poll>` loops, or repeated `gajaeway work jobs` / `work status` polling. Run a long wait as a background job (bash with async), or delegate to a lane with `gajaeway work start <name> --cwd "$PWD" "<task>"` from the target checkout, or use `--repo <path-or-url>` to create an isolated repository worktree. Its result returns here as an internal report, not a chat post. Say what you started and end the turn.',
 		`When a new message arrives while you are working, it interrupts you: any foreground command is moved to the background so you can answer. Always answer it in words, right away; a reaction alone is never the whole answer to a message from the owner.${isChatPlatform(origin.platform) ? " The gateway already marks the message 👀 when it lands, so do not spend your reply on another reaction." : ""}`,
 	].join("\n");
