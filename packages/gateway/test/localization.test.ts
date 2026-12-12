@@ -69,6 +69,31 @@ test("LocalizationResolver substitutes variables correctly", () => {
 	assert(rendered.includes("10"));
 });
 
+test("LocalizationResolver preserves dollar replacement patterns literally", () => {
+	const resolver = new LocalizationResolver("en");
+	const target = "$$ $& $` $' $1 $<target>";
+	assert.equal(
+		resolver.render("watch.failure", { target, reason: "unavailable" }),
+		`Watch for ${target} failed: unavailable. No watch was registered.`,
+	);
+});
+
+test("LocalizationResolver does not substitute placeholders inside variable values", () => {
+	const resolver = new LocalizationResolver("en");
+	assert.equal(
+		resolver.render("watch.failure", { target: "{reason}", reason: "unavailable" }),
+		"Watch for {reason} failed: unavailable. No watch was registered.",
+	);
+});
+
+test("LocalizationResolver preserves unresolved placeholders and accepts empty values", () => {
+	const resolver = new LocalizationResolver("en");
+	assert.equal(
+		resolver.render("watch.failure", { target: "" }),
+		"Watch for  failed: {reason}. No watch was registered.",
+	);
+});
+
 test("LocalizationResolver handles missing message ID with English fallback", () => {
 	const resolver = new LocalizationResolver("en");
 	const rendered = resolver.render("nonexistent.message.id");

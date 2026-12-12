@@ -51,7 +51,7 @@ const KNOWN_DELIVERY_STATES = new Set(["pending", "inflight", "confirmed", "fail
 /** Inbound queue states defined by the durable queue itself. */
 const KNOWN_INBOUND_STATES = new Set(["pending", "processing", "done"]);
 /** Lane-job states after which the worker owns no unresolved work; only these may vouch for a retired lane. */
-const SETTLED_JOB_STATES = new Set(["attempt_ended", "done", "aborted"]);
+const SETTLED_JOB_STATES = new Set(["attempt_ended", "done", "aborted", "disposed"]);
 /**
  * Oldest replayable pending trigger age, with zero in flight, past which the
  * queue is starved rather than busy. A cold persona bind measures ~10-60s and

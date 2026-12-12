@@ -131,8 +131,14 @@ export interface GatewayConfigFile {
 	 * Unset means `allowlist`.
 	 */
 	readonly dmPolicy?: DmPolicy;
-	/** Default recipient origin for monitor/maintenance notes without their own channel target. */
-	readonly ownerTarget?: { readonly origin: OriginRef };
+	/**
+	 * Default recipient origin for monitor/maintenance notes without their own channel target,
+	 * and the operator-configured owner. A DM origin's `peerId` is the owner; a non-DM origin
+	 * on a chat platform names the owner with `owner` (a user id on that platform). A non-DM origin
+	 * without `owner` configures no owner at all: adapter-reported owners are not consulted
+	 * once an ownerTarget is set (#862, #901).
+	 */
+	readonly ownerTarget?: { readonly origin: OriginRef; readonly owner?: string };
 	/**
 	 * Consecutive context-class authoring failures (empty response,
 	 * context-length rejection, zero-token completion) before the monitor
@@ -503,18 +509,29 @@ function parseStallTimeout(value: unknown): number {
 	return value as number;
 }
 
-function parseOwnerTarget(value: unknown): { readonly origin: OriginRef } {
+function parseOwnerTarget(value: unknown): { readonly origin: OriginRef; readonly owner?: string } {
 	const input = requireObject(value, "ownerTarget");
-	if (Object.keys(input).some((key) => key !== "origin"))
-		throw new ConfigError("config_invalid", "ownerTarget may only contain origin");
+	if (Object.keys(input).some((key) => key !== "origin" && key !== "owner"))
+		throw new ConfigError("config_invalid", "ownerTarget may only contain origin and owner");
+	let origin: OriginRef;
 	try {
-		return { origin: validateOriginRef(input.origin as OriginRef) };
+		origin = validateOriginRef(input.origin as OriginRef);
 	} catch (error) {
 		throw new ConfigError(
 			"config_invalid",
 			`ownerTarget.origin is invalid: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
+	const owner = optionalString(input.owner, "ownerTarget.owner");
+	// A DM target already names its owner (peerId); a second id there could only disagree.
+	if (owner !== undefined && origin.kind === "dm")
+		throw new ConfigError(
+			"config_invalid",
+			"ownerTarget.owner is only for a non-DM origin; a DM origin's peerId is the owner",
+		);
+	if (owner !== undefined && !isChatPlatform(origin.platform))
+		throw new ConfigError("config_invalid", `ownerTarget.owner requires a ${describeChatPlatforms()} origin`);
+	return { origin, ...(owner === undefined ? {} : { owner }) };
 }
 
 function parseHandoffTargets(value: unknown): Readonly<Record<string, OriginRef>> {
@@ -945,11 +962,19 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
 				: { code: "config_invalid" as const, message: "configuration reload failed" };
 		return { ok: false, config: current, diagnostics: [diagnostic] };
 	}
-	const changed = RELOADABLE_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
-	const restartRequired = RESTART_REQUIRED_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
+	// The SDK cannot reset a live session to an unspecified GJC default.
+	const modelRemoval = current.model !== undefined && candidate.model === undefined;
+	const changed = RELOADABLE_FIELDS.filter(
+		(field) => !(field === "model" && modelRemoval) && !Bun.deepEquals(candidate[field], current[field]),
+	);
+	const restartRequired: string[] = RESTART_REQUIRED_FIELDS.filter(
+		(field) => !Bun.deepEquals(candidate[field], current[field]),
+	);
+	if (modelRemoval) restartRequired.push("model");
 	const ignored = UNCONSUMED_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
 	const next: Record<string, unknown> = { ...current };
 	for (const field of RELOADABLE_FIELDS) {
+		if (field === "model" && modelRemoval) continue;
 		if (candidate[field] === undefined) delete next[field];
 		else next[field] = candidate[field];
 	}
@@ -961,13 +986,16 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
  * engagement/policy.ts), channels (engagement gates), `botAudience` (bot budgets,
  * resolved per inbound message), `stallTimeoutMs` (tail liveness alarms) and
  * `sessions` (persona host cap, host retirement, and idle session reset, applied
- * to the next bind and sweep), and `restartNotice` (read when the next restart
- * drain starts or closes). Each applies to the next actor event.
+ * to the next bind and sweep), `model` (applied to inherited sessions at their
+ * next turn), and `restartNotice` (read when the next restart drain starts or
+ * closes). Removing a configured model requires restart because GJC has no
+ * live reset to its unspecified default.
  */
 export const RELOADABLE_FIELDS = [
 	"mentionAllowlist",
 	"channels",
 	"stallTimeoutMs",
+	"model",
 	"dmPolicy",
 	"botAudience",
 	"handoffTargets",
@@ -980,7 +1008,6 @@ export const RELOADABLE_FIELDS = [
 export const RESTART_REQUIRED_FIELDS = [
 	"socketPath",
 	"dbPath",
-	"model",
 	"serviceTier",
 	"credentials",
 	"webhook",

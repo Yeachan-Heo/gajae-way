@@ -44,6 +44,24 @@ export interface GatewayReadinessResult {
 	readonly failure: FunctionalReadinessFailure | null;
 }
 
+/**
+ * `gateway.adapterOwners` (#862 finding 3): an authenticated adapter's live
+ * replacement for the owner set it announced on hello. Sent only by the
+ * adapter that reported those owners; the gateway keeps it per connection.
+ */
+export interface AdapterOwnersParams {
+	/** Platform the ids belong to; must match the connection's declared platform. */
+	readonly platform: string;
+	/** The replacement owner ids. Omitted (or empty) clears the set: revocation fails closed. */
+	readonly ownerIds?: readonly string[];
+}
+
+export interface AdapterOwnersResult {
+	readonly recorded: true;
+	/** The set the gateway now holds: the filtered ids, or undefined when cleared. */
+	readonly ownerIds?: readonly string[];
+}
+
 export interface GatewayStatusResult {
 	readonly profileVersion: string;
 	readonly capabilities: readonly string[];
@@ -438,11 +456,18 @@ export interface SessionListResult {
  * then the `provider/model` ids gjc lists (`gjc --list-models`). Fails soft: an
  * unreadable catalog yields fewer (or no) choices, never an error. Preset names
  * are private to the owner: the result is empty unless `authorId` is the
- * configured owner (`ownerTarget.origin.peerId`).
+ * configured owner (`ownerTarget.origin.peerId`) or an owner the Discord
+ * adapter resolved from the application (`adapter.ownerIds`, issue #862).
  */
 export interface SessionModelChoicesParams {
 	/** Platform user id of whoever is typing the `/model set` choice. */
 	readonly authorId?: string;
+	/**
+	 * Platform the typing user speaks on, when the caller is an adapter
+	 * (#862). Adapter-reported application owners are authority only for this
+	 * platform; omitting it still matches the configured `ownerTarget`.
+	 */
+	readonly originPlatform?: "discord";
 }
 
 export interface SessionModelChoicesResult {
@@ -514,7 +539,11 @@ export interface MemorySearchResult {
  */
 export type TriggerSpec =
 	| { readonly kind: "cron"; readonly schedule: string; readonly timezone?: string }
-	| { readonly kind: "webhook"; readonly route: string }
+	| {
+			readonly kind: "webhook";
+			readonly route: string;
+			readonly auth?: { readonly kind: "hmac" | "bearer"; readonly credentialFile: string };
+	  }
 	| { readonly kind: "watcher"; readonly root: string; readonly debounceMs?: number }
 	| { readonly kind: "script"; readonly command: readonly string[]; readonly intervalMs: number };
 
@@ -597,6 +626,18 @@ export interface MonitorRecord extends MonitorSpec {
 	readonly burstPolicy: BurstPolicyKind;
 	readonly overlap: MonitorOverlapPolicy;
 	readonly enabled: boolean;
+}
+
+/**
+ * A stored monitor that has an invalid cron schedule or does not load at all.
+ * The `loadable` flag indicates whether the monitor can be repaired (true) or must be removed (false).
+ */
+export interface MonitorInvalidRecord {
+	readonly monitorId: string;
+	readonly name: string;
+	readonly reason: string;
+	/** True when the row still loads (repair with `update`); false when it can only be removed. */
+	readonly loadable: boolean;
 }
 
 export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
@@ -689,6 +730,22 @@ export interface MonitorProcedureVersion {
 	readonly mtime?: string;
 }
 
+/** Authenticated SDK refusal codes; some can refer to already-admitted logical work. */
+export const WORK_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"busy",
+	"steer_refused",
+	"invalid_params",
+	"not_running",
+	"no_active_turn",
+	"client_ref_conflict",
+	"session_not_found",
+]);
+
+/** Safe diagnostics include the redacted fallback, which is not itself proof of refusal. */
+export function isWorkRefusalCause(value: unknown): value is string {
+	return typeof value === "string" && (value === "sdk_refused" || WORK_REFUSAL_CODES.has(value));
+}
+
 /** A worker gjc session run: an isolated coding-register session doing delegated work. */
 export interface WorkRunParams {
 	/** Stable worker name; the same name resumes the same gjc session. */
@@ -705,6 +762,20 @@ export interface WorkRunParams {
 	 * the durable job is awaiting_operator (issue #10 hold semantics).
 	 */
 	readonly resume?: boolean;
+	/**
+	 * Explicit operator-authorized successor in a distinct checkout; valid only
+	 * for work.start, with repo and an immutable full SHA base, and without cwd
+	 * or resume. The original unresolved execution is NOT stopped. The operator
+	 * must review and isolate external effects before authorizing this recovery.
+	 * A response-only predecessor retains its null report route; its captured
+	 * authorization owner is checked independently of the delivery destination.
+	 */
+	readonly successorOf?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+		readonly acknowledgeUnresolved: true;
+	};
 	/** Startup model: an explicit model id or a model profile preset; applied at session create and on every send. */
 	readonly model?: string | { readonly preset: string };
 	/** Untrusted routing hint linking this request to the calling GJC session. */
@@ -721,6 +792,8 @@ export type WorkStartResult =
 			readonly opRef: string;
 			readonly sessionKey: string;
 			readonly sessionId: string;
+			/** Exact task/model successor retry: the original accepted operation, never a new send. */
+			readonly alreadyStarted?: true;
 	  }
 	| {
 			readonly started: false;
@@ -760,6 +833,7 @@ export interface WorkStatusParams {
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
 	readonly sessionId: string;
@@ -771,6 +845,22 @@ export interface WorkStatusResult {
 		readonly endState?: string;
 	} | null;
 	readonly op: PromptStatusBody | null;
+	/** Linked recovery remains inspectable when its live operation query is unavailable. */
+	readonly opUnavailable?: true;
+	readonly recoveryHold?: "execution_end_unproven";
+	/** Original lane provenance, retained across later check-repair attempts and session replacement. */
+	readonly successorOf?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+		readonly baseSha: string;
+		readonly authorizedAt: string;
+	};
+	readonly successor?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+	};
 	/**
 	 * A fresh lane whose start is still being admitted (clone, worktree, bind,
 	 * send) has no durable record yet: state `admitting`. If that admission
@@ -834,6 +924,31 @@ export interface WorkRetireParams {
 	readonly name?: string;
 	readonly force?: boolean;
 	readonly allDead?: boolean;
+}
+
+export interface WorkDisposition {
+	readonly key: string;
+	readonly opRef: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly at: string;
+	readonly priorState: "awaiting_operator";
+}
+export interface WorkDisposeParams {
+	readonly name: string;
+	readonly opRef: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly callerSessionId?: string;
+	readonly dryRun?: boolean;
+}
+export interface WorkDisposeResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly disposition: WorkDisposition;
 }
 
 /**
@@ -905,6 +1020,7 @@ export interface WorkJobsResult {
 	readonly total: number;
 	readonly offset: number;
 	readonly jobs: Array<{
+		readonly disposition?: WorkDisposition;
 		readonly job_id: string;
 		readonly lane_key: string;
 		readonly state: string;
@@ -1299,6 +1415,14 @@ export interface VerbCatalogV01 {
 		params: { readonly restartId: string };
 		result: { readonly cancelled: boolean; readonly transferred?: boolean };
 	};
+	/**
+	 * An authenticated adapter replaces the application-owner set it reported on
+	 * its hello (#862 finding 3). Same authority rules as `hello.adapter`: the
+	 * platform must match the connection's declared platform, an explicit
+	 * `ownerTarget` still supersedes the set, and omitting `ownerIds` clears it
+	 * (revocation; lookup failures resolve undefined, never a stale set).
+	 */
+	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.edit": { params: ChatEditParams; result: ChatEditResult };
@@ -1318,6 +1442,8 @@ export interface VerbCatalogV01 {
 		result: {
 			readonly monitors: readonly MonitorRecord[];
 			readonly schedules: Readonly<Record<string, MonitorScheduleProjection>>;
+			/** Stored monitors with invalid cron schedules or that fail to load; see MonitorInvalidRecord. */
+			readonly invalid?: readonly MonitorInvalidRecord[];
 		};
 	};
 	"monitor.inspect": {
@@ -1354,6 +1480,7 @@ export interface VerbCatalogV01 {
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
+	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -1377,6 +1504,7 @@ export const VERBS_V01 = [
 	"gateway.shutdown",
 	"gateway.restart.prepare",
 	"gateway.restart.cancel",
+	"gateway.adapterOwners",
 	"chat.send",
 	"chat.edit",
 	"delivery.confirm",
@@ -1406,6 +1534,7 @@ export const VERBS_V01 = [
 	"work.steer",
 	"work.jobs",
 	"work.retire",
+	"work.dispose",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
