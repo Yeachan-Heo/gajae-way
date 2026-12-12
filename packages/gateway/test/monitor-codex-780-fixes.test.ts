@@ -579,78 +579,24 @@ test("fix #4: escalation persistence ordering is correct (issue #780, codex find
 	}
 });
 
-test("fix #5 & #6: failure counting skips unfinished events and uses bounded queries (issue #780, codex findings #5,#6)", async () => {
-	const home = await mkdtemp(join(tmpdir(), "gajaeway-bounded-query-"));
+test("failure counting pages past unfinished deliveries before escalating at three failures (#780)", async () => {
+	const f = await reviewFixture();
 	try {
-		const database = await Store.open(join(home, "gateway.db"));
-		const registry = new MonitorRegistry(database);
-		const monitor = registry.add({
-			name: "bounded-query-test",
-			trigger: { kind: "cron", schedule: "* * * * *" },
-			eventTypes: ["test.bounded"],
-			burstPolicy: "serialize",
-		});
-
-		const sessionPort: Partial<SessionPort> = {
-			bind: async (input) => ({
-				sessionId: "test-session",
-				originKey: input.originKey,
-				epoch: input.epoch,
-				repo: input.repo,
-				startupModelApplied: false,
-			}),
-			runExclusive: async (_, fn) => fn(),
-		};
-
-		const pipeline = new MonitorPropagator({
-			database,
-			registry,
-			sessionPort: sessionPort as SessionPort,
-			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
-			delivery: new DeliveryService(database),
-			emit: () => {},
-			repo: join(home, "workspace"),
-			model: undefined,
-			serviceTier: undefined,
-		});
-
-		// Create multiple events with different stages
-		const eventIds: string[] = [];
-		for (let i = 0; i < 5; i++) {
-			const eventId = await pipeline.submitAwaitable(monitor.monitorId, "test.bounded", {});
-			eventIds.push(eventId);
-		}
-
-		// Mark some as failed (terminal)
-		database.transaction((tx) => {
-			for (let i = 0; i < 3; i++) {
-				database.monitors.eventFencedFail(
-					tx,
-					eventIds[i],
-					"test-lease",
-					"test-batch",
-					"internal_error",
-					"test failure",
-					Date.now(),
-					false,
-					{},
-				);
-			}
-		});
-
-		// The test verifies that eventRows with bounded limit works correctly
-		// Query 2x threshold events from the monitor
-		const recentEvents = database.monitors.eventRows(monitor.monitorId, "newest", false, 6);
-		expect(recentEvents.length).toBeLessThanOrEqual(6); // Bounded by limit
-
-		// Verify all returned events are from this monitor
-		for (const event of recentEvents) {
-			expect(event.monitor_id).toBe(monitor.monitorId);
-		}
-
-		database.close();
+		const submit = () => f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		await submit();
+		await submit();
+		// A full page of unacknowledged deliveries must neither count nor reset the streak.
+		f.control.response = "success";
+		const pending = [];
+		for (let i = 0; i < 12; i++) pending.push(await submit());
+		const page = f.database.monitors.eventRows(f.monitor.monitorId, "newest", false, 12);
+		expect(page.map((row) => row.event_id)).toEqual(pending.reverse());
+		expect(f.alerts()).toHaveLength(0);
+		f.control.response = "failure";
+		await submit();
+		expect(f.alerts()).toHaveLength(1);
 	} finally {
-		await rm(home, { recursive: true, force: true });
+		await f.close();
 	}
 });
 

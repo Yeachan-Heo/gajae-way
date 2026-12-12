@@ -8,7 +8,28 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
 		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);`);
+		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);
+		CREATE TABLE monitor_events (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, fired_at TEXT NOT NULL, stage TEXT NOT NULL CHECK(stage IN ('admitted','batched','dispatched','authored','delivered','authored_no_delivery','failed','failed_no_retry','skipped','contract_unmet')), batch_id TEXT, dispatch_attempts INTEGER NOT NULL DEFAULT 0, skipped_by TEXT, updated_at TEXT NOT NULL, procedure_json TEXT);
+		CREATE TABLE broker_operations (
+			authority_key TEXT NOT NULL,
+			operation TEXT NOT NULL CHECK(operation IN ('session.create','turn.prompt','session.close','session.close_if_idle')),
+			scope TEXT NOT NULL,
+			operation_ref TEXT NOT NULL,
+			request_json TEXT NOT NULL,
+			state TEXT NOT NULL CHECK(state IN ('pending','complete')),
+			result_json TEXT,
+			created_at TEXT NOT NULL,
+			completed_at TEXT,
+			PRIMARY KEY(authority_key, operation, scope),
+			CHECK((state = 'complete' AND result_json IS NOT NULL AND completed_at IS NOT NULL) OR (state = 'pending' AND result_json IS NULL AND completed_at IS NULL))
+		);
+		INSERT INTO monitor_events VALUES
+			('event-pending', 'monitor-1', 'scheduled', '{"legacy":true}', 'fired', 'dispatched', 'batch-1', 2, NULL, 'updated', '{"steps":[]}'),
+			('event-skipped', 'monitor-1', 'scheduled', '{"legacy":false}', 'earlier', 'skipped', NULL, 0, 'event-pending', 'updated', NULL);
+		INSERT INTO broker_operations VALUES
+			('authority-1', 'session.create', 'pending-scope', 'create-pending', '{"name":"pending"}', 'pending', NULL, 'created', NULL),
+			('authority-1', 'session.create', 'complete-scope', 'create-complete', '{"name":"complete"}', 'complete', '{"sessionId":"session-1"}', 'created', 'completed'),
+			('authority-1', 'session.close_if_idle', 'idle-scope', 'close-pending', '{"sessionId":"session-1"}', 'pending', NULL, 'created', NULL);`);
 		const states = ["running", "attempt_ended", "awaiting_operator", "awaiting_checks", "stalled", "done", "aborted"];
 		for (const [index, state] of states.entries()) {
 			db.query("INSERT INTO lane_jobs VALUES (?, ?, 'work/test', '/tmp/test', ?, '{}', 'created', 'updated')").run(
@@ -25,6 +46,8 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		);
 		const lanes = db.query("SELECT * FROM lane_jobs ORDER BY job_id").all();
 		const events = db.query("SELECT * FROM work_journal ORDER BY seq").all();
+		const monitorEvents = db.query<Record<string, unknown>, []>("SELECT * FROM monitor_events ORDER BY event_id").all();
+		const brokerOperations = db.query("SELECT * FROM broker_operations ORDER BY operation, scope").all();
 		runMigrations({
 			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
 			schemaVersion: 43,
@@ -34,6 +57,18 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		});
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
+		expect(db.query("SELECT * FROM monitor_events ORDER BY event_id").all()).toEqual(
+			monitorEvents.map((event) => ({ ...event, session_origin_key: null, escalation_epoch: 0 })),
+		);
+		expect(db.query("SELECT * FROM broker_operations ORDER BY operation, scope").all()).toEqual(brokerOperations);
+
+		expect(
+			db
+				.query(
+					"SELECT scope FROM broker_operations INDEXED BY broker_operations_pending_session_create_scope WHERE operation = 'session.create' AND state = 'pending'",
+				)
+				.all(),
+		).toEqual([{ scope: "pending-scope" }]);
 		db.exec("UPDATE lane_jobs SET state = 'disposed' WHERE job_id = 'job-0'");
 		db.exec(
 			"INSERT INTO work_journal (entity,entity_key,event_type,row_json,recorded_at) VALUES ('lane_job','job-0','lane_job_disposed','{}','disposed')",
