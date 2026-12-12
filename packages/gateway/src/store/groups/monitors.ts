@@ -218,7 +218,13 @@ export class MonitorsGroup {
 		if (!state.pending.length) return;
 		state.pending = state.pending.filter((entry) => {
 			const event = this.eventGet(entry.eventId);
-			if (!event || (event.stage !== "delivered" && event.stage !== "authored_no_delivery")) return true;
+			// Quarantined rows are invisible to replay. Keep the obligation, not
+			// a pending reference that can never settle. Never mutate frozen history.
+			if (!event) {
+				this.#openCoverageGap(state, entry, this.eventGet(entry.eventId, true) ? "quarantined" : "history_expired");
+				return false;
+			}
+			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
 			applyCoverage(state, {
 				...entry.interval,
 				claimId: `event:${entry.eventId}`,
@@ -234,13 +240,10 @@ export class MonitorsGroup {
 	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {
 		const state = this.coverage(monitorId);
 		const gap = state.gaps.find((gap) => gap.eventId === eventId);
-		if (
-			!gap ||
-			gap.escalated ||
-			!gap.remaining.length ||
-			!["failed_no_retry", "skipped", "contract_unmet"].includes(this.eventGet(eventId)?.stage ?? "")
-		)
-			return false;
+		if (!gap || gap.escalated || !gap.remaining.length) return false;
+		// Only a live, replayable event can still recover after quarantine or retention.
+		const event = this.eventGet(eventId);
+		if (event && !["failed_no_retry", "skipped", "contract_unmet"].includes(event.stage)) return false;
 		gap.escalated = true;
 		saveCoverage(this.#core, monitorId, state);
 		return true;
@@ -251,7 +254,12 @@ export class MonitorsGroup {
 		if (!event || !["failed", "failed_no_retry", "skipped", "contract_unmet"].includes(event.stage)) return;
 		const state = this.coverage(event.monitor_id);
 		const entry = state.pending.find((entry) => entry.eventId === eventId);
-		if (!entry || state.gaps.some((gap) => gap.eventId === eventId)) return;
+		if (!entry || !this.#openCoverageGap(state, entry, reason)) return;
+		saveCoverage(this.#core, event.monitor_id, state);
+	}
+
+	#openCoverageGap(state: CoverageState, entry: CoverageState["pending"][number], reason: string): boolean {
+		if (state.gaps.some((gap) => gap.eventId === entry.eventId)) return false;
 		const gap: CoverageState["gaps"][number] = {
 			...entry,
 			remaining: [entry.interval],
@@ -262,7 +270,7 @@ export class MonitorsGroup {
 		};
 		for (const claim of state.claims) if (claim.actor === "monitor") subtractClaim(gap, claim);
 		state.gaps.push(gap);
-		saveCoverage(this.#core, event.monitor_id, state);
+		return true;
 	}
 
 	openCount(): number {
@@ -1032,7 +1040,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	eventsAwaitingDispatch(monitorId: string): MonitorEventDbRow[] {
 		return this.#db
 			.prepare(
-				"SELECT * FROM monitor_events WHERE monitor_id = ? AND stage IN ('admitted','failed') ORDER BY fired_at, rowid",
+				`SELECT * FROM monitor_events WHERE monitor_id = ? AND stage IN ('admitted','failed') AND ${REPLAYABLE_MONITOR} ORDER BY fired_at, rowid`,
 			)
 			.all(monitorId) as MonitorEventDbRow[];
 	}
@@ -1287,9 +1295,11 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): { events: number; slots: number } {
 		const events = this.#db
 			.prepare(
-				`SELECT event_id FROM monitor_events WHERE ${TERMINAL_MONITOR_EVENT} AND updated_at < ? AND ${REPLAYABLE_MONITOR} ORDER BY updated_at LIMIT ?`,
+				`SELECT event_id, monitor_id FROM monitor_events WHERE ${TERMINAL_MONITOR_EVENT} AND updated_at < ? AND ${REPLAYABLE_MONITOR} ORDER BY updated_at LIMIT ?`,
 			)
-			.all(cutoffs.historyCutoff, cutoffs.batch) as Array<{ event_id: string }>;
+			.all(cutoffs.historyCutoff, cutoffs.batch) as Array<{ event_id: string; monitor_id: string }>;
+		// Preserve success evidence even when retention runs before startup reconciliation.
+		for (const id of new Set(events.map((event) => event.monitor_id))) this.reconcileCoverage(tx, id);
 		for (const { event_id } of events) {
 			this.#db.prepare("DELETE FROM authored_outputs WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);

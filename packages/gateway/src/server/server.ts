@@ -2387,6 +2387,8 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.coverage.resolve": {
+			if (connection.adapterDeclared)
+				throw new ProtocolError("unauthorized", "monitor.coverage.resolve is not available to adapter connections");
 			const params = request.params as
 				| { monitorId: string; claimId: string; from: string; to: string; evidence: string }
 				| undefined;

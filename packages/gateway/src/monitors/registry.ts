@@ -122,10 +122,7 @@ export class MonitorRegistry {
 		for (const row of this.#database.monitors.rows()) {
 			let record: MonitorRecord;
 			try {
-				record = {
-					...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
-					continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
-				};
+				record = this.#record(row);
 			} catch (error) {
 				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable: false });
 				continue;
@@ -149,11 +146,17 @@ export class MonitorRegistry {
 		}
 		return { records, invalid };
 	}
+	#record(row: ReturnType<Store["monitors"]["rows"]>[number]): MonitorRecord {
+		return {
+			...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
+			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
+		};
+	}
 	get(monitorId: string): MonitorRecord | undefined {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
 		try {
-			return rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+			return this.#record(row);
 		} catch {
 			return undefined;
 		}

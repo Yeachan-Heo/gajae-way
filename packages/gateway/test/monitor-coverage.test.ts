@@ -81,6 +81,46 @@ async function pendingFixture() {
 	return { ...f, id, admit };
 }
 
+test("cutover converts unreplayable pending coverage to a resolvable gap without touching history", async () => {
+	const f = await pendingFixture();
+	f.store.transaction((tx) =>
+		f.store.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: null,
+			targetAuthority: { canonicalAgentDir: "/tmp/coverage-global", identity: "shared-broker" },
+			evidence: "operator authorized monitor quarantine",
+			disposition: "quarantine",
+		}),
+	);
+	f.reconcile();
+	f.reconcile();
+	expect(f.store.monitors.coverage(f.id).pending).toEqual([]);
+	expect(f.gaps()).toHaveLength(1);
+	expect(f.gaps()[0]).toMatchObject({ reason: "quarantined", remaining: [{ from: at(1), to: at(2) }] });
+	const registry = new MonitorRegistry(f.store);
+	expect(() => registry.remove(f.id)).toThrow("coverage");
+	f.store.transaction((tx) =>
+		f.store.monitors.resolveCoverage(tx, f.id, { claimId: "manual", from: at(1), to: at(2), evidence: "verified" }),
+	);
+	expect(registry.remove(f.id)).toBe(true);
+	expect(f.store.monitors.eventGet("1")).toBeUndefined();
+	expect(f.store.monitors.eventGet("1", true)?.stage).toBe("admitted");
+});
+
+test("history sweep preserves partial evidence and one-shot escalation for exhausted gaps", async () => {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.event("covered", 1, 2, "authored_no_delivery");
+	f.store.transaction((tx) => f.store.monitors.sweep(tx, { historyCutoff: "9999-01-01T00:00:00.000Z", batch: 10 }));
+	expect(f.store.monitors.eventGet("failed")).toBeUndefined();
+	f.reconcile();
+	expect(f.gaps()).toHaveLength(1);
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(2), to: at(3) }]);
+	const claim = () => f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, id, "failed"));
+	expect(claim()).toBe(true);
+	expect(claim()).toBe(false);
+});
+
 test("prior successful evidence covers matching later failures", async () => {
 	const f = await fixture();
 	f.event("first", 2, 4, "authored_no_delivery");
@@ -303,7 +343,7 @@ test("coverage pages bound both retained claims and repeated gap evidence", asyn
 	expect(applied).toEqual(state.claims);
 });
 
-test("coverage resolve requires hello and records uniform socket provenance", async () => {
+test("coverage resolve requires hello, refuses declared adapters and records socket provenance", async () => {
 	const f = await fixture();
 	f.event("failed", 1, 3, "failed_no_retry");
 	const home = homes.at(-1);
@@ -359,7 +399,7 @@ test("coverage resolve requires hello and records uniform socket provenance", as
 				`${JSON.stringify({ v: "0.1", type: "request", id: mode, verb: "monitor.coverage.resolve", params: { monitorId: f.monitor.monitorId, claimId: "rpc", from: at(1), to: at(3), evidence: "receipt:rpc" } })}\n`,
 			);
 			const reply = await wait((frame) => frame.id === mode || frame.type === "error");
-			if (mode !== "no-hello") expect(reply).toMatchObject({ type: "response", result: { done: true } });
+			if (mode === "operator") expect(reply).toMatchObject({ type: "response", result: { done: true } });
 			else {
 				expect(reply.type).toBe("error");
 				expect(f.gaps()[0]?.remaining).toHaveLength(1);

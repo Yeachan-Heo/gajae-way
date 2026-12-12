@@ -237,8 +237,12 @@ The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
 conflicting reuse of a claim ID and is idempotent on identical retries. Like
 `monitor.settle`, its trust boundary is the local socket's filesystem permissions
-and hello negotiation, not a separate operator credential. All socket peers,
-including adapters, have the same authority regardless of hello metadata.
+and hello negotiation, not a separate operator credential. Unlike `monitor.settle`,
+it rejects connections that declared adapter metadata in hello with `unauthorized`,
+before validating parameters or writing coverage claims. This is a guard against
+adapter misuse, not an authenticated operator role: hello metadata is self-reported,
+and omitting adapter metadata does not prove operator identity. Socket access must
+therefore remain restricted to trusted processes.
 The caller is responsible for verifying the referenced
 evidence before asserting bounded backfill or supersession.
 
