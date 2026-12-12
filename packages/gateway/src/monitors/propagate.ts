@@ -2990,7 +2990,12 @@ export class MonitorPropagator {
 					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 					return false;
 				}
-				if (regressed && reportable && monitor) this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
+				if (
+					reportable &&
+					monitor &&
+					!this.#database.inbox.messageExists(`${MONITOR_REPORT_MESSAGE_ID_PREFIX}${eventId}`)
+				)
+					this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
 				let batchId = current.batch_id;
 				if (

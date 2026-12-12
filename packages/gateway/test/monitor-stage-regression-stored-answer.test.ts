@@ -154,7 +154,10 @@ function eventsFromPrompt(text: string): Array<{ eventId: string }> {
  * recover the STORED answer — never dispatch a fresh authoring turn, never
  * overwrite the stored output, never strand the row at `failed` silently.
  */
-test("a failed row with persisted output recovers its stored answer on reclaim, never a fresh [SILENT] authoring turn", async () => {
+test.each([
+	"failed",
+	"authored",
+] as const)("a %s reportTo-only row with persisted output recovers its stored answer on reclaim, never a fresh [SILENT] authoring turn", async (stage) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stage-regression-"));
 	let pipeline: MonitorPropagator | undefined;
 	const database = await Store.open(join(directory, "gateway.db"));
@@ -177,7 +180,7 @@ test("a failed row with persisted output recovers its stored answer on reclaim, 
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async (_sessionId, text) => {
 				prompts++;
-				if (prompts === 1)
+				if (stage === "failed" && prompts === 1)
 					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: realAnswer })));
 				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
 			},
@@ -191,42 +194,76 @@ test("a failed row with persisted output recovers its stored answer on reclaim, 
 			emit: () => {},
 		});
 
-		const eventId = await pipeline.submitAwaitable(monitor.monitorId, "rollback.changed", { run: 1 });
+		const eventId =
+			stage === "failed"
+				? await pipeline.submitAwaitable(monitor.monitorId, "rollback.changed", { run: 1 })
+				: crypto.randomUUID();
+		if (stage === "authored") {
+			// Reproduce an interrupted handoff: output persisted, but neither the
+			// memory intent nor the report was written before reconciliation.
+			database.transaction((tx) => {
+				database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "rollback.changed",
+					payloadJson: JSON.stringify({ run: 1 }),
+					firedAt: new Date().toISOString(),
+				});
+				database.monitors.authoredOutputCreate(tx, eventId, realAnswer);
+				database.monitors.eventUpdate(tx, eventId, "authored");
+			});
+			expect(database.memory.coversEvent(eventId)).toBe(false);
+			expect(database.inbox.messageExists(`monitor-report:${eventId}`)).toBe(false);
+		}
 		expect(database.monitors.authoredOutput(eventId)).toBe(realAnswer);
-		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+		expect(database.monitors.eventGet(eventId)?.stage).toBe(stage === "failed" ? "authored_no_delivery" : stage);
 
-		// Force the stage regression through the real store path: the row goes
-		// back through `dispatched` under a fresh lease, then eventFencedFail
-		// (a post-author delivery failure) drops it to `failed` with output
-		// still persisted. This is exactly the interleaving the review flags:
-		// another generation reclaimed the row and its fresh dispatch failed.
-		const leaseId = `lease-${crypto.randomUUID()}`;
-		database.transaction((tx) => {
-			database.monitors.eventUpdate(tx, eventId, "dispatched");
-			database.monitors.eventAcquireLease(tx, eventId, "test-owner", leaseId, 60_000);
-		});
-		const failed = database.transaction((tx) =>
-			database.monitors.eventFencedFail(
-				tx,
-				eventId,
-				leaseId,
-				`batch-${crypto.randomUUID()}`,
-				"post_auth_failure",
-				"delivery handoff failed after authoring",
-				Date.now(),
-				false,
-			),
-		);
-		expect(failed).toBe(true);
-		// The failing generation's lease dies with it: release so reconcile is
-		// allowed to reclaim (a live lease means another attempt owns the row).
-		database.transaction((tx) => database.monitors.eventReleaseLease(tx, eventId, leaseId));
-		expect(database.monitors.eventGet(eventId)?.stage).toBe("failed");
-		expect(database.monitors.authoredOutput(eventId)).toBe(realAnswer);
+		if (stage === "failed") {
+			// Force the stage regression through the real store path: the row goes
+			// back through `dispatched` under a fresh lease, then eventFencedFail
+			// (a post-author delivery failure) drops it to `failed` with output
+			// still persisted. This is exactly the interleaving the review flags:
+			// another generation reclaimed the row and its fresh dispatch failed.
+			const leaseId = `lease-${crypto.randomUUID()}`;
+			database.transaction((tx) => {
+				database.monitors.eventUpdate(tx, eventId, "dispatched");
+				database.monitors.eventAcquireLease(tx, eventId, "test-owner", leaseId, 60_000);
+			});
+			const failed = database.transaction((tx) =>
+				database.monitors.eventFencedFail(
+					tx,
+					eventId,
+					leaseId,
+					`batch-${crypto.randomUUID()}`,
+					"post_auth_failure",
+					"delivery handoff failed after authoring",
+					Date.now(),
+					false,
+				),
+			);
+			expect(failed).toBe(true);
+			// The failing generation's lease dies with it: release so reconcile is
+			// allowed to reclaim (a live lease means another attempt owns the row).
+			database.transaction((tx) => database.monitors.eventReleaseLease(tx, eventId, leaseId));
+			expect(database.monitors.eventGet(eventId)?.stage).toBe("failed");
+			expect(database.monitors.authoredOutput(eventId)).toBe(realAnswer);
+		}
 
 		// Reclaim through the real reconcile path. The session would answer
 		// [SILENT] to a fresh prompt; the reclaim must never send one.
 		await pipeline.reconcile();
+		const report = database.inbox.pendingOldest(originKey(target));
+		expect(report?.message_id).toBe(`monitor-report:${eventId}`);
+		expect(report?.body.endsWith(realAnswer)).toBe(true);
+		const reportCount = () => database.inbox.pendingByOrigin().find((row) => row.origin_key === originKey(target))?.n;
+		expect(reportCount()).toBe(1);
+		expect(database.memory.coversEvent(eventId)).toBe(true);
+
+		await pipeline.reconcile();
+		await pipeline.reconcile();
+
+		expect(database.inbox.pendingOldest(originKey(target))).toEqual(report);
+		expect(reportCount()).toBe(1);
 
 		// The stored output is unchanged: immutable across the regression.
 		expect(database.monitors.authoredOutput(eventId)).toBe(realAnswer);
@@ -234,9 +271,9 @@ test("a failed row with persisted output recovers its stored answer on reclaim, 
 		// pending), never stuck at `failed` and never re-dispatched.
 		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
 		// No failure evidence was added by the reclaim: recovery, not a failure.
-		expect(database.monitors.failure(eventId)?.code).toBe("post_auth_failure");
-		// Exactly one fresh authoring prompt was ever sent (the first one).
-		expect(prompts).toBe(1);
+		expect(database.monitors.failure(eventId)?.code).toBe(stage === "failed" ? "post_auth_failure" : undefined);
+		// Only the failed fixture's original authoring prompt was ever sent.
+		expect(prompts).toBe(stage === "failed" ? 1 : 0);
 	} finally {
 		pipeline?.dispose();
 		await pipeline?.drain();

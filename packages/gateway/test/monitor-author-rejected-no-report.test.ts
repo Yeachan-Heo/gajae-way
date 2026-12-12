@@ -23,7 +23,7 @@ async function openTestStore() {
 	return { home, database };
 }
 
-test("REGRESSION: MonitorPropagator rejects late non-silent on authored row via reconcile, and no report is enqueued", async () => {
+test("reconcile reports only the original authored answer, never a late non-silent replacement", async () => {
 	const { home, database } = await openTestStore();
 	let propagator: MonitorPropagator | undefined;
 	try {
@@ -86,23 +86,20 @@ test("REGRESSION: MonitorPropagator rejects late non-silent on authored row via 
 			},
 		});
 
-		// Call reconcile - this will find the event with output but no memory
-		// Since stage === "authored" && output is not silent && !hasMemory,
-		// it will call #author (line 711 in reconcile)
-		// When #author calls authorFenced, it will return false (already authored)
-		// The fix ensures #notifyMonitorReport is not called in this case
+		// Repair the missing report from persisted output, not a new answer.
 		await propagator.reconcile();
 
 		// Verify the event is still authored
 		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
 
-		// Verify no extra reports were enqueued
+		// Exactly one report carries the original note.
 		const finalReports = database.inbox.pendingByOrigin();
 		const finalReportCount = finalReports.find((r) => r.origin_key === originKey(target))?.n ?? 0;
-		expect(finalReportCount).toBe(initialReportCount);
-
-		// Verify no notification was sent
-		expect(notifications).toEqual([]);
+		expect(finalReportCount).toBe(initialReportCount + 1);
+		const report = database.inbox.pendingOldest(originKey(target));
+		expect(report?.body.endsWith("original answer")).toBe(true);
+		expect(report?.body).not.toContain("different late answer");
+		expect(notifications).toEqual([originKey(target)]);
 	} finally {
 		await propagator?.drain();
 		database.close();
