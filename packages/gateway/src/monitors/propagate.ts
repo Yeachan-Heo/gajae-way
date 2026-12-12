@@ -12,9 +12,16 @@ import {
 	type ProtocolFailureReason,
 	parseOriginKey,
 } from "@gajae-gateway/protocol";
-import { envelopeErrorCode, GjcCliError, type StatusReport } from "@gajae-gateway/subsession";
+import {
+	envelopeErrorCode,
+	GjcCliError,
+	projectOpState,
+	requiresOperatorHold,
+	type StatusReport,
+} from "@gajae-gateway/subsession";
 import type { GjcModelSelection, GjcServiceTier } from "../config";
 import type { DeliveryService } from "../delivery/delivery";
+import { FUNCTIONAL_READINESS_FAILURE_THRESHOLD, FUNCTIONAL_READINESS_WINDOW_MS } from "../functional-readiness";
 import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
 import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
@@ -330,7 +337,7 @@ export class MonitorPropagator {
 	/** Per-origin serialization lives in SessionPort, shared with all SDK callers. */
 	readonly #repo: string;
 	readonly #memoryDebloat: { readonly root: string; readonly thresholdBytes: number } | undefined;
-	readonly #model: GjcModelSelection | undefined;
+	#model: GjcModelSelection | undefined;
 	readonly #serviceTier: GjcServiceTier | undefined;
 	readonly #appliedModels = new Map<string, string>();
 	readonly #appliedServiceTiers = new Map<string, GjcServiceTier>();
@@ -341,7 +348,10 @@ export class MonitorPropagator {
 	 */
 	readonly #safety = new Map<string, MonitorSessionSafetyState>();
 	/** Track origins with monitor_bind_degradation so we only clear when ALL are resolved (#748). */
-	readonly #degradedBindOrigins = new Set<string>();
+	readonly #degradedBindOrigins = new Map<
+		string,
+		{ monitorId: string; eventType: string; at: number; detail: string }
+	>();
 	/** THE ONE seam that asks for native compaction. */
 	readonly #compaction: CompactionPort;
 	/** Consecutive context-class authoring failures required before a roll. */
@@ -370,7 +380,7 @@ export class MonitorPropagator {
 		}) => void;
 		/** Reports successful monitor dispatches that require no adapter delivery. */
 		onReadinessSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
-		/** Reports a successful bind on the dispatch's first attempt. */
+		/** Clears bind readiness after first-attempt recovery or retirement of the last degraded origin. */
 		onFirstAttemptBindSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
 		/** Workspace used for broker-session creation and all SDK queries. */
 		repo?: string;
@@ -438,6 +448,11 @@ export class MonitorPropagator {
 			options.protocolFailureRollThreshold ?? MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD;
 		this.#repo = options.repo ?? process.cwd();
 		this.#memoryDebloat = options.memoryDebloat;
+	}
+
+	/** Future monitor turns inherit the latest gateway default unless explicitly overridden. */
+	setDefaultModel(model: GjcModelSelection): void {
+		this.#model = model;
 	}
 
 	/**
@@ -508,23 +523,31 @@ export class MonitorPropagator {
 		}
 		this.#claims.clear();
 	}
-	submit(monitorId: string, eventType: string, payload: unknown): string {
+	webhookReceipt(monitorId: string, key: string) {
+		return this.#database.monitors.webhookReceipt(monitorId, key);
+	}
+
+	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
 		if (typeof eventType !== "string" || !eventType) throw new Error("event type is required");
 		const eventId = crypto.randomUUID();
 		const firedAt = new Date().toISOString();
-		const skippedBy = this.#database.transaction((tx) =>
-			this.#database.monitors.eventCreate(tx, {
+		const admission = this.#database.transaction((tx) => {
+			const row = {
 				eventId,
 				monitorId,
 				eventType,
 				payloadJson: JSON.stringify(payload ?? null),
 				firedAt,
 				overlap: monitor.overlap,
-			}),
-		);
+			};
+			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
+			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+		});
+		if (!admission.created) return admission.eventId;
+		const { skippedBy } = admission;
 		if (skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt }, skippedBy);
 			return eventId;
@@ -661,6 +684,7 @@ export class MonitorPropagator {
 	 * than five consecutive sweeps (#179); BACKOFF_EXEMPT_FAILURES retry at once.
 	 */
 	async reconcile(): Promise<void> {
+		this.refreshBindReadiness();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
 		if (this.#reconciling) {
@@ -891,9 +915,11 @@ export class MonitorPropagator {
 	}
 
 	/**
-	 * Untagged failed operations retain their existing terminal disposition. A
-	 * size-retired pointer needs definitive output loss or its exact durable busy
-	 * refusal before retirement; its tag applies even after retry exhaustion.
+	 * A canonically failed operation retains its terminal disposition. A raw
+	 * `failed` report whose receipt is missing/unknown is not a proven failure
+	 * (#827): it keeps the saved operation for a late receipt. A size-retired
+	 * pointer needs definitive output loss or its exact durable busy refusal before
+	 * retirement; its tag applies even after retry exhaustion.
 	 */
 	async #exhaustedTurnDisposition(row: MonitorEventDbRow, ownedLeaseId?: string): Promise<ExhaustedTurnDisposition> {
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
@@ -912,8 +938,17 @@ export class MonitorPropagator {
 			return { kind: "hold", reason: "unresolved" };
 		}
 		const state = report.status?.status;
-		if (state === "failed" && !turn.sizeRolled) return { kind: "terminal", raw };
+		const projected = projectOpState(report.status);
+		// A failed report without a receipt is not execution-end proof, regardless
+		// of its error code. Retain the identity until correlated terminal or
+		// definitive no-send evidence resolves it (#827, #918).
+		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
+			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
+		// A terminal transition that did not complete the turn (refusal, max_tokens,
+		// cancellation, missing/unknown receipt) has no result to recover: keep the
+		// pointer and leave the event held for operator judgement.
+		if (state === "terminal_ok" && projected !== "completed") return { kind: "hold", reason: "unresolved" };
 		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
 			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
@@ -985,18 +1020,28 @@ export class MonitorPropagator {
 	 * the original operation is terminal_ok AND its own result is readable, every
 	 * event of that batch is reopened together with its exhausted budget kept, so
 	 * the exhausted-turn path resumes the saved session/op-ref and harvests that
-	 * result; it can never send a fresh prompt. A failed or definitively
+	 * result; it can never send a fresh prompt. A resolved failure or a definitively
 	 * unreadable operation's pointer is dropped: there is nothing left to recover.
+	 * A raw `failed` report whose receipt is still missing keeps its identity, so a
+	 * late completed receipt can still recover the original result (#827).
 	 */
 	async #recoverUnresolvedTurns(): Promise<void> {
-		const visited = new Set<string>();
-		for (const candidate of this.#database.monitors.eventsGivenUp(AUTHORING_TURN_UNRESOLVED)) {
-			if (this.#closing) return;
-			if (visited.has(candidate.event_id)) continue;
+		if (this.#closing) return;
+		const cursor = this.#database.core.metaGet(AUTHORING_RECOVERY_CURSOR) ?? "";
+		const candidates = this.#database.monitors.eventsGivenUp(AUTHORING_TURN_UNRESOLVED, cursor);
+		if (!candidates.length) {
+			// Nothing left after the cursor: wrap so the next sweep starts over instead
+			// of abandoning candidates that were running when they were last probed.
+			if (cursor !== "") this.#database.core.metaSet(AUTHORING_RECOVERY_CURSOR, "");
+			return;
+		}
+		for (const candidate of candidates) {
+			// Advance before probing. One saved operation per sweep bounds what unrelated
+			// open work waits behind, and a slow or unreadable read never pins the scan.
+			this.#database.core.metaSet(AUTHORING_RECOVERY_CURSOR, candidate.event_id);
 			const raw = this.#database.core.metaGet(authoringTurnKey(candidate.event_id));
 			const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
 			if (!raw || !turn?.eventIds.includes(candidate.event_id)) continue;
-			for (const eventId of turn.eventIds) visited.add(eventId);
 			const members = this.#database.monitors.eventsByIds([...turn.eventIds]);
 			const reopenable = (rows: readonly MonitorEventDbRow[]) =>
 				rows.length === turn.eventIds.length &&
@@ -1023,11 +1068,13 @@ export class MonitorPropagator {
 				continue;
 			}
 			const state = report.status?.status;
-			if (state === "failed") {
+			// Check status first: a completed result takes precedence over a busy marker.
+			// Without independent proof of non-admission, preserve the late receipt path.
+			if (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))) {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
-			if (state !== "terminal_ok") continue;
+			if (state !== "terminal_ok" || !completedAuthoringTurn(report.status)) continue;
 			const output = await this.#readAuthoringResult(turn, members, report);
 			if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
@@ -1368,18 +1415,16 @@ export class MonitorPropagator {
 					boundSessionId = sessionId;
 					boundSessionEpoch = binding.epoch;
 					dispatchPhase = "configure";
-					if (effectiveModel) {
-						const modelKey = typeof effectiveModel === "string" ? effectiveModel : `preset:${effectiveModel.preset}`;
-						if (!binding.startupModelApplied && this.#appliedModels.get(sessionId) !== modelKey) {
-							dispatchOperation = "setModel";
-							dispatchOperationArgs = {
-								model: modelKey,
-							};
-							await this.#sessionPort.setModel({ sessionId, repo: this.#repo, selection: effectiveModel });
-							this.#appliedModels.set(sessionId, modelKey);
-						} else if (binding.startupModelApplied) {
-							this.#appliedModels.set(sessionId, modelKey);
-						}
+					const modelKey = selectIdentity(effectiveModel);
+					if (effectiveModel && !binding.startupModelApplied && this.#appliedModels.get(sessionId) !== modelKey) {
+						dispatchOperation = "setModel";
+						dispatchOperationArgs = {
+							model: modelSelector(effectiveModel),
+						};
+						await this.#sessionPort.setModel({ sessionId, repo: this.#repo, selection: effectiveModel });
+						this.#appliedModels.set(sessionId, modelKey!);
+					} else if (effectiveModel && binding.startupModelApplied) {
+						this.#appliedModels.set(sessionId, modelKey!);
 					}
 					if (effectiveServiceTier && this.#appliedServiceTiers.get(sessionId) !== effectiveServiceTier) {
 						dispatchOperation = "setServiceTier";
@@ -1392,8 +1437,7 @@ export class MonitorPropagator {
 					// Binding and configuration have recovered even if procedure or payload preparation fails.
 					if (!replayedBatch) {
 						this.#safetyState(sessionOriginKey).firstAttemptBindFailures = 0;
-						this.#degradedBindOrigins.delete(sessionOriginKey);
-						if (this.#degradedBindOrigins.size === 0) this.#recordFirstAttemptBindSuccess(sessionOriginKey);
+						this.refreshBindReadiness(sessionOriginKey);
 					}
 				}
 				boundSessionId = sessionId;
@@ -1450,7 +1494,8 @@ export class MonitorPropagator {
 							);
 							if (!isBrokerPromptBusyRefusal(brokerOp)) {
 								// No positive never-admitted evidence: check actual status.
-								// Explicit failure permits fresh authoring; unknown status holds the pointer.
+								// A proven failure permits fresh authoring; every unresolved end holds
+								// the pointer instead of resending a prompt (#742, #827).
 								try {
 									const report = await this.#sessionPort.status({
 										sessionId,
@@ -1458,8 +1503,8 @@ export class MonitorPropagator {
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
-									if (state === "failed") {
-										// Explicit failure permits fresh authoring
+									if (isResolvedFailure(report.status)) {
+										// A proven failure or an ended attempt permits fresh authoring
 									} else {
 										// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 										// are explicit evidence the operation was never sent. Permit fresh authoring.
@@ -1510,6 +1555,11 @@ export class MonitorPropagator {
 								continue;
 							}
 							// Otherwise resolve the old op against its own session.
+							// A terminal-but-unaccounted report (missing/unknown receipt or a
+							// terminal turn that did not complete) keeps its identity even across a
+							// failure roll; a completed turn whose result cannot be harvested
+							// cross-session still follows the documented failure-roll path.
+							let heldUnresolvedStatus = false;
 							try {
 								const report = await this.#sessionPort.status({
 									sessionId: prior.sessionId,
@@ -1517,6 +1567,13 @@ export class MonitorPropagator {
 									opRef: prior.opRef,
 								});
 								const state = report.status?.status;
+								const resolvedFailure =
+									isResolvedFailure(report.status) ||
+									(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
+								heldUnresolvedStatus =
+									state === "terminal_ok"
+										? !completedAuthoringTurn(report.status)
+										: state === "failed" && !resolvedFailure;
 								if (state === "accepted" || state === "in_flight") {
 									// Old turn still running: hold this dispatch, keep the pointer.
 									throw new AuthoringResultUnavailableError("output_pending");
@@ -1526,8 +1583,8 @@ export class MonitorPropagator {
 									// For safety, hold instead of attempting cross-session harvest.
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
-								if (state === "failed") {
-									// A terminally failed turn permits a fresh prompt.
+								if (resolvedFailure) {
+									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
 									// Unknown status: hold pointer for operator judgement (#742).
@@ -1550,6 +1607,14 @@ export class MonitorPropagator {
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
 							} catch (error) {
+								// A terminal-but-unaccounted report is never overridden by a failure
+								// roll: a missing/unknown receipt, or a terminal turn that did not
+								// complete, says nothing about whether the turn was sent or produced
+								// an authoring result, so the saved identity must survive the roll
+								// (#827). Exact durable no-send evidence was already checked before
+								// the status read. A completed turn whose cross-session result is
+								// unreadable still keeps origin/dev's failure-roll fresh-authoring path.
+								if (error instanceof AuthoringResultUnavailableError && heldUnresolvedStatus) throw error;
 								// Unreadable status in old session after explicit failure roll: forget the pointer (#742/#738).
 								// Failure codes (session_*_stalled, session_submission_wedged, session_host_unavailable)
 								// are definitive reasons to roll. The old session context is invalid.
@@ -1978,12 +2043,17 @@ export class MonitorPropagator {
 				) {
 					const state = this.#safetyState(sessionOriginKey);
 					state.firstAttemptBindFailures += 1;
-					if (state.firstAttemptBindFailures >= 3) {
-						this.#degradedBindOrigins.add(sessionOriginKey);
+					if (state.firstAttemptBindFailures >= FUNCTIONAL_READINESS_FAILURE_THRESHOLD) {
 						readinessFailure = {
 							code: "monitor_bind_degraded",
 							detail: `monitor first-attempt bind failed ${state.firstAttemptBindFailures} times consecutively; binding may be slow or queue-saturated (#748)`,
 						};
+						this.#degradedBindOrigins.set(sessionOriginKey, {
+							monitorId: monitor.monitorId,
+							eventType: claimedEventType,
+							at: this.#now(),
+							detail: readinessFailure.detail,
+						});
 					}
 				}
 				if (transitionedFailure && !readinessFailure)
@@ -2049,6 +2119,10 @@ export class MonitorPropagator {
 			report = await readStatus();
 		}
 		if (report.status.status !== "terminal_ok") throw new SessionTerminalError(report);
+		// The turn ended, but not necessarily successfully: a refusal, max_tokens stop,
+		// cancellation, or a missing/unknown receipt carries no completed authoring
+		// result. Hold the saved operation instead of delivering its partial body.
+		if (!completedAuthoringTurn(report.status)) throw new AuthoringResultUnavailableError("output_pending");
 		const output = await this.#readAuthoringResult(turn, rows, report);
 		if (output.status === "proven") return output.text;
 		if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss))
@@ -2064,8 +2138,12 @@ export class MonitorPropagator {
 	/**
 	 * The op-ref of a previous attempt's authoring turn for exactly these events
 	 * on this session, when that turn is still running or finished successfully.
-	 * A failed, unknown or unreadable prior turn is forgotten so the retry sends
-	 * a fresh prompt unless its persisted size-roll tag requires strict evidence.
+	 * A resolved failure is forgotten so the retry sends a fresh prompt. An unknown
+	 * or unreadable prior turn is held without resending, and so is an unaccounted
+	 * terminal transition (missing/unknown receipt) without exact no-send evidence:
+	 * that identity may still produce a late completed receipt (#827). An exact
+	 * authority-scoped busy refusal or operation-correlated durable no-send failure
+	 * proves the prompt was never admitted and releases the pointer for one send.
 	 */
 	async #reusableAuthoringTurn(eventIds: readonly string[], sessionId: string): Promise<string | undefined> {
 		const raw = this.#database.core.metaGet(authoringTurnKey(eventIds[0] ?? ""));
@@ -2115,18 +2193,36 @@ export class MonitorPropagator {
 			const report = await this.#sessionPort.status({ sessionId, repo: this.#repo, opRef: prior.opRef });
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
-			// Failed status: forget and let dispatch author fresh (#742).
 			if (state === "failed") {
+				// A `failed` report without a receipt is not proof execution ended.
+				// Hold the saved operation instead of resending a prompt that
+				// may duplicate work the unaccounted turn already did (#827) — unless an
+				// exact authority-scoped busy refusal, or a durable no-send failure on
+				// every member event of this exact session/op, proves it was never admitted.
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
+					throw new AuthoringResultUnavailableError("output_pending");
 				forget();
 				return undefined;
 			}
 			// Unknown status: hold for operator judgement, do not forget or reuse (#742).
 			return undefined;
-		} catch {
+		} catch (error) {
+			if (error instanceof AuthoringResultUnavailableError) throw error;
 			// Unreadable status is not evidence of a live turn. Hold on throwing status.
 		}
 		return undefined;
 	}
+	/** A moved binding needs the same complete no-send evidence as an in-place retry. */
+	#batchNeverSent(turn: AuthoringTurnPointer): boolean {
+		return (
+			this.#database.bindings.brokerAuthority() !== null &&
+			turn.eventIds.length > 0 &&
+			turn.eventIds.every((eventId) =>
+				isDurableNoSendFailureForOperation(this.#database.monitors.failure(eventId), turn.sessionId, turn.opRef),
+			)
+		);
+	}
+
 	/** Exact authority-scoped no-send evidence for this session and prompt. */
 	#promptBusyRefused(turn: AuthoringTurnPointer): boolean {
 		const authority = this.#database.bindings.brokerAuthority();
@@ -2506,7 +2602,9 @@ export class MonitorPropagator {
 				return;
 			}
 			let held: string | undefined;
-			// Independent observations in turn, queue, jobs order do not reserve an idle host.
+			// Independent observations in turn, queue, jobs order do not reserve an idle host;
+			// they only skip a close that would be refused. gjc's idle-fenced close below is
+			// the authority: it checks idleness and fences prompt admission atomically.
 			for (const probe of ["turnRunning", "queueEmpty", "runningJobs"] as const) {
 				if (probe === "queueEmpty" && !this.#sessionPort.queueEmpty) continue;
 				try {
@@ -2543,9 +2641,22 @@ export class MonitorPropagator {
 			});
 			if (!authorized) return;
 			try {
-				await this.#sessionPort.close({ sessionId, repo: this.#repo });
+				// Never forced: work that started after the last probe makes gjc refuse with
+				// `busy` instead of being aborted.
+				await this.#sessionPort.close({ sessionId, repo: this.#repo, ifIdle: true });
 				outcome = "closed";
 			} catch (error) {
+				if (isSessionBusy(error)) {
+					// Not applied and retryable: the host stays live and the record stays for a
+					// later pass, with the diagnostic closing phase cleared. No forced fallback.
+					const { phase: _phase, closeStartedAt: _closeStartedAt, ...idle } = record;
+					const idleRaw = JSON.stringify(idle);
+					this.#database.transaction(() => {
+						if (this.#database.core.metaGet(key) === raw) this.#database.core.metaSet(key, idleRaw);
+					});
+					outcome = "held:busy";
+					return;
+				}
 				const brokerCode =
 					error instanceof GjcCliError && error.exitCode === 0 ? envelopeErrorCode(error.details) : undefined;
 				const code =
@@ -2724,7 +2835,7 @@ export class MonitorPropagator {
 		state.priorRunBusyFailures = 0;
 		state.firstAttemptBindFailures = 0;
 		state.turns = 0;
-		this.#degradedBindOrigins.delete(sessionOriginKey);
+		if (this.#degradedBindOrigins.has(sessionOriginKey)) this.refreshBindReadiness(sessionOriginKey);
 		state.lastContextTokens = undefined;
 		console.info(
 			`monitor session rolled for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} native_compaction=${state.nativeCompaction ?? "not_attempted"} digest=${digest.length}B.`,
@@ -2808,9 +2919,34 @@ export class MonitorPropagator {
 			console.error("monitor readiness observer failed");
 		}
 	}
-	#recordFirstAttemptBindSuccess(originKey: string): void {
+	/** Keep the category's latest observation tied to a live monitor session, without renewing its TTL. */
+	refreshBindReadiness(recoveredOrigin?: string): void {
+		const now = this.#now();
+		let removed: string | undefined;
+		let latest: { originKey: string; at: number; detail: string } | undefined;
+		for (const [key, evidence] of this.#degradedBindOrigins) {
+			const monitor = this.#registry.get(evidence.monitorId);
+			if (
+				key === recoveredOrigin ||
+				now < evidence.at ||
+				now - evidence.at >= FUNCTIONAL_READINESS_WINDOW_MS ||
+				!monitor?.enabled ||
+				originKey(monitorOriginForEvent(monitor, evidence.eventType)) !== key
+			) {
+				this.#degradedBindOrigins.delete(key);
+				removed = key;
+			} else if (!latest || evidence.at >= latest.at) {
+				latest = { originKey: key, at: evidence.at, detail: evidence.detail };
+			}
+		}
+		if (latest) {
+			if (removed) this.#recordReadinessFailure({ ...latest, code: "monitor_bind_degraded" });
+			return;
+		}
+		const cleared = recoveredOrigin ?? removed;
+		if (!cleared) return;
 		try {
-			this.#onFirstAttemptBindSuccess?.({ originKey, at: this.#now() });
+			this.#onFirstAttemptBindSuccess?.({ originKey: cleared, at: now });
 		} catch {
 			console.error("monitor readiness observer failed");
 		}
@@ -2884,6 +3020,36 @@ export class MonitorPropagator {
 			stage,
 		});
 	}
+}
+
+/**
+ * A terminal transition that actually completed the turn. A refusal, max_tokens
+ * stop, cancellation, or missing/unknown receipt is terminal for the operation
+ * but produced no completed authoring result, and must never be delivered as
+ * one. Shared by every recovery path that harvests a saved operation.
+ */
+function completedAuthoringTurn(status: StatusReport["status"]): boolean {
+	return status.status === "terminal_ok" && projectOpState(status) === "completed";
+}
+
+/**
+ * A terminal-but-unaccounted operation (#827): the runtime reported a terminal
+ * transition while its receipt is missing or unknown, so the canonical projection
+ * is `terminal_missing_receipt`/`terminal_uncertain` — an operator hold, never a
+ * proven failure. A saved operation in this state keeps its identity until a
+ * correlated receipt or durable no-send evidence resolves it.
+ */
+function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
+	return requiresOperatorHold(projectOpState(status));
+}
+
+/**
+ * Resolve only accounted failures. An error code describes the failure, not
+ * whether execution ended; missing/unknown receipts retain the operator hold.
+ * Replacing the session cannot supply end proof for the old operation (#918).
+ */
+function isResolvedFailure(status: StatusReport["status"]): boolean {
+	return status.status === "failed" && !isUnaccountedTerminal(status);
 }
 
 /**
@@ -3084,6 +3250,12 @@ export function parseAuthoredArray(response: string): unknown {
 
 /** Failure code of an exhausted event given up on an unresolvable authoring turn (#702). */
 const AUTHORING_TURN_UNRESOLVED = "authoring_turn_unresolved";
+/**
+ * Restart-fair scan position for historical late-result recovery. One saved
+ * operation is probed per sweep, so the scan advances a durable cursor instead
+ * of holding every later candidate behind the first slow status read.
+ */
+const AUTHORING_RECOVERY_CURSOR = "monitor_authoring_recovery_cursor";
 
 /** Durable pointer from an event to the authoring turn its last dispatch started (#187). */
 function authoringTurnKey(eventId: string): string {
@@ -3287,6 +3459,7 @@ export function failureDetail(error: unknown): string {
 		"AuthoringResultUnavailableError",
 		"BrokerAuthorityError",
 		"ModelNotSelectedError",
+		"SessionContractError",
 	]);
 	const allowedCodes = new Set([
 		"broker_unavailable",
@@ -3377,7 +3550,7 @@ export function failureDetail(error: unknown): string {
 	// A top-level message is recorded only for classes that build it from fixed
 	// text and numbers. Every other message can carry operation ids or remote
 	// text (SessionTerminalError, RelayRefusedError, plain Error).
-	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError"]);
+	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError", "SessionContractError"]);
 	const message =
 		causes
 			.slice()
@@ -3451,4 +3624,18 @@ export function failureDetail(error: unknown): string {
 		...(causeCode && causeCode !== code ? { causeCode } : {}),
 		...(message ? { message } : {}),
 	});
+}
+
+/** Generates a type-tagged unique identity for a model selection to avoid cache collisions. */
+function selectIdentity(selection: GjcModelSelection | undefined): string {
+	if (selection === undefined) return "undefined";
+	if (typeof selection === "string") return `string:${selection}`;
+	return `object:preset:${selection.preset}`;
+}
+
+/** Converts a model selection to its user-visible selector format. */
+function modelSelector(selection: GjcModelSelection | undefined): string {
+	if (selection === undefined) return "undefined";
+	if (typeof selection === "string") return selection;
+	return `preset:${selection.preset}`;
 }
