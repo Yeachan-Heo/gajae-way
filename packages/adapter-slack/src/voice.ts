@@ -23,6 +23,20 @@ const DEFAULT_TRANSCRIPTION_TIMEOUT_MS = 20_000;
 const DEFAULT_SPEECH_TIMEOUT_MS = 30_000;
 /** Slack clips are far below this; the guard is against a hostile or mislabeled upload. */
 export const MAX_VOICE_CLIP_BYTES = 25 * 1024 * 1024;
+export const MAX_VOICE_CLIP_DURATION_MS = 5 * 60 * 1000;
+export const MAX_TRANSCRIPTION_RESPONSE_BYTES = 1024 * 1024;
+export const MAX_SPEECH_RESPONSE_BYTES = 25 * 1024 * 1024;
+const MAX_PROVIDER_ERROR_BYTES = 32 * 1024;
+const AUDIO_EXTENSIONS: Readonly<Record<string, string>> = {
+	"audio/webm": "webm",
+	"audio/mp4": "m4a",
+	"audio/x-m4a": "m4a",
+	"audio/mpeg": "mp3",
+	"audio/ogg": "ogg",
+	"audio/wav": "wav",
+	"audio/x-wav": "wav",
+	"audio/flac": "flac",
+};
 const MAX_REDIRECTS = 3;
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SLACK_FILE_HOSTS = ["files.slack.com"] as const;
@@ -99,6 +113,18 @@ export async function transcribeSlackVoiceClip(
 	botToken: string,
 	ports: VoicePorts,
 ): Promise<TranscriptResult | undefined> {
+	const mimetype = audioMime(file.mimetype);
+	if (!mimetype) {
+		ports.log?.("voice transcription skipped: unsupported clip MIME type");
+		return undefined;
+	}
+	if (
+		file.duration_ms != null &&
+		(!Number.isFinite(file.duration_ms) || file.duration_ms <= 0 || file.duration_ms > MAX_VOICE_CLIP_DURATION_MS)
+	) {
+		ports.log?.("voice transcription skipped: clip duration out of range");
+		return undefined;
+	}
 	const url = nonBlank(file.url_private_download) ?? nonBlank(file.url_private);
 	if (!url) {
 		ports.log?.("voice transcription skipped: clip has no private url");
@@ -106,12 +132,13 @@ export async function transcribeSlackVoiceClip(
 	}
 	const timeoutMs = config.timeoutMs ?? DEFAULT_TRANSCRIPTION_TIMEOUT_MS;
 	try {
-		const audio = await withTimeout(timeoutMs, (signal) => downloadSlackFile(url, botToken, ports.fetch, signal));
+		const audio = await withTimeout(timeoutMs, (signal) =>
+			downloadSlackFile(url, mimetype, botToken, ports.fetch, signal),
+		);
 		if (audio.kind === "skipped") {
 			ports.log?.(`voice transcription skipped: ${audio.reason}`);
 			return undefined;
 		}
-		const mimetype = nonBlank(file.mimetype) ?? "application/octet-stream";
 		const form = new FormData();
 		form.set("model", config.model);
 		if (config.language) form.set("language", config.language);
@@ -126,14 +153,19 @@ export async function transcribeSlackVoiceClip(
 				signal,
 			});
 			if (!response.ok) {
-				const failure = await classifyProviderError(response);
-				ports.log?.(`voice transcription failed: speech-to-text ${failure.diagnostic}`);
-				return { kind: "unavailable", reason: failure.code } as const;
+				const category = await providerFailure(response);
+				ports.log?.(`voice transcription failed: speech-to-text status=${response.status} category=${category}`);
+				return { kind: "unavailable", reason: category } as const;
 			}
-			return readTranscript(await response.json());
+			const bytes = await readBounded(response, MAX_TRANSCRIPTION_RESPONSE_BYTES);
+			if (!bytes) {
+				ports.log?.("voice transcription failed: response size out of range");
+				return undefined;
+			}
+			return readTranscript(JSON.parse(new TextDecoder().decode(bytes)));
 		});
-	} catch (error) {
-		ports.log?.(`voice transcription failed: ${errorText(error)}`);
+	} catch {
+		ports.log?.("voice transcription failed: request or response processing failed");
 		return undefined;
 	}
 }
@@ -152,6 +184,7 @@ type Download =
  */
 async function downloadSlackFile(
 	url: string,
+	mimetype: string,
 	botToken: string,
 	fetcher: typeof fetch,
 	signal: AbortSignal,
@@ -185,6 +218,10 @@ async function downloadSlackFile(
 			await response.body?.cancel().catch(() => {});
 			return { kind: "skipped", reason: "clip download returned html (check the files:read scope)" };
 		}
+		if (!type || audioMime(type) !== mimetype) {
+			await response.body?.cancel().catch(() => {});
+			return { kind: "skipped", reason: "clip download MIME type is unsupported or mismatched" };
+		}
 		const declared = Number(response.headers.get("content-length"));
 		if (Number.isFinite(declared) && declared > MAX_VOICE_CLIP_BYTES) {
 			await response.body?.cancel().catch(() => {});
@@ -198,7 +235,12 @@ async function downloadSlackFile(
 }
 
 async function readBounded(response: Response, limit: number): Promise<Uint8Array | undefined> {
-	if (!response.body) return new Uint8Array(await response.arrayBuffer());
+	const declared = Number(response.headers.get("content-length"));
+	if (Number.isFinite(declared) && declared > limit) {
+		await response.body?.cancel().catch(() => {});
+		return undefined;
+	}
+	if (!response.body) return new Uint8Array();
 	const reader = response.body.getReader();
 	const chunks: Uint8Array[] = [];
 	let total = 0;
@@ -239,12 +281,20 @@ function trustedUrl(value: string, hosts: readonly string[], base?: URL): URL | 
 /** A provider sniffs the container from the filename as often as from the bytes. */
 function clipFileName(file: SlackFileLike, mimetype: string): string {
 	const name = nonBlank(file.name);
-	if (name && /\.[A-Za-z0-9]{2,5}$/.test(name)) return name;
-	const extension =
-		{ "audio/webm": "webm", "audio/mp4": "m4a", "audio/x-m4a": "m4a", "audio/mpeg": "mp3", "audio/ogg": "ogg" }[
-			mimetype.toLowerCase()
-		] ?? "bin";
+	const extension = AUDIO_EXTENSIONS[mimetype];
+	if (name?.toLowerCase().endsWith(`.${extension}`)) return name;
 	return `voice-message.${extension}`;
+}
+
+function audioMime(value: string | null | undefined): string | undefined {
+	const mime = value?.split(";", 1)[0]?.trim().toLowerCase();
+	return mime && Object.hasOwn(AUDIO_EXTENSIONS, mime) ? mime : undefined;
+}
+
+async function providerFailure(response: Response) {
+	const bytes = await readBounded(response, MAX_PROVIDER_ERROR_BYTES);
+	const failure = await classifyProviderError(new Response(bytes ?? null, { status: response.status }));
+	return failure.category;
 }
 
 /**
@@ -273,11 +323,15 @@ export async function synthesizeSlackSpeech(
 				signal,
 			});
 			if (!response.ok) {
-				const failure = await classifyProviderError(response);
-				ports.log?.(`voice synthesis failed: text-to-speech ${failure.diagnostic}`);
+				const category = await providerFailure(response);
+				ports.log?.(`voice synthesis failed: text-to-speech status=${response.status} category=${category}`);
 				return undefined;
 			}
-			const wav = new Uint8Array(await response.arrayBuffer());
+			const wav = await readBounded(response, MAX_SPEECH_RESPONSE_BYTES);
+			if (!wav) {
+				ports.log?.("voice synthesis failed: response size out of range");
+				return undefined;
+			}
 			// "RIFF": anything else is an error body served with a 200, not audio.
 			if (wav.byteLength < 44 || wav[0] !== 0x52 || wav[1] !== 0x49 || wav[2] !== 0x46 || wav[3] !== 0x46) {
 				ports.log?.(`voice synthesis failed: text-to-speech returned ${wav.byteLength} bytes that are not WAV`);
@@ -285,8 +339,8 @@ export async function synthesizeSlackSpeech(
 			}
 			return wav;
 		});
-	} catch (error) {
-		ports.log?.(`voice synthesis failed: ${errorText(error)}`);
+	} catch {
+		ports.log?.("voice synthesis failed: request or response processing failed");
 		return undefined;
 	}
 }

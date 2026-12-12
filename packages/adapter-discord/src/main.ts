@@ -196,6 +196,7 @@ export interface TypingPort {
 export interface DiscordClientLike {
 	user?: { id: string | number } | null;
 	channels: { fetch(id: string): Promise<unknown> };
+	application?: ClientApplicationLike | null;
 }
 
 export interface DiscordInboundMessage extends DiscordMessageOriginShape, ReplyMessageLike, AttachmentCarrier {
@@ -544,8 +545,9 @@ export function deliveryFailureIsAmbiguous(error: unknown): boolean {
 	const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
 	// Discord's known permanent errors have not dispatched anything: unknown channel
 	// (10003), unknown message (10008), missing access/permissions (50001, 50013),
-	// and a request Discord will reject identically forever (50035 Invalid Form Body).
-	return !new Set(["10003", "10008", "50001", "50013", "50035"]).has(code);
+	// a request Discord will reject identically forever (50035 Invalid Form Body),
+	// and a thread that was archived before the post landed (50083).
+	return !new Set(["10003", "10008", "50001", "50013", "50035", "50083"]).has(code);
 }
 
 /**
@@ -945,16 +947,6 @@ async function sendFirstDiscordPart(
 	}
 }
 
-async function sendDiscordInboundNotice(message: DiscordInboundMessage, content: string): Promise<void> {
-	const channel = message.channel as typeof message.channel & { send?: DiscordTextChannelLike["send"] };
-	if (typeof channel.send !== "function") return;
-	try {
-		await sendFirstDiscordPart({ send: channel.send.bind(channel) }, { content }, message.id);
-	} catch {
-		console.error(`Discord inbound image notice failed message=${message.id}.`);
-	}
-}
-
 export async function settleDiscordDelivery(
 	gateway: Pick<GatewayClientLike, "request">,
 	discord: DiscordClientLike,
@@ -972,8 +964,13 @@ export async function settleDiscordDelivery(
 		await settleDiscordReaction(gateway, discord, message, reactions.resolver, reactions.limiter);
 		return;
 	}
+	// Parts Discord accepted for this delivery: once one landed, a later failure
+	// cannot be retried as if nothing was sent.
+	let sentParts = 0;
+	let resolved = false;
 	try {
 		const { channel, notice } = await resolveDeliveryChannel(discord, message.origin, deliveryId);
+		resolved = true;
 		const parsed = parseDiscordMedia(message.text);
 		const body = message.duplicateWarning ? `[recovered - may be a duplicate] ${parsed.text}` : parsed.text;
 		const mediaResult = await loadDiscordMedia(parsed.paths, mediaDirectories);
@@ -993,6 +990,7 @@ export async function settleDiscordDelivery(
 		try {
 			if (files.length > 0 && chunks.length === 0) {
 				await sendFirstDiscordPart(channel, { files, content: "" }, reference);
+				sentParts++;
 			} else {
 				for (let index = 0; index < chunks.length; index++) {
 					const chunk = chunks[index] as string;
@@ -1003,11 +1001,16 @@ export async function settleDiscordDelivery(
 							reference,
 						);
 					else await channel.send(chunk);
+					sentParts++;
 				}
 			}
 		} finally {
 			if (!message.final) typing?.refresh(message.origin.conversationId);
 		}
+		if (sentParts === 0)
+			// Nothing to post (an empty reply): confirming settles it; failing it would
+			// report a lost delivery for a message that never had content.
+			console.log(`discord_delivery_empty deliveryId=${deliveryId} origin=${message.origin.conversationId}`);
 		if (message.final) endDiscordWorkingState(message.origin.conversationId, status, typing);
 		// Voice rides AFTER the text, and only after the text actually landed:
 		// pairing them is for a readable history, so the readable half must be
@@ -1018,16 +1021,79 @@ export async function settleDiscordDelivery(
 			// A voice post clears Discord's typing hint just like a text post.
 			if (!message.final) typing?.refresh(message.origin.conversationId);
 		}
-		await gateway.request("delivery.confirm", { deliveryId });
 	} catch (error) {
 		if (message.final) endDiscordWorkingState(message.origin.conversationId, status, typing);
-		const failReason = error instanceof Error ? error.message : String(error);
-		console.error(`discord delivery failed origin=${message.origin.conversationId}: ${failReason}`);
-		await gateway.request("delivery.fail", {
-			deliveryId,
-			reason: error instanceof Error ? error.message : String(error),
-			ambiguous: deliveryFailureIsAmbiguous(error),
-		});
+		const failure = deliveryFailure(error, resolved, sentParts);
+		console.error(
+			`discord delivery failed origin=${message.origin.conversationId} stage=${failure.stage} ambiguous=${failure.ambiguous}: ${failure.reason}`,
+		);
+		await gateway.request("delivery.fail", { deliveryId, reason: failure.reason, ambiguous: failure.ambiguous });
+		return;
+	}
+	await confirmDiscordDelivery(gateway, deliveryId);
+}
+
+/** Pause before each re-send of a lost `delivery.confirm` (the ledger transition is idempotent). */
+const DELIVERY_CONFIRM_RETRY_DELAYS_MS = [100, 500] as const;
+
+/**
+ * Every part landed, so the delivery is never reported failed from here. A
+ * confirm the gateway does not acknowledge is retried; once retries run out the
+ * row stays inflight and the ACK-timeout replay carries the duplicate label.
+ */
+async function confirmDiscordDelivery(gateway: Pick<GatewayClientLike, "request">, deliveryId: string): Promise<void> {
+	for (let attempt = 0; ; attempt++) {
+		try {
+			await gateway.request("delivery.confirm", { deliveryId });
+			return;
+		} catch (error) {
+			const delay = DELIVERY_CONFIRM_RETRY_DELAYS_MS[attempt];
+			if (delay === undefined) {
+				console.error(
+					`discord delivery_confirm_unconfirmed deliveryId=${deliveryId}: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+			await Bun.sleep(delay);
+		}
+	}
+}
+
+/**
+ * The exact failure a delivery reports. Before any part landed nothing was
+ * dispatched: a destination that could not be resolved is a definitive failure
+ * (`thread_missing`, `thread_archived_unrestorable`, `resolve_failed`). After a
+ * part landed the retry may duplicate it (`partial_send`, ambiguous). A send
+ * that failed in an unknown way is ambiguous (`send_unknown`), unless Discord
+ * answered with a known permanent refusal, which keeps its own message.
+ */
+function deliveryFailure(
+	error: unknown,
+	resolved: boolean,
+	sentParts: number,
+): { readonly stage: "resolve" | "send"; readonly reason: string; readonly ambiguous: boolean } {
+	const message = error instanceof Error ? error.message : String(error);
+	if (!resolved) {
+		if (error instanceof DeliveryDestinationError) return { stage: "resolve", reason: error.message, ambiguous: false };
+		return {
+			stage: "resolve",
+			reason: deliveryFailureIsAmbiguous(error) ? `resolve_failed: ${message}` : message,
+			ambiguous: false,
+		};
+	}
+	if (sentParts > 0) return { stage: "send", reason: `partial_send: ${message}`, ambiguous: true };
+	if (deliveryFailureIsAmbiguous(error)) return { stage: "send", reason: `send_unknown: ${message}`, ambiguous: true };
+	return { stage: "send", reason: message, ambiguous: false };
+}
+
+/** A thread the delivery addressed that cannot receive it; the reply is not moved elsewhere. */
+class DeliveryDestinationError extends Error {
+	readonly code: unknown;
+
+	constructor(kind: "thread_missing" | "thread_archived_unrestorable", cause: unknown) {
+		super(`${kind}: ${errorMessage(cause)}`);
+		this.name = "DeliveryDestinationError";
+		this.code = typeof cause === "object" && cause !== null && "code" in cause ? cause.code : undefined;
 	}
 }
 
@@ -1077,13 +1143,15 @@ async function fetchTextChannel(discord: DiscordClientLike, id: string): Promise
 /**
  * Resolves where a delivery is posted. A thread archives after inactivity, and
  * posting into it only auto-unarchives when the bot holds the right permission,
- * so an archived thread is explicitly unarchived first. When that fails the
- * reply goes to the parent channel with a visible notice and a log line: a
- * monitor result that silently vanishes behind an archived thread is the worst
- * outcome, because its schedule still looks healthy. Public threads may fall
- * back to their parent. Synthetic handoff/work ids are not Discord thread ids,
- * so they also fall back when visibility is unknown; explicitly private threads
- * never fall back into a broader channel.
+ * so an archived thread is explicitly unarchived first. A real thread that is
+ * gone or stays archived fails the delivery with that exact reason: the reply
+ * is never moved into the parent channel, where it would answer a conversation
+ * the user did not address and the ledger would report a success that did not
+ * happen. The failure stays visible through the ledger (pending, then expired
+ * with the owner's lost-delivery notice and `ops redeliver`), readiness and the
+ * logs. Synthetic handoff/work ids are not Discord threads at all, so their
+ * parent channel is their real destination; explicitly private ones never
+ * fall back into a broader channel.
  */
 async function resolveDeliveryChannel(
 	discord: DiscordClientLike,
@@ -1094,23 +1162,19 @@ async function resolveDeliveryChannel(
 	try {
 		channel = await fetchTextChannel(discord, origin.conversationId);
 	} catch (error) {
-		const syntheticThread = isSyntheticDiscordThreadId(origin.conversationId);
-		if (
-			origin.kind !== "thread" ||
-			(origin.threadVisibility !== "public" && !(syntheticThread && origin.threadVisibility !== "private")) ||
-			!origin.parentId ||
-			!isChannelNotFoundError(error)
-		)
-			throw error;
-		const reason = `${syntheticThread ? "synthetic " : ""}thread ${origin.conversationId} does not exist`;
-		const noticeThread = syntheticThread
-			? `synthetic thread ${origin.conversationId}`
-			: `thread <#${origin.conversationId}>`;
+		if (origin.kind !== "thread" || !origin.parentId || !isChannelNotFoundError(error)) throw error;
+		if (!isSyntheticDiscordThreadId(origin.conversationId)) {
+			if (origin.threadVisibility !== "public") throw error;
+			throw new DeliveryDestinationError("thread_missing", error);
+		}
+		if (origin.threadVisibility === "private") throw error;
 		const parent = await fetchTextChannel(discord, origin.parentId);
-		console.error(`Discord delivery ${deliveryId}: ${reason}; delivered to parent channel ${origin.parentId} instead.`);
+		console.error(
+			`Discord delivery ${deliveryId}: synthetic thread ${origin.conversationId} does not exist; delivered to parent channel ${origin.parentId} instead.`,
+		);
 		return {
 			channel: parent,
-			notice: `[${noticeThread} does not exist; posting here instead]`,
+			notice: `[synthetic thread ${origin.conversationId} does not exist; posting here instead]`,
 		};
 	}
 	if (origin.kind !== "thread" || !origin.parentId || !isArchivedThread(channel)) return { channel };
@@ -1118,14 +1182,10 @@ async function resolveDeliveryChannel(
 		await channel.setArchived(false);
 		return { channel };
 	} catch (error) {
-		if (origin.threadVisibility !== "public") throw error;
-		const reason = `thread ${origin.conversationId} is archived and could not be unarchived (${errorMessage(error)})`;
-		const parent = await fetchTextChannel(discord, origin.parentId);
-		console.error(`Discord delivery ${deliveryId}: ${reason}; delivered to parent channel ${origin.parentId} instead.`);
-		return {
-			channel: parent,
-			notice: `[thread <#${origin.conversationId}> is archived and could not be unarchived (${errorMessage(error)}); posting here instead]`,
-		};
+		// A transient failure to reopen it is a definitive lookup failure (nothing was
+		// sent), retried later; only Discord's refusal makes the thread unrestorable.
+		if (origin.threadVisibility !== "public" || deliveryFailureIsAmbiguous(error)) throw error;
+		throw new DeliveryDestinationError("thread_archived_unrestorable", error);
 	}
 }
 
@@ -1260,6 +1320,91 @@ async function decodePcmWithFfmpeg(ogg: Uint8Array): Promise<Int16Array | undefi
 	return new Int16Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + usable));
 }
 
+/**
+ * The Discord snowflakes that own this bot's application (#862): the
+ * application's `owner` user, or — when the owner is a Team — the team owner
+ * plus every ACCEPTED member with an `admin` or `developer` role. Invited-only
+ * and `read_only` members are excluded: an invitation is not ownership, and a
+ * read-only member must never gate owner-only verbs. The team owner is added
+ * explicitly because the Discord API may report no `admin` role for them even
+ * though they administer the team. Guild ownership is never consulted: a
+ * server owner and the bot owner are different people, and only the bot owner
+ * gates owner-only verbs. Returns undefined when Discord does not answer or
+ * resolves nobody, which keeps every gate closed.
+ */
+/** The slice of discord.js TeamMember the lookup needs (keeps tests stub-shaped). */
+export interface ApplicationTeamMemberLike {
+	readonly id: string;
+	/** TeamMemberMembershipState: 1 = Invited, 2 = Accepted. */
+	readonly membershipState?: number;
+	/** TeamMemberRole: "admin" | "developer" | "read_only" (#862, finding 1). */
+	readonly role?: string;
+}
+
+/** The slice of discord.js ClientApplication the lookup needs. */
+export interface ClientApplicationLike {
+	fetch(): Promise<{
+		// owner is User | Team | null in discord.js ClientApplication
+		readonly owner?:
+			| { readonly id?: string | number }
+			| {
+					readonly ownerId?: string | number | null;
+					readonly members?: Iterable<ApplicationTeamMemberLike> | null;
+			  }
+			| null;
+	} | null>;
+}
+
+/**
+ * How often the connected adapter re-resolves its application's owners (#862,
+ * finding 3): a Team membership change must revoke access on a long-lived
+ * gateway connection, not only at the next reconnect. Injectable for tests.
+ */
+export const APP_OWNER_REFRESH_INTERVAL_MS = 10 * 60_000;
+
+export async function resolveApplicationOwnerIds(
+	application: Pick<ClientApplicationLike, "fetch"> | undefined | null,
+): Promise<readonly string[] | undefined> {
+	if (!application) return undefined;
+	let fetched: Awaited<ReturnType<ClientApplicationLike["fetch"]>>;
+	try {
+		fetched = await application.fetch();
+	} catch (error) {
+		console.error(
+			`Discord application owner lookup failed: ${error instanceof Error ? error.message : String(error)}; ownerTarget stays unset (#862).`,
+		);
+		return undefined;
+	}
+	if (!fetched) return undefined;
+	const ids = new Set<string>();
+	const add = (id: unknown): void => {
+		const value = typeof id === "string" ? id : typeof id === "number" ? String(id) : "";
+		if (/^\d{17,20}$/.test(value)) ids.add(value);
+	};
+	const owner = fetched.owner;
+	if (owner && typeof owner === "object" && "members" in owner) {
+		// owner is a Team: the team owner administrates the team even when the
+		// Discord API reports no "admin" role for them, so add them explicitly.
+		add((owner as { ownerId?: unknown }).ownerId);
+		// Then iterate its members (a discord.js Collection).
+		const members = owner.members as unknown;
+		if (members && typeof members === "object" && "values" in members) {
+			for (const member of (members as { values: () => IterableIterator<unknown> }).values()) {
+				const m = member as { membershipState?: unknown; role?: unknown; user?: { id?: unknown } };
+				// TeamMemberMembershipState.Accepted === 2 (discord-api-types v10).
+				// Only include members with admin or developer roles, not read_only (#862, finding 1).
+				if (m.membershipState === 2 && (m.role === "admin" || m.role === "developer")) {
+					add(m.user?.id);
+				}
+			}
+		}
+	} else if (owner && typeof owner === "object" && "id" in owner) {
+		// owner is a User
+		add((owner as { id?: unknown }).id);
+	}
+	return ids.size > 0 ? [...ids] : undefined;
+}
+
 export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): Promise<void> {
 	const prepareImages = createDiscordImagePreparer(new ImagePreparationBudget());
 	const discord = new Client({
@@ -1312,7 +1457,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
 		ingress.run(origin.conversationId, async () => {
-			let preparedImages: { readonly images: PromptImage[]; readonly notice: string };
+			let preparedImages: { readonly images: PromptImage[] };
 			try {
 				preparedImages = await prepareImages(message);
 			} catch {
@@ -1321,7 +1466,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
 				return;
 			}
-			// Do not create a thread or emit notices for an image that cannot be sent.
+			// Do not create a thread for an image that cannot be sent.
 			// Auto-create thread on mention in channel (Hermes-like contract).
 			void nameThreadFromMessage(message, origin, unnamedThreads);
 			origin = await maybeCreateThreadOnMention(
@@ -1344,7 +1489,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 				gateway.sendInbound(message.id as string, origin, body, engagement, receivedAt, spoken, messageChannelId);
 				return;
 			}
-			const accepted = await gateway.requestInbound(
+			await gateway.requestInbound(
 				message.id as string,
 				origin,
 				body,
@@ -1354,8 +1499,6 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 				messageChannelId,
 				preparedImages.images,
 			);
-			if (accepted?.engaged && accepted.turnId != null && preparedImages.notice)
-				await sendDiscordInboundNotice(message, `Image processing: ${preparedImages.notice}`);
 		});
 	});
 	// An edit is an update of a message the persona may already have read, not a
@@ -1391,6 +1534,9 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	discord.on("messageReactionRemove", (reaction, user) => {
 		gateway.sendReaction(reaction, user, "remove", discord.user);
 	});
+	// Where dev has it: registered with the other listeners, before login, so an
+	// interaction arriving during login/owner-resolution/connect is answered with
+	// the gateway-unavailable retryable reply instead of being dropped (finding 2).
 	discord.on("interactionCreate", (interaction) => {
 		if (interaction.isAutocomplete()) void handleModelAutocomplete(interaction, gateway);
 		else if (interaction.isChatInputCommand()) void handleSlashCommand(interaction, gateway);
@@ -1410,9 +1556,30 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		void gateway.recoverMissedMessages();
 	});
 	console.log("Discord adapter starting.");
-	await gateway.connectInitial();
 
 	await discord.login(config.token);
+
+	// Owner resolution (#862) must complete before the initial gateway hello
+	// so that the READY payload includes owners; setAppOwnerIds updates
+	// reconnect state only, not an active connection.
+	const appOwnerIds = await resolveApplicationOwnerIds(discord.application);
+	gateway.setAppOwnerIds(appOwnerIds);
+
+	await gateway.connectInitial();
+	console.log(
+		appOwnerIds
+			? `Discord application owners resolved: ${appOwnerIds.join(", ")}`
+			: "Discord application owner lookup resolved nobody; /model stays owner-gated until ownerTarget is set.",
+	);
+
+	// Membership-derived owners must stay revocable for the life of the process
+	// (#862, finding 3): re-resolve periodically and push changes onto the live
+	// gateway connection, not only at the next reconnect.
+	const refreshInterval = config.appOwnerRefreshIntervalMs ?? APP_OWNER_REFRESH_INTERVAL_MS;
+	const refreshTimer = setInterval(() => {
+		void gateway.refreshAppOwnerIds();
+	}, refreshInterval);
+	refreshTimer.unref?.();
 }
 
 /** Discord application-command option types used by the registration below. */
@@ -1481,14 +1648,17 @@ export const DISCORD_SLASH_COMMANDS = [
 export interface AutocompleteInteractionLike {
 	isAutocomplete?(): boolean;
 	readonly commandName?: string;
+	readonly user?: { readonly id: string };
 	readonly options: { getFocused(): string };
 	respond(choices: Array<{ name: string; value: string }>): Promise<unknown>;
 }
 
 /**
- * Answers `/model set` autocomplete from the gateway's catalog. Fails soft: an
- * unreachable gateway or unreadable catalog yields an empty list, which Discord
- * shows as "no options" while still accepting a typed choice.
+ * Answers `/model set` autocomplete from the gateway's catalog. The gateway
+ * lists choices only to the configured owner (preset names are private), so
+ * the invoking user is passed along and anyone else sees no suggestions. Fails
+ * soft: an unreachable gateway or unreadable catalog yields an empty list,
+ * which Discord shows as "no options" while still accepting a typed choice.
  */
 export async function handleModelAutocomplete(
 	interaction: AutocompleteInteractionLike,
@@ -1498,7 +1668,7 @@ export async function handleModelAutocomplete(
 	if (!interaction.isAutocomplete?.() || interaction.commandName !== "model") return;
 	let choices: readonly string[] = [];
 	try {
-		choices = await gateway.modelChoices();
+		if (interaction.user) choices = await gateway.modelChoices(interaction.user.id);
 	} catch (error) {
 		log.error(`Discord /model autocomplete failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
@@ -1542,6 +1712,8 @@ export interface SlashInteractionLike {
 	} | null;
 	readonly channel?: DiscordMessageOriginShape["channel"] | null;
 	reply(options: { content: string; ephemeral?: boolean }): Promise<unknown>;
+	deferReply(options: { flags: number }): Promise<unknown>;
+	editReply(options: { content: string }): Promise<unknown>;
 }
 
 /** Same precedence as messages, for a slash command's invoking user. */
@@ -1553,13 +1725,29 @@ export function resolveInteractionDisplayName(
 
 export async function handleSlashCommand(
 	interaction: SlashInteractionLike,
-	gateway: Pick<ReconnectingGateway, "requestInbound">,
+	gateway: Pick<ReconnectingGateway, "requestInbound" | "gatewayAvailable">,
 	log: Pick<Console, "error"> = console,
+	/** False when neither `ownerTarget` nor the application lookup resolved an owner (#862). */
+	ownerResolved = true,
 ): Promise<void> {
 	if (!interaction.isChatInputCommand?.()) return;
 	const command = interaction.commandName;
 	if (command !== "new" && command !== "reset" && command !== "model") return;
 	if (!interaction.channel || !interaction.user) return;
+	// The gateway link can be down (starting up, or mid-reconnect): requestInbound
+	// then has no client and the command would look "not authorized" even for the
+	// legitimate owner (#862, finding 2). Answer retryably instead of refusing.
+	if (!gateway.gatewayAvailable()) {
+		await interaction.reply({
+			content: "gateway not ready, try again shortly",
+			ephemeral: true,
+		});
+		return;
+	}
+	// Discord fails an interaction not acknowledged within 3s ("application did
+	// not respond") even when the command still applies, so the reply is
+	// deferred before the gateway round trip and edited with the outcome.
+	let deferred = false;
 	try {
 		let text = `/${command}`;
 		if (command === "model") {
@@ -1575,6 +1763,8 @@ export async function handleSlashCommand(
 				text = `/model set ${choice}`;
 			} else if (subcommand === "clear") text = "/model clear";
 		}
+		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+		deferred = true;
 		const origin = discordMessageOrigin({ author: { id: interaction.user.id }, channel: interaction.channel });
 		const interactionServerTag = resolveServerTag(interaction.user);
 		const result = await gateway.requestInbound(`slash-${interaction.id}`, origin, text, {
@@ -1587,16 +1777,27 @@ export async function handleSlashCommand(
 			...(interaction.user.username ? { authorHandle: interaction.user.username } : {}),
 			...(interactionServerTag ? { authorServerTag: interactionServerTag } : {}),
 		});
-		// Honest ack: the gateway allowlist may decline the command (non-owner in a
-		// group surface) — never claim a reset that did not happen. `/model` never
-		// resets the session; the gateway posts the resulting selection itself.
-		await interaction.reply(
-			result?.engaged
-				? { content: command === "model" ? "🦞 model command accepted" : "🦞 session reset", ephemeral: true }
-				: { content: "not authorized for session commands here", ephemeral: true },
-		);
+		// Honest ack: the gateway declines a command its authorization refuses
+		// (non-owner `/model`, non-allowlisted group author) — never claim a change
+		// that did not happen. `/model` never resets the session; the gateway posts
+		// the resulting selection itself. When no owner is resolvable anywhere
+		// (no `ownerTarget` and the application lookup found nothing, #862) the
+		// refusal names the fix instead of a dead end.
+		await interaction.editReply({
+			content: result?.engaged
+				? command === "model"
+					? "🦞 model command accepted"
+					: "🦞 session reset"
+				: command === "model"
+					? ownerResolved
+						? "not authorized: /model is owner-only"
+						: "not authorized: /model is owner-only (no owner resolved; set ownerTarget)"
+					: "not authorized for session commands here",
+		});
 	} catch (error) {
 		log.error(`Discord slash command failed: ${error instanceof Error ? error.message : String(error)}`);
+		// A deferred interaction otherwise stays on "thinking…" forever.
+		if (deferred) await interaction.editReply({ content: `/${command} failed; try again` }).catch(() => undefined);
 	}
 }
 
@@ -1622,6 +1823,9 @@ export class ReconnectingGateway {
 	#retryAttempt = 0;
 	readonly #unreadableRecoveryTargets = new Map<string, number>();
 	#recoverableIds = new Set<string>();
+	#appOwnerIds: readonly string[] | undefined;
+	/** Set once a gateway connection has been established at least once. */
+	#everConnected = false;
 
 	constructor(
 		readonly socketPath: string,
@@ -1642,6 +1846,66 @@ export class ReconnectingGateway {
 		void this.ensureCursors();
 	}
 
+	/**
+	 * The application-owner ids the adapter resolved at Discord login (#862).
+	 * Reported on every hello as `adapter.ownerIds`; undefined means the lookup
+	 * failed or resolved nobody, which the gateway reads as "no adapter owners".
+	 * Refreshed periodically and on every reconnect so a removed Team member is
+	 * revoked within one refresh interval, not at adapter restart (#862, finding 3).
+	 */
+	setAppOwnerIds(ids: readonly string[] | undefined): void {
+		this.#appOwnerIds = ids;
+	}
+
+	/** True when the application lookup resolved at least one owner (#862). */
+	get ownerResolved(): boolean {
+		return (this.#appOwnerIds?.length ?? 0) > 0;
+	}
+
+	/**
+	 * True while a gateway client is connected, so a slash command can be told
+	 * "retry shortly" instead of a bogus authorization refusal (#862, finding 2).
+	 */
+	gatewayAvailable(): boolean {
+		return this.#client !== undefined;
+	}
+
+	/**
+	 * Re-resolve the application's owners and push any change onto the LIVE
+	 * gateway connection (#862, finding 3). Resolution failure fails CLOSED:
+	 * the owner set clears to undefined, because acting on stale owner evidence
+	 * after Discord stopped answering is exactly the grant revocation was meant
+	 * to remove. The push is a two-phase commit: apply locally first, then
+	 * `gateway.adapterOwners`; a failed push rolls the local set back to
+	 * undefined so the gates never run on half-updated authority.
+	 */
+	async refreshAppOwnerIds(): Promise<void> {
+		const resolved = await resolveApplicationOwnerIds(this.discord.application);
+		const changed = resolved?.join(",") !== this.#appOwnerIds?.join(",");
+		this.#appOwnerIds = resolved;
+		if (!changed) return;
+		console.log(
+			resolved
+				? `Discord application owners refreshed: ${resolved.join(", ")}`
+				: "Discord application owner refresh resolved nobody; owner gates stay closed (#862).",
+		);
+		const client = this.#client;
+		if (!client) return;
+		client.setAppOwnerIds(resolved, "discord");
+		try {
+			await client.request("gateway.adapterOwners", {
+				platform: "discord",
+				...(resolved ? { ownerIds: resolved } : {}),
+			});
+		} catch (error) {
+			console.error(
+				`Discord adapter-owner push failed: ${error instanceof Error ? error.message : String(error)}; owner set stays cleared until the next refresh or hello.`,
+			);
+			this.#appOwnerIds = undefined;
+			client.setAppOwnerIds(undefined, "discord");
+		}
+	}
+
 	/** Test seam: the link came back with this client (what connect() does after a successful socket open). */
 	adoptClient(client: GajaewayClient): void {
 		this.#client = client;
@@ -1660,9 +1924,29 @@ export class ReconnectingGateway {
 
 	async #connect(initial: boolean): Promise<void> {
 		try {
+			// Refresh app-owner membership on every RE-connect (#862, finding 3):
+			// the first connection reports the set resolved at login; later
+			// connections re-pull fresh evidence first, so a removed Team member
+			// does not ride a stale hello. resolveApplicationOwnerIds fails
+			// closed: a Discord error or an empty result resolves undefined,
+			// which clears the set instead of preserving stale grants.
+			if (!initial && this.#everConnected) {
+				const refreshed = await resolveApplicationOwnerIds(this.discord.application);
+				if (refreshed?.join(",") !== this.#appOwnerIds?.join(","))
+					console.log(
+						refreshed
+							? `Discord application owners refreshed on reconnect: ${refreshed.join(", ")}`
+							: "Discord application owner refresh resolved nobody on reconnect; owner gates stay closed (#862).",
+					);
+				this.#appOwnerIds = refreshed;
+			}
 			const options = {
 				clientName: "adapter-discord",
 				requiredCapabilities: ["chat.images"],
+				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
+				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
+				// mediaDirectories, so report them on every hello to enable the hint.
+				...(this.config.mediaDirectories?.length ? { adapterMediaDirectories: this.config.mediaDirectories } : {}),
 				onRetry: (attempt: number, delayMs: number, error: unknown) =>
 					console.warn(
 						`gateway_socket_waiting client=adapter-discord path=${this.socketPath} attempt=${attempt} retry_in_ms=${delayMs} detail=${error instanceof Error ? error.message : String(error)}`,
@@ -1672,6 +1956,7 @@ export class ReconnectingGateway {
 				? await GajaewayClient.connectSocketWithBackoff(this.socketPath, options)
 				: await GajaewayClient.connectSocket(this.socketPath, options);
 			this.#client = client;
+			this.#everConnected = true;
 			this.#attempt = 0;
 			void this.downAlarm?.up();
 			this.#deliveryOff?.();
@@ -1851,7 +2136,7 @@ export class ReconnectingGateway {
 				if (!engagement) return "skip";
 				const text = describeInboundBody(message);
 				if (text === "") return "skip";
-				let preparedImages: { readonly images: PromptImage[]; readonly notice: string } | undefined;
+				let preparedImages: { readonly images: PromptImage[] } | undefined;
 				let imageFailure: DiscordImagePreparationError | undefined;
 				let preparationDone = false;
 				const origin = discordMessageOrigin(message);
@@ -1881,8 +2166,6 @@ export class ReconnectingGateway {
 						: await this.requestRecovered(message.id, origin, text, engagement, preparedImages?.images);
 					if (result.verdict !== "unavailable") {
 						this.forgetAttempts(message.id);
-						if (result.verdict === "acked" && result.engaged && result.turnId != null && preparedImages?.notice)
-							await sendDiscordInboundNotice(message, `Image processing: ${preparedImages.notice}`);
 						return result.verdict;
 					}
 					failure = result.failure;
@@ -2253,11 +2536,15 @@ export class ReconnectingGateway {
 		});
 	}
 
-	/** `/model set` autocomplete source; throws when the gateway link is down. */
-	async modelChoices(): Promise<readonly string[]> {
+	/** `/model set` autocomplete source for `authorId` (empty unless the owner); throws when the gateway link is down. */
+	async modelChoices(authorId: string): Promise<readonly string[]> {
 		const client = this.#client;
 		if (!client) throw new Error("gateway link not connected");
-		const result = await client.request<SessionModelChoicesResult>("session.modelChoices");
+		const result = await client.request<SessionModelChoicesResult>("session.modelChoices", {
+			authorId,
+			// Adapter owners are authority for this adapter's platform only (#862).
+			originPlatform: "discord",
+		});
 		return result.choices;
 	}
 

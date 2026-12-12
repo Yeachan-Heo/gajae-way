@@ -67,6 +67,8 @@ const RATE_LIMIT_DEFAULT_WAIT_MS = 1_000;
 export interface SlackWebApiOptions {
 	readonly fetcher?: FetchLike;
 	readonly sleep?: (ms: number) => Promise<void>;
+	/** Total upload budget, including pacing and retries. Defaults to 60 seconds. */
+	readonly uploadTimeoutMs?: number;
 	/** Outbound pacing shared by every write on a channel; absent means unpaced. */
 	readonly limiter?: OutboundLimiter;
 }
@@ -187,6 +189,7 @@ export function formEncode(parameters: Record<string, unknown>): string {
 export class SlackWebApi {
 	readonly fetcher: FetchLike;
 	readonly #sleep: (ms: number) => Promise<void>;
+	readonly #uploadTimeoutMs: number;
 	readonly limiter: OutboundLimiter | undefined;
 
 	constructor(
@@ -197,6 +200,9 @@ export class SlackWebApi {
 		this.fetcher = resolved.fetcher ?? fetch;
 		this.#sleep = resolved.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
 		this.limiter = resolved.limiter;
+		this.#uploadTimeoutMs = resolved.uploadTimeoutMs ?? 60_000;
+		if (!Number.isFinite(this.#uploadTimeoutMs) || this.#uploadTimeoutMs <= 0 || this.#uploadTimeoutMs > 2_147_483_647)
+			throw new RangeError("uploadTimeoutMs must be a positive finite timer duration");
 	}
 
 	async call<T>(
@@ -204,6 +210,7 @@ export class SlackWebApi {
 		parameters: Record<string, unknown> = {},
 		token?: string,
 		signal?: AbortSignal,
+		rateLimitRetries = RATE_LIMIT_MAX_RETRIES,
 	): Promise<T> {
 		// Response URLs are already credentials: never forward the bot token to them.
 		const responseUrl = method.startsWith("https://");
@@ -218,15 +225,17 @@ export class SlackWebApi {
 		let retryAfterMs = 0;
 		for (let attempt = 0; ; attempt++) {
 			try {
-				response = await this.fetcher(responseUrl ? method : `https://slack.com/api/${method}`, {
-					method: "POST",
-					headers: {
-						"content-type": encoding === "json" ? "application/json" : "application/x-www-form-urlencoded",
-						...(responseUrl ? {} : { Authorization: `Bearer ${token ?? this.botToken}` }),
-					},
-					body: encoding === "json" ? JSON.stringify(parameters) : formEncode(parameters),
-					...(signal ? { signal } : {}),
-				});
+				response = await abortable(signal, () =>
+					this.fetcher(responseUrl ? method : `https://slack.com/api/${method}`, {
+						method: "POST",
+						headers: {
+							"content-type": encoding === "json" ? "application/json" : "application/x-www-form-urlencoded",
+							...(responseUrl ? {} : { Authorization: `Bearer ${token ?? this.botToken}` }),
+						},
+						body: encoding === "json" ? JSON.stringify(parameters) : formEncode(parameters),
+						...(signal ? { signal } : {}),
+					}),
+				);
 			} catch (err) {
 				// If the request was aborted, propagate the error
 				if (signal?.aborted || (err instanceof Error && err.name === "AbortError")) throw err;
@@ -236,15 +245,18 @@ export class SlackWebApi {
 			// A 429, or a 200 whose body says `ratelimited`, both mean "slow down".
 			// Honour Retry-After (seconds), bounded, then give up as ambiguous. Never a
 			// definitive refusal: Slack did not judge the payload.
-			const limited = response.status === 429 || (response.ok && (await bodySaysRateLimited(response)));
+			const currentResponse = response;
+			const limited =
+				response.status === 429 ||
+				(response.ok && (await abortable(signal, () => bodySaysRateLimited(currentResponse))));
 			if (!limited) break;
 			const header = Number(response.headers.get("retry-after"));
 			retryAfterMs = Math.min(
 				RATE_LIMIT_MAX_WAIT_MS,
 				Number.isFinite(header) && header > 0 ? header * 1000 : RATE_LIMIT_DEFAULT_WAIT_MS,
 			);
-			if (attempt >= RATE_LIMIT_MAX_RETRIES) throw new SlackRateLimitedError(retryAfterMs, attempt + 1);
-			await this.#sleep(retryAfterMs);
+			if (attempt >= rateLimitRetries) throw new SlackRateLimitedError(retryAfterMs, attempt + 1);
+			await abortable(signal, () => this.#sleep(retryAfterMs));
 		}
 		// Slash-command responses may return plain text rather than a Web API envelope.
 		if (responseUrl) {
@@ -255,7 +267,8 @@ export class SlackWebApi {
 		// Structured errors retain their status and code for ambiguity classification.
 		let body: unknown;
 		try {
-			body = await response.json();
+			const currentResponse = response;
+			body = await abortable(signal, () => currentResponse.json());
 		} catch (error) {
 			throw new SlackUnreadableResponseError(response.status, error);
 		}
@@ -341,13 +354,37 @@ export class SlackWebApi {
 		file: { readonly name: string; readonly bytes: Uint8Array },
 		threadTs?: string,
 		initialComment?: string,
+		/** Told the reserved Slack file id before the upload completes, so its share event can be matched. */
+		onReserved?: (fileId: string) => void,
 	): Promise<void> {
-		await this.limiter?.acquire(channel, "delivery");
+		const controller = new AbortController();
+		const timer = setTimeout(
+			() => controller.abort(new Error("Slack file upload deadline exceeded")),
+			this.#uploadTimeoutMs,
+		);
+		try {
+			await this.#uploadFile(channel, file, controller.signal, threadTs, initialComment, onReserved);
+		} finally {
+			clearTimeout(timer);
+		}
+	}
+
+	async #uploadFile(
+		channel: string,
+		file: { readonly name: string; readonly bytes: Uint8Array },
+		signal: AbortSignal,
+		threadTs?: string,
+		initialComment?: string,
+		onReserved?: (fileId: string) => void,
+	): Promise<void> {
 		let fileId: string;
 		try {
+			await abortable(signal, async () => this.limiter?.acquire(channel, "delivery"));
 			const reserved = await this.call<{ readonly upload_url?: unknown; readonly file_id?: unknown }>(
 				"files.getUploadURLExternal",
 				{ filename: file.name, length: file.bytes.byteLength },
+				undefined,
+				signal,
 			);
 			if (typeof reserved.upload_url !== "string" || typeof reserved.file_id !== "string")
 				throw new SlackApiError(
@@ -355,11 +392,16 @@ export class SlackWebApi {
 					"invalid_upload_reservation",
 					"files.getUploadURLExternal returned no upload_url/file_id",
 				);
-			const sent = await this.fetcher(reserved.upload_url, {
-				method: "POST",
-				headers: { "content-type": "application/octet-stream" },
-				body: file.bytes,
-			});
+			onReserved?.(reserved.file_id);
+			const uploadUrl = reserved.upload_url;
+			const sent = await abortable(signal, () =>
+				this.fetcher(uploadUrl, {
+					method: "POST",
+					headers: { "content-type": "application/octet-stream" },
+					body: file.bytes,
+					signal,
+				}),
+			);
 			if (!sent.ok) throw new SlackApiError(sent.status, `upload_http_${sent.status}`);
 			fileId = reserved.file_id;
 		} catch (error) {
@@ -372,12 +414,17 @@ export class SlackWebApi {
 				`file upload failed before completion: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-		await this.call("files.completeUploadExternal", {
-			files: JSON.stringify([{ id: fileId, title: file.name }]),
-			channel_id: channel,
-			...(threadTs === undefined ? {} : { thread_ts: threadTs }),
-			...(initialComment === undefined ? {} : { initial_comment: initialComment }),
-		});
+		await this.call(
+			"files.completeUploadExternal",
+			{
+				files: JSON.stringify([{ id: fileId, title: file.name }]),
+				channel_id: channel,
+				...(threadTs === undefined ? {} : { thread_ts: threadTs }),
+				...(initialComment === undefined ? {} : { initial_comment: initialComment }),
+			},
+			undefined,
+			signal,
+		);
 	}
 
 	/** Removes our own reaction; one that is already gone counts as removed. */
@@ -412,9 +459,24 @@ export class SlackWebApi {
 	async conversationsReplies(
 		channel: string,
 		ts: string,
-		options: { oldest?: string; cursor?: string; limit?: number } = {},
+		options: {
+			oldest?: string;
+			cursor?: string;
+			limit?: number;
+			/** Retries after a 429; 0 makes one HTTP attempt and surfaces the limit to the caller. */
+			rateLimitRetries?: number;
+		} = {},
 	): Promise<SlackHistoryPage> {
-		return historyPage(await this.call<HistoryResponse>("conversations.replies", { channel, ts, ...options }));
+		const { rateLimitRetries, ...query } = options;
+		return historyPage(
+			await this.call<HistoryResponse>(
+				"conversations.replies",
+				{ channel, ts, ...query },
+				undefined,
+				undefined,
+				rateLimitRetries,
+			),
+		);
 	}
 
 	connectionsOpen(appToken: string, signal?: AbortSignal): Promise<{ readonly url: string }> {
@@ -455,6 +517,22 @@ async function bodySaysRateLimited(response: Response): Promise<boolean> {
 		return isObject(body) && body.ok === false && body.error === "ratelimited";
 	} catch {
 		return false;
+	}
+}
+
+/** Bound even injected transports/body readers that do not implement signal cancellation. */
+async function abortable<T>(signal: AbortSignal | undefined, operation: () => Promise<T>): Promise<T> {
+	if (!signal) return operation();
+	signal.throwIfAborted();
+	let onAbort: () => void = () => {};
+	const aborted = new Promise<never>((_resolve, reject) => {
+		onAbort = () => reject(signal.reason);
+		signal.addEventListener("abort", onAbort, { once: true });
+	});
+	try {
+		return await Promise.race([operation(), aborted]);
+	} finally {
+		signal.removeEventListener("abort", onAbort);
 	}
 }
 

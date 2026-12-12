@@ -12,9 +12,13 @@ import {
 	firstSlackVoiceClip,
 	isSlackVoiceClip,
 	type LoadedSlackVoiceConfig,
+	MAX_SPEECH_RESPONSE_BYTES,
+	MAX_TRANSCRIPTION_RESPONSE_BYTES,
+	MAX_VOICE_CLIP_DURATION_MS,
 	type SlackSpeechConfig,
 	SlackVoiceReplies,
 	selectVoice,
+	synthesizeSlackSpeech,
 	transcribeSlackVoiceClip,
 } from "../src/voice";
 
@@ -163,7 +167,8 @@ test("a redirect to another Slack file host is followed without the bot token", 
 	const { calls, fetcher } = recorder((url) => {
 		if (url === CLIP.url_private_download)
 			return new Response(null, { status: 302, headers: { location: "https://files-edge.slack.com/x.webm" } });
-		if (url.startsWith("https://files-edge.slack.com/")) return new Response(AUDIO);
+		if (url.startsWith("https://files-edge.slack.com/"))
+			return new Response(AUDIO, { headers: { "content-type": "audio/webm" } });
 		return Response.json({ text: "ok" });
 	});
 	expect(await transcribeSlackVoiceClip(CLIP, TRANSCRIPTION, "xoxb-bot", { fetch: fetcher })).toEqual({
@@ -174,6 +179,124 @@ test("a redirect to another Slack file host is followed without the bot token", 
 });
 
 // ---- voice selection ------------------------------------------------------------------
+
+test("transcription rejects invalid duration and unsupported metadata before fetching", async () => {
+	const { calls, fetcher } = recorder(() => {
+		throw new Error("must not fetch");
+	});
+	for (const duration_ms of [0, -1, Number.NaN, Number.POSITIVE_INFINITY, MAX_VOICE_CLIP_DURATION_MS + 1]) {
+		expect(
+			await transcribeSlackVoiceClip({ ...CLIP, duration_ms }, TRANSCRIPTION, "bot", { fetch: fetcher }),
+		).toBeUndefined();
+	}
+	for (const mimetype of [undefined, "audio/unknown", "text/html"]) {
+		expect(
+			await transcribeSlackVoiceClip({ ...CLIP, mimetype }, TRANSCRIPTION, "bot", { fetch: fetcher }),
+		).toBeUndefined();
+	}
+	expect(calls).toHaveLength(0);
+});
+
+test("transcription accepts the duration boundary and absent duration with matching MIME", async () => {
+	for (const duration_ms of [MAX_VOICE_CLIP_DURATION_MS, undefined]) {
+		const { fetcher } = recorder((url) => slackOk(url) ?? Response.json({ text: "ok" }));
+		expect(await transcribeSlackVoiceClip({ ...CLIP, duration_ms }, TRANSCRIPTION, "bot", { fetch: fetcher })).toEqual({
+			kind: "speech",
+			text: "ok",
+		});
+	}
+});
+
+test("download MIME must be supported and match metadata before STT, cancelling rejected bodies", async () => {
+	for (const mime of [undefined, "audio/mpeg", "application/octet-stream", "audio/unknown"]) {
+		let cancelled = false;
+		const { calls, fetcher } = recorder(
+			() =>
+				new Response(
+					new ReadableStream({
+						cancel() {
+							cancelled = true;
+						},
+					}),
+					{ headers: mime ? { "content-type": mime } : {} },
+				),
+		);
+		expect(await transcribeSlackVoiceClip(CLIP, TRANSCRIPTION, "bot", { fetch: fetcher })).toBeUndefined();
+		expect(calls).toHaveLength(1);
+		expect(cancelled).toBe(true);
+	}
+});
+
+test("both provider directions omit arbitrary echoed credentials and thrown error text", async () => {
+	const secret = "arbitraryCredentialWithoutRecognizablePrefix";
+	for (const direction of ["stt", "tts"]) {
+		for (const failure of ["body", "network", "json"]) {
+			const logs: string[] = [];
+			const { fetcher } = recorder((url) => {
+				const audio = slackOk(url);
+				if (audio) return audio;
+				if (failure === "network") throw new Error(secret);
+				if (failure === "json") return new Response(secret);
+				return Response.json(
+					{ error: { code: secret, type: secret, message: secret } },
+					{ status: 400, statusText: secret },
+				);
+			});
+			const ports = { fetch: fetcher, log: (line: string) => logs.push(line) };
+			const result =
+				direction === "stt"
+					? await transcribeSlackVoiceClip(CLIP, { ...TRANSCRIPTION, apiKey: secret }, "bot", ports)
+					: await synthesizeSlackSpeech("hello", "voice", { ...SPEECH, apiKey: secret }, ports);
+			expect(result).toEqual(
+				direction === "stt" && failure === "body" ? { kind: "unavailable", reason: "provider_error" } : undefined,
+			);
+			expect(logs.length).toBeGreaterThan(0);
+			expect(logs.join("\n")).not.toContain(secret);
+		}
+	}
+});
+
+test("STT and TTS cap successful and error streams and cancel overflow, including declared sizes", async () => {
+	for (const direction of ["stt", "tts"]) {
+		for (const status of [200, 429]) {
+			for (const declared of [false, true]) {
+				const limit =
+					status === 429
+						? 32 * 1024
+						: direction === "stt"
+							? MAX_TRANSCRIPTION_RESPONSE_BYTES
+							: MAX_SPEECH_RESPONSE_BYTES;
+				let cancelled = false;
+				let pulls = 0;
+				const { fetcher } = recorder(
+					(url) =>
+						slackOk(url) ??
+						new Response(
+							new ReadableStream<Uint8Array>({
+								pull(controller) {
+									pulls++;
+									controller.enqueue(new Uint8Array(declared ? 1 : limit + 1));
+								},
+								cancel() {
+									cancelled = true;
+								},
+							}),
+							{ status, headers: declared ? { "content-length": String(limit + 1) } : {} },
+						),
+				);
+				const result =
+					direction === "stt"
+						? await transcribeSlackVoiceClip(CLIP, TRANSCRIPTION, "bot", { fetch: fetcher })
+						: await synthesizeSlackSpeech("hello", "voice", SPEECH, { fetch: fetcher });
+				expect(result).toEqual(
+					direction === "stt" && status === 429 ? { kind: "unavailable", reason: "rate_limited" } : undefined,
+				);
+				expect(cancelled).toBe(true);
+				expect(pulls).toBeLessThanOrEqual(2);
+			}
+		}
+	}
+});
 
 test("voice selection prefers the speaker, then the conversation, then the default", () => {
 	const speech = { ...SPEECH, voices: { U1: "voice-b", C1: "voice-c", D9: "voice-b" } };
@@ -202,8 +325,13 @@ class Gateway implements GatewayClientLike {
 	readonly requests: { verb: string; params: unknown }[] = [];
 	readonly handlers = new Set<(message: ChatMessagePayload) => void>();
 	turnId = "accepted-turn";
+	preflight: boolean | Error = true;
 	async request<T = unknown>(verb: string, params?: unknown): Promise<T> {
 		this.requests.push({ verb, params });
+		if (verb === "chat.preflight") {
+			if (this.preflight instanceof Error) throw this.preflight;
+			return { engaged: this.preflight } as T;
+		}
 		return { engaged: true, turnId: this.turnId } as T;
 	}
 	onChatMessage(handler: (message: ChatMessagePayload) => void) {
@@ -271,6 +399,7 @@ test("a voiceText delivery posts the text, confirms, then uploads the WAV into t
 		undefined,
 		undefined,
 		undefined,
+		undefined,
 		replies,
 	);
 	expect(api.events).toEqual([
@@ -309,6 +438,7 @@ test("an upload or synthesis failure never fails the delivery", async () => {
 			undefined,
 			undefined,
 			undefined,
+			undefined,
 			replies,
 		);
 		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
@@ -333,6 +463,7 @@ test("a delivery without voiceText never synthesizes", async () => {
 		api,
 		delivery(),
 		console,
+		undefined,
 		undefined,
 		undefined,
 		undefined,
@@ -410,6 +541,23 @@ async function adapter(voice: LoadedSlackVoiceConfig | undefined, voiceFetch: ty
 }
 
 const clipMessage = { type: "message", channel: "C1", user: "U1", ts: "1700000000.000001", text: "", files: [CLIP] };
+
+test("denied or unavailable DM preflight skips download and STT but preserves final gateway admission", async () => {
+	for (const decision of [false, new Error("unsupported")]) {
+		const { calls, fetcher } = recorder(() => new Response("unexpected"));
+		const f = await adapter({ transcription: TRANSCRIPTION }, fetcher);
+		try {
+			f.gateway.preflight = decision;
+			await f.started.handleEvent({ ...clipMessage, channel: "D1" });
+			await f.started.ingress.drain();
+			expect(calls).toEqual([]);
+			expect(f.gateway.requests.map(({ verb }) => verb)).toEqual(["chat.preflight", "chat.send"]);
+			expect(f.sends()[0]?.voice).toBeUndefined();
+		} finally {
+			f.stop();
+		}
+	}
+});
 
 test("a clip is transcribed, flagged as voice, and a text sent right after it still arrives second", async () => {
 	let release!: () => void;

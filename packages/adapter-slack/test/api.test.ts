@@ -332,3 +332,89 @@ test("Slack outbound limiter dispatches waiting deliveries before cosmetics and 
 	expect(limiter.pendingMs("C1")).toBe(0);
 	expect(limiter.pendingMs("C2")).toBe(0);
 });
+
+for (const phase of ["reservation", "transfer", "completion"] as const) {
+	for (const stall of ["fetch", "body", "retry"] as const) {
+		if (phase === "transfer" && stall !== "fetch") continue;
+		test(`upload deadline aborts stalled ${phase} ${stall} and releases settlement`, async () => {
+			const signals: AbortSignal[] = [];
+			const calls: string[] = [];
+			let release: (() => void) | undefined;
+			const pending = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			const api = new SlackWebApi("token", {
+				uploadTimeoutMs: 20,
+				sleep: () => pending,
+				fetcher: async (url, init) => {
+					const stage = String(url).includes("getUploadURLExternal")
+						? "reservation"
+						: String(url).includes("completeUploadExternal")
+							? "completion"
+							: "transfer";
+					calls.push(stage);
+					expect(init?.signal).toBeInstanceOf(AbortSignal);
+					signals.push(init?.signal as AbortSignal);
+					if (stage === phase) {
+						if (stall === "fetch") await pending; // Deliberately ignores AbortSignal.
+						if (stall === "retry") return new Response(null, { status: 429, headers: { "retry-after": "30" } });
+						if (stall === "body") return new Response(new ReadableStream({ start() {} }));
+					}
+					return Response.json({ ok: true, upload_url: "https://upload.slack.test/file", file_id: "F1" });
+				},
+			});
+			const settled: string[] = [];
+			const error = await api
+				.uploadFile("C1", { name: "a.wav", bytes: new Uint8Array([1]) })
+				.catch((caught: unknown) => {
+					settled.push("upload");
+					return caught;
+				});
+			settled.push("next delivery");
+			expect(settled).toEqual(["upload", "next delivery"]);
+			expect(error).toBeInstanceOf(Error);
+			expect(deliveryFailureIsAmbiguous(error)).toBe(phase === "completion");
+			expect(signals.every((signal) => signal.aborted && signal === signals[0])).toBe(true);
+			const expectedCalls = ["reservation", "transfer", "completion"].slice(
+				0,
+				["reservation", "transfer", "completion"].indexOf(phase) + 1,
+			);
+			expect(calls).toEqual(expectedCalls);
+			release?.();
+			await new Promise((resolve) => setTimeout(resolve, 5));
+			expect(calls).toEqual(expectedCalls); // No late completion or retry after cancellation.
+		}, 1000);
+	}
+}
+
+test("upload shares one deadline signal and preserves the external upload contract", async () => {
+	const signals: AbortSignal[] = [];
+	const reservations: string[] = [];
+	const api = new SlackWebApi("secret", {
+		uploadTimeoutMs: 20,
+		fetcher: async (url, init) => {
+			signals.push(init?.signal as AbortSignal);
+			if (String(url).includes("getUploadURLExternal"))
+				return Response.json({ ok: true, upload_url: "https://upload.slack.test/file", file_id: "F1" });
+			if (String(url).includes("completeUploadExternal")) {
+				expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({
+					files: JSON.stringify([{ id: "F1", title: "a.wav" }]),
+					channel_id: "C1",
+					thread_ts: "1.2",
+					initial_comment: "audio",
+				});
+			} else {
+				expect(new Headers(init?.headers).has("authorization")).toBe(false);
+				expect(init?.body).toEqual(new Uint8Array([1]));
+			}
+			return Response.json({ ok: true });
+		},
+	});
+	await api.uploadFile("C1", { name: "a.wav", bytes: new Uint8Array([1]) }, "1.2", "audio", (id) =>
+		reservations.push(id),
+	);
+	expect(reservations).toEqual(["F1"]);
+	expect(signals).toHaveLength(3);
+	await new Promise((resolve) => setTimeout(resolve, 30));
+	expect(signals.every((signal) => signal === signals[0] && !signal.aborted)).toBe(true);
+});

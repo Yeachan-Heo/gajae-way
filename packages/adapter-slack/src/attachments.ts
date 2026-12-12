@@ -15,7 +15,7 @@ export interface SlackFileLike {
 	readonly permalink?: string | null;
 	/** `slack_audio` marks a clip recorded in Slack's own voice recorder. */
 	readonly subtype?: string | null;
-	/** Clip length Slack reports for audio and video. */
+	/** Clip length Slack reports in milliseconds; voice transcription accepts at most five minutes when supplied. */
 	readonly duration_ms?: number | null;
 }
 
@@ -46,9 +46,9 @@ export async function prepareSlackImages(
 	files: readonly SlackFileLike[] | null | undefined,
 	botToken: string,
 	fetchImpl?: ImageFetch,
-): Promise<{ readonly images: PromptImage[]; readonly notice: string }> {
+): Promise<{ readonly images: PromptImage[] }> {
 	const images = (files ?? []).filter(isSlackNativeImage);
-	if (images.length === 0) return { images: [], notice: "" };
+	if (images.length === 0) return { images: [] };
 	if (images.length > SLACK_IMAGE_LIMIT) throw new Error("Slack messages can include at most four images");
 	const urls = images.map((file) => {
 		const url = nonBlank(file.url_private);
