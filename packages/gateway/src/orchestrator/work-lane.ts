@@ -1345,7 +1345,7 @@ export class WorkLaneManager {
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: this.#withDirectives(input.text, context.parent),
+				text: this.#withDirectives(input.text, runtime),
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(notice ? { systemPreamble: notice.text } : {}),
 				codingRegister: true,
@@ -1567,18 +1567,8 @@ export class WorkLaneManager {
 					reasonCode: "directive_limit",
 				},
 			);
-		let directive: WorkDirective;
-		let directiveId: string;
-		// Use substantially larger ID (128 bits vs 32 bits) to prevent collision overwriting
-		// Retry if collision detected (low probability but possible across scopes)
-		for (let attempts = 0; attempts < 10; attempts++) {
-			directiveId = `wd-${randomUUID().replace(/-/g, "").slice(0, 32)}`;
-			const existing = this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directiveId}`);
-			if (!existing) break;
-			if (attempts === 9) throw new ProtocolError("verb_failed", "cannot generate unique directive ID");
-		}
-		directive = {
-			id: directiveId,
+		const directive: WorkDirective = {
+			id: this.#newDirectiveId(),
 			scope,
 			text: text.trim(),
 			createdAt: this.#at(),
@@ -1587,7 +1577,7 @@ export class WorkLaneManager {
 		const names = new Set<string>();
 		for (const runtime of this.#db.work.workAttemptOpen(1000)) {
 			if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
-			if (directiveApplies(directive, laneDirectiveScope(runtime.parent)))
+			if (directiveApplies(directive, laneDirectiveScope(runtime)))
 				names.add(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length));
 		}
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
@@ -1607,6 +1597,13 @@ export class WorkLaneManager {
 			`work_directive_added id=${directive.id} scope=${scope} lanes=${propagated.length} steered=${propagated.filter((lane) => lane.steered).length}`,
 		);
 		return { directives: visible(), propagated };
+	}
+	#newDirectiveId(): string {
+		for (let attempt = 0; attempt < 10; attempt++) {
+			const id = `wd-${randomUUID().replaceAll("-", "")}`;
+			if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${id}`) === undefined) return id;
+		}
+		throw new ProtocolError("verb_failed", "cannot generate unique directive ID");
 	}
 	#directiveScope(callerSessionId: string | undefined): string {
 		const callerOrigin = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
@@ -1630,35 +1627,26 @@ export class WorkLaneManager {
 		}
 		return directives.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 	}
-	#withDirectives(text: string, parent: WorkParent | null): string {
-		const scope = laneDirectiveScope(parent);
-		const active = this.#directives().filter((directive) => directiveApplies(directive, scope));
+	#activeDirectives(runtime: WorkAttemptRuntime): WorkDirective[] {
+		const scope = laneDirectiveScope(runtime);
+		return this.#directives().filter((directive) => directiveApplies(directive, scope));
+	}
+	#withDirectives(text: string, runtime: WorkAttemptRuntime): string {
+		const active = this.#activeDirectives(runtime);
 		return active.length === 0 ? text : `${directiveText(active, "standing")}\n\n${text}`;
 	}
-	/**
-	 * Reconcile directive delivery for an open attempt during recovery.
-	 * If the gateway crashed after writing a directive but before steering it to an open attempt,
-	 * this ensures the directive is delivered during recovery.
-	 * Returns the number of directives steered, or 0 if none applied or all failed.
-	 */
-	async #reconcileDirectivesForAttempt(runtime: WorkRuntime): Promise<number> {
-		const scope = laneDirectiveScope(runtime.parent);
-		const active = this.#directives().filter((directive) => directiveApplies(directive, scope));
-		if (!active.length) return 0;
+	async #reconcileDirectivesForAttempt(runtime: WorkAttemptRuntime): Promise<void> {
+		const active = this.#activeDirectives(runtime);
+		if (!active.length) return;
 		const name = runtime.sessionKey.slice(WORK_SESSION_PREFIX.length);
-		let steered = 0;
+		// Public steer waits on this recovery. Target only the attempt we adopted.
 		try {
-			const result = await this.steer({ name, text: directiveText(active, "recovery_reconciliation") });
-			if (result.steered) {
-				steered = active.length;
-				console.error(
-					`work_directive_recovery_reconciled opRef=${runtime.opRef} lane=${name} directives=${steered}`,
-				);
-			}
+			const result = await this.#steerAttempt(name, runtime.opRef, directiveText(active, "recovery_reconciliation"));
+			if (result.steered) return;
 		} catch {
-			/* Recovery reports its own failures; steer result is uncertain but attempt stays live. */
+			// Uncertain delivery must not prevent observation of the live attempt.
 		}
-		return steered;
+		console.error(`work_directive_recovery_unconfirmed opRef=${runtime.opRef} lane=${name}`);
 	}
 	async steer(params: unknown): Promise<WorkSteerResult> {
 		const name = parseName(params);
@@ -1674,14 +1662,17 @@ export class WorkLaneManager {
 			});
 		await this.recover();
 		this.#live();
+		return this.#steerAttempt(name, captured.opRef, text);
+	}
+	#steerAttempt(name: string, opRef: string, text: string): Promise<WorkSteerResult> {
 		return this.#port.runExclusive(workSessionKey(name), async (): Promise<WorkSteerResult> => {
 			this.#live();
 			const current = this.#job(name, true)!;
 			const open = current.attempts.at(-1);
-			if (open?.opRef !== captured.opRef || open.endedAt !== undefined)
+			if (open?.opRef !== opRef || open.endedAt !== undefined)
 				throw new ProtocolError("invalid_params", "no open attempt to steer", {
 					reasonCode: "no_open_attempt",
-					jobId: job.jobId,
+					jobId: current.jobId,
 				});
 			const runtime = this.#db.work.workAttemptGet(open.opRef);
 			const clientRef = newOpRef("work-steer");
@@ -1689,7 +1680,7 @@ export class WorkLaneManager {
 				throw workError(
 					"work steer acceptance uncertain",
 					"steer_acceptance_uncertain",
-					{ ...open, jobId: job.jobId },
+					{ ...open, jobId: current.jobId },
 					clientRef,
 				);
 			try {
@@ -3448,22 +3439,24 @@ function makeRuntime(
 const WORK_SESSION_PREFIX = "work/task/";
 const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
-const DIRECTIVE_ID = /^wd-[0-9a-f]{32}$/;
+const DIRECTIVE_ID = /^wd-[0-9a-f]+$/;
 const MAX_DIRECTIVE_CHARS = 2_000;
 const MAX_DIRECTIVES_PER_SCOPE = 50;
 
-/** The persona conversation a lane answers to, or `owner` for lanes started outside one. */
-function laneDirectiveScope(parent: WorkParent | null): string {
-	if (parent?.kind === "persona") return parent.originKey;
-	if (parent?.kind === "lane" && parent.root) return parent.root.originKey;
-	return OWNER_DIRECTIVE_SCOPE;
+/** work.run retains its caller's ownership but has no report parent. */
+function laneDirectiveScope(runtime: WorkAttemptRuntime): string {
+	const owner = runtimeAuthorizationOwner(runtime);
+	return owner?.kind === "persona" ? owner.originKey : (owner?.rootOriginKey ?? OWNER_DIRECTIVE_SCOPE);
 }
 
 function directiveApplies(directive: WorkDirective, laneScope: string): boolean {
 	return directive.scope === OWNER_DIRECTIVE_SCOPE || directive.scope === laneScope;
 }
 
-function directiveText(directives: readonly WorkDirective[], kind: "standing" | "new" | "recovery_reconciliation"): string {
+function directiveText(
+	directives: readonly WorkDirective[],
+	kind: "standing" | "new" | "recovery_reconciliation",
+): string {
 	const lead =
 		kind === "new"
 			? "[New standing directive from your operator. It overrides your task from now on: follow it before your next tool call, and stop any step that violates it.]"

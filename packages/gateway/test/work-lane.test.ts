@@ -8917,87 +8917,76 @@ test("#712 Finding 1: work.run preserves conversation scope for directives", asy
 	const f = await fixture();
 	const personaKey = originKey(origin);
 	f.db.transaction((tx) => f.db.bindings.bindAtEpoch(tx, personaKey, "persona-session", 0));
-
-	// Add a conversation-scoped directive
 	const directive = await f.manager.directive({
 		action: "add",
 		text: "Do not use external APIs in this conversation.",
 		callerSessionId: "persona-session",
 	});
 	expect(directive.directives[0]?.scope).toBe(personaKey);
-
-	// Start a work lane in the same conversation with callerSessionId
-	const started = await f.manager.start({
-		name: "conversation-work",
-		text: "regular start task",
-		cwd: f.directory,
-		callerSessionId: "persona-session",
-	});
-	if (!started.started) throw new Error("unexpected hold");
-	
-	// Verify the directive was sent with the initial task
-	const send = f.port.sends[f.port.sends.length - 1];
-	expect(send?.text).toContain("Do not use external APIs in this conversation.");
-	expect(send?.text).toContain("regular start task");
+	const run = f.manager.run(
+		{ name: "conversation-work", text: "run task", cwd: f.directory, callerSessionId: "persona-session" },
+		{},
+	);
+	await until(() => f.port.sends.length === 1);
+	const send = f.port.sends[0]!;
+	f.port.complete(send.opRef, "conversation done");
+	expect(await run).toMatchObject({ held: false, text: "conversation done", opRef: send.opRef });
+	expect(send.text).toContain(`- (${directive.directives[0]!.id}) Do not use external APIs in this conversation.`);
+	expect(send.text.endsWith("\n\nrun task")).toBe(true);
+	await started(f, "unrelated");
+	expect(f.port.sends.at(-1)!.text).toBe("work");
 });
 
-test("#712 Finding 2: directives added after lane start are delivered during recovery", async () => {
+test("#712 Finding 2: restart replays directives added after lane start and completes the recovered attempt", async () => {
 	const f = await fixture();
-	
-	// Start a lane that will stay open
-	const started = await f.manager.start({ name: "active", text: "work", cwd: f.directory });
-	if (!started.started) throw new Error("unexpected hold");
-
-	// Add a directive that applies to this lane
+	const result = await started(f, "active");
 	const directive = await f.manager.directive({
 		action: "add",
 		text: "Directive added after lane start.",
 	});
 	expect(directive.propagated).toEqual([{ name: "active", steered: true }]);
-	const directiveId = directive.directives.find((d) => d.text === "Directive added after lane start.")!.id;
 	const steerCountBeforeRecovery = f.port.steers.length;
-
-	// Trigger recovery while the lane is still open
-	await f.manager.recover();
-
-	// After recovery, verify the directive was re-steered for reconciliation
-	// The reconciliation steer should mention recovery
-	const reconciliationSteers = f.port.steers.slice(steerCountBeforeRecovery);
-	const reconciliationSteer = reconciliationSteers.find((s) => s.text.includes("re-delivered after gateway restart"));
-	if (reconciliationSteer) {
-		expect(reconciliationSteer.text).toContain(directiveId);
-	} else {
-		// If no reconciliation steer, the directive was already applied and recovery may not re-steer
-		// This is acceptable if the directive was already sent
-		expect(f.port.steers.some((s) => s.text.includes(directiveId))).toBe(true);
-	}
+	await f.restart();
+	await until(() => f.port.steers.length > steerCountBeforeRecovery);
+	const replay = f.port.steers.slice(steerCountBeforeRecovery);
+	expect(replay).toHaveLength(1);
+	expect(replay[0]!.sessionId).toBe(result.sessionId);
+	expect(replay[0]!.text).toContain("re-delivered after gateway restart");
+	expect(replay[0]!.text).toContain(`- (${directive.directives[0]!.id}) Directive added after lane start.`);
+	expect(f.port.sends).toHaveLength(1);
+	f.port.complete(result.opRef, "recovered");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	expect(f.job("active").attempts[0]).toMatchObject({ opRef: result.opRef, endState: "completed" });
 });
 
-test("#712 Finding 3: large directive IDs prevent collision-based overwrites", async () => {
+test("#712 Finding 3: persisted short directive IDs remain removable after restart", async () => {
 	const f = await fixture();
+	const directive = {
+		id: "wd-12345678",
+		scope: "owner",
+		text: "legacy directive",
+		createdAt: new Date().toISOString(),
+	};
+	const key = `work_directive:${directive.id}`;
+	f.db.core.metaSet(key, JSON.stringify(directive));
+	await f.restart();
+	expect((await f.manager.directive({ action: "list" })).directives).toEqual([directive]);
+	expect((await f.manager.directive({ action: "remove", id: directive.id })).directives).toEqual([]);
+	expect(f.db.core.metaGet(key)).toBeUndefined();
+	await f.restart();
+	expect((await f.manager.directive({ action: "list" })).directives).toEqual([]);
+	await started(f);
+	expect(f.port.sends[0]!.text).toBe("work");
+});
 
-	// Add multiple directives and verify they have substantially larger IDs
-	const d1 = await f.manager.directive({ action: "add", text: "first" });
-	const d2 = await f.manager.directive({ action: "add", text: "second" });
-	const d3 = await f.manager.directive({ action: "add", text: "third" });
-
-	// Get the newly added directive from each call (they're returned in the full list)
-	const d1Directive = d1.directives.find((d) => d.text === "first")!;
-	const d2Directive = d2.directives.find((d) => d.text === "second")!;
-	const d3Directive = d3.directives.find((d) => d.text === "third")!;
-	const ids = [d1Directive.id, d2Directive.id, d3Directive.id];
-
-	// Verify IDs are 32 hex characters (128 bits), not 8 (32 bits)
-	for (const id of ids) {
-		expect(id).toMatch(/^wd-[0-9a-f]{32}$/);
-		expect(id.length).toBe(35); // "wd-" (3) + 32 hex chars
-	}
-
-	// Verify all IDs are unique
-	expect(new Set(ids).size).toBe(3);
-
-	// Verify directives are all still accessible (no overwrites due to collision)
-	const all = await f.manager.directive({ action: "list" });
-	expect(all.directives).toHaveLength(3);
-	expect(all.directives.map((d) => d.text)).toEqual(expect.arrayContaining(["first", "second", "third"]));
+test("#712 Finding 3: new directives have unique 32-hex IDs and survive restart", async () => {
+	const f = await fixture();
+	for (const text of ["first", "second", "third"]) await f.manager.directive({ action: "add", text });
+	const { directives } = await f.manager.directive({ action: "list" });
+	expect(directives).toHaveLength(3);
+	for (const { id } of directives) expect(id).toMatch(/^wd-[0-9a-f]{32}$/);
+	expect(new Set(directives.map(({ id }) => id)).size).toBe(3);
+	expect(directives.map(({ text }) => text).sort()).toEqual(["first", "second", "third"]);
+	await f.restart();
+	expect((await f.manager.directive({ action: "list" })).directives).toEqual(directives);
 });
