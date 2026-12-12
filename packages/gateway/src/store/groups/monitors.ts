@@ -223,11 +223,12 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson?: string | null;
 			contextRollTokens?: number | null;
+			changeOnlyPolicy?: boolean;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -245,6 +246,7 @@ export class MonitorsGroup {
 				row.serviceTier,
 				row.procedureFilesJson ?? null,
 				row.contextRollTokens ?? null,
+				row.changeOnlyPolicy ? 1 : 0,
 			);
 	}
 
@@ -263,10 +265,11 @@ export class MonitorsGroup {
 		service_tier: string | null;
 		procedure_files_json: string | null;
 		context_roll_tokens: number | null;
+		change_only_policy: number;
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors ORDER BY created_at",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy FROM monitors ORDER BY created_at",
 			)
 			.all() as Array<{
 			monitor_id: string;
@@ -283,6 +286,7 @@ export class MonitorsGroup {
 			service_tier: string | null;
 			procedure_files_json: string | null;
 			context_roll_tokens: number | null;
+			change_only_policy: number;
 		}>;
 	}
 
@@ -309,12 +313,13 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson: string | null;
 			contextRollTokens: number | null;
+			changeOnlyPolicy?: boolean;
 		},
 	): boolean {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ? WHERE monitor_id = ?",
+					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, change_only_policy = ? WHERE monitor_id = ?",
 				)
 				.run(
 					tx,
@@ -329,6 +334,7 @@ export class MonitorsGroup {
 					row.serviceTier,
 					row.procedureFilesJson,
 					row.contextRollTokens,
+					row.changeOnlyPolicy ? 1 : 0,
 					row.id,
 				).changes > 0
 		);
@@ -1131,5 +1137,34 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			)
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 		return { events: events.length, slots };
+	}
+
+	/**
+	 * Get the last confirmed delivered revision for a fact.
+	 * Returns undefined if the fact has never been delivered.
+	 */
+	getDeliveredFactRevision(monitorId: string, originKey: string, factKey: string): string | undefined {
+		const row = this.#db
+			.prepare(
+				"SELECT revision FROM monitor_delivered_facts WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND confirmed_at IS NOT NULL",
+			)
+			.get(monitorId, originKey, factKey) as { revision: string } | null;
+		return row?.revision;
+	}
+
+	/**
+	 * Store or update a confirmed fact delivery (issue #930).
+	 * Used after delivery.confirm() to record the last delivered revision.
+	 */
+	setDeliveredFactRevision(tx: WriteTx, monitorId: string, originKey: string, factKey: string, revision: string): void {
+		const now = new Date().toISOString();
+		this.#db
+			.prepare(
+				`INSERT INTO monitor_delivered_facts (monitor_id, origin_key, fact_key, revision, confirmed_at, created_at)
+			 VALUES (?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(monitor_id, origin_key, fact_key)
+			 DO UPDATE SET revision = excluded.revision, confirmed_at = excluded.confirmed_at`,
+			)
+			.run(tx, monitorId, originKey, factKey, revision, now, now);
 	}
 }

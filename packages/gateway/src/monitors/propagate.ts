@@ -1784,11 +1784,27 @@ export class MonitorPropagator {
 					// Optional factKey and revision for change-only monitoring (issue #930)
 					if (monitor.changeOnlyPolicy) {
 						const fullEntry = entry as any;
-						if (typeof fullEntry.factKey !== "undefined" && typeof fullEntry.factKey !== "string") {
-							throw new Error("authoring response factKey must be a string when provided");
+						if (typeof fullEntry.factKey !== "undefined") {
+							if (typeof fullEntry.factKey !== "string") {
+								throw new Error("authoring response factKey must be a string when provided");
+							}
+							if (fullEntry.factKey.length === 0 || fullEntry.factKey.length > 1024) {
+								throw new Error("authoring response factKey must be 1-1024 characters");
+							}
+							if (!/^[\p{L}\p{N}\-._:/@+]+$/u.test(fullEntry.factKey)) {
+								throw new Error("authoring response factKey contains invalid characters");
+							}
 						}
-						if (typeof fullEntry.revision !== "undefined" && typeof fullEntry.revision !== "string") {
-							throw new Error("authoring response revision must be a string when provided");
+						if (typeof fullEntry.revision !== "undefined") {
+							if (typeof fullEntry.revision !== "string") {
+								throw new Error("authoring response revision must be a string when provided");
+							}
+							if (fullEntry.revision.length === 0 || fullEntry.revision.length > 512) {
+								throw new Error("authoring response revision must be 1-512 characters");
+							}
+							if (!/^[\p{L}\p{N}\-._@+]+$/u.test(fullEntry.revision)) {
+								throw new Error("authoring response revision contains invalid characters");
+							}
 						}
 					}
 					if (!claimedIds.has(entry.eventId)) {
@@ -1909,14 +1925,14 @@ export class MonitorPropagator {
 					for (const entry of nonSilentEntries) {
 						const fullEntry = authored.find((e) => e.eventId === entry.eventId) as any;
 						if (fullEntry?.factKey && fullEntry?.revision) {
-							const metaKey = `monitor_fact_delivery:${monitor.monitorId}:${audienceKey}:${fullEntry.factKey}`;
-							const storedMeta = this.#database.core.metaGet(metaKey);
-							if (storedMeta) {
-								const stored = JSON.parse(storedMeta) as { revision: string };
-								if (stored.revision === fullEntry.revision) {
-									// Duplicate revision - suppress delivery but record observation
-									changeOnlySuppressed.push({ eventId: entry.eventId, reason: "fact_suppressed" });
-								}
+							const lastDelivered = this.#database.monitors.getDeliveredFactRevision(
+								monitor.monitorId,
+								audienceKey,
+								fullEntry.factKey,
+							);
+							if (lastDelivered === fullEntry.revision) {
+								// Duplicate revision - suppress delivery but record observation
+								changeOnlySuppressed.push({ eventId: entry.eventId, reason: "fact_suppressed" });
 							}
 						}
 					}
@@ -1969,18 +1985,18 @@ export class MonitorPropagator {
 					// never asked to remember who to ping, and the recipient list never
 					// has to be recovered from the event type or the instruction prose.
 					const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
-					// Extract change-only metadata from first entry that has it (issue #930)
-					let changeOnlyMetadata: { factKey: string; revision: string; monitorId: string } | undefined;
+					// Extract change-only metadata from ALL entries in batch (issue #930)
+					// All facts in a batch should be tracked independently for atomic delivery
+					const changeOnlyMetadata: Array<{ factKey: string; revision: string; monitorId: string }> = [];
 					if (monitor.changeOnlyPolicy) {
 						for (const entry of validDeliveryEntries) {
 							const fullEntry = authored.find((e) => e.eventId === entry.eventId) as any;
 							if (fullEntry?.factKey && fullEntry?.revision) {
-								changeOnlyMetadata = {
+								changeOnlyMetadata.push({
 									factKey: fullEntry.factKey,
 									revision: fullEntry.revision,
 									monitorId: monitor.monitorId,
-								};
-								break;
+								});
 							}
 						}
 					}
@@ -1991,7 +2007,7 @@ export class MonitorPropagator {
 						text: mentions ? `${mentions} ${deliveryText}` : deliveryText,
 						final: true,
 						deliveryId,
-						...(changeOnlyMetadata && { changeOnlyMetadata }),
+						...(changeOnlyMetadata.length > 0 && { changeOnlyMetadata }),
 					};
 					const preparedAt = this.#now();
 					const admitted = this.#database.transaction((tx) => {

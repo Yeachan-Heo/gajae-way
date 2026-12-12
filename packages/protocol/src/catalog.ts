@@ -397,16 +397,16 @@ export interface ChatMessagePayload {
 		}[];
 	};
 	/**
-	 * When present, monitors with changeOnlyPolicy=true can track this delivery for
-	 * deduplication across separate monitor fires. Adapters must pass this to
-	 * delivery.confirm so the gateway can update its last-delivered revision state.
-	 * See issue #930.
+	 * When present, monitors with changeOnlyPolicy=true can track these deliveries for
+	 * deduplication across separate monitor fires. Each entry tracks a distinct fact.
+	 * Adapters must pass this to delivery.confirm so the gateway can update its
+	 * last-delivered revision state for each fact. See issue #930.
 	 */
-	readonly changeOnlyMetadata?: {
+	readonly changeOnlyMetadata?: readonly {
 		readonly factKey: string;
 		readonly revision: string;
 		readonly monitorId: string;
-	};
+	}[];
 }
 
 export interface DeliveryConfirmParams {

@@ -1531,12 +1531,14 @@ function confirmAndSettleMonitorDelivery(
 		if (delivery.payloadJson) {
 			try {
 				const payload = JSON.parse(delivery.payloadJson) as any;
-				if (payload.changeOnlyMetadata) {
-					const { factKey, revision, monitorId } = payload.changeOnlyMetadata;
-					const audienceKey = delivery.originKey;
-					const metaKey = `monitor_fact_delivery:${monitorId}:${audienceKey}:${factKey}`;
-					const now = new Date().toISOString();
-					store.core.metaSet(metaKey, JSON.stringify({ revision, deliveredAt: now }));
+				if (Array.isArray(payload.changeOnlyMetadata)) {
+					const originKey = delivery.originKey;
+					for (const metadata of payload.changeOnlyMetadata) {
+						const { factKey, revision, monitorId } = metadata;
+						if (typeof factKey === "string" && typeof revision === "string" && typeof monitorId === "string") {
+							store.monitors.setDeliveredFactRevision(tx, monitorId, originKey, factKey, revision);
+						}
+					}
 				}
 			} catch {
 				// Silently ignore JSON parse errors - malformed metadata shouldn't block confirmation

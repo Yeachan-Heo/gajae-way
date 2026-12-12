@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 43;
+export const LATEST_SCHEMA_VERSION = 44;
 
 export interface MigrationHost {
 	readonly database: {
@@ -958,9 +958,40 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				ALTER TABLE broker_operations_v43 RENAME TO broker_operations;
 				CREATE INDEX IF NOT EXISTS broker_operations_completed ON broker_operations(state, completed_at);
 			`);
+		host.database
+			.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+			.run(43, new Date().toISOString());
+	});
+	}
+	if (current < 44) {
+		host.withTransaction(() => {
+			// Issue #930: Add change-only publication policy setting and dedicated fact delivery tracking table
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("change_only_policy")) {
+				host.database.execute("ALTER TABLE monitors ADD COLUMN change_only_policy INTEGER NOT NULL DEFAULT 0");
+			}
+			// Dedicated table for tracking confirmed fact deliveries per (monitor_id, origin_key, fact_key)
+			host.database.execute(`
+				CREATE TABLE monitor_delivered_facts (
+					monitor_id TEXT NOT NULL,
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					confirmed_at TEXT,
+					created_at TEXT NOT NULL,
+					PRIMARY KEY(monitor_id, origin_key, fact_key),
+					FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id) ON DELETE CASCADE
+				);
+				CREATE INDEX monitor_delivered_facts_confirmed ON monitor_delivered_facts(monitor_id, confirmed_at);
+			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(43, new Date().toISOString());
+				.run(44, new Date().toISOString());
 		});
 	}
 }
