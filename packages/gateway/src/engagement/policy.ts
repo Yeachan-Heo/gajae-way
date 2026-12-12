@@ -235,13 +235,15 @@ export function decideEngagement(
 	 */
 	threadFollowUp = false,
 	mutedThread = false,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
 ): EngagementDecision {
 	// An adapter that already knows the room moved past this message records it
 	// and asks for nothing more. Checked before every other gate, loopback
 	// included, because it is a statement about the message, not the author.
 	if (engagement?.contextOnly === true) return { engaged: false, botAudienceAdmission: false };
 	if (origin.platform === "loopback") return { engaged: true, botAudienceAdmission: false };
-	if (origin.kind === "dm") return { engaged: dmEngaged(engagement, config), botAudienceAdmission: false };
+	if (origin.kind === "dm")
+		return { engaged: dmEngaged(engagement, config, connection, origin), botAudienceAdmission: false };
 	if (mutedThread && !threadMuteAddressed(engagement, origin, config))
 		return { engaged: false, botAudienceAdmission: false };
 	if (!engagement?.group) return { engaged: false, botAudienceAdmission: false };
@@ -250,15 +252,15 @@ export function decideEngagement(
 		policy,
 		authorIsBot: engagement.authorIsBot === true,
 		addressed: engagement.mentioned || (origin.kind === "thread" && threadFollowUp),
-		authorized: closedAuthorAuthorized(engagement.authorId, config),
+		authorized: closedAuthorAuthorized(engagement.authorId, config, connection, origin),
 	});
 }
 
 /**
  * The durable mute key of the visible thread a message belongs to, or undefined
- * when the message is not in a thread. A Slack reply under the persona's own
- * message keeps the channel session (adapter-slack `decideInbound`), so its
- * thread is named by `replyTo.messageId` (`channel:thread_ts`), which is exactly
+ * when the message is not in a thread. Older Slack adapters kept a reply under the
+ * persona's own message on the channel session, and rows recorded that way still
+ * name their thread by `replyTo.messageId` (`channel:thread_ts`), which is exactly
  * the conversation id a thread origin for that root carries.
  */
 export function threadMuteKey(
@@ -277,10 +279,11 @@ export function threadMuteKey(
  * A channel's open policy is not an explicit mention. An adapter that predates
  * `explicitMention` reports a mention only as `mentioned`, which is honoured
  * except in an `open` channel, where such an adapter sets `mentioned` on every
- * message and it says nothing about addressing. A Slack thread kept on the
- * channel session is rooted at the persona's own message, so every reply in it
- * carries `replyTo.fromSelf`: that is thread membership, not a reply, and only
- * a mention unmutes it.
+ * message and it says nothing about addressing. Slack's `replyTo` always names
+ * the thread root, so in a thread rooted at the persona's own message every reply
+ * carries `replyTo.fromSelf`: that is thread membership, not a reply, and only a
+ * mention unmutes it. The Slack adapter also sets `mentioned` on every such reply, so
+ * there the legacy fallback says nothing either and only `explicitMention` counts.
  */
 export function threadMuteAddressed(
 	engagement: EngagementContext | undefined,
@@ -291,10 +294,20 @@ export function threadMuteAddressed(
 	if (
 		engagement?.explicitMention === undefined &&
 		engagement?.mentioned === true &&
+		!slackBotRootThreadReply(engagement, origin) &&
 		resolveChannelPolicy(origin, config)?.engagement !== "open"
 	)
 		return true;
-	return origin.kind === "thread" && engagement?.replyTo?.fromSelf === true;
+	return origin.kind === "thread" && origin.platform !== "slack" && engagement?.replyTo?.fromSelf === true;
+}
+
+/**
+ * A Slack reply under the persona's own root, where `mentioned` is set by membership. It
+ * arrives on the thread origin, or on the channel origin from an older adapter (the form
+ * `threadMuteKey` still maps to its thread); `replyTo.fromSelf` marks both.
+ */
+function slackBotRootThreadReply(engagement: EngagementContext, origin: Pick<OriginRef, "platform">): boolean {
+	return origin.platform === "slack" && engagement.replyTo?.fromSelf === true;
 }
 
 /** The inbound-ledger surface the follow-up signal needs; narrowed so tests need no database. */
@@ -376,15 +389,48 @@ export function resolveChannelPolicy(
 	return undefined;
 }
 
-function closedAuthorAuthorized(authorId: string, config: GatewayConfig): boolean {
+function closedAuthorAuthorized(
+	authorId: string,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	origin?: Pick<OriginRef, "platform">,
+): boolean {
 	const allowlist = config.mentionAllowlist;
-	if (!allowlist || allowlist.length === 0) return ownerPeerId(config) === authorId;
+	if (!allowlist || allowlist.length === 0) return ownerIdMatches(authorId, config, connection, origin?.platform);
 	return allowlist.includes(authorId);
 }
 
-function ownerPeerId(config: GatewayConfig): string | undefined {
-	const owner = config.ownerTarget?.origin;
-	return owner && "peerId" in owner ? (owner as { peerId?: string }).peerId : undefined;
+/**
+ * The operator-configured owner. A DM `ownerTarget` names it by `peerId`, a non-DM one by
+ * `owner`; either is scoped to the target's platform. `null` means an ownerTarget is set
+ * without an owner, which authorises nobody (fail closed); `undefined` means no ownerTarget,
+ * so adapter-reported owners apply (#862, #901).
+ */
+export function configuredOwner(
+	config: GatewayConfig,
+): { readonly platform: string; readonly id: string } | null | undefined {
+	const target = config.ownerTarget;
+	if (target === undefined) return undefined;
+	const id = target.origin.kind === "dm" ? (target.origin as { peerId?: string }).peerId : target.owner;
+	return id === undefined ? null : { platform: target.origin.platform, id };
+}
+
+/**
+ * Whether `authorId` is the owner. An ownerTarget replaces adapter-reported owners
+ * entirely; without one, adapter owners count only on the platform that reported them.
+ * `platform` is the author's platform when known.
+ */
+export function ownerIdMatches(
+	authorId: string,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	platform?: string,
+): boolean {
+	const owner = configuredOwner(config);
+	if (owner === null) return false;
+	if (owner !== undefined) return authorId === owner.id && (platform === undefined || platform === owner.platform);
+	if (connection === undefined || platform !== connection.platformOwnerPlatform) return false;
+	return connection.platformOwnerIds?.includes(authorId) === true;
 }
 
 /**
@@ -392,13 +438,17 @@ function ownerPeerId(config: GatewayConfig): string | undefined {
  * and an absent or empty allowlist narrows to the owner rather than widening to
  * everyone. Unauthorised DMs are still recorded as unread context by the caller.
  */
-function dmEngaged(engagement: EngagementContext | undefined, config: GatewayConfig): boolean {
+function dmEngaged(
+	engagement: EngagementContext | undefined,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	origin?: Pick<OriginRef, "platform">,
+): boolean {
 	const policy = config.dmPolicy ?? "allowlist";
 	if (policy === "open") return true;
 	const authorId = engagement?.authorId;
 	if (authorId === undefined) return false;
-	const ownerId = ownerPeerId(config);
-	if (ownerId !== undefined && authorId === ownerId) return true;
+	if (ownerIdMatches(authorId, config, connection, origin?.platform)) return true;
 	if (policy === "owner-only") return false;
 	const allowlist = config.mentionAllowlist;
 	if (!allowlist || allowlist.length === 0) return false;
