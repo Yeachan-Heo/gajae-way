@@ -1788,8 +1788,10 @@ test("schema 43 migrates existing journal rows and admits the idle-fenced close 
 		DROP TABLE broker_operations;
 		ALTER TABLE broker_operations_v42 RENAME TO broker_operations;
 		CREATE INDEX broker_operations_completed ON broker_operations(state, completed_at);
-		DELETE FROM schema_migrations WHERE version = 43;
+		DROP TABLE requester_answers;
+		DELETE FROM schema_migrations WHERE version > 42;
 	`);
+	expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 42 });
 	expect(() =>
 		legacy
 			.query(
