@@ -77,6 +77,34 @@ Cron slots use the trigger's configured IANA timezone and are claimed exactly on
 
 For webhook monitors, the registry replaces the supplied route with a generated route token. The runtime receives it at `/hook/<token>`. Watcher roots must fall under configured `watcherRoots`; script commands must be inside configured `scriptRoot` and are checked by ActionGuard.
 
+## Callback events from button presses
+
+For Telegram inline buttons in an open adapter chat, declare `"callback"` and bind `channelTarget` to the exact origin and `callbackMessageId` (`chatId:messageId`). For a forum topic, use the topic origin and the parent chat ID in the message ID. This target also routes authored output. Only the Telegram owner may trigger the monitor; open chat engagement does not authorize other members.
+
+```json
+{
+  "name": "button-watcher",
+  "trigger": { "kind": "webhook", "route": "button-watcher" },
+  "eventTypes": ["webhook", "callback"],
+  "channelTarget": {
+    "origin": { "platform": "telegram", "kind": "channel", "conversationId": "-100123" },
+    "callbackMessageId": "-100123:555"
+  },
+  "instruction": "Monitor inbound button presses and log approvals."
+}
+```
+
+These buttons need not represent pending coordinator questions, so they use `engagement.callback`, not `engagement.panel_response`. An authorized press without a matching enabled subscription is context only. Multiple matches are rejected; admission failures return an error for retry. Each callback event carries:
+
+- `data` — the button's data payload (platform-specific string, usually a verb or action identifier)
+- `messageId` — the platform message id where the button was clicked
+- `origin` — the platform-specific chat/channel/topic origin where the press occurred
+- `author` — `authorId` and optional `authorName`
+
+The monitor instruction receives this event in the same manner as cron, webhook, watcher, and script triggers: as an event-type session with `{eventId, eventType, ...}` metadata. Callback events use the full propagation path (admitted, batched, authored, delivered), so your instruction can filter, validate, and respond to button presses. For example, an approval workflow might check the data against a whitelist of valid operations before recording the approval.
+
+Callback events do NOT start a chat turn: they are engagement metadata only, similar to reactions. If you want a button press to wake the persona or reply to a user, your monitor can emit an internal report or enqueue work in the same conversation.
+
 ## Event sessions and propagation
 
 Event types are declared at monitor creation; they are never inferred. Every session is owned by one monitor: a declared type uses that monitor's session for the type (`monitor/eventtype/<event type>/parent=<monitor id>`), and an undeclared type is routed to that monitor's catch-all session (`monitor/eventtype/catch-all/parent=<monitor id>`), so it cannot mix with a declared workflow. Two monitors that declare the same event type never share a session, its history, its instruction, or its failure domain: a poisoned session fails only the monitor that owns it. Rows keyed by the old event-type-only origin (`monitor/eventtype/<event type>`) are no longer bound after the upgrade. Their history is left unused, not re-keyed, because it already mixes monitors.
