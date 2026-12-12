@@ -794,25 +794,31 @@ function parseSlackConfig(value: unknown): SlackGatewayPolicy {
 	if (typeof value !== "object" || value === null || Array.isArray(value))
 		throw new ConfigError("config_invalid", "slack must be an object");
 	const config = value as Record<string, unknown>;
+	if (Object.keys(config).some((key) => key !== "guestPolicy"))
+		throw new ConfigError("config_invalid", "slack contains an unknown field");
 	const guestPolicy = config.guestPolicy;
-	if (guestPolicy !== undefined) {
-		if (typeof guestPolicy !== "object" || guestPolicy === null || Array.isArray(guestPolicy))
-			throw new ConfigError("config_invalid", "slack.guestPolicy must be an object");
-		const policy = guestPolicy as Record<string, unknown>;
-		if (policy.dm !== undefined && policy.dm !== "drop" && policy.dm !== "allow")
-			throw new ConfigError("config_invalid", "slack.guestPolicy.dm must be 'drop' or 'allow'");
-		if (policy.channel !== undefined && !["drop", "allow"].includes(policy.channel as string))
-			throw new ConfigError("config_invalid", "slack.guestPolicy.channel must be 'drop' or 'allow'");
-		if (policy.denyUsers !== undefined) {
-			parseStringArray(policy.denyUsers, "slack.guestPolicy.denyUsers");
-		}
-		if (policy.allowUsers !== undefined) {
-			parseStringArray(policy.allowUsers, "slack.guestPolicy.allowUsers");
-		}
-		if (policy.failClosed !== undefined && typeof policy.failClosed !== "boolean")
-			throw new ConfigError("config_invalid", "slack.guestPolicy.failClosed must be a boolean");
-	}
-	return config as SlackGatewayPolicy;
+	if (guestPolicy === undefined) return {};
+	if (typeof guestPolicy !== "object" || guestPolicy === null || Array.isArray(guestPolicy))
+		throw new ConfigError("config_invalid", "slack.guestPolicy must be an object");
+	const known = ["dm", "channel", "denyUsers", "allowUsers", "failClosed"];
+	if (Object.keys(guestPolicy).some((key) => !known.includes(key)))
+		throw new ConfigError("config_invalid", "slack.guestPolicy contains an unknown field");
+	const { dm, channel, denyUsers, allowUsers, failClosed } = guestPolicy as Record<string, unknown>;
+	if (dm !== undefined && dm !== "drop" && dm !== "allow")
+		throw new ConfigError("config_invalid", "slack.guestPolicy.dm must be 'drop' or 'allow'");
+	if (channel !== undefined && channel !== "drop" && channel !== "allow")
+		throw new ConfigError("config_invalid", "slack.guestPolicy.channel must be 'drop' or 'allow'");
+	if (failClosed !== undefined && typeof failClosed !== "boolean")
+		throw new ConfigError("config_invalid", "slack.guestPolicy.failClosed must be a boolean");
+	return {
+		guestPolicy: {
+			...(dm === undefined ? {} : { dm }),
+			...(channel === undefined ? {} : { channel }),
+			...(denyUsers === undefined ? {} : { denyUsers: parseStringArray(denyUsers, "slack.guestPolicy.denyUsers") }),
+			...(allowUsers === undefined ? {} : { allowUsers: parseStringArray(allowUsers, "slack.guestPolicy.allowUsers") }),
+			...(failClosed === undefined ? {} : { failClosed }),
+		},
+	};
 }
 
 function parseGjcConfig(value: unknown): { readonly agentDir?: string } | undefined {
