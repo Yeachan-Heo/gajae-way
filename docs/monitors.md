@@ -79,23 +79,27 @@ For webhook monitors, the registry replaces the supplied route with a generated 
 
 ## Callback events from button presses
 
-Monitors can subscribe to inbound button presses (Telegram inline buttons, Discord components, Slack block actions, and similar) by including `"callback"` in their `eventTypes`. When a user presses a button on a message sent through the gateway, the adapter delivers the press metadata as an `engagement.callback` frame, and the gateway automatically emits a monitor event to any monitor that declares `"callback"` in its eventTypes:
+For Telegram inline buttons in an open adapter chat, declare `"callback"` and bind `channelTarget` to the exact origin and `callbackMessageId` (`chatId:messageId`). For a forum topic, use the topic origin and the parent chat ID in the message ID. This target also routes authored output. Only the Telegram owner may trigger the monitor; open chat engagement does not authorize other members.
 
 ```json
 {
   "name": "button-watcher",
-  "trigger": { "kind": "cron", "schedule": "0 * * * *" },
-  "eventTypes": ["callback"],
+  "trigger": { "kind": "webhook", "route": "button-watcher" },
+  "eventTypes": ["webhook", "callback"],
+  "channelTarget": {
+    "origin": { "platform": "telegram", "kind": "channel", "conversationId": "-100123" },
+    "callbackMessageId": "-100123:555"
+  },
   "instruction": "Monitor inbound button presses and log approvals."
 }
 ```
 
-Each callback event carries:
+These buttons need not represent pending coordinator questions, so they use `engagement.callback`, not `engagement.panel_response`. An authorized press without a matching enabled subscription is context only. Multiple matches are rejected; admission failures return an error for retry. Each callback event carries:
 
 - `data` — the button's data payload (platform-specific string, usually a verb or action identifier)
 - `messageId` — the platform message id where the button was clicked
 - `origin` — the platform-specific chat/channel/topic origin where the press occurred
-- `author` — the user who pressed the button (id, optional name, group/dm context)
+- `author` — `authorId` and optional `authorName`
 
 The monitor instruction receives this event in the same manner as cron, webhook, watcher, and script triggers: as an event-type session with `{eventId, eventType, ...}` metadata. Callback events use the full propagation path (admitted, batched, authored, delivered), so your instruction can filter, validate, and respond to button presses. For example, an approval workflow might check the data against a whitelist of valid operations before recording the approval.
 

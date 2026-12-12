@@ -289,6 +289,15 @@ export function validateSpec(spec: MonitorSpec): void {
 	if (spec.channelTarget) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);
+		const { origin, callbackMessageId } = spec.channelTarget;
+		if (
+			callbackMessageId !== undefined &&
+			(origin.platform !== "telegram" ||
+				typeof callbackMessageId !== "string" ||
+				!/^-?\d+:[1-9]\d*$/.test(callbackMessageId) ||
+				callbackMessageId.split(":")[0] !== (origin.parentId ?? origin.conversationId))
+		)
+			throw new Error("callbackMessageId must be a Telegram chatId:messageId in the target chat");
 	}
 	if (spec.reportTo !== undefined && spec.reportTo !== null) {
 		validateOriginRef(spec.reportTo);

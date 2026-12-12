@@ -105,7 +105,7 @@ test("handleUpdate reports a callback_query as engagement and answers it immedia
 	}
 });
 
-test("answerCallbackQuery is sent even when the gateway request fails", async () => {
+test.each(["invalid_params", "unauthorized"] as const)("answerCallbackQuery consumes %s", async (code) => {
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
@@ -122,7 +122,7 @@ test("answerCallbackQuery is sent even when the gateway request fails", async ()
 		};
 		const failingGateway: GatewayClientLike = {
 			request: async () => {
-				throw new ProtocolError("invalid_params", "gateway rejected the engagement");
+				throw new ProtocolError(code, "gateway rejected the engagement");
 			},
 			onChatMessage: () => () => {},
 		};

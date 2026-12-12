@@ -2585,33 +2585,40 @@ async function handleRequest(
 			const targetMessageId = params.targetMessageId.trim();
 			const authorId = params.engagement.authorId;
 			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			if (!ownerIdMatches(authorId, runtime.config, connection, origin.platform))
+				throw new ProtocolError("unauthorized", "callback requires the platform owner");
+
+			// Telegram buttons need not belong to a pending coordinator panel.
+			// Only an explicit, unique binding grants admission to a monitor.
+			const key = originKey(origin);
+			const matches = runtime.registry
+				.list()
+				.filter(
+					(m) =>
+						m.enabled &&
+						m.eventTypes.includes("callback") &&
+						m.channelTarget?.callbackMessageId === targetMessageId &&
+						originKey(m.channelTarget.origin) === key,
+				);
+			if (matches.length > 1) throw new ProtocolError("invalid_params", "ambiguous callback message binding");
+			if (matches[0]) {
+				// Let admission errors reach the adapter before recording retryable context.
+				runtime.monitors.submit(matches[0].monitorId, "callback", {
+					data,
+					messageId: targetMessageId,
+					origin,
+					author: { authorId, ...(actor ? { authorName: actor } : {}) },
+				});
+			}
 			options.database.transaction((tx) =>
 				options.database.inbox.contextRecord(tx, {
 					messageId: `callback/${targetMessageId}/${authorId}/${new Date().toISOString()}/${crypto.randomUUID().slice(0, 8)}`,
-					originKey: originKey(origin),
+					originKey: key,
 					authorId,
 					...(actor ? { authorName: actor } : {}),
 					body: `[callback] pressed button on message ${targetMessageId}: ${data}`,
 				}),
 			);
-
-			// Emit monitor events for monitors that subscribe to callbacks.
-			// Monitors can filter by data prefix in their instruction.
-			const callbackEventPayload = {
-				data,
-				messageId: targetMessageId,
-				origin,
-				author: { authorId, ...(actor ? { authorName: actor } : {}) },
-			};
-			for (const monitor of runtime.registry.list().filter((m) => m.enabled && m.eventTypes.includes("callback"))) {
-				try {
-					runtime.monitors.submit(monitor.monitorId, "callback", callbackEventPayload);
-				} catch (error) {
-					console.error(
-						`Failed to emit callback event to monitor ${monitor.monitorId}: ${error instanceof Error ? error.message : String(error)}`,
-					);
-				}
-			}
 
 			connection.write({
 				v: PROFILE_VERSION,

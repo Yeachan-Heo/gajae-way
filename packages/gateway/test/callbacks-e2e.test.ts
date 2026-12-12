@@ -6,7 +6,7 @@
  * 2. Delivered to subscribed monitors with proper filtering
  * 3. Never start a chat turn
  */
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -17,6 +17,7 @@ import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromScript } from "./session-port.fake";
 
 const ORIGIN = { platform: "telegram", kind: "dm", conversationId: "123", peerId: "456" } as const;
+const target = { origin: ORIGIN, callbackMessageId: "123:999" };
 
 let directory = "";
 let server: GatewayServer | undefined;
@@ -97,7 +98,7 @@ async function gateway(): Promise<{ client: Client; database: Store }> {
 		channels: {
 			"123": { engagement: "open" },
 		},
-		mentionAllowlist: ["456"],
+		ownerTarget: { origin: ORIGIN },
 		dmPolicy: "open",
 	};
 	const database = await Store.open(config.dbPath);
@@ -149,6 +150,7 @@ test("engagement.callback emits monitor events for monitors that subscribe to ca
 	const registry = new MonitorRegistry(database);
 	const monitor = registry.add({
 		name: "test-callback-monitor",
+		channelTarget: target,
 		trigger: { kind: "webhook", route: "test-route" }, // Webhook trigger for testing
 		eventTypes: ["callback"], // This monitor is interested in callback events
 		instruction: "Handle callback events",
@@ -189,6 +191,7 @@ test("engagement.callback does not emit events to monitors that don't subscribe 
 	const registry = new MonitorRegistry(database);
 	const monitor = registry.add({
 		name: "test-non-callback-monitor",
+		channelTarget: target,
 		trigger: { kind: "webhook", route: "test-route" },
 		eventTypes: ["deploy"], // Different event type
 		instruction: "Handle deploys",
@@ -219,19 +222,21 @@ test("engagement.callback does not emit events to monitors that don't subscribe 
 	expect(callbackEvents).toHaveLength(0);
 });
 
-test("engagement.callback with multiple monitors", async () => {
+test("engagement.callback isolates same-chat monitors by message", async () => {
 	const { client, database } = await gateway();
 
 	// Create multiple monitors with different subscriptions
 	const registry = new MonitorRegistry(database);
 	const monitor1 = registry.add({
 		name: "callback-monitor-1",
+		channelTarget: target,
 		trigger: { kind: "webhook", route: "route-1" },
 		eventTypes: ["callback"],
 		instruction: "Handle callbacks",
 	});
 	const monitor2 = registry.add({
 		name: "callback-monitor-2",
+		channelTarget: { ...target, callbackMessageId: "123:998" },
 		trigger: { kind: "webhook", route: "route-2" },
 		eventTypes: ["callback"],
 		instruction: "Also handles callbacks",
@@ -261,13 +266,13 @@ test("engagement.callback with multiple monitors", async () => {
 	const events = monitorEvents(client.frames);
 	const callbackEvents = events.filter((e) => e.payload.eventType === "callback");
 
-	// Should have events for monitor1 and monitor2, but not monitor3
+	// Only monitor1 owns the message.
 	const monitor1Events = callbackEvents.filter((e) => e.payload.monitorId === monitor1.monitorId);
 	const monitor2Events = callbackEvents.filter((e) => e.payload.monitorId === monitor2.monitorId);
 	const monitor3Events = callbackEvents.filter((e) => e.payload.monitorId === monitor3.monitorId);
 
 	expect(monitor1Events.length).toBeGreaterThan(0);
-	expect(monitor2Events.length).toBeGreaterThan(0);
+	expect(monitor2Events).toHaveLength(0);
 	expect(monitor3Events).toHaveLength(0);
 });
 
@@ -277,6 +282,7 @@ test("callback event payload includes data, messageId, origin, and author", asyn
 	const registry = new MonitorRegistry(database);
 	const monitor = registry.add({
 		name: "callback-monitor",
+		channelTarget: target,
 		trigger: { kind: "webhook", route: "test-route" },
 		eventTypes: ["callback"],
 		instruction: "Handle callbacks",
@@ -303,7 +309,86 @@ test("callback event payload includes data, messageId, origin, and author", asyn
 	);
 
 	expect(callbackEvent).toBeDefined();
-	// The event details are stored in the database, so we're checking the event record is created
-	expect(callbackEvent.payload.eventId).toBeDefined();
+	const row = database.monitors.eventGet(callbackEvent.payload.eventId);
+	if (!row) throw new Error("missing persisted callback");
+	expect(JSON.parse(row.payload_json)).toEqual({
+		origin: ORIGIN,
+		messageId: "123:999",
+		data: "approve:light",
+		author: { authorId: "456", authorName: "alice" },
+	});
 	expect(callbackEvent.payload.eventType).toBe("callback");
+});
+
+async function press(client: Client, authorId = "456") {
+	await client.send({
+		v: "0.1",
+		type: "request",
+		id: "press",
+		verb: "engagement.callback",
+		params: { origin: ORIGIN, targetMessageId: "123:999", data: "approve", engagement: { authorId } },
+	});
+	for (let i = 0; i < 200; i++) {
+		const reply = client.frames.find((frame) => frame.id === "press");
+		if (reply) return reply;
+		await Bun.sleep(5);
+	}
+	throw new Error("missing callback reply");
+}
+
+const spec = {
+	name: "bound",
+	trigger: { kind: "webhook", route: "bound" } as const,
+	eventTypes: ["callback"],
+	channelTarget: target,
+};
+
+test("a different chat and an unbound subscription receive nothing", async () => {
+	const { client, database } = await gateway();
+	const registry = new MonitorRegistry(database);
+	registry.add({
+		...spec,
+		channelTarget: { origin: { ...ORIGIN, conversationId: "321" }, callbackMessageId: "321:999" },
+	});
+	registry.add({ ...spec, name: "unbound", trigger: { kind: "webhook", route: "other" }, channelTarget: null });
+	registry.add({
+		...spec,
+		name: "other-topic",
+		channelTarget: {
+			...target,
+			origin: { platform: "telegram", kind: "topic", parentId: "123", conversationId: "123.42" },
+		},
+	});
+	expect((await press(client)).result.recorded).toBe(true);
+	expect(monitorEvents(client.frames)).toHaveLength(0);
+});
+
+test("ambiguous ownership never fans out", async () => {
+	const { client, database } = await gateway();
+	const registry = new MonitorRegistry(database);
+	registry.add(spec);
+	registry.add({ ...spec, name: "duplicate", trigger: { kind: "webhook", route: "other" } });
+	expect((await press(client)).error?.code).toBe("invalid_params");
+	expect(monitorEvents(client.frames)).toHaveLength(0);
+});
+
+test("open engagement does not authorize another presser", async () => {
+	const { client, database } = await gateway();
+	new MonitorRegistry(database).add(spec);
+	expect((await press(client, "789")).error?.code).toBe("unauthorized");
+	expect(monitorEvents(client.frames)).toHaveLength(0);
+});
+
+test("admission failure reaches the adapter instead of recorded success", async () => {
+	const { client, database } = await gateway();
+	new MonitorRegistry(database).add(spec);
+	const failure = spyOn(database.monitors, "eventCreate").mockImplementation(() => {
+		throw new Error("admission failed");
+	});
+	try {
+		expect((await press(client)).error?.code).toBe("verb_failed");
+		expect(monitorEvents(client.frames)).toHaveLength(0);
+	} finally {
+		failure.mockRestore();
+	}
 });

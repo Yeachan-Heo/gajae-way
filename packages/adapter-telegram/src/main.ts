@@ -855,7 +855,8 @@ export class TelegramAdapter {
 				try {
 					await gateway.request("engagement.callback", callback);
 				} catch (error) {
-					if (!(error instanceof ProtocolError) || error.code !== "invalid_params") throw error;
+					if (!(error instanceof ProtocolError) || (error.code !== "invalid_params" && error.code !== "unauthorized"))
+						throw error;
 					// Gateway rejected the callback, but we still answer it below
 				}
 			}

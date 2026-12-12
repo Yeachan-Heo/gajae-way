@@ -563,6 +563,8 @@ export type MonitorServiceTier =
  */
 export interface MonitorChannelTarget {
 	readonly origin: OriginRef;
+	/** Explicit inbound Telegram callback binding, in chatId:messageId form. */
+	readonly callbackMessageId?: string;
 	/**
 	 * Platform user ids pinged at the start of every delivered note, as `<@id>`.
 	 * Discord and Slack targets only.
