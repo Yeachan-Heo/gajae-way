@@ -1531,13 +1531,17 @@ export class WorkLaneManager {
 				let terminal = false;
 				try {
 					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
-					terminal = result.status.status === "terminal_ok" || result.status.status === "failed";
+					terminal =
+						result.operationRef === opRef &&
+						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
+						(result.status.status === "terminal_ok" || result.status.status === "failed") &&
+						result.status.receiptState === "present";
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
 				if (!terminal) {
 					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
-					if (!live || (live.live !== false && !live.disowned))
+					if (!live || live.live !== false || live.disowned)
 						throw new ProtocolError("invalid_params", "dispose execution end unproven");
 				}
 			}

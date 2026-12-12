@@ -70,6 +70,7 @@ const origin: OriginRef = { platform: "discord", kind: "channel", conversationId
 
 async function disposableFixture(broker = false) {
 	const f = await fixture();
+	f.port.liveness = async () => ({ live: false, disowned: false });
 	if (broker) initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
 	const opRef = `op-${crypto.randomUUID()}`;
 	const sessionId = crypto.randomUUID();
@@ -237,8 +238,34 @@ test("dispose rejects live uncertain operation and unknown liveness", async () =
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
 	f.port.liveness = async () => ({ live: undefined, disowned: false });
 	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+	f.port.liveness = async () => ({ live: undefined, disowned: true });
+	await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
 	expect(f.job("dispose").state).toBe("awaiting_operator");
 });
+
+for (const status of ["terminal_ok", "failed"] as const) {
+	test(`dispose requires a correlated present ${status} receipt on a live host`, async () => {
+		const f = await disposableFixture();
+		const { opRef } = f.params;
+		f.port.liveness = async () => ({ live: true, disowned: false });
+		const report = (operationRef: string, clientRef: string, receiptState: "missing" | "present") => ({
+			operationRef,
+			status: { status, clientRef, receiptState },
+			summaryCompleted: false,
+		});
+		for (const result of [
+			report(opRef, opRef, "missing"),
+			report("other", opRef, "present"),
+			report(opRef, "other", "present"),
+		]) {
+			f.port.status = async () => result;
+			await expect(f.manager.dispose(f.params)).rejects.toThrow("unproven");
+			expect(f.job("dispose").state).toBe("awaiting_operator");
+		}
+		f.port.status = async () => report(opRef, opRef, "present");
+		expect((await f.manager.dispose(f.params)).disposition.opRef).toBe(opRef);
+	});
+}
 
 test("dispose rejects quarantined ownership", async () => {
 	const f = await disposableFixture();
@@ -266,6 +293,7 @@ test("dispose rejects durable pending attempt dispatch", async () => {
 
 test("dispose fixture batch accounts for 401 decisions and leaves 16 retained lanes untouched", async () => {
 	const f = await fixture();
+	f.port.liveness = async () => ({ live: false, disowned: false });
 	const states = ["completed", "failed", "terminal_missing_receipt", "terminal_uncertain"] as const;
 	const records = Array.from({ length: 417 }, (_, i) => {
 		const name = `batch-${i}`;
