@@ -287,7 +287,7 @@ test("Slack complete settlements serialize one origin while unrelated origins co
 	expect(order.filter((entry) => entry.startsWith("C1:"))).toEqual(["C1:A", "C1:A", "C1:A", "C1:f", "C1:B"]);
 	expect(
 		client.requests.filter((request) => request.verb === "delivery.confirm").map((request) => request.params),
-	).toContainEqual({ deliveryId: "B" });
+	).toContainEqual({ deliveryId: "B", platformMessageId: "C1:2.000" });
 	off();
 });
 
@@ -409,7 +409,7 @@ test("Slack file, reaction and panel deliveries share the complete settlement qu
 		expect(client.requests.map((request) => request.params)).toEqual([
 			{ deliveryId: "file" },
 			{ deliveryId: "reaction" },
-			{ deliveryId: "panel" },
+			{ deliveryId: "panel", platformMessageId: "C1:2.000" },
 		]);
 	} finally {
 		release();
@@ -1235,7 +1235,9 @@ test("Slack delivery converts markdown, warns of duplicates, ignores voice and c
 		delivery({ text: "**bold** & [link](https://x)", duplicateWarning: true, voiceText: "spoken" }),
 	);
 	expect(api.posts).toEqual([["C1", "[recovered - may be a duplicate] *bold* &amp; <https://x|link>", undefined]]);
-	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: "C1:2.000" } },
+	]);
 });
 
 test("Slack delivery repairs leaked mentions through the directory before mrkdwn conversion", async () => {
@@ -1311,7 +1313,9 @@ test("Slack bare-ts reply targets thread in the origin channel; malformed target
 		const gateway = new Gateway();
 		await settleSlackDelivery(gateway, api, delivery(extra));
 		expect(api.posts).toEqual([[channel, "hello", ts]]);
-		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: `${channel}:2.000` } },
+		]);
 	}
 	// A target that is not a message id at all carries no routing intent: the
 	// answer lands at the top level of its own conversation instead of vanishing.
@@ -1320,7 +1324,9 @@ test("Slack bare-ts reply targets thread in the origin channel; malformed target
 		const gateway = new Gateway();
 		await settleSlackDelivery(gateway, api, delivery({ replyToMessageId }));
 		expect(api.posts).toEqual([["C1", "hello", undefined]]);
-		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: "C1:2.000" } },
+		]);
 		expect(replyThreadTs(delivery({ replyToMessageId }))).toBeUndefined();
 	}
 	// A thread origin ignores the reply target: the bare ts cannot move it.

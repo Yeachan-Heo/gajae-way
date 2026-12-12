@@ -417,7 +417,7 @@ test("the delivery subscription uploads a file delivery and never posts its fall
 			},
 		},
 		{
-			sendMessage: async (_chatId, text) => void sent.push(text),
+			sendMessage: async (_chatId, text) => ({ message_id: sent.push(text) }),
 			setMessageReaction: async () => {},
 			sendPhoto: bot.sendPhoto.bind(bot),
 			sendDocument: bot.sendDocument.bind(bot),

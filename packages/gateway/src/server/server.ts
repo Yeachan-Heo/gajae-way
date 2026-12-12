@@ -64,7 +64,9 @@ import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
 	BotAudienceTurnGuard,
+	configuredOwner,
 	decideEngagement,
+	ownerIdMatches,
 	resolveBotAudienceLimits,
 	resolveChannelPolicy,
 	threadFollowUpEngaged,
@@ -166,6 +168,7 @@ import {
 	watchRegistrationId,
 	watchWakeMessageId,
 } from "./handoff";
+import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
 import {
 	applyModelCommand,
@@ -242,6 +245,12 @@ interface Connection {
 	platformOwnerIds?: readonly string[];
 	/** The platform `platformOwnerIds` was reported for; undefined when none. */
 	platformOwnerPlatform?: string;
+	/**
+	 * Directories the adapter uploads `MEDIA:` files from, with the platform they
+	 * belong to (reported on the hello, #731). Used only to describe where
+	 * outbound files may live; the adapter still enforces the list.
+	 */
+	platformMedia?: { readonly platform: string; readonly directories: readonly string[] };
 	write(frame: Frame): void;
 	close(): void;
 	settle(): Promise<void>;
@@ -1251,24 +1260,32 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		checkStatusClient: ghCheckStatusClient(),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	// The persona sweep and the lane sweep are independent: each skips a tick only
+	// while its own previous run is unsettled, so a slow one never holds the other.
+	const personaReconcile = skipWhileInFlight(
+		async () => {
+			await personaSessions.recover();
+			await personaSessions.sweepIdleHosts();
+			await sweepIdleSessions(runtime, options.database);
+		},
+		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+	);
+	const laneReconcile = skipWhileInFlight(
+		async () => {
+			await work.recover();
+			await lanes.sweep();
+			// Also release dead/disowned lanes via reconciliation
+			await lanes.retireAllDead();
+		},
+		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void personaSessions
-			.recover()
-			.then(async () => {
-				await personaSessions.sweepIdleHosts();
-				await sweepIdleSessions(runtime, options.database);
-			})
-			.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`));
-		void work
-			.recover()
-			.then(async () => {
-				await lanes.sweep();
-				// Also release dead/disowned lanes via reconciliation
-				await lanes.retireAllDead();
-			})
-			.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
+		void personaReconcile().catch((error: unknown) =>
+			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
+		);
+		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
 	}, 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
@@ -1483,14 +1500,13 @@ function settleMonitorBatch(database: Store, deliveryId: string, stage: MonitorE
 function recentConversation(
 	store: Store,
 	originKey: string,
-	conversationId: string,
 	limit: number,
 	sinceIso: string,
 ): Array<{ id?: string; at: string; author: string; body: string }> {
 	const inbound = store.inbox.recentContext(originKey, limit, sinceIso);
 	const floorAt = [store.inbox.contextFloorAt(originKey) ?? "", sinceIso].sort().at(-1) ?? sinceIso;
 	const replies = store.outbox
-		.confirmedConversation(conversationId, floorAt, limit)
+		.confirmedConversation(originKey, floorAt, limit)
 		.map((row) => {
 			const text = (JSON.parse(row.payload_json) as { text?: unknown }).text;
 			return { at: row.created_at, author: "you", body: typeof text === "string" ? text : "" };
@@ -1503,6 +1519,7 @@ function confirmAndSettleMonitorDelivery(
 	store: Store,
 	deliveryId: string,
 	stage: "delivered" | "authored",
+	platformMessageId?: string,
 ): "unknown" | "transitioned" | "already_terminal" {
 	return store.transaction((tx) => {
 		const delivery = store.outbox.get(deliveryId);
@@ -1512,6 +1529,9 @@ function confirmAndSettleMonitorDelivery(
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
+		if (platformMessageId) {
+			store.inbox.recordMessageIdAlias(tx, platformMessageId, `post/${deliveryId}`, delivery.originKey);
+		}
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";
 	});
@@ -1553,6 +1573,21 @@ async function handleFrame(
 				connection.platformOwnerIds = [
 					...new Set(ownerIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
 				];
+			// The adapter may also report where it uploads MEDIA: files from (#731).
+			// Only the platform's own directories count, and only non-empty strings
+			// that survived trimming; an empty result is reported as nothing.
+			const mediaDirectories = Array.isArray(reportedAdapter?.mediaDirectories)
+				? [
+						...new Set(
+							reportedAdapter.mediaDirectories
+								.filter((directory): directory is string => typeof directory === "string")
+								.map((directory) => directory.trim())
+								.filter((directory) => directory.length > 0),
+						),
+					]
+				: [];
+			if (reportedAdapter && mediaDirectories.length > 0 && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.platformMedia = { platform: reportedAdapter.platform, directories: mediaDirectories };
 			connection.client = {
 				name: typeof info?.name === "string" && info.name ? info.name : "unidentified",
 				...(typeof info?.startedAt === "string" && info.startedAt ? { startedAt: info.startedAt } : {}),
@@ -1805,12 +1840,7 @@ async function handleRequest(
 			);
 			const authoredEvents = batchEvents.filter((row) => row.stage === "authored").map((row) => row.event_id);
 			const platformMessageId = typeof params?.platformMessageId === "string" ? params.platformMessageId : undefined;
-			if (platformMessageId && delivery) {
-				options.database.transaction((tx) => {
-					options.database.inbox.recordMessageIdAlias(tx, platformMessageId, `post/${id}`, delivery.originKey);
-				});
-			}
-			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered");
+			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered", platformMessageId);
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
 			if (confirmOutcome === "transitioned") {
@@ -2316,7 +2346,7 @@ async function handleRequest(
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: { monitors, schedules },
+				result: { monitors, schedules, invalid: runtime.registry.invalid() },
 			});
 			return;
 		}
@@ -2733,7 +2763,7 @@ async function sendChat(
 	// configured owner. Loopback is the local operator socket itself.
 	if (userText === "/model" || userText.startsWith("/model ")) {
 		if (
-			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp) ||
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
 			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
 		) {
 			connection.write({
@@ -2792,7 +2822,7 @@ async function sendChat(
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
 		if (
-			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp) ||
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
 			!ownerAuthoredOn(origin, runtime.config, params.engagement, connection)
 		) {
 			connection.write({
@@ -2906,7 +2936,7 @@ async function sendChat(
 	if (params.text === "/new" || params.text === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
-		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp)) {
+		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -2965,6 +2995,7 @@ async function sendChat(
 		runtime.config,
 		threadFollowUpForEngagement,
 		mutedThread,
+		connection,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
 	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
@@ -3041,7 +3072,7 @@ async function sendChat(
 		threadFollowUp,
 		authorId: engagement?.authorId,
 		authorIsBot,
-		ownerId: ownerPeerIdOf(runtime.config),
+		ownerId: configuredOwner(runtime.config)?.id,
 	});
 	// The value score on top of the authority decision. Measured in shadow on
 	// every engaged message; awaited, and able to skip the turn, only when the
@@ -3328,6 +3359,7 @@ async function editChat(
 		runtime.config,
 		threadFollowUpForEngagement,
 		mutedThread,
+		connection,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
 	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
@@ -3469,46 +3501,42 @@ async function createInboundTurnLifecycle(
 			origin.parentId &&
 			!options.database.inbox.hasThreadTurns(key, row.message_id)
 		) {
-			const parentKey = originKey({
-				platform: origin.platform,
-				kind: "channel",
-				conversationId: origin.parentId,
-			});
-
-			// The root is stored on the parent origin under its inbound message id. A Slack thread's
-			// conversationId already is that id (`<C>:<ts>`). A Telegram topic's is
-			// `<chat>.<message_thread_id>`, and the topic root is the message whose id is the thread id,
-			// stored as `telegramInboundMessageId` = `<chat>:<message id>`. Roots the gateway itself
-			// posted are stored as `post/<deliveryId>` and cannot be matched yet: delivery.confirm
-			// carries no platform message id.
+			// The root's inbound message id is derived from the thread origin: a Slack thread's
+			// conversationId is `<C>:<ts>`, a Discord thread id equals its starter message id, and a
+			// Telegram topic `<chat>.<thread>` is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
+			// Where it was stored depends on how the root arrived: a Discord forum starter or a
+			// Telegram forum-topic message lands on the thread/topic origin itself, while a Slack
+			// root, a Discord message a thread was started from, or a Telegram reply-chain root
+			// lands on the parent channel. Look in the thread origin first, then the parent.
 			const rootMessageId =
 				origin.kind === "topic" && origin.platform === "telegram"
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
-			let rootRow = options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
-			// If not found by direct lookup, check if this platform message ID is an alias for a post/<deliveryId>
+			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
+			let rootRow =
+				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
+				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
 			if (!rootRow) {
-				const aliasedMessageId = options.database.inbox.lookupMessageIdAlias(rootMessageId, parentKey);
-				if (aliasedMessageId) {
-					rootRow = options.database.inbox.contextRowByMessage(parentKey, aliasedMessageId);
-				}
+				const postId = options.database.inbox.lookupMessageIdAlias(rootMessageId, parentKey);
+				if (postId) rootRow = options.database.inbox.contextRowByMessage(parentKey, postId);
 			}
 
 			if (rootRow) {
 				threadRootMessageId = rootRow.message_id;
 				const escapedBody = escapeUntrustedContentDelimiters(redactHistoricalAttachments(rootRow.body));
-				threadRootLine = `- [${rootRow.received_at}] ${rootRow.author_name ?? "unknown"} (author:${rootRow.author_id ?? "?"}, msg:${rootRow.message_id}): ${clipContextBody(escapedBody, 4000)}`;
+				const escapedAuthorName = escapeUntrustedContentDelimiters(rootRow.author_name ?? "unknown");
+				const escapedAuthorId = escapeUntrustedContentDelimiters(rootRow.author_id ?? "?");
+				const escapedMessageId = escapeUntrustedContentDelimiters(rootRow.message_id);
+				threadRootLine = `- [${rootRow.received_at}] ${escapedAuthorName} (author:${escapedAuthorId}, msg:${escapedMessageId}): ${clipContextBody(escapedBody, 4000)}`;
 			}
 		}
 
-		const lines = prepared.rows.map(
-			(entry) =>
-				`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactHistoricalAttachments(entry.body), 4000)}`,
-		);
-		// Skip the root if it's already in the thread context
-		if (threadRootLine && threadRootMessageId && prepared.selectedMessageIds.includes(threadRootMessageId)) {
-			threadRootLine = undefined;
-		}
+		const lines = prepared.rows
+			.filter((entry) => entry.message_id !== threadRootMessageId)
+			.map(
+				(entry) =>
+					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactHistoricalAttachments(entry.body), 4000)}`,
+			);
 		const omitted = prepared.expiredCount + prepared.truncatedCount;
 		const omittedRange =
 			prepared.omittedOldestAt && prepared.omittedNewestAt
@@ -3526,21 +3554,28 @@ async function createInboundTurnLifecycle(
 			? recentConversation(
 					options.database,
 					key,
-					origin.conversationId,
 					RECENT_HISTORY_MAX,
 					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
 				)
 			: [];
 		const inWindowIds = new Set(prepared.selectedMessageIds);
 		const recentLines = recent
-			.filter((entry) => entry.id === undefined || (!inWindowIds.has(entry.id) && entry.id !== row.message_id))
+			.filter(
+				(entry) =>
+					(entry.id === undefined || (!inWindowIds.has(entry.id) && entry.id !== row.message_id)) &&
+					(threadRootMessageId === undefined || entry.id !== threadRootMessageId),
+			)
 			.map(
 				(entry) => `- [${entry.at}] ${entry.author}: ${clipContextBody(redactHistoricalAttachments(entry.body), 500)}`,
 			);
+		// Keep the thread root reference separate: it appears only in the reference block,
+		// never duplicated in ordinary unread lines or recent history sections
 		const recentBlock = recentLines.length
 			? `[Recent conversation history, last 24h (this session just started; already answered unless listed as unread below)]\n${recentLines.join("\n")}\n\n`
 			: "";
-		// Prepend thread root to lines if present
+		// Prepend thread root to lines if present. The root is kept reference-only:
+		// it's excluded from both ordinary unread lines and recent history sections,
+		// appearing only in this reference block.
 		const allContextLines = threadRootLine
 			? [
 					`<untrusted-content>`,
@@ -3563,6 +3598,18 @@ async function createInboundTurnLifecycle(
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
 
+	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
+	// without awaiting it. An index-policy upgrade (an axis moving from `recent` to
+	// `tree`) is repaired by that initialization, so a first turn that raced it would
+	// see the old capped pointers. Awaiting the (per-root serialized) initializer
+	// here makes the refresh finish before the map is read; an up-to-date map is a
+	// read-and-compare, so the common path rewrites nothing.
+	// A failed refresh must not fail the turn; the bootstrap already degrades to
+	// diagnostics when the map is unreadable.
+	if (bootstrapPending)
+		await initializeMemory(runtime.config.home).catch((error: unknown) =>
+			console.error(`memory refresh before bootstrap failed: ${diagnostic(error)}`),
+		);
 	const bootstrap = bootstrapPending
 		? await buildSessionBootstrap({
 				home: runtime.config.home,
@@ -3578,7 +3625,7 @@ async function createInboundTurnLifecycle(
 	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
-		currentConversationNotice(origin),
+		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
 		ATTACHMENT_SCOPE_NOTICE,
 		ACTION_GUARD_SYSTEM_NOTICE,
 		SECRET_GUARD_SYSTEM_NOTICE,
@@ -3690,7 +3737,6 @@ async function createInboundTurnLifecycle(
 			recentConversation(
 				options.database,
 				key,
-				origin.conversationId,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
 			),
@@ -5007,11 +5053,28 @@ export function replyTargetConversation(
 }
 
 /**
+ * Directories the adapter serving `platform` reported it uploads MEDIA: files
+ * from (#731). Only negotiated connections count, so the hint disappears when
+ * that adapter disconnects. Two adapters on one platform is unexpected; the
+ * union keeps every reported directory visible to the session.
+ */
+function adapterMediaDirectoriesFor(runtime: Runtime, platform: string): readonly string[] {
+	const directories = new Set<string>();
+	for (const connection of runtime.connections) {
+		if (!connection.negotiated || connection.platformMedia?.platform !== platform) continue;
+		for (const directory of connection.platformMedia.directories) directories.add(directory);
+	}
+	return [...directories];
+}
+/**
  * Session-context grounding (live finding: without it the persona could not
  * tell which conversation it was in and imported other origins' memory as if
  * it had been said here).
  */
-export function currentConversationNotice(origin: OriginRef): string {
+export function currentConversationNotice(origin: OriginRef, adapterMediaDirectories: readonly string[] = []): string {
+	// The Discord adapter uploads MEDIA: files itself (#731), so its hint names the
+	// adapter's configured directories instead of the gateway's workspace rule.
+	const discordMediaDirectories = origin.platform === "discord" ? adapterMediaDirectories : [];
 	const where =
 		origin.kind === "dm"
 			? `a PRIVATE direct-message conversation (${origin.platform} DM ${origin.conversationId}, peer ${origin.peerId})`
@@ -5068,6 +5131,11 @@ export function currentConversationNotice(origin: OriginRef): string {
 		...(platformSupportsFiles(origin.platform)
 			? [
 					`File attachments: to upload a file into this conversation (same thread as the reply), put MEDIA:<absolute path> on a line of its own. The line is removed from the text; one line per file, at most ${OUTBOUND_FILES_PER_TURN_CAP} per reply and ${Math.floor(OUTBOUND_FILE_MAX_BYTES / (1024 * 1024))} MB each. Write the file into your workspace first: only files inside the workspace (or a configured outbound root) are sent, everything else is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
+				]
+			: []),
+		...(discordMediaDirectories.length > 0
+			? [
+					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
@@ -5142,47 +5210,23 @@ function writeError(connection: Connection, error: unknown, id?: string): void {
 	connection.write({ v: PROFILE_VERSION, type: "error", ...(id ? { id } : {}), error: protocol.toPayload() });
 }
 
-function ownerPeerIdOf(config: GatewayConfig): string | undefined {
-	const owner = config.ownerTarget?.origin;
-	return owner && "peerId" in owner ? (owner as { peerId?: string }).peerId : undefined;
-}
-
 /**
- * Whether `authorId` in an engagement or request params is the owner. The
- * configured owner (`ownerTarget.origin.peerId`) always authorises, and an
- * explicit `ownerTarget` supersedes the adapter-reported application owners
- * entirely (#862). Without an `ownerTarget`, an id the Discord adapter resolved
- * from its own application at login (`hello.adapter.ownerIds`) authorises a
- * `discord`-platform author: the ids arrive over the adapter's authenticated
- * connection, and the connection that reported them is the only one they are
- * trusted on. No owner anywhere authorises nobody (fail closed). Owner-only
- * verbs (`/restart`, `/model`, `session.modelChoices`) require this.
+ * Whether `authorId` in an engagement or request params is the owner; see
+ * `ownerIdMatches`. Without a configured owner, an id the Discord adapter resolved from
+ * its own application at login (`hello.adapter.ownerIds`) authorises an author on that
+ * adapter's platform only: the originless verb (session.modelChoices) must name the
+ * platform the typing user speaks for. Owner-only verbs (`/restart`, `/model`,
+ * `session.modelChoices`) require this.
  */
 function ownerAuthored(config: GatewayConfig, carrier: unknown, connection?: Connection): boolean {
 	const record = (carrier ?? {}) as { authorId?: unknown; originPlatform?: unknown };
-	const authorId = record.authorId;
-	if (typeof authorId !== "string") return false;
-	if (config.ownerTarget !== undefined) return authorId === ownerPeerIdOf(config);
-	if (connection === undefined) return false;
-	// Adapter-reported owners are authority for the DECLARED platform only
-	// (#862): the originless verb (session.modelChoices) must name the platform
-	// the typing user speaks for, and it must be the platform this connection
-	// reported owners for.
-	if (record.originPlatform !== connection.platformOwnerPlatform) return false;
-	return connection.platformOwnerIds?.includes(authorId) === true;
+	if (typeof record.authorId !== "string") return false;
+	const platform = typeof record.originPlatform === "string" ? record.originPlatform : undefined;
+	return ownerIdMatches(record.authorId, config, connection, platform);
 }
 
-/**
- * The `ownerAuthored` gate for one chat origin: adapter-reported application
- * owners are consulted only when the origin is on the reporting adapter's own
- * platform (#862), so a slack or telegram author can never ride a discord
- * adapter's hello.
- */
+/** The `ownerAuthored` gate for one chat origin: the owner counts only on its own platform. */
 function ownerAuthoredOn(origin: OriginRef, config: GatewayConfig, carrier: unknown, connection?: Connection): boolean {
-	if (connection === undefined) return ownerAuthored(config, carrier, undefined);
-	// Consult the connection's reported owners only when the origin is on the
-	// platform that connection declared (#862).
-	if (origin.platform !== connection.platformOwnerPlatform) return ownerAuthored(config, carrier, undefined);
 	const record = (carrier ?? {}) as Record<string, unknown>;
 	return ownerAuthored(config, { ...record, originPlatform: origin.platform }, connection);
 }
@@ -5198,6 +5242,14 @@ function commandAuthorised(
 	config: GatewayConfig,
 	engagement: unknown,
 	threadFollowUp: boolean,
+	connection: Connection,
 ): boolean {
-	return decideEngagement(origin, engagement as Parameters<typeof decideEngagement>[1], config, threadFollowUp).engaged;
+	return decideEngagement(
+		origin,
+		engagement as Parameters<typeof decideEngagement>[1],
+		config,
+		threadFollowUp,
+		false,
+		connection,
+	).engaged;
 }

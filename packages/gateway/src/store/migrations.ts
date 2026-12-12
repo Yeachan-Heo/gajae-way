@@ -969,10 +969,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// record an alias so thread-root lookup can find posts by their platform IDs.
 		host.withTransaction(() => {
 			host.database.execute(
-				"CREATE TABLE IF NOT EXISTS message_id_aliases (platform_message_id TEXT PRIMARY KEY, alias_target TEXT NOT NULL, origin_key TEXT NOT NULL)",
-			);
-			host.database.execute(
-				"CREATE INDEX IF NOT EXISTS message_id_aliases_target ON message_id_aliases(alias_target, origin_key)",
+				"CREATE TABLE message_id_aliases (platform_message_id TEXT NOT NULL, alias_target TEXT NOT NULL, origin_key TEXT NOT NULL, PRIMARY KEY (origin_key, platform_message_id))",
 			);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")

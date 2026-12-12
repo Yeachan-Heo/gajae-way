@@ -934,24 +934,22 @@ async function sendFirstDiscordPart(
 	channel: DiscordTextChannelLike,
 	part: { content: string; files?: readonly unknown[] },
 	reference: string | undefined,
-): Promise<string> {
-	const plain = part.files ? { content: part.content, files: part.files } : { content: part.content };
-	if (!reference) {
-		const msg = await channel.send(plain);
-		return String((msg as { id: string }).id);
-	}
+): Promise<string | undefined> {
+	const plain = part.files ? part : part.content;
+	let msg: unknown;
 	try {
-		const msg = await channel.send({ ...part, reply: { messageReference: reference, failIfNotExists: false } });
-		return String((msg as { id: string }).id);
+		msg = await channel.send(
+			reference ? { ...part, reply: { messageReference: reference, failIfNotExists: false } } : plain,
+		);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-		if (code !== "50035") throw error;
+		if (!reference || code !== "50035") throw error;
 		console.log(
 			`discord reply_reference_rejected reference=${JSON.stringify(reference.slice(0, 80))}; resending without it`,
 		);
-		const msg = await channel.send(plain);
-		return String((msg as { id: string }).id);
+		msg = await channel.send(plain);
 	}
+	return msg && typeof msg === "object" && "id" in msg && typeof msg.id === "string" ? msg.id : undefined;
 }
 
 export async function settleDiscordDelivery(
@@ -1956,6 +1954,9 @@ export class ReconnectingGateway {
 				clientName: "adapter-discord",
 				requiredCapabilities: ["chat.images"],
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
+				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
+				// mediaDirectories, so report them on every hello to enable the hint.
+				...(this.config.mediaDirectories?.length ? { adapterMediaDirectories: this.config.mediaDirectories } : {}),
 				onRetry: (attempt: number, delayMs: number, error: unknown) =>
 					console.warn(
 						`gateway_socket_waiting client=adapter-discord path=${this.socketPath} attempt=${attempt} retry_in_ms=${delayMs} detail=${error instanceof Error ? error.message : String(error)}`,

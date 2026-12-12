@@ -101,7 +101,9 @@ test("persists a forum topic route across restart and sends replies to its topic
 			delivery(origin, "reply"),
 		);
 		expect(sent).toEqual([{ chatId: "-100123", text: "reply", thread: 99 }]);
-		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "-100123:1" } }]);
+		expect(requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "-100123:1" } },
+		]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -550,7 +552,7 @@ test("chunks formatted replies without splitting a tag, closing and reopening it
 	expect(chunks.join("").replace(/<\/?b>/g, "")).toBe("y".repeat(5_000));
 });
 
-test("sends Markdown replies as Telegram HTML, escaping the duplicate prefix and literal text", async () => {
+test("sends Markdown replies as Telegram HTML and confirms the unwrapped message ID", async () => {
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
@@ -559,7 +561,7 @@ test("sends Markdown replies as Telegram HTML, escaping the duplicate prefix and
 		const calls: Array<Record<string, unknown>> = [];
 		const bot = new TelegramBotApi("not-a-real-token", async (_url, init) => {
 			calls.push(JSON.parse(String(init?.body)));
-			return Response.json({ ok: true, result: { message_id: 1 } });
+			return Response.json({ ok: true, result: { message_id: 314 } });
 		});
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		await settleTelegramDelivery(mockGateway(requests), bot, state, {
@@ -573,13 +575,15 @@ test("sends Markdown replies as Telegram HTML, escaping the duplicate prefix and
 				parse_mode: "HTML",
 			},
 		]);
-		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } }]);
+		expect(requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:314" } },
+		]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
 });
 
-test("resends a chunk as plain text when Telegram cannot parse its entities", async () => {
+test("resends a chunk as plain text on entity rejection and confirms the unwrapped message ID", async () => {
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
@@ -594,7 +598,7 @@ test("resends a chunk as plain text when Telegram cannot parse its entities", as
 						{ ok: false, description: "Bad Request: can't parse entities: unexpected end tag" },
 						{ status: 400 },
 					)
-				: Response.json({ ok: true, result: { message_id: 2 } });
+				: Response.json({ ok: true, result: { message_id: 271 } });
 		});
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		await settleTelegramDelivery(mockGateway(requests), bot, state, delivery(origin, "**hi** & <tag>"));
@@ -602,7 +606,9 @@ test("resends a chunk as plain text when Telegram cannot parse its entities", as
 			{ chat_id: "22", text: "<b>hi</b> &amp; &lt;tag&gt;", parse_mode: "HTML" },
 			{ chat_id: "22", text: "hi & <tag>" },
 		]);
-		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:2" } }]);
+		expect(requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:271" } },
+		]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -632,7 +638,9 @@ test("multi-chunk entity fallback preserves order and forum topic without resend
 			{ chat_id: "-100123", message_thread_id: 99, text: telegramHtmlToPlainText(chunks[1] ?? "") },
 			{ chat_id: "-100123", message_thread_id: 99, text: chunks[2], parse_mode: "HTML" },
 		]);
-		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "-100123:1" } }]);
+		expect(requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "-100123:1" } },
+		]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -787,7 +795,9 @@ test("prefixes recovered delivery and settles via injected fake fetch", async ()
 		expect(calls.map((call) => String(call.body.text).length)).toEqual([4_096, 27]);
 		expect(calls[0]?.body.text).toBe(`[recovered - may be a duplicate] ${"x".repeat(4_090)}`.slice(0, 4_096));
 		expect(calls.every((call) => call.body.parse_mode === "HTML")).toBe(true);
-		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } }]);
+		expect(requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } },
+		]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -879,7 +889,7 @@ test("the delivery subscription routes a reaction to setMessageReaction and neve
 		subscribeTelegramDeliveries(
 			gateway,
 			{
-				sendMessage: async (_chatId, text) => void sent.push(text),
+				sendMessage: async (_chatId, text) => ({ message_id: sent.push(text) }),
 				setMessageReaction: async (chatId, messageId, emoji?: string) =>
 					void reacted.push({ chatId, messageId, emoji }),
 			},
@@ -987,7 +997,9 @@ test("a 429 with a short retry_after waits it out and resends only the refused c
 	);
 	expect(sleeps).toEqual([3_000]);
 	expect(sentTexts(calls)).toEqual([chunks[0], chunks[1], chunks[1], chunks[2]]);
-	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } }]);
+	expect(requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } },
+	]);
 });
 
 test("a retry_after beyond the settlement wait budget fails at once without waiting", async () => {
@@ -1209,4 +1221,43 @@ test("a reply that cannot be rendered fails definitively without sending", async
 	expect(requests).toHaveLength(1);
 	expect(requests[0]).toMatchObject({ verb: "delivery.fail", params: { deliveryId: "delivery-1", ambiguous: false } });
 	expect((requests[0]?.params as { reason: string }).reason).toStartWith("Telegram rendering failed: ");
+});
+
+test("a forum topic creation is recorded as context-only under the topic root id", async () => {
+	const home = await temporaryHome();
+	try {
+		const adapter = new TelegramAdapter(
+			await TelegramAdapterState.load(home),
+			"agent",
+			"900",
+			{ chats: { "-100123": { engagement: "open" } } },
+			noAttachments,
+		);
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const created: TelegramUpdate = {
+			update_id: 90,
+			message: {
+				message_id: 99,
+				chat: { id: -100123, type: "supergroup" },
+				from: { id: 42 },
+				message_thread_id: 99,
+				is_topic_message: true,
+				forum_topic_created: { name: "NodeCPUTooHigh b300-07" },
+			},
+		};
+		expect(await adapter.handleUpdate(mockGateway(requests), created)).toBe(true);
+		expect(requests).toEqual([
+			{
+				verb: "chat.send",
+				params: {
+					origin: { platform: "telegram", kind: "topic", conversationId: "-100123.99", parentId: "-100123" },
+					text: "Forum topic created: NodeCPUTooHigh b300-07",
+					engagement: { mentioned: false, group: true, authorId: "42", contextOnly: true },
+					messageId: "-100123:99",
+				},
+			},
+		]);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
 });

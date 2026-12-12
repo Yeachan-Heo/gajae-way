@@ -300,9 +300,9 @@ test("settleSlackDelivery folds a streaming turn into one message", async () => 
 	expect(api.posts).toEqual([["C1", "starting", undefined]]);
 	expect(api.updates.map((update) => update[2])).toEqual(["starting\n\nmiddle", "starting\n\nmiddle\n\ndone"]);
 	expect(gateway.requests).toEqual([
-		{ verb: "delivery.confirm", params: { deliveryId: "d1" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "d2" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "d3" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:1.001" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "d2", platformMessageId: "C1:1.001" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "d3", platformMessageId: "C1:1.001" } },
 	]);
 });
 
@@ -322,7 +322,9 @@ test("settleSlackDelivery posts normally when the tracker declines", async () =>
 	);
 	expect(api.posts).toEqual([["C1", "answer", undefined]]);
 	expect(api.updates).toEqual([]);
-	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: "C1:1.001" } },
+	]);
 });
 
 test("a live opening that posts one chunk before a definite refusal fails ambiguously", async () => {

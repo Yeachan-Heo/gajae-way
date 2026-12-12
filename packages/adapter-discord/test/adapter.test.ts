@@ -713,7 +713,11 @@ test("an unanswered confirm is left inflight for the labeled ACK-timeout replay,
 		console.error = original;
 	}
 	expect(requests.map((request) => request.verb)).toEqual(["delivery.confirm", "delivery.confirm", "delivery.confirm"]);
-	expect(errors).toEqual(["discord delivery_confirm_unconfirmed deliveryId=delivery-1: gateway connection closed"]);
+	// console.error is process-global for the ~600 ms retry window, so recovery loops
+	// still winding down from earlier tests can log into it; assert only this delivery's lines.
+	expect(errors.filter((line) => line.includes("delivery_confirm"))).toEqual([
+		"discord delivery_confirm_unconfirmed deliveryId=delivery-1: gateway connection closed",
+	]);
 });
 
 test("an empty reply posts nothing and settles", async () => {
@@ -1096,6 +1100,63 @@ test("a reply reference Discord rejects as Invalid Form Body resends the text on
 	]);
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
+
+for (const fallback of [false, true]) {
+	for (const caption of ["", "x".repeat(2_001)]) {
+		test(`preserves MEDIA files and returned message ID on ${fallback ? "fallback" : "plain"} sends with ${caption ? "chunked" : "empty"} content`, async () => {
+			const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-media-id-"));
+			try {
+				const filePath = join(home, "report.txt");
+				const bytes = Buffer.from("report contents");
+				await writeFile(filePath, bytes);
+				const requests: Array<{ verb: string; params: unknown }> = [];
+				const attempts: unknown[] = [];
+				let accepted = 0;
+				const discord: DiscordClientLike = {
+					channels: {
+						fetch: async () => ({
+							send: async (payload: unknown) => {
+								attempts.push(payload);
+								if (typeof payload === "object" && payload !== null && "reply" in payload)
+									throw Object.assign(new Error("Invalid Form Body"), { code: 50035 });
+								return { id: `accepted-${++accepted}` };
+							},
+						}),
+					},
+				};
+				await settleDiscordDelivery(
+					mockGateway(requests),
+					discord,
+					{
+						...delivery(`${caption}\nMEDIA:${filePath}`),
+						...(fallback ? { replyToMessageId: "invalid-reference" } : {}),
+					},
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					[home],
+				);
+				const upload = {
+					content: caption.slice(0, 2_000),
+					files: [expect.objectContaining({ name: "report.txt", attachment: bytes })],
+				};
+				expect(attempts).toEqual([
+					...(fallback
+						? [{ ...upload, reply: { messageReference: "invalid-reference", failIfNotExists: false } }]
+						: []),
+					upload,
+					...(caption ? ["x"] : []),
+				]);
+				expect(requests).toEqual([
+					{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "accepted-1" } },
+				]);
+			} finally {
+				await rm(home, { recursive: true, force: true });
+			}
+		});
+	}
+}
 
 test("a reply-threaded send failing for any other reason is not resent", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
