@@ -1063,8 +1063,9 @@ test("notification target is immutable across owner reload; no-target remains no
 	expect(f.db.work.workAttemptGet(second.opRef)?.decision).toBe("no_target");
 });
 
-test("proven original silence suppresses before prefix and UTF8 clipping, and survives restart", async () => {
+test("proven original silence suppresses chat before prefix and UTF8 clipping, and survives restart", async () => {
 	const f = await fixture();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "[SILENT]");
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
@@ -1073,8 +1074,9 @@ test("proven original silence suppresses before prefix and UTF8 clipping, and su
 		source: "turn.result",
 		fullness: "original",
 	});
-	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("suppressed");
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
 	await f.restart();
+	expect(f.db.inbox.messageExists(f.db.work.workAttemptGet(result.opRef)!.reportId)).toBe(true);
 	expect(f.notices).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
 	expect(utf8Prefix("HEAD" + "가".repeat(1000) + "TAIL")).toBe("HEAD" + "가".repeat(681));
@@ -1089,6 +1091,7 @@ for (const [label, text] of [
 ] as const) {
 	test(`proven original ${label} silence persists before clipping and suppresses start delivery`, async () => {
 		const f = await fixture();
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 		const result = await started(f, "a", origin);
 		f.port.complete(result.opRef, text);
 		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
@@ -1107,7 +1110,8 @@ for (const [label, text] of [
 		expect(runtime.output.knownSilence).toEqual(runtime.output.proof);
 		expect(runtime.output.excerpt).toBe(utf8Prefix(text));
 		if (label === "beyond excerpt") expect(runtime.output.excerpt).not.toContain("[SILENT]");
-		expect(runtime.decision).toBe("suppressed");
+		expect(runtime.decision).toBe("reported");
+		expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
 		expect(f.notices).toHaveLength(0);
 		expect(f.db.outbox.rows()).toHaveLength(0);
 		await f.restart();
@@ -4808,9 +4812,11 @@ test("persisted original silence survives a crash between output staging and set
 	f.port.fetchWorkerOutput = async () => {
 		throw new Error("original output no longer accessible");
 	};
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 	await f.restart();
 	await until(() => f.db.work.workAttemptOpen().length === 0);
-	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("suppressed");
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
+	expect(f.db.inbox.messageExists(f.db.work.workAttemptGet(result.opRef)!.reportId)).toBe(true);
 	expect(f.db.work.workAttemptGet(result.opRef)?.output.reads).toBe(1);
 	expect(f.notices).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
@@ -5111,6 +5117,30 @@ test("AC-K uncertain send acceptance re-prepends on the next send", async () => 
 	expect(f.port.sendAttempts.at(-1)?.systemPreamble).toContain(`persona conversation ${originKey(origin)}`);
 });
 
+test("#924 silent report stays open through refusal and retries without chat fallback", async () => {
+	let held = true;
+	let attempts = 0;
+	const f = await fixture({
+		personaHold: () => {
+			attempts++;
+			return held ? "broker_wedged" : undefined;
+		},
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => attempts >= 2);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("undecided");
+	expect(runtime.settledAt).toBeNull();
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	held = false;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.decision === "reported");
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("personaHold broker_wedged selects fallback inside the settlement transaction", async () => {
 	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "broker_wedged" });
 	const result = await started(f);
@@ -5300,6 +5330,39 @@ test("AC-K wake send in a new epoch carries its lane notice", async () => {
 	expect(f.port.sendAttempts[2]?.systemPreamble).toContain(
 		"Parent: persona conversation discord/channel/work-results.",
 	);
+});
+
+test("#924 a lane cannot take over a persona-owned attempt", async () => {
+	const f = await fixture({ allowNested: () => true });
+	const target = await started(f, "target", origin);
+	const caller = await started(f, "caller");
+	await expect(
+		f.manager.start({ name: "target", text: "restart", callerSessionId: caller.sessionId }),
+	).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open_different_origin", opRef: target.opRef },
+	});
+});
+
+test("#924 persona cannot take over a silent child and its report has no chat route", async () => {
+	const f = await fixture({ allowNested: () => true });
+	const parent = await started(f, "parent", origin);
+	const child = await f.manager.start({
+		name: "child",
+		text: "work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	await expect(f.manager.start({ name: "child", text: "restart" })).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open_different_origin", opRef: child.opRef },
+	});
+	f.port.complete(child.opRef, "[SILENT]");
+	await until(() => f.db.work.laneReportsByParent("parent")[0]?.state === "consumed");
+	expect(f.db.work.laneReportsByParent("parent")[0]).toMatchObject({
+		body: "[lane child] lane ended with no text",
+		root_json: null,
+	});
+	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
 test("idle lane parent wake completes without lock re-entry", async () => {
@@ -7144,6 +7207,7 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			const f = await fixture({ checkStatusClient: checks.client, notifyPersona: (key) => nudges.push(key) });
 			await laneRepo(f.directory, `fix/checks-${conclusion}-${mode}`, true);
 			if (mode !== "no-target") f.setOwnerTarget(origin);
+			if (mode === "silent") f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 			let run: ReturnType<typeof f.manager.run> | undefined;
 			if (mode === "run") run = f.manager.run({ name: "a", text: "work", cwd: f.directory }, {});
 			else await f.manager.start({ name: "a", text: "work", cwd: f.directory });
@@ -7153,8 +7217,13 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			if (run) await run;
 			await until(() => f.job().state === "awaiting_checks");
 			const runtime = f.db.work.workAttemptGet(opRef)!;
-			if (mode === "silent") expect(runtime.output.knownSilence).not.toBeNull();
-			else expect(runtime.parent).toBeNull();
+			if (mode === "silent") {
+				expect(runtime.output.knownSilence).not.toBeNull();
+				expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
+			} else expect(runtime.parent).toBeNull();
+			// Only the attempt itself may notify; checks must not generate a second report.
+			const expectedNudges = mode === "silent" ? [originKey(origin)] : [];
+			expect(nudges).toEqual(expectedNudges);
 			if (conclusion === "forced") {
 				f.port.setSessionState(sessionId, { live: false });
 				expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true });
@@ -7166,9 +7235,9 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			await f.restart();
 			expect(f.db.work.workAttemptGet(opRef)).toEqual(runtime);
 			expect(f.db.outbox.rows()).toHaveLength(0);
-			expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+			expect(f.db.inbox.pendingCount(originKey(origin))).toBe(expectedNudges.length);
 			expect(f.notices).toHaveLength(0);
-			expect(nudges).toHaveLength(0);
+			expect(nudges).toEqual(expectedNudges);
 		});
 	}
 }

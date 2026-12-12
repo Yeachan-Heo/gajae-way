@@ -36,14 +36,15 @@ async function settled(f: WorkFixture) {
 		"durable settlement",
 	);
 }
-function singleEffect(f: WorkFixture, opRef: string, sessionId: string) {
-	expect(f.calls("send")).toHaveLength(1);
-	expect(f.calls("send")[0]?.input).toMatchObject({ opRef, sessionId });
-	expect(f.calls("bind")).toHaveLength(1);
-	expect(f.calls("resume")).toHaveLength(0);
-	for (const call of [...f.calls("status"), ...f.calls("output")])
-		expect(call.input).toMatchObject({ opRef, sessionId });
-	for (const call of f.calls("attach")) expect(call.input.sessionId).toBe(sessionId);
+function singleEffect(f: WorkFixture, opRef: string, sessionId: string, personaSession?: string) {
+	const calls = (method: string) =>
+		f.calls(method).filter((call) => !personaSession || call.input.sessionId !== personaSession);
+	expect(calls("send")).toHaveLength(1);
+	expect(calls("send")[0]?.input).toMatchObject({ opRef, sessionId });
+	expect(calls("bind")).toHaveLength(1);
+	expect(calls("resume")).toHaveLength(0);
+	for (const call of [...calls("status"), ...calls("output")]) expect(call.input).toMatchObject({ opRef, sessionId });
+	for (const call of calls("attach")) expect(call.input.sessionId).toBe(sessionId);
 }
 async function notice(client: Awaited<ReturnType<WorkFixture["connect"]>>) {
 	return eventually(() => client.frames.find((frame) => frame.event === "chat.message"), Boolean, "start notification");
@@ -490,6 +491,7 @@ for (const [scenario, text] of [
 ] as const) {
 	test(`original final silence (${scenario}) survives proof commit crash and unavailable full output on restart`, async () => {
 		const f = await fixture("silence-after");
+		const personaSession = await f.seedPersonaSession();
 		const { client: original, receipt } = await start(f);
 		await f.control(receipt.opRef, { terminal: true, text });
 		await f.barrier("silence-after");
@@ -519,13 +521,16 @@ for (const [scenario, text] of [
 		await f.start();
 		const client = await f.connect();
 		const after = await settled(f);
-		expect(after.runtimes[0].decision).toBe("suppressed");
+		expect(after.runtimes[0].decision).toBe("reported");
+		expect(
+			after.inbound.filter((row) => row.source === "lane_report" && row.message_id === before.reportId),
+		).toHaveLength(1);
 		expect(after.runtimes[0].output.knownSilence).toEqual(before.output.knownSilence);
 		expect(after.runtimes[0].output.excerpt).toBe(before.output.excerpt);
 		expect(after.deliveries).toHaveLength(0);
 		await client.request("work.status", { name: "crash" });
 		expect(client.frames.filter((frame) => frame.event === "chat.message")).toHaveLength(0);
-		singleEffect(f, receipt.opRef, receipt.sessionId);
+		singleEffect(f, receipt.opRef, receipt.sessionId, personaSession);
 	}, 30_000);
 }
 
