@@ -54,6 +54,7 @@ class CountingReadPort extends ScriptedSessionPort {
 		const run = async () => {
 			this.reads.push(`${kind}:${sessionId}`);
 			this.inFlight++;
+
 			this.peak = Math.max(this.peak, this.inFlight);
 			try {
 				if (this.delayMs > 0 && (sweep || !this.sweepOnlyDelay)) await Bun.sleep(this.delayMs);
@@ -315,7 +316,7 @@ test("a busy origin is deferred: no read, no apply, its late closure is a no-op,
 		await gate.promise;
 		return await setModel(input);
 	};
-	const occupied = manager!.rebindModel(busy.key, "openai/gpt-test");
+	const occupied = manager!.runModelCommand(busy.key, (apply) => apply("openai/gpt-test", () => {}));
 	await eventually(() => blocked, "the model switch did not reach the port");
 	// The switch's own binding check is a user-path read; count only the sweep from here.
 	port.resetCounts();
@@ -497,7 +498,7 @@ test("a busy origin's generation fence still applies while its reconcile is defe
 		await gate.promise;
 		return await setModel(input);
 	};
-	const occupied = manager!.rebindModel(busy.key, "openai/gpt-test");
+	const occupied = manager!.runModelCommand(busy.key, (apply) => apply("openai/gpt-test", () => {}));
 	await eventually(() => blocked, "the model switch did not reach the port");
 	const fencing = manager!.onBrokerGeneration(1);
 	await eventually(

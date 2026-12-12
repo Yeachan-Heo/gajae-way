@@ -160,7 +160,7 @@ test("a sweep read that straddles a broker replacement is unknown, never evidenc
 			generation++;
 			return {
 				exitCode: 0,
-				stdout: JSON.stringify({ ok: true, result: { session: { live: false } } }),
+				stdout: JSON.stringify({ ok: true, result: { session: { sessionId: args[3], live: false } } }),
 				stderr: "",
 			};
 		}
@@ -327,7 +327,7 @@ test("BrokerSessionPort control methods leave the sweep scope; host termination 
 		expect(at, `${method} not found`).toBeGreaterThan(0);
 		const body = source.slice(at, source.indexOf("\n\t}\n", at));
 		expect(body, `${method} must leave sweep scope first`).toMatch(
-			new RegExp(`\\{\\n(\\t\\t//[^\\n]*\\n)*\\t\\tif \\(inSweep\\(\\)\\) return (await )?sweepControl\\(`),
+			/\{\n(\t\t\/\/[^\n]*\n)*\t\tif \(inSweep\(\)\) return (await )?sweepControl\(/,
 		);
 	}
 	const terminate = source.slice(source.search(/\n\tasync terminateHost\(/));
