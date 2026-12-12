@@ -1987,18 +1987,7 @@ export class MonitorPropagator {
 				const deliveryText = validDeliveryEntries.map((entry) => entry.note).join("\n");
 				if (deliveryText.length > 0) {
 					const origin = target.origin;
-					// Typed mentions (issue #180) are added here, in code: the author is
-					// never asked to remember who to ping, and the recipient list never
-					// has to be recovered from the event type or the instruction prose.
-					const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
-					const payload: ChatMessagePayload = {
-						turnId: batchId,
-						origin,
-						role: "assistant",
-						text: mentions ? `${mentions} ${deliveryText}` : deliveryText,
-						final: true,
-						deliveryId,
-					};
+					const payload = monitorDelivery(monitor, origin, batchId, deliveryId, deliveryText);
 					const preparedAt = this.#now();
 					const admitted = this.#database.transaction((tx) => {
 						for (const { event_id: eventId } of fenced) {
@@ -2950,6 +2939,7 @@ export class MonitorPropagator {
 		const monitor = this.#registry.get(eventRow.monitor_id);
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
 		const intentId = `monitor-event-intent:${eventId}`;
+		let recovered: ChatMessagePayload | undefined;
 		const result = this.#database.transaction((tx) => {
 			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, noDelivery);
 			if (updated) {
@@ -2980,7 +2970,7 @@ export class MonitorPropagator {
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (!storedOutput) return false;
 				const silentStored = isSilentOutput(storedOutput);
-				if (!this.#database.memory.get(intentId))
+				if (!this.#database.memory.coversEvent(eventId))
 					this.#database.memory.createIntent(tx, {
 						id: intentId,
 						kind: "monitor-event",
@@ -2992,29 +2982,48 @@ export class MonitorPropagator {
 							replyText: storedOutput,
 						}),
 					});
-				const stageBefore = this.#database.monitors.eventGet(eventId)?.stage;
+				const current = this.#database.monitors.eventGet(eventId);
+				if (!current) return false;
+				const regressed = ["admitted", "batched", "dispatched", "failed"].includes(current.stage);
+				if (!regressed && current.stage !== "authored") return false;
+				if (silentStored) {
+					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
+					return false;
+				}
+				if (regressed && reportable && monitor) this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
+				const target = monitor?.channelTarget ?? this.#ownerTarget;
+				let batchId = current.batch_id;
 				if (
-					reportable &&
 					monitor &&
-					!silentStored &&
-					(stageBefore === "failed" || stageBefore === "dispatched" || stageBefore === "batched")
-				)
-					this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
-
-				const stageAfterIntent = this.#database.monitors.eventGet(eventId)?.stage;
-				if (
-					stageAfterIntent === "admitted" ||
-					stageAfterIntent === "batched" ||
-					stageAfterIntent === "dispatched" ||
-					stageAfterIntent === "failed" ||
-					(stageAfterIntent === "authored" && silentStored)
-				)
-					this.#database.monitors.eventUpdate(tx, eventId, silentStored ? "authored_no_delivery" : "authored");
+					target &&
+					(!batchId || !this.#database.outbox.hasForTurn(batchId)) &&
+					this.#isReportableResult(monitor, eventRow, storedOutput)
+				) {
+					// Give each repaired event its own turn so an acknowledgement
+					// cannot settle siblings still missing their delivery.
+					batchId = crypto.randomUUID();
+					const deliveryId = crypto.randomUUID();
+					recovered = monitorDelivery(monitor, target.origin, batchId, deliveryId, storedOutput);
+					this.#database.outbox.enqueue(
+						tx,
+						{
+							deliveryId,
+							turnId: batchId,
+							originKey: originKey(target.origin),
+							payloadJson: JSON.stringify(recovered),
+						},
+						this.#now(),
+					);
+				}
+				if (regressed || recovered) this.#database.monitors.eventUpdate(tx, eventId, "authored", batchId);
 			}
 			return updated;
 		});
-		// Wake the closure queue for the intent (always, even if row update failed).
-		this.#memory.enqueueExistingId(intentId);
+		if (recovered?.deliveryId) {
+			this.#delivery.markInflight(recovered.deliveryId);
+			this.#deliver?.(recovered);
+		}
+		if (this.#database.memory.get(intentId)) this.#memory.enqueueExistingId(intentId);
 		// A refused row update re-enqueued its STORED answer above; wake its
 		// reportTo conversation so the recovered note is actually delivered.
 		if (
@@ -3481,6 +3490,17 @@ function sameAuthoringTurn(left: AuthoringTurnPointer, right: AuthoringTurnPoint
 		left.eventIds.length === right.eventIds.length &&
 		left.eventIds.every((eventId) => right.eventIds.includes(eventId))
 	);
+}
+
+function monitorDelivery(
+	monitor: MonitorRecord,
+	origin: OriginRef,
+	turnId: string,
+	deliveryId: string,
+	text: string,
+): ChatMessagePayload {
+	const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
 }
 
 function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): OriginRef {

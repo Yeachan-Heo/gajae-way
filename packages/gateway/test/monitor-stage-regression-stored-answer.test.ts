@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { type OriginRef, originKey } from "@gajae-gateway/protocol";
+import { type ChatMessagePayload, type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
@@ -10,6 +10,132 @@ import { Store } from "../src/store";
 import { sessionPortFromScript } from "./session-port.fake";
 
 const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "report-room" };
+
+for (const recipient of ["channel", "owner"] as const) {
+	for (const legacyIntent of [false, true]) {
+		test(`reconcile delivers a failed stored answer with missing outbox once to ${recipient} (${legacyIntent ? "legacy" : "missing"} memory intent)`, async () => {
+			const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-missing-outbox-"));
+			const database = await Store.open(join(directory, "gateway.db"));
+			let pipeline: MonitorPropagator | undefined;
+			try {
+				const storedAnswer = "Rollback finished: replica restored from snapshot 7.";
+				const owner: OriginRef = { platform: "discord", kind: "dm", conversationId: "owner-room", peerId: "owner" };
+				const expectedTarget = recipient === "channel" ? target : owner;
+				const registry = new MonitorRegistry(database);
+				const monitor = registry.add({
+					name: "missing-outbox-watch",
+					trigger: { kind: "cron", schedule: "*/5 * * * *" },
+					eventTypes: ["rollback.changed"],
+					burstPolicy: "serialize",
+					...(recipient === "channel" ? { channelTarget: { origin: target } } : {}),
+				});
+				const eventId = crypto.randomUUID();
+				const legacyId = crypto.randomUUID();
+				const leaseId = crypto.randomUUID();
+				const now = Date.now();
+				database.transaction((tx) => {
+					database.monitors.eventCreate(tx, {
+						eventId,
+						monitorId: monitor.monitorId,
+						eventType: "rollback.changed",
+						payloadJson: JSON.stringify({ run: 1 }),
+						firedAt: new Date(now).toISOString(),
+					});
+					database.monitors.eventUpdate(tx, eventId, "dispatched");
+					database.monitors.eventAcquireLease(tx, eventId, "failed-owner", leaseId, 60_000);
+					database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+					expect(
+						database.monitors.eventFencedFail(
+							tx,
+							eventId,
+							leaseId,
+							`batch-${crypto.randomUUID()}`,
+							"post_auth_failure",
+							"delivery handoff failed after authoring",
+							now,
+							false,
+						),
+					).toBe(true);
+					database.monitors.eventReleaseLease(tx, eventId, leaseId);
+					if (legacyIntent)
+						database.memory.createIntent(tx, {
+							id: legacyId,
+							kind: "monitor-event",
+							payloadJson: JSON.stringify({
+								kind: "monitor-event",
+								identity: `monitor-event:${eventId}`,
+								originRefJson: JSON.stringify(target),
+								userText: `Monitor event ${eventId}: rollback.changed`,
+								replyText: storedAnswer,
+							}),
+						});
+				});
+				const legacyRow = database.memory.get(legacyId);
+				const delivered: ChatMessagePayload[] = [];
+				let prompts = 0;
+				pipeline = new MonitorPropagator({
+					database,
+					registry,
+					sessionPort: sessionPortFromScript({
+						bind: async () => ({ sessionId: "monitor-session" }),
+						respond: async (_sessionId, text) => {
+							prompts++;
+							return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+						},
+					}),
+					memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+					delivery: new DeliveryService(database),
+					emit: () => {},
+					ownerTarget: { origin: owner },
+					deliver: (payload) => {
+						delivered.push(payload);
+					},
+				});
+				expect(database.monitors.eventGet(eventId)?.stage).toBe("failed");
+				expect(database.outbox.rows()).toHaveLength(0);
+				expect(database.memory.coversEvent(eventId)).toBe(legacyIntent);
+
+				await pipeline.reconcile();
+
+				expect(delivered).toHaveLength(1);
+				expect(delivered[0]).toMatchObject({ origin: expectedTarget, text: storedAnswer, final: true });
+				const outbox = database.outbox.rows();
+				expect(outbox).toHaveLength(1);
+				expect(outbox[0]?.origin_key).toBe(originKey(expectedTarget));
+				expect(delivered[0]?.deliveryId).toEqual(outbox[0]?.delivery_id);
+				expect(database.monitors.eventGet(eventId)?.batch_id).toEqual(outbox[0]?.turn_id);
+				expect(JSON.parse(outbox[0]?.payload_json ?? "null")).toEqual(delivered[0]);
+
+				await pipeline.reconcile();
+				await pipeline.reconcile();
+
+				expect(delivered).toHaveLength(1);
+				expect(database.outbox.rows()).toEqual(outbox);
+				expect(prompts).toBe(0);
+				expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
+				expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
+				expect(database.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+				expect(database.memory.rows()).toHaveLength(1);
+				if (legacyIntent) {
+					expect(database.memory.get(legacyId)).toEqual(legacyRow);
+					expect(database.memory.get(`monitor-event-intent:${eventId}`)).toBeUndefined();
+				} else {
+					const intent = database.memory.get(`monitor-event-intent:${eventId}`);
+					expect(intent).toBeDefined();
+					expect(JSON.parse(intent?.payload_json ?? "null")).toMatchObject({
+						identity: `monitor-event:${eventId}`,
+						replyText: storedAnswer,
+					});
+				}
+			} finally {
+				pipeline?.dispose();
+				await pipeline?.drain();
+				database.close();
+				await rm(directory, { recursive: true, force: true });
+			}
+		});
+	}
+}
 
 function eventsFromPrompt(text: string): Array<{ eventId: string }> {
 	const match = text.match(/\[.*\]$/s);
@@ -303,10 +429,9 @@ test("a stale dispatch with rejected persistence recovers the stored answer ([SI
 		expect(state.preReconcile.notifications).toEqual([originKey(target)]);
 		// The stored output is untouched: the stale [SILENT] never overwrote it.
 		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
-		// The fresh [SILENT] response is never delivered and nothing entered
-		// the channel-delivery ledger: recovery reports through reportTo only.
-		expect(state.deliveredTexts).toHaveLength(0);
-		expect(database.outbox.rows()).toHaveLength(0);
+		// Only the stored answer reaches the channel, never the stale silence.
+		expect(state.deliveredTexts).toEqual([storedAnswer]);
+		expect(database.outbox.rows()).toHaveLength(1);
 		// Exactly one report row remains, keyed by the deterministic id, with
 		// the STORED answer as its body.
 		const report = database.inbox.pendingOldest(originKey(target));
@@ -343,10 +468,9 @@ test("a stale dispatch with rejected persistence recovers the stored answer (dif
 		// The stored output is untouched: the competing spoken answer never
 		// replaced it.
 		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
-		// The competing spoken answer is never delivered and nothing entered
-		// the channel-delivery ledger: recovery reports through reportTo only.
-		expect(state.deliveredTexts).toHaveLength(0);
-		expect(database.outbox.rows()).toHaveLength(0);
+		// Only the stored answer reaches the channel, never the competing answer.
+		expect(state.deliveredTexts).toEqual([storedAnswer]);
+		expect(database.outbox.rows()).toHaveLength(1);
 		// Exactly one report row remains: the deterministic id, STORED body.
 		const report = database.inbox.pendingOldest(originKey(target));
 		expect(report?.message_id).toBe(`monitor-report:${eventId}`);
@@ -473,8 +597,8 @@ test("a row claimed with persisted output recovers without a fresh authoring tur
 		// Idempotent afterwards: still no prompt, no duplicated report, and the
 		// fresh [SILENT] response was never delivered through the channel.
 		expect(prompts.length).toBe(0);
-		expect(deliveredTexts).toHaveLength(0);
-		expect(database.outbox.rows()).toHaveLength(0);
+		expect(deliveredTexts).toEqual([storedAnswer]);
+		expect(database.outbox.rows()).toHaveLength(1);
 		expect(database.inbox.pendingByOrigin().find((row) => row.origin_key === originKey(target))?.n).toBe(1);
 		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
 		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
