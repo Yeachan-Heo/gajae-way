@@ -3057,6 +3057,63 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		expectOldPointerStatus(result);
 	});
 
+	for (const priorReceiptState of ["missing", "unknown"] as const) {
+		test(`#918: moved retry replaces a coded ${priorReceiptState} failure with exact no-send evidence`, async () => {
+			const result = await dispatchWithPriorPointer({
+				currentSessionId: "s2",
+				priorStatus: "failed",
+				priorReceiptState,
+				priorErrorCode: "agent_error",
+				noSendFailure: { code: "session_submission_wedged" },
+			});
+			expectOldPointerStatus(result);
+			expect(result.prompts()).toBe(1);
+			expect(result.sessionPort.sendAttempts).toHaveLength(1);
+			const replacement = JSON.parse(result.pointerAtPrompt() ?? "null");
+			expect(replacement.sessionId).toBe("s2");
+			expect(replacement.opRef).not.toBe(result.priorOpRef);
+		});
+	}
+
+	test("#918: moved retry holds a coded failure with partial batch evidence", async () => {
+		const result = await dispatchWithPriorPointer({
+			currentSessionId: "s2",
+			priorStatus: "failed",
+			priorReceiptState: "missing",
+			priorErrorCode: "agent_error",
+			batchSize: 2,
+			noSendFailure: { code: "session_busy", eventIndex: 0 },
+		});
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		for (const id of result.eventIds)
+			expect(JSON.parse(result.db.core.metaGet(`monitor_authoring_turn:${id}`) ?? "null").opRef).toBe(
+				result.priorOpRef,
+			);
+	});
+
+	for (const currentSessionId of ["s1", "s2"]) {
+		for (const receiptState of ["missing", "unknown"] as const) {
+			test(`#918: coded failure without execution-end proof holds ${receiptState} receipt in ${currentSessionId}`, async () => {
+				const result = await dispatchWithPriorPointer({
+					priorStatus: "failed",
+					priorReceiptState: receiptState,
+					priorErrorCode: "agent_error",
+					priorSessionId: "s1",
+					currentSessionId,
+				});
+				expectOldPointerStatus(result);
+				expect(result.prompts()).toBe(0);
+				expect(result.sessionPort.sendAttempts).toHaveLength(0);
+				expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+					JSON.stringify({ sessionId: "s1", opRef: result.priorOpRef, eventIds: [result.eventId] }),
+				);
+				expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+				expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+				expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+			});
+		}
+	}
+
 	test("moved binding with failed old-session missing receipt holds the pointer without prompting", async () => {
 		const result = await dispatchWithPriorPointer({
 			priorStatus: "failed",
@@ -3296,10 +3353,22 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 	 * original result, but reads as raw `failed`/`receiptState: "missing"` until the
 	 * test releases the late receipt.
 	 */
-	async function failedTurn(options: { attempts: number; batchSize?: number; errorCode?: string }) {
+	async function failedTurn(options: {
+		attempts: number;
+		withAuthority?: boolean;
+		batchSize?: number;
+		errorCode?: string;
+		receiptState?: "missing" | "unknown";
+	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-827-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
+		let prompts = 0;
+		const sessionPort = fakeSessionPort(async () => {
+			prompts++;
+			return "[]";
+		});
+		if (options.withAuthority) attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
 		const registry = new MonitorRegistry(db);
 		const monitor = registry.add({
 			name: "proactive",
@@ -3327,12 +3396,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 		const pointer = JSON.stringify({ sessionId: "s1", opRef, eventIds });
 		for (const eventId of eventIds) db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
 
-		let prompts = 0;
 		let receiptMissing = true;
-		const sessionPort = fakeSessionPort(async () => {
-			prompts++;
-			return "[]";
-		});
 		sessionPort.seedOperation(
 			opRef,
 			"s1",
@@ -3346,7 +3410,7 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 						operationRef: opRef,
 						status: {
 							status: "failed",
-							receiptState: "missing",
+							receiptState: options.receiptState ?? "missing",
 							...(options.errorCode === undefined ? {} : { error: { code: options.errorCode } }),
 						},
 						summaryCompleted: true,
@@ -3402,6 +3466,62 @@ describe("#827: a raw failed report without a receipt is not a proven failure", 
 			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
 		});
 	}
+
+	// #918: a coded provider failure without a receipt does not prove execution
+	// ended. Even a normal retry must retain the original operation identity.
+	for (const receiptState of ["missing", "unknown"] as const) {
+		test(`#910: normal retry holds a coded agent failure with ${receiptState} receipt`, async () => {
+			const { db, eventIds, pointer, sessionPort, propagator, prompts, advance } = await failedTurn({
+				attempts: 1,
+				errorCode: "agent_error",
+				receiptState,
+			});
+			const eventId = eventIds[0] as string;
+			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
+			await propagator.reconcile();
+			expect(prompts()).toBe(0);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	test("#918: given-up recovery retires a coded failure on a late exact busy refusal without replay", async () => {
+		const { db, eventIds, pointer, opRef, sessionPort, propagator, advance } = await failedTurn({
+			attempts: MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
+			errorCode: "agent_error",
+			withAuthority: true,
+		});
+		const id = eventIds[0]!;
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		expect(stage(db, id)).toBe("failed_no_retry");
+		expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBe(pointer);
+		const owner = db.bindings.brokerAuthority()!;
+		const scope = JSON.stringify(["s1", opRef]);
+		db.transaction((tx) => {
+			db.bindings.beginBrokerOperation(tx, owner, {
+				operation: "turn.prompt",
+				scope,
+				operationRef: opRef,
+				requestJson: JSON.stringify({ text: "prior prompt" }),
+			});
+			db.bindings.completeBrokerOperation(
+				tx,
+				owner,
+				"turn.prompt",
+				scope,
+				opRef,
+				JSON.stringify({ ok: false, error: { code: "busy" } }),
+			);
+		});
+		await propagator.reconcile();
+		await propagator.reconcile();
+		expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBeUndefined();
+		expect(stage(db, id)).toBe("failed_no_retry");
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+	});
 
 	test("given-up recovery keeps a missing-receipt identity and harvests its late completed receipt", async () => {
 		const { db, eventIds, pointer, sessionPort, propagator, prompts, advance, releaseReceipt } = await failedTurn({
