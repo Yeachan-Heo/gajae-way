@@ -1,5 +1,5 @@
 import { probeBrokerEndpoint } from "./orchestrator/broker";
-import { BROKER_HEARTBEAT_TTL_MS, BrokerHeartbeatObserver, readBrokerDiscovery } from "./orchestrator/broker-liveness";
+import { readBrokerDiscovery } from "./orchestrator/broker-liveness";
 
 /** How often the broker host asks its own broker for a response. */
 export const BROKER_WATCHDOG_INTERVAL_MS = 15_000;
@@ -52,10 +52,7 @@ export async function watchBrokerLiveness(options: BrokerWatchdogOptions): Promi
 	const unresponsiveMs = options.unresponsiveMs ?? BROKER_WATCHDOG_UNRESPONSIVE_MS;
 	const startupMs = options.startupMs ?? BROKER_WATCHDOG_STARTUP_MS;
 	const suspendGapMs = options.suspendGapMs ?? Math.max(BROKER_WATCHDOG_SUSPEND_GAP_MS, intervalMs * 3);
-	// One observer for the whole watch: this loop samples on a fixed interval, so a
-	// wall clock that steps on a matching period would otherwise fail every probe.
-	const heartbeat = new BrokerHeartbeatObserver();
-	const probe = options.probe ?? ((childPid, discoveryPath) => probeOwnBroker(childPid, discoveryPath, heartbeat));
+	const probe = options.probe ?? probeOwnBroker;
 	const now = options.now ?? Date.now;
 	const sleep = options.sleep ?? abortableSleep;
 	// A broker that never starts answering is wedged too, but it gets the longer
@@ -119,18 +116,8 @@ export async function watchBrokerLiveness(options: BrokerWatchdogOptions): Promi
 	return undefined;
 }
 
-async function probeOwnBroker(
-	childPid: number,
-	discoveryPath: string,
-	heartbeat: BrokerHeartbeatObserver,
-): Promise<boolean> {
-	const discovery = await readBrokerDiscovery(
-		discoveryPath,
-		(pid) => pid === childPid,
-		Date.now(),
-		BROKER_HEARTBEAT_TTL_MS,
-		heartbeat,
-	);
+async function probeOwnBroker(childPid: number, discoveryPath: string): Promise<boolean> {
+	const discovery = await readBrokerDiscovery(discoveryPath, (pid) => pid === childPid);
 	if (!discovery) return false;
 	return await probeBrokerEndpoint(discovery, BROKER_WATCHDOG_PROBE_TIMEOUT_MS);
 }

@@ -169,12 +169,11 @@ describe("adapter-wide image preparation budget", () => {
 });
 
 describe("prompt image preparation", () => {
-	test("returns canonical budgeted JPEGs", async () => {
+	test("returns canonical budgeted JPEGs and an explicit notice", async () => {
 		const source = await makePng();
 		const result = await preparePromptImages([source, await makeJpeg()]);
 		expect(result.images).toHaveLength(2);
-		expect(Object.keys(result)).toEqual(["images"]);
-		expect(await preparePromptImages([])).toEqual({ images: [] });
+		expect(result.notice).toContain("fine detail may be lost");
 		for (const image of result.images) {
 			const bytes = Buffer.from(image.data, "base64");
 			expect(image.mimeType).toBe("image/jpeg");

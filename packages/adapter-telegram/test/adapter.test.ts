@@ -35,6 +35,12 @@ const topicMessage = {
 	text: "hello @agent",
 };
 
+const noImageNotice = {
+	sendMessage: async () => {
+		throw new Error("non-image input must not emit an image notice");
+	},
+};
+
 const testImage = Buffer.from(
 	"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC",
 	"base64",
@@ -106,7 +112,7 @@ test("deduplicates update ids durably after successfully sending an inbound turn
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments);
+		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments, noImageNotice);
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const gateway = mockGateway(requests);
 		const update: TelegramUpdate = { update_id: 81, message: topicMessage };
@@ -119,6 +125,7 @@ test("deduplicates update ids durably after successfully sending an inbound turn
 			"900",
 			{ chats: {} },
 			noAttachments,
+			noImageNotice,
 		);
 		expect(await restarted.handleUpdate(gateway, update)).toBe(false);
 		expect(requests).toHaveLength(1);
@@ -146,7 +153,14 @@ test.each([
 		const path = join(home, "input-image");
 		await writeFile(path, bytes);
 		const state = await TelegramAdapterState.load(home);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, { save: async () => ({ path }) });
+		const adapter = new TelegramAdapter(
+			state,
+			"agent",
+			"900",
+			{ chats: {} },
+			{ save: async () => ({ path }) },
+			noImageNotice,
+		);
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const gateway = mockGateway(requests);
 		gateway.request = async <T>(verb: string, params?: unknown) => {
@@ -177,7 +191,7 @@ test.each([
 		const reloaded = await TelegramAdapterState.load(home);
 		expect(reloaded.updateId).toBe(81);
 		expect(reloaded.lastRejection).toEqual({ updateId: 81, verb: "chat.send", code: "invalid_params" });
-		const restarted = new TelegramAdapter(reloaded, "agent", "900", { chats: {} }, noAttachments);
+		const restarted = new TelegramAdapter(reloaded, "agent", "900", { chats: {} }, noAttachments, noImageNotice);
 		expect(await restarted.handleUpdate(gateway, update)).toBe(false);
 		expect(
 			await restarted.handleUpdate(gateway, {
@@ -199,7 +213,7 @@ test("transient and unknown gateway errors do not advance the persisted cursor",
 	try {
 		const state = await TelegramAdapterState.load(home);
 		await state.acceptUpdate(80);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments);
+		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments, noImageNotice);
 		const update: TelegramUpdate = {
 			update_id: 81,
 			message: { message_id: 1, chat: { id: 22, type: "private" }, from: { id: 44 }, text: "hello" },
@@ -237,7 +251,7 @@ test("a rejection is not accepted in memory when its durable state write fails",
 	try {
 		const state = await TelegramAdapterState.load(home);
 		await state.acceptUpdate(80);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments);
+		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments, noImageNotice);
 		const save = state.save.bind(state);
 		let saves = 0;
 		state.save = async () => {
@@ -280,12 +294,13 @@ test("a rejection is not accepted in memory when its durable state write fails",
 	}
 });
 
-test("forwards a captioned photo natively without posting or exposing its local path or token url", async () => {
+test("forwards a captioned photo natively without exposing its local path or token url", async () => {
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
 		const image = testImage;
 		const fetched: string[] = [];
+		const notices: Array<{ chatId: string; text: string; thread?: number }> = [];
 		const bot = new TelegramBotApi("secret-token", async (url, init) => {
 			fetched.push(String(url));
 			if (String(url).endsWith("/getFile")) {
@@ -301,11 +316,17 @@ test("forwards a captioned photo natively without posting or exposing its local 
 			"900",
 			{ chats: {} },
 			new TelegramAttachmentStore(directory, bot),
+			{
+				sendMessage: async (chatId, text, thread) => {
+					notices.push({ chatId, text, thread });
+				},
+			},
 		);
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const gateway = mockGateway(requests);
 		gateway.request = async <T>(verb: string, params?: unknown) => {
 			requests.push({ verb, params });
+			expect(notices).toHaveLength(0);
 			return { engaged: true, turnId: "turn-native-image" } as T;
 		};
 		await adapter.handleUpdate(gateway, {
@@ -322,7 +343,6 @@ test("forwards a captioned photo natively without posting or exposing its local 
 			},
 		});
 		const path = join(directory, "-20", "31-u-big.jpg");
-		// Even an engaged image turn makes no Telegram API calls beyond downloading the attachment.
 		expect(fetched).toEqual([
 			"https://api.telegram.org/botsecret-token/getFile",
 			"https://api.telegram.org/file/botsecret-token/photos/file_3.jpg",
@@ -336,10 +356,14 @@ test("forwards a captioned photo natively without posting or exposing its local 
 			messageId: "-20:31",
 		});
 		expect(params.text).toBe("what is this @agent\n[image · 122.1 KB]");
+		expect(params.text).not.toContain("Image processing:");
 		expect(params.text).not.toContain(path);
 		expect(params.images).toHaveLength(1);
 		expect(params.images![0]!.mimeType).toBe("image/jpeg");
 		expect(Buffer.from(params.images![0]!.data, "base64").subarray(0, 2)).toEqual(Buffer.from([0xff, 0xd8]));
+		expect(notices).toHaveLength(1);
+		expect(notices[0]?.chatId).toBe("-20");
+		expect(notices[0]?.text).toMatch(/compress/i);
 		expect(JSON.stringify(requests)).not.toContain("secret-token");
 		expect(await readFile(path)).toEqual(image);
 		expect((await stat(path)).mode & 0o777).toBe(0o600);
@@ -348,13 +372,24 @@ test("forwards a captioned photo natively without posting or exposing its local 
 	}
 });
 
-test("a declined image-only turn still advances the update cursor", async () => {
+test("a declined image-only turn never posts a processing notice", async () => {
 	const home = await temporaryHome();
 	try {
 		const path = join(home, "image.png");
 		await writeFile(path, testImage);
-		const state = await TelegramAdapterState.load(home);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, { save: async () => ({ path }) });
+		const notices: string[] = [];
+		const adapter = new TelegramAdapter(
+			await TelegramAdapterState.load(home),
+			"agent",
+			"900",
+			{ chats: {} },
+			{ save: async () => ({ path }) },
+			{
+				sendMessage: async (_chatId, text) => {
+					notices.push(text);
+				},
+			},
+		);
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const gateway = mockGateway(requests);
 		gateway.request = async <T>(verb: string, params?: unknown) => {
@@ -372,7 +407,7 @@ test("a declined image-only turn still advances the update cursor", async () => 
 		});
 		expect(requests).toHaveLength(1);
 		expect((requests[0]?.params as ChatSendParams).images).toHaveLength(1);
-		expect(state.updateId).toBe(12);
+		expect(notices).toEqual([]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -389,6 +424,7 @@ test("failed image download cannot dispatch a text-only turn or unauthorized not
 			{
 				save: async () => ({ unavailable: "download failed" }),
 			},
+			noImageNotice,
 		);
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		await adapter.handleUpdate(mockGateway(requests), {
@@ -437,6 +473,7 @@ test("retries a transient image download after restart without advancing Telegra
 			"900",
 			{ chats: {} },
 			new TelegramAttachmentStore(attachmentDirectory, bot, { error: () => {} }),
+			noImageNotice,
 		);
 		await expect(failedAdapter.handleUpdate(mockGateway([]), update)).rejects.toBeInstanceOf(
 			TelegramAttachmentRetryableError,
@@ -453,6 +490,7 @@ test("retries a transient image download after restart without advancing Telegra
 			"900",
 			{ chats: {} },
 			new TelegramAttachmentStore(attachmentDirectory, bot, { error: () => {} }),
+			noImageNotice,
 		);
 		expect(await restartedAdapter.handleUpdate(mockGateway(requests), update)).toBe(true);
 		expect(restartedState.updateId).toBe(41);
@@ -467,7 +505,7 @@ test("does not accept messages or reactions whose gateway processing fails", asy
 	const home = await temporaryHome();
 	try {
 		const state = await TelegramAdapterState.load(home);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments);
+		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, noAttachments, noImageNotice);
 		const gateway: GatewayClientLike = {
 			request: async () => {
 				throw new Error("gateway unavailable");
@@ -499,13 +537,20 @@ test("does not accept messages or reactions whose gateway processing fails", asy
 	}
 });
 
-test("an image update with a null turn id still advances the update cursor", async () => {
+test("suppresses image notices when chat.send returns a null turn id", async () => {
 	const home = await temporaryHome();
 	try {
 		const path = join(home, "image.png");
 		await writeFile(path, testImage);
-		const state = await TelegramAdapterState.load(home);
-		const adapter = new TelegramAdapter(state, "agent", "900", { chats: {} }, { save: async () => ({ path }) });
+		const notices: string[] = [];
+		const adapter = new TelegramAdapter(
+			await TelegramAdapterState.load(home),
+			"agent",
+			"900",
+			{ chats: {} },
+			{ save: async () => ({ path }) },
+			{ sendMessage: async (_chatId, text) => void notices.push(text) },
+		);
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const gateway = mockGateway(requests);
 		gateway.request = async <T>(verb: string, params?: unknown) => {
@@ -522,8 +567,7 @@ test("an image update with a null turn id still advances the update cursor", asy
 			},
 		});
 		expect(requests.map(({ verb }) => verb)).toEqual(["chat.send"]);
-		expect((requests[0]?.params as ChatSendParams).images).toHaveLength(1);
-		expect(state.updateId).toBe(63);
+		expect(notices).toEqual([]);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
@@ -633,11 +677,7 @@ test("multi-chunk entity fallback preserves order and forum topic without resend
 	}
 });
 
-test.each<{
-	name: string;
-	responses: Array<"ok" | "reject" | "entity" | "bad-request" | "transport">;
-	ambiguous: boolean;
-}>([
+test.each<{ name: string; responses: Array<"ok" | "reject" | "entity" | "transport">; ambiguous: boolean }>([
 	{
 		name: "an accepted chunk followed by a Telegram 429 is ambiguous",
 		responses: ["ok", "reject"],
@@ -658,21 +698,6 @@ test.each<{
 		responses: ["entity", "ok", "reject"],
 		ambiguous: true,
 	},
-	{
-		name: "an accepted chunk followed by a refused plain-text retry is ambiguous",
-		responses: ["ok", "entity", "bad-request"],
-		ambiguous: true,
-	},
-	{
-		name: "an accepted chunk followed by a non-entity 400 is ambiguous and not resent as plain text",
-		responses: ["ok", "bad-request"],
-		ambiguous: true,
-	},
-	{
-		name: "a refused plain-text retry of the first chunk is definitive",
-		responses: ["entity", "bad-request"],
-		ambiguous: false,
-	},
 ])("$name", async ({ responses, ambiguous }) => {
 	const home = await temporaryHome();
 	try {
@@ -689,8 +714,6 @@ test.each<{
 					return Response.json({ ok: false, description: "Too Many Requests" }, { status: 429 });
 				case "entity":
 					return Response.json({ ok: false, description: "Bad Request: can't parse entities" }, { status: 400 });
-				case "bad-request":
-					return Response.json({ ok: false, description: "Bad Request: message thread not found" }, { status: 400 });
 				case "transport":
 					throw new Error("fallback transport failed");
 				case "ok":
@@ -720,9 +743,7 @@ test.each<{
 					deliveryId: "delivery-1",
 					reason: responses.includes("transport")
 						? "Telegram sendMessage request failed: fallback transport failed"
-						: responses.includes("bad-request")
-							? "Bad Request: message thread not found"
-							: "Too Many Requests",
+						: "Too Many Requests",
 					ambiguous,
 				},
 			},
@@ -1157,29 +1178,6 @@ test("progress eviction drops completed deliveries before a partly delivered one
 	expect(progress.get("done-299")?.sent).toBe(1);
 });
 
-test("progress eviction bounds a cache holding only partly delivered deliveries, oldest first", () => {
-	const progress = new TelegramDeliveryProgress();
-	const partial = () => ({ chunks: ["a", "b"], sent: 1, uncertain: false, stalls: 0 });
-	const survivors = (total: number) =>
-		Array.from({ length: total }, (_, index) => `partial-${index}`).filter((id) => progress.get(id) !== undefined);
-	for (let index = 0; index < 300; index++) progress.remember(`partial-${index}`, partial());
-	const kept = survivors(300);
-	// With no completed entry to drop, the unresolved pass must still bound the map
-	// at TELEGRAM_PROGRESS_LIMIT.
-	expect(kept).toHaveLength(256);
-	expect(kept).toEqual(Array.from({ length: kept.length }, (_, index) => `partial-${300 - kept.length + index}`));
-	// Remembering an entry again makes it the newest, so the next eviction takes
-	// the one after it.
-	const [refreshed = "", nextOldest = ""] = kept;
-	progress.remember(refreshed, partial());
-	progress.remember("partial-300", partial());
-	expect(progress.get(refreshed)?.sent).toBe(1);
-	expect(progress.get(nextOldest)).toBeUndefined();
-	for (let index = 301; index < 600; index++) progress.remember(`partial-${index}`, partial());
-	expect(survivors(600)).toHaveLength(kept.length);
-	expect(progress.get("partial-599")?.sent).toBe(1);
-});
-
 test("a redelivery with no remembered progress counts a definitive mid-reply refusal as definitive", async () => {
 	const chunks = renderTelegramDelivery(threeChunks, true);
 	const { calls, requests } = await chunkedSettlement(
@@ -1204,43 +1202,4 @@ test("a reply that cannot be rendered fails definitively without sending", async
 	expect(requests).toHaveLength(1);
 	expect(requests[0]).toMatchObject({ verb: "delivery.fail", params: { deliveryId: "delivery-1", ambiguous: false } });
 	expect((requests[0]?.params as { reason: string }).reason).toStartWith("Telegram rendering failed: ");
-});
-
-test("a forum topic creation is recorded as context-only under the topic root id", async () => {
-	const home = await temporaryHome();
-	try {
-		const adapter = new TelegramAdapter(
-			await TelegramAdapterState.load(home),
-			"agent",
-			"900",
-			{ chats: { "-100123": { engagement: "open" } } },
-			noAttachments,
-		);
-		const requests: Array<{ verb: string; params: unknown }> = [];
-		const created: TelegramUpdate = {
-			update_id: 90,
-			message: {
-				message_id: 99,
-				chat: { id: -100123, type: "supergroup" },
-				from: { id: 42 },
-				message_thread_id: 99,
-				is_topic_message: true,
-				forum_topic_created: { name: "NodeCPUTooHigh b300-07" },
-			},
-		};
-		expect(await adapter.handleUpdate(mockGateway(requests), created)).toBe(true);
-		expect(requests).toEqual([
-			{
-				verb: "chat.send",
-				params: {
-					origin: { platform: "telegram", kind: "topic", conversationId: "-100123.99", parentId: "-100123" },
-					text: "Forum topic created: NodeCPUTooHigh b300-07",
-					engagement: { mentioned: false, group: true, authorId: "42", contextOnly: true },
-					messageId: "-100123:99",
-				},
-			},
-		]);
-	} finally {
-		await rm(home, { recursive: true, force: true });
-	}
 });

@@ -28,16 +28,9 @@ type Entry = {
 	chain: Promise<unknown>;
 };
 
-/** Where the live message is and what it now says, after it was posted or edited. */
-export interface LiveMessage {
-	readonly channel: string;
-	readonly ts: string;
-	readonly text: string;
-}
-
 export type LiveDeliveryResult =
-	| { readonly kind: "posted"; readonly message: LiveMessage }
-	| { readonly kind: "folded"; readonly message: LiveMessage }
+	| { readonly kind: "posted" }
+	| { readonly kind: "folded" }
 	| { readonly kind: "replayed" }
 	| { readonly kind: "untracked" };
 
@@ -50,11 +43,6 @@ export interface LiveDeliveryInput {
 	readonly text: string;
 	/** True on the turn's terminal delivery; the entry stops folding afterwards. */
 	readonly final: boolean;
-	/**
-	 * Called for each Slack message the opening post creates, as soon as it is visible:
-	 * an opening longer than one message posts several, and a later chunk may still fail.
-	 */
-	readonly onPosted?: (message: LiveMessage) => void;
 }
 
 /**
@@ -154,7 +142,6 @@ export class LiveReplyTracker {
 			for (const chunk of chunks) {
 				const sent = await this.api.postMessage(input.channel, chunk, input.threadTs);
 				tail = { ts: sent.ts, text: chunk };
-				input.onPosted?.({ channel: input.channel, ts: sent.ts, text: chunk });
 			}
 		} catch (error) {
 			// The reservation must not pin the turn to untracked mode: dropping
@@ -179,7 +166,7 @@ export class LiveReplyTracker {
 		entry.parts.push({ deliveryId: input.deliveryId, text: tail.text, applied: true });
 		this.#touch(input.turnId, entry);
 		this.#sweep();
-		return { kind: "posted", message: { channel: entry.channel, ts: tail.ts, text: tail.text } };
+		return { kind: "posted" };
 	}
 
 	/** A failed opening post removes the reservation so the next part starts clean. */
@@ -223,7 +210,7 @@ export class LiveReplyTracker {
 		}
 		part.applied = true;
 		if (input.final) entry.open = false;
-		return { kind: "folded", message: { channel: entry.channel, ts: entry.ts, text: rendered } };
+		return { kind: "folded" };
 	}
 
 	#touch(turnId: string, entry: Entry): void {

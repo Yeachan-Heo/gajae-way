@@ -16,7 +16,6 @@ import {
 	readPinnedGjcVersion,
 	waitForBroker,
 } from "./orchestrator/broker";
-import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
 import { TailRunner } from "./orchestrator/tail-runner";
@@ -62,7 +61,11 @@ export interface BootedGateway extends GatewayServer {
 }
 
 export async function bootGateway(options: BootGatewayOptions = {}): Promise<BootedGateway> {
-	// In stdio mode, the structured logger already handles routing info and log messages to stderr.
+	if (options.stdio) {
+		// stdout carries protocol frames in stdio mode; every log line goes to stderr.
+		console.log = console.error;
+		console.info = console.error;
+	}
 	const config = await loadConfig({ home: options.home, overrides: options.overrides });
 	await mkdir(config.home, { recursive: true, mode: 0o700 });
 	await chmod(config.home, 0o700);
@@ -157,10 +160,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			// flags or changing existing monitors. Unset preserves the seed-once default.
 			if (config.memory?.seedDefaultMonitors !== false) seedDefaultMonitors(new MonitorRegistry(database), database);
 			const ledger = new DeliveryService(database);
-			// Holds escalated by an older gateway have no retention link yet; link
-			// them before the first prune, or a confirmed notice near the cutoff is
-			// lost before persona recovery gets to it.
-			linkOpenEscalatedHoldNotices(database);
 			const pruned = ledger.prune(7 * 24 * 60 * 60 * 1000);
 			const pending = ledger.listUndelivered(24 * 60 * 60 * 1000).length;
 			// The process start, not this line: preflight and database open take
@@ -183,6 +182,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				cli: broker.cli,
 				tailRunner,
 				authority,
+				brokerGeneration: () => supervisor.generation,
 			});
 			const close = async () => {
 				try {

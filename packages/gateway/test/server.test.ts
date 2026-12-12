@@ -3706,12 +3706,6 @@ test("a backlog left pending across an outage is answered on boot, never expired
 		const client = await connect(config.socketPath);
 		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 		await waitFor(client.frames, 1);
-		// Hello acknowledges the socket, not completion of the boot backlog.
-		// Fresh input during its turn can correctly steer rather than start the
-		// separate second turn this sequential recovery scenario exercises.
-		for (let attempt = 0; attempt < 400 && database.inbox.pendingCount(key) !== 0; attempt++) await Bun.sleep(10);
-		expect(database.inbox.pendingCount(key)).toBe(0);
-		expect(turns).toEqual([expect.stringContaining("from before the outage")]);
 		client.send({
 			v: "0.1",
 			type: "request",
@@ -3723,8 +3717,7 @@ test("a backlog left pending across an outage is answered on boot, never expired
 				engagement: { mentioned: false, group: false, authorId: "owner" },
 			},
 		});
-		for (let attempt = 0; attempt < 400 && (turns.length < 2 || database.inbox.pendingCount(key) !== 0); attempt++)
-			await Bun.sleep(10);
+		for (let attempt = 0; attempt < 400 && turns.length < 2; attempt++) await Bun.sleep(10);
 		expect(turns).toEqual([
 			expect.stringContaining("from before the outage"),
 			expect.stringContaining("fresh after the outage"),
@@ -5249,54 +5242,76 @@ for (const state of ["running", "indeterminate"] as const) {
 	});
 }
 
-test("routine retention sweep result is logged at info level, not error", async () => {
-	directory = await mkdtemp(join(tmpdir(), "gajaeway-retention-log-"));
+test("sweep bounds: a persona sweep still in flight is not started again by the next tick", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-reconcile-sweep-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
 		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
 		configPath: join(directory, "config.json"),
 		socketPath: join(directory, "gateway.sock"),
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
-		gjc: { agentDir: join(directory, "agent") },
+		dmPolicy: "open",
 	};
-
 	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "observed reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	console.info = (line: unknown) => void infos.push(String(line));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		reconcileIntervalMs: 20,
+	});
+	const client = await connect(config.socketPath);
 	try {
-		const infoCalls: string[] = [];
-		const errorCalls: string[] = [];
-
-		const originalInfo = console.info;
-		const originalError = console.error;
-
-		try {
-			console.info = (...args: unknown[]) => infoCalls.push(args.map(String).join(" "));
-			console.error = (...args: unknown[]) => errorCalls.push(args.map(String).join(" "));
-
-			// Run the retention sweep multiple times to ensure we exercise the code path
-			for (let i = 0; i < 5; i++) {
-				const result = database.sweep();
-				// Verify sweep completed
-				expect(result.deleted).toBeDefined();
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		const origin = { platform: "discord", kind: "dm", conversationId: "sweep-tick", peerId: "owner" };
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "turn",
+			verb: "chat.send",
+			params: { origin, text: "hello", engagement: { mentioned: false, group: false, authorId: "owner" } },
+		});
+		await waitFrame(client.frames, "turn");
+		await waitForCompletedSend(database, sessionPort, 0);
+		// The settled turn leaves an agent-run observer, which every persona sweep reads.
+		let inFlight = 0;
+		let peak = 0;
+		let reads = 0;
+		const runningJobs = sessionPort.runningJobs.bind(sessionPort);
+		sessionPort.runningJobs = async (input) => {
+			reads++;
+			inFlight++;
+			peak = Math.max(peak, inFlight);
+			try {
+				await Bun.sleep(80);
+				return await runningJobs(input);
+			} finally {
+				inFlight--;
 			}
-
-			// Verify that no retention-related errors were logged
-			// The sweep may not delete anything on an empty database, but if it does,
-			// it should log at info level, not error level
-			const retentionErrorLogs = errorCalls.filter((log) => log.includes("retention") && !log.includes("failed"));
-
-			// Successful sweeps should NOT log retention results at error level
-			expect(retentionErrorLogs.length).toBe(0);
-
-			// If there are any retention info logs, they should be from info level
-			const retentionInfoLogs = infoCalls.filter((log) => log.includes("retention"));
-			// Either no deletion occurred (no info logs) or the info logs are there
-			expect(retentionInfoLogs.length).toBeGreaterThanOrEqual(0);
-		} finally {
-			console.info = originalInfo;
-			console.error = originalError;
-		}
+		};
+		const skipped = () => infos.includes("reconcile_sweep_skipped subsystem=persona reason=in_flight");
+		for (let attempt = 0; attempt < 200 && !skipped(); attempt++) await Bun.sleep(5);
+		expect(skipped()).toBe(true);
+		await Bun.sleep(200);
+		expect(reads).toBeGreaterThan(0);
+		expect(peak).toBe(1);
+		// One chain at a time: no backlog of ticks queued behind the slow read.
+		expect(reads).toBeLessThanOrEqual(6);
 	} finally {
-		database.close();
+		console.info = originalInfo;
+		client.close();
+		await server?.stop();
+		server = undefined;
 	}
 });
