@@ -3,8 +3,8 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startWebhook } from "../packages/gateway/src/monitors/triggers/webhook";
-import { ChangeDrivenMonitor, type ChangeObservation, submitWebhook } from "./change-driven-monitor";
+import { ChangeDrivenMonitor, type ChangeObservation, submitWebhook } from "../../../scripts/change-driven-monitor";
+import { startWebhook } from "../src/monitors/triggers/webhook";
 
 // Synthetic author only: no model/provider credentials or billed usage. HTTP ingress and disk ledger are real.
 const iterations = 100;

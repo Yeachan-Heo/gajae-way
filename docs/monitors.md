@@ -195,7 +195,7 @@ These records are producer-local audit evidence, not native monitor coverage row
 
 #### Acceptance evidence and benchmark
 
-Run `bun test packages/gateway/test/change-driven-monitor.test.ts` and `bun scripts/bench-change-driven-monitor.ts` from the repository root. The test mapping is:
+Run `bun test packages/gateway/test/change-driven-monitor.test.ts` and `bun packages/gateway/bench/change-driven-monitor.bench.ts` from the repository root. The test mapping is:
 
 | #940 criterion | Evidence | Limitation |
 | --- | --- | --- |

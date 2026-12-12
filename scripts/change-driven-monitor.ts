@@ -1,5 +1,17 @@
-import type { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
+
+/** The producer's caller owns the private ledger connection and its lifetime. */
+interface ProducerLedger {
+	exec(sql: string): void;
+	transaction<T>(work: () => T): { immediate(): T };
+	query<Row = unknown>(
+		sql: string,
+	): {
+		get(...args: (string | null)[]): Row | null;
+		all(): Row[];
+		run(...args: (string | number | null)[]): { lastInsertRowid: number | bigint };
+	};
+}
 
 /** Only a trusted source adapter may assert completeness over ALL task inputs. */
 export type ChangeObservation =
@@ -54,7 +66,7 @@ function complete(value: ChangeObservation): value is Extract<ChangeObservation,
  */
 export class ChangeDrivenMonitor {
 	#chain: Promise<unknown> = Promise.resolve();
-	constructor(private readonly db: Database) {
+	constructor(private readonly db: ProducerLedger) {
 		db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;
 			CREATE TABLE IF NOT EXISTS producer_observations (
 				sequence INTEGER PRIMARY KEY, observed_at TEXT NOT NULL, outcome TEXT NOT NULL,
@@ -73,15 +85,15 @@ export class ChangeDrivenMonitor {
 
 	checkpoint(): string | null {
 		return (
-			this.db.query<{ revision: string }, []>("SELECT revision FROM producer_checkpoint WHERE id = 1").get()
-				?.revision ?? null
+			this.db.query<{ revision: string }>("SELECT revision FROM producer_checkpoint WHERE id = 1").get()?.revision ??
+			null
 		);
 	}
 	observations(): ObservationRow[] {
-		return this.db.query<ObservationRow, []>("SELECT * FROM producer_observations ORDER BY sequence").all();
+		return this.db.query<ObservationRow>("SELECT * FROM producer_observations ORDER BY sequence").all();
 	}
 	outbox(): OutboxRow[] {
-		return this.db.query<OutboxRow, []>("SELECT * FROM producer_outbox ORDER BY sequence").all();
+		return this.db.query<OutboxRow>("SELECT * FROM producer_outbox ORDER BY sequence").all();
 	}
 
 	/** Receipt must prove the authorized action completed, not just HTTP 202 or a turn starting. */
@@ -89,7 +101,7 @@ export class ChangeDrivenMonitor {
 		if (!receipt.trim()) throw new Error("a verified processing receipt is required");
 		this.db
 			.transaction(() => {
-				const item = this.db.query<OutboxRow, [string]>("SELECT * FROM producer_outbox WHERE id = ?").get(id);
+				const item = this.db.query<OutboxRow>("SELECT * FROM producer_outbox WHERE id = ?").get(id);
 				if (!item) throw new Error("unknown producer event");
 				if (item.state === "processed") {
 					if (item.receipt !== receipt) throw new Error("processing receipt conflict");
@@ -135,14 +147,12 @@ export class ChangeDrivenMonitor {
 			.transaction(() => {
 				const checkpoint = this.checkpoint();
 				const unresolved = this.db
-					.query<{ count: number }, []>("SELECT count(*) AS count FROM producer_outbox WHERE state != 'processed'")
+					.query<{ count: number }>("SELECT count(*) AS count FROM producer_outbox WHERE state != 'processed'")
 					.get()?.count;
 				const pending =
 					eligible && revision !== checkpoint
 						? this.db
-								.query<OutboxRow, [string | null]>(
-									"SELECT * FROM producer_outbox WHERE revision = ? AND state = 'accepted' LIMIT 1",
-								)
+								.query<OutboxRow>("SELECT * FROM producer_outbox WHERE revision = ? AND state = 'accepted' LIMIT 1")
 								.get(revision)
 						: null;
 				const outcome =
