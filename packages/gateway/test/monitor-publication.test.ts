@@ -31,6 +31,7 @@ async function exercisePublication(options: {
 	hasReportTo: boolean;
 	silent: boolean;
 	reopen?: boolean;
+	legacyRecord?: boolean;
 }) {
 	const { publication, hasOwner, hasReportTo, silent, reopen } = options;
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-publication-"));
@@ -44,7 +45,9 @@ async function exercisePublication(options: {
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["publication.completed"],
 			burstPolicy: "serialize",
-			publication,
+			...(options.legacyRecord && publication.kind === "target"
+				? { channelTarget: publication.target }
+				: { publication }),
 			...(hasReportTo ? { reportTo: internal } : {}),
 		});
 		if (reopen) {
@@ -55,6 +58,13 @@ async function exercisePublication(options: {
 			registry = new MonitorRegistry(database);
 		}
 
+		if (options.legacyRecord) {
+			const get = registry.get.bind(registry);
+			registry.get = (id) => {
+				const record = get(id);
+				return record && { ...record, publication: undefined };
+			};
+		}
 		const delivered: ChatMessagePayload[] = [];
 		const notifications: string[] = [];
 		const sessionPort = sessionPortFromScript({
@@ -119,7 +129,7 @@ async function exercisePublication(options: {
 		}
 		expect(database.inbox.pendingOldest(originKey(owner))).toBeUndefined();
 		expect(database.inbox.pendingOldest(originKey(external))).toBeUndefined();
-		expect(registry.get(monitor.monitorId)?.publication).toEqual(publication);
+		expect(registry.get(monitor.monitorId)?.publication).toEqual(options.legacyRecord ? undefined : publication);
 		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(hasReportTo ? internal : undefined);
 	} finally {
 		await propagator?.drain();
@@ -139,6 +149,19 @@ for (const publication of publications) {
 		}
 	}
 }
+
+test("records without publication use the channel and mentions instead of the owner", async () => {
+	await exercisePublication({
+		publication: {
+			kind: "target",
+			target: { origin: external, mentionUserIds: ["123456789012345678", "234567890123456789"] },
+		},
+		hasOwner: true,
+		hasReportTo: false,
+		silent: false,
+		legacyRecord: true,
+	});
+});
 
 test("publication:none survives reopen and remains internal-only with an owner configured", async () => {
 	await exercisePublication({

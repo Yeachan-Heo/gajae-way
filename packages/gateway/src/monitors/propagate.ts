@@ -3,9 +3,9 @@ import {
 	type ChatMessagePayload,
 	eventTypeOrigin,
 	isSilentOutput,
+	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
-	type MonitorPublication,
 	type MonitorRecord,
 	monitorSessionOrigin,
 	type OriginRef,
@@ -298,14 +298,10 @@ export interface MonitorSessionSafetyState {
  * Returns undefined if publication should not happen (kind: "none").
  */
 function resolvePublicationTarget(
-	publication: MonitorPublication | undefined,
+	{ publication, channelTarget }: MonitorRecord,
 	ownerTarget: { readonly origin: OriginRef } | undefined,
-): { readonly origin: OriginRef } | undefined {
-	if (!publication) {
-		// Backward compatibility: if no publication is set, infer from presence of owner target.
-		// This path only happens for very old monitors created before migration 44.
-		return ownerTarget;
-	}
+): MonitorChannelTarget | undefined {
+	if (!publication) return channelTarget ?? ownerTarget;
 
 	switch (publication.kind) {
 		case "none":
@@ -533,23 +529,31 @@ export class MonitorPropagator {
 		}
 		this.#claims.clear();
 	}
-	submit(monitorId: string, eventType: string, payload: unknown): string {
+	webhookReceipt(monitorId: string, key: string) {
+		return this.#database.monitors.webhookReceipt(monitorId, key);
+	}
+
+	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
 		if (typeof eventType !== "string" || !eventType) throw new Error("event type is required");
 		const eventId = crypto.randomUUID();
 		const firedAt = new Date().toISOString();
-		const skippedBy = this.#database.transaction((tx) =>
-			this.#database.monitors.eventCreate(tx, {
+		const admission = this.#database.transaction((tx) => {
+			const row = {
 				eventId,
 				monitorId,
 				eventType,
 				payloadJson: JSON.stringify(payload ?? null),
 				firedAt,
 				overlap: monitor.overlap,
-			}),
-		);
+			};
+			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
+			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+		});
+		if (!admission.created) return admission.eventId;
+		const { skippedBy } = admission;
 		if (skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt }, skippedBy);
 			return eventId;
@@ -940,11 +944,10 @@ export class MonitorPropagator {
 		}
 		const state = report.status?.status;
 		const projected = projectOpState(report.status);
-		// A raw `failed` report with a missing/unknown receipt is not a proven failure:
-		// canonically it projects to `terminal_missing_receipt`/`terminal_uncertain`, the
-		// operator-hold states. It keeps the saved operation identity until a
-		// correlated receipt or definitive no-send evidence resolves it (#827).
-		if (state === "failed" && !isUnaccountedTerminal(report.status) && !turn.sizeRolled)
+		// A failed report without a receipt is not execution-end proof, regardless
+		// of its error code. Retain the identity until correlated terminal or
+		// definitive no-send evidence resolves it (#827, #918).
+		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
 			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
 		// A terminal transition that did not complete the turn (refusal, max_tokens,
@@ -1070,11 +1073,9 @@ export class MonitorPropagator {
 				continue;
 			}
 			const state = report.status?.status;
-			// Only a resolved end retires the pointer. A raw `failed` report whose receipt
-			// is still missing/unknown is unresolved: keep it for a late correlated
-			// receipt instead of forgetting an identity that may still become readable
-			// (#827).
-			if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+			// Check status first: a completed result takes precedence over a busy marker.
+			// Without independent proof of non-admission, preserve the late receipt path.
+			if (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))) {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
@@ -1502,7 +1503,7 @@ export class MonitorPropagator {
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
-									if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+									if (isResolvedFailure(report.status)) {
 										// A proven failure or an ended attempt permits fresh authoring
 									} else {
 										// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
@@ -1566,10 +1567,13 @@ export class MonitorPropagator {
 									opRef: prior.opRef,
 								});
 								const state = report.status?.status;
+								const resolvedFailure =
+									isResolvedFailure(report.status) ||
+									(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
 								heldUnresolvedStatus =
 									state === "terminal_ok"
 										? !completedAuthoringTurn(report.status)
-										: state === "failed" && isUnaccountedTerminal(report.status);
+										: state === "failed" && !resolvedFailure;
 								if (state === "accepted" || state === "in_flight") {
 									// Old turn still running: hold this dispatch, keep the pointer.
 									throw new AuthoringResultUnavailableError("output_pending");
@@ -1579,7 +1583,7 @@ export class MonitorPropagator {
 									// For safety, hold instead of attempting cross-session harvest.
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
-								if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+								if (resolvedFailure) {
 									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
@@ -1861,7 +1865,7 @@ export class MonitorPropagator {
 				// publication: "target" -> deliver to the explicitly named channel target
 				// Legacy monitors without publication migrate deterministically:
 				// channelTarget present -> { kind: "target" }, channelTarget null -> { kind: "owner" }
-				const target = resolvePublicationTarget(monitor.publication, this.#ownerTarget);
+				const target = resolvePublicationTarget(monitor, this.#ownerTarget);
 				if (!target) {
 					let noDeliveryRecorded = false;
 					for (const row of fenced) {
@@ -1942,9 +1946,7 @@ export class MonitorPropagator {
 					// Typed mentions (issue #180) are added here, in code: the author is
 					// never asked to remember who to ping, and the recipient list never
 					// has to be recovered from the event type or the instruction prose.
-					// Mentions come from the selected publication target, not from legacy channelTarget.
-					const mentionUserIds =
-						monitor.publication?.kind === "target" ? (monitor.publication.target.mentionUserIds ?? []) : [];
+					const mentionUserIds = target.mentionUserIds ?? [];
 					const mentions = mentionUserIds.map((id) => `<@${id}>`).join(" ");
 					const payload: ChatMessagePayload = {
 						turnId: batchId,
@@ -2159,25 +2161,13 @@ export class MonitorPropagator {
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
 			if (state === "failed") {
-				// A raw `failed` report whose receipt is missing/unknown is not proof the
-				// turn failed. Hold the saved operation instead of resending a prompt that
+				// A `failed` report without a receipt is not proof execution ended.
+				// Hold the saved operation instead of resending a prompt that
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (isUnaccountedTerminal(report.status)) {
-					const authority = this.#database.bindings.brokerAuthority();
-					const neverAdmitted =
-						authority !== null &&
-						(this.#promptBusyRefused(prior) ||
-							prior.eventIds.every((eventId) =>
-								isDurableNoSendFailureForOperation(
-									this.#database.monitors.failure(eventId),
-									prior.sessionId,
-									prior.opRef,
-								),
-							));
-					if (!neverAdmitted) throw new AuthoringResultUnavailableError("output_pending");
-				}
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
+					throw new AuthoringResultUnavailableError("output_pending");
 				forget();
 				return undefined;
 			}
@@ -2189,6 +2179,17 @@ export class MonitorPropagator {
 		}
 		return undefined;
 	}
+	/** A moved binding needs the same complete no-send evidence as an in-place retry. */
+	#batchNeverSent(turn: AuthoringTurnPointer): boolean {
+		return (
+			this.#database.bindings.brokerAuthority() !== null &&
+			turn.eventIds.length > 0 &&
+			turn.eventIds.every((eventId) =>
+				isDurableNoSendFailureForOperation(this.#database.monitors.failure(eventId), turn.sessionId, turn.opRef),
+			)
+		);
+	}
+
 	/** Exact authority-scoped no-send evidence for this session and prompt. */
 	#promptBusyRefused(turn: AuthoringTurnPointer): boolean {
 		const authority = this.#database.bindings.brokerAuthority();
@@ -2900,7 +2901,7 @@ export class MonitorPropagator {
 		note: string,
 	): boolean {
 		if (isSilentOutput(note)) return false;
-		if (!monitor.channelTarget && !this.#ownerTarget) return true;
+		if (!resolvePublicationTarget(monitor, this.#ownerTarget)) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}
 	#isContractEcho(
@@ -2972,6 +2973,15 @@ function completedAuthoringTurn(status: StatusReport["status"]): boolean {
  */
 function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
 	return requiresOperatorHold(projectOpState(status));
+}
+
+/**
+ * Resolve only accounted failures. An error code describes the failure, not
+ * whether execution ended; missing/unknown receipts retain the operator hold.
+ * Replacing the session cannot supply end proof for the old operation (#918).
+ */
+function isResolvedFailure(status: StatusReport["status"]): boolean {
+	return status.status === "failed" && !isUnaccountedTerminal(status);
 }
 
 /**
