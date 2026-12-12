@@ -1022,20 +1022,8 @@ async function runRestartStackWithLease(
 				step.brokerRecoveryState = "recovery_required";
 				step.brokerRecoveryReason = originalFailure;
 				try {
-					// Roll back the pin FIRST before attempting to restore the broker (#929).
-					// The broker must run on the previous version that was successfully running.
-					if (pinFlippedVersion !== undefined && previousPinVersion !== undefined) {
-						try {
-							await flipGjcPin({ home: options.home, version: previousPinVersion });
-							pinFlippedVersion = undefined;
-						} catch (pinRollbackError) {
-							step.detail = `${originalFailure}; gjc pin rollback failed: ${pinRollbackError instanceof Error ? pinRollbackError.message : String(pinRollbackError)}`;
-							step.brokerRecoveryState = "recovery_required";
-							step.brokerRecoveryReason = step.detail;
-							throw pinRollbackError;
-						}
-					}
-
+					// Recovery launches the installed update's broker host, which checks
+					// gjc/current against its new release manifest, not the old pin.
 					// Skip the rejected drain assertion, but still wait for manager settlement.
 					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
 					const restoreIssuedAt = now();
@@ -1045,7 +1033,8 @@ async function runRestartStackWithLease(
 						step.brokerRecoveryState = "recovery_required";
 						step.brokerRecoveryReason = step.detail;
 					} else {
-						// Restore command succeeded, verify the broker came back
+						// A verification failure does not mean the new process stopped.
+						brokerStepStartedNewBroker = true;
 						let verifyError: string | undefined;
 						let restored: RestartStepResult | undefined;
 						try {
@@ -1099,7 +1088,6 @@ async function runRestartStackWithLease(
 			// new broker (stop, provision, or start command failure); once the
 			// start command succeeded the new broker runs on the flipped pin, so a
 			// later failure must not roll the pin back (#876).
-			// Note: If we already rolled back the pin during broker recovery above, we don't do it again.
 			if (
 				pinFlippedVersion !== undefined &&
 				previousPinVersion !== undefined &&

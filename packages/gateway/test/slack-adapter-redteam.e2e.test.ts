@@ -191,11 +191,11 @@ for (const explicit of [false, true]) {
 test("RT-SLACK-34 plain channel reply threads under the triggering message; an explicit target wins", async () => {
 	const f = await fixture({ "slack:C1": { engagement: "mention-open" } }, "plain reply");
 	await f.adapter.requestInbound("C1:2.0", origin, "plain", engagement);
-	await settle();
+	await eventually(() => f.posts.length > 0);
 	expect(f.posts).toEqual([["C1", "plain reply", "2.0"]]);
 	const explicit = await fixture({ "slack:C1": { engagement: "mention-open" } }, "[REPLY:C1:9.0] elsewhere");
 	await explicit.adapter.requestInbound("C1:3.0", origin, "plain", engagement);
-	await settle();
+	await eventually(() => explicit.posts.length > 0);
 	expect(explicit.posts).toEqual([["C1", "elsewhere", "9.0"]]);
 });
 

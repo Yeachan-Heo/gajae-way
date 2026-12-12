@@ -2201,7 +2201,7 @@ test("broker restart with superseded drain does not attempt recovery", async () 
 	}
 });
 
-test("broker restart with flipped pin rolls back pin before restoring broker", async () => {
+test("drain recovery starts and keeps the gjc pin required by the installed broker host", async () => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
 	await mkdir(binDir);
@@ -2225,10 +2225,11 @@ test("broker restart with flipped pin rolls back pin before restoring broker", a
 	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
 	await mkdir(join(home, "broker", "provision"), { recursive: true });
 	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-	await writeFile(join(binDir, "package.json"), JSON.stringify({ version: newVersion }));
+	await writeFile(join(binDir, "package.json"), JSON.stringify({ gjc: { version: newVersion } }));
 
 	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	const commands: string[][] = [];
+	let bootstrapPin: string | undefined;
 	let brokerStopped = false;
 	let brokerRunning = true;
 	let assertActiveCallsSinceStop = 0;
@@ -2241,7 +2242,7 @@ test("broker restart with flipped pin rolls back pin before restoring broker", a
 			trigger: "update",
 			platform: "darwin",
 			uid: 501,
-			binDir: BIN_DIR,
+			binDir,
 			env: { ...process.env, HOME: home },
 			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
@@ -2255,9 +2256,8 @@ test("broker restart with flipped pin rolls back pin before restoring broker", a
 					return 0;
 				}
 				if (command[1] === "bootstrap") {
-					// Verify that pin has been rolled back BEFORE bootstrap is called
-					const currentPinLink = await readlink(currentLink);
-					expect(currentPinLink).toBe(oldVersion);
+					bootstrapPin = await readlink(currentLink);
+					if (bootstrapPin !== newVersion) return 1;
 
 					brokerLease = await acquireLease(home, "broker");
 					brokerRunning = true;
@@ -2306,9 +2306,9 @@ test("broker restart with flipped pin rolls back pin before restoring broker", a
 		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
 		expect(bootstrapCommand).toBeDefined();
 
-		// Verify pin was rolled back
-		const finalPinLink = await readlink(currentLink);
-		expect(finalPinLink).toBe(oldVersion);
+		expect(bootstrapPin).toBe(newVersion);
+		expect(await readlink(currentLink)).toBe(newVersion);
+		expect(receipt.state).toBe("failed");
 
 		// Verify broker recovery was successful
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
