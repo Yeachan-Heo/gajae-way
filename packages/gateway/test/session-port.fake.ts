@@ -14,7 +14,7 @@ import type {
 	SessionActivity,
 	SessionBindInput,
 	SessionBinding,
-	SessionCompactionStatus,
+	SessionCompactionResult,
 	SessionLiveness,
 	SessionPort,
 	SessionRequestInput,
@@ -144,12 +144,13 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
-	readonly closes: Array<{ sessionId: string; repo: string }> = [];
+	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
 	/** Per-session close attempts: errors preserve the live host; undefined succeeds. */
 	readonly closeOutcomes = new Map<string, Array<Error | undefined>>();
 	readonly statusReads: Array<{ sessionId: string; repo: string; opRef: string; relayUsed: boolean }> = [];
 	readonly #sessions = new Map<string, string>();
 	readonly #sessionStates = new Map<string, BrokerSession>();
+	readonly #exitedHosts = new Set<string>();
 	readonly #resumeFailures = new Map<string, Error>();
 	readonly #operations = new Map<string, Operation>();
 	readonly #transcripts = new Map<string, string[]>();
@@ -214,7 +215,7 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#sessionStates.get(input.sessionId);
 	}
 
-	async close(input: { sessionId: string; repo: string }): Promise<void> {
+	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
 		this.closes.push(input);
 		const outcome = this.closeOutcomes.get(input.sessionId)?.shift();
 		if (outcome) throw outcome;
@@ -284,12 +285,35 @@ export class ScriptedSessionPort implements SessionPort {
 		this.#activity.set(sessionId, { state, at });
 	}
 
+	readonly #hostIncarnations = new Map<string, string>();
+
+	/** The host process identity `session inspect` reports; a revived host gets a new one. */
+	setHostIncarnation(sessionId: string, hostIncarnation: string): void {
+		this.#hostIncarnations.set(sessionId, hostIncarnation);
+	}
+
 	/** Broker liveness from the scripted state table; an unseeded id is disowned, like an id the broker never indexed. */
 	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
 		const state = this.#sessionStates.get(input.sessionId);
 		if (!state) return { live: undefined, disowned: true };
 		const activity = this.#activity.get(input.sessionId);
-		return { live: state.live, disowned: false, ...(activity ? { activity } : {}) };
+		const hostIncarnation = this.#hostIncarnations.get(input.sessionId);
+		return {
+			live: state.live,
+			disowned: false,
+			...(activity ? { activity } : {}),
+			...(hostIncarnation ? { hostIncarnation } : {}),
+		};
+	}
+
+	async hostExited(input: { sessionId: string; repo: string }): Promise<boolean> {
+		return this.#exitedHosts.has(input.sessionId);
+	}
+
+	/** Explicit process-exit evidence, independent of broker liveness. */
+	setHostExited(sessionId: string, exited: boolean): void {
+		if (exited) this.#exitedHosts.add(sessionId);
+		else this.#exitedHosts.delete(sessionId);
 	}
 
 	async resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding> {
@@ -448,7 +472,7 @@ export class ScriptedSessionPort implements SessionPort {
 							clientRef: input.opRef,
 							terminalAt: operation.terminalAt,
 							receiptState: "present",
-							outcome: { reason: "end_turn" },
+							outcome: operation.terminalOutcome ?? { reason: "end_turn" },
 						}
 					: operation.state === "failed"
 						? {
@@ -565,7 +589,7 @@ export class ScriptedSessionPort implements SessionPort {
 		sessionId: string;
 		repo: string;
 		originKey: string;
-	}): Promise<{ readonly status: SessionCompactionStatus }> {
+	}): Promise<SessionCompactionResult> {
 		return { status: "unavailable" };
 	}
 
@@ -828,7 +852,18 @@ export class ScriptedSessionPort implements SessionPort {
 		this.#resumeFailures.set(sessionId, new Error(message));
 	}
 
-	seedOperation(opRef: string, sessionId: string, state: Operation["state"] = "in_flight", text = ""): void {
+	/**
+	 * Seed an operation the port never sent. `terminalOutcome` overrides the
+	 * canonical successful `end_turn` stop so a test can model a turn that ended
+	 * without completing (refusal, max_tokens, cancellation).
+	 */
+	seedOperation(
+		opRef: string,
+		sessionId: string,
+		state: Operation["state"] = "in_flight",
+		text = "",
+		terminalOutcome?: Record<string, string>,
+	): void {
 		const existing = this.#operations.get(opRef);
 		const now = Date.now();
 		this.#operations.set(opRef, {
@@ -836,6 +871,7 @@ export class ScriptedSessionPort implements SessionPort {
 			state,
 			text,
 			startedAt: existing?.startedAt ?? now,
+			...(terminalOutcome ? { terminalOutcome } : {}),
 			...(state !== "in_flight" ? { terminalAt: now } : {}),
 		});
 	}
@@ -1010,6 +1046,8 @@ type Operation = {
 	failureOutcome?: Record<string, string>;
 	readonly startedAt: number;
 	terminalAt?: number;
+	/** Terminal stop facts for a `terminal_ok` turn that did not complete. */
+	readonly terminalOutcome?: Record<string, string>;
 	readonly commandId?: string;
 	readonly turnId?: string;
 	omitStartedAtForOp?: boolean;
