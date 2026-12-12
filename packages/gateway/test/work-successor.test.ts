@@ -30,7 +30,18 @@ function git(cwd: string, ...args: string[]) {
 	return result.stdout.toString().trim();
 }
 function pushLaneCommit(cwd: string) {
-	git(cwd, "commit", "--allow-empty", "-m", "lane progress");
+	// The managed clone does not inherit the source repository's local Git identity.
+	git(
+		cwd,
+		"-c",
+		"user.name=Recovery fixture",
+		"-c",
+		"user.email=recovery@example.invalid",
+		"commit",
+		"--allow-empty",
+		"-m",
+		"lane progress",
+	);
 	git(cwd, "push", "-u", "origin", git(cwd, "branch", "--show-current"));
 	return git(cwd, "rev-parse", "HEAD");
 }
@@ -1240,6 +1251,7 @@ async function successorAwaitingChecks() {
 	const successor = await f.manager.start(f.request());
 	if (!successor.started) throw new Error("unexpected successor hold");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
+	git(initial.cwd, "config", "user.useConfigOnly", "true");
 	const headSha = pushLaneCommit(initial.cwd);
 	f.port.complete(successor.opRef, "first isolated work completed");
 	await until(() => f.job("authorized-successor").state === "awaiting_checks");
