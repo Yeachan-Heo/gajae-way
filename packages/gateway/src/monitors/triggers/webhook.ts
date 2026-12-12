@@ -27,29 +27,28 @@ export function startWebhook(options: {
 			const url = new URL(request.url);
 			const key = request.headers.get("idempotency-key");
 			const lookup = request.method === "GET" && key !== null;
-			if ((request.method !== "POST" && !lookup) || !url.pathname.startsWith("/hook/"))
-				return new Response("not found", { status: 404 });
+			const headers = lookup ? { "Cache-Control": "no-store" } : undefined;
+			const reject = (status: number, message: string) => new Response(message, { status, headers });
+			if ((request.method !== "POST" && !lookup) || !url.pathname.startsWith("/hook/")) return reject(404, "not found");
 			const monitor = options.monitors().find((item) => item.route === url.pathname.slice(6));
-			if (!monitor) return new Response("not found", { status: 404 });
+			if (!monitor) return reject(404, "not found");
 			if (key !== null && !/^[\x21-\x7e]{1,256}$/.test(key))
-				return new Response("idempotency-key must be 1–256 visible ASCII characters without spaces", { status: 400 });
+				return reject(400, "idempotency-key must be 1–256 visible ASCII characters without spaces");
 			if (key !== null && !monitor.auth)
-				return new Response("keyed admission and receipt lookup require configured webhook authentication", {
-					status: 401,
-				});
+				return reject(401, "keyed admission and receipt lookup require configured webhook authentication");
 			const length = Number(request.headers.get("content-length"));
-			if (Number.isFinite(length) && length > 256 * 1024) return new Response("too large", { status: 413 });
+			if (Number.isFinite(length) && length > 256 * 1024) return reject(413, "too large");
 			const body = new Uint8Array(await request.arrayBuffer());
-			if (body.byteLength > 256 * 1024) return new Response("too large", { status: 413 });
+			if (body.byteLength > 256 * 1024) return reject(413, "too large");
 			if ((nonLoopback && !monitor.auth) || (monitor.auth && !authenticated(request, body, monitor.auth, nonces)))
-				return new Response("unauthorized", { status: 401 });
+				return reject(401, "unauthorized");
 			if (lookup) {
-				if (!options.lookup) return new Response("receipt lookup unavailable", { status: 503 });
+				if (!options.lookup) return reject(503, "receipt lookup unavailable");
 				try {
 					const receipt = options.lookup(monitor.monitorId, key);
-					return receipt ? Response.json(receipt) : new Response("not admitted", { status: 404 });
+					return receipt ? Response.json(receipt, { headers }) : reject(404, "not admitted");
 				} catch {
-					return new Response("receipt lookup unavailable", { status: 503 });
+					return reject(503, "receipt lookup unavailable");
 				}
 			}
 			let payload: unknown;

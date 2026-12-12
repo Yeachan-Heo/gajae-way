@@ -171,6 +171,24 @@ test("keyed mode requires auth even on loopback; keyless behavior remains unchan
 	expect((await f.request(undefined, "", "GET")).status).toBe(404);
 });
 
+test("HMAC receipt lookups forbid caching across keys, including misses and errors", async () => {
+	const f = await fixture("hmac");
+	await f.request("signed");
+	const responses = [
+		await f.request("signed", "", "GET"),
+		await f.request("missing", "", "GET"),
+		await f.request("signed", "", "GET", "test", false),
+		await f.request("invalid key", "", "GET"),
+	];
+	expect(responses.map((response) => response.status)).toEqual([200, 404, 401, 400]);
+	expect(responses.map((response) => response.headers.get("cache-control"))).toEqual([
+		"no-store",
+		"no-store",
+		"no-store",
+		"no-store",
+	]);
+});
+
 test("HMAC keyed admission and lookup use scoped signatures; keyless HMAC unchanged", async () => {
 	const f = await fixture("hmac");
 	const receipt = await (await f.request("signed")).json();
