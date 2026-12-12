@@ -851,6 +851,7 @@ export interface WorkStatusParams {
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
 	readonly sessionId: string;
@@ -943,6 +944,31 @@ export interface WorkRetireParams {
 	readonly allDead?: boolean;
 }
 
+export interface WorkDisposition {
+	readonly key: string;
+	readonly opRef: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly at: string;
+	readonly priorState: "awaiting_operator";
+}
+export interface WorkDisposeParams {
+	readonly name: string;
+	readonly opRef: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly callerSessionId?: string;
+	readonly dryRun?: boolean;
+}
+export interface WorkDisposeResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly disposition: WorkDisposition;
+}
+
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
  * so the next `work.run` for that name creates a fresh session. A lane with an
@@ -1012,6 +1038,7 @@ export interface WorkJobsResult {
 	readonly total: number;
 	readonly offset: number;
 	readonly jobs: Array<{
+		readonly disposition?: WorkDisposition;
 		readonly job_id: string;
 		readonly lane_key: string;
 		readonly state: string;
@@ -1471,6 +1498,7 @@ export interface VerbCatalogV01 {
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
+	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -1524,6 +1552,7 @@ export const VERBS_V01 = [
 	"work.steer",
 	"work.jobs",
 	"work.retire",
+	"work.dispose",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
