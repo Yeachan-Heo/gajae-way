@@ -180,6 +180,20 @@ Burst handling is per monitor and event type. The default is `coalesce`.
 
 Webhook binding defaults to loopback. A non-loopback bind requires both `webhook.exposeNonLoopback: true` and authentication on **every** webhook monitor. The runtime supports bearer secrets and HMAC secrets read from a credential file. HMAC requests require `x-gajaeway-timestamp`, `x-gajaeway-nonce`, and `x-gajaeway-signature`; timestamps must be within five minutes and nonces cannot be replayed in that window. Bodies are limited to 256 KiB. Put exposed ingress behind your normal authenticated network boundary as well.
 
+### Durable admission receipts
+
+Producers may opt in by sending `Idempotency-Key` on `POST /hook/<token>`. Keys are 1–256 visible ASCII characters without spaces, scoped to the authorized **monitor ID**, not globally. Keyed mode requires configured bearer or HMAC authentication, even on loopback; otherwise ingress returns `401` with an explanation. Requests without a key retain the existing empty `202` response and admit independently.
+
+A keyed POST returns HTTP `202` with `{ "eventId": "...", "state": "admitted" }`. The key, payload hash and event insertion commit atomically. Repeating a key with the same parsed payload and event type returns the original receipt without another fire; a different payload or event type returns `409` without admission. JSON object ordering and whitespace are ignored (including nested objects); array order is significant. Non-JSON bodies are compared as decoded text. Use distinct stable keys for distinct source revisions.
+
+After an ambiguous response, send authenticated `GET /hook/<token>` with the same `Idempotency-Key` header and no body. HTTP `200` returns only the admission receipt; `404` means no receipt exists for that monitor/key. A `503` is uncertainty, not proof of non-admission. No payload or processing result is returned. A lost POST response can be recovered across gateway restarts; retrying the original key and payload cannot admit a second event.
+
+**Admission is not successful execution or exactly-once external effects.** Existing overlap, burst and recovery policies still apply. Reconcile durable action receipts by source revision before repeating an external action. Even after processing ends, lookup reports `state: "admitted"`, not a delivery or completion claim.
+
+Bearer authentication is unchanged. For keyed HMAC requests the signed bytes are UTF-8 `${timestamp}.${nonce}.${JSON.stringify([method, pathname, key])}.` followed by the exact request body bytes (`method` is uppercase, `pathname` is `/hook/<token>`, and GET has an empty body). The signature is the lowercase hex HMAC-SHA256. A retry or lookup needs a fresh nonce and timestamp; the stable idempotency key is **not** the nonce. Keyless HMAC signing remains `${timestamp}.${nonce}.` followed by the body, unchanged.
+
+Receipts persist in the existing SQLite `meta` table in the event admission transaction. There is no schema migration, time-based expiry or automatic pruning, including after event-history retention. Records therefore grow with admitted keys. Explicit audited pruning with a producer retention agreement is a follow-up; deleting keys prematurely would permit duplicate admission. Monitor removal revokes its route and does not transfer receipts to a replacement monitor.
+
 ## CLI
 
 ```sh

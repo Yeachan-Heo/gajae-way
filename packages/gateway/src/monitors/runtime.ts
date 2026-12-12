@@ -127,7 +127,8 @@ export class MonitorRuntime {
 			port: config.port,
 			exposeNonLoopback: config.exposeNonLoopback,
 			monitors: () => records,
-			submit: (monitorId, eventType, payload) => this.#propagator.submit(monitorId, eventType, payload),
+			submit: (monitorId, eventType, payload, key) => this.#propagator.submit(monitorId, eventType, payload, key),
+			lookup: (monitorId, key) => this.#propagator.webhookReceipt(monitorId, key),
 		});
 		this.#stops.push(() => server.stop(true));
 	}
