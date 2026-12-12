@@ -67,6 +67,10 @@ export interface RestartStep {
 	binaryModifiedAt?: string;
 	agentSync?: { readonly command: readonly string[]; readonly exitStatus: number; readonly error?: string };
 	detail?: string;
+	/** Broker recovery state: recovered (stop + restore succeeded), recovery_required (restore failed or not attempted), or not_attempted (conditions not met). */
+	brokerRecoveryState?: "recovered" | "recovery_required" | "not_attempted";
+	/** Reason for recovery state, if recovery_required or not_attempted. */
+	brokerRecoveryReason?: string;
 }
 
 export interface RestartReceipt {
@@ -975,59 +979,90 @@ async function runRestartStackWithLease(
 		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
 			receipt.state = step.result === "stale" ? "stale" : "failed";
 
-			// Restore the broker if it was successfully stopped but a drain failure occurred
-			// (e.g., drain assertion during provision). Only restore if the new broker
-			// hasn't been started yet (#929). Only attempt recovery for drain-related failures,
-			// not for other command failures (e.g., broker_agent_unrecoverable).
-			const isDrainRelatedFailure =
+			// Restore the broker if it was successfully stopped but a drain-deadline failure occurred
+			// (from assertActive, not from superseded). Only restore if the new broker
+			// hasn't been started yet (#929). Only attempt recovery for drain-deadline failures,
+			// not for other command failures or superseded drains (#929).
+			const isDrainDeadlineFailure =
 				step.detail !== undefined &&
-				(step.detail.includes("persona turn delivery was not confirmed") ||
-					step.detail.includes("drain") ||
-					step.detail.includes("gateway restart drain"));
+				step.detail.includes("persona turn delivery was not confirmed") &&
+				!step.detail.includes("superseded");
 			if (
 				step.label === "dev.gajaeway.broker" &&
 				brokerStopSucceeded &&
 				!brokerStepStartedNewBroker &&
 				receipt.trigger === "update" &&
-				isDrainRelatedFailure
+				isDrainDeadlineFailure
 			) {
 				const originalFailure = step.detail;
+				step.brokerRecoveryState = "recovery_required";
+				step.brokerRecoveryReason = originalFailure;
 				try {
+					// Roll back the pin FIRST before attempting to restore the broker (#929).
+					// The broker must run on the previous version that was successfully running.
+					if (pinFlippedVersion !== undefined && previousPinVersion !== undefined) {
+						try {
+							await flipGjcPin({ home: options.home, version: previousPinVersion });
+							pinFlippedVersion = undefined;
+						} catch (pinRollbackError) {
+							step.detail = `${originalFailure}; gjc pin rollback failed: ${pinRollbackError instanceof Error ? pinRollbackError.message : String(pinRollbackError)}`;
+							step.brokerRecoveryState = "recovery_required";
+							step.brokerRecoveryReason = step.detail;
+							throw pinRollbackError;
+						}
+					}
+
 					// Attempt to restore the broker with the old pin.
 					// Call runner directly (not runServiceCommand) to bypass drain checks,
 					// as the drain may still be in a failed state (#929).
 					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
 					const restoreStatus = await runner(restoreCommand);
 					if (restoreStatus !== 0) {
-						if (step.detail !== undefined) {
-							step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
-						}
+						step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
+						step.brokerRecoveryState = "recovery_required";
+						step.brokerRecoveryReason = step.detail;
 					} else {
 						// Restore command succeeded, verify the broker came back
 						const restoreIssuedAt = now();
-						const verifyResult = { result: "pending" as RestartStepResult, detail: undefined as string | undefined };
+						let verifyError: string | undefined;
 						try {
 							await verifyStep(step, restoreIssuedAt);
-							verifyResult.result = step.result;
-							verifyResult.detail = step.detail;
-						} catch {
-							// verifyStep shouldn't throw, but capture state if it does
+						} catch (error) {
+							// Capture the thrown verify error (P3)
+							verifyError = error instanceof Error ? error.message : String(error);
 						}
-						if (verifyResult.result === "ok") {
-							// Broker successfully restored and verified; mark it as recovered in detail
+						if (step.result === "ok") {
+							// Broker successfully restored and verified; mark it as recovered
 							step.result = "failed"; // Keep result as failed since the step failed initially
 							step.detail = `${originalFailure}; broker recovered and verified`;
+							step.brokerRecoveryState = "recovered";
+							delete step.brokerRecoveryReason;
 						} else {
 							// Restore succeeded but verification failed
 							step.result = "failed";
-							step.detail = `${originalFailure}; broker restore verification failed: ${verifyResult.detail ?? "unknown reason"}`;
+							const verifyMsg = verifyError ?? step.detail ?? "unknown reason";
+							step.detail = `${originalFailure}; broker restore verification failed: ${verifyMsg}`;
+							step.brokerRecoveryState = "recovery_required";
+							step.brokerRecoveryReason = step.detail;
 						}
 					}
 				} catch (restoreError) {
 					step.result = "failed";
-					if (step.detail !== undefined) {
-						step.detail = `${originalFailure}; broker restore error: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
-					}
+					step.detail = `${originalFailure}; broker restore error: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+					step.brokerRecoveryState = "recovery_required";
+					step.brokerRecoveryReason = step.detail;
+				}
+			} else if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
+				// Broker step failed but conditions weren't met for recovery attempt
+				if (!brokerStopSucceeded) {
+					step.brokerRecoveryState = "not_attempted";
+					step.brokerRecoveryReason = "broker was not successfully stopped";
+				} else if (brokerStepStartedNewBroker) {
+					step.brokerRecoveryState = "not_attempted";
+					step.brokerRecoveryReason = "new broker was already started";
+				} else if (!isDrainDeadlineFailure) {
+					step.brokerRecoveryState = "not_attempted";
+					step.brokerRecoveryReason = "failure was not a drain-deadline failure";
 				}
 			}
 
@@ -1035,6 +1070,7 @@ async function runRestartStackWithLease(
 			// new broker (stop, provision, or start command failure); once the
 			// start command succeeded the new broker runs on the flipped pin, so a
 			// later failure must not roll the pin back (#876).
+			// Note: If we already rolled back the pin during broker recovery above, we don't do it again.
 			if (
 				pinFlippedVersion !== undefined &&
 				previousPinVersion !== undefined &&
@@ -1384,6 +1420,8 @@ export function renderRestartReceipt(
 			step.processStartedAt === undefined ? undefined : `started=${step.processStartedAt}`,
 			step.binaryModifiedAt === undefined ? undefined : `binary=${step.binaryModifiedAt}`,
 			step.agentSync?.error === undefined ? undefined : `agentSync.error=${step.agentSync.error}`,
+			step.brokerRecoveryState === undefined ? undefined : `recovery=${step.brokerRecoveryState}`,
+			step.brokerRecoveryReason === undefined ? undefined : `recoveryReason: ${step.brokerRecoveryReason}`,
 			step.detail,
 		].filter((fact) => fact !== undefined);
 		lines.push(`${step.label}: ${step.result}${facts.length > 0 ? ` ${facts.join(" ")}` : ""}`);
