@@ -337,6 +337,35 @@ test("a different origin's unresolved create does not prevent disposition", asyn
 	expect((await f.governor.retire("a", "operator")).retired).toBe(true);
 });
 
+test("absent clientRef in terminal evidence allows disposition when outer operationRef validates", async () => {
+	const f = await fixture();
+	// Set receiptState to unknown with absent clientRef; should be accepted
+	f.patchRuntime({
+		terminal: {
+			kind: "broker",
+			observedAt: END,
+			reasonCode: "terminal_uncertain",
+			status: { status: "terminal_ok", clientRef: undefined, receiptState: "unknown" },
+		},
+	});
+	f.putHistory({ state: "awaiting_operator", attempts: [{ ...f.closed.attempts[0], endState: "terminal_uncertain" }] });
+	expect((await f.governor.retire("a", "operator")).retired).toBe(true);
+});
+
+test("legacy 3-element create scope with different origin does not prevent disposition", async () => {
+	const f = await fixture();
+	// Insert a legacy 3-element create scope [originKey, epoch, repo] from a different origin
+	f.database.transaction((tx) =>
+		f.database.bindings.beginBrokerOperation(tx, f.authority, {
+			operation: "session.create",
+			scope: JSON.stringify(["work/task/other", 0, "/different/repo"]),
+			operationRef: "gw-create-legacy",
+			requestJson: "{}",
+		}),
+	);
+	expect((await f.governor.retire("a", "operator")).retired).toBe(true);
+});
+
 test("a superseded-epoch create intent still fences disposition", async () => {
 	const f = await fixture();
 	const scope = JSON.stringify([f.sessionKey, 0]);
@@ -663,13 +692,6 @@ for (const receiptState of ["missing", "unknown"] as const) {
 			(f: Fixture) =>
 				f.patchRuntime({
 					terminal: { ...f.terminal(), status: { ...f.terminal().status, clientRef: "gw-other" } },
-				}),
-		],
-		[
-			"absent client reference",
-			(f: Fixture) =>
-				f.patchRuntime({
-					terminal: { ...f.terminal(), status: { ...f.terminal().status, clientRef: undefined } },
 				}),
 		],
 		[

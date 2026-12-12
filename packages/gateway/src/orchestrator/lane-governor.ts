@@ -437,7 +437,8 @@ export class LaneGovernor {
 						runtime.settledAt === null ||
 						runtime.decision === "recovery_indeterminate" ||
 						terminal?.kind !== "broker" ||
-						terminal.status?.clientRef !== attempt.opRef ||
+						!terminal.status ||
+						(terminal.status.clientRef ?? attempt.opRef) !== attempt.opRef ||
 						!["present", "missing", "unknown"].includes(terminal.status.receiptState ?? "") ||
 						terminalEvidence(terminal.status, terminal.observedAt)?.reasonCode !== terminal.reasonCode ||
 						workAttemptEndState(terminal.reasonCode) !== attempt.endState

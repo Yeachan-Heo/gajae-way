@@ -436,14 +436,23 @@ export class BindingsGroup {
 			.all(key) as Array<{ scope: string; state: string }>;
 		const creates = operations.filter((operation) => {
 			const scope: unknown = JSON.parse(operation.scope);
-			if (
-				!Array.isArray(scope) ||
-				scope.length !== 2 ||
-				typeof scope[0] !== "string" ||
-				!Number.isSafeInteger(scope[1]) ||
-				scope[1] < 0
-			)
+			if (!Array.isArray(scope)) throw new Error("invalid broker create scope");
+			// Accept both 2-element (current) [originKey, epoch]
+			// and 3-element (legacy) [originKey, epoch, repo]
+			if (scope.length === 2) {
+				if (typeof scope[0] !== "string" || !Number.isSafeInteger(scope[1]) || scope[1] < 0)
+					throw new Error("invalid broker create scope");
+			} else if (scope.length === 3) {
+				if (
+					typeof scope[0] !== "string" ||
+					!Number.isSafeInteger(scope[1]) ||
+					scope[1] < 0 ||
+					typeof scope[2] !== "string"
+				)
+					throw new Error("invalid broker create scope");
+			} else {
 				throw new Error("invalid broker create scope");
+			}
 			return scope[0] === originKey;
 		});
 		return { bindings, creates };
