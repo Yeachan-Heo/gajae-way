@@ -508,23 +508,31 @@ export class MonitorPropagator {
 		}
 		this.#claims.clear();
 	}
-	submit(monitorId: string, eventType: string, payload: unknown): string {
+	webhookReceipt(monitorId: string, key: string) {
+		return this.#database.monitors.webhookReceipt(monitorId, key);
+	}
+
+	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
 		if (typeof eventType !== "string" || !eventType) throw new Error("event type is required");
 		const eventId = crypto.randomUUID();
 		const firedAt = new Date().toISOString();
-		const skippedBy = this.#database.transaction((tx) =>
-			this.#database.monitors.eventCreate(tx, {
+		const admission = this.#database.transaction((tx) => {
+			const row = {
 				eventId,
 				monitorId,
 				eventType,
 				payloadJson: JSON.stringify(payload ?? null),
 				firedAt,
 				overlap: monitor.overlap,
-			}),
-		);
+			};
+			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
+			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+		});
+		if (!admission.created) return admission.eventId;
+		const { skippedBy } = admission;
 		if (skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt }, skippedBy);
 			return eventId;
