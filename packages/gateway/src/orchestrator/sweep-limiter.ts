@@ -300,25 +300,6 @@ export async function sweepHandOn<T>(work: () => Promise<T>): Promise<T> {
 }
 
 /**
- * Runs `run` at most once at a time: a call while the previous run is still in
- * flight is skipped (logged), and a failed run clears the guard.
- */
-export function singleFlight(subsystem: string, run: () => Promise<void>, log: (line: string) => void): () => void {
-	let inFlight: Promise<void> | undefined;
-	return () => {
-		if (inFlight) {
-			log(`reconcile_sweep_skipped subsystem=${subsystem} reason=in_flight`);
-			return;
-		}
-		const current = run().finally(() => {
-			inFlight = undefined;
-		});
-		current.catch(() => {});
-		inFlight = current;
-	};
-}
-
-/**
  * A control operation. Inside sweep scope it runs as ordinary interactive work
  * (its CLI calls do not take the sweep read slot), and the unit hands its
  * persona sweep turn to the next origin.

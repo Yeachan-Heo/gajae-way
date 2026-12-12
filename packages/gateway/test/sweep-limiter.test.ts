@@ -9,7 +9,6 @@ import {
 	SWEEP_READ_TIMEOUT_MS,
 	SweepLimiter,
 	SweepTurns,
-	singleFlight,
 	sweepControl,
 	sweepHandOn,
 } from "../src/orchestrator/sweep-limiter";
@@ -279,31 +278,6 @@ test("sweepHandOn keeps the sweep scope while handing the turn on", async () => 
 	next?.release();
 	turn.release();
 	expect(seen).toEqual([true]);
-});
-
-test("singleFlight skips a run while one is in flight and a failed run clears the guard", async () => {
-	const logs: string[] = [];
-	let runs = 0;
-	const gate = Promise.withResolvers<void>();
-	let fail = true;
-	const tick = singleFlight(
-		"persona",
-		async () => {
-			runs++;
-			await gate.promise;
-			if (fail) throw new Error("sweep failed");
-		},
-		(line) => logs.push(line),
-	);
-	tick();
-	tick();
-	expect(runs).toBe(1);
-	expect(logs).toEqual(["reconcile_sweep_skipped subsystem=persona reason=in_flight"]);
-	gate.resolve();
-	await Bun.sleep(1);
-	fail = false;
-	tick();
-	expect(runs).toBe(2);
 });
 
 test("BrokerSessionPort control methods leave the sweep scope; host termination hands the turn on but keeps its reads in scope", async () => {
