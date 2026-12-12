@@ -20,6 +20,11 @@ const TERMINAL_JOB_STATES = new Set(["done", "aborted"]);
  * path, including a status/transport error after an accepted send). Retiring
  * such a lane needs runtime evidence; only `completed` is broker-proven.
  */
+/**
+ * How long a dead-session sweep probe may wait for a slot in the shared gjc
+ * command pool: one reconcile period. Its 10s timeout starts once it has the slot.
+ */
+export const DEAD_SWEEP_PROBE_QUEUE_MS = 60_000;
 const UNPROVEN_END_STATES = new Set(["attempt_ended", "terminal_uncertain", "terminal_missing_receipt", "failed"]);
 
 /**
@@ -85,7 +90,7 @@ export interface SweepNomination {
 	readonly now: number;
 }
 
-export type LaneForceRetireReason = "session_dead" | "session_disowned" | "operator_retired";
+export type LaneForceRetireReason = "session_dead" | "session_disowned" | "operator_retired" | "operator_abandoned";
 type ForceRetireSettlement = (name: string, opRef: string, reason: LaneForceRetireReason, endedAt: string) => boolean;
 
 export interface LaneGovernorOptions {
@@ -379,9 +384,11 @@ export class LaneGovernor {
 	 * Force-retire a lane whose session is provably dead or disowned by the broker.
 	 * Unlike normal retire, this skips attempt-state checks and requires liveness
 	 * proof that the session is gone. If successful, closes as host_lost and rebinds
-	 * the epoch with reason operator_force.
+	 * the epoch with reason operator_force. For the dead-session sweep (`deadSweep`)
+	 * each proof gets the sweep's queue budget and the proof taken under the lock
+	 * must say dead or disowned, so the sweep never takes the operator-abandonment path.
 	 */
-	forceRetire(name: string): Promise<LaneRetireOutcome> {
+	forceRetire(name: string, deadSweep = false): Promise<LaneRetireOutcome> {
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({
 				retired: false,
@@ -395,7 +402,7 @@ export class LaneGovernor {
 				await this.#recoveryGate?.();
 				if (this.#stopped)
 					return { retired: false as const, sessionKey: workSessionKey(name), reason: "gateway is stopping" };
-				return await this.#forceRetire(name);
+				return await this.#forceRetire(name, deadSweep);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_force_retire_failed name=${name} reason=${detail}`);
@@ -410,8 +417,9 @@ export class LaneGovernor {
 		return task;
 	}
 
-	#forceRetire(name: string): Promise<LaneRetireOutcome> {
+	#forceRetire(name: string, deadSweep: boolean): Promise<LaneRetireOutcome> {
 		const sessionKey = workSessionKey(name);
+		const probeQueueMs = deadSweep ? DEAD_SWEEP_PROBE_QUEUE_MS : undefined;
 		if (this.#database.bindings.isQuarantined("work", laneJobIdentity(name).jobId))
 			return Promise.resolve({ retired: false, sessionKey, reason: "broker_authority_quarantined" });
 		// Unlike normal retire, we check the lane exists but do NOT check if an attempt is open.
@@ -437,9 +445,115 @@ export class LaneGovernor {
 				}
 				repo = process.cwd();
 			}
-			// For force retire, we must have broker liveness proof that the session is dead or disowned.
-			const liveness = await this.#safeLiveness(lane.sessionId, repo);
-			if (liveness.live !== false && !liveness.disowned) {
+			// For force retire, we must have broker liveness proof that the session is dead or disowned,
+			// OR the session must be live but idle with an open attempt (operator abandonment).
+			const liveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
+			if (deadSweep && liveness.live !== false && !liveness.disowned)
+				return { retired: false, sessionKey, reason: "session is not proven dead or disowned" };
+			const isIdleEnough = lane.idleMs >= this.idleRetireMs;
+			const isOpenAttempt = lane.attemptOpen;
+
+			// For abandonment, we need broker evidence:
+			// 1. Session activity state is idle
+			// 2. Op status from broker is unknown with receiptState unknown (not in_flight, not accepted)
+			// 3. No background jobs (async tasks, bash) still running in the session host
+			const lastAttempt = record?.attempts.at(-1);
+			let canRetireAsAbandonment = false;
+			let brokerActivityIdle = false;
+			let opStatusUnknown = false;
+			let runningJobsEmpty = true;
+			if (liveness.live === true && !liveness.disowned && isIdleEnough && isOpenAttempt && lastAttempt) {
+				// Check broker activity state
+				try {
+					const brokerSession = await this.#port.inspect({ sessionId: lane.sessionId, repo });
+					if (brokerSession) {
+						brokerActivityIdle = brokerSession.activityState === "idle";
+					}
+				} catch (error) {
+					const detail = sanitizeDiagnostic(diagnostic(error));
+					this.#log(`lane_broker_inspect_failed name=${name} session=${lane.sessionId} reason=${detail}`);
+					// Conservative: cannot confirm idle, refuse abandonment
+					brokerActivityIdle = false;
+				}
+
+				// Check op status from broker
+				try {
+					const status = await this.#port.status({
+						sessionId: lane.sessionId,
+						repo,
+						opRef: lastAttempt.opRef,
+					});
+					const promptStatus = status.status.status;
+					const receiptState = status.status.receiptState;
+					// Unknown status with unknown receipt = safe to abandon
+					opStatusUnknown = promptStatus === "unknown" && (receiptState === undefined || receiptState === "unknown");
+				} catch (error) {
+					const detail = sanitizeDiagnostic(diagnostic(error));
+					this.#log(`lane_status_check_failed name=${name} opRef=${lastAttempt.opRef} reason=${detail}`);
+					// Conservative: cannot confirm status unknown, refuse abandonment
+					opStatusUnknown = false;
+				}
+
+				// Check for running background jobs (async tasks, bash) that would be terminated by close
+				if (brokerActivityIdle && opStatusUnknown && this.#port.runningJobs) {
+					try {
+						const jobs = await this.#port.runningJobs({ sessionId: lane.sessionId, repo });
+						runningJobsEmpty = jobs.length === 0;
+						if (!runningJobsEmpty) {
+							this.#log(
+								`lane_abandonment_refused name=${name} session=${lane.sessionId} reason=running_jobs count=${jobs.length}`,
+							);
+						}
+					} catch (error) {
+						const detail = sanitizeDiagnostic(diagnostic(error));
+						this.#log(`lane_running_jobs_check_failed name=${name} session=${lane.sessionId} reason=${detail}`);
+						// Conservative: cannot confirm jobs are empty, refuse abandonment
+						runningJobsEmpty = false;
+					}
+				}
+
+				// Allow abandonment only if all broker conditions and job status are met
+				canRetireAsAbandonment = brokerActivityIdle && opStatusUnknown && runningJobsEmpty;
+			}
+
+			// Allow retiring if:
+			// 1. Session is dead/disowned (normal case), OR
+			// 2. Session is live but idle with broker confirmation (operator abandonment), OR
+			// 3. Session is live but idle with an attempt already settled as operator_abandoned (may be retrying close after transient failure)
+			//    But only if there are no running jobs to protect independent background work.
+			const sessionIsDeadOrDisowned = liveness.live === false || liveness.disowned;
+			// For retry-after-transient-close-failure, only allow if the attempt was settled as operator_abandoned,
+			// not for other end reasons like session_dead or session_disowned from a reaped wait or other failure.
+			// Do not require isIdleEnough for retry: settlement's activity update has made the lane appear newly active.
+			// Instead, revalidate current liveness and running jobs; the abandonment intent is persisted in the terminal reason.
+			let isAlreadySettledAbandon = false;
+			let retryRunningJobsEmpty = true;
+			if (lastAttempt && lastAttempt.endedAt && liveness.live === true && !liveness.disowned) {
+				// Check if the attempt was settled with operator_abandoned reason
+				const runtime = this.#database.work.workAttemptGet(lastAttempt.opRef);
+				if (runtime && runtime.terminal?.reasonCode === "operator_abandoned") {
+					// Before allowing retry, verify no new running jobs have started since settlement
+					if (this.#port.runningJobs) {
+						try {
+							const jobs = await this.#port.runningJobs({ sessionId: lane.sessionId, repo });
+							retryRunningJobsEmpty = jobs.length === 0;
+							if (!retryRunningJobsEmpty) {
+								this.#log(
+									`lane_retry_abandon_refused name=${name} session=${lane.sessionId} reason=running_jobs count=${jobs.length}`,
+								);
+							}
+						} catch (error) {
+							const detail = sanitizeDiagnostic(diagnostic(error));
+							this.#log(`lane_retry_running_jobs_check_failed name=${name} session=${lane.sessionId} reason=${detail}`);
+							// Conservative: cannot confirm jobs are empty, refuse retry
+							retryRunningJobsEmpty = false;
+						}
+					}
+					isAlreadySettledAbandon = retryRunningJobsEmpty;
+				}
+			}
+
+			if (!sessionIsDeadOrDisowned && !canRetireAsAbandonment && !isAlreadySettledAbandon) {
 				this.#log(`lane_force_retire_rejected name=${name} session=${lane.sessionId} reason=session_still_live`);
 				return {
 					retired: false,
@@ -447,15 +561,23 @@ export class LaneGovernor {
 					reason: "session is still live; cannot force retire",
 				};
 			}
-			// Session is confirmed dead or disowned; the attempt owner closes the
-			// history and runtime row together before we retire the binding. A
-			// completed attempt may also own an unresolved checks cycle that must end
+
+			// Session is confirmed dead, disowned, or idle+open (operator abandonment).
+			// The attempt owner closes the history and runtime row together before we retire the binding.
+			// A completed attempt may also own an unresolved checks cycle that must end
 			// when its lane is force-retired.
-			const lastAttempt = record?.attempts.at(-1);
 			if (lastAttempt && (!lastAttempt.endedAt || record?.state === "awaiting_checks")) {
-				const reason: LaneForceRetireReason = liveness.disowned ? "session_disowned" : "session_dead";
+				let settleReason: LaneForceRetireReason;
+				if (canRetireAsAbandonment) {
+					// Operator force-retired an idle open attempt (broker status unknown)
+					settleReason = "operator_abandoned";
+				} else if (liveness.disowned) {
+					settleReason = "session_disowned";
+				} else {
+					settleReason = "session_dead";
+				}
 				const endedAt = new Date(this.#now()).toISOString();
-				if (!this.#forceRetireSettlement?.(name, lastAttempt.opRef, reason, endedAt)) {
+				if (!this.#forceRetireSettlement?.(name, lastAttempt.opRef, settleReason, endedAt)) {
 					const detail = "work attempt could not be settled";
 					this.#log(`lane_force_retire_failed name=${name} opRef=${lastAttempt.opRef} reason=${detail}`);
 					return { retired: false, sessionKey, reason: detail };
@@ -471,10 +593,18 @@ export class LaneGovernor {
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
 				this.#log(`lane_close_failed name=${name} session=${lane.sessionId} detail=${detail} action=force_close`);
-				// For force retire, we proceed even if close fails since we have liveness proof.
+				// On close failure, do a fresh liveness check before proceeding with rotateEpoch.
+				// Only proceed if we can confirm the host is dead/disowned; otherwise preserve the binding.
+				const closeFailureLiveness = await this.#safeLiveness(lane.sessionId, repo, probeQueueMs);
+				if (closeFailureLiveness.live !== false && !closeFailureLiveness.disowned) {
+					// Host may still be live or liveness is unknown; must not rotate epoch without confirmation it is dead/disowned.
+					return { retired: false, sessionKey, reason: `session close failed: ${detail}` };
+				}
+				// For dead/disowned sessions confirmed by fresh liveness check, proceed with rotation.
 			}
 			this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, sessionKey));
-			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=operator_force closed=${closed}`);
+			const logReason = canRetireAsAbandonment ? "operator_abandoned" : "operator_force";
+			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${logReason} closed=${closed}`);
 			return { retired: true, sessionKey, sessionId: lane.sessionId, closed, forced: true };
 		});
 	}
@@ -500,10 +630,10 @@ export class LaneGovernor {
 				}
 				repo = process.cwd();
 			}
-			const liveness = await this.#safeLiveness(lane.sessionId, repo);
+			const liveness = await this.#safeLiveness(lane.sessionId, repo, DEAD_SWEEP_PROBE_QUEUE_MS);
 			if (liveness.live !== false && !liveness.disowned) continue; // Session is still live
 			try {
-				const outcome = await this.forceRetire(lane.name);
+				const outcome = await this.forceRetire(lane.name, true);
 				if (outcome.retired) retired.push(lane.name);
 			} catch (error) {
 				const detail = sanitizeDiagnostic(diagnostic(error));
@@ -559,18 +689,26 @@ export class LaneGovernor {
 		};
 	}
 
-	async #liveness(sessionId: string, repo: string): Promise<{ live: boolean | undefined; disowned: boolean }> {
+	async #liveness(
+		sessionId: string,
+		repo: string,
+		queueTimeoutMs?: number,
+	): Promise<{ live: boolean | undefined; disowned: boolean }> {
 		if (!this.#port.liveness) return { live: undefined, disowned: false };
-		return await this.#port.liveness({ sessionId, repo });
+		return await this.#port.liveness({ sessionId, repo, queueTimeoutMs });
 	}
 
 	/**
 	 * Safe liveness probe: catches errors and logs them instead of throwing.
 	 * Errors are conservative: assume session is still alive (live: undefined).
 	 */
-	async #safeLiveness(sessionId: string, repo: string): Promise<{ live: boolean | undefined; disowned: boolean }> {
+	async #safeLiveness(
+		sessionId: string,
+		repo: string,
+		queueTimeoutMs?: number,
+	): Promise<{ live: boolean | undefined; disowned: boolean }> {
 		try {
-			return await this.#liveness(sessionId, repo);
+			return await this.#liveness(sessionId, repo, queueTimeoutMs);
 		} catch (error) {
 			const detail = sanitizeDiagnostic(diagnostic(error));
 			this.#log(`liveness_probe_failed session=${sessionId} repo=${repo} reason=${detail}`);

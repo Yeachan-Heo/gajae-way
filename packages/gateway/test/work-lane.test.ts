@@ -12,6 +12,7 @@ import {
 	closeAttempt,
 	createLaneJobRecord,
 	GjcCliError,
+	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
@@ -634,6 +635,153 @@ test("failed send after proven startup model remains uncertain without retry or 
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 });
 
+test("#790 transport_unavailable during send with unknown status marks attempt as send_undelivered (terminal)", async () => {
+	const f = await fixture();
+	// Override liveness to report idle activity
+	const originalLiveness = f.port.liveness.bind(f.port);
+	f.port.liveness = async (input) => {
+		const result = await originalLiveness(input);
+		return { ...result, activity: { state: "idle", at: Date.now() } };
+	};
+	f.port.send = async (input) => {
+		f.port.sendAttempts.push(input);
+		const error = new Error("Connection timeout") as Error & { details?: { code?: string } };
+		error.details = { code: "transport_unavailable" };
+		throw error;
+	};
+	// Override status to return "unknown" for the operation
+	f.port.status = async (input) => {
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "unknown" as const,
+			},
+			summaryCompleted: false,
+		};
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_undelivered" },
+	});
+	const sessionId = f.job().attempts[0]?.sessionId;
+	const opRef = f.job().attempts[0]!.opRef;
+	const runtime = f.db.work.workAttemptGet(opRef)!;
+	expect(runtime.sendPhase).toBe("uncertain");
+	expect(runtime.terminal).toMatchObject({ reasonCode: "send_undelivered" });
+	// Wait for observer to close the attempt in the job record
+	await until(() => f.job().attempts[0]?.endedAt !== undefined);
+	const attempt = f.job().attempts[0]!;
+	expect(attempt.endedAt).toBeDefined();
+	expect(attempt.endState).toBe("attempt_ended");
+	// Mark the session as dead to prove the operation was never delivered
+	f.port.setSessionState(sessionId, { live: false });
+	// Lane should now be retirable (session is dead and operation is unknown)
+	const retireResult = await f.lanes.retire("a", "operator");
+	expect(retireResult.retired).toBe(true);
+});
+
+test("#790 transport_unavailable with unknown status AND idle activity AND no accepted turn settles as send_undelivered", async () => {
+	const f = await fixture();
+	// Override liveness to report idle activity
+	const originalLiveness = f.port.liveness.bind(f.port);
+	f.port.liveness = async (input) => {
+		const result = await originalLiveness(input);
+		return { ...result, activity: { state: "idle", at: Date.now() } };
+	};
+	f.port.send = async (input) => {
+		f.port.sendAttempts.push(input);
+		const error = new Error("Connection timeout") as Error & { details?: { code?: string } };
+		error.details = { code: "transport_unavailable" };
+		throw error;
+	};
+	// Override status to return "unknown" for the operation
+	f.port.status = async (input) => {
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "unknown" as const,
+			},
+			summaryCompleted: false,
+		};
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_undelivered" },
+	});
+	const opRef = f.job().attempts[0]!.opRef;
+	const runtime = f.db.work.workAttemptGet(opRef)!;
+	expect(runtime.sendPhase).toBe("uncertain");
+	expect(runtime.terminal).toMatchObject({ reasonCode: "send_undelivered" });
+});
+
+test("#790 transport_unavailable with unknown status but busy activity does NOT settle as send_undelivered", async () => {
+	const f = await fixture();
+	// Override liveness to report busy activity (not idle)
+	const originalLiveness = f.port.liveness.bind(f.port);
+	f.port.liveness = async (input) => {
+		const result = await originalLiveness(input);
+		return { ...result, activity: { state: "thinking", at: Date.now() } };
+	};
+	f.port.send = async (input) => {
+		f.port.sendAttempts.push(input);
+		const error = new Error("Connection timeout") as Error & { details?: { code?: string } };
+		error.details = { code: "transport_unavailable" };
+		throw error;
+	};
+	// Override status to return "unknown" for the operation
+	f.port.status = async (input) => {
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "unknown" as const,
+			},
+			summaryCompleted: false,
+		};
+	};
+	// Should throw send_acceptance_uncertain, NOT send_undelivered
+	await expect(f.manager.start({ name: "b", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_acceptance_uncertain" },
+	});
+	const opRef = f.job("b").attempts[0]!.opRef;
+	const runtime = f.db.work.workAttemptGet(opRef)!;
+	expect(runtime.sendPhase).toBe("uncertain");
+	// Should NOT have send_undelivered terminal
+	if (runtime.terminal) {
+		expect(runtime.terminal.reasonCode).not.toBe("send_undelivered");
+	}
+});
+
+test("#790 transport_unavailable with unknown status and unreported activity does NOT settle as send_undelivered", async () => {
+	const f = await fixture();
+	// Don't override liveness - let it return without activity field
+	// (activity is unreported/missing, which counts as NOT idle)
+	f.port.send = async (input) => {
+		f.port.sendAttempts.push(input);
+		const error = new Error("Connection timeout") as Error & { details?: { code?: string } };
+		error.details = { code: "transport_unavailable" };
+		throw error;
+	};
+	// Override status to return "unknown" for the operation
+	f.port.status = async (input) => {
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "unknown" as const,
+			},
+			summaryCompleted: false,
+		};
+	};
+	// Should throw send_acceptance_uncertain, NOT send_undelivered
+	await expect(f.manager.start({ name: "c", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_acceptance_uncertain" },
+	});
+	const opRef = f.job("c").attempts[0]!.opRef;
+	const runtime = f.db.work.workAttemptGet(opRef)!;
+	expect(runtime.sendPhase).toBe("uncertain");
+	// Should NOT have send_undelivered terminal
+	if (runtime.terminal) {
+		expect(runtime.terminal.reasonCode).not.toBe("send_undelivered");
+	}
+});
+
 test("start acknowledges before terminal, one observer survives caller-free completion and refreshes activity", async () => {
 	const f = await fixture();
 	let attaches = 0;
@@ -722,6 +870,23 @@ test("status unknown, malformed and changed-binding edges never rewrite durable 
 	expect(await f.manager.status({ name: "a" })).toMatchObject({ sessionId: "", op: null });
 	await expect(f.manager.status({ name: "missing" })).rejects.toMatchObject({
 		detail: { reasonCode: "unknown_work_lane" },
+	});
+});
+
+test("#836 status with open attempt and session unavailable returns ledger state instead of throwing", async () => {
+	const f = await fixture();
+	const result = await started(f);
+	// Simulate the host being gone with endpoint_stale error
+	f.port.status = async () => {
+		throw new GjcCliError("endpoint_stale", 1, "", { code: "endpoint_stale" });
+	};
+	// The attempt should still be open (endedAt undefined)
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	// status() should not throw, but return with op: null
+	const status = await f.manager.status({ name: "a" });
+	expect(status).toMatchObject({
+		attempt: { opRef: result.opRef },
+		op: null,
 	});
 });
 
@@ -1089,7 +1254,7 @@ test("a rebound lane stops the observer and settles the attempt as session_disow
 	expect(f.port.resumes).toHaveLength(0);
 });
 
-test("persistently failing status without liveness proof settles instead of polling forever (#262)", async () => {
+test("persistently failing status without liveness proof holds accepted execution open instead of inventing an end (#262)", async () => {
 	const f = await fixture({ pollMs: 1 });
 	const result = await started(f, "a", origin);
 	let queries = 0;
@@ -1100,13 +1265,24 @@ test("persistently failing status without liveness proof settles instead of poll
 	f.port.liveness = async () => {
 		throw new Error("offline");
 	};
-	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
-	expect(queries).toBeLessThanOrEqual(10);
-	expect(f.db.work.workAttemptGet(result.opRef)?.terminal?.reasonCode).toBe("recovery_indeterminate");
-	expect(f.job().attempts[0]?.endState).toBe("terminal_uncertain");
-	const settledQueries = queries;
-	await Bun.sleep(50);
-	expect(queries).toBe(settledQueries);
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.db.work.workAttemptGet(result.opRef)).toMatchObject({
+		terminal: null,
+		settledAt: null,
+		output: { reads: 0 },
+	});
+	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+	const priorQueries = queries;
+	await until(() => queries > priorQueries);
+	await expect(f.manager.start({ name: "a", text: "no replay", resume: true })).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open" },
+	});
+	expect(await f.manager.status({ name: "a" })).toMatchObject({
+		op: null,
+		opUnavailable: true,
+		recoveryHold: "execution_end_unproven",
+	});
+	expect(f.notices).toHaveLength(0);
 	expect(f.port.sends).toHaveLength(1);
 });
 
@@ -1143,7 +1319,7 @@ test("live unknown restart observes without replay or false acceptance", async (
 });
 
 /** Real owned prompt journal and relay; no SDK process or host is launched. */
-async function interruptedBusyWorkFixture() {
+async function interruptedBusyWorkFixture(exhaustWait = false) {
 	const f = await fixture();
 	const authority = initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
 	const sessionId = "7d1f2c3a-0b4e-4c5d-8e6f-9a0b1c2d3e4f";
@@ -1180,13 +1356,19 @@ async function interruptedBusyWorkFixture() {
 		throw new Error(`unexpected relay operation ${request.operation}`);
 	});
 	let sleeps = 0;
+	let now = Date.now();
 	const realPort = new BrokerSessionPort({
 		database: f.db,
 		authority,
 		cli,
 		tailRunner: new TailRunner({ stream: relay.spawn, repo: f.directory }),
-		sleep: async () => {
+		now: () => now,
+		sleep: async (ms) => {
 			sleeps++;
+			if (exhaustWait) {
+				now += ms;
+				return;
+			}
 			throw new Error("interrupted after durable busy refusal");
 		},
 	});
@@ -1194,6 +1376,7 @@ async function interruptedBusyWorkFixture() {
 	let sendInput: SessionSendInput | undefined;
 	let refusalReads = 0;
 	let terminateCalls = 0;
+	let outputReads = 0;
 	port.bind = (input) => realPort.bind(input);
 	port.attachTail = (input) => realPort.attachTail(input);
 	port.status = (input) => realPort.status({ ...input, relay: input.relay as TailHandle | undefined });
@@ -1207,27 +1390,30 @@ async function interruptedBusyWorkFixture() {
 		sendInput = saved;
 		return realPort.send(input);
 	};
-	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	port.fetchWorkerOutput = async () => {
+		outputReads++;
+		return { status: "unavailable", code: "output_unavailable" };
+	};
 	port.terminateHost = async () => {
 		terminateCalls++;
 		throw new Error("busy refusal must not terminate the occupied host");
 	};
 	f.setOwnerTarget(origin);
 	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
-		detail: { reasonCode: "send_acceptance_uncertain" },
+		detail: exhaustWait ? { reasonCode: "send_rejected", cause: "busy" } : { reasonCode: "send_acceptance_uncertain" },
 	});
 	await f.manager.stop();
 	if (!sendInput) throw new Error("missing real prompt submission");
 	const input = sendInput;
 	const scope = JSON.stringify([sessionId, input.opRef]);
 	const journal = () => f.db.bindings.brokerOperation(authority, "turn.prompt", scope);
-	expect(sleeps).toBe(1);
+	expect(sleeps).toBe(exhaustWait ? 300 : 1);
 	expect(journal()).toMatchObject({ state: "complete" });
 	expect(realPort.promptRefusal(input)).toBe("busy");
 	expect(f.db.work.workAttemptGet(input.opRef)).toMatchObject({
 		sendPhase: "uncertain",
 		sendEvidence: null,
-		terminal: null,
+		terminal: exhaustWait ? { kind: "local", reasonCode: "send_rejected", refusalCode: "busy" } : null,
 		settledAt: null,
 	});
 	return {
@@ -1242,6 +1428,7 @@ async function interruptedBusyWorkFixture() {
 		input,
 		journal,
 		refusalReads: () => refusalReads,
+		outputReads: () => outputReads,
 		assertNoHostMutation: () => {
 			expect(port.steers).toHaveLength(0);
 			expect(port.closes).toHaveLength(0);
@@ -1254,6 +1441,25 @@ async function interruptedBusyWorkFixture() {
 	};
 }
 
+test("exhausted busy wait proves non-admission, not missing output, without executing or terminating a host", async () => {
+	const f = await interruptedBusyWorkFixture(true);
+	expect(f.relay.requests.filter((request) => request.operation === "turn.prompt")).toHaveLength(301);
+	expect((await f.realPort.status(f.input)).status.status).toBe("unknown");
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(f.input.opRef)?.settledAt != null);
+	expect(f.notices.map((notice) => notice.text)).toEqual([
+		"[lane a] failed: send_rejected: prompt_not_accepted cause=busy",
+	]);
+	expect(f.outputReads()).toBe(0);
+	expect(f.db.work.workAttemptGet(f.input.opRef)?.output.reads).toBe(0);
+	expect(f.job().attempts[0]).toMatchObject({ endState: "failed", errorCode: "send_rejected" });
+	expect(f.job().state).toBe("awaiting_operator");
+	await f.restart();
+	expect(f.notices).toHaveLength(1);
+	expect(f.relay.requests.filter((request) => request.operation === "turn.prompt")).toHaveLength(301);
+	f.assertNoHostMutation();
+});
+
 test("restart settles a journaled busy refusal locally once without replay or native terminal proof", async () => {
 	const f = await interruptedBusyWorkFixture();
 	const opRef = f.input.opRef;
@@ -1262,12 +1468,14 @@ test("restart settles a journaled busy refusal locally once without replay or na
 	expect(f.db.work.workAttemptGet(opRef)).toMatchObject({
 		sendPhase: "uncertain",
 		sendEvidence: null,
-		terminal: { kind: "local", reasonCode: "send_rejected" },
+		terminal: { kind: "local", reasonCode: "send_rejected", refusalCode: "busy" },
 	});
 	expect(f.db.work.workAttemptGet(opRef)?.terminal?.status).toBeUndefined();
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.job().state).toBe("awaiting_operator");
-	expect(f.notices.map((notice) => notice.text)).toEqual(["[lane a] failed: send_rejected: output_unavailable"]);
+	expect(f.notices.map((notice) => notice.text)).toEqual([
+		"[lane a] failed: send_rejected: prompt_not_accepted cause=busy",
+	]);
 	expect(f.db.outbox.rows()).toHaveLength(1);
 	for (let i = 0; i < 2; i++) {
 		manager = await f.restart();
@@ -1311,6 +1519,7 @@ async function settleBusyWork(f: Awaited<ReturnType<typeof interruptedBusyWorkFi
 	expect(f.db.work.workAttemptGet(f.input.opRef)?.terminal).toMatchObject({
 		kind: "local",
 		reasonCode: "send_rejected",
+		refusalCode: "busy",
 	});
 	expect(f.notices).toHaveLength(1);
 }
@@ -1728,6 +1937,60 @@ test("force retirement preserves a recorded terminal outcome in lane history", a
 	expect(runtime?.terminal).toMatchObject({ kind: "broker", reasonCode: "end_turn" });
 	expect(attempt).toMatchObject({ endState: "completed" });
 	expect(attempt?.errorCode).toBeUndefined();
+});
+
+test("force retirement of a never-read output records a pending receipt for the parent", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	const result = await started(f, "a", origin);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(f.db.work.workAttemptGet(result.opRef)?.output).toMatchObject({ disposition: "pending" });
+
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true });
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime).toMatchObject({ decision: "fallback", output: { disposition: "unavailable" } });
+	const report = f.notices.at(-1);
+	expect(report?.turnId).toBe(result.opRef);
+	expect(report?.text).toContain("final_response_pending");
+	expect(report?.text).toContain(result.opRef);
+});
+
+test("force retirement of a nested child leaves a pending lane report for its parent", async () => {
+	const f = await fixture({ allowNested: () => true });
+	f.port.fetchWorkerOutput = async () => ({ status: "absent", code: "output_pending" });
+	f.setOwnerTarget(origin);
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.setSessionState(child.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("child")).toMatchObject({ retired: true });
+	const runtime = f.db.work.workAttemptGet(child.opRef)!;
+	expect(runtime).toMatchObject({ decision: "reported", output: { disposition: "unavailable" } });
+	const report = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(report).toMatchObject({ child_op_ref: child.opRef });
+	expect(report.body).toContain("final_response_pending");
+	expect(report.body).toContain(child.opRef);
+});
+
+test("report text marks an unread output as pending instead of unavailable", () => {
+	const pending = reportText(
+		"a",
+		"attempt_ended",
+		"session_dead",
+		"gw-op",
+		{ disposition: "unavailable", reads: 0, nextReadAt: null, excerpt: null, proof: null, knownSilence: null },
+		undefined,
+		undefined,
+		true,
+	);
+	expect(pending).toContain("final_response_pending opRef=gw-op");
+	expect(pending).not.toContain("output_unavailable");
 });
 
 test("force-retiring a disowned lane records a session_disowned terminal", async () => {
@@ -4435,13 +4698,74 @@ test("definitive send rejection atomically holds and enqueues one safe start-onl
 	};
 	f.setOwnerTarget(origin);
 	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
-		detail: { reasonCode: "send_rejected" },
+		detail: { reasonCode: "send_rejected", cause: "busy" },
 	});
 	await until(() => f.db.work.workAttemptOpen().length === 0);
 	expect(f.job().attempts[0]?.endState).toBe("failed");
 	expect(f.job().state).toBe("awaiting_operator");
-	expect(f.notices[0]?.text).toBe("[lane a] failed: send_rejected: output_unavailable");
+	expect(f.notices[0]?.text).toBe("[lane a] failed: send_rejected: prompt_not_accepted cause=busy");
 	expect(f.db.outbox.rows()).toHaveLength(1);
+});
+
+test("unknown SDK rejection codes are redacted in durable evidence, errors and reports", async () => {
+	const f = await fixture();
+	f.port.send = async (input) => {
+		throw new OpRefRejectedError(input.opRef, "private-code-secret", { message: "private details" });
+	};
+	f.setOwnerTarget(origin);
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_rejected", cause: "sdk_refused" },
+	});
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const attempt = f.job().attempts[0]!;
+	expect(f.db.work.workAttemptGet(attempt.opRef)?.terminal).toMatchObject({ refusalCode: "sdk_refused" });
+	expect(f.notices[0]?.text).toBe("[lane a] failed: send_rejected: output_unavailable cause=sdk_refused");
+});
+
+test("client-ref conflict retains its safe cause without asserting that logical work was never admitted", async () => {
+	const f = await fixture();
+	let submissions = 0;
+	let outputReads = 0;
+	f.port.send = async (input) => {
+		submissions++;
+		throw new OpRefRejectedError(input.opRef, "client_ref_conflict", { message: "already used reference" });
+	};
+	f.port.fetchWorkerOutput = async () => {
+		outputReads++;
+		throw new Error("local rejection must not query output");
+	};
+	f.setOwnerTarget(origin);
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_rejected", cause: "client_ref_conflict" },
+	});
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const attempt = f.job().attempts[0]!;
+	expect(f.db.work.workAttemptGet(attempt.opRef)?.terminal).toMatchObject({ refusalCode: "client_ref_conflict" });
+	expect(f.notices[0]?.text).toBe("[lane a] failed: send_rejected: output_unavailable cause=client_ref_conflict");
+	expect(f.job().state).toBe("awaiting_operator");
+	await f.restart();
+	expect(f.notices).toHaveLength(1);
+	expect(submissions).toBe(1);
+	expect(outputReads).toBe(0);
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.port.closes).toHaveLength(0);
+});
+
+test("rejection report never exposes unvalidated cause and preserves unavailable completed output", () => {
+	const output = {
+		disposition: "unavailable" as const,
+		reads: 0,
+		nextReadAt: null,
+		excerpt: null,
+		proof: null,
+		knownSilence: null,
+	};
+	expect(
+		reportText("a", "failed", "send_rejected", "op-ref", output, undefined, undefined, false, "private secret"),
+	).toBe("[lane a] failed: send_rejected: output_unavailable");
+	expect(reportText("a", "completed", "end_turn", "op-ref", output, undefined, undefined, false, "busy")).toBe(
+		"[lane a] completed: output_unavailable",
+	);
 });
 
 test("CAS loss does not fan out or perform a separate history/activity update", async () => {

@@ -37,10 +37,18 @@ export interface StdioTransport {
 
 export interface GajaewayClientOptions {
 	requestTimeoutMs?: number;
+	/** Refuse gateways that cannot preserve these required input semantics. */
+	requiredCapabilities?: readonly string[];
 	/** Identifies this process in `gateway.status` generation diagnostics. */
 	clientName?: string;
 	/** Cancels an in-progress socket connection or negotiation. */
 	signal?: AbortSignal;
+	/** Adapter-resolved application owner ids reported on the hello (#862). */
+	adapterOwnerIds?: readonly string[];
+	/** Platform the adapter actually reports those fields for; defaults to the discord adapter's. */
+	adapterOwnerPlatform?: string;
+	/** Directories the adapter uploads `MEDIA:` files from (Discord adapter, #731). */
+	adapterMediaDirectories?: readonly string[];
 }
 
 export interface ConnectSocketWithBackoffOptions extends GajaewayClientOptions {
@@ -249,12 +257,33 @@ export class GajaewayClient {
 	#negotiated?: Promise<void>;
 	#requestTimeoutMs: number;
 	#clientName: string;
+	readonly #requiredCapabilities: readonly string[];
+	/** Adapter-resolved application owner ids (#862); reported on the hello when set. */
+	#adapterOwnerIds?: readonly string[];
+	#adapterOwnerPlatform: string | undefined;
+	/** Adapter upload roots (#731); reported on the hello when set. */
+	#adapterMediaDirectories?: readonly string[];
 	#id = 0;
 
 	private constructor(transport?: Transport, options?: GajaewayClientOptions) {
 		this.#transport = transport;
 		this.#requestTimeoutMs = options?.requestTimeoutMs ?? 30_000;
 		this.#clientName = options?.clientName ?? "@gajae-gateway/sdk";
+		this.#requiredCapabilities = [...(options?.requiredCapabilities ?? [])];
+		this.#adapterOwnerIds = options?.adapterOwnerIds;
+		this.#adapterOwnerPlatform = options?.adapterOwnerPlatform ?? "discord";
+		this.#adapterMediaDirectories = options?.adapterMediaDirectories;
+	}
+
+	/**
+	 * Reports platform user ids this adapter resolved as its own application's
+	 * owners (#862) on the NEXT hello this client sends. A hello is sent once
+	 * per connection, so pass `adapterOwnerIds` through the connect options for
+	 * an existing connection's replacement.
+	 */
+	setAppOwnerIds(ids: readonly string[] | undefined, platform = "discord"): void {
+		this.#adapterOwnerIds = ids;
+		this.#adapterOwnerPlatform = platform;
 	}
 
 	on(event: string, handler: EventHandler): () => void {
@@ -380,7 +409,19 @@ export class GajaewayClient {
 					type: "hello",
 					payload: {
 						supportedVersions: [PROFILE_VERSION],
+						requiredCapabilities: this.#requiredCapabilities,
 						clientInfo: { name: this.#clientName, startedAt: processStartedAt() },
+						...(this.#adapterOwnerIds || this.#adapterMediaDirectories
+							? {
+									adapter: {
+										platform: this.#adapterOwnerPlatform,
+										...(this.#adapterOwnerIds ? { ownerIds: this.#adapterOwnerIds } : {}),
+										...(this.#adapterMediaDirectories && this.#adapterMediaDirectories.length > 0
+											? { mediaDirectories: this.#adapterMediaDirectories }
+											: {}),
+									},
+								}
+							: {}),
 					},
 				})
 				.catch((error) => this.#fail(error instanceof Error ? error : new Error(String(error))));

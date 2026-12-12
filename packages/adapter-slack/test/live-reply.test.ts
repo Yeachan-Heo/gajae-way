@@ -41,11 +41,14 @@ const tracker = (api: LiveApi, now: () => number = Date.now) => new LiveReplyTra
 test("live reply posts the first mid-turn part and folds later parts in order", async () => {
 	const api = new LiveApi();
 	const live = tracker(api);
-	expect(await live.deliver(part())).toEqual({ kind: "posted" });
+	expect(await live.deliver(part())).toEqual({ kind: "posted", message: { channel: "C1", ts: "1.001", text: "one" } });
 	expect(api.posts).toEqual([["C1", "one", undefined]]);
-	expect(await live.deliver(part({ deliveryId: "d2", text: "two" }))).toEqual({ kind: "folded" });
+	expect(await live.deliver(part({ deliveryId: "d2", text: "two" }))).toEqual({
+		kind: "folded",
+		message: { channel: "C1", ts: "1.001", text: "one\n\ntwo" },
+	});
 	expect(api.updates).toEqual([["C1", "1.001", "one\n\ntwo"]]);
-	expect(await live.deliver(part({ deliveryId: "d3", text: "three", final: true }))).toEqual({ kind: "folded" });
+	expect(await live.deliver(part({ deliveryId: "d3", text: "three", final: true }))).toMatchObject({ kind: "folded" });
 	expect(api.updates.at(-1)).toEqual(["C1", "1.001", "one\n\ntwo\n\nthree"]);
 	expect(live.tracked("turn")).toBe(false);
 	// The turn is over: a further part posts as an ordinary message.
@@ -75,7 +78,7 @@ test("a ledger replay of an applied part re-confirms without a platform call", a
 	const live = tracker(api);
 	await live.deliver(part());
 	await live.deliver(part({ deliveryId: "d2", text: "two" }));
-	live.close("turn");
+	await live.close("turn");
 	// The turn ended but d2's confirm may have been lost: the replay is answered.
 	expect(await live.deliver(part({ deliveryId: "d2", text: "[recovered - may be a duplicate] two" }))).toEqual({
 		kind: "replayed",
@@ -131,7 +134,7 @@ test("a first-part post failure drops the reservation so a retry can re-open", a
 	await expect(live.deliver(part())).rejects.toThrow("post rejected");
 	api.postFailure = undefined;
 	// The ledger retries the same delivery: it opens a fresh live message.
-	expect(await live.deliver(part())).toEqual({ kind: "posted" });
+	expect(await live.deliver(part())).toMatchObject({ kind: "posted" });
 	// The stub records the refused attempt too: rejection, then the retry's post.
 	expect(api.posts).toHaveLength(2);
 });
@@ -147,6 +150,69 @@ test("concurrent parts of one turn apply in arrival order", async () => {
 	expect(api.updates.map((update) => update[2])).toEqual(["one\n\ntwo", "one\n\ntwo\n\nthree"]);
 });
 
+test("close drains an opening post and queued edits before sealing and preserving replay", async () => {
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const api = new LiveApi();
+	const post = api.postMessage.bind(api);
+	api.postMessage = async (...args) => {
+		await blocked;
+		return post(...args);
+	};
+	const live = tracker(api);
+	const opening = live.deliver(part());
+	const second = live.deliver(part({ deliveryId: "d2", text: "two" }));
+	const third = live.deliver(part({ deliveryId: "d3", text: "three" }));
+	let closed = false;
+	const closing = live.close("turn").then(() => {
+		closed = true;
+	});
+	const late = live.deliver(part({ deliveryId: "late", text: "late" }));
+	await Promise.resolve();
+	expect(closed).toBe(false);
+	release();
+	expect(await opening).toMatchObject({ kind: "posted" });
+	expect(await second).toMatchObject({ kind: "folded" });
+	expect(await third).toMatchObject({ kind: "folded" });
+	await closing;
+	expect(await late).toEqual({ kind: "untracked" });
+	expect(api.updates.map((update) => update[2])).toEqual(["one\n\ntwo", "one\n\ntwo\n\nthree"]);
+	expect(await live.deliver(part({ deliveryId: "d2", text: "replayed" }))).toEqual({ kind: "replayed" });
+	expect(api.updates).toHaveLength(2);
+});
+
+test("close waits for a failed in-flight edit and keeps applied parts replayable", async () => {
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const api = new LiveApi();
+	const live = tracker(api);
+	await live.deliver(part());
+	api.updateMessage = async () => {
+		await blocked;
+		throw new Error("edit failed");
+	};
+	const editing = live.deliver(part({ deliveryId: "d2", text: "two" }));
+	const failed = editing.catch((error: unknown) => error);
+	await Promise.resolve();
+	let closed = false;
+	const closing = live.close("turn").then(() => {
+		closed = true;
+	});
+	await Promise.resolve();
+	expect(closed).toBe(false);
+	release();
+	const error = await failed;
+	expect(error).toBeInstanceOf(Error);
+	expect((error as Error).message).toBe("edit failed");
+	await closing;
+	expect(await live.deliver(part())).toEqual({ kind: "replayed" });
+	expect(await live.deliver(part({ deliveryId: "d2", text: "two" }))).toEqual({ kind: "untracked" });
+});
+
 test("entries expire after the TTL and the table evicts the least recently touched", async () => {
 	let clock = 1_000;
 	const api = new LiveApi();
@@ -154,7 +220,7 @@ test("entries expire after the TTL and the table evicts the least recently touch
 	await live.deliver(part({ turnId: "old" }));
 	clock += LIVE_REPLY_TTL_MS + 1;
 	// The sweep runs on the next deliver; the expired turn opens a fresh message.
-	expect(await live.deliver(part({ turnId: "old", deliveryId: "d2", text: "again" }))).toEqual({
+	expect(await live.deliver(part({ turnId: "old", deliveryId: "d2", text: "again" }))).toMatchObject({
 		kind: "posted",
 	});
 	expect(api.posts).toHaveLength(2);
@@ -164,10 +230,10 @@ test("entries expire after the TTL and the table evicts the least recently touch
 	// The table is at capacity: the next open evicts the least recently touched
 	// turn, while a turn still inside the table keeps folding.
 	await live.deliver(part({ turnId: "one-more", deliveryId: "m1", text: "x" }));
-	expect(await live.deliver(part({ turnId: "one-more", deliveryId: "m2", text: "y" }))).toEqual({
+	expect(await live.deliver(part({ turnId: "one-more", deliveryId: "m2", text: "y" }))).toMatchObject({
 		kind: "folded",
 	});
-	expect(await live.deliver(part({ turnId: "fill-0", deliveryId: "f0b", text: "z" }))).toEqual({
+	expect(await live.deliver(part({ turnId: "fill-0", deliveryId: "f0b", text: "z" }))).toMatchObject({
 		kind: "posted",
 	});
 });
@@ -259,6 +325,57 @@ test("settleSlackDelivery posts normally when the tracker declines", async () =>
 	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
 });
 
+test("a live opening that posts one chunk before a definite refusal fails ambiguously", async () => {
+	for (const refusedChunk of [1, 2]) {
+		const api = new LiveApi();
+		const live = tracker(api);
+		const gateway = new Gateway();
+		const post = api.postMessage.bind(api);
+		let calls = 0;
+		api.postMessage = async (...args) => {
+			calls++;
+			if (calls === refusedChunk) throw new SlackApiError(200, "channel_not_found");
+			return post(...args);
+		};
+		await settleSlackDelivery(
+			gateway,
+			api,
+			delivery({ text: "x".repeat(SLACK_MESSAGE_LIMIT + 10), final: false }),
+			console,
+			undefined,
+			undefined,
+			live,
+		);
+		expect(gateway.requests).toEqual([
+			{
+				verb: "delivery.fail",
+				params: {
+					deliveryId: "delivery",
+					reason: expect.stringContaining("channel_not_found"),
+					ambiguous: refusedChunk === 2,
+				},
+			},
+		]);
+		expect(api.posts).toHaveLength(refusedChunk - 1);
+		expect(live.tracked("turn")).toBe(false);
+	}
+});
+
+test("a partially posted live opening retains the Slack refusal as its cause", async () => {
+	const api = new LiveApi();
+	const live = tracker(api);
+	const post = api.postMessage.bind(api);
+	const refusal = new SlackApiError(200, "channel_not_found");
+	let calls = 0;
+	api.postMessage = async (...args) => {
+		if (++calls === 2) throw refusal;
+		return post(...args);
+	};
+	const error = await live.deliver(part({ text: "x".repeat(SLACK_MESSAGE_LIMIT + 10) })).catch((caught) => caught);
+	expect(error).toBeInstanceOf(Error);
+	expect(error.cause).toBe(refusal);
+});
+
 test("the final progress tick closes the live entry even without a terminal delivery", async () => {
 	const api = new LiveApi();
 	const live = tracker(api);
@@ -275,6 +392,50 @@ test("the final progress tick closes the live entry even without a terminal deli
 			final: true,
 		});
 	off();
+	for (let attempt = 0; attempt < 100 && live.tracked("turn"); attempt++) await Bun.sleep(5);
 	expect(live.tracked("turn")).toBe(false);
 	expect(await live.deliver(part({ deliveryId: "d2", text: "late" }))).toEqual({ kind: "untracked" });
+});
+
+test("a live message is reported to the posted-message hook when it opens and each time it folds", async () => {
+	const api = new LiveApi();
+	const live = tracker(api);
+	const remembered: unknown[][] = [];
+	const posted = { remember: (...args: unknown[]) => void remembered.push(args) };
+	const requests: unknown[] = [];
+	const gateway = { request: async (verb: string, params: unknown) => void requests.push([verb, params]) } as never;
+	const message = (deliveryId: string, text: string, final = false): ChatMessagePayload => ({
+		turnId: "turn",
+		origin,
+		role: "assistant",
+		text,
+		final,
+		deliveryId,
+	});
+	await settleSlackDelivery(gateway, api, message("d1", "one"), console, undefined, undefined, live, posted);
+	await settleSlackDelivery(gateway, api, message("d2", "two"), console, undefined, undefined, live, posted);
+	expect(remembered).toEqual([
+		[origin, "C1", "1.001", "one", undefined],
+		[origin, "C1", "1.001", "one\n\ntwo", undefined],
+	]);
+});
+
+test("every chunk of a long live opening is reported as it lands, even when a later chunk fails", async () => {
+	const api = new LiveApi();
+	const live = tracker(api);
+	const landed: unknown[] = [];
+	let posts = 0;
+	const post = api.postMessage.bind(api);
+	api.postMessage = async (channel: string, text: string, threadTs?: string) => {
+		if (++posts === 3) throw new SlackApiError(200, "ratelimited");
+		return post(channel, text, threadTs);
+	};
+	const long = "x".repeat(SLACK_MESSAGE_LIMIT * 2 + 10);
+	await expect(live.deliver(part({ text: long, onPosted: (message) => void landed.push(message) }))).rejects.toThrow(
+		"partially posted",
+	);
+	expect(landed).toEqual([
+		{ channel: "C1", ts: "1.001", text: expect.any(String) },
+		{ channel: "C1", ts: "1.002", text: expect.any(String) },
+	]);
 });
