@@ -178,6 +178,43 @@ Burst handling is per monitor and event type. The default is `coalesce`.
 
 ## Webhook ingress security
 
+### Change-driven producer recipe (experimental, #940)
+
+`scripts/change-driven-monitor.ts` is an importable Bun producer utility using the existing webhook trigger; it is **not** a new native monitor option or a shell hook. Keep ordinary scheduled polling for tasks without a complete trusted change signal. An unchanged branch SHA does not cover review comments, checks, deadlines, instructions, or other task inputs.
+
+1. Configure an authenticated webhook monitor with the same instruction, authorized targets, and event type as the polling monitor. Keep its bearer credential in a restricted credential file. Run the producer under one service/process owner with one private SQLite file per monitor, **separate from the gateway database**. Do not open that file from two live producer instances. `run()` serializes concurrent checks within the owner.
+2. Import `ChangeDrivenMonitor` and `submitWebhook`, construct the producer with a `bun:sqlite` `Database`, and call `producer.run(check, payload => submitWebhook(url, token, payload))` on source notifications **and periodic reconciliation**. The trusted application-specific `check` callback must query every relevant input, exhaust pagination, validate cursor continuity, and apply a bounded timeout. No generic adapter can certify arbitrary task inputs. Source credentials, raw error bodies, and private infrastructure must not appear in proof references or reason strings.
+3. Return `{kind: "complete", revision, proofRef, coverage: "all-inputs", pendingDecision: false, dueFollowUp: false, timeDependent: false, coverageGap: false}` only when each assertion is established. Include task/procedure version changes in the revision. A revision must identify the complete state, not merely the most convenient component. `proofRef` identifies durable evidence available for audit. Compute follow-up eligibility from stored absolute deadlines and explicit state, never time-since-last-message heuristics. Check unresolved gateway coverage gaps and any producer downtime; uncertainty about either must not set `coverageGap: false`.
+4. Return `{kind: "unknown", reason: "partial-pages"}` (or another non-sensitive diagnostic code) for incomplete enumeration, source/authentication failure, invalid cursors, unavailable coverage state, or partial signals. Exceptions and malformed proofs also fall through to normal webhook evaluation. A known pending decision, due follow-up, time-dependent rule, or coverage gap forces evaluation even when the revision matches. Retain the original authorized evaluation in the monitor instruction; the producer does not authorize new actions.
+5. A successful webhook response means **admitted**, not processed. Reconcile the monitor's output and any external action's durable receipt using `producerEventId` and the stable source revision carried in the payload. Only then call `producer.confirmProcessed(id, receiptReference)`. This atomically records the receipt and advances the processed checkpoint. Do not use an HTTP 202, session start, or unverified worker prose as a processing receipt. External actions must themselves reconcile/idempotently key on the revision before taking effect.
+6. Export `producer.observations()` and `producer.outbox()` to operator diagnostics. Each observation records its outcome, proof reference, revision, processed checkpoint, and observation time. `unchanged` is distinct from `pending`, `accepted`, and `uncertain`; only `unchanged` is no-work proof. Skips never call the webhook, author, model, or public delivery path. `pending` coalesces an already accepted identical revision still owed authoring, not a successful coverage interval. Distinct revisions are retained. Unknown and unresolved outbox items remain visible and block future unchanged skips.
+
+The ledger uses synchronous durable transactions for the observation/outbox pair and for processed receipts/checkpoints. Reopening converts interrupted `sending` records to `uncertain` without sending anything. Never blindly replay these records. Reconcile admission and external effects first. A new check still runs against the last processed checkpoint; a fresh changed/unknown observation may fire again. **This is a bounded duplicate risk per check, not an exactly-once guarantee.** The current webhook has neither a durable idempotency key nor a returned event receipt. Follow-up #947 tracks that required gateway contract. Accepted-but-unprocessed items need periodic receipt reconciliation; repeated notifications alone do not prove progress. An operator must investigate an accepted event that exhausts retries rather than marking it processed.
+
+These records are producer-local audit evidence, not native monitor coverage rows. A producer skip must **not** silently resolve a #938 gateway coverage gap. The adapter must obtain trustworthy current gap state; native gap resolution requires verified bounded coverage or evidence-backed operator resolution. Native typed pre-author scheduling, automatic coverage integration, and automated processing-receipt reconciliation remain follow-up work. No native monitor behavior or schema is changed by this recipe.
+
+#### Acceptance evidence and benchmark
+
+Run `bun test packages/gateway/test/change-driven-monitor.test.ts` and `bun scripts/bench-change-driven-monitor.ts` from the repository root. The test mapping is:
+
+| #940 criterion | Evidence | Limitation |
+| --- | --- | --- |
+| 1: repeated unchanged, no author/public output, last observation | `unchanged proof skips only after processed receipt...`; `real webhook admits change once...` checks the actual ingress boundary | No live model or public platform is invoked in tests |
+| 2: real change, concurrency, restart and external effects | concurrent identical/distinct revision test; uncertain-handoff test; disk reopen test; out-of-order checkpoint test | End-to-end exactly-once admission awaits #947; action receipt verification is the adapter's responsibility |
+| 3: pending decision, deadline, gap, source failures | Four blocker cases; five unknown cases; exception/malformed proof test; authenticated webhook failure test | The adapter must establish these flags from authoritative state |
+| 4: CPU, author starts, usage and latency | Reproducible four-case benchmark below includes HTTP ingress and producer SQLite costs | Synthetic source and author; real model input/cache usage and source-fetch cost still require deployment measurement |
+
+One local 100-check run (not a production performance claim):
+
+| Workload | Mode | CPU ms | Wall ms | Synthetic author starts | Mean check-to-action ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unchanged | Ordinary polling | 198.988 | 150.708 | 100 | n/a |
+| Unchanged | Producer | 14.551 | 51.444 | 0 | n/a |
+| Changed | Ordinary polling | 192.603 | 142.453 | 100 | 1.424 |
+| Changed | Producer | 233.382 | 312.815 | 100 | 3.127 |
+
+The benchmark uses real loopback webhook authentication and a disk-backed FULL-synchronous SQLite ledger; startup/initial checkpoint seeding is outside the measured loop. The source check is synthetic and author work is fixed SHA-256 CPU, so the measured savings are specifically avoided synthetic author work, not provider or token savings. Disk synchronization adds overhead in the all-change case. Every case makes **zero real model calls**; input/cache token usage is **unmeasured**, not zero. Before adopting this recipe, repeat with the real source adapter and normal scheduled author: account for producer CPU/network usage, actual author starts/model calls/input/cache counters, and source-change-to-verified-action latency (including notification/reconciliation delay). No production billing or 190–200k request-size savings are inferred here.
+
 Webhook binding defaults to loopback. A non-loopback bind requires both `webhook.exposeNonLoopback: true` and authentication on **every** webhook monitor. The runtime supports bearer secrets and HMAC secrets read from a credential file. HMAC requests require `x-gajaeway-timestamp`, `x-gajaeway-nonce`, and `x-gajaeway-signature`; timestamps must be within five minutes and nonces cannot be replayed in that window. Bodies are limited to 256 KiB. Put exposed ingress behind your normal authenticated network boundary as well.
 
 ## CLI
