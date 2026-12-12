@@ -226,6 +226,10 @@ Entering `awaiting_operator` or `stalled` persists a private `holdEvents` receip
 
 Hold events are bounded to the most recent 32 entries and exposed in operator open-work exports. Missing or unavailable owners retain `no_target` with a routing-failure reason; they never acquire a public fallback for the hold. Repeated polling and restart do not create events for an existing hold, including historical holds. Explicit resume followed by a new hold produces a new sequence/identity. Later settlement can enrich the durable execution evidence without re-announcing the same hold. Admission is not proof of owner action or requester delivery, and an event grants no replay, resume or checkout takeover authority. Unproven execution remains fenced and observed under the existing lifecycle rules.
 
+Undeliverable reports are retained separately from bounded hold history in the journal-backed lane job. `gajaeway work reports <name>` returns only identity, age, routing-failure reason, state and permitted actions, never the private body. Existing `no_target` and nested `undeliverable` records can be inspected without replaying historical work. Intentionally recipient-free attempts and response-only runs are not routing incidents.
+
+`gajaeway work reports <name> recover <id>` admits once to the original verified owner, with admission and the durable receipt in one transaction. It cannot select another destination or use public fallback. An absent or unverified owner keeps the item retained. `gajaeway work reports <name> resolve <id> <key> "<reason>" "<evidence>"` records an idempotent explicit disposition without claiming task completion or delivery. Resolution and recovery are mutually exclusive. A local socket operator may inspect and resolve; an explicit session must map to the captured owner. CLI calls propagate `GJC_SESSION_ID`. No command grants execution, replay or checkout takeover authority.
+
 Worker-lane logs are grep-stable:
 
 - `lane_retired name=… session=… reason=operator|idle|job_done|job_aborted closed=…`

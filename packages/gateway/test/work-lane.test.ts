@@ -68,6 +68,183 @@ afterEach(async () => {
 });
 const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "work-results" };
 
+test("#937 retains missing-owner hold across restart and admits once only to restored owner", async () => {
+	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
+	await started(f);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	const before = await f.manager.reports({ name: "a" });
+	expect(before.reports).toHaveLength(1);
+	expect(before.reports[0]).toMatchObject({ reason: "missing_parent", state: "retained" });
+	expect(JSON.stringify(before)).not.toContain("Automatic continuation stopped");
+	await f.restart();
+	expect((await f.manager.reports({ name: "a" })).reports[0]!.id).toBe(before.reports[0]!.id);
+	const id = before.reports[0]!.id;
+	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
+		code: "invalid_params",
+	});
+	const session = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), session));
+	await Promise.all(
+		[1, 2].map(() => f.manager.reports({ name: "a", action: "recover", id, callerSessionId: session })),
+	);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	await f.restart();
+	await f.manager.reports({ name: "a", action: "recover", id });
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#937 unknown and changed callers cannot inspect or recover; resolution is audited and terminal", async () => {
+	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
+	await started(f);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	const id = (await f.manager.reports({ name: "a" })).reports[0]!.id;
+	for (const callerSessionId of [crypto.randomUUID(), ""]) {
+		await expect(f.manager.reports({ name: "a", callerSessionId })).rejects.toMatchObject({ code: "unauthorized" });
+	}
+	const other = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord:dm:other", other));
+	await expect(f.manager.reports({ name: "a", callerSessionId: other })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	const request = {
+		name: "a",
+		action: "resolve",
+		id,
+		key: "verified-elsewhere",
+		reason: "completed elsewhere",
+		evidence: "review receipt 937",
+	};
+	await f.manager.reports(request);
+	await f.manager.reports(request);
+	await f.restart();
+	expect((await f.manager.reports({ name: "a" })).reports[0]).toMatchObject({ state: "resolved" });
+	expect(f.job().retainedReports![0]!.disposition).toMatchObject({
+		actor: "local-operator",
+		key: request.key,
+		reason: request.reason,
+		evidence: request.evidence,
+		priorState: "retained",
+	});
+	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
+		code: "invalid_params",
+	});
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#937 intentionally recipient-free completed work is not a routing incident", async () => {
+	const f = await fixture();
+	const result = await started(f);
+	f.port.complete(result.opRef, "done");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect((await f.manager.reports({ name: "a" })).reports).toEqual([]);
+});
+
+test("#937 required parent lost at settlement retains private output durably; recovery and resolution race", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const prepare = f.db.work.workAttemptPrepare.bind(f.db.work);
+	f.db.work.workAttemptPrepare = (tx, runtime, record, matches) =>
+		prepare(tx, { ...runtime, parent: null }, record, matches);
+	const result = await started(f);
+	f.port.complete(result.opRef, "PRIVATE retained completion");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	const id = (await f.manager.reports({ name: "a" })).reports[0]!.id;
+	expect(f.job().retainedReports).toHaveLength(1);
+	expect(f.notices).toEqual([]);
+	await f.manager.stop();
+	const reopened = await Store.open(join(f.directory, "gateway.db"));
+	try {
+		expect(
+			parseLaneJobRecord(reopened.work.laneJobJson(laneJobIdentity("a").jobId)!).retainedReports![0],
+		).toMatchObject({ id, state: "retained", body: "PRIVATE retained completion" });
+	} finally {
+		reopened.close();
+	}
+	await f.restart();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const results = await Promise.allSettled([
+		f.manager.reports({ name: "a", action: "resolve", id, key: "closed", reason: "verified", evidence: "receipt" }),
+		f.manager.reports({ name: "a", action: "recover", id }),
+	]);
+	expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#937 nested undeliverable with no valid root remains discoverable and cannot acquire a new owner", async () => {
+	const f = await fixture();
+	const result = await started(f);
+	const id = f.db.work.workAttemptGet(result.opRef)!.reportId;
+	f.db.transaction((tx) => {
+		f.db.work.laneReportInsert(
+			tx,
+			{
+				reportId: id,
+				parentName: "missing",
+				childName: "a",
+				childOpRef: result.opRef,
+				body: "PRIVATE nested",
+				root: null,
+			},
+			new Date().toISOString(),
+		);
+		f.db.work.laneReportUndeliverable(tx, id);
+	});
+	const view = await f.manager.reports({ name: "a" });
+	expect(view.reports).toHaveLength(1);
+	expect(view.reports[0]).toMatchObject({ reason: "unavailable_root", actions: ["resolve"] });
+	expect(JSON.stringify(view)).not.toContain("PRIVATE");
+	f.setOwnerTarget(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await f.restart();
+	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
+		code: "invalid_params",
+	});
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#937 private recovery rollback leaves a recoverable item and disposition requires evidence", async () => {
+	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
+	await started(f);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	const id = (await f.manager.reports({ name: "a" })).reports[0]!.id;
+	await expect(f.manager.reports({ name: "a", action: "resolve", id, key: "x", reason: "done" })).rejects.toMatchObject(
+		{ code: "invalid_params" },
+	);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const enqueue = f.db.inbox.enqueue.bind(f.db.inbox);
+	f.db.inbox.enqueue = () => {
+		throw new Error("injected admission failure");
+	};
+	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toThrow("injected admission failure");
+	expect(f.job().retainedReports![0]!.state).toBe("retained");
+	f.db.inbox.enqueue = enqueue;
+	await f.manager.reports({ name: "a", action: "recover", id });
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	await expect(
+		f.manager.reports({ name: "a", action: "resolve", id, key: "x", reason: "done", evidence: "receipt" }),
+	).rejects.toMatchObject({ code: "invalid_params" });
+});
+
 test("#934 quiet CI exhaustion persists one private actionable owner event across restart", async () => {
 	const checks = scriptedChecks({ prNumber: 934, status: "pending", failingChecks: [] });
 	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });

@@ -1001,6 +1001,37 @@ export class WorkGroup {
 		workAssert(JSON.stringify(record.attempts.slice(0, -1)) === JSON.stringify(previous.attempts.slice(0, -1)));
 		if (!this.#workCas(tx, current, next)) return undefined;
 		this.#journal.record(tx, "attempt", opRef, "attempt_settled");
+		const owner =
+			next.authorizationOwner === undefined
+				? next.parent?.kind === "persona"
+					? { kind: "persona" as const, originKey: next.parent.originKey }
+					: next.parent?.kind === "lane"
+						? { kind: "lane" as const, name: next.parent.name, rootOriginKey: next.parent.root?.originKey ?? null }
+						: null
+				: next.authorizationOwner;
+		if (decision === "no_target" && owner && next.mode !== "run")
+			record = {
+				...record,
+				retainedReports: [
+					...(record.retainedReports ?? []),
+					{
+						id: next.reportId,
+						opRef,
+						at: next.settledAt!,
+						owner,
+						state: "retained",
+						reason: owner.kind === "lane" && owner.rootOriginKey === null ? "unavailable_root" : "missing_parent",
+						body:
+							admission?.kind === "lane"
+								? admission.report.body
+								: Buffer.from(
+										next.output.excerpt ?? "Private work report unavailable; reconcile original attempt evidence.",
+									)
+										.subarray(0, 2045)
+										.toString("utf8"),
+					},
+				],
+			};
 		this.#workPutHistory(tx, next, record);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane")
@@ -1226,6 +1257,18 @@ export class WorkGroup {
 
 	putLaneJob(tx: WriteTx, job: WorkLaneJobInput): void {
 		this.#assertNotQuarantined(job.jobId);
+		const saved = this.laneJobJson(job.jobId);
+		if (saved) {
+			const previous = parseLaneJobRecord(saved).retainedReports ?? [];
+			if (previous.length) {
+				const next = parseLaneJobRecord(job.json);
+				const retained = new Map((next.retainedReports ?? []).map((report) => [report.id, report]));
+				// An asynchronous attempt writer cannot erase a routing receipt committed meanwhile.
+				for (const report of previous)
+					if (!retained.has(report.id) || report.state !== "retained") retained.set(report.id, report);
+				job = { ...job, json: JSON.stringify({ ...next, retainedReports: [...retained.values()] }) };
+			}
+		}
 		this.#db
 			.prepare(
 				"INSERT INTO lane_jobs (job_id, lane_key, branch, worktree_path, state, record_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET lane_key = excluded.lane_key, branch = excluded.branch, worktree_path = excluded.worktree_path, state = excluded.state, record_json = excluded.record_json, updated_at = excluded.updated_at",
@@ -1463,6 +1506,12 @@ export class WorkGroup {
 
 	laneReportGet(reportId: string): LaneReportRow | undefined {
 		return this.#laneReportGetInside(reportId);
+	}
+
+	laneReportsUndeliverable(childName: string): readonly LaneReportRow[] {
+		return this.#db
+			.prepare("SELECT * FROM lane_reports WHERE child_name = ? AND state = 'undeliverable' ORDER BY report_id")
+			.all(childName) as LaneReportRow[];
 	}
 
 	laneReportsByParent(parentName: string): readonly LaneReportRow[] {

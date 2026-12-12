@@ -1069,6 +1069,38 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, ...args] = parsed.rest;
 				const usage =
 					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+				if (command === "reports") {
+					const [name, action = "list", id, key, reason, evidence] = args;
+					if (
+						!name ||
+						!["list", "recover", "resolve"].includes(action) ||
+						args.length > 6 ||
+						(action === "list" ? args.length > 2 : !id) ||
+						(action === "recover" && args.length !== 3) ||
+						(action === "resolve" && (!key || !reason || !evidence))
+					)
+						throw new Error(
+							'usage: gajaeway work reports <name> [list|recover <id>|resolve <id> <key> "<reason>" "<evidence>"]',
+						);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						console.log(
+							JSON.stringify(
+								await client.request("work.reports", {
+									name,
+									action,
+									...(id ? { id } : {}),
+									...(key ? { key, reason, evidence } : {}),
+									...(callerSessionId ? { callerSessionId } : {}),
+								}),
+							),
+						);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
