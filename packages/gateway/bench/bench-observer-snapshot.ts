@@ -1,5 +1,5 @@
 /**
- * Run: bun scripts/bench-observer-snapshot.ts [samples=5] [origins=15] [indexRows=500]
+ * Run: bun packages/gateway/bench/bench-observer-snapshot.ts [samples=5] [origins=15] [indexRows=500]
  * Isolated synthetic CLI benchmark: no GJC profile, broker, provider or network.
  * Both variants use #812's limiter; "old" disables only the discovery snapshot.
  * CPU/RSS are measured, not extrapolated from a delay. This does NOT measure GJC
@@ -8,11 +8,11 @@
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseObserverSnapshot } from "../packages/gateway/src/orchestrator/observer-snapshot";
-import { PersonaSessionManager } from "../packages/gateway/src/orchestrator/persona-session";
-import { currentSweep, sweepControl } from "../packages/gateway/src/orchestrator/sweep-limiter";
-import { Store } from "../packages/gateway/src/store";
-import { attachTestBrokerOwnership, ScriptedSessionPort } from "../packages/gateway/test/session-port.fake";
+import { parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
+import { currentSweep, sweepControl } from "../src/orchestrator/sweep-limiter";
+import { Store } from "../src/store";
+import { attachTestBrokerOwnership, ScriptedSessionPort } from "../test/session-port.fake";
 
 const samples = Number(process.argv[2] ?? 5);
 const population = Number(process.argv[3] ?? 15);
@@ -22,7 +22,7 @@ if (
 	indexRows < population
 )
 	throw new Error("positive integer samples/origins/indexRows required; indexRows >= origins");
-const child = new URL("../packages/gateway/test/observer-snapshot-bench-child.ts", import.meta.url).pathname;
+const child = new URL("../test/observer-snapshot-bench-child.ts", import.meta.url).pathname;
 const round = (n: number) => Math.round(n * 100) / 100;
 const p95 = (values: number[]) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1] ?? 0;
 
