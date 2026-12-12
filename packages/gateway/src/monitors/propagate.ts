@@ -915,12 +915,10 @@ export class MonitorPropagator {
 		}
 		const state = report.status?.status;
 		const projected = projectOpState(report.status);
-		// A raw `failed` report with a missing/unknown receipt is not a proven failure:
-		// canonically it projects to `terminal_missing_receipt`/`terminal_uncertain`, the
-		// operator-hold states. It keeps the saved operation identity until a
-		// correlated receipt or definitive no-send evidence resolves it (#827).
-		if (state === "failed" && !isUnaccountedTerminal(report.status) && !turn.sizeRolled)
-			return { kind: "terminal", raw };
+		// A failed report without a receipt is not execution-end proof, regardless
+		// of its error code. Retain the identity until correlated terminal or
+		// definitive no-send evidence resolves it (#827, #918).
+		if (isResolvedFailure(report.status) && !turn.sizeRolled) return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
 		// A terminal transition that did not complete the turn (refusal, max_tokens,
 		// cancellation, missing/unknown receipt) has no result to recover: keep the
@@ -1045,11 +1043,10 @@ export class MonitorPropagator {
 				continue;
 			}
 			const state = report.status?.status;
-			// Only a resolved end retires the pointer. A raw `failed` report whose receipt
-			// is still missing/unknown is unresolved: keep it for a late correlated
-			// receipt instead of forgetting an identity that may still become readable
-			// (#827).
-			if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+			// Only a resolved end retires the pointer. A `failed` report without a
+			// receipt is unresolved: keep it for a late correlated receipt
+			// instead of forgetting an identity that may still become readable (#827).
+			if (isResolvedFailure(report.status)) {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
@@ -1477,7 +1474,7 @@ export class MonitorPropagator {
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
-									if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+									if (isResolvedFailure(report.status)) {
 										// A proven failure or an ended attempt permits fresh authoring
 									} else {
 										// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
@@ -1544,7 +1541,7 @@ export class MonitorPropagator {
 								heldUnresolvedStatus =
 									state === "terminal_ok"
 										? !completedAuthoringTurn(report.status)
-										: state === "failed" && isUnaccountedTerminal(report.status);
+										: state === "failed" && !isResolvedFailure(report.status);
 								if (state === "accepted" || state === "in_flight") {
 									// Old turn still running: hold this dispatch, keep the pointer.
 									throw new AuthoringResultUnavailableError("output_pending");
@@ -1554,7 +1551,7 @@ export class MonitorPropagator {
 									// For safety, hold instead of attempting cross-session harvest.
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
-								if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+								if (isResolvedFailure(report.status)) {
 									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
@@ -2130,12 +2127,12 @@ export class MonitorPropagator {
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
 			if (state === "failed") {
-				// A raw `failed` report whose receipt is missing/unknown is not proof the
-				// turn failed. Hold the saved operation instead of resending a prompt that
+				// A `failed` report without a receipt is not proof execution ended.
+				// Hold the saved operation instead of resending a prompt that
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (isUnaccountedTerminal(report.status)) {
+				if (!isResolvedFailure(report.status)) {
 					const authority = this.#database.bindings.brokerAuthority();
 					const neverAdmitted =
 						authority !== null &&
@@ -2943,6 +2940,15 @@ function completedAuthoringTurn(status: StatusReport["status"]): boolean {
  */
 function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
 	return requiresOperatorHold(projectOpState(status));
+}
+
+/**
+ * Resolve only accounted failures. An error code describes the failure, not
+ * whether execution ended; missing/unknown receipts retain the operator hold.
+ * Replacing the session cannot supply end proof for the old operation (#918).
+ */
+function isResolvedFailure(status: StatusReport["status"]): boolean {
+	return status.status === "failed" && !isUnaccountedTerminal(status);
 }
 
 /**
