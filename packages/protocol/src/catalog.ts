@@ -1432,6 +1432,28 @@ export interface VerbCatalogV01 {
 
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
+	"work.reports": {
+		params: {
+			name: string;
+			action?: "list" | "recover" | "resolve";
+			id?: string;
+			key?: string;
+			reason?: string;
+			evidence?: string;
+			callerSessionId?: string;
+		};
+		result: {
+			reports: readonly {
+				id: string;
+				opRef: string;
+				at: string;
+				ageMs: number;
+				reason: string;
+				state: string;
+				actions: readonly string[];
+			}[];
+		};
+	};
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
@@ -1485,6 +1507,7 @@ export const VERBS_V01 = [
 	"work.run",
 	"work.start",
 	"work.status",
+	"work.reports",
 	"work.steer",
 	"work.jobs",
 	"work.retire",
