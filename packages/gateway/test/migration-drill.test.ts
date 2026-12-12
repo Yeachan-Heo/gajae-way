@@ -26,6 +26,39 @@ function dropBrokerAuthoritySchema(database: Database): void {
 		database.exec(`DROP TABLE ${table}`);
 }
 
+test("migration 45 creates origin-scoped aliases on v44 and preserves them on replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-alias-migration-"));
+	const path = join(directory, "gateway.db");
+	try {
+		(await Store.open(path)).close();
+		const legacy = new Database(path);
+		legacy.exec("DROP TABLE message_id_aliases; DELETE FROM schema_migrations WHERE version >= 45");
+		legacy.close();
+		const upgraded = await Store.open(path);
+		try {
+			upgraded.transaction((tx) => {
+				upgraded.inbox.recordMessageIdAlias(tx, "123", "post/a", "channel/a");
+				upgraded.inbox.recordMessageIdAlias(tx, "123", "post/b", "channel/b");
+			});
+		} finally {
+			upgraded.close();
+		}
+		const partial = new Database(path);
+		partial.exec("DELETE FROM schema_migrations WHERE version >= 45");
+		partial.close();
+		const reopened = await Store.open(path);
+		try {
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(reopened.inbox.lookupMessageIdAlias("123", "channel/a")).toBe("post/a");
+			expect(reopened.inbox.lookupMessageIdAlias("123", "channel/b")).toBe("post/b");
+		} finally {
+			reopened.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("migrates a migration-001 database to the latest schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-drill-"));
 	const path = join(directory, "gateway.db");

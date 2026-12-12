@@ -60,6 +60,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `conversation_context` | `inbox` | `store/groups/inbox.ts` |
 | `conversation_context_state` | `inbox` | `store/groups/inbox.ts` |
 | `recall_snippets` | `inbox` | `store/groups/inbox.ts` |
+| `message_id_aliases` | `inbox` | `store/groups/inbox.ts` |
 | `lane_jobs` | `work` | `store/groups/work.ts` |
 | `work_attempt_runtime` | `work` | `store/groups/work.ts` |
 | `lane_reports` | `work` | `store/groups/work.ts` |
@@ -72,7 +73,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 43 (the broker operation journal admits the idle-fenced `session.close_if_idle` kind) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 45 (origin-scoped platform message aliases for thread roots) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
 
 ### Transaction boundary
 

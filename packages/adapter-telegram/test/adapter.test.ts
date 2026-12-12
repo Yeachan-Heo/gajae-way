@@ -614,6 +614,65 @@ test("resends a chunk as plain text on entity rejection and confirms the unwrapp
 	}
 });
 
+test.each([
+	false,
+	true,
+])("retains the first message ID through partial and confirmation retries (fallback: %s)", async (fallback) => {
+	const home = await temporaryHome();
+	try {
+		const state = await TelegramAdapterState.load(home);
+		const origin = telegramMessageOrigin(topicMessage);
+		await state.rememberOrigin(origin, 99);
+		const message = delivery(origin, `**${"a".repeat(5_000)}**`);
+		const chunks = renderTelegramDelivery(message.text);
+		expect(chunks).toHaveLength(2);
+		const calls: Array<Record<string, unknown>> = [];
+		let accepted = 0;
+		let rejected = false;
+		const bot = new TelegramBotApi("not-a-real-token", async (_url, init) => {
+			const body = JSON.parse(String(init?.body));
+			calls.push(body);
+			if (fallback && accepted === 0 && body.parse_mode)
+				return Response.json({ ok: false, description: "Bad Request: can't parse entities" }, { status: 400 });
+			if (accepted === 1 && !rejected) {
+				rejected = true;
+				return Response.json({ ok: false, description: "Bad Request: temporary refusal" }, { status: 400 });
+			}
+			return Response.json({ ok: true, result: { message_id: ++accepted === 1 ? 314 : 999 } });
+		});
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const gateway = mockGateway(requests);
+		let rejectConfirm = true;
+		gateway.request = async <T>(verb: string, params?: unknown) => {
+			requests.push({ verb, params });
+			if (verb === "delivery.confirm" && rejectConfirm) {
+				rejectConfirm = false;
+				throw new Error("confirmation lost");
+			}
+			return {} as T;
+		};
+		const options = { progress: new TelegramDeliveryProgress() };
+		await settleTelegramDelivery(gateway, bot, state, message, options);
+		expect(requests[0]?.verb).toBe("delivery.fail");
+		await settleTelegramDelivery(gateway, bot, state, { ...message, redelivered: true }, options);
+		const sentBeforeReplay = calls.length;
+		await settleTelegramDelivery(gateway, bot, state, { ...message, redelivered: true }, options);
+		expect(calls).toHaveLength(sentBeforeReplay);
+		expect(calls.map((call) => call.text)).toEqual([
+			chunks[0],
+			...(fallback ? [telegramHtmlToPlainText(chunks[0] ?? "")] : []),
+			chunks[1],
+			chunks[1],
+		]);
+		expect(requests.filter(({ verb }) => verb === "delivery.confirm")).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "-100123:314" } },
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "-100123:314" } },
+		]);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("multi-chunk entity fallback preserves order and forum topic without resending accepted chunks", async () => {
 	const home = await temporaryHome();
 	try {
@@ -1062,7 +1121,7 @@ test("a transport failure after accepted chunks resumes at the uncertain chunk u
 				ambiguous: true,
 			},
 		},
-		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:3" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } },
 	]);
 });
 
@@ -1129,7 +1188,7 @@ test("a delivery replayed after this adapter already posted it is confirmed agai
 	expect(sentTexts(calls)).toEqual(chunks);
 	expect(requests).toEqual([
 		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "22:1" } },
 	]);
 });
 

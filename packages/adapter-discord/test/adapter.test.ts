@@ -1101,9 +1101,9 @@ test("a reply reference Discord rejects as Invalid Form Body resends the text on
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
-for (const fallback of [false, true]) {
+for (const rejectionCode of [undefined, 50035, "50035"]) {
 	for (const caption of ["", "x".repeat(2_001)]) {
-		test(`preserves MEDIA files and returned message ID on ${fallback ? "fallback" : "plain"} sends with ${caption ? "chunked" : "empty"} content`, async () => {
+		test(`preserves MEDIA files and returned message ID on ${rejectionCode === undefined ? "plain" : `${typeof rejectionCode} rejection fallback`} sends with ${caption ? "chunked" : "empty"} content`, async () => {
 			const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-media-id-"));
 			try {
 				const filePath = join(home, "report.txt");
@@ -1118,7 +1118,7 @@ for (const fallback of [false, true]) {
 							send: async (payload: unknown) => {
 								attempts.push(payload);
 								if (typeof payload === "object" && payload !== null && "reply" in payload)
-									throw Object.assign(new Error("Invalid Form Body"), { code: 50035 });
+									throw Object.assign(new Error("Invalid Form Body"), { code: rejectionCode });
 								return { id: `accepted-${++accepted}` };
 							},
 						}),
@@ -1129,7 +1129,7 @@ for (const fallback of [false, true]) {
 					discord,
 					{
 						...delivery(`${caption}\nMEDIA:${filePath}`),
-						...(fallback ? { replyToMessageId: "invalid-reference" } : {}),
+						...(rejectionCode === undefined ? {} : { replyToMessageId: "invalid-reference" }),
 					},
 					undefined,
 					undefined,
@@ -1142,9 +1142,9 @@ for (const fallback of [false, true]) {
 					files: [expect.objectContaining({ name: "report.txt", attachment: bytes })],
 				};
 				expect(attempts).toEqual([
-					...(fallback
-						? [{ ...upload, reply: { messageReference: "invalid-reference", failIfNotExists: false } }]
-						: []),
+					...(rejectionCode === undefined
+						? []
+						: [{ ...upload, reply: { messageReference: "invalid-reference", failIfNotExists: false } }]),
 					upload,
 					...(caption ? ["x"] : []),
 				]);

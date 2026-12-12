@@ -400,6 +400,8 @@ interface TelegramChunkProgress {
 	uncertain: boolean;
 	/** Retries that got no further chunk accepted. */
 	stalls: number;
+	/** The first accepted chunk's reply target, retained across retries and lost confirms. */
+	platformMessageId?: string;
 }
 
 /**
@@ -463,7 +465,10 @@ export async function settleTelegramDelivery(
 	const sleep = options.sleep ?? Bun.sleep;
 	const known = progress.get(deliveryId);
 	if (known && known.sent === known.chunks.length) {
-		await gateway.request("delivery.confirm", { deliveryId });
+		await gateway.request("delivery.confirm", {
+			deliveryId,
+			...(known.platformMessageId === undefined ? {} : { platformMessageId: known.platformMessageId }),
+		});
 		return;
 	}
 	let chunks: readonly string[];
@@ -489,7 +494,6 @@ export async function settleTelegramDelivery(
 	};
 	const startedAt = entry.sent;
 	let waitedMs = 0;
-	let firstMessageId: number | undefined;
 	const route = state.routeFor(message.origin);
 	try {
 		if (!route)
@@ -503,7 +507,7 @@ export async function settleTelegramDelivery(
 					entry.uncertain ? DUPLICATE_WARNING_PREFIX + chunk : chunk,
 					route.messageThreadId,
 				);
-				if (!firstMessageId) firstMessageId = messageId;
+				entry.platformMessageId ??= `${route.chatId}:${messageId}`;
 			} catch (error) {
 				const waitMs = floodWaitMs(error);
 				if (waitMs === undefined || waitedMs + waitMs > TELEGRAM_RETRY_AFTER_BUDGET_MS) throw error;
@@ -517,8 +521,15 @@ export async function settleTelegramDelivery(
 		}
 		// A fully posted reply only absorbs replays: keep a chunkless marker
 		// (0 of 0 sent) instead of up to a megabyte of rendered text.
-		if (entry.chunks.length > 0) progress.remember(deliveryId, { chunks: [], sent: 0, uncertain: false, stalls: 0 });
-		const platformMessageId = firstMessageId && route ? `${route.chatId}:${firstMessageId}` : undefined;
+		if (entry.chunks.length > 0)
+			progress.remember(deliveryId, {
+				chunks: [],
+				sent: 0,
+				uncertain: false,
+				stalls: 0,
+				platformMessageId: entry.platformMessageId,
+			});
+		const platformMessageId = entry.platformMessageId;
 		await gateway.request("delivery.confirm", {
 			deliveryId,
 			...(platformMessageId ? { platformMessageId } : {}),
