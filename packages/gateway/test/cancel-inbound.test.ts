@@ -145,6 +145,107 @@ test("an invalid selection rolls back every requested cancellation", async () =>
 	}
 });
 
+for (const messageIds of [
+	["external-pending", "loopback-pending"],
+	["loopback-pending", "external-pending"],
+]) {
+	test(`mixed external and loopback selection is rejected atomically: ${messageIds.join(", ")}`, async () => {
+		const { client, database } = await startServer(true);
+		for (const [messageId, origin] of [
+			["external-pending", { platform: "discord", kind: "dm", conversationId: "external" }],
+			["loopback-pending", { platform: "loopback", kind: "loopback", conversationId: "local" }],
+		] as const) {
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId,
+					originKey: `${origin.platform}/${origin.kind}/${origin.conversationId}`,
+					originRefJson: JSON.stringify(origin),
+					body: `body ${messageId}`,
+					receivedAt: new Date().toISOString(),
+				}),
+			);
+		}
+		const raw = new Database(join(home, "gateway.db"), { readonly: true });
+		try {
+			const rows = () =>
+				raw
+					.query(
+						"SELECT message_id, state, terminal_delivery_id FROM inbound_messages WHERE message_id IN ('external-pending', 'loopback-pending') ORDER BY message_id",
+					)
+					.all();
+			const before = rows();
+			expect(before).toEqual([
+				{ message_id: "external-pending", state: "pending", terminal_delivery_id: null },
+				{ message_id: "loopback-pending", state: "pending", terminal_delivery_id: null },
+			]);
+			await expect(client.opsCancelInbound({ restartId: RESTART_ID, messageIds })).rejects.toMatchObject({
+				code: "verb_failed",
+			});
+			expect(rows()).toEqual(before);
+			expect(
+				(await client.opsCancelInbound({ restartId: RESTART_ID, messageIds: ["external-pending"] }))
+					.cancelledMessageIds,
+			).toEqual(["external-pending"]);
+		} finally {
+			raw.close();
+		}
+	});
+}
+
+for (const consumed of [false, true]) {
+	test(`cancellation suppresses selected ${consumed ? "consumed" : "unread"} context without suppressing unrelated context`, async () => {
+		const { client, database } = await startServer(true);
+		const originKey = "discord:dm:owner";
+		const now = new Date();
+		const bodies = [
+			["a1", "selected request must not reach the model"],
+			["b1", "unrelated pending request"],
+			["history-only", "unrelated consumed history"],
+		] as const;
+		for (const [index, [messageId, body]] of bodies.entries()) {
+			database.transaction((tx) =>
+				database.inbox.contextRecord(tx, {
+					messageId,
+					originKey,
+					authorId: "owner",
+					authorName: "Owner",
+					body,
+					receivedAt: new Date(now.getTime() - 3_000 + index * 1_000).toISOString(),
+				}),
+			);
+		}
+		database.transaction((tx) =>
+			database.inbox.contextCommitWindow(tx, originKey, consumed ? ["a1", "history-only"] : ["history-only"], 0),
+		);
+		const since = new Date(now.getTime() - 60_000).toISOString();
+		expect(database.inbox.recentContext(originKey, 20, since).map((row) => row.body)).toEqual(
+			bodies.map(([, body]) => body),
+		);
+		const before = database.transaction((tx) => database.inbox.contextWindow(tx, originKey, "next-trigger", now));
+		expect(before.rows.map((row) => row.message_id)).toEqual(consumed ? ["b1"] : ["a1", "b1"]);
+
+		await client.opsCancelInbound({ restartId: RESTART_ID, messageIds: ["a1"] });
+		// Adapter replay must not recreate the removed prompt projection.
+		database.transaction((tx) =>
+			database.inbox.contextRecord(tx, {
+				messageId: "a1",
+				originKey,
+				body: bodies[0][1],
+			}),
+		);
+
+		const window = database.transaction((tx) => database.inbox.contextWindow(tx, originKey, "next-trigger", now));
+		expect(window.rows.map((row) => ({ id: row.message_id, body: row.body }))).toEqual([
+			{ id: "b1", body: bodies[1][1] },
+		]);
+		expect(window.selectedMessageIds).toEqual(["b1"]);
+		expect(database.inbox.recentContext(originKey, 20, since).map((row) => ({ id: row.id, body: row.body }))).toEqual([
+			{ id: "b1", body: bodies[1][1] },
+			{ id: "history-only", body: bodies[2][1] },
+		]);
+	});
+}
+
 test("aged cancellations remain replayable until the receipt retention period expires", async () => {
 	const { client, database } = await startServer(true);
 	database.transaction((tx) =>

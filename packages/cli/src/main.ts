@@ -31,8 +31,8 @@ import {
 	LOOPBACK_ORIGIN,
 	OPS_CYCLE_MAX_LIMIT,
 	originKey,
-	parseOpsCancelInboundParams,
 	ProtocolError,
+	parseOpsCancelInboundParams,
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";

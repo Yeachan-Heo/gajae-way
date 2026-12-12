@@ -1,3 +1,4 @@
+import { isChatPlatform } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -921,6 +922,7 @@ export class InboxGroup {
 			if (
 				row === null ||
 				row.source !== "platform" ||
+				!isChatPlatform(JSON.parse(row.origin_ref_json).platform) ||
 				row.turn_role !== null ||
 				row.turn_epoch !== null ||
 				row.turn_state !== null ||
@@ -928,7 +930,7 @@ export class InboxGroup {
 				row.bound_session_id !== null ||
 				row.dispatched_at !== null
 			)
-				throw new Error(`inbound ${messageId} is not an unbound platform message`);
+				throw new Error(`inbound ${messageId} is not an unbound external chat message`);
 			if (row.state === "done" && row.terminal_delivery_id) {
 				try {
 					const previous: unknown = JSON.parse(row.terminal_delivery_id);
@@ -952,9 +954,14 @@ export class InboxGroup {
 		const update = this.#db.prepare(
 			"UPDATE inbound_messages SET state = 'done', terminal_delivery_id = ? WHERE message_id = ? AND state = 'pending' AND turn_state IS NULL AND terminal_delivery_id IS NULL",
 		);
-		for (const messageId of pending)
+		// recentContext includes consumed rows. Remove only the prompt projection;
+		// inbound_messages remains the durable history and replay receipt.
+		const removeContext = this.#db.prepare("DELETE FROM conversation_context WHERE message_id = ?");
+		for (const messageId of pending) {
 			if (update.run(tx, receipt, messageId).changes !== 1)
 				throw new Error(`inbound ${messageId} changed during cancellation`);
+			removeContext.run(tx, messageId);
+		}
 		return [...messageIds];
 	}
 
@@ -986,7 +993,12 @@ export class InboxGroup {
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO NOTHING",
+				// Adapter redelivery records context before inbox deduplication.
+				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at)
+				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+					SELECT 1 FROM inbound_messages WHERE message_id = ? AND state = 'done'
+					AND CASE WHEN json_valid(terminal_delivery_id) THEN json_extract(terminal_delivery_id, '$.none') END = 'operator_cancelled'
+				) ON CONFLICT(message_id) DO NOTHING`,
 			)
 			.run(
 				tx,
@@ -996,6 +1008,7 @@ export class InboxGroup {
 				row.authorName ?? null,
 				row.body,
 				row.receivedAt ?? new Date().toISOString(),
+				row.messageId,
 			);
 	}
 
