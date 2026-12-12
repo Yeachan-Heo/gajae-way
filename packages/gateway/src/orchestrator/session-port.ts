@@ -104,13 +104,6 @@ export interface SessionLiveness {
 }
 
 /**
- * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
- * this session. Retirement ignores such a row, and cold-create readiness keeps
- * polling it, because it is no proof the created session is dead.
- */
-type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
-
-/**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
  * `[REPLY:id]` markers stripped, and every part that is or carries a silence
  * token dropped whole.
@@ -134,8 +127,7 @@ export interface SessionPort {
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
-	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
-	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
+	liveness?(input: { sessionId: string; repo: string }): Promise<SessionLiveness>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -240,13 +232,8 @@ export interface SessionPort {
 	 * Closes a live session (`session.close`). Recoverable on the broker side and
 	 * never `session.delete`: gjc fences every later lifecycle op on one refused
 	 * delete, so the gateway retires lanes by closing and rebinding instead.
-	 *
-	 * Without `ifIdle` the close is forced: active work is aborted. With `ifIdle: true`
-	 * gjc checks idleness and fences prompt admission atomically; a busy host refuses
-	 * with `busy` (not applied, retryable) and stays live. Each kind has its own
-	 * journal operation, so a replay never changes the kind.
 	 */
-	close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void>;
+	close(input: { sessionId: string; repo: string }): Promise<void>;
 }
 
 export interface RunningHostJob {
@@ -514,27 +501,6 @@ export class ModelNotSelectedError extends Error {
 }
 
 /**
- * A fixed-text assertion failure from the session-port send-step invariant checks.
- * These errors indicate contract violations in the SDK's control responses where
- * expected fields are malformed or missing. All messages are fixed text with no
- * interpolated user or session data; the closed message type keeps it that way,
- * because monitor failure details record this class's message verbatim.
- */
-export type SessionContractMessage =
-	| "model.profile.set succeeded without a changed receipt"
-	| "model.set succeeded without a changed receipt"
-	| "thinking.set succeeded without a changed receipt"
-	| "service_tier.set succeeded without a changed receipt"
-	| "session request completed without a result";
-
-export class SessionContractError extends Error {
-	constructor(message: SessionContractMessage) {
-		super(message);
-		this.name = "SessionContractError";
-	}
-}
-
-/**
  * The pre-send busy wait saw the host report `busy` with no progress evidence
  * (activity stamp and transcript size/mtime unchanged) for `silentMs`. The
  * busy refusal is already durable, so the prompt was provably never accepted.
@@ -587,33 +553,6 @@ export const MAX_POISONED_CREATE_ROTATIONS = 3;
 
 function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
-}
-/**
- * Once an origin's rotation budget is spent, session.create stays held for this
- * long before one probe create may go out again. Each probe that fails the same
- * way doubles the hold, up to the maximum. A cause that outlives the budget (a
- * missing provider credential, say) otherwise makes every retry send a create
- * that the broker records as one more ledger row.
- */
-export const CREATE_HOLD_BASE_MS = 5 * 60_000;
-export const CREATE_HOLD_MAX_MS = 6 * 60 * 60_000;
-
-function createHoldMetaKey(originKey: string): string {
-	return `create_hold:${originKey}`;
-}
-
-/** `session.create` was not sent: the origin's poisoned-create budget is spent and its hold has not expired. */
-export class SessionCreateHeldError extends Error {
-	readonly code = "session_create_held";
-	constructor(
-		readonly originKey: string,
-		readonly retryAtMs: number,
-	) {
-		super(
-			`session.create for ${originKey} is held after repeated create failures until ${new Date(retryAtMs).toISOString()}`,
-		);
-		this.name = "SessionCreateHeldError";
-	}
 }
 /**
  * The runtime refuses `turn.prompt` with `busy` while a previous turn on the
@@ -862,13 +801,6 @@ export class BrokerSessionPort implements SessionPort {
 			);
 			return await this.bind({ ...input, epoch: rebound });
 		}
-		const held = this.#createHold(input.originKey);
-		if (held !== undefined && held.untilMs > this.#now()) {
-			console.error(
-				`session_create_held origin=${input.originKey} epoch=${input.epoch} strikes=${held.strikes} retryAt=${new Date(held.untilMs).toISOString()}`,
-			);
-			throw new SessionCreateHeldError(input.originKey, held.untilMs);
-		}
 		// Intent first: the create is journaled under a fresh per-attempt key
 		// before the broker sees it. A crash or broker restart before readiness
 		// completes leaves the intent pending; retries replay an ambiguous create
@@ -929,14 +861,9 @@ export class BrokerSessionPort implements SessionPort {
 			if (error instanceof BrokerAuthorityError) throw error;
 			const modelError = unknownModelCreateError(error);
 			const poisonedCode = modelError === undefined ? poisonedCreateKeyCode(error, intent.operationRef) : undefined;
-			// A permanent not-applied refusal settles only an intent this call
-			// recorded. A resumed intent's earlier attempt may have created a session
-			// whose reply was lost, and this replay's refusal says nothing about it.
-			const freshRefusal = !intent.resumed && isPermanentRefusal(error);
-			// Neither a rejected model, a fresh permanent refusal, nor a poisoned key
-			// can create a session. All other failures may have applied the
-			// operation, so keep their key for replay.
-			if (modelError !== undefined || freshRefusal || poisonedCode !== undefined) this.#releaseOperation(intent);
+			// Neither a rejected model nor a poisoned key can create a session. All
+			// other failures may have applied the operation, so keep their key for replay.
+			if (modelError !== undefined || poisonedCode !== undefined) this.#releaseOperation(intent);
 			if (modelError !== undefined) throw modelError;
 			if (input.epochRecovery === false || poisonedCode === undefined) throw error;
 			const rotations = this.#createRotations(input.originKey);
@@ -944,7 +871,6 @@ export class BrokerSessionPort implements SessionPort {
 				console.error(
 					`session_create_rotation_capped origin=${input.originKey} rotations=${rotations} reason=poisoned_create_key_capped`,
 				);
-				this.#holdCreate(input.originKey);
 				throw error;
 			}
 			this.#database.core.metaSet(createRotationMetaKey(input.originKey), String(rotations + 1));
@@ -1090,10 +1016,8 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	#releaseCloseOperation(sessionId: string): void {
-		for (const operation of ["session.close", "session.close_if_idle"] as const) {
-			const previous = this.#database.bindings.brokerOperation(this.#authority, operation, sessionId);
-			if (previous) this.#releaseOperation(previous);
-		}
+		const previous = this.#database.bindings.brokerOperation(this.#authority, "session.close", sessionId);
+		if (previous) this.#releaseOperation(previous);
 	}
 
 	#createRotations(originKey: string): number {
@@ -1104,22 +1028,6 @@ export class BrokerSessionPort implements SessionPort {
 
 	#resetCreateRotations(originKey: string): void {
 		this.#database.core.metaSet(createRotationMetaKey(originKey), "0");
-		this.#database.core.metaDelete(createHoldMetaKey(originKey));
-	}
-
-	#createHold(originKey: string): { readonly untilMs: number; readonly strikes: number } | undefined {
-		const match = /^(\d+):(\d+)$/.exec(this.#database.core.metaGet(createHoldMetaKey(originKey)) ?? "");
-		if (!match) return undefined;
-		const untilMs = Number(match[1]);
-		const strikes = Number(match[2]);
-		return Number.isSafeInteger(untilMs) && Number.isSafeInteger(strikes) ? { untilMs, strikes } : undefined;
-	}
-
-	/** Hold `session.create` for this origin; every consecutive hold doubles the wait. */
-	#holdCreate(originKey: string): void {
-		const strikes = (this.#createHold(originKey)?.strikes ?? 0) + 1;
-		const holdMs = Math.min(CREATE_HOLD_BASE_MS * 2 ** Math.min(strikes - 1, 16), CREATE_HOLD_MAX_MS);
-		this.#database.core.metaSet(createHoldMetaKey(originKey), `${this.#now() + holdMs}:${strikes}`);
 	}
 
 	#createChain: Promise<unknown> = Promise.resolve();
@@ -1132,8 +1040,7 @@ export class BrokerSessionPort implements SessionPort {
 		for (;;) {
 			try {
 				const state = await this.#readLiveness({ sessionId, repo });
-				// A dead row that is not exclusive to this session proves nothing: keep asking.
-				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
+				if (!state.disowned && state.live !== false) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
@@ -1189,7 +1096,7 @@ export class BrokerSessionPort implements SessionPort {
 	 * External probes keep transient failures unknown; resume/readiness use the
 	 * strict helper so broker outages remain retryable.
 	 */
-	async liveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
+	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
 		try {
 			return await this.#readLiveness(input);
 		} catch (error) {
@@ -1199,18 +1106,13 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
 		this.#assertOwned(input);
-		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
-			timeoutMs: 10_000,
-			queueTimeoutMs: input.queueTimeoutMs,
-		});
+		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], { timeoutMs: 10_000 });
 		const envelope = JSON.parse(result.stdout) as {
 			ok?: unknown;
 			result?: {
 				session?: {
-					sessionId?: unknown;
-					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
 					locator?: { cwd?: unknown };
@@ -1231,10 +1133,7 @@ export class BrokerSessionPort implements SessionPort {
 		if (result.exitCode !== 0 || envelope.ok !== true)
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
-		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
-		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
-		const unprovenDead = session?.live === false && !exclusive;
-		const live = unprovenDead ? undefined : session?.live;
+		const live = session?.live;
 		const state = session?.activity?.state;
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;
@@ -1242,7 +1141,6 @@ export class BrokerSessionPort implements SessionPort {
 		return {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
-			...(unprovenDead ? { unprovenDead: true as const } : {}),
 			...(session?.deleted === true ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
@@ -1867,8 +1765,7 @@ export class BrokerSessionPort implements SessionPort {
 					"model.profile.set",
 				);
 				const changed = typeof activation === "boolean" ? activation : activation?.changed;
-				if (typeof changed !== "boolean")
-					throw new SessionContractError("model.profile.set succeeded without a changed receipt");
+				if (typeof changed !== "boolean") throw new Error("model.profile.set succeeded without a changed receipt");
 				return { changed };
 			});
 		}
@@ -1881,17 +1778,8 @@ export class BrokerSessionPort implements SessionPort {
 				await sdk("control", "model.set", { id: model }),
 				"model.set",
 			);
-			if (typeof result?.changed !== "boolean")
-				throw new SessionContractError("model.set succeeded without a changed receipt");
-			let thinkingChanged = false;
-			try {
-				if (thinking) thinkingChanged = await this.#setThinking(sdk, thinking);
-			} catch (error) {
-				// model.set already landed: a permanently refused thinking level is a
-				// partial change, never a "not applied" answer for the whole selection.
-				if (!isPermanentRefusal(error)) throw error;
-				throw new ModelPartiallyAppliedError(modelRefusalCode(error));
-			}
+			if (typeof result?.changed !== "boolean") throw new Error("model.set succeeded without a changed receipt");
+			const thinkingChanged = thinking ? await this.#setThinking(sdk, thinking) : false;
 			return { changed: result.changed || thinkingChanged };
 		});
 	}
@@ -1901,8 +1789,7 @@ export class BrokerSessionPort implements SessionPort {
 			await sdk("control", "thinking.set", { level }),
 			"thinking.set",
 		);
-		if (typeof applied?.changed !== "boolean")
-			throw new SessionContractError("thinking.set succeeded without a changed receipt");
+		if (typeof applied?.changed !== "boolean") throw new Error("thinking.set succeeded without a changed receipt");
 		return applied.changed;
 	}
 
@@ -1919,8 +1806,7 @@ export class BrokerSessionPort implements SessionPort {
 				await sdk("control", "service_tier.set", { tier: input.tier }),
 				"service_tier.set",
 			);
-			if (typeof result?.changed !== "boolean")
-				throw new SessionContractError("service_tier.set succeeded without a changed receipt");
+			if (typeof result?.changed !== "boolean") throw new Error("service_tier.set succeeded without a changed receipt");
 			return { changed: result.changed };
 		});
 	}
@@ -2071,23 +1957,19 @@ export class BrokerSessionPort implements SessionPort {
 		return { percent, tokens: Math.round((percent / 100) * window) };
 	}
 
-	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
+	async close(input: { sessionId: string; repo: string }): Promise<void> {
 		if (inSweep()) return await sweepControl(() => this.close(input));
 		this.#assertOwned(input);
 		assertControlAllowed("session.close", { operatorApproval: true });
-		await this.#closeSessionOperation(input.sessionId, input.ifIdle === true);
+		await this.#closeSessionOperation(input.sessionId);
 	}
 
-	async #closeSessionOperation(sessionId: string, ifIdle = false): Promise<void> {
+	async #closeSessionOperation(sessionId: string): Promise<void> {
 		// Journaled per session: retries replay a possibly applied close under its
 		// original idempotency key, including cleanup of a mismatched pending create.
-		// A completed close is not issued again. Forced and idle-fenced closes are
-		// separate journal operations with distinct keys and request bodies.
-		const intent = this.#beginOperation(
-			ifIdle ? "session.close_if_idle" : "session.close",
-			sessionId,
-			`${ifIdle ? "gw-close-idle" : "gw-close"}-${randomUUID()}`,
-			() => JSON.stringify(ifIdle ? { sessionId, ifIdle: true } : { sessionId }),
+		// A completed close is not issued again.
+		const intent = this.#beginOperation("session.close", sessionId, `gw-close-${randomUUID()}`, () =>
+			JSON.stringify({ sessionId }),
 		);
 		if (intent.state === "complete") return;
 		// Lifecycle op: the per-session `control` route prohibits it for the
@@ -2115,7 +1997,6 @@ export class BrokerSessionPort implements SessionPort {
 			);
 		} catch (error) {
 			// The broker answered that nothing was or can be closed: the intent is spent.
-			// An idle-fenced `busy` is such a refusal; a later attempt uses a new key.
 			if (isRefusedOutcome(error)) this.#releaseOperation(intent);
 			throw error;
 		}
@@ -2338,11 +2219,8 @@ export class BrokerSessionPort implements SessionPort {
 				brokerGeneration: 0,
 				repo: input.repo,
 				...(input.originKey ? { originKey: input.originKey } : {}),
-				// Same rule as the handle's stall clock: uncorrelated lifecycle/idle
-				// broadcasts reach every relay on the session and are only status
-				// hints, so they must not extend this turn's wait.
-				onFrame: (frame) => {
-					if (frame.commandId !== undefined || frame.turnId !== undefined) lastActivityAt = this.#now();
+				onFrame: () => {
+					lastActivityAt = this.#now();
 				},
 				onStall: ({ elapsedMs }) =>
 					console.warn(`session stall sessionId=${input.sessionId} opRef=${input.opRef} silentMs=${elapsedMs}`),
@@ -2464,7 +2342,7 @@ export class BrokerSessionPort implements SessionPort {
 		}
 		if (requestFailed) throw requestError;
 		if (cleanupFailed) throw markSessionRequestStep(cleanupError, "close");
-		if (result === undefined) throw new SessionContractError("session request completed without a result");
+		if (result === undefined) throw new Error("session request completed without a result");
 		return result;
 	}
 
@@ -2986,7 +2864,6 @@ function unknownModelCreateError(error: unknown): GjcCliError | undefined {
 }
 
 const OUTCOME_CERTAINTIES = new Set(["applied", "not-applied", "unknown"]);
-const RETRYABILITIES = new Set(["yes", "no", "unknown"]);
 
 function sanitizedDetails(details: unknown): unknown {
 	const code = stableErrorCode(envelopeErrorCode(details));
@@ -2995,11 +2872,6 @@ function sanitizedDetails(details: unknown): unknown {
 	const outcomeCertainty =
 		typeof record?.outcomeCertainty === "string" && OUTCOME_CERTAINTIES.has(record.outcomeCertainty)
 			? record.outcomeCertainty
-			: undefined;
-	// Kept so a permanent refusal stays distinguishable from a retryable one after sanitization.
-	const retryability =
-		typeof record?.retryability === "string" && RETRYABILITIES.has(record.retryability)
-			? record.retryability
 			: undefined;
 	// Only idempotency-key references survive: the gateway minted them, and
 	// poisonedCreateKeyCode matches them exactly against the key it sent.
@@ -3012,7 +2884,6 @@ function sanitizedDetails(details: unknown): unknown {
 		...(code ? { code } : {}),
 		...(message ? { message } : {}),
 		...(outcomeCertainty ? { outcomeCertainty } : {}),
-		...(retryability ? { retryability } : {}),
 		...(references.length > 0 ? { references } : {}),
 	};
 }
@@ -3059,57 +2930,6 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 function isRefusedOutcome(error: unknown): boolean {
 	if (!(error instanceof GjcCliError)) return false;
 	return recordOf(error.details)?.outcomeCertainty === "not-applied" || isSessionGoneCode(sdkErrorCode(error));
-}
-
-/**
- * gjc answered an operation with a definite, permanent "not applied" (for
- * example a `usage` refusal of an unknown preset). Replaying the same request
- * cannot change that answer: `/model` reports it to the owner instead of
- * failing the platform message, and a refused session.create retires its
- * intent. A retryable refusal (`busy`) stays a failure that is retried, and a
- * gone session is not a refusal of the request: it keeps its own rebind path.
- */
-export function isPermanentRefusal(error: unknown): error is GjcCliError {
-	if (!(error instanceof GjcCliError)) return false;
-	const details = recordOf(error.details);
-	return (
-		details?.outcomeCertainty === "not-applied" &&
-		details.retryability === "no" &&
-		!isSessionGoneCode(sdkErrorCode(error))
-	);
-}
-
-/** The runtime's stable error code of a refused model control: the only part of the refusal shown in chat. */
-export function modelRefusalCode(error: GjcCliError): string {
-	return sdkErrorCode(error) ?? "refused";
-}
-
-/**
- * Opening the session failed in a way no replay can change: the startup model
- * is unknown to gjc, or gjc definitely and permanently refused the bind. Any
- * other bind failure (transport, authority, ambiguous create) stays retryable.
- */
-export function isPermanentBindFailure(error: unknown): error is GjcCliError {
-	return error instanceof GjcCliError && (sdkErrorCode(error) === "model_not_found" || isPermanentRefusal(error));
-}
-
-/**
- * `model.set` landed but gjc permanently refused the thinking level that came
- * with it. The live model changed while the selection as a whole did not
- * apply, so this is neither a refusal (nothing changed) nor retryable.
- */
-export class ModelPartiallyAppliedError extends GjcCliError {
-	/** gjc's stable code for the refused thinking level. */
-	readonly code: string;
-
-	// Keeps GjcCliError's name and envelope shape so failure classifiers treat it as an SDK refusal.
-	constructor(code: string) {
-		super(`gjc sdk thinking.set refused (${code}) after model.set applied`, 0, "", {
-			code,
-			outcomeCertainty: "applied",
-		});
-		this.code = code;
-	}
 }
 
 /**

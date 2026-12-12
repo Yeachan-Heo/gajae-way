@@ -67,15 +67,6 @@ export const DEFAULT_SESSIONS_BUSY_STALL_MS = 5 * 60_000;
 export const DEFAULT_SESSIONS_UNRESOLVED_HOLD_MS = 10 * 60_000;
 const SESSIONS_RECOVERY_BOUND_MIN_MS = 60_000;
 const SESSIONS_RECOVERY_BOUND_MAX_MS = 24 * 60 * 60_000;
-/**
- * An escalated retired hold (#686) whose host stays provably not live this long
- * is parked: kept, its late answer still wanted, but probed hourly instead of
- * every sweep. The user was told at escalation; only the per-minute recovery
- * sweep still read it, and that cost grew without bound (#715).
- */
-export const DEFAULT_SESSIONS_RETIRED_HOLD_ABANDON_MS = 24 * 60 * 60_000;
-const SESSIONS_RETIRED_HOLD_ABANDON_MIN_MS = 60 * 60_000;
-const SESSIONS_RETIRED_HOLD_ABANDON_MAX_MS = 30 * 24 * 60 * 60_000;
 
 export interface SessionHostConfig {
 	readonly maxLiveHosts?: number;
@@ -86,8 +77,6 @@ export interface SessionHostConfig {
 	readonly busyStallMs?: number;
 	/** Bound on an unresolved turn's hold of its origin when its host is gone; default DEFAULT_SESSIONS_UNRESOLVED_HOLD_MS. */
 	readonly unresolvedHoldMs?: number;
-	/** An escalated retired hold whose host stays not live this long is parked (probed hourly, never closed); default DEFAULT_SESSIONS_RETIRED_HOLD_ABANDON_MS. */
-	readonly retiredHoldAbandonMs?: number;
 }
 export type GjcServiceTier =
 	| "none"
@@ -131,14 +120,8 @@ export interface GatewayConfigFile {
 	 * Unset means `allowlist`.
 	 */
 	readonly dmPolicy?: DmPolicy;
-	/**
-	 * Default recipient origin for monitor/maintenance notes without their own channel target,
-	 * and the operator-configured owner. A DM origin's `peerId` is the owner; a non-DM origin
-	 * on a chat platform names the owner with `owner` (a user id on that platform). A non-DM origin
-	 * without `owner` configures no owner at all: adapter-reported owners are not consulted
-	 * once an ownerTarget is set (#862, #901).
-	 */
-	readonly ownerTarget?: { readonly origin: OriginRef; readonly owner?: string };
+	/** Default recipient origin for monitor/maintenance notes without their own channel target. */
+	readonly ownerTarget?: { readonly origin: OriginRef };
 	/**
 	 * Consecutive context-class authoring failures (empty response,
 	 * context-length rejection, zero-token completion) before the monitor
@@ -507,29 +490,18 @@ function parseStallTimeout(value: unknown): number {
 	return value as number;
 }
 
-function parseOwnerTarget(value: unknown): { readonly origin: OriginRef; readonly owner?: string } {
+function parseOwnerTarget(value: unknown): { readonly origin: OriginRef } {
 	const input = requireObject(value, "ownerTarget");
-	if (Object.keys(input).some((key) => key !== "origin" && key !== "owner"))
-		throw new ConfigError("config_invalid", "ownerTarget may only contain origin and owner");
-	let origin: OriginRef;
+	if (Object.keys(input).some((key) => key !== "origin"))
+		throw new ConfigError("config_invalid", "ownerTarget may only contain origin");
 	try {
-		origin = validateOriginRef(input.origin as OriginRef);
+		return { origin: validateOriginRef(input.origin as OriginRef) };
 	} catch (error) {
 		throw new ConfigError(
 			"config_invalid",
 			`ownerTarget.origin is invalid: ${error instanceof Error ? error.message : String(error)}`,
 		);
 	}
-	const owner = optionalString(input.owner, "ownerTarget.owner");
-	// A DM target already names its owner (peerId); a second id there could only disagree.
-	if (owner !== undefined && origin.kind === "dm")
-		throw new ConfigError(
-			"config_invalid",
-			"ownerTarget.owner is only for a non-DM origin; a DM origin's peerId is the owner",
-		);
-	if (owner !== undefined && !isChatPlatform(origin.platform))
-		throw new ConfigError("config_invalid", `ownerTarget.owner requires a ${describeChatPlatforms()} origin`);
-	return { origin, ...(owner === undefined ? {} : { owner }) };
 }
 
 function parseHandoffTargets(value: unknown): Readonly<Record<string, OriginRef>> {
@@ -655,14 +627,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 
 function parseSessions(value: unknown): SessionHostConfig {
 	const input = requireObject(value, "sessions");
-	const keys = [
-		"maxLiveHosts",
-		"idleRetireMs",
-		"idleResetMs",
-		"busyStallMs",
-		"unresolvedHoldMs",
-		"retiredHoldAbandonMs",
-	];
+	const keys = ["maxLiveHosts", "idleRetireMs", "idleResetMs", "busyStallMs", "unresolvedHoldMs"];
 	if (Object.keys(input).some((key) => !keys.includes(key)))
 		throw new ConfigError("config_invalid", `sessions may only contain ${keys.join(", ")}`);
 	if (
@@ -706,23 +671,12 @@ function parseSessions(value: unknown): SessionHostConfig {
 				"config_invalid",
 				`sessions.${key} must be an integer between ${SESSIONS_RECOVERY_BOUND_MIN_MS} and ${SESSIONS_RECOVERY_BOUND_MAX_MS}`,
 			);
-	if (
-		input.retiredHoldAbandonMs !== undefined &&
-		(!Number.isInteger(input.retiredHoldAbandonMs) ||
-			(input.retiredHoldAbandonMs as number) < SESSIONS_RETIRED_HOLD_ABANDON_MIN_MS ||
-			(input.retiredHoldAbandonMs as number) > SESSIONS_RETIRED_HOLD_ABANDON_MAX_MS)
-	)
-		throw new ConfigError(
-			"config_invalid",
-			`sessions.retiredHoldAbandonMs must be an integer between ${SESSIONS_RETIRED_HOLD_ABANDON_MIN_MS} and ${SESSIONS_RETIRED_HOLD_ABANDON_MAX_MS}`,
-		);
 	return {
 		...(input.maxLiveHosts === undefined ? {} : { maxLiveHosts: input.maxLiveHosts as number }),
 		...(input.idleRetireMs === undefined ? {} : { idleRetireMs: input.idleRetireMs as number }),
 		...(input.idleResetMs === undefined ? {} : { idleResetMs: input.idleResetMs as number }),
 		...(input.busyStallMs === undefined ? {} : { busyStallMs: input.busyStallMs as number }),
 		...(input.unresolvedHoldMs === undefined ? {} : { unresolvedHoldMs: input.unresolvedHoldMs as number }),
-		...(input.retiredHoldAbandonMs === undefined ? {} : { retiredHoldAbandonMs: input.retiredHoldAbandonMs as number }),
 	};
 }
 
@@ -952,19 +906,11 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
 				: { code: "config_invalid" as const, message: "configuration reload failed" };
 		return { ok: false, config: current, diagnostics: [diagnostic] };
 	}
-	// The SDK cannot reset a live session to an unspecified GJC default.
-	const modelRemoval = current.model !== undefined && candidate.model === undefined;
-	const changed = RELOADABLE_FIELDS.filter(
-		(field) => !(field === "model" && modelRemoval) && !Bun.deepEquals(candidate[field], current[field]),
-	);
-	const restartRequired: string[] = RESTART_REQUIRED_FIELDS.filter(
-		(field) => !Bun.deepEquals(candidate[field], current[field]),
-	);
-	if (modelRemoval) restartRequired.push("model");
+	const changed = RELOADABLE_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
+	const restartRequired = RESTART_REQUIRED_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
 	const ignored = UNCONSUMED_FIELDS.filter((field) => !Bun.deepEquals(candidate[field], current[field]));
 	const next: Record<string, unknown> = { ...current };
 	for (const field of RELOADABLE_FIELDS) {
-		if (field === "model" && modelRemoval) continue;
 		if (candidate[field] === undefined) delete next[field];
 		else next[field] = candidate[field];
 	}
@@ -976,16 +922,13 @@ export async function reloadConfig(current: GatewayConfig, overrides: ConfigOver
  * engagement/policy.ts), channels (engagement gates), `botAudience` (bot budgets,
  * resolved per inbound message), `stallTimeoutMs` (tail liveness alarms) and
  * `sessions` (persona host cap, host retirement, and idle session reset, applied
- * to the next bind and sweep), `model` (applied to inherited sessions at their
- * next turn), and `restartNotice` (read when the next restart drain starts or
- * closes). Removing a configured model requires restart because GJC has no
- * live reset to its unspecified default.
+ * to the next bind and sweep), and `restartNotice` (read when the next restart
+ * drain starts or closes). Each applies to the next actor event.
  */
 export const RELOADABLE_FIELDS = [
 	"mentionAllowlist",
 	"channels",
 	"stallTimeoutMs",
-	"model",
 	"dmPolicy",
 	"botAudience",
 	"handoffTargets",
@@ -997,6 +940,7 @@ export const RELOADABLE_FIELDS = [
 export const RESTART_REQUIRED_FIELDS = [
 	"socketPath",
 	"dbPath",
+	"model",
 	"serviceTier",
 	"credentials",
 	"webhook",
