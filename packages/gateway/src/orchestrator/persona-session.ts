@@ -118,11 +118,11 @@ const TERMINAL_TEXT_LATE_PROBE_MAX_MS = 8 * 60_000;
 export const TERMINAL_TEXT_PENDING = "terminal_text_pending";
 /** Bind-hold reason of the notice that a pending answer was never found before the deadline. */
 export const TERMINAL_TEXT_LOST = "terminal_text_lost";
-const TERMINAL_TEXT_PENDING_NOTICE =
+export const TERMINAL_TEXT_PENDING_NOTICE =
 	"[turn completed] The session finished, but its answer has not reached me yet. I am still looking for it and will post it here once it arrives.";
 const TERMINAL_TEXT_LOST_NOTICE =
 	"[turn completed] I could not retrieve that session's answer, so it will not be posted. Send the request again if you still need it.";
-const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
+export const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
 	"[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.";
 const HOST_TERMINATION_RECHECK_MS = 1_000;
 /**

@@ -242,7 +242,18 @@ The current schema is 43; the database still contains `broker_quarantine` and `b
 
 ### Persistent-session binary rollback
 
-A code rollback is safe only after the current gateway has reconciled its open turns. Stop intake, verify `gajaeway ops integrity`, then stop the gateway service. Gateway shutdown releases its `gateway` and `memory` leases; it does not control the separately supervised broker service. Quarantined work is preserved evidence, not proof that an old operation stopped. Do not delete broker directories or rewrite authority to force a rollback. Restore only a binary/database combination whose schema and recorded authority are understood, then verify a fresh positively owned session and delivery. Refuse rollback if quiescence or authority cannot be proved.
+A code rollback is safe only after the current gateway has reconciled its open turns **and drained every late-result watch**. A watched trigger is already `done`: counting nonterminal turns alone misses it, and `gajaeway ops integrity` checks SQLite integrity, not rollback quiescence. Stop all intake (including internal producers), keep the current gateway running, and run this read-only query against its database:
+
+```sql
+-- rollback quiescence
+SELECT
+  (SELECT COUNT(*) FROM inbound_messages
+   WHERE turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')) AS open_turns,
+  (SELECT COUNT(*) FROM meta
+   WHERE key GLOB 'terminal-text-late:*') AS late_result_watches;
+```
+
+Both counts must be zero. While `late_result_watches` is nonzero, wait on the current binary for answer delivery or its bounded final lost-result notice; do not delete metadata to make the check pass. Then verify `gajaeway ops integrity`, stop the gateway service, and rerun the query against the stopped database before replacing the binary. If either count is nonzero, resume the current binary and drain again; refuse same-database rollback to a binary without late-watch recovery until the gate passes. Gateway shutdown releases its `gateway` and `memory` leases; it does not control the separately supervised broker service. Quarantined work is preserved evidence, not proof that an old operation stopped. Do not delete broker directories or rewrite authority to force a rollback. Restore only a binary/database combination whose schema and recorded authority are understood, then verify a fresh positively owned session and delivery. Refuse rollback if quiescence or authority cannot be proved.
 ### Persistent-session schema rollback
 
 Do not down-mark a live database. Schema 19 rebuilt `inbound_messages` (the batch columns are gone; `turn_role`, `turn_epoch`, `turn_state`, `turn_op_ref`, `bound_session_id`, `dispatched_at` and `terminal_delivery_id` remain), so there is no in-place down-marker: rolling back to a pre-19 binary means restoring the backup taken before the upgrade. First stop external intake while the current gateway is still running, reconcile every current and retired turn until the nonterminal-trigger count above is zero, verify integrity, and only then swap binary and database together. If quiescence cannot be proved, refuse the rollback.

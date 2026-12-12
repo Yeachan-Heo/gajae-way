@@ -114,6 +114,8 @@ import {
 	type PersonaTurnStartInput,
 	TERMINAL_TEXT_LOST,
 	TERMINAL_TEXT_PENDING,
+	TERMINAL_TEXT_PENDING_NOTICE,
+	TERMINAL_TEXT_UNRECOVERABLE_NOTICE,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
 import {
@@ -3601,6 +3603,18 @@ async function createInboundTurnLifecycle(
 	const deliveredParts: string[] = [];
 	/** Ledger ids of every text part and reaction this turn put on the wire, in order. */
 	const deliveredIds: string[] = [];
+	// Older binaries could persist the missing-result notice in slot zero before
+	// completing the trigger. Preserve that claim, but reserve the following slots
+	// for the answer. Derive the offset from durable, exact notice provenance so
+	// a crash after posting (before watch deletion) reuses the same answer ids.
+	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
+	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
+	const terminalPartOffset =
+		terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
+		firstTerminalRow !== undefined &&
+		(JSON.parse(firstTerminalRow.payloadJson) as { text?: unknown }).text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE
+			? 1
+			: 0;
 	/**
 	 * Closes the trigger's terminal link. Terminal parts claim their own slots as
 	 * they ship; a turn whose visible output was interim text or a reaction (then
@@ -3647,6 +3661,7 @@ async function createInboundTurnLifecycle(
 	 * so a replayed or reconciled answer can never post it twice.
 	 */
 	const deliverTerminalLine = (text: string, partIndex = 0) => {
+		partIndex += terminalPartOffset;
 		const deliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, partIndex);
 		if (
 			options.database.transaction((tx) =>
@@ -4106,6 +4121,7 @@ async function createInboundTurnLifecycle(
 			voiceTurn,
 		);
 		for (let index = 0; index < planned.length; index++) {
+			const terminalIndex = index + terminalPartOffset;
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
 			// answer always records its claim: with an ungated stream a chatty turn
 			// could otherwise exhaust the budget on interims and lose its final.
@@ -4120,9 +4136,9 @@ async function createInboundTurnLifecycle(
 					continue;
 				}
 				terminalPosts.add(postKey);
-				const postId = deterministicPostDeliveryId(key, step.post.key, input.turn.triggerMessageId, index);
+				const postId = deterministicPostDeliveryId(key, step.post.key, input.turn.triggerMessageId, terminalIndex);
 				const claimed = options.database.transaction((tx) =>
-					options.database.inbox.claimTerminal(tx, input.turn.opRef, index, postId),
+					options.database.inbox.claimTerminal(tx, input.turn.opRef, terminalIndex, postId),
 				);
 				if (claimed !== postId) continue;
 				postElsewhere(step.body, step.post, postId);
@@ -4135,7 +4151,7 @@ async function createInboundTurnLifecycle(
 			// the same inbound message can never post, whatever its text.
 			const deliveryId =
 				source === "terminal"
-					? deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, index)
+					? deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, terminalIndex)
 					: deterministicInterimDeliveryId(key, input.turn.triggerMessageId, step.body, index);
 			if (source === "terminal") {
 				// A finalized answer that already shipped on the tail satisfied the
@@ -4143,7 +4159,7 @@ async function createInboundTurnLifecycle(
 				const interimId = deterministicInterimDeliveryId(key, input.turn.triggerMessageId, step.body, index);
 				const priorRow = runtime.delivery.get(interimId);
 				const owner = options.database.transaction((tx) =>
-					options.database.inbox.claimTerminal(tx, input.turn.opRef, index, priorRow ? interimId : deliveryId),
+					options.database.inbox.claimTerminal(tx, input.turn.opRef, terminalIndex, priorRow ? interimId : deliveryId),
 				);
 				if (owner !== deliveryId) continue;
 			}
@@ -4401,6 +4417,17 @@ async function createInboundTurnLifecycle(
 		runtime.readiness.recordSuccess("turn");
 		try {
 			commitFinishedTurn(undefined);
+			// A loopback RPC waiter needs a final frame under its original identity.
+			// Unlike room notices, bind-hold notices only reach stderr on loopback.
+			// Complete this request honestly without claiming the late answer's slot.
+			if (!nonLoopback && connection)
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "event",
+					event: "chat.message",
+					...(context ? { id: context.requestId } : {}),
+					payload: { turnId, origin, role: "assistant", text: TERMINAL_TEXT_PENDING_NOTICE, final: true },
+				});
 		} finally {
 			endProgress();
 		}
