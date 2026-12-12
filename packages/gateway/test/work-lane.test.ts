@@ -68,6 +68,268 @@ afterEach(async () => {
 });
 const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "work-results" };
 
+test("#934 quiet CI exhaustion persists one private actionable owner event across restart", async () => {
+	const checks = scriptedChecks({ prNumber: 934, status: "pending", failingChecks: [] });
+	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await laneRepo(f.directory, "fix/quiet-hold", true);
+	const attempt = await started(f);
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.job().state === "awaiting_checks");
+	checks.set({ prNumber: 934, status: "red", failingChecks: ["unit-test"] });
+	for (const retry of [1, 2]) {
+		await pollUntil(f, () => f.port.sends.length === retry + 1);
+		f.port.complete(f.port.sends[retry]!.opRef, "[SILENT]");
+		await until(() => f.job().state === "awaiting_checks");
+	}
+	await pollUntil(f, () => f.job().state === "awaiting_operator");
+	expect(f.job().holdEvents).toHaveLength(1);
+	const event = f.job().holdEvents![0]!;
+	expect(event).toMatchObject({
+		state: "awaiting_operator",
+		routing: "admitted",
+		owner: { kind: "persona", originKey: originKey(origin) },
+		observationActive: false,
+	});
+	expect(event.reason).toContain("after 2 re-steers");
+	expect(event.nextAction).toContain("explicit resume");
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	const row = f.db.inbox.pendingOldest(originKey(origin))!;
+	expect(row.body).toContain("Automatic continuation stopped");
+	expect(row.body).toContain("unit-test");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	await f.restart();
+	await f.manager.recover();
+	expect(f.job().holdEvents).toEqual([event]);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+});
+
+test("#934 unresolved execution keeps observation and fencing with an owned private hold", async () => {
+	const f = await fixture({ pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await started(f, "a", origin);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.job().holdEvents).toHaveLength(1);
+	expect(f.job().holdEvents![0]).toMatchObject({ execution: "unproven", observationActive: true, routing: "admitted" });
+	expect(f.job().holdEvents![0]!.nextAction).toContain("Do not replay");
+	await expect(f.manager.start({ name: "a", text: "resume", resume: true })).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open" },
+	});
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#934 absent owner records a discoverable routing failure without public fallback", async () => {
+	const f = await fixture({ pollMs: 1 });
+	await started(f);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.job().holdEvents).toHaveLength(1);
+	expect(f.job().holdEvents![0]).toMatchObject({ routing: "no_target", owner: null, routingFailure: "owner_missing" });
+	expect(f.db.core.collectOpenWork("all").work.laneJobs[0]!.holdEvents).toEqual(f.job().holdEvents);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#934 no-progress budget emits a stalled event and explicit resume creates a distinct hold", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await laneRepo(f.directory, "fix/stalled-owner", false);
+	const status = f.port.status.bind(f.port);
+	for (let index = 0; index < 6; index++) {
+		f.port.status = status;
+		const result = await f.manager.start({
+			name: "a",
+			text: "continue",
+			cwd: f.directory,
+			...(index === 3 ? { resume: true } : {}),
+		});
+		if (!result.started) throw new Error("unexpected hold");
+		f.port.complete(result.opRef, "no progress");
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "terminal_ok", receiptState: "present", outcome: { reason: "max_tokens" } },
+			summaryCompleted: true,
+		});
+		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+		if (index === 2 || index === 5) {
+			expect(f.job().state).toBe("stalled");
+			expect(f.job().holdEvents).toHaveLength(index === 2 ? 1 : 2);
+			expect(f.job().holdEvents!.at(-1)!.reason).toContain("continuation budget exhausted");
+			expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
+		}
+	}
+	expect(new Set(f.job().holdEvents!.map((event) => event.id)).size).toBe(2);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(6);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	await f.restart();
+	expect(f.job().holdEvents).toHaveLength(2);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(6);
+});
+
+test("#934 a run with no report destination still routes its hold to its authorization owner", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const run = f.manager.run({ name: "a", text: "work", cwd: f.directory }, {}).catch((error: unknown) => error);
+	await until(() => f.port.sends.length === 1);
+	const opRef = f.port.sends[0]!.opRef;
+	expect(f.db.work.workAttemptGet(opRef)?.parent).toBeNull();
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.job().holdEvents![0]).toMatchObject({
+		routing: "admitted",
+		owner: { kind: "persona", originKey: originKey(origin) },
+	});
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	await f.manager.stop();
+	await run;
+});
+
+test("#934 unresolved owner is no_target and a failed admission rolls back the hold", async () => {
+	const f = await fixture({ pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	await started(f, "a", origin);
+	const enqueue = f.db.inbox.enqueue.bind(f.db.inbox);
+	let attempted = false;
+	f.db.inbox.enqueue = () => {
+		attempted = true;
+		throw new Error("injected admission failure");
+	};
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => attempted);
+	expect(f.job().state).toBe("running");
+	expect(f.job().holdEvents).toBeUndefined();
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	f.db.inbox.enqueue = enqueue;
+	await f.restart();
+	await until(() => f.job().state === "awaiting_operator");
+	expect(f.job().holdEvents).toHaveLength(1);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+
+	const absent = await fixture({ pollMs: 1, ownerTarget: () => origin });
+	await started(absent);
+	absent.port.status = async () => {
+		throw new Error("offline");
+	};
+	absent.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => absent.job().state === "awaiting_operator");
+	expect(absent.job().holdEvents![0]).toMatchObject({ routing: "no_target", routingFailure: "owner_unavailable" });
+	expect(absent.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#934 changed report destination cannot redirect the private hold owner", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const other: OriginRef = { ...origin, conversationId: "other-report-destination" };
+	for (const target of [origin, other])
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(target), crypto.randomUUID()));
+	const prepare = f.db.work.workAttemptPrepare.bind(f.db.work);
+	f.db.work.workAttemptPrepare = (tx, runtime, record, matches) =>
+		prepare(
+			tx,
+			{
+				...runtime,
+				parent: { kind: "persona", originKey: originKey(other), origin: other },
+			},
+			record,
+			matches,
+		);
+	const result = await started(f);
+	f.port.complete(result.opRef, "safe attempt summary");
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
+	expect(f.job().holdEvents![0]).toMatchObject({
+		owner: { kind: "persona", originKey: originKey(origin) },
+		routing: "admitted",
+	});
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	expect(f.db.inbox.pendingOldest(originKey(origin))!.body).toContain("Automatic continuation stopped");
+	expect(f.db.inbox.pendingOldest(originKey(other))!.body).toBe(
+		"[lane a] attempt_ended: terminal_uncertain: safe attempt summary",
+	);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#934 nested private hold has its own report identity and never gains a public root", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	await laneRepo(f.directory, "fix/nested-hold", false);
+	const parent = await started(f, "parent");
+	const child = await f.manager.start({
+		name: "child",
+		text: "work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const status = f.port.status.bind(f.port);
+	const liveness = f.port.liveness.bind(f.port);
+	f.port.status = async (input) => {
+		if (input.opRef === child.opRef) throw new Error("offline");
+		return status(input);
+	};
+	f.port.liveness = async (input) => {
+		if (input.sessionId === child.sessionId) throw new Error("offline");
+		return liveness(input);
+	};
+	await until(() => f.job("child").state === "awaiting_operator");
+	expect(f.job("child").holdEvents).toHaveLength(1);
+	const event = f.job("child").holdEvents![0]!;
+	expect(event).toMatchObject({ owner: { kind: "lane", name: "parent" }, routing: "admitted" });
+	const hold = f.db.work.laneReportsByParent("parent").find((row) => row.report_id === event.id)!;
+	expect(hold.root_json).toBeNull();
+	expect(hold.child_op_ref).not.toBe(child.opRef);
+	const job = { ...f.job("child"), stalledContinuations: 2 };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...job, laneKey: laneJobIdentity("child").laneKey, json: JSON.stringify(job) }),
+	);
+	f.port.liveness = liveness;
+	f.port.complete(child.opRef, "worker result");
+	f.port.status = async (input) =>
+		input.opRef === child.opRef
+			? {
+					operationRef: input.opRef,
+					status: { status: "terminal_ok", receiptState: "present", outcome: { reason: "max_tokens" } },
+					summaryCompleted: true,
+				}
+			: status(input);
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt != null);
+	expect(f.job("child").holdEvents!.map((entry) => entry.state)).toEqual(["awaiting_operator", "stalled"]);
+	expect(f.db.work.laneReportsByParent("parent")).toHaveLength(3);
+	expect(f.db.work.laneReportsByParent("parent").find((row) => row.report_id === event.id)!.root_json).toBeNull();
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	await f.restart();
+	expect(f.job("child").holdEvents).toHaveLength(2);
+	expect(f.db.work.laneReportsByParent("parent")).toHaveLength(3);
+});
+
 test("managed repository and worktree paths preserve exact lane-name identity", () => {
 	const root = "/tmp/gajaeway";
 	expect(managedLaneRepositoryPath(root, "Foo")).not.toBe(managedLaneRepositoryPath(root, "foo"));
@@ -5376,7 +5638,15 @@ test("rejected nested wake settles wake_unaccepted and falls back the child exac
 	expect(f.db.outbox.rows()[0]?.delivery_id).not.toBe(wake.deliveryId);
 	expect(f.notices).toHaveLength(1);
 	expect(f.notices[0]?.deliveryId).toBe(f.db.outbox.rows()[0]?.delivery_id);
-	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(rootInboundBefore);
+	// The refused wake now owes a separate private hold to its owner (#934).
+	// The existing sanitized child fallback above is unchanged.
+	const holdEvent = f.job("parent").holdEvents?.[0];
+	expect(holdEvent).toMatchObject({ routing: "admitted", opRef: wake.opRef, state: "awaiting_operator", sequence: 1 });
+	const inbox = f.db.core
+		.collectOpenWork("all")
+		.inbound.filter((row) => row.originKey === originKey(origin) && row.state === "pending");
+	expect(inbox.filter((row) => row.messageId === holdEvent?.id && row.source === "lane_report")).toHaveLength(1);
+	expect(inbox.filter((row) => row.messageId !== holdEvent?.id)).toHaveLength(rootInboundBefore);
 	await f.manager.recover();
 	expect(f.db.work.laneReportsByParent("parent")[0]?.state).toBe("fallback");
 	expect(f.db.outbox.rows()).toHaveLength(1);
