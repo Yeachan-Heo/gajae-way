@@ -103,6 +103,13 @@ export interface SessionLiveness {
 }
 
 /**
+ * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
+ * this session. Retirement ignores such a row, and cold-create readiness keeps
+ * polling it, because it is no proof the created session is dead.
+ */
+type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
+
+/**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
  * `[REPLY:id]` markers stripped, and every part that is or carries a silence
  * token dropped whole.
@@ -126,7 +133,8 @@ export interface SessionPort {
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
-	liveness?(input: { sessionId: string; repo: string }): Promise<SessionLiveness>;
+	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
+	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -578,6 +586,33 @@ function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
 }
 /**
+ * Once an origin's rotation budget is spent, session.create stays held for this
+ * long before one probe create may go out again. Each probe that fails the same
+ * way doubles the hold, up to the maximum. A cause that outlives the budget (a
+ * missing provider credential, say) otherwise makes every retry send a create
+ * that the broker records as one more ledger row.
+ */
+export const CREATE_HOLD_BASE_MS = 5 * 60_000;
+export const CREATE_HOLD_MAX_MS = 6 * 60 * 60_000;
+
+function createHoldMetaKey(originKey: string): string {
+	return `create_hold:${originKey}`;
+}
+
+/** `session.create` was not sent: the origin's poisoned-create budget is spent and its hold has not expired. */
+export class SessionCreateHeldError extends Error {
+	readonly code = "session_create_held";
+	constructor(
+		readonly originKey: string,
+		readonly retryAtMs: number,
+	) {
+		super(
+			`session.create for ${originKey} is held after repeated create failures until ${new Date(retryAtMs).toISOString()}`,
+		);
+		this.name = "SessionCreateHeldError";
+	}
+}
+/**
  * The runtime refuses `turn.prompt` with `busy` while a previous turn on the
  * same session is still running. That is occupancy, not failure: the prompt
  * was never accepted and the op-ref is still unused. Wait for the session to
@@ -797,6 +832,13 @@ export class BrokerSessionPort implements SessionPort {
 			);
 			return await this.bind({ ...input, epoch: rebound });
 		}
+		const held = this.#createHold(input.originKey);
+		if (held !== undefined && held.untilMs > this.#now()) {
+			console.error(
+				`session_create_held origin=${input.originKey} epoch=${input.epoch} strikes=${held.strikes} retryAt=${new Date(held.untilMs).toISOString()}`,
+			);
+			throw new SessionCreateHeldError(input.originKey, held.untilMs);
+		}
 		// Intent first: the create is journaled under a fresh per-attempt key
 		// before the broker sees it. A crash or broker restart before readiness
 		// completes leaves the intent pending; retries replay an ambiguous create
@@ -872,6 +914,7 @@ export class BrokerSessionPort implements SessionPort {
 				console.error(
 					`session_create_rotation_capped origin=${input.originKey} rotations=${rotations} reason=poisoned_create_key_capped`,
 				);
+				this.#holdCreate(input.originKey);
 				throw error;
 			}
 			this.#database.core.metaSet(createRotationMetaKey(input.originKey), String(rotations + 1));
@@ -1031,6 +1074,22 @@ export class BrokerSessionPort implements SessionPort {
 
 	#resetCreateRotations(originKey: string): void {
 		this.#database.core.metaSet(createRotationMetaKey(originKey), "0");
+		this.#database.core.metaDelete(createHoldMetaKey(originKey));
+	}
+
+	#createHold(originKey: string): { readonly untilMs: number; readonly strikes: number } | undefined {
+		const match = /^(\d+):(\d+)$/.exec(this.#database.core.metaGet(createHoldMetaKey(originKey)) ?? "");
+		if (!match) return undefined;
+		const untilMs = Number(match[1]);
+		const strikes = Number(match[2]);
+		return Number.isSafeInteger(untilMs) && Number.isSafeInteger(strikes) ? { untilMs, strikes } : undefined;
+	}
+
+	/** Hold `session.create` for this origin; every consecutive hold doubles the wait. */
+	#holdCreate(originKey: string): void {
+		const strikes = (this.#createHold(originKey)?.strikes ?? 0) + 1;
+		const holdMs = Math.min(CREATE_HOLD_BASE_MS * 2 ** Math.min(strikes - 1, 16), CREATE_HOLD_MAX_MS);
+		this.#database.core.metaSet(createHoldMetaKey(originKey), `${this.#now() + holdMs}:${strikes}`);
 	}
 
 	#createChain: Promise<unknown> = Promise.resolve();
@@ -1043,7 +1102,8 @@ export class BrokerSessionPort implements SessionPort {
 		for (;;) {
 			try {
 				const state = await this.#readLiveness({ sessionId, repo });
-				if (!state.disowned && state.live !== false) return;
+				// A dead row that is not exclusive to this session proves nothing: keep asking.
+				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
@@ -1099,7 +1159,7 @@ export class BrokerSessionPort implements SessionPort {
 	 * External probes keep transient failures unknown; resume/readiness use the
 	 * strict helper so broker outages remain retryable.
 	 */
-	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async liveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		try {
 			return await this.#readLiveness(input);
 		} catch (error) {
@@ -1109,13 +1169,18 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
 		this.#assertOwned(input);
-		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], { timeoutMs: 10_000 });
+		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
+			timeoutMs: 10_000,
+			queueTimeoutMs: input.queueTimeoutMs,
+		});
 		const envelope = JSON.parse(result.stdout) as {
 			ok?: unknown;
 			result?: {
 				session?: {
+					sessionId?: unknown;
+					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
 					locator?: { cwd?: unknown };
@@ -1136,7 +1201,10 @@ export class BrokerSessionPort implements SessionPort {
 		if (result.exitCode !== 0 || envelope.ok !== true)
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
-		const live = session?.live;
+		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
+		const unprovenDead = session?.live === false && !exclusive;
+		const live = unprovenDead ? undefined : session?.live;
 		const state = session?.activity?.state;
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;
@@ -1144,6 +1212,7 @@ export class BrokerSessionPort implements SessionPort {
 		return {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
+			...(unprovenDead ? { unprovenDead: true as const } : {}),
 			...(session?.deleted === true ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
