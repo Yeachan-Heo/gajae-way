@@ -439,7 +439,9 @@ export class WorkFixture {
 	get socket() {
 		return join(this.home, "gateway.sock");
 	}
-	static async create(options: Pick<WorkLaneConfig, "allowNested" | "completionCheck"> & { readonly rootless?: boolean } = {}) {
+	static async create(
+		options: Pick<WorkLaneConfig, "allowNested" | "completionCheck"> & { readonly rootless?: boolean } = {},
+	) {
 		const fixture = new WorkFixture(await mkdtemp(join(tmpdir(), "work-crash-")));
 		const work = {
 			...(options.allowNested === undefined ? {} : { allowNested: options.allowNested }),

@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseConfigFile } from "../src/config";
@@ -35,16 +35,18 @@ async function flakyCheck(): Promise<{ readonly command: string; readonly seen: 
 
 test("work.completionCheck from the gateway config runs the real command, re-steers once, then reports once", async () => {
 	const check = await flakyCheck();
+	const cwd = await realpath(await mkdtemp(join(tmpdir(), "trusted-worktree-")));
+	cleanups.push(() => rm(cwd, { recursive: true, force: true }));
 	// The same block an operator writes in config.json must survive the strict parser.
 	const { work } = parseConfigFile({
 		schemaVersion: 1,
-		work: { completionCheck: { command: [check.command], timeoutMs: 10_000, maxResteers: 2 } },
+		work: { completionCheck: { command: [check.command], trustedWorktrees: [cwd], timeoutMs: 10_000, maxResteers: 2 } },
 	});
 	const f = await WorkFixture.create({ completionCheck: work?.completionCheck });
 	cleanups.push(() => f.cleanup());
 	await f.start();
 	const client = await f.connect();
-	const started = await client.request("work.start", { name: "gated", text: "fixture-owned work", cwd: f.home });
+	const started = await client.request("work.start", { name: "gated", text: "fixture-owned work", cwd });
 	expect(started.error).toBeUndefined();
 	const first: { opRef: string; sessionId: string } = started.result;
 

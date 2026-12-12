@@ -249,11 +249,16 @@ test("work lane limit changes require restart and retain the live limits", async
 });
 
 test("work.completionCheck parses its argv and bounds without materializing omitted settings", () => {
-	const full = { command: ["/usr/local/bin/lane-check", "--issue", "from-env"], timeoutMs: 120_000, maxResteers: 10 };
+	const full = {
+		command: ["/usr/local/bin/lane-check", "--issue", "from-env"],
+		trustedWorktrees: ["/nonexistent/completion-check/worktree", "/another/worktree"],
+		timeoutMs: 120_000,
+		maxResteers: 10,
+	};
 	expect(parseConfigFile({ schemaVersion: 1, work: { completionCheck: full } }).work).toEqual({
 		completionCheck: full,
 	});
-	const minimal = { command: ["/bin/true"] };
+	const minimal = { command: ["/bin/true"], trustedWorktrees: ["/nonexistent/completion-check/worktree"] };
 	expect(parseConfigFile({ schemaVersion: 1, work: { completionCheck: minimal } }).work).toEqual({
 		completionCheck: minimal,
 	});
@@ -275,9 +280,14 @@ for (const [completionCheck, field] of [
 	[{ command: ["/bin/true"], timeoutMs: 1_000.5 }, "work.completionCheck.timeoutMs"],
 	[{ command: ["/bin/true"], maxResteers: 0 }, "work.completionCheck.maxResteers"],
 	[{ command: ["/bin/true"], maxResteers: 11 }, "work.completionCheck.maxResteers"],
+	[{ command: ["/bin/true"] }, "work.completionCheck.trustedWorktrees"],
+	...[null, [], "/repo", [1], [""], ["repo"], ["file:///repo"], ["//server/repo"], ["/a\0b"], ["/"], ["/repo/.."]].map(
+		(trustedWorktrees) =>
+			[{ command: ["/bin/true"], trustedWorktrees }, "work.completionCheck.trustedWorktrees"] as const,
+	),
 	[
 		{ command: ["/bin/true"], shell: true },
-		"work.completionCheck may only contain command, timeoutMs, and maxResteers",
+		"work.completionCheck may only contain command, trustedWorktrees, timeoutMs, and maxResteers",
 	],
 ] as const) {
 	test(`rejects invalid work.completionCheck ${JSON.stringify(completionCheck)}`, () => {
@@ -294,12 +304,15 @@ for (const [completionCheck, field] of [
 
 test("work.completionCheck changes require restart and retain the live check", async () => {
 	const path = await home();
-	const live = { completionCheck: { command: ["/bin/true"] } };
+	const live = { completionCheck: { command: ["/bin/true"], trustedWorktrees: ["/repo"] } };
 	await Bun.write(join(path, "config.json"), JSON.stringify({ schemaVersion: 1, work: live }));
 	const current = await loadConfig({ home: path });
 	await Bun.write(
 		join(path, "config.json"),
-		JSON.stringify({ schemaVersion: 1, work: { completionCheck: { command: ["/bin/false"], maxResteers: 1 } } }),
+		JSON.stringify({
+			schemaVersion: 1,
+			work: { completionCheck: { command: ["/bin/false"], trustedWorktrees: ["/other-repo"], maxResteers: 1 } },
+		}),
 	);
 	const result = await reloadConfig(current);
 	expect(result).toMatchObject({ ok: true, changed: [], restartRequired: ["work"] });

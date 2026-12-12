@@ -46,6 +46,8 @@ const COMPLETION_CHECK_ARGV_MAX = 32;
 export interface WorkCompletionCheckConfig {
 	/** argv; the first entry is an absolute executable path. Never run through a shell. */
 	readonly command: readonly string[];
+	/** Absolute local worktree paths trusted to run the completion check. */
+	readonly trustedWorktrees: readonly string[];
 	readonly timeoutMs?: number;
 	readonly maxResteers?: number;
 }
@@ -647,8 +649,15 @@ function parseCompletionCheck(value: unknown): WorkCompletionCheckConfig {
 	// SDK coverage inventory does not read a quoted dotted name as a gateway verb.
 	const field = `work.${"completionCheck" satisfies keyof WorkLaneConfig}`;
 	const input = requireObject(value, field);
-	if (Object.keys(input).some((key) => key !== "command" && key !== "timeoutMs" && key !== "maxResteers"))
-		throw new ConfigError("config_invalid", `${field} may only contain command, timeoutMs, and maxResteers`);
+	if (
+		Object.keys(input).some(
+			(key) => key !== "command" && key !== "trustedWorktrees" && key !== "timeoutMs" && key !== "maxResteers",
+		)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field} may only contain command, trustedWorktrees, timeoutMs, and maxResteers`,
+		);
 	const command = parseStringArray(input.command, `${field}.command`);
 	if (command.length === 0)
 		throw new ConfigError("config_invalid", `${field}.command must be a non-empty string array`);
@@ -681,8 +690,20 @@ function parseCompletionCheck(value: unknown): WorkCompletionCheckConfig {
 			"config_invalid",
 			`${field}.maxResteers must be an integer between 1 and ${COMPLETION_CHECK_MAX_RESTEERS_MAX}`,
 		);
+	const trustedWorktrees = parseStringArray(input.trustedWorktrees, `${field}.trustedWorktrees`);
+	if (trustedWorktrees.length === 0)
+		throw new ConfigError("config_invalid", `${field}.trustedWorktrees must be a non-empty string array`);
+	for (const path of trustedWorktrees) {
+		if (path.includes("\0"))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must not contain NUL`);
+		if (!isAbsolute(path) || path.startsWith("//"))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must be absolute local paths`);
+		if (resolve(path) === dirname(resolve(path)))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must not be filesystem roots`);
+	}
 	return {
 		command,
+		trustedWorktrees,
 		...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs as number }),
 		...(input.maxResteers === undefined ? {} : { maxResteers: input.maxResteers as number }),
 	};

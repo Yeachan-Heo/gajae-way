@@ -259,7 +259,11 @@ export interface WorkLaneManagerOptions {
 	 * re-steers the lane's session at most `maxResteers` times; nothing else it
 	 * returns can keep the attempt from settling.
 	 */
-	readonly completionCheck?: { readonly client: CompletionCheckClient; readonly maxResteers: number };
+	readonly completionCheck?: {
+		readonly client: CompletionCheckClient;
+		readonly maxResteers: number;
+		readonly trustedWorktrees: readonly string[];
+	};
 	/** Bounded wait for a restarting broker before a lane bind fails; defaults to {@link WORK_BIND_BROKER_WAIT}. */
 	readonly brokerWait?: BrokerWaitOptions;
 	/** Test seam: one deadline for every lane git command instead of {@link GIT_TIMEOUTS}. */
@@ -316,6 +320,15 @@ function realpathOfPossiblyMissing(path: string): string {
 	let existing = absolute;
 	while (!existsSync(existing) && dirname(existing) !== existing) existing = dirname(existing);
 	return join(realpathSync(existing), absolute.slice(existing.length));
+}
+
+// Trust exact operator-specified canonical paths, never subtrees or caller-selected clones.
+function trustedCompletionPath(paths: readonly string[], cwd: string): boolean {
+	try {
+		return paths.includes(cwd) && realpathSync(cwd) === cwd;
+	} catch {
+		return false;
+	}
 }
 
 /** Refuses a lane path equal to or nested in the service checkout (issue #480). */
@@ -1148,6 +1161,19 @@ export class WorkLaneManager {
 		const candidateWorktreePath =
 			job?.lane.worktreePath ?? (input.repo !== undefined ? managedLaneWorktreePath(laneRoot, input.name) : input.cwd);
 		if (candidateWorktreePath === undefined) throw new Error("work lane path was not resolved");
+		const gate = this.#options.completionCheck;
+		if (
+			mode === "start" &&
+			gate &&
+			(input.repo !== undefined ||
+				job?.lane.repository !== undefined ||
+				!trustedCompletionPath(gate.trustedWorktrees, candidateWorktreePath))
+		) {
+			throw new ProtocolError("invalid_params", "completion check requires a trusted local worktree", {
+				reasonCode: "completion_check_untrusted_worktree",
+				name: input.name,
+			});
+		}
 		assertOutsideServiceDirectory(this.#options.serviceDirectory, candidateWorktreePath, input.name);
 		const candidateRepositoryPath =
 			job?.lane.repositoryPath ??
@@ -2423,6 +2449,16 @@ export class WorkLaneManager {
 		if (!this.#writeCurrent(observer) || this.#db.work.workAttemptGet(runtime.opRef)?.settledAt !== null)
 			return undefined;
 		const name = runtime.sessionKey.slice("work/task/".length);
+		// Recovery can observe attempts admitted before the current policy was installed.
+		const record = this.#db.work.laneJobJson(runtime.jobId);
+		const lane = record === undefined ? undefined : parseLaneJobRecord(record).lane;
+		if (
+			!lane ||
+			lane.repository !== undefined ||
+			lane.worktreePath !== runtime.cwd ||
+			!trustedCompletionPath(gate.trustedWorktrees, runtime.cwd)
+		)
+			return { kind: "settle", token: "completion_check_untrusted_worktree" };
 		const outcome = await gate.client.check({
 			name,
 			laneKey: runtime.sessionKey,

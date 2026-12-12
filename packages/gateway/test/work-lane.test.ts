@@ -351,6 +351,9 @@ async function fixture(
 	let directory = await mkdtemp(join(tmpdir(), "gajaeway-work-lane-"));
 	// Normalize path to resolve macOS /var -> /private/var symlink
 	directory = await realpath(directory);
+	if (options.completionCheck) {
+		options = { ...options, completionCheck: { ...options.completionCheck, trustedWorktrees: [directory] } };
+	}
 	const gajaewayHome = join(directory, "gajaeway");
 	// Create gajaewayHome directory for service directory validation tests
 	await mkdir(gajaewayHome, { recursive: true });
@@ -2257,6 +2260,7 @@ test("report text marks an unread output as pending instead of unavailable", () 
 			undefined,
 			undefined,
 			true,
+			undefined,
 			"completion_check_waiting",
 		),
 	).toContain("final_response_pending opRef=gw-op completion_check_waiting");
@@ -9192,7 +9196,7 @@ function scriptedCompletionCheck(outcomes: readonly CompletionCheckOutcome[], ma
 			return outcomes[Math.min(calls.length, outcomes.length) - 1] ?? { kind: "passed" };
 		},
 	};
-	return { calls, options: { completionCheck: { client, maxResteers } } };
+	return { calls, options: { completionCheck: { client, maxResteers, trustedWorktrees: [] } } };
 }
 const unmet = (output: string): CompletionCheckOutcome => ({ kind: "failed", output, overflow: false });
 async function settled(f: Awaited<ReturnType<typeof fixture>>, opRef: string) {
@@ -9219,6 +9223,33 @@ test("completion check: without the setting an attempt settles as before", async
 	expect(f.job()).toMatchObject({ state: "attempt_ended" });
 	expect(f.job().completionCheck).toBeUndefined();
 	expect(f.port.sends).toHaveLength(1);
+});
+
+test("completion check: refuses remote clones and unlisted subdirectories before binding", async () => {
+	const check = scriptedCompletionCheck([{ kind: "passed" }]);
+	const f = await fixture(check.options);
+	for (const input of [{ cwd: f.directory, repo: "https://example.invalid/repo.git" }, { cwd: f.gajaewayHome }]) {
+		await expect(f.manager.start({ name: "a", text: "work", ...input })).rejects.toMatchObject({
+			detail: { reasonCode: "completion_check_untrusted_worktree" },
+		});
+	}
+	expect(f.port.binds).toHaveLength(0);
+	expect(check.calls).toHaveLength(0);
+});
+
+test("completion check: recovery and resume enforce the current trust list", async () => {
+	const f = await fixture();
+	const result = await started(f, "a", origin);
+	await f.manager.stop();
+	f.port.complete(result.opRef, "done");
+	const check = scriptedCompletionCheck([{ kind: "passed" }]);
+	await f.restart({ completionCheck: { ...check.options.completionCheck, trustedWorktrees: [f.gajaewayHome] } });
+	await settled(f, result.opRef);
+	expect(check.calls).toHaveLength(0);
+	expect(laneReports(f)[0]).toContain("completion_check_untrusted_worktree");
+	await expect(f.manager.start({ name: "a", text: "again" })).rejects.toMatchObject({
+		detail: { reasonCode: "completion_check_untrusted_worktree" },
+	});
 });
 
 test("completion check: a pass settles the attempt with the unchanged report", async () => {
@@ -9520,7 +9551,7 @@ test("completion check: a gateway stop aborts the running check and the next pro
 			});
 		},
 	};
-	const f = await fixture({ completionCheck: { client, maxResteers: 2 } });
+	const f = await fixture({ completionCheck: { client, maxResteers: 2, trustedWorktrees: [] } });
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "done");
 	await until(() => calls.length === 1);

@@ -1270,6 +1270,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 							completionCheck.timeoutMs ?? DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
 						),
 						maxResteers: completionCheck.maxResteers ?? DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+						trustedWorktrees: completionCheck.trustedWorktrees,
 					},
 				}
 			: {}),
