@@ -217,12 +217,16 @@ export class OutboxGroup {
 			.filter((text): text is string => typeof text === "string" && text.length > 0);
 	}
 
+	isRequesterAnswer(deliveryId: string): boolean {
+		return !!this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(deliveryId);
+	}
+
 	/** Fresh unsettled rows, with the retry backoff and adapter-ack timeout applied. */
 	listUndelivered(freshnessMs: number, now = Date.now(), ignoreBackoff = false): DeliveryRow[] {
 		return this.unsettledRows().filter(
 			(row) =>
 				!(row.state === "inflight" || row.state === "failed_ambiguous"
-					? this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(row.deliveryId)
+					? this.isRequesterAnswer(row.deliveryId)
 					: false) &&
 				now - Date.parse(row.createdAt) <= freshnessMs &&
 				(ignoreBackoff || row.attempts === 0 || now - Date.parse(row.updatedAt) >= retryBackoffMs(row.attempts)) &&

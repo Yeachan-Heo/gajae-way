@@ -233,6 +233,8 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	/** Delivery destination declared by this adapter, independently of owner metadata. */
+	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -520,6 +522,7 @@ interface Runtime {
 	/** Canonical persona workspace shared by session binding and outbound file checks. */
 	readonly workspace: string;
 	readonly delivery: DeliveryService;
+	readonly outbox: Store["outbox"];
 	readonly persona: PersonaLoader;
 	readonly sessionPort: SessionPort;
 	readonly personaSessions: PersonaSessionManager;
@@ -1418,6 +1421,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		stopping: false,
 		workspace,
 		delivery,
+		outbox: options.database.outbox,
 		persona: options.persona ?? new PersonaLoader(options.config.home),
 		sessionPort,
 		personaSessions,
@@ -1564,6 +1568,15 @@ async function handleFrame(
 			// as its own application's owners (issue #862). Kept per connection:
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
+			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.adapterPlatform = reportedAdapter.platform;
+			// Stock adapters without owner or media metadata identify themselves only by SDK client name.
+			else if (
+				!reportedAdapter &&
+				typeof info?.name === "string" &&
+				/^adapter-(discord|telegram|slack)$/.test(info.name)
+			)
+				connection.adapterPlatform = info.name.slice("adapter-".length);
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1594,8 +1607,13 @@ async function handleFrame(
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
 			const sweep = runtime.delivery.sweep(Date.now(), true);
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
-			for (const payload of sweep.payloads)
+			for (const payload of sweep.payloads) {
+				if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
+					if (connection.adapterPlatform !== payload.origin.platform) continue;
+					runtime.delivery.markInflight(payload.deliveryId as string);
+				}
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+			}
 			return;
 		}
 		if (frame.type === "request") {
@@ -1974,6 +1992,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.dispose": {
+			const result = await runtime.work.dispose(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -2025,6 +2048,7 @@ async function handleRequest(
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
 						accepted_at: record.createdAt,
+						...(record.disposition ? { disposition: record.disposition } : {}),
 						attempt: attempt
 							? {
 									op_ref: attempt.opRef,
@@ -2347,7 +2371,7 @@ async function handleRequest(
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: { monitors, schedules },
+				result: { monitors, schedules, invalid: runtime.registry.invalid() },
 			});
 			return;
 		}
@@ -4758,8 +4782,17 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 		.join("\n\n");
 }
 
-/** Marks a prepared delivery in flight and fans it out to every negotiated adapter. */
+/** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
+	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
+		const recipient = [...runtime.connections].find(
+			(connection) => connection.negotiated && connection.adapterPlatform === payload.origin.platform,
+		);
+		if (!recipient) return;
+		runtime.delivery.markInflight(payload.deliveryId as string);
+		recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+		return;
+	}
 	runtime.delivery.markInflight(payload.deliveryId as string);
 	for (const recipient of runtime.connections)
 		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });

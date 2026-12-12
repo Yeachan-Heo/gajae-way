@@ -632,6 +632,9 @@ export class BindingsGroup {
 		if (typeof input.evidence !== "string" || !input.evidence.trim()) throw new Error("cutover evidence is required");
 		if (input.disposition !== undefined && input.disposition !== "quarantine")
 			throw new Error("invalid cutover disposition");
+		// Quarantining the originating inbound or lane would prevent subsequent answer correlation.
+		if (this.#db.prepare("SELECT 1 FROM requester_answers WHERE state = 'open' LIMIT 1").get())
+			throw new Error("resolve open requester answers under the current authority before cutover");
 
 		let openWork = 0;
 		for (const row of this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
@@ -642,7 +645,8 @@ export class BindingsGroup {
 			if (job.jobId !== row.job_id) throw new Error("invalid lane job identity");
 			if (
 				!this.isQuarantined("work", job.jobId) &&
-				(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+				(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+					!["done", "aborted", "disposed"].includes(job.state))
 			)
 				openWork++;
 		}

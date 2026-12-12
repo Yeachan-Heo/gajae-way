@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
 	isSilentOutput,
+	type OriginRef,
 	originKey,
 	ProtocolError,
 	type RequesterAnswer,
@@ -12,6 +13,24 @@ import { resolveLaneReportOrigin } from "./work";
 
 export const ANSWER_CHECK_MS = 15 * 60_000;
 const MAX_RECOVERY_ROWS = 50;
+
+function answerDeliveryOrigin(origin: OriginRef, replyToMessageId?: unknown): OriginRef {
+	if (origin.platform !== "slack") return origin;
+	const channel = origin.kind === "thread" ? origin.parentId : origin.conversationId;
+	const root = origin.kind === "thread" ? origin.conversationId : replyToMessageId;
+	if (root === undefined) return origin;
+	const normalize = (value: unknown): string => {
+		if (typeof value !== "string") throw new ProtocolError("invalid_params", "invalid Slack answer reply target");
+		const id = /^\d+\.\d+$/.test(value) ? `${channel}:${value}` : value;
+		if (!/^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(id) || !id.startsWith(`${channel}:`))
+			throw new ProtocolError("invalid_params", "Slack answer reply target does not match its conversation");
+		return id;
+	};
+	const messageId = normalize(root);
+	if (replyToMessageId !== undefined && normalize(replyToMessageId) !== messageId)
+		throw new ProtocolError("invalid_params", "Slack answer thread and reply target disagree");
+	return validateOriginRef({ platform: "slack", kind: "thread", conversationId: messageId, parentId: channel });
+}
 
 /** Request obligations are independent of attempts, parent inbox consumption, and human acknowledgement. */
 export class AnswersGroup {
@@ -55,13 +74,14 @@ export class AnswersGroup {
 	validateRequest(requestId: string, owner: string): { originRefJson: string; answerOriginKey: string } {
 		const request = this.#db
 			.prepare(
-				"SELECT origin_ref_json, origin_key, source, turn_state FROM inbound_messages WHERE message_id = ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = inbound_messages.message_id)",
+				"SELECT origin_ref_json, origin_key, source, turn_state, engagement_json FROM inbound_messages WHERE message_id = ? AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = inbound_messages.message_id)",
 			)
 			.get(requestId) as {
 			origin_ref_json: string;
 			origin_key: string;
 			source: string;
 			turn_state: string | null;
+			engagement_json: string | null;
 		} | null;
 		if (
 			request?.source !== "platform" ||
@@ -80,9 +100,11 @@ export class AnswersGroup {
 		const origin = validateOriginRef(JSON.parse(request.origin_ref_json));
 		if (originKey(origin) !== owner)
 			throw new ProtocolError("unauthorized", "request origin evidence does not match its owner");
+		const engagement = request.engagement_json ? JSON.parse(request.engagement_json) : undefined;
+		const routedOrigin = answerDeliveryOrigin(origin, engagement?.replyTo?.messageId);
 		const originRefJson = resolveLaneReportOrigin(
 			{ kind: "persona", originKey: owner, origin, triggerMessageId: requestId },
-			request.origin_ref_json,
+			JSON.stringify(routedOrigin),
 		);
 		return { originRefJson, answerOriginKey: originKey(validateOriginRef(JSON.parse(originRefJson))) };
 	}
@@ -143,12 +165,20 @@ export class AnswersGroup {
 			.prepare("SELECT origin_key, state, payload_json, updated_at FROM deliveries WHERE delivery_id = ?")
 			.get(deliveryId) as { origin_key: string; state: string; payload_json: string; updated_at: string } | null;
 		if (!delivery) throw new ProtocolError("invalid_params", "unknown answer delivery");
-		const payload = JSON.parse(delivery.payload_json) as { text?: unknown; reaction?: unknown; origin?: unknown };
+		const payload = JSON.parse(delivery.payload_json) as {
+			text?: unknown;
+			reaction?: unknown;
+			origin?: unknown;
+			replyToMessageId?: unknown;
+		};
 		if (
 			!payload.origin ||
 			originKey(validateOriginRef(payload.origin as Parameters<typeof validateOriginRef>[0])) !== delivery.origin_key
 		)
 			throw new ProtocolError("invalid_params", "answer delivery origin evidence is inconsistent");
+		const answerOriginKey = originKey(
+			answerDeliveryOrigin(validateOriginRef(payload.origin as OriginRef), payload.replyToMessageId),
+		);
 		if (
 			typeof payload.text !== "string" ||
 			!payload.text.trim() ||
@@ -158,7 +188,7 @@ export class AnswersGroup {
 			throw new ProtocolError("invalid_params", "answer delivery must contain a coordinator response");
 		const rows = requestIds.map((id) => {
 			const row = this.get(id);
-			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== delivery.origin_key)
+			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
 				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
 			if (row.deliveryId && row.deliveryId !== deliveryId)
 				throw new ProtocolError(

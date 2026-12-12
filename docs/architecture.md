@@ -73,7 +73,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 44 (adds `requester_answers`) and still contains `broker_quarantine` and `broker_cutovers`. Schema 43 added the idle-fenced `session.close_if_idle` kind to the broker operation journal. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 45 (adds `requester_answers`) and still contains `broker_quarantine` and `broker_cutovers`. Schema 44 added lane disposition. Schema 43 added the idle-fenced `session.close_if_idle` kind to the broker operation journal. Cross-session watches are owned by the inbox group and migrate in schema 34.
 
 ### Transaction boundary
 

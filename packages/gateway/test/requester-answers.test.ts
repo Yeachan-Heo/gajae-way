@@ -18,7 +18,8 @@ function required<T>(value: T | undefined): T {
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
-async function fixture() {
+async function fixture(targetOrigin = origin) {
+	const key = originKey(targetOrigin);
 	const directory = await mkdtemp(join(tmpdir(), "requester-answers-"));
 	const cwd = join(directory, "lane");
 	await mkdir(cwd);
@@ -48,7 +49,7 @@ async function fixture() {
 	let manager = new WorkLaneManager(options());
 	const callerSessionId = crypto.randomUUID();
 	db.transaction((tx) => db.bindings.bind(tx, key, callerSessionId));
-	const accept = (id: string, target = origin) =>
+	const accept = (id: string, target = targetOrigin, replyToMessageId?: string) =>
 		db.transaction((tx) => {
 			const k = originKey(target);
 			db.inbox.enqueue(tx, {
@@ -56,6 +57,7 @@ async function fixture() {
 				originKey: k,
 				originRefJson: JSON.stringify(target),
 				body: "Please review and answer",
+				...(replyToMessageId ? { engagementJson: JSON.stringify({ replyTo: { messageId: replyToMessageId } }) } : {}),
 			});
 			db.inbox.bindTurn(tx, { messageId: id, originKey: k, epoch: 0, opRef: `turn-${id}`, sessionId: callerSessionId });
 			db.inbox.turnAccept(tx, `turn-${id}`);
@@ -66,7 +68,7 @@ async function fixture() {
 		manager.start({ name, text: "Review", cwd, callerSessionId, ...(requestId === undefined ? {} : { requestId }) });
 	const answers = (params: Record<string, unknown> = {}) =>
 		manager.answers({ action: "list", callerSessionId, ...params });
-	const delivery = (id: string, target = origin) =>
+	const delivery = (id: string, target = targetOrigin, replyToMessageId?: string) =>
 		db.transaction((tx) =>
 			db.outbox.enqueue(tx, {
 				deliveryId: id,
@@ -75,6 +77,7 @@ async function fixture() {
 				payloadJson: JSON.stringify({
 					origin: target,
 					text: "Concise recommendation",
+					...(replyToMessageId === undefined ? {} : { replyToMessageId }),
 					turnId: `answer-${id}`,
 					deliveryId: id,
 				}),
@@ -116,6 +119,88 @@ async function settled(f: Awaited<ReturnType<typeof fixture>>, opRef: string) {
 	for (let i = 0; i < 200 && !f.db.work.workAttemptGet(opRef)?.settledAt; i++) await Bun.sleep(5);
 	expect(f.db.work.workAttemptGet(opRef)?.settledAt).toBeTruthy();
 }
+
+test("Slack DM threaded requests answer the engagement root, not the triggering reply", async () => {
+	const dm: OriginRef = { platform: "slack", kind: "dm", conversationId: "D123", peerId: "U123" };
+	const f = await fixture(dm);
+	f.accept("D123:200.001", dm, "D123:100.001");
+	await f.start("D123:200.001");
+	f.answers({ action: "resolve", requestIds: ["D123:200.001"], text: "Thread answer" });
+	expect(f.sent).toHaveLength(1);
+	expect(f.sent[0].origin).toEqual({
+		platform: "slack",
+		kind: "thread",
+		conversationId: "D123:100.001",
+		parentId: "D123",
+	});
+	expect(f.sent[0].replyToMessageId).toBe("D123:100.001");
+});
+
+test("Slack top-level DMs stay top-level", async () => {
+	const dm: OriginRef = { platform: "slack", kind: "dm", conversationId: "D123", peerId: "U123" };
+	const f = await fixture(dm);
+	await f.start();
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "DM answer" });
+	expect(f.sent[0].origin).toEqual(dm);
+	expect(f.sent[0].replyToMessageId).toBeUndefined();
+});
+
+for (const kind of ["channel", "dm"] as const) {
+	for (const representation of ["thread", "qualified-reply", "bare-reply"] as const) {
+		test(`Slack ${kind} answers accept equivalent ${representation} delivery routing`, async () => {
+			const target: OriginRef = {
+				platform: "slack",
+				kind,
+				conversationId: "C123",
+				...(kind === "dm" ? { peerId: "U123" } : {}),
+			};
+			const f = await fixture(target);
+			f.accept("C123:200.001", target, "C123:100.001");
+			await f.start("C123:200.001");
+			f.delivery(
+				"equivalent",
+				representation === "thread"
+					? { platform: "slack", kind: "thread", conversationId: "C123:100.001", parentId: "C123" }
+					: target,
+				representation === "thread" ? undefined : representation === "bare-reply" ? "100.001" : "C123:100.001",
+			);
+			f.db.transaction((tx) => f.db.outbox.confirm(tx, "equivalent"));
+			f.answers({ action: "resolve", requestIds: ["C123:200.001"], deliveryId: "equivalent" });
+			expect(f.db.answers.get("C123:200.001")?.state).toBe("delivered");
+		});
+	}
+}
+
+test("Slack answer correlation rejects missing, foreign, malformed and conflicting reply routes", async () => {
+	const target: OriginRef = { platform: "slack", kind: "channel", conversationId: "C123" };
+	const f = await fixture(target);
+	f.accept("C123:100.001", target);
+	await f.start("C123:100.001");
+	const thread: OriginRef = { platform: "slack", kind: "thread", conversationId: "C123:100.001", parentId: "C123" };
+	const cases: Array<[OriginRef, string | undefined]> = [
+		[target, undefined],
+		[target, "C999:100.001"],
+		[target, "C123:200.001"],
+		[target, "not-a-message"],
+		[thread, "C123:200.001"],
+		[thread, "C999:100.001"],
+		[{ ...thread, parentId: "C999" }, undefined],
+	];
+	for (const [index, [deliveryOrigin, reply]] of cases.entries()) {
+		const id = `mismatch-${index}`;
+		f.delivery(id, deliveryOrigin, reply);
+		expect(() => f.answers({ action: "resolve", requestIds: ["C123:100.001"], deliveryId: id })).toThrow();
+		expect(f.db.answers.get("C123:100.001")?.deliveryId).toBeNull();
+	}
+});
+
+test("Slack request admission rejects engagement roots in another conversation", async () => {
+	const dm: OriginRef = { platform: "slack", kind: "dm", conversationId: "D123", peerId: "U123" };
+	const f = await fixture(dm);
+	f.accept("D123:200.001", dm, "D999:100.001");
+	await expect(f.start("D123:200.001")).rejects.toThrow();
+	expect(f.db.answers.get("D123:200.001")).toBeUndefined();
+});
 
 test("silent completion retains the answer and privately recovers without a reminder", async () => {
 	const f = await fixture();
@@ -212,6 +297,24 @@ test("one explicit answer resolves multiple requests but never crosses conversat
 	await expect(f.start("request-1", "closed")).rejects.toThrow();
 });
 
+test("authority cutover refuses to quarantine unresolved requester answers", async () => {
+	const f = await fixture();
+	await f.start();
+	expect(() =>
+		f.db.transaction((tx) =>
+			f.db.bindings.cutoverBrokerAuthority(tx, {
+				expectedAuthority: null,
+				targetAuthority: { canonicalAgentDir: "/tmp/new-agent", identity: "new-broker" },
+				disposition: "quarantine",
+				evidence: "operator authorized quarantine",
+			}),
+		),
+	).toThrow("resolve open requester answers");
+	expect(f.db.answers.quarantined("request-1")).toBe(false);
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "done" });
+	expect(f.sent).toHaveLength(1);
+});
+
 test("text resolution links atomically before broadcast and retries never duplicate", async () => {
 	const f = await fixture();
 	await f.start();
@@ -221,6 +324,10 @@ test("text resolution links atomically before broadcast and retries never duplic
 	expect(f.sent).toHaveLength(1);
 	expect(f.db.outbox.rows()).toHaveLength(1);
 	const id = required(f.sent[0].deliveryId);
+	const other = await fixture();
+	await other.start();
+	other.answers(params);
+	expect(required(other.sent[0].deliveryId)).not.toBe(id);
 	f.db.transaction((tx) => f.db.outbox.markInflight(tx, id));
 	expect(f.db.outbox.listUndelivered(86400_000, Date.now() + 3600_000, true)).toHaveLength(0);
 	await f.restart();

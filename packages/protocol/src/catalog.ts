@@ -539,7 +539,11 @@ export interface MemorySearchResult {
  */
 export type TriggerSpec =
 	| { readonly kind: "cron"; readonly schedule: string; readonly timezone?: string }
-	| { readonly kind: "webhook"; readonly route: string }
+	| {
+			readonly kind: "webhook";
+			readonly route: string;
+			readonly auth?: { readonly kind: "hmac" | "bearer"; readonly credentialFile: string };
+	  }
 	| { readonly kind: "watcher"; readonly root: string; readonly debounceMs?: number }
 	| { readonly kind: "script"; readonly command: readonly string[]; readonly intervalMs: number };
 
@@ -622,6 +626,18 @@ export interface MonitorRecord extends MonitorSpec {
 	readonly burstPolicy: BurstPolicyKind;
 	readonly overlap: MonitorOverlapPolicy;
 	readonly enabled: boolean;
+}
+
+/**
+ * A stored monitor that has an invalid cron schedule or does not load at all.
+ * The `loadable` flag indicates whether the monitor can be repaired (true) or must be removed (false).
+ */
+export interface MonitorInvalidRecord {
+	readonly monitorId: string;
+	readonly name: string;
+	readonly reason: string;
+	/** True when the row still loads (repair with `update`); false when it can only be removed. */
+	readonly loadable: boolean;
 }
 
 export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
@@ -732,8 +748,6 @@ export function isWorkRefusalCause(value: unknown): value is string {
 
 /** A worker gjc session run: an isolated coding-register session doing delegated work. */
 export interface WorkRunParams {
-	/** Explicit accepted inbound message whose final answer this work owes. work.start only. */
-	readonly requestId?: string;
 	/** Stable worker name; the same name resumes the same gjc session. */
 	readonly name: string;
 	readonly text: string;
@@ -769,7 +783,10 @@ export interface WorkRunParams {
 }
 
 /** Asynchronous starts and synchronous runs share the same caller metadata. */
-export type WorkStartParams = WorkRunParams;
+export interface WorkStartParams extends WorkRunParams {
+	/** Explicit accepted inbound message whose final answer this work owes. */
+	readonly requestId?: string;
+}
 
 export interface RequesterAnswer {
 	readonly requestId: string;
@@ -852,6 +869,7 @@ export interface WorkStatusParams {
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
 	readonly sessionId: string;
@@ -944,6 +962,31 @@ export interface WorkRetireParams {
 	readonly allDead?: boolean;
 }
 
+export interface WorkDisposition {
+	readonly key: string;
+	readonly opRef: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly at: string;
+	readonly priorState: "awaiting_operator";
+}
+export interface WorkDisposeParams {
+	readonly name: string;
+	readonly opRef: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly callerSessionId?: string;
+	readonly dryRun?: boolean;
+}
+export interface WorkDisposeResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly disposition: WorkDisposition;
+}
+
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
  * so the next `work.run` for that name creates a fresh session. A lane with an
@@ -1013,6 +1056,7 @@ export interface WorkJobsResult {
 	readonly total: number;
 	readonly offset: number;
 	readonly jobs: Array<{
+		readonly disposition?: WorkDisposition;
 		readonly job_id: string;
 		readonly lane_key: string;
 		readonly state: string;
@@ -1434,6 +1478,8 @@ export interface VerbCatalogV01 {
 		result: {
 			readonly monitors: readonly MonitorRecord[];
 			readonly schedules: Readonly<Record<string, MonitorScheduleProjection>>;
+			/** Stored monitors with invalid cron schedules or that fail to load; see MonitorInvalidRecord. */
+			readonly invalid?: readonly MonitorInvalidRecord[];
 		};
 	};
 	"monitor.inspect": {
@@ -1471,6 +1517,7 @@ export interface VerbCatalogV01 {
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
+	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -1525,6 +1572,7 @@ export const VERBS_V01 = [
 	"work.steer",
 	"work.jobs",
 	"work.retire",
+	"work.dispose",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",

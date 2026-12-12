@@ -21,11 +21,26 @@ test("requester answer CLI parses explicit multi-request text and delivery corre
 	});
 });
 
+test("requester answer CLI preserves literal text beginning with option prefixes", () => {
+	for (const text of ["--flag is unsupported", "--json", "--delivery", "--text", "--"]) {
+		expect(parseWorkAnswersArgs(["resolve", "--text", text, "one", "--json"], "caller")).toEqual({
+			action: "resolve",
+			callerSessionId: "caller",
+			text,
+			requestIds: ["one"],
+		});
+	}
+});
+
 test("requester answer CLI refuses ambiguous options and unscoped callers", () => {
 	for (const args of [
 		["resolve", "one"],
 		["resolve", "--text", "answer", "--delivery", "id", "one"],
 		["resolve", "--delivery", "id"],
+		["resolve", "--delivery", "--json", "one"],
+		["resolve", "--text"],
+		["resolve", "--text", "--json"],
+		["resolve", "--text", "answer", "--text", "other", "one"],
 		["list", "one"],
 		["list", "--offset", "-1"],
 		["list", "--offset", "1.2"],

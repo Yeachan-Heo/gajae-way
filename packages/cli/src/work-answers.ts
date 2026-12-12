@@ -19,7 +19,12 @@ export function parseWorkAnswersArgs(args: readonly string[], callerSessionId: s
 			json = true;
 		} else if ((arg === "--delivery" || arg === "--text") && action === "resolve") {
 			const value = rest[++i];
-			if (deliveryId !== undefined || text !== undefined || !value?.trim() || value.startsWith("--"))
+			if (
+				deliveryId !== undefined ||
+				text !== undefined ||
+				!value?.trim() ||
+				(arg === "--delivery" && value.startsWith("--"))
+			)
 				throw new Error(WORK_ANSWERS_USAGE);
 			if (arg === "--delivery") deliveryId = value;
 			else text = value;
