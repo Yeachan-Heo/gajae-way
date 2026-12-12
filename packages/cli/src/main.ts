@@ -1069,6 +1069,55 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, ...args] = parsed.rest;
 				const usage =
 					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+				if (command === "dispose") {
+					const [name, ...flags] = args;
+					const values: Record<string, string> = {};
+					let dryRun = false;
+					const disposeUsage =
+						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]";
+					if (!name || name.startsWith("--")) throw new Error(disposeUsage);
+					for (let i = 0; i < flags.length; i++) {
+						const flag = flags[i];
+						if (flag === "--dry-run" && !dryRun) {
+							dryRun = true;
+							continue;
+						}
+						const value = flags[i + 1];
+						if (
+							!flag ||
+							!value ||
+							!["--op-ref", "--reason", "--evidence", "--key"].includes(flag) ||
+							values[flag] !== undefined ||
+							!value.trim() ||
+							value.startsWith("--")
+						)
+							throw new Error(disposeUsage);
+						values[flag] = value;
+						i++;
+					}
+					const opRef = values["--op-ref"],
+						reason = values["--reason"],
+						evidence = values["--evidence"],
+						key = values["--key"];
+					if (!opRef || !reason || !evidence || !key) throw new Error(disposeUsage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const result = await client.request("work.dispose", {
+							name,
+							opRef,
+							reason,
+							evidence,
+							key,
+							dryRun,
+							...(callerSessionId ? { callerSessionId } : {}),
+						});
+						console.log(JSON.stringify(result, null, 2));
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
@@ -1183,6 +1232,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						} else {
 							const result = await client.request<WorkJobsResult>("work.jobs", jobsPage);
 							for (const job of result.jobs) {
+								if (job.disposition) console.log(`disposition: ${JSON.stringify(job.disposition)}`);
 								// lane_key is the stored `work-<name>`; print the name work.retire accepts.
 								const name = job.lane_key.startsWith("work-") ? job.lane_key.slice("work-".length) : job.lane_key;
 								const state = job.quarantined

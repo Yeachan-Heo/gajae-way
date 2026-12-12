@@ -112,7 +112,8 @@ export class Store {
 				if (job.jobId !== row.job_id) throw new WorkAttemptStateError();
 				if (
 					!this.bindings.isQuarantined("work", job.jobId) &&
-					(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+					(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+						!["done", "aborted", "disposed"].includes(job.state))
 				)
 					openWork++;
 			}

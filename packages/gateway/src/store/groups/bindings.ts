@@ -642,7 +642,8 @@ export class BindingsGroup {
 			if (job.jobId !== row.job_id) throw new Error("invalid lane job identity");
 			if (
 				!this.isQuarantined("work", job.jobId) &&
-				(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+				(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+					!["done", "aborted", "disposed"].includes(job.state))
 			)
 				openWork++;
 		}
