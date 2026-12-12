@@ -15,8 +15,8 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 import pkg from "../package.json";
-import { type GjcInstallRunner, installPinnedGjc } from "./gjc-install";
-import { launchRestartStack, waitForServicesExit } from "./restart-stack";
+import { flipGjcPin, type GjcInstallRunner, installPinnedGjcWithoutFlip } from "./gjc-install";
+import { launchRestartStack } from "./restart-stack";
 import {
 	type InstallServicesOptions,
 	installServices,
@@ -211,7 +211,12 @@ export interface RestartQueueReceipt {
 export type ReleaseFetcher = (repo: string) => Promise<ReleaseInfo>;
 export type AssetDownloader = (asset: ReleaseAsset) => Promise<Uint8Array>;
 export type TarballExtractor = (tarball: Uint8Array, intoDir: string) => Promise<void>;
-export type RestartQueuer = (home: string, binDir: string, trigger: "update") => Promise<RestartQueueReceipt>;
+export type RestartQueuer = (
+	home: string,
+	binDir: string,
+	trigger: "update",
+	gjcVersion?: string,
+) => Promise<RestartQueueReceipt>;
 export interface UpdateCommandOptions {
 	readonly allowFailure?: boolean;
 }
@@ -235,8 +240,6 @@ export interface UpdateDeps {
 	readonly gjcInstallRunner?: GjcInstallRunner;
 	readonly serviceRunner?: UpdateCommandRunner;
 	readonly serviceOptions?: UpdateServiceOptions;
-	/** Wait for services to exit before binary replacement (for issue #866). */
-	readonly waitForServicesExitMs?: number;
 }
 
 export interface RunUpdateOptions {
@@ -368,7 +371,7 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 			await assertStagedBinariesUsable(staged, toInstall);
 
 			const gjcVersion = await readPinnedGjcVersion(join(staged.dir, "package.json"));
-			await installPinnedGjc({
+			await installPinnedGjcWithoutFlip({
 				home: options.home,
 				version: gjcVersion,
 				...(deps.gjcInstallRunner === undefined ? {} : { runner: deps.gjcInstallRunner }),
@@ -383,28 +386,20 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 			}
 			const packagePath = join(binDir, "package.json");
 			if (await exists(packagePath)) await copyFile(packagePath, join(backupDir, "package.json"));
-
-			// Wait for all services to fully exit before replacing binaries to avoid ETXTBSY on Linux (issue #866)
-			const servicesExited = await waitForServicesExit({
-				platform,
-				timeoutMs: deps.waitForServicesExitMs ?? 30_000,
-			});
-			if (!servicesExited) {
-				console.warn(
-					"services did not fully exit within timeout; binary replacement may fail with ETXTBSY if processes still running",
-				);
+			// Never open a reusable staging path for writing: it may link to a live
+			// executable (ETXTBSY). Rename fresh inodes without disrupting the stack.
+			const swapDir = await mkdtemp(join(binDir, ".update-"));
+			try {
+				const files = [...toInstall, "package.json"];
+				for (const name of files) {
+					const tempPath = join(swapDir, name);
+					await copyFile(join(staged.dir, name), tempPath);
+					if (name !== "package.json") await chmod(tempPath, 0o755);
+				}
+				for (const name of files) await rename(join(swapDir, name), join(binDir, name));
+			} finally {
+				await rm(swapDir, { recursive: true, force: true });
 			}
-
-			for (const name of toInstall) {
-				const stagedPath = join(staged.dir, name);
-				const tempPath = join(binDir, `.update-${name}`);
-				await copyFile(stagedPath, tempPath);
-				await chmod(tempPath, 0o755);
-				await rename(tempPath, join(binDir, name));
-			}
-			const packageTempPath = join(binDir, ".update-package.json");
-			await copyFile(join(staged.dir, "package.json"), packageTempPath);
-			await rename(packageTempPath, packagePath);
 			await writeFile(releaseMarkerPath(binDir), `${latest}\n`, "utf8");
 			const brokerNotEnabled = await installUpdatedServices({
 				home: options.home,
@@ -413,14 +408,22 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 				noRestart: options.args.noRestart,
 				deps,
 			});
-			return { toInstall, backupDir, brokerNotEnabled };
+			return { toInstall, backupDir, brokerNotEnabled, gjcVersion };
 		} finally {
 			if (staged !== undefined) await rm(staged.dir, { recursive: true, force: true });
 			await lease.release();
 		}
 	})();
 
-	if (options.args.noRestart)
+	if (options.args.noRestart) {
+		// When not restarting, flip the pin immediately since restart-stack won't do it
+		try {
+			await flipGjcPin({ home: options.home, version: installed.gjcVersion });
+		} catch (error) {
+			console.error(
+				`warning: gjc pin flip failed: ${error instanceof Error ? error.message : String(error)}; run 'gajaeway ops restart-stack' to retry`,
+			);
+		}
 		return {
 			current,
 			latest,
@@ -433,9 +436,10 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 			brokerNotEnabled: installed.brokerNotEnabled,
 			restartSkipped: true,
 		};
+	}
 	const receipt = deps.queueRestart
-		? await deps.queueRestart(options.home, binDir, "update")
-		: await defaultQueueRestart(options.home, binDir, "update", options.gatewaySocketPath);
+		? await deps.queueRestart(options.home, binDir, "update", installed.gjcVersion)
+		: await defaultQueueRestart(options.home, binDir, "update", options.gatewaySocketPath, installed.gjcVersion);
 
 	return {
 		current,
@@ -547,7 +551,14 @@ async function defaultQueueRestart(
 	binDir: string,
 	trigger: "update",
 	gatewaySocketPath?: string,
+	gjcVersion?: string,
 ): Promise<RestartQueueReceipt> {
-	const { receipt, supervisorPid } = await launchRestartStack({ home, binDir, trigger, gatewaySocketPath });
+	const { receipt, supervisorPid } = await launchRestartStack({
+		home,
+		binDir,
+		trigger,
+		gatewaySocketPath,
+		gjcVersionToPinAfterBrokerRestart: gjcVersion,
+	});
 	return { receiptId: receipt.id, supervisorPid };
 }

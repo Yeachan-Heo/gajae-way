@@ -103,6 +103,13 @@ export interface SessionLiveness {
 }
 
 /**
+ * `#readLiveness` adds `unprovenDead` for a dead row that is not exclusive to
+ * this session. Retirement ignores such a row, and cold-create readiness keeps
+ * polling it, because it is no proof the created session is dead.
+ */
+type InspectedLiveness = SessionLiveness & { readonly unprovenDead?: true };
+
+/**
  * The parts of a reply the delivery path would post: split on `[BREAK]`,
  * `[REPLY:id]` markers stripped, and every part that is or carries a silence
  * token dropped whole.
@@ -126,7 +133,8 @@ export interface SessionPort {
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
-	liveness?(input: { sessionId: string; repo: string }): Promise<SessionLiveness>;
+	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
+	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
 	 * Read-only: true only when a successful (exit 0) broker inspect envelope names this session,
 	 * is not flagged `ambiguous` (competing unresolved authority roots), carries a
@@ -231,8 +239,13 @@ export interface SessionPort {
 	 * Closes a live session (`session.close`). Recoverable on the broker side and
 	 * never `session.delete`: gjc fences every later lifecycle op on one refused
 	 * delete, so the gateway retires lanes by closing and rebinding instead.
+	 *
+	 * Without `ifIdle` the close is forced: active work is aborted. With `ifIdle: true`
+	 * gjc checks idleness and fences prompt admission atomically; a busy host refuses
+	 * with `busy` (not applied, retryable) and stays live. Each kind has its own
+	 * journal operation, so a replay never changes the kind.
 	 */
-	close(input: { sessionId: string; repo: string }): Promise<void>;
+	close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void>;
 }
 
 export interface RunningHostJob {
@@ -573,6 +586,33 @@ function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
 }
 /**
+ * Once an origin's rotation budget is spent, session.create stays held for this
+ * long before one probe create may go out again. Each probe that fails the same
+ * way doubles the hold, up to the maximum. A cause that outlives the budget (a
+ * missing provider credential, say) otherwise makes every retry send a create
+ * that the broker records as one more ledger row.
+ */
+export const CREATE_HOLD_BASE_MS = 5 * 60_000;
+export const CREATE_HOLD_MAX_MS = 6 * 60 * 60_000;
+
+function createHoldMetaKey(originKey: string): string {
+	return `create_hold:${originKey}`;
+}
+
+/** `session.create` was not sent: the origin's poisoned-create budget is spent and its hold has not expired. */
+export class SessionCreateHeldError extends Error {
+	readonly code = "session_create_held";
+	constructor(
+		readonly originKey: string,
+		readonly retryAtMs: number,
+	) {
+		super(
+			`session.create for ${originKey} is held after repeated create failures until ${new Date(retryAtMs).toISOString()}`,
+		);
+		this.name = "SessionCreateHeldError";
+	}
+}
+/**
  * The runtime refuses `turn.prompt` with `busy` while a previous turn on the
  * same session is still running. That is occupancy, not failure: the prompt
  * was never accepted and the op-ref is still unused. Wait for the session to
@@ -792,6 +832,13 @@ export class BrokerSessionPort implements SessionPort {
 			);
 			return await this.bind({ ...input, epoch: rebound });
 		}
+		const held = this.#createHold(input.originKey);
+		if (held !== undefined && held.untilMs > this.#now()) {
+			console.error(
+				`session_create_held origin=${input.originKey} epoch=${input.epoch} strikes=${held.strikes} retryAt=${new Date(held.untilMs).toISOString()}`,
+			);
+			throw new SessionCreateHeldError(input.originKey, held.untilMs);
+		}
 		// Intent first: the create is journaled under a fresh per-attempt key
 		// before the broker sees it. A crash or broker restart before readiness
 		// completes leaves the intent pending; retries replay an ambiguous create
@@ -867,6 +914,7 @@ export class BrokerSessionPort implements SessionPort {
 				console.error(
 					`session_create_rotation_capped origin=${input.originKey} rotations=${rotations} reason=poisoned_create_key_capped`,
 				);
+				this.#holdCreate(input.originKey);
 				throw error;
 			}
 			this.#database.core.metaSet(createRotationMetaKey(input.originKey), String(rotations + 1));
@@ -1012,8 +1060,10 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	#releaseCloseOperation(sessionId: string): void {
-		const previous = this.#database.bindings.brokerOperation(this.#authority, "session.close", sessionId);
-		if (previous) this.#releaseOperation(previous);
+		for (const operation of ["session.close", "session.close_if_idle"] as const) {
+			const previous = this.#database.bindings.brokerOperation(this.#authority, operation, sessionId);
+			if (previous) this.#releaseOperation(previous);
+		}
 	}
 
 	#createRotations(originKey: string): number {
@@ -1024,6 +1074,22 @@ export class BrokerSessionPort implements SessionPort {
 
 	#resetCreateRotations(originKey: string): void {
 		this.#database.core.metaSet(createRotationMetaKey(originKey), "0");
+		this.#database.core.metaDelete(createHoldMetaKey(originKey));
+	}
+
+	#createHold(originKey: string): { readonly untilMs: number; readonly strikes: number } | undefined {
+		const match = /^(\d+):(\d+)$/.exec(this.#database.core.metaGet(createHoldMetaKey(originKey)) ?? "");
+		if (!match) return undefined;
+		const untilMs = Number(match[1]);
+		const strikes = Number(match[2]);
+		return Number.isSafeInteger(untilMs) && Number.isSafeInteger(strikes) ? { untilMs, strikes } : undefined;
+	}
+
+	/** Hold `session.create` for this origin; every consecutive hold doubles the wait. */
+	#holdCreate(originKey: string): void {
+		const strikes = (this.#createHold(originKey)?.strikes ?? 0) + 1;
+		const holdMs = Math.min(CREATE_HOLD_BASE_MS * 2 ** Math.min(strikes - 1, 16), CREATE_HOLD_MAX_MS);
+		this.#database.core.metaSet(createHoldMetaKey(originKey), `${this.#now() + holdMs}:${strikes}`);
 	}
 
 	#createChain: Promise<unknown> = Promise.resolve();
@@ -1036,7 +1102,8 @@ export class BrokerSessionPort implements SessionPort {
 		for (;;) {
 			try {
 				const state = await this.#readLiveness({ sessionId, repo });
-				if (!state.disowned && state.live !== false) return;
+				// A dead row that is not exclusive to this session proves nothing: keep asking.
+				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
 				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
@@ -1092,7 +1159,7 @@ export class BrokerSessionPort implements SessionPort {
 	 * External probes keep transient failures unknown; resume/readiness use the
 	 * strict helper so broker outages remain retryable.
 	 */
-	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async liveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness> {
 		try {
 			return await this.#readLiveness(input);
 		} catch (error) {
@@ -1102,13 +1169,18 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	/** Raw probe for recovery paths that must preserve broker-unavailable errors. */
-	async #readLiveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
+	async #readLiveness(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<InspectedLiveness> {
 		this.#assertOwned(input);
-		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], { timeoutMs: 10_000 });
+		const result = await this.#cli(["sdk", "session", "inspect", input.sessionId], {
+			timeoutMs: 10_000,
+			queueTimeoutMs: input.queueTimeoutMs,
+		});
 		const envelope = JSON.parse(result.stdout) as {
 			ok?: unknown;
 			result?: {
 				session?: {
+					sessionId?: unknown;
+					ambiguous?: unknown;
 					live?: unknown;
 					deleted?: unknown;
 					locator?: { cwd?: unknown };
@@ -1129,7 +1201,10 @@ export class BrokerSessionPort implements SessionPort {
 		if (result.exitCode !== 0 || envelope.ok !== true)
 			throw new GjcCliUnavailableError("session inspect did not provide a successful envelope");
 		const session = envelope.result?.session;
-		const live = session?.live;
+		// A dead row is proof only when it is exclusive to this session, as in #inspectHost.
+		const exclusive = session?.sessionId === input.sessionId && session.ambiguous !== true;
+		const unprovenDead = session?.live === false && !exclusive;
+		const live = unprovenDead ? undefined : session?.live;
 		const state = session?.activity?.state;
 		const at = session?.activity?.at;
 		const workspace = session?.locator?.cwd;
@@ -1137,6 +1212,7 @@ export class BrokerSessionPort implements SessionPort {
 		return {
 			live: typeof live === "boolean" ? live : undefined,
 			disowned: false,
+			...(unprovenDead ? { unprovenDead: true as const } : {}),
 			...(session?.deleted === true ? { deleted: true } : {}),
 			...(typeof workspace === "string" ? { workspace } : {}),
 			...(typeof host === "string" && /^[A-Za-z0-9:._-]{1,128}$/.test(host) ? { hostIncarnation: host } : {}),
@@ -1950,18 +2026,22 @@ export class BrokerSessionPort implements SessionPort {
 		return { percent, tokens: Math.round((percent / 100) * window) };
 	}
 
-	async close(input: { sessionId: string; repo: string }): Promise<void> {
+	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
 		this.#assertOwned(input);
 		assertControlAllowed("session.close", { operatorApproval: true });
-		await this.#closeSessionOperation(input.sessionId);
+		await this.#closeSessionOperation(input.sessionId, input.ifIdle === true);
 	}
 
-	async #closeSessionOperation(sessionId: string): Promise<void> {
+	async #closeSessionOperation(sessionId: string, ifIdle = false): Promise<void> {
 		// Journaled per session: retries replay a possibly applied close under its
 		// original idempotency key, including cleanup of a mismatched pending create.
-		// A completed close is not issued again.
-		const intent = this.#beginOperation("session.close", sessionId, `gw-close-${randomUUID()}`, () =>
-			JSON.stringify({ sessionId }),
+		// A completed close is not issued again. Forced and idle-fenced closes are
+		// separate journal operations with distinct keys and request bodies.
+		const intent = this.#beginOperation(
+			ifIdle ? "session.close_if_idle" : "session.close",
+			sessionId,
+			`${ifIdle ? "gw-close-idle" : "gw-close"}-${randomUUID()}`,
+			() => JSON.stringify(ifIdle ? { sessionId, ifIdle: true } : { sessionId }),
 		);
 		if (intent.state === "complete") return;
 		// Lifecycle op: the per-session `control` route prohibits it for the
@@ -1989,6 +2069,7 @@ export class BrokerSessionPort implements SessionPort {
 			);
 		} catch (error) {
 			// The broker answered that nothing was or can be closed: the intent is spent.
+			// An idle-fenced `busy` is such a refusal; a later attempt uses a new key.
 			if (isRefusedOutcome(error)) this.#releaseOperation(intent);
 			throw error;
 		}
@@ -2206,8 +2287,11 @@ export class BrokerSessionPort implements SessionPort {
 				brokerGeneration: 0,
 				repo: input.repo,
 				...(input.originKey ? { originKey: input.originKey } : {}),
-				onFrame: () => {
-					lastActivityAt = this.#now();
+				// Same rule as the handle's stall clock: uncorrelated lifecycle/idle
+				// broadcasts reach every relay on the session and are only status
+				// hints, so they must not extend this turn's wait.
+				onFrame: (frame) => {
+					if (frame.commandId !== undefined || frame.turnId !== undefined) lastActivityAt = this.#now();
 				},
 				onStall: ({ elapsedMs }) =>
 					console.warn(`session stall sessionId=${input.sessionId} opRef=${input.opRef} silentMs=${elapsedMs}`),

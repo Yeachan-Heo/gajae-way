@@ -1,5 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	copyFile,
+	link,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rm,
+	stat,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout, leaseHeld } from "@gajae-gateway/home";
@@ -26,7 +39,7 @@ import {
 	type UpdateDeps,
 } from "../src/update";
 
-const PINNED_GJC = "0.21.0";
+const PINNED_GJC = "0.22.0";
 
 async function homeWithConfig(): Promise<string> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-update-home-"));
@@ -227,6 +240,51 @@ describe("runUpdate", () => {
 		}
 	});
 
+	test.if(process.platform === "linux")("a stale staging link cannot cause ETXTBSY during a live update", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		const target = join(dir, "gajaeway-gateway");
+		const stale = join(dir, ".update-gajaeway-gateway");
+		try {
+			await copyFile("/bin/sleep", target);
+			await chmod(target, 0o755);
+			await link(target, stale);
+			const child = Bun.spawn([target, "60"]);
+			try {
+				const result = await runUpdate({
+					args: { check: false, force: false, noRestart: true, binDir: dir },
+					home,
+					deps: {
+						fetchLatestRelease: async () => release("v0.2.0", ["gajaeway-linux-x64.tar.gz"]),
+						downloadAsset: noBytes,
+						extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: "new" }))),
+						gjcInstallRunner,
+						serviceRunner: async (command) => {
+							expect(command).toEqual(["systemctl", "--user", "daemon-reload"]);
+							return 0;
+						},
+						serviceOptions: serviceOptions(home),
+						platform: "linux",
+						arch: "x64",
+					},
+				});
+				expect(result.restartSkipped).toBe(true);
+				expect(child.exitCode).toBeNull();
+				expect((await stat(`/proc/${child.pid}/exe`)).ino).toBe((await stat(stale)).ino);
+				expect((await readFile(target, "utf8")).startsWith("new\n")).toBe(true);
+				expect((await readdir(dir)).filter((name) => name.startsWith(".update-"))).toEqual([
+					".update-gajaeway-gateway",
+				]);
+			} finally {
+				child.kill();
+				await child.exited;
+			}
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("an install replaces installed binaries, backs them up, marks the release, and queues the restart", async () => {
 		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway", "gajaeway-slack"]);
 		const previousManifest = JSON.stringify({ gjc: { version: "0.18.8" } });
@@ -277,7 +335,10 @@ describe("runUpdate", () => {
 				gjc: { version: PINNED_GJC },
 			});
 			expect(await readFile(join(dir, ".gajaeway-release"), "utf8")).toBe("0.2.0\n");
-			expect(await readlink(homeLayout(home).gjcCurrent)).toBe(PINNED_GJC);
+			// The gjc version is installed but pin is not flipped until after restart succeeds.
+			// Verify the pin still points to the previous version until the restart completes.
+			const gjcCurrent = await readlink(homeLayout(home).gjcCurrent).catch(() => undefined);
+			expect(gjcCurrent).toBeUndefined();
 			const backups = (await readdir(dir)).filter((name) => name.startsWith("backup-0.1.1-"));
 			expect(backups).toHaveLength(1);
 			for (const name of ["gajaeway", "gajaeway-gateway", "gajaeway-slack"])
@@ -691,37 +752,44 @@ describe("runUpdate", () => {
 		}
 	});
 
-	test("binary replacement waits for services to exit before proceeding (issue #866)", async () => {
+	test("an update defers gjc pin flip until after broker restart (issue #876)", async () => {
+		// When restart is queued, the gjc version should be passed to queueRestart
+		// so it can be pinned after the broker restarts successfully.
+		// This prevents the issue where the pin is flipped but the restart fails,
+		// leaving the broker on the old version while the pin points to the new version.
 		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const previousManifest = JSON.stringify({ gjc: { version: "0.19.0" } });
+		await writeFile(join(dir, "package.json"), `${previousManifest}\n`, "utf8");
 		const home = await homeWithConfig();
-		const extractor = extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` })));
+		const newGjcVersion = "0.21.0";
+		let receivedGjcVersion: string | undefined;
 		try {
-			// Update with a very short wait timeout (services aren't running in test)
 			const result = await runUpdate({
 				args: { check: false, force: false, noRestart: false, binDir: dir },
 				home,
 				deps: {
 					fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
-					downloadAsset: noBytes,
-					extractTarball: extractor,
+					downloadAsset: async () => new Uint8Array(0),
+					extractTarball: extractorFor(
+						CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` })),
+						newGjcVersion,
+					),
 					gjcInstallRunner,
 					serviceOptions: serviceOptions(home),
-					queueRestart: async () => ({ receiptId: "r-1", supervisorPid: 42 }),
+					queueRestart: async (_home: string, _binDir: string, _trigger: string, gjcVersion?: string) => {
+						receivedGjcVersion = gjcVersion;
+						return { receiptId: "r-1", supervisorPid: 42 };
+					},
 					platform: "darwin",
 					arch: "arm64",
-					// Short timeout for the wait; services aren't actually running in test
-					waitForServicesExitMs: 50,
 				},
 			});
-			// Verify the update succeeded and binaries were installed
-			expect(result.installed).toEqual(["gajaeway", "gajaeway-gateway"]);
+			// Verify the new gjc version is passed to queueRestart for deferred pin flip
+			expect(receivedGjcVersion as string).toBe(newGjcVersion);
 			expect(result.restartQueued).toBe("r-1");
-			// Verify binaries were replaced with staged versions
-			for (const name of ["gajaeway", "gajaeway-gateway"]) {
-				const body = await readFile(join(dir, name), "utf8");
-				expect(body.startsWith(`staged-${name}\n`)).toBe(true);
-				expect((await stat(join(dir, name))).mode & 0o777).toBe(0o755);
-			}
+			// Pin should NOT be flipped yet (it will be flipped after broker restarts)
+			const currentPin = await readlink(homeLayout(home).gjcCurrent).catch(() => undefined);
+			expect(currentPin).not.toBe(newGjcVersion);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 			await rm(home, { recursive: true, force: true });
