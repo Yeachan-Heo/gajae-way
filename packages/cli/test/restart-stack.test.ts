@@ -1965,6 +1965,8 @@ test("broker restart restores and verifies the broker when drain fails after a s
 				}
 				if (command[1] === "bootstrap") {
 					brokerLease = await acquireLease(home, "broker");
+					// The broker owns the lease before the manager acknowledges bootstrap.
+					clock = Date.now() + 1_000;
 					brokerRunning = true;
 					return 0;
 				}
@@ -2029,8 +2031,65 @@ test("broker restart restores and verifies the broker when drain fails after a s
 		// The detail should record both the original failure and the recovery success
 		expect(brokerStep?.detail).toContain("persona turn delivery was not confirmed");
 		expect(brokerStep?.detail).toContain("recovered");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
 	} finally {
 		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("a timed-out launchd broker restore retains the drain and persists the restart fence", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[] = [];
+	let cancelled = false;
+	let closed = false;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "restore-timeout",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			commandTimeoutMs: 20,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => undefined,
+			runner: async (command, options) => {
+				commands.push(command[1] ?? "");
+				if (command[1] !== "bootstrap") return 0;
+				const signal = options?.signal;
+				if (!signal) throw new Error("missing restore timeout signal");
+				return new Promise<number>((_, reject) => {
+					signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+				});
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (commands.includes("bootout")) throw new Error("drain rejected after stop");
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+		});
+		expect(commands).toEqual(["bootout", "bootstrap"]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("drain rejected after stop");
+		expect(receipt.detail).toContain("launchd operation could not be confirmed");
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		expect(persisted?.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+	} finally {
 		await cleanup();
 	}
 });

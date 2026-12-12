@@ -727,11 +727,7 @@ async function runRestartStackWithLease(
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
 	};
-	const runServiceCommand = async (
-		command: readonly string[],
-		_runOptions?: { readonly allowFailure?: boolean },
-	): Promise<number> => {
-		await assertRestartDrain();
+	const runSettledCommand = async (command: readonly string[]): Promise<number> => {
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
@@ -759,6 +755,14 @@ async function runRestartStackWithLease(
 		} finally {
 			clearTimeout(timeout);
 		}
+		return status;
+	};
+	const runServiceCommand = async (
+		command: readonly string[],
+		_runOptions?: { readonly allowFailure?: boolean },
+	): Promise<number> => {
+		await assertRestartDrain();
+		const status = await runSettledCommand(command);
 		// Keep the lease until the manager command settles; a pending owner restart
 		// can then take over without racing the operation already in flight.
 		if (restartDrain?.superseded.aborted)
@@ -1032,33 +1036,16 @@ async function runRestartStackWithLease(
 						}
 					}
 
-					// Attempt to restore the broker with the old pin.
-					// Call runner directly (not runServiceCommand) to bypass drain checks,
-					// as the drain may still be in a failed state (#929).
+					// Skip the rejected drain assertion, but still wait for manager settlement.
 					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
-					const controller = new AbortController();
-					let timedOut = false;
-					const timeout = setTimeout(() => {
-						timedOut = true;
-						controller.abort();
-					}, commandTimeoutMs);
-					let restoreStatus: number;
-					try {
-						restoreStatus = await runner(restoreCommand, { signal: controller.signal });
-					} catch (error) {
-						clearTimeout(timeout);
-						if (!timedOut) throw error;
-						throw new Error(`broker restore timed out after ${commandTimeoutMs}ms: ${restoreCommand.join(" ")}`);
-					} finally {
-						clearTimeout(timeout);
-					}
+					const restoreIssuedAt = now();
+					const restoreStatus = await runSettledCommand(restoreCommand);
 					if (restoreStatus !== 0) {
 						step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
 						step.brokerRecoveryState = "recovery_required";
 						step.brokerRecoveryReason = step.detail;
 					} else {
 						// Restore command succeeded, verify the broker came back
-						const restoreIssuedAt = now();
 						let verifyError: string | undefined;
 						let restored: RestartStepResult | undefined;
 						try {
@@ -1089,6 +1076,10 @@ async function runRestartStackWithLease(
 					step.detail = `${originalFailure}; broker restore error: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
 					step.brokerRecoveryState = "recovery_required";
 					step.brokerRecoveryReason = step.detail;
+					if (restoreError instanceof RestartOperationIndeterminateError) {
+						receipt.state = "indeterminate";
+						receipt.detail = step.detail;
+					}
 				}
 			} else if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
 				// Broker step failed but conditions weren't met for recovery attempt
