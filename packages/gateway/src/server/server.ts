@@ -233,6 +233,7 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	adapterDeclared?: boolean;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -1562,6 +1563,7 @@ async function handleFrame(
 			// as its own application's owners (issue #862). Kept per connection:
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
+			connection.adapterDeclared = reportedAdapter !== undefined;
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -2374,9 +2376,22 @@ async function handleRequest(
 					monitor,
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
+					coverage: options.database.monitors.coverage(monitorId),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
 				},
 			});
+			return;
+		}
+		case "monitor.coverage.resolve": {
+			if (connection.adapterDeclared)
+				throw new ProtocolError("invalid_params", "coverage resolution requires the local operator connection");
+			const params = request.params as
+				| { monitorId: string; claimId: string; from: string; to: string; evidence: string }
+				| undefined;
+			if (!params || typeof params.monitorId !== "string" || !runtime.registry.get(params.monitorId))
+				throw new ProtocolError("invalid_params", "unknown monitorId");
+			options.database.transaction((tx) => options.database.monitors.resolveCoverage(tx, params.monitorId, params));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { done: true } });
 			return;
 		}
 		case "monitor.test": {

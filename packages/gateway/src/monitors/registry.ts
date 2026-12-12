@@ -12,6 +12,7 @@ import {
 } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
+import { coverageEnabledKey } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
@@ -21,6 +22,7 @@ const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
 const SERVICE_TIERS = new Set(["none", "auto", "default", "flex", "scale", "priority", "openai-only", "claude-only"]);
 const MONITOR_UPDATE_FIELDS = new Set([
+	"continuousCoverage",
 	"name",
 	"trigger",
 	"eventTypes",
@@ -64,6 +66,7 @@ export class MonitorRegistry {
 			createdAt: new Date().toISOString(),
 		};
 		this.#database.transaction((tx) => {
+			this.#database.core.metaSet(coverageEnabledKey(record.monitorId), String(record.continuousCoverage === true));
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
 				name: record.name,
@@ -88,7 +91,10 @@ export class MonitorRegistry {
 		const records: MonitorRecord[] = [];
 		for (const row of this.#database.monitors.rows()) {
 			try {
-				records.push(rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))));
+				records.push({
+					...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
+					continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
+				});
 			} catch {
 				console.warn(`monitor registry ignored invalid persisted record: monitor ${row.monitor_id}`);
 			}
@@ -158,6 +164,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
 			if (!persisted) return undefined;
+			this.#database.core.metaSet(coverageEnabledKey(current.monitorId), String(updated.continuousCoverage === true));
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
 			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
 			else this.#database.core.metaDelete(reportToKey);
@@ -260,6 +267,8 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 }
 
 export function validateSpec(spec: MonitorSpec): void {
+	if (spec.continuousCoverage !== undefined && typeof spec.continuousCoverage !== "boolean")
+		throw new Error("monitor continuousCoverage must be a boolean");
 	if (!spec || typeof spec.name !== "string" || !spec.name.trim()) throw new Error("monitor name is required");
 	if (
 		!Array.isArray(spec.eventTypes) ||
@@ -286,6 +295,10 @@ export function validateSpec(spec: MonitorSpec): void {
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
+	if (spec.continuousCoverage && spec.trigger.kind !== "webhook")
+		throw new Error(
+			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds (webhook or manual admission); cron, script and watcher bounds are not supported",
+		);
 	if (spec.channelTarget) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);

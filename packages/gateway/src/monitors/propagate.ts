@@ -661,6 +661,7 @@ export class MonitorPropagator {
 	 * than five consecutive sweeps (#179); BACKOFF_EXEMPT_FAILURES retry at once.
 	 */
 	async reconcile(): Promise<void> {
+		this.reconcileCoverage();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
 		if (this.#reconciling) {
@@ -2885,6 +2886,28 @@ export class MonitorPropagator {
 			payload: event.payload_json,
 			firedAt: event.fired_at,
 		});
+	}
+	/** Reconcile before escalation; enqueue and claim share one transaction across restart. */
+	reconcileCoverage(): void {
+		for (const monitor of this.#registry.list()) {
+			let notify = false;
+			this.#database.transaction((tx) => {
+				this.#database.monitors.reconcileCoverage(tx, monitor.monitorId);
+				if (!monitor.reportTo) return;
+				for (const gap of this.#database.monitors.coverage(monitor.monitorId).gaps) {
+					if (!this.#database.monitors.claimCoverageEscalation(tx, monitor.monitorId, gap.eventId)) continue;
+					this.#database.inbox.enqueue(tx, {
+						messageId: `monitor-coverage:${gap.eventId}`,
+						originKey: originKey(monitor.reportTo),
+						originRefJson: JSON.stringify(monitor.reportTo),
+						body: `Unresolved monitor coverage. Metadata only; not authority to replay effects. Monitor: ${monitor.monitorId}. Failure event: ${gap.eventId}. Intervals: ${JSON.stringify(gap.remaining)}. Inspect monitor coverage and reconcile with evidence.`,
+						source: "lane_report",
+					});
+					notify = true;
+				}
+			});
+			if (notify && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+		}
 	}
 	#enqueueMonitorReport(
 		tx: WriteTx,
