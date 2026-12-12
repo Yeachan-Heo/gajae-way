@@ -7,6 +7,31 @@ export type InboundTurnState = (typeof INBOUND_TURN_STATES)[number];
 export const INBOUND_TURN_ROLES = ["trigger", "steer"] as const;
 export type InboundTurnRole = (typeof INBOUND_TURN_ROLES)[number];
 
+export const INBOX_RECONCILIATION_PREFIX = "inbox_reconciliation:";
+export interface InboxReconciliationReceipt {
+	readonly messageId: string;
+	readonly originKey: string;
+	readonly opRef: string;
+	readonly sourceEpoch: number;
+	readonly checkedAt: string;
+	readonly outcome: "delivered" | "requeued" | "held";
+	readonly semanticCompletion: "unverified";
+	readonly reason: string;
+	readonly nextCheckAt: null;
+	readonly intervention: string | null;
+	readonly owner: string | null;
+	readonly evidence: {
+		readonly sessionId: string | null;
+		readonly turnState: string | null;
+		readonly sendAttempted: boolean;
+		readonly terminalDeliveryIds: readonly string[];
+	};
+}
+
+export function inboxReconciliationKey(messageId: string, epoch: number): string {
+	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify([messageId, epoch])}`;
+}
+
 /** One durable platform or lane-report message and its turn lifecycle. */
 export interface InboundMessageRow {
 	readonly message_id: string;
@@ -414,6 +439,27 @@ export class InboxGroup {
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
+	}
+
+	/** Bounded, durable worklist. Age triggers inspection, never permission to replay. */
+	reconciliationCandidates(cutoff: string): InboundMessageRow[] {
+		return this.#db
+			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
+			WHERE state = 'pending' AND turn_state IN ('bound', 'accepted')
+			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
+			AND ${REPLAYABLE_INBOUND}
+			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch))
+			ORDER BY received_at, message_id LIMIT 100`)
+			.all(cutoff, INBOX_RECONCILIATION_PREFIX) as InboundMessageRow[];
+	}
+
+	/** Private operator evidence; terminal receipts survive inbox retention. */
+	reconciliationReceipts(): InboxReconciliationReceipt[] {
+		return (
+			this.#db
+				.prepare("SELECT value FROM meta WHERE key >= ? AND key < ? ORDER BY key")
+				.all(INBOX_RECONCILIATION_PREFIX, "inbox_reconciliation;") as Array<{ value: string }>
+		).map((row) => JSON.parse(row.value) as InboxReconciliationReceipt);
 	}
 
 	hasPendingAgentRunNotice(originKey: string): boolean {
@@ -840,12 +886,12 @@ export class InboxGroup {
 				WHERE source = 'platform' AND state = 'pending' AND received_at <= ?
 					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
 					AND ${REPLAYABLE_INBOUND}
-					AND NOT EXISTS (
+					AND (turn_state IN ('bound', 'accepted') OR NOT EXISTS (
 						SELECT 1 FROM deliveries d
 						WHERE d.origin_key = inbound_messages.origin_key AND d.state = 'confirmed'
 							AND d.created_at >= inbound_messages.received_at
 							AND d.delivery_id NOT LIKE 'gw-h-%' AND d.delivery_id NOT LIKE 'gw-s-%'
-				)
+				))
 				ORDER BY origin_key, received_at, rowid`,
 			)
 			.all(cutoff) as Array<{
