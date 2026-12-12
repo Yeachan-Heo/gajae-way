@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	type MonitorEventRecovery,
 	type MonitorProtocolFailureRecord,
@@ -6,6 +7,32 @@ import {
 } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
+
+export interface WebhookAdmissionReceipt {
+	readonly eventId: string;
+	readonly state: "admitted";
+}
+
+export class WebhookIdempotencyConflict extends Error {
+	constructor() {
+		super("idempotency key already admitted with a different payload or event type");
+	}
+}
+
+function webhookReceiptKey(monitorId: string, key: string): string {
+	return `monitor_webhook_receipt:${JSON.stringify([monitorId, key])}`;
+}
+
+// Canonicalize parsed JSON, including nested objects, without changing array order.
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value !== null && typeof value === "object")
+		return `{${Object.keys(value)
+			.sort()
+			.map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
+			.join(",")}}`;
+	return JSON.stringify(value);
+}
 
 /** Durable cron catch-up diagnostics for one monitor (issue #157), stored in `meta`. */
 export interface MonitorCronState {
@@ -286,6 +313,14 @@ export class MonitorsGroup {
 		}>;
 	}
 
+	row(monitorId: string): ReturnType<MonitorsGroup["rows"]>[number] | undefined {
+		return (this.#db
+			.prepare(
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors WHERE monitor_id = ?",
+			)
+			.get(monitorId) ?? undefined) as ReturnType<MonitorsGroup["rows"]>[number] | undefined;
+	}
+
 	/** The stored channel target JSON; `undefined` when no such monitor exists. */
 	channelTargetJson(monitorId: string): string | null | undefined {
 		const row = this.#db.prepare("SELECT channel_target_json FROM monitors WHERE monitor_id = ?").get(monitorId) as {
@@ -336,6 +371,36 @@ export class MonitorsGroup {
 
 	delete(tx: WriteTx, id: string): boolean {
 		return this.#db.prepare("DELETE FROM monitors WHERE monitor_id = ?").run(tx, id).changes > 0;
+	}
+
+	webhookReceipt(monitorId: string, key: string): WebhookAdmissionReceipt | undefined {
+		const stored = this.#core.metaGet(webhookReceiptKey(monitorId, key));
+		if (stored === undefined) return undefined;
+		const { eventId } = JSON.parse(stored) as { eventId: string };
+		return { eventId, state: "admitted" };
+	}
+
+	/** Called within the event admission transaction; a duplicate never reaches eventCreate. */
+	webhookAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		this.#core.assertActive(tx);
+		if (!/^[\x21-\x7e]{1,256}$/.test(key)) throw new Error("invalid idempotency key");
+		const metaKey = webhookReceiptKey(row.monitorId, key);
+		const hash = createHash("sha256")
+			.update(JSON.stringify([row.eventType, canonicalJson(JSON.parse(row.payloadJson))]))
+			.digest("hex");
+		const stored = this.#core.metaGet(metaKey);
+		if (stored !== undefined) {
+			const receipt = JSON.parse(stored) as { eventId: string; hash: string };
+			if (receipt.hash !== hash) throw new WebhookIdempotencyConflict();
+			return { eventId: receipt.eventId, created: false };
+		}
+		const skippedBy = this.eventCreate(tx, row);
+		this.#core.metaSet(metaKey, JSON.stringify({ eventId: row.eventId, hash }));
+		return { eventId: row.eventId, created: true, skippedBy };
 	}
 
 	eventCreate(
