@@ -646,7 +646,8 @@ export class BindingsGroup {
 			if (job.jobId !== row.job_id) throw new Error("invalid lane job identity");
 			if (
 				!this.isQuarantined("work", job.jobId) &&
-				(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+				(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+					!["done", "aborted", "disposed"].includes(job.state))
 			)
 				openWork++;
 		}
@@ -1076,7 +1077,7 @@ export class BindingsGroup {
 		if (!Number.isSafeInteger(limit) || limit < 0) throw new Error("pending session.create limit must be non-negative");
 		const scopePrefix = `${JSON.stringify([originKey]).slice(0, -1)},`;
 		const query = this.#db.prepare(
-			"SELECT scope FROM broker_operations WHERE operation = 'session.create' AND state = 'pending' AND scope >= ? AND scope < ? LIMIT ?",
+			"SELECT scope FROM broker_operations WHERE authority_key = (SELECT authority_key FROM broker_authority WHERE singleton = 1) AND operation = 'session.create' AND state = 'pending' AND scope >= ? AND scope < ? LIMIT ?",
 		);
 		return (
 			tx

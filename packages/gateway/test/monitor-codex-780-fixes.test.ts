@@ -10,6 +10,179 @@ import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type { SessionPort } from "../src/orchestrator/session-port";
 import { Store } from "../src/store";
 
+async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize", overlap: "queue" | "skip" = "queue") {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-review-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const instruction = "Inspect each event and report new evidence.";
+	const monitor = registry.add({
+		name: "review-regressions",
+		trigger: { kind: "cron", schedule: "* * * * *" },
+		eventTypes: ["test.review"],
+		instruction,
+		burstPolicy,
+		overlap,
+	});
+	const delivered: ChatMessagePayload[] = [];
+	const control = { response: "failure", failBind: false };
+	const boundOrigins: string[] = [];
+	const sessionPort: Partial<SessionPort> = {
+		bind: async (input) => {
+			if (control.failBind) throw new Error("test bind failure before authoring");
+			boundOrigins.push(input.originKey);
+			const sessionId = `session-${input.originKey}-${input.epoch}`;
+			database.transaction((tx) => database.bindings.bindAtEpoch(tx, input.originKey, sessionId, input.epoch));
+			return {
+				sessionId,
+				originKey: input.originKey,
+				epoch: input.epoch,
+				repo: input.repo,
+				startupModelApplied: false,
+			};
+		},
+		request: async (input) =>
+			({
+				receipt: { sessionId: input.sessionId, operationRef: input.opRef },
+				assistant: {
+					text: JSON.stringify(
+						[...input.text.matchAll(/"eventId":"([^"]+)"/g)].map((match) => ({
+							eventId: match[1],
+							note: control.response === "failure" ? instruction : "The monitor found new deployment evidence.",
+						})),
+					),
+				},
+			}) as never,
+		runExclusive: async (_, fn) => fn(),
+	};
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort: sessionPort as SessionPort,
+		memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+		repo: join(home, "workspace"),
+		model: undefined,
+		serviceTier: undefined,
+		ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "test-owner" } },
+		deliver: (payload) => delivered.push(payload),
+	});
+	return {
+		database,
+		registry,
+		monitor,
+		pipeline,
+		control,
+		delivered,
+		boundOrigins,
+		alerts: () => delivered.filter((payload) => payload.text.includes("[monitor escalation]")),
+		waitFor: async (eventId: string, stage: string) => {
+			for (let attempt = 0; attempt < 200; attempt++) {
+				if (database.monitors.eventGet(eventId)?.stage === stage) return;
+				await Bun.sleep(10);
+			}
+			expect(database.monitors.eventGet(eventId)?.stage).toBe(stage);
+		},
+		close: async () => {
+			await pipeline.drain();
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		},
+	};
+}
+
+test("delayed delivery acknowledgment escalates the already-thresholded newer streak", async () => {
+	const f = await reviewFixture();
+	try {
+		for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		expect(f.alerts()).toHaveLength(1);
+		f.control.response = "success";
+		const recovered = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		const turnId = f.database.monitors.eventGet(recovered)?.batch_id;
+		const delivery = f.delivered.find((payload) => payload.turnId === turnId);
+		if (!delivery?.deliveryId) throw new Error("missing recovery delivery");
+		f.control.response = "failure";
+		for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		expect(f.alerts()).toHaveLength(1);
+		f.database.transaction((tx) => {
+			f.database.outbox.confirm(tx, delivery.deliveryId!);
+			f.database.monitors.settleForTurn(tx, delivery.turnId, "delivered");
+		});
+		f.pipeline.deliveryConfirmed(delivery.turnId);
+		expect(f.alerts()).toHaveLength(2);
+		f.pipeline.deliveryConfirmed(delivery.turnId);
+		expect(f.alerts()).toHaveLength(2);
+	} finally {
+		await f.close();
+	}
+});
+
+test("coalescing separates captured origins across an eventTypes update", async () => {
+	const f = await reviewFixture("coalesce");
+	try {
+		f.control.response = "success";
+		const first = f.pipeline.submit(f.monitor.monitorId, "test.review", {});
+		f.registry.update({ monitorId: f.monitor.monitorId, eventTypes: ["test.other"] });
+		const second = f.pipeline.submit(f.monitor.monitorId, "test.review", {});
+		expect(f.database.monitors.eventGet(first)?.session_origin_key).not.toBe(
+			f.database.monitors.eventGet(second)?.session_origin_key,
+		);
+		await f.waitFor(first, "authored");
+		await f.waitFor(second, "authored");
+		expect(new Set(f.boundOrigins).size).toBe(2);
+	} finally {
+		await f.close();
+	}
+});
+
+test("contract failures escalate under their admission epoch after a pre-dispatch rotation", async () => {
+	const f = await reviewFixture("coalesce");
+	try {
+		const events = Array.from({ length: 3 }, () => f.pipeline.submit(f.monitor.monitorId, "test.review", {}));
+		const origin = f.database.monitors.eventGet(events[0]!)?.session_origin_key;
+		if (!origin) throw new Error("missing event origin");
+		f.database.transaction((tx) => f.database.bindings.rotateEpoch(tx, origin));
+		for (const id of events) {
+			await f.waitFor(id, "contract_unmet");
+			expect(f.database.monitors.eventGet(id)?.escalation_epoch).toBe(0);
+		}
+		expect(f.database.bindings.getSessionRecord(origin)?.epoch).toBe(1);
+		expect(f.alerts()).toHaveLength(1);
+		expect(f.database.core.metaGet(`monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`)).toBeDefined();
+	} finally {
+		await f.close();
+	}
+});
+
+for (const admission of ["submit", "slot"] as const) {
+	test(`superseded pre-authoring failures escalate after ${admission} admission`, async () => {
+		const f = await reviewFixture("serialize", "skip");
+		try {
+			f.control.failBind = true;
+			const events: string[] = [];
+			for (let i = 0; i < 4; i++) {
+				const id =
+					admission === "submit"
+						? f.pipeline.submit(f.monitor.monitorId, "test.review", {})
+						: f.pipeline.submitSlot(
+								f.monitor.monitorId,
+								"test.review",
+								{},
+								new Date(Date.parse(f.monitor.createdAt) + i * 60_000),
+							);
+				if (!id) throw new Error("slot was not admitted");
+				events.push(id);
+				await f.waitFor(id, "failed");
+			}
+			for (const id of events.slice(0, 3)) expect(f.database.monitors.eventGet(id)?.stage).toBe("failed_no_retry");
+			expect(f.alerts()).toHaveLength(1);
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+		} finally {
+			await f.close();
+		}
+	});
+}
+
 test("fix #1: epoch rotation is persisted before rebind attempt (issue #780, codex finding #1)", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-epoch-persist-"));
 	try {

@@ -575,53 +575,50 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("migrations 44 and 45 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 45 and 46 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const initial = await Store.open(path);
 		initial.close();
-		// The torn state the migration-25 drill covers for sessions, applied to
-		// PR #781's migrations 44/45: version rows recorded while the objects they
-		// add are missing. Migration 43 (dev, PR #874) is left intact.
+		// Start at dev's work-journal migration (44), without the monitor additions.
 		const torn = new Database(path);
 		torn.exec(
-			"DROP INDEX IF EXISTS monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 44;",
+			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 45;",
 		);
 		torn.close();
 
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		upgraded.close();
-		const raw = new Database(path, { readonly: true });
+		const raw = new Database(path);
 		const monitorEventColumns = raw
 			.query<{ name: string }, []>("PRAGMA table_info(monitor_events)")
 			.all()
 			.map((column) => column.name);
 		const index = raw
 			.query<{ name: string }, []>(
-				"SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'monitor_events_origin_epoch_recent'",
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('monitor_events_origin_epoch_recent', 'broker_operations_pending_session_create_scope')",
 			)
 			.all();
+		// Force a replay with both columns and indexes already present.
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 45");
 		raw.close();
 		expect(monitorEventColumns).toContain("session_origin_key");
 		expect(monitorEventColumns).toContain("escalation_epoch");
-		expect(index).toHaveLength(1);
+		expect(index).toHaveLength(2);
 
-		// Reopening a fully-upgraded database re-runs neither migration: the guard
-		// columns exist, the ALTER statements are skipped, and each version row is
-		// recorded exactly once.
 		const reopened = await Store.open(path);
 		expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		reopened.close();
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (44, 45) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (45, 46) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 44 }, { version: 45 }]);
+		expect(recorded).toEqual([{ version: 45 }, { version: 46 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

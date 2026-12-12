@@ -2,7 +2,9 @@ import { readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import type { CliResult, CliRunner } from "@gajae-gateway/subsession";
 import {
+	BROKER_HEARTBEAT_TTL_MS,
 	type BrokerDiscovery,
+	BrokerHeartbeatObserver,
 	type BrokerLivenessVerdict,
 	BrokerStartupFailureTracker,
 	judgeBrokerLiveness,
@@ -18,6 +20,7 @@ import { extractRuntimeError, sanitizeDiagnostic } from "./rebind";
 export {
 	BROKER_HEARTBEAT_TTL_MS,
 	type BrokerDiscovery,
+	BrokerHeartbeatObserver,
 	type BrokerLivenessVerdict,
 	BrokerStartupFailureTracker,
 	describeBindHold,
@@ -512,6 +515,8 @@ export class GlobalGjcClient {
 	readonly #initialBackoff: number;
 	readonly #maxBackoff: number;
 	readonly #listeners = new Set<BrokerGenerationListener>();
+	/** Shared by every discovery read here, so a stepping wall clock cannot fake a wedge. */
+	readonly #heartbeat = new BrokerHeartbeatObserver();
 	readonly #children = new Set<ReturnType<SpawnFn>>();
 	readonly #childStartTimes = new Map<ReturnType<SpawnFn>, number>();
 	readonly #terminations = new Map<ReturnType<SpawnFn>, Promise<void>>();
@@ -577,6 +582,7 @@ export class GlobalGjcClient {
 				bindAgentDir(args, this.agentDir),
 				commandOptions?.timeoutMs,
 				commandOptions?.priority ?? "interactive",
+				commandOptions?.queueTimeoutMs,
 			);
 	}
 	get generation(): number {
@@ -611,7 +617,13 @@ export class GlobalGjcClient {
 	}
 	/** Judges the daemon from its own discovery file, bypassing SDK transport. */
 	judgeLiveness(): Promise<BrokerLivenessVerdict> {
-		return judgeBrokerLiveness(this.discoveryPath, this.#options.isPidAlive ?? defaultPidAlive);
+		return judgeBrokerLiveness(
+			this.discoveryPath,
+			this.#options.isPidAlive ?? defaultPidAlive,
+			Date.now(),
+			BROKER_HEARTBEAT_TTL_MS,
+			this.#heartbeat,
+		);
 	}
 
 	onGeneration(listener: BrokerGenerationListener): () => void {
@@ -790,7 +802,13 @@ export class GlobalGjcClient {
 		return await bounded(
 			this.#options.discovery
 				? this.#options.discovery()
-				: readBrokerDiscovery(this.discoveryPath, this.#options.isPidAlive ?? defaultPidAlive),
+				: readBrokerDiscovery(
+						this.discoveryPath,
+						this.#options.isPidAlive ?? defaultPidAlive,
+						Date.now(),
+						BROKER_HEARTBEAT_TTL_MS,
+						this.#heartbeat,
+					),
 			this.#timeout,
 		);
 	}
@@ -993,11 +1011,14 @@ export class GlobalGjcClient {
 		args: readonly string[],
 		requestTimeout?: number,
 		priority: "interactive" | "background" = "interactive",
+		requestedQueueTimeout?: number,
 	): Promise<CliResult> {
 		this.#assertAgentDirIdentity(true);
 		const timeout = integer(requestTimeout, COMMAND_TIMEOUT_MS, 1);
 		const operation = cliOperation(args);
-		const deadline = Date.now() + timeout;
+		// With its own queue budget a command gets all of `timeout` once it holds a slot.
+		const queueTimeout = integer(requestedQueueTimeout, timeout, 1);
+		const queueDeadline = Date.now() + queueTimeout;
 		// Interactive callers may use the whole pool; background commands at most half of it.
 		const maxBackground = Math.ceil(this.#maxPoolSize / 2);
 		const canProceed = (): boolean => {
@@ -1015,7 +1036,7 @@ export class GlobalGjcClient {
 				await new Promise<void>((resolve) => {
 					entry.resolve = resolve;
 					this.#queue.push(entry);
-					timer = setTimeout(resolve, Math.max(1, deadline - Date.now()));
+					timer = setTimeout(resolve, Math.max(1, queueDeadline - Date.now()));
 				});
 			} finally {
 				clearTimeout(timer);
@@ -1023,12 +1044,14 @@ export class GlobalGjcClient {
 				if (i >= 0) this.#queue.splice(i, 1);
 				queueWaitMs += Date.now() - queueStartMs;
 			}
+			// stop() wakes every waiter; one that requeued would wait out its queue deadline.
+			if (this.#stopped) this.#unavailable("client stopped");
 			// Local pool congestion is a per-call failure, never broker evidence:
 			// reporting it as an outage failed every other caller while the broker
 			// itself was healthy (#675).
-			if (Date.now() >= deadline)
+			if (Date.now() >= queueDeadline)
 				throw new GjcCommandQueueTimeoutError(
-					timeout,
+					queueTimeout,
 					this.#queue.length,
 					this.#inflight,
 					this.#maxPoolSize,
@@ -1041,7 +1064,7 @@ export class GlobalGjcClient {
 		this.#inflight++;
 		if (priority === "background") this.#backgroundInFlight++;
 		try {
-			const remaining = Math.max(1, deadline - Date.now());
+			const remaining = requestedQueueTimeout === undefined ? Math.max(1, queueDeadline - Date.now()) : timeout;
 			const result = await this.#executeCommand(args, remaining, priority, {
 				queueLength: this.#queue.length,
 				poolOccupancy: this.#inflight,
