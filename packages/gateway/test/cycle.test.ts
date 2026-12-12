@@ -43,6 +43,7 @@ function sources(overrides: Partial<RuntimeCycleSources> = {}): RuntimeCycleSour
 		monitorFailures: [],
 		monitorAuthoringLost: [],
 		silentOrigins: [],
+		inboxReconciliations: [],
 		memoryClosing: false,
 		instanceId: "test-instance",
 		activeLanes: 0,

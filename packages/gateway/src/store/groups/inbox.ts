@@ -1,3 +1,4 @@
+import type { OpsCycleResult } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -6,6 +7,13 @@ export const INBOUND_TURN_STATES = ["bound", "accepted", "done"] as const;
 export type InboundTurnState = (typeof INBOUND_TURN_STATES)[number];
 export const INBOUND_TURN_ROLES = ["trigger", "steer"] as const;
 export type InboundTurnRole = (typeof INBOUND_TURN_ROLES)[number];
+
+export const INBOX_RECONCILIATION_PREFIX = "inbox_reconciliation:";
+export type InboxReconciliationReceipt = OpsCycleResult["inboxReconciliations"][number];
+
+export function inboxReconciliationKey(messageId: string, epoch: number): string {
+	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify([messageId, epoch])}`;
+}
 
 /** One durable platform or lane-report message and its turn lifecycle. */
 export interface InboundMessageRow {
@@ -414,6 +422,36 @@ export class InboxGroup {
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
+	}
+
+	/** Any prompt journal entry contradicts a missing send stamp; fail closed across authorities. */
+	promptJournalPresent(opRef: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM broker_operations WHERE operation = 'turn.prompt' AND operation_ref = ? LIMIT 1")
+				.get(opRef) !== null
+		);
+	}
+
+	/** Bounded, durable worklist. Age triggers inspection, never permission to replay. */
+	reconciliationCandidates(cutoff: string): InboundMessageRow[] {
+		return this.#db
+			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
+			WHERE state = 'pending' AND turn_state IN ('bound', 'accepted')
+			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
+			AND ${REPLAYABLE_INBOUND}
+			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch))
+			ORDER BY received_at, message_id LIMIT 100`)
+			.all(cutoff, INBOX_RECONCILIATION_PREFIX) as InboundMessageRow[];
+	}
+
+	/** Private operator evidence; terminal receipts survive inbox retention. */
+	reconciliationReceipts(): InboxReconciliationReceipt[] {
+		return (
+			this.#db
+				.prepare("SELECT value FROM meta WHERE key >= ? AND key < ? ORDER BY key")
+				.all(INBOX_RECONCILIATION_PREFIX, "inbox_reconciliation;") as Array<{ value: string }>
+		).map((row) => JSON.parse(row.value) as InboxReconciliationReceipt);
 	}
 
 	hasPendingAgentRunNotice(originKey: string): boolean {

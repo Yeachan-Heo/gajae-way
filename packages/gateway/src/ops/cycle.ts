@@ -158,6 +158,7 @@ export interface RuntimeCycleSources {
 	readonly monitorAuthoringLost: ReturnType<MonitorsGroup["authoringLossStreaks"]>;
 	/** Origins whose user messages went unanswered past ORIGIN_SILENT_MS (#688). */
 	readonly silentOrigins: readonly SilentOriginView[];
+	readonly inboxReconciliations: OpsCycleResult["inboxReconciliations"];
 	readonly memoryClosing: boolean;
 	readonly instanceId: string;
 	/** Bound `work.run` lanes and the configured admission cap. */
@@ -287,6 +288,7 @@ export class RuntimeCycleProjector {
 				new Date(nowMs - MONITOR_AUTHORING_LOSS_WINDOW_MS).toISOString(),
 			),
 			silentOrigins: findSilentOrigins(this.#database, nowMs),
+			inboxReconciliations: this.#database.inbox.reconciliationReceipts(),
 			inboundPendingByOrigin: pendingByOrigin,
 			oldestStarvedPendingMs,
 			contextByOrigin,
@@ -501,6 +503,7 @@ export function projectRuntimeCycle(
 		monitorFailures: sources.monitorFailures,
 		monitorAuthoringLost: sources.monitorAuthoringLost,
 		silentOrigins: sources.silentOrigins,
+		inboxReconciliations: sources.inboxReconciliations,
 		deliveries: {
 			pending: sources.deliveryCounts.get("pending") ?? 0,
 			inflight: sources.deliveryCounts.get("inflight") ?? 0,
