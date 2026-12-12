@@ -223,6 +223,9 @@ test("overlapping pending batches A+B then B+C admit only C in the second delive
 
 test("change-only policy survives closing the server and reopening its store", async () => {
 	const ctx = await setupTestGateway();
+	const registry = new MonitorRegistry(ctx.db);
+	expect(registry.get(ctx.monitor.monitorId)?.changeOnlyPolicy).toBe(true);
+	expect(registry.update({ monitorId: ctx.monitor.monitorId, name: "renamed-watch" })?.changeOnlyPolicy).toBe(true);
 	await ctx.submit(fact("42"));
 	await ctx.confirm(ctx.deliveries()[0]!.delivery_id);
 	socket?.end();
@@ -232,9 +235,33 @@ test("change-only policy survives closing the server and reopening its store", a
 	database = undefined;
 	database = await Store.open(ctx.config.dbPath);
 	expect(new MonitorRegistry(database).get(ctx.monitor.monitorId)).toMatchObject({
+		name: "renamed-watch",
 		changeOnlyPolicy: true,
 		channelTarget: { origin: target },
 	});
+});
+
+test("change-only policy defaults off and persists explicit updates across restarts", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-change-only-policy-"));
+	const dbPath = join(directory, "gateway.db");
+	database = await Store.open(dbPath);
+	let registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "policy-watch",
+		trigger: { kind: "webhook", route: "" },
+		eventTypes: ["status.changed"],
+	});
+	expect(monitor.changeOnlyPolicy).toBe(false);
+	expect(registry.get(monitor.monitorId)?.changeOnlyPolicy).toBe(false);
+	for (const policy of [true, false]) {
+		expect(registry.update({ monitorId: monitor.monitorId, changeOnlyPolicy: policy })?.changeOnlyPolicy).toBe(policy);
+		database.close();
+		database = await Store.open(dbPath);
+		registry = new MonitorRegistry(database);
+		expect(registry.get(monitor.monitorId)?.changeOnlyPolicy).toBe(policy);
+		expect(registry.list().find((record) => record.monitorId === monitor.monitorId)?.changeOnlyPolicy).toBe(policy);
+		expect(database.monitors.row(monitor.monitorId)?.change_only_policy).toBe(policy ? 1 : 0);
+	}
 });
 
 test("invalid authored fact key is rejected without admitting a delivery", async () => {
