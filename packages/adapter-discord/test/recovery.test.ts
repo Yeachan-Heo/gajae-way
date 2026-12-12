@@ -1548,15 +1548,13 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 	const logs: string[] = [];
 	const original = console.error;
 	console.error = (line: unknown) => void logs.push(String(line));
-	const originalLog = console.log;
-	const reconnects: string[] = [];
-	console.log = (line: unknown) => void reconnects.push(String(line));
 	try {
 		const gateway = wiredGateway(
 			fakeChannel([]),
 			{
 				request: async (verb: string) => {
 					if (verb === "engagement.reaction") throw new Error("unhealthy_failed_closed");
+					if (verb === "session.modelChoices") return { choices: ["still-connected"] };
 					return {};
 				},
 			},
@@ -1573,14 +1571,11 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 		const failed = () => logs.some((line) => line.includes("engagement.reaction failed: unhealthy_failed_closed"));
 		for (let attempt = 0; attempt < 200 && !failed(); attempt++) await settle(5);
 		expect(failed()).toBe(true);
-		// Only THIS adapter's reconnects count. console.log is process-global and
-		// the Slack adapter's unref'd 30 s monitor timer, left by an earlier test
-		// file in the same run, can fire into this window (CI, linux-x64:
-		// "Slack adapter gateway reconnecting in 36661ms.").
-		expect(reconnects.filter((line) => /^Discord .*reconnecting/.test(line))).toEqual([]);
+		// Scheduling a reconnect immediately drops this client. Probe it directly:
+		// other Discord gateways can log reconnects during the same tick.
+		expect(await gateway.modelChoices("user-1")).toEqual(["still-connected"]);
 	} finally {
 		console.error = original;
-		console.log = originalLog;
 	}
 });
 

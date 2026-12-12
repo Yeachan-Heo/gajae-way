@@ -218,6 +218,8 @@ coverage splits the remainder. A successful unrelated poll, elapsed time and
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.
+Recorded socket evidence applies to current and later gaps across event types
+on that monitor, but only within the verified interval.
 Overlap skips and unmet contracts leave gaps, not successful evidence.
 An unresolved `failed_no_retry`, `skipped` or `contract_unmet` gap queues one metadata-only intervention to the
 monitor's configured `reportTo`, atomically with its durable escalation claim.

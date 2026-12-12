@@ -268,7 +268,7 @@ export class MonitorsGroup {
 			escalated: false,
 			claims: [],
 		};
-		for (const claim of state.claims) if (claim.actor === "monitor") subtractClaim(gap, claim);
+		for (const claim of state.claims) subtractClaim(gap, claim);
 		state.gaps.push(gap);
 		return true;
 	}

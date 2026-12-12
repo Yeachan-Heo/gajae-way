@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, Socket } from "node:net";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,8 +9,15 @@ import { encodeFrame, PROFILE_VERSION } from "@gajae-gateway/protocol";
 
 import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
+function handleGatewaySocketError(socket: Socket, error: NodeJS.ErrnoException): void {
+	// The child can exit after sending its hello but before reading our reply.
+	if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
+	socket.destroy();
+}
+
 async function startGateway(path: string): Promise<Server> {
 	const server = createServer((socket) => {
+		socket.on("error", (error) => handleGatewaySocketError(socket, error));
 		let negotiated = false;
 		socket.on("data", () => {
 			if (negotiated) return;
@@ -34,6 +41,27 @@ async function startGateway(path: string): Promise<Server> {
 async function closeGateway(server: Server): Promise<void> {
 	await new Promise<void>((resolve) => server.close(() => resolve()));
 }
+
+describe("gateway fixture peer disconnects", () => {
+	for (const code of ["EPIPE", "ECONNRESET"]) {
+		test(`${code} during the negotiated reply closes the fixture socket`, () => {
+			const socket = new Socket();
+			handleGatewaySocketError(socket, Object.assign(new Error("peer disconnected"), { code }));
+			expect(socket.destroyed).toBe(true);
+		});
+	}
+
+	test("unrelated socket errors are not swallowed", () => {
+		const socket = new Socket();
+		const error = Object.assign(new Error("unexpected fixture failure"), { code: "EIO" });
+		try {
+			expect(() => handleGatewaySocketError(socket, error)).toThrow(error);
+			expect(socket.destroyed).toBe(false);
+		} finally {
+			socket.destroy();
+		}
+	});
+});
 
 describe("argv is resolved before any connection work", () => {
 	test("no arguments still runs the adapter", () => {
@@ -105,6 +133,7 @@ describe("startup failures terminate even with live recovery timers", () => {
 		const gatewaySocket = join(home, "gateway.sock");
 		let gateway: Server | undefined;
 		let killChild: (() => void) | undefined;
+		let childExited: Promise<number> | undefined;
 		try {
 			gateway = await startGateway(gatewaySocket);
 			await Bun.write(join(home, "token"), "fixture-not-a-real-token");
@@ -129,6 +158,7 @@ Client.prototype.login = async function () {
 				env: { PATH: process.env.PATH, HOME: home, GAJAEWAY_HOME: home },
 			});
 			killChild = () => child.kill();
+			childExited = child.exited;
 			const stderr = new Response(child.stderr).text();
 			const stdout = new Response(child.stdout).text();
 			let timedOut = false;
@@ -159,6 +189,7 @@ Client.prototype.login = async function () {
 			return { code, stderr: errorText, timedOut };
 		} finally {
 			killChild?.();
+			await childExited;
 			if (gateway) await closeGateway(gateway);
 			await rm(home, { recursive: true, force: true });
 		}

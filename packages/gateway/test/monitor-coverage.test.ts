@@ -121,6 +121,29 @@ test("history sweep preserves partial evidence and one-shot escalation for exhau
 	expect(claim()).toBe(false);
 });
 
+test("socket evidence covers pending events that later fail without duplicate escalation", async () => {
+	const f = await pendingFixture();
+	f.event("original", 1, 2, "failed_no_retry");
+	const resolve = () =>
+		f.store.transaction((tx) =>
+			f.store.monitors.resolveCoverage(tx, f.id, {
+				claimId: "manual",
+				from: at(1),
+				to: at(2),
+				evidence: "verified",
+			}),
+		);
+	resolve();
+	f.store.transaction((tx) => f.store.monitors.eventUpdate(tx, "1", "failed_no_retry"));
+	resolve();
+	expect(f.gaps()).toHaveLength(2);
+	for (const gap of f.gaps()) {
+		expect(gap.remaining).toEqual([]);
+		expect(gap.claims.map((claim) => claim.claimId)).toEqual(["socket:manual"]);
+	}
+	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, f.id, "1"))).toBe(false);
+});
+
 test("prior successful evidence covers matching later failures", async () => {
 	const f = await fixture();
 	f.event("first", 2, 4, "authored_no_delivery");
