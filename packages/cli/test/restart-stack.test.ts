@@ -1913,6 +1913,128 @@ test("manual restart does not roll back the pin when broker verification fails a
 	}
 });
 
+test("broker restart restores and verifies the broker when drain fails after a successful stop", async () => {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+
+	// Set up gjc symlinks and versions (unchanged pin)
+	const gjcPrefix = join(home, "gjc");
+	await mkdir(gjcPrefix);
+	const version = "0.19.0";
+
+	const versionDir = join(gjcPrefix, version, "bin");
+	await mkdir(versionDir, { recursive: true });
+	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+
+	const currentLink = join(gjcPrefix, "current");
+	await symlink(version, currentLink, "dir");
+
+	// Create the binary and provision manifest
+	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
+	await mkdir(join(home, "broker", "provision"), { recursive: true });
+	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
+
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	const commands: string[][] = [];
+	let brokerStopped = false;
+	let brokerRunning = true;
+	let assertActiveCallsSinceStop = 0;
+	let clock = Date.now();
+
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-drain-after-stop",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			// Mock service runner: track stop command and provision never reaches runner
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					brokerStopped = true;
+					brokerRunning = false;
+					assertActiveCallsSinceStop = 0;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					brokerRunning = true;
+					return 0;
+				}
+				return 0;
+			},
+			// Mock probe: broker starts alive, drain assertion changes response
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") {
+					return brokerRunning ? { pid: process.pid } : undefined;
+				}
+				return undefined;
+			},
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			now: () => clock,
+			sleep: async (ms: number) => {
+				clock += ms;
+			},
+			binaryModifiedAt: async () => clock - 10_000, // Binary modified 10 seconds before restart
+			verifyTimeoutMs: 5_000,
+			pollMs: 1_000,
+			// Mock drain that succeeds initially, but fails on assertion after stop
+			prepareRestartDrain: async () => {
+				const drainController = new AbortController();
+				const obj = {
+					superseded: drainController.signal,
+					assertActive: async () => {
+						if (brokerStopped) {
+							assertActiveCallsSinceStop++;
+							// Fail on the first assertion after stop (provision command)
+							if (assertActiveCallsSinceStop === 1) {
+								throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
+							}
+						}
+					},
+					cancel: async () => {},
+					close: async () => {},
+				};
+				return obj;
+			},
+		});
+
+		// Verify that broker stop succeeded
+		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
+		expect(stopCommand).toBeDefined();
+
+		// Verify that provision never ran (drain failed before provision)
+		const provisionCommand = commands.find((cmd) => cmd.includes("provision"));
+		expect(provisionCommand).toBeUndefined();
+
+		// Verify receipt shows failure with original drain error
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(receipt.state).toBe("failed");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("persona turn delivery was not confirmed");
+
+		// Verify broker is restored and verification passes:
+		// - Broker should be restored (restarted with bootstrap)
+		// - The receipt detail should record the original failure AND the recovery result
+		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
+		expect(bootstrapCommand).toBeDefined();
+		expect(brokerRunning).toBe(true);
+		// The detail should record both the original failure and the recovery success
+		expect(brokerStep?.detail).toContain("persona turn delivery was not confirmed");
+		expect(brokerStep?.detail).toContain("recovered");
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
 test("supervisorArgv escapes the gateway cgroup on systemd without bootout", () => {
 	const worker = ["/opt/bin/gajaeway", "ops", "restart-stack", "--run", "r1"];
 	expect(supervisorArgv("darwin", worker, "/h", "r1")).toEqual(worker);

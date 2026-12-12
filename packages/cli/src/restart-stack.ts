@@ -778,6 +778,8 @@ async function runRestartStackWithLease(
 	let previousPinVersion: string | undefined;
 	/** True once the broker step's start command for the new broker has succeeded. */
 	let brokerStepStartedNewBroker = false;
+	/** True once the broker stop command for an update has succeeded. */
+	let brokerStopSucceeded = false;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -881,6 +883,7 @@ async function runRestartStackWithLease(
 				const stopStatus = await runServiceCommand(stopCommand);
 				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
 					throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
+				brokerStopSucceeded = true;
 
 				const provisionCommand = [
 					join(binDir, "gajaeway-gateway"),
@@ -971,6 +974,63 @@ async function runRestartStackWithLease(
 		}
 		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
 			receipt.state = step.result === "stale" ? "stale" : "failed";
+
+			// Restore the broker if it was successfully stopped but a drain failure occurred
+			// (e.g., drain assertion during provision). Only restore if the new broker
+			// hasn't been started yet (#929). Only attempt recovery for drain-related failures,
+			// not for other command failures (e.g., broker_agent_unrecoverable).
+			const isDrainRelatedFailure =
+				step.detail !== undefined &&
+				(step.detail.includes("persona turn delivery was not confirmed") ||
+					step.detail.includes("drain") ||
+					step.detail.includes("gateway restart drain"));
+			if (
+				step.label === "dev.gajaeway.broker" &&
+				brokerStopSucceeded &&
+				!brokerStepStartedNewBroker &&
+				receipt.trigger === "update" &&
+				isDrainRelatedFailure
+			) {
+				const originalFailure = step.detail;
+				try {
+					// Attempt to restore the broker with the old pin.
+					// Call runner directly (not runServiceCommand) to bypass drain checks,
+					// as the drain may still be in a failed state (#929).
+					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
+					const restoreStatus = await runner(restoreCommand);
+					if (restoreStatus !== 0) {
+						if (step.detail !== undefined) {
+							step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
+						}
+					} else {
+						// Restore command succeeded, verify the broker came back
+						const restoreIssuedAt = now();
+						const verifyResult = { result: "pending" as RestartStepResult, detail: undefined as string | undefined };
+						try {
+							await verifyStep(step, restoreIssuedAt);
+							verifyResult.result = step.result;
+							verifyResult.detail = step.detail;
+						} catch {
+							// verifyStep shouldn't throw, but capture state if it does
+						}
+						if (verifyResult.result === "ok") {
+							// Broker successfully restored and verified; mark it as recovered in detail
+							step.result = "failed"; // Keep result as failed since the step failed initially
+							step.detail = `${originalFailure}; broker recovered and verified`;
+						} else {
+							// Restore succeeded but verification failed
+							step.result = "failed";
+							step.detail = `${originalFailure}; broker restore verification failed: ${verifyResult.detail ?? "unknown reason"}`;
+						}
+					}
+				} catch (restoreError) {
+					step.result = "failed";
+					if (step.detail !== undefined) {
+						step.detail = `${originalFailure}; broker restore error: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+					}
+				}
+			}
+
 			// Restore the pin only when the broker step failed before it started the
 			// new broker (stop, provision, or start command failure); once the
 			// start command succeeded the new broker runs on the flipped pin, so a
