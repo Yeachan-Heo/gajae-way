@@ -1,0 +1,294 @@
+import { Database } from "bun:sqlite";
+import { afterEach, expect, test } from "bun:test";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { GatewayConfig } from "../src/config";
+import { TERMINAL_TEXT_PENDING } from "../src/orchestrator/persona-session";
+import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
+import { deterministicBindHoldDeliveryId, type GatewayServer, startUnixServer } from "../src/server/server";
+import { Store } from "../src/store";
+import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
+
+const MINUTE = 60_000;
+let home = "";
+let server: GatewayServer | undefined;
+
+afterEach(async () => {
+	await server?.stop("test cleanup");
+	server = undefined;
+	if (home) await rm(home, { recursive: true, force: true });
+	home = "";
+}, 30_000);
+
+/** The op finished, but its original output stays unreadable while it is pending. */
+class PendingOutputPort extends ScriptedSessionPort {
+	readonly pending = new Set<string>();
+
+	override async fetchWorkerOutput(input: Parameters<ScriptedSessionPort["fetchWorkerOutput"]>[0]) {
+		if (this.pending.has(input.opRef)) return { status: "absent", code: "output_pending" } as const;
+		return await super.fetchWorkerOutput(input);
+	}
+}
+
+async function until(check: () => boolean, message: string, timeoutMs = 15_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!check() && Date.now() < deadline) await Bun.sleep(10);
+	expect(check(), message).toBe(true);
+}
+
+test.each([
+	false,
+	true,
+])("a Slack late answer reaches its thread once across restarts (legacy notice: %s)", async (legacyNotice) => {
+	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-terminal-")));
+	const workspace = join(home, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const originKey = "slack/channel/C1";
+	const triggerId = "C1:1796642202.765719";
+	const opRef = "gw-p-late-terminal";
+	const port = new PendingOutputPort({ onBind: (input) => `session-${input.epoch}` });
+	let offsetMs = 0;
+	const personaNow = () => Date.now() + offsetMs;
+
+	let db = await Store.open(config.dbPath);
+	const bound = await port.bind({ originKey, epoch: 0, repo: workspace });
+	expect(db.transaction((tx) => db.bindings.bindAtEpoch(tx, originKey, bound.sessionId, 0))).toBe(true);
+	const sentAt = new Date(Date.now() - MINUTE).toISOString();
+	db.transaction((tx) => {
+		db.inbox.contextRecord(tx, {
+			messageId: triggerId,
+			originKey,
+			authorId: "U1",
+			body: "question",
+			receivedAt: sentAt,
+		});
+		db.inbox.enqueue(tx, {
+			messageId: triggerId,
+			originKey,
+			originRefJson: JSON.stringify(origin),
+			body: "question",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U1" }),
+			receivedAt: sentAt,
+		});
+		db.inbox.bindTurn(tx, {
+			messageId: triggerId,
+			originKey,
+			epoch: 0,
+			opRef,
+			sessionId: bound.sessionId,
+			dispatchedAt: sentAt,
+		});
+		db.inbox.markSendAttempted(tx, opRef, [triggerId], sentAt);
+		db.inbox.turnAccept(tx, opRef);
+	});
+	port.seedAcceptedSend({ sessionId: bound.sessionId, repo: workspace, text: "question", opRef });
+	port.complete(opRef, "LATE-ANSWER");
+	port.pending.add(opRef);
+	const legacyId = deterministicTerminalDeliveryId(originKey, triggerId, 0);
+	if (legacyNotice) {
+		db.transaction((tx) => {
+			db.inbox.claimTerminal(tx, opRef, 0, legacyId);
+			db.outbox.enqueue(tx, {
+				deliveryId: legacyId,
+				turnId: "legacy-turn",
+				originKey,
+				payloadJson: JSON.stringify({
+					text: "[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.",
+					replyToMessageId: triggerId,
+				}),
+			});
+		});
+	}
+
+	const start = async (database: Store) => {
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: port,
+			workspace,
+			personaNow,
+			onStop: () => database.close(),
+		});
+	};
+	const restart = async () => {
+		await server?.stop("restart");
+		server = undefined;
+		db = await Store.open(config.dbPath);
+		await start(db);
+	};
+	const rows = () =>
+		db.outbox
+			.list({})
+			.filter((row) => row.originKey === originKey)
+			.map((row) => ({ deliveryId: row.deliveryId, payload: JSON.parse(row.payloadJson) }));
+	const lateKey = `terminal-text-late:${originKey}#${opRef}`;
+
+	// Recovery finds the op terminal with its output pending and holds it inside the window.
+	await start(db);
+	await until(() => db.core.metaGet(`terminal_text_miss:${opRef}`) !== undefined, "first miss was not recorded");
+	expect(db.inbox.turnRow(opRef)?.turn_state).toBe("accepted");
+	// Past the window: the trigger settles with the pending notice in its thread, no answer yet.
+	offsetMs = 2 * MINUTE;
+	await until(() => db.inbox.turnRow(opRef)?.turn_state === "done", "turn did not settle after the window");
+	const pendingNoticeId = deterministicBindHoldDeliveryId(originKey, triggerId, TERMINAL_TEXT_PENDING);
+	expect(rows().filter((row) => !legacyNotice || row.deliveryId !== legacyId)).toEqual([
+		{
+			deliveryId: pendingNoticeId,
+			payload: expect.objectContaining({
+				text: expect.stringContaining("will post it here once it arrives"),
+				replyToMessageId: triggerId,
+			}),
+		},
+	]);
+	expect(db.core.metaGet(lateKey)).toBeDefined();
+
+	// The answer is saved while the gateway is down; the restarted gateway's sweep posts it.
+	port.pending.delete(opRef);
+	offsetMs += 2 * MINUTE;
+	await restart();
+	const answerId = deterministicTerminalDeliveryId(originKey, triggerId, legacyNotice ? 1 : 0);
+	await until(() => rows().some((row) => row.deliveryId === answerId), "late answer was not posted");
+	await until(() => db.core.metaGet(lateKey) === undefined, "late watch was not cleared");
+	expect(rows().find((row) => row.deliveryId === answerId)?.payload).toMatchObject({
+		text: "LATE-ANSWER",
+		replyToMessageId: triggerId,
+	});
+
+	// A crash between the post and clearing the watch replays the probe after the next restart.
+	db.core.metaSet(
+		lateKey,
+		JSON.stringify({ since: personaNow() - 4 * MINUTE, probes: 1, nextProbeAt: 0, noticed: true }),
+	);
+	await restart();
+	await until(() => db.core.metaGet(lateKey) === undefined, "replayed late watch was not cleared");
+	const delivered = rows();
+	expect(delivered.filter((row) => row.payload.text === "LATE-ANSWER")).toHaveLength(1);
+	expect(delivered.filter((row) => row.deliveryId === pendingNoticeId)).toHaveLength(1);
+	expect(delivered).toHaveLength(legacyNotice ? 3 : 2);
+	expect(port.sendAttempts.filter((send) => send.opRef === opRef)).toHaveLength(1);
+}, 60_000);
+
+test("the documented rollback gate detects late watches even after their triggers settle", async () => {
+	const runbook = await Bun.file(new URL("../../../docs/runbooks/gajaeway-v1.md", import.meta.url)).text();
+	const sql = runbook.match(/```sql\n(-- rollback quiescence\n[\s\S]*?)```/)?.[1];
+	expect(sql).toBeDefined();
+	if (!sql) throw new Error("rollback quiescence query is missing");
+	const db = new Database(":memory:");
+	try {
+		db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+		db.exec("CREATE TABLE inbound_messages (turn_role TEXT, turn_state TEXT)");
+		db.exec("INSERT INTO inbound_messages VALUES ('trigger', 'done')");
+		db.query("INSERT INTO meta VALUES (?, ?)").run("terminal-text-late:slack/channel/C1#op", "{}");
+		expect(db.query(sql).get()).toEqual({ open_turns: 0, late_result_watches: 1 });
+		db.exec("DELETE FROM meta");
+		expect(db.query(sql).get()).toEqual({ open_turns: 0, late_result_watches: 0 });
+		db.exec("INSERT INTO inbound_messages VALUES ('trigger', 'accepted')");
+		expect(db.query(sql).get()).toEqual({ open_turns: 1, late_result_watches: 0 });
+	} finally {
+		db.close();
+	}
+});
+
+test("loopback pending text completes the original request instead of leaving its waiter stranded", async () => {
+	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-loopback-")));
+	const workspace = join(home, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const db = await Store.open(config.dbPath);
+	let opRef = "";
+	const port = new PendingOutputPort({
+		onSend: (input, fake) => {
+			opRef = input.opRef;
+			port.pending.add(opRef);
+			fake.complete(opRef, "");
+		},
+	});
+	attachTestBrokerOwnership(db, port, join(home, "agent"));
+	let offsetMs = 0;
+	server = await startUnixServer({
+		config,
+		database: db,
+		sessionPort: port,
+		workspace,
+		personaNow: () => Date.now() + offsetMs,
+		onStop: () => db.close(),
+	});
+	const frames: Array<{
+		type: string;
+		id?: string;
+		event?: string;
+		result?: { turnId?: string };
+		payload?: { turnId?: string; final?: boolean; text?: string };
+	}> = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: config.socketPath,
+		socket: {
+			data(_socket, data) {
+				buffered += data.toString();
+				let end = buffered.indexOf("\n");
+				while (end >= 0) {
+					frames.push(JSON.parse(buffered.slice(0, end)));
+					buffered = buffered.slice(end + 1);
+					end = buffered.indexOf("\n");
+				}
+			},
+		},
+	});
+	try {
+		socket.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+		await until(() => frames.some((frame) => frame.type === "negotiated"), "client did not negotiate");
+		socket.write(
+			`${JSON.stringify({
+				v: "0.1",
+				type: "request",
+				id: "question",
+				verb: "chat.send",
+				params: {
+					origin: { platform: "loopback", kind: "loopback", conversationId: "loopback" },
+					text: "question",
+				},
+			})}\n`,
+		);
+		await until(() => db.core.metaGet(`terminal_text_miss:${opRef}`) !== undefined, "first miss was not recorded");
+		const turnId = frames.find((frame) => frame.type === "response" && frame.id === "question")?.result?.turnId;
+		expect(turnId).toBeString();
+		offsetMs = 2 * MINUTE;
+		await until(() => db.inbox.turnRow(opRef)?.turn_state === "done", "pending turn did not settle");
+		await until(
+			() =>
+				frames.some(
+					(frame) => frame.event === "chat.message" && frame.payload?.turnId === turnId && frame.payload?.final,
+				),
+			"original loopback request was not completed",
+		);
+		const completions = frames.filter(
+			(frame) => frame.event === "chat.message" && frame.payload?.turnId === turnId && frame.payload?.final,
+		);
+		expect(completions).toHaveLength(1);
+		expect(completions[0]).toMatchObject({ id: "question", payload: { text: expect.stringContaining("still") } });
+	} finally {
+		socket.end();
+	}
+}, 60_000);
