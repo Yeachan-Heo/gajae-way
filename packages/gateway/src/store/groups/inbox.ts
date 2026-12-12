@@ -878,12 +878,12 @@ export class InboxGroup {
 				WHERE source = 'platform' AND state = 'pending' AND received_at <= ?
 					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
 					AND ${REPLAYABLE_INBOUND}
-					AND (turn_state IN ('bound', 'accepted') OR NOT EXISTS (
+					AND NOT EXISTS (
 						SELECT 1 FROM deliveries d
 						WHERE d.origin_key = inbound_messages.origin_key AND d.state = 'confirmed'
 							AND d.created_at >= inbound_messages.received_at
 							AND d.delivery_id NOT LIKE 'gw-h-%' AND d.delivery_id NOT LIKE 'gw-s-%'
-				))
+				)
 				ORDER BY origin_key, received_at, rowid`,
 			)
 			.all(cutoff) as Array<{
