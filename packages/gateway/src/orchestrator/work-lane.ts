@@ -15,6 +15,11 @@ import {
 	validateOriginRef,
 	type WorkDirective,
 	type WorkDirectiveResult,
+	type WorkQueueAddParams,
+	type WorkQueueAddResult,
+	type WorkQueueLimitResult,
+	type WorkQueueListResult,
+	type WorkQueueRemoveResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -338,6 +343,9 @@ export class WorkLaneManager {
 	readonly #detachedOwners = new WeakSet<object>();
 	#generationRecovery?: Promise<void>;
 	#recovery?: Promise<void>;
+	#queueDrain?: Promise<void>;
+	#queueRecovered = false;
+	readonly #queueStarting = new Set<string>();
 	#stopped = false;
 	#stopPromise?: Promise<void>;
 	constructor(options: WorkLaneManagerOptions) {
@@ -347,6 +355,7 @@ export class WorkLaneManager {
 		this.#db = options.database;
 		this.#port = options.port;
 		options.lanes.setRecoveryGate(() => this.recover());
+		options.lanes.setCapacityReleased(() => this.#scheduleQueue());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
 		);
@@ -429,6 +438,14 @@ export class WorkLaneManager {
 		return this.#db.transaction((tx) => {
 			const current = this.#db.work.workAttemptGet(opRef);
 			const updated = this.#db.work.workAttemptUpdate(tx, opRef, expectedVersion, patch);
+			if (
+				current &&
+				updated &&
+				!hasAcceptanceEvidence(current) &&
+				hasAcceptanceEvidence(updated) &&
+				opRef.startsWith("gw-work-queue-")
+			)
+				this.#scheduleQueue(this.#rootForLane(updated.sessionKey.slice("work/task/".length))?.originKey);
 			if (
 				current &&
 				updated &&
@@ -908,6 +925,187 @@ export class WorkLaneManager {
 		}
 		return { text, hash };
 	}
+	queueOriginKey(params: unknown): string {
+		if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
+		const callerSessionId = (params as { callerSessionId?: string } | undefined)?.callerSessionId;
+		if (callerSessionId !== undefined && (typeof callerSessionId !== "string" || !callerSessionId))
+			invalid("callerSessionId");
+		const parent = this.#resolveCaller(
+			{ name: "queue", text: "queue", callerSessionId, resume: false, successorOf: undefined },
+			"start",
+		);
+		const key =
+			parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+		if (!key) throw new ProtocolError("invalid_params", "work queue requires a conversation origin");
+		return key;
+	}
+	async queueAdd(params: unknown): Promise<WorkQueueAddResult> {
+		this.#live();
+		try {
+			const p = params as WorkQueueAddParams;
+			const { notifyOriginKey, ...fields } = p;
+			const input = parseInput(fields);
+			if (!input.text.trim()) invalid("text");
+			const key = this.queueOriginKey(params);
+			this.#queueNotificationOrigin(notifyOriginKey ?? key);
+			const id = randomUUID();
+			const result = this.#db.transaction((tx): WorkQueueAddResult => {
+				if (
+					this.#db.workQueue.listQueuedOrigins().some((origin) => this.#db.workQueue.getByName(tx, origin, input.name))
+				)
+					return { queued: false, reason: "a lane with this name is already queued" };
+				if (
+					this.#latestRuntime(input.name)?.settledAt === null ||
+					(this.#admissions.get(input.name)?.failedAt === undefined && this.#admissions.has(input.name))
+				)
+					return { queued: false, reason: "a lane with this name is already running" };
+				this.#db.workQueue.add(tx, {
+					id,
+					originKey: key,
+					name: input.name,
+					text: input.text,
+					cwd: input.cwd,
+					repo: input.repo,
+					base: input.base,
+					model: input.model === undefined ? undefined : JSON.stringify(input.model),
+					notify: notifyOriginKey,
+					state: "queued",
+					createdAt: this.#at(),
+				});
+				return { queued: true, id };
+			});
+			if (result.queued) await this.#autoAdvanceQueue(key);
+			return result;
+		} catch (error) {
+			return { queued: false, reason: error instanceof Error ? error.message : String(error) };
+		}
+	}
+	async queueList(key: string): Promise<WorkQueueListResult> {
+		return {
+			entries: this.#db
+				.transaction((tx) => this.#db.workQueue.list(tx, key))
+				.map((row) => ({
+					id: row.id,
+					name: row.name,
+					state: row.state,
+					createdAt: row.created_at,
+					...(row.lane_attempt_name ? { laneAttemptName: row.lane_attempt_name } : {}),
+					...(row.last_error ? { lastError: row.last_error } : {}),
+				})),
+		};
+	}
+	async queueRemove(key: string, name: string): Promise<WorkQueueRemoveResult> {
+		this.#live();
+		if (this.#queueStarting.has(name)) return { removed: false, reason: "queue entry is being admitted" };
+		return this.#db.transaction((tx) => this.#db.workQueue.removeByName(tx, key, name))
+			? { removed: true }
+			: { removed: false, reason: "queued entry not found" };
+	}
+	async queueSetLimit(key: string, limit?: number): Promise<WorkQueueLimitResult> {
+		this.#live();
+		if (limit === undefined)
+			return { current: this.#db.transaction((tx) => this.#db.workQueue.getLimit(tx, key)) ?? 1 };
+		if (!Number.isSafeInteger(limit) || limit < 1)
+			return { set: false, reason: "limit must be a positive safe integer" };
+		this.#db.transaction((tx) => this.#db.workQueue.setLimit(tx, key, limit));
+		await this.#autoAdvanceQueue(key);
+		return { set: true, limit };
+	}
+	#queueNotificationOrigin(key: string): OriginRef {
+		const target = validateOriginRef((this.#db.bindings.getOriginByKey(key) ?? parseOriginKey(key)) as OriginRef);
+		if (target.platform === "monitor" || target.platform === "work")
+			throw new ProtocolError("invalid_params", "queue notifications require a chat or loopback origin");
+		return target;
+	}
+	#scheduleQueue(origin?: string): void {
+		if (this.#stopped) return;
+		queueMicrotask(() => {
+			void this.#autoAdvanceQueue(origin).catch((error) => console.error("work_queue_advance_failed", error));
+		});
+	}
+	async #autoAdvanceQueue(origin?: string): Promise<void> {
+		if (this.#stopped) return;
+		if (this.#queueDrain) {
+			await this.#queueDrain;
+			return this.#autoAdvanceQueue(origin);
+		}
+		const drain = Promise.resolve().then(async () => {
+			const origins = origin === undefined ? this.#db.workQueue.listQueuedOrigins() : [origin];
+			for (const key of origins) {
+				for (const entry of this.#db.workQueue.getQueued(key)) {
+					if (this.#stopped) return;
+					if (!this.#db.transaction((tx) => this.#db.workQueue.getByName(tx, key, entry.name))) continue;
+					const queuedOpRef = `gw-work-queue-${entry.id}`;
+					const prepared = this.#db.work.workAttemptGet(queuedOpRef);
+					const limit = this.#db.transaction((tx) => this.#db.workQueue.getLimit(tx, key)) ?? 1;
+					const live = this.#options.lanes
+						.activeLanes()
+						.filter((lane) => lane.attemptOpen && this.#rootForLane(lane.name)?.originKey === key).length;
+					if (!prepared && live >= limit) break;
+					this.#queueStarting.add(entry.name);
+					try {
+						const target = entry.notify_origin_key ?? key;
+						const notificationOrigin = this.#queueNotificationOrigin(target);
+						if (prepared && !hasAcceptanceEvidence(prepared))
+							throw new Error(prepared.terminal?.reasonCode ?? "send_acceptance_uncertain");
+						if (!prepared) this.#options.lanes.assertAdmission(entry.name);
+						const parentOrigin = validateOriginRef(
+							(this.#db.bindings.getOriginByKey(key) ?? parseOriginKey(key)) as OriginRef,
+						);
+						const input = parseInput({
+							name: entry.name,
+							text: entry.text,
+							...(entry.cwd ? { cwd: entry.cwd } : {}),
+							...(entry.repo ? { repo: entry.repo } : {}),
+							...(entry.base_ref ? { base: entry.base_ref } : {}),
+							...(entry.model ? { model: JSON.parse(entry.model) } : {}),
+							resume: false,
+							successorOf: undefined,
+							callerSessionId: undefined,
+						});
+						if (!prepared) {
+							const result = await this.#start(
+								input,
+								"start",
+								undefined,
+								{ kind: "persona", originKey: key, origin: parentOrigin },
+								queuedOpRef,
+							);
+							if (!result.started) throw new Error(result.reason ?? "lane admission refused");
+						}
+						const accepted = this.#db.work.workAttemptGet(queuedOpRef);
+						if (!accepted || !hasAcceptanceEvidence(accepted)) throw new Error("send_acceptance_uncertain");
+						this.#db.transaction((tx) => {
+							this.#db.workQueue.updateState(tx, entry.id, "started", queuedOpRef);
+							const remaining = this.#db.workQueue.getQueued(key).length;
+							this.#db.inbox.enqueue(tx, {
+								messageId: `work-queue:${entry.id}`,
+								originKey: target,
+								originRefJson: JSON.stringify(notificationOrigin),
+								body: `[queue] started ${entry.name} (${remaining} queued remaining)`,
+								receivedAt: this.#at(),
+								source: "lane_report",
+							});
+						});
+						this.#options.notifyPersona?.(entry.notify_origin_key ?? key);
+					} catch (error) {
+						this.#db.transaction((tx) =>
+							this.#db.workQueue.setError(tx, entry.id, error instanceof Error ? error.message : String(error)),
+						);
+						break;
+					} finally {
+						this.#queueStarting.delete(entry.name);
+					}
+				}
+			}
+		});
+		this.#queueDrain = drain;
+		try {
+			await drain;
+		} finally {
+			if (this.#queueDrain === drain) this.#queueDrain = undefined;
+		}
+	}
 	async start(params: unknown): Promise<WorkStartResult> {
 		return this.#start(parseInput(params), "start");
 	}
@@ -939,13 +1137,30 @@ export class WorkLaneManager {
 		call.text = undefined;
 		if (call.opRef !== undefined && this.#runCalls.get(call.opRef) === call) this.#runCalls.delete(call.opRef);
 	}
-	async #start(input: WorkInput, mode: "start" | "run", runCall?: RunCall): Promise<WorkStartResult> {
+	async #start(
+		input: WorkInput,
+		mode: "start" | "run",
+		runCall?: RunCall,
+		queueParent?: WorkParent,
+		queuedOpRef?: string,
+	): Promise<WorkStartResult> {
 		this.#live();
 		if (input.successorOf && mode !== "start") invalid("successorOf");
-		const caller = this.#resolveCaller(input, mode);
+		const caller = queueParent ?? this.#resolveCaller(input, mode);
 		const parent = mode === "start" ? caller : null;
-		const context: StartContext = { parent, authorizationOwner: this.#callerAuthorizationOwner(caller), runCall };
-		if (this.#job(input.name)) return await this.#startAdmitted(input, mode, context);
+		const context: StartContext = {
+			parent,
+			authorizationOwner: this.#callerAuthorizationOwner(caller),
+			runCall,
+			...(queuedOpRef ? { opRef: queuedOpRef } : {}),
+		};
+		if (this.#job(input.name)) {
+			const result = await this.#startAdmitted(input, mode, context);
+			const key =
+				parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+			if (result.started && mode === "start" && !queuedOpRef && key) this.#scheduleQueue(key);
+			return result;
+		}
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
 		if (admitting && admitting.failedAt === undefined)
@@ -961,6 +1176,9 @@ export class WorkLaneManager {
 		try {
 			const result = await this.#startAdmitted(input, mode, context);
 			if (this.#admissions.get(input.name) === admission) this.#admissions.delete(input.name);
+			const key =
+				parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+			if (result.started && mode === "start" && !queuedOpRef && key) this.#scheduleQueue(key);
 			return result;
 		} catch (error) {
 			if (this.#admissions.get(input.name) === admission) {
@@ -2506,6 +2724,10 @@ export class WorkLaneManager {
 		}
 	}
 	#finishWaiters(opRef: string): void {
+		const parent = this.#db.work.workAttemptGet(opRef)?.parent;
+		const key =
+			parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+		if (key) this.#scheduleQueue(key);
 		for (const waiter of [...(this.#waiters.get(opRef) ?? [])]) waiter.finish();
 	}
 	/**
@@ -3052,6 +3274,10 @@ export class WorkLaneManager {
 		if (this.#recovery) return this.#recovery;
 		const recovery = this.#recover().finally(() => {
 			if (this.#recovery === recovery) this.#recovery = undefined;
+			if (!this.#queueRecovered) {
+				this.#queueRecovered = true;
+				this.#scheduleQueue();
+			}
 		});
 		this.#recovery = recovery;
 		return recovery;

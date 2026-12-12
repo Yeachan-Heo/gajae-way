@@ -56,6 +56,8 @@ const AUTHORITY_CENSUS_TABLES = [
 	"conversation_model",
 	"session_tail_cursors",
 	"work_attempt_runtime",
+	"work_queue",
+	"work_queue_limit",
 	"lane_reports",
 	"broker_owned_bindings",
 	"broker_tail_cursors",

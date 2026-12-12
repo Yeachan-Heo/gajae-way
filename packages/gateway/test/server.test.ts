@@ -4869,6 +4869,63 @@ async function workSocketFixture() {
 	};
 }
 
+test("socket work.queue supports limit reads, retained removals, and duplicate refusal", async () => {
+	const f = await workSocketFixture();
+	let sequence = 0;
+	const request = async (verb: string, params: unknown = {}) => {
+		const id = `queue-${sequence++}`;
+		f.client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("work.queue.limit", { limit: 1 })).toMatchObject({ result: { set: true, limit: 1 } });
+	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
+	for (const limit of [0, -1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1]) {
+		expect(await request("work.queue.limit", { limit })).toMatchObject({ error: { code: "invalid_params" } });
+	}
+	expect(await request("work.queue.remove", { name: "../bad" })).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await request("work.start", { name: "occupied", text: "hold slot", cwd: directory })).toMatchObject({
+		result: { started: true },
+	});
+	expect(await request("work.queue.add", { name: "occupied", text: "duplicate", cwd: directory })).toMatchObject({
+		result: { queued: false },
+	});
+	expect(await request("work.queue.add", { name: "waiting", text: "queued work", cwd: directory })).toMatchObject({
+		result: { queued: true },
+	});
+	expect(await request("work.queue.add", { name: "waiting", text: "duplicate", cwd: directory })).toMatchObject({
+		result: { queued: false },
+	});
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "queued" }] },
+	});
+	const otherSessionId = crypto.randomUUID();
+	f.database.transaction((tx) =>
+		f.database.bindings.recordOwnedBinding(tx, {
+			authority: f.database.bindings.brokerAuthority()!,
+			sessionId: otherSessionId,
+			originKey: "discord/channel/other-conversation",
+			epoch: 0,
+			repo: directory,
+		}),
+	);
+	expect(await request("work.queue.list", { callerSessionId: otherSessionId })).toMatchObject({
+		result: { entries: [] },
+	});
+	expect(await request("work.queue.remove", { name: "waiting", callerSessionId: otherSessionId })).toMatchObject({
+		result: { removed: false },
+	});
+	expect(await request("work.queue.limit", { limit: 3, callerSessionId: otherSessionId })).toMatchObject({
+		result: { set: true, limit: 3 },
+	});
+	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
+	expect(await request("work.queue.remove", { name: "waiting" })).toMatchObject({ result: { removed: true } });
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "removed" }] },
+	});
+	f.client.close();
+});
+
 test("socket work.start accepts before terminal, status/steer stay available, one completion notice", async () => {
 	const f = await workSocketFixture();
 	f.client.send({
