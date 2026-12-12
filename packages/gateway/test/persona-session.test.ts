@@ -3272,6 +3272,34 @@ async function settledPendingTurn(port: WedgedSessionPort) {
 	return fixture;
 }
 
+test("an ambiguous unavailable read keeps the late watch until the answer arrives", async () => {
+	const port = new WedgedSessionPort();
+	const { clock, terminal, first } = await settledPendingTurn(port);
+	const read = port.fetchWorkerOutput.bind(port);
+	port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(lateWatch(first.opRef)).toBeDefined();
+	port.fetchWorkerOutput = read;
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late answer");
+	clock.offsetMs += 5 * MINUTE;
+	await manager!.recover();
+	expect(terminal).toEqual(["late answer"]);
+	expect(lateWatch(first.opRef)).toBeUndefined();
+});
+
+test("retention protects an aged trigger only while its late watch is active", async () => {
+	const { first } = await settledPendingTurn(new WedgedSessionPort());
+	const db = database!;
+	const sweep = () => db.transaction((tx) => db.inbox.sweep(tx, { historyCutoff: "2099-01-01", batch: 100 }));
+	sweep();
+	expect(db.inbox.turnRow(first.opRef)).toBeDefined();
+	db.core.metaDelete(`terminal-text-late:${KEY}#${first.opRef}`);
+	sweep();
+	expect(db.inbox.turnRow(first.opRef)).toBeUndefined();
+});
+
 test("a result saved after the recovery window is posted once by the late probe, on its backoff", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, logs, terminal, holds, failures, first } = await settledPendingTurn(port);

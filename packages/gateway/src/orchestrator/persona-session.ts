@@ -1031,6 +1031,8 @@ export interface PersonaSessionManagerOptions {
 	readonly brokerLiveness?: BrokerLivenessProbe;
 	/** Emits a cause-bearing hold notice while the inbound trigger remains pending. */
 	readonly onBindHold?: (input: PersonaBindHoldInput) => void | Promise<void>;
+	/** Whether the transport can still address the recipient after settlement. */
+	readonly canDeliverLate?: (originKey: string) => boolean;
 	/** Records a failed persona bind in the durable SLO journal. */
 	readonly onSloEvent?: (code: "persona_bind_failed", at: number) => void;
 	/** Readiness observers receive bind outcomes separately from the durable SLO event stream. */
@@ -1123,6 +1125,7 @@ export class PersonaSessionManager {
 	readonly #heldSteerContextMessageId: PersonaSessionManagerOptions["heldSteerContextMessageId"];
 	readonly #brokerLiveness: BrokerLivenessProbe | undefined;
 	readonly #onBindHold: PersonaSessionManagerOptions["onBindHold"];
+	readonly canDeliverLate: (originKey: string) => boolean;
 	readonly #escalationNoticeReceipt: PersonaSessionManagerOptions["escalationNoticeReceipt"];
 	readonly #onReverseRequest: PersonaSessionManagerOptions["onReverseRequest"];
 	readonly #onSloEvent: PersonaSessionManagerOptions["onSloEvent"];
@@ -1171,6 +1174,7 @@ export class PersonaSessionManager {
 		this.#heldSteerContextMessageId = options.heldSteerContextMessageId;
 		this.#brokerLiveness = options.brokerLiveness;
 		this.#onBindHold = options.onBindHold;
+		this.canDeliverLate = options.canDeliverLate ?? (() => true);
 		this.#escalationNoticeReceipt = options.escalationNoticeReceipt;
 		this.#onReverseRequest = options.onReverseRequest;
 		this.#maxLiveHosts = positiveInteger(options.maxLiveHosts, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, "maxLiveHosts");
@@ -2698,7 +2702,13 @@ class OriginActor {
 		const watch = parseTerminalTextLateWatch(database.core.metaGet(key));
 		const trigger = database.inbox.turnRow(opRef);
 		const sessionId = trigger?.bound_session_id;
-		if (!watch || !trigger || !sessionId || trigger.turn_epoch === null) {
+		if (
+			!watch ||
+			!trigger ||
+			!sessionId ||
+			trigger.turn_epoch === null ||
+			!this.#manager.canDeliverLate(this.originKey)
+		) {
 			database.core.metaDelete(key);
 			this.#manager.log(`terminal_text_late_unresolvable origin=${this.originKey} opRef=${opRef}`, "error");
 			return;
@@ -2803,7 +2813,7 @@ class OriginActor {
 				isCurrent: () => !this.#stopped && !this.#manager.stopped,
 			});
 			if (output.status === "proven") return { text: output.text, report };
-			if (output.status === "unavailable" && output.code !== "cancelled") return "lost";
+			if (output.status === "unavailable" && output.definitiveLoss === true) return "lost";
 			this.#manager.log(
 				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=${output.code}`,
 				"info",
@@ -5359,7 +5369,8 @@ class OriginActor {
 							...this.#liveRelay(bound),
 						});
 						if (!isCurrent()) return;
-						bound.terminalTextPending = output.status === "absent";
+						bound.terminalTextPending =
+							output.status === "absent" || (output.status === "unavailable" && output.definitiveLoss !== true);
 						if (output.status === "proven") text = output.text;
 						else
 							this.#manager.log(
@@ -5402,7 +5413,11 @@ class OriginActor {
 						this.#scheduleStatusRecheck(bound);
 						return;
 					}
-					if (bound.terminalTextPending === true && notBeforeMs !== undefined) {
+					if (
+						bound.terminalTextPending === true &&
+						notBeforeMs !== undefined &&
+						this.#manager.canDeliverLate(this.originKey)
+					) {
 						// The result may still be saved: the trigger settles now so the origin
 						// is not held, the user is told the answer is still being looked for,
 						// and the recovery sweep keeps probing until the late deadline. The
@@ -5434,8 +5449,7 @@ class OriginActor {
 							`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs}`,
 							"warn",
 						);
-						// The result is definitively lost (or there is no floor to read it
-						// against): settle the trigger with one notice instead of holding it.
+						// No recoverable result or no durable recipient for a later answer.
 						text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
 					}
 				}

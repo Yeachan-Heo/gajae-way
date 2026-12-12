@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GatewayConfig } from "../src/config";
-import { TERMINAL_TEXT_PENDING } from "../src/orchestrator/persona-session";
+import { TERMINAL_TEXT_PENDING, TERMINAL_TEXT_UNRECOVERABLE_NOTICE } from "../src/orchestrator/persona-session";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { deterministicBindHoldDeliveryId, type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -38,9 +38,12 @@ async function until(check: () => boolean, message: string, timeoutMs = 15_000):
 }
 
 test.each([
-	false,
-	true,
-])("a Slack late answer reaches its thread once across restarts (legacy notice: %s)", async (legacyNotice) => {
+	"empty",
+	"notice",
+	"matching answer",
+])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
+	const legacyNotice = slot !== "empty";
+	const answer = slot === "matching answer" ? TERMINAL_TEXT_UNRECOVERABLE_NOTICE : "LATE-ANSWER";
 	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-terminal-")));
 	const workspace = join(home, "workspace");
 	await mkdir(workspace, { recursive: true });
@@ -94,7 +97,7 @@ test.each([
 		db.inbox.turnAccept(tx, opRef);
 	});
 	port.seedAcceptedSend({ sessionId: bound.sessionId, repo: workspace, text: "question", opRef });
-	port.complete(opRef, "LATE-ANSWER");
+	port.complete(opRef, answer);
 	port.pending.add(opRef);
 	const legacyId = deterministicTerminalDeliveryId(originKey, triggerId, 0);
 	if (legacyNotice) {
@@ -158,11 +161,11 @@ test.each([
 	port.pending.delete(opRef);
 	offsetMs += 2 * MINUTE;
 	await restart();
-	const answerId = deterministicTerminalDeliveryId(originKey, triggerId, legacyNotice ? 1 : 0);
+	const answerId = deterministicTerminalDeliveryId(originKey, triggerId, slot === "notice" ? 1 : 0);
 	await until(() => rows().some((row) => row.deliveryId === answerId), "late answer was not posted");
 	await until(() => db.core.metaGet(lateKey) === undefined, "late watch was not cleared");
 	expect(rows().find((row) => row.deliveryId === answerId)?.payload).toMatchObject({
-		text: "LATE-ANSWER",
+		text: answer,
 		replyToMessageId: triggerId,
 	});
 
@@ -174,9 +177,9 @@ test.each([
 	await restart();
 	await until(() => db.core.metaGet(lateKey) === undefined, "replayed late watch was not cleared");
 	const delivered = rows();
-	expect(delivered.filter((row) => row.payload.text === "LATE-ANSWER")).toHaveLength(1);
+	expect(delivered.filter((row) => row.payload.text === answer)).toHaveLength(1);
 	expect(delivered.filter((row) => row.deliveryId === pendingNoticeId)).toHaveLength(1);
-	expect(delivered).toHaveLength(legacyNotice ? 3 : 2);
+	expect(delivered).toHaveLength(slot === "notice" ? 3 : 2);
 	expect(port.sendAttempts.filter((send) => send.opRef === opRef)).toHaveLength(1);
 }, 60_000);
 
@@ -287,7 +290,8 @@ test("loopback pending text completes the original request instead of leaving it
 			(frame) => frame.event === "chat.message" && frame.payload?.turnId === turnId && frame.payload?.final,
 		);
 		expect(completions).toHaveLength(1);
-		expect(completions[0]).toMatchObject({ id: "question", payload: { text: expect.stringContaining("still") } });
+		expect(db.core.metaGet(`terminal-text-late:${db.inbox.turnRow(opRef)?.origin_key}#${opRef}`)).toBeUndefined();
+		expect(completions[0]).toMatchObject({ id: "question", payload: { text: TERMINAL_TEXT_UNRECOVERABLE_NOTICE } });
 	} finally {
 		socket.end();
 	}

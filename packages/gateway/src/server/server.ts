@@ -114,7 +114,6 @@ import {
 	type PersonaTurnStartInput,
 	TERMINAL_TEXT_LOST,
 	TERMINAL_TEXT_PENDING,
-	TERMINAL_TEXT_PENDING_NOTICE,
 	TERMINAL_TEXT_UNRECOVERABLE_NOTICE,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
@@ -1071,6 +1070,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		...(restartDrainId === undefined ? {} : { inheritedRestartId: restartDrainId }),
 	});
 	const personaSessions = new PersonaSessionManager({
+		// A loopback request has no durable recipient once its socket context settles.
+		canDeliverLate: (key) => !key.startsWith("loopback/"),
 		database: options.database,
 		port: sessionPort,
 		instanceId: options.database.instanceId,
@@ -3425,7 +3426,8 @@ async function createInboundTurnLifecycle(
 	// a new lifecycle, which must still answer the original request. It is
 	// dropped once the trigger settles (onSettled) or is discarded (onInboundDiscard).
 	const context = runtime.inbound.get(row.message_id);
-	const connection = context?.connection ?? [...runtime.connections][0];
+	const connection =
+		context?.connection ?? (row.origin_key.startsWith("loopback/") ? undefined : [...runtime.connections][0]);
 	const turnId = context?.turnId ?? crypto.randomUUID();
 	const voiceTurn = context?.voice === true;
 	const key = row.origin_key;
@@ -3633,13 +3635,11 @@ async function createInboundTurnLifecycle(
 	const deliveredParts: string[] = [];
 	/** Ledger ids of every text part and reaction this turn put on the wire, in order. */
 	const deliveredIds: string[] = [];
-	// Older binaries could persist the missing-result notice in slot zero before
-	// completing the trigger. Preserve that claim, but reserve the following slots
-	// for the answer. Derive the offset from durable, exact notice provenance so
-	// a crash after posting (before watch deletion) reuses the same answer ids.
+	// Legacy slot zero has no provenance. A matching first part is a replay,
+	// even when its text happens to equal the fallback notice.
 	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
 	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
-	const terminalPartOffset =
+	let terminalPartOffset =
 		terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
 		firstTerminalRow !== undefined &&
 		(JSON.parse(firstTerminalRow.payloadJson) as { text?: unknown }).text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE
@@ -3691,6 +3691,7 @@ async function createInboundTurnLifecycle(
 	 * so a replayed or reconciled answer can never post it twice.
 	 */
 	const deliverTerminalLine = (text: string, partIndex = 0) => {
+		if (partIndex === 0 && text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) terminalPartOffset = 0;
 		partIndex += terminalPartOffset;
 		const deliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, partIndex);
 		if (
@@ -4150,6 +4151,8 @@ async function createInboundTurnLifecycle(
 			local.map((step) => step.body),
 			voiceTurn,
 		);
+		if (source === "terminal" && !planned[0]?.post && planned[0]?.body === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)
+			terminalPartOffset = 0;
 		for (let index = 0; index < planned.length; index++) {
 			const terminalIndex = index + terminalPartOffset;
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
@@ -4447,17 +4450,6 @@ async function createInboundTurnLifecycle(
 		runtime.readiness.recordSuccess("turn");
 		try {
 			commitFinishedTurn(undefined);
-			// A loopback RPC waiter needs a final frame under its original identity.
-			// Unlike room notices, bind-hold notices only reach stderr on loopback.
-			// Complete this request honestly without claiming the late answer's slot.
-			if (!nonLoopback && connection)
-				connection.write({
-					v: PROFILE_VERSION,
-					type: "event",
-					event: "chat.message",
-					...(context ? { id: context.requestId } : {}),
-					payload: { turnId, origin, role: "assistant", text: TERMINAL_TEXT_PENDING_NOTICE, final: true },
-				});
 		} finally {
 			endProgress();
 		}
