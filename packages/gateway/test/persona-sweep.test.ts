@@ -40,6 +40,7 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
  * sweep read slot.
  */
 class CountingReadPort extends ScriptedSessionPort {
+	observerSnapshot?: () => Promise<ReadonlySet<string> | undefined>;
 	delayMs = 0;
 	/** Delay only sweep-scope reads, so a measurement isolates waiting caused by sweeps. */
 	sweepOnlyDelay = false;
@@ -197,6 +198,115 @@ async function restartWithRunningTurns(
 function readsFor(port: CountingReadPort, sessionId: string): string[] {
 	return port.reads.filter((read) => read.endsWith(`:${sessionId}`));
 }
+
+async function restartIdlePopulation(port: CountingReadPort, count = 3): Promise<SweepOrigin[]> {
+	const origins = await restartWithRunningTurns(port, count);
+	await manager!.recover();
+	for (const send of port.sends) port.complete(send.opRef, "done");
+	for (const origin of origins) await manager!.tick(origin.key);
+	await eventually(
+		() => port.sends.every((send) => database!.inbox.turnRow(send.opRef)?.turn_state === "done"),
+		"idle turns did not settle",
+	);
+	for (const origin of origins)
+		database!.transaction((tx) => database!.bindings.touch(tx, origin.key, JSON.stringify(origin.ref)));
+	await manager!.stop();
+	manager = newManager(port);
+	for (const send of port.sends) port.setSessionState(send.sessionId, { live: false });
+	port.resetCounts();
+	return origins;
+}
+
+test("observer snapshot: one list omits idle cold reads but authorizes no lifecycle actions", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port);
+	let lists = 0;
+	port.observerSnapshot = async () => {
+		lists++;
+		return new Set(port.sends.map((send) => send.sessionId));
+	};
+	const binds = port.binds.length;
+	await manager!.recover();
+	expect(lists).toBe(1);
+	expect(port.reads).toEqual([]);
+	expect(port.closes).toEqual([]);
+	expect(port.binds).toHaveLength(binds);
+	expect(port.sends).toHaveLength(3);
+	await manager!.recover();
+	expect(lists).toBe(2);
+});
+
+test("observer snapshot: missing IDs and unknown lists fall back to bounded exact reads", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port);
+	port.delayMs = 5;
+	port.observerSnapshot = async () => new Set([port.sends[0]!.sessionId]);
+	await manager!.recover();
+	expect(port.reads).toEqual(port.sends.slice(1).map((send) => `liveness:${send.sessionId}`));
+	expect(port.peak).toBe(1);
+	port.resetCounts();
+	port.observerSnapshot = async () => undefined;
+	await manager!.recover();
+	expect(port.reads).toEqual(port.sends.map((send) => `liveness:${send.sessionId}`));
+	expect(port.peak).toBe(1);
+});
+
+test("observer snapshot: broker replacement and binding epoch changes invalidate hints", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port);
+	await manager!.stop();
+	let generation = 1;
+	manager = newManager(port, { brokerGeneration: () => generation });
+	port.observerSnapshot = async () => {
+		generation++;
+		return new Set(port.sends.map((send) => send.sessionId));
+	};
+	await manager.recover();
+	expect(port.reads).toHaveLength(3);
+	port.resetCounts();
+	port.observerSnapshot = async () => {
+		database!.transaction((tx) => {
+			const epoch = database!.bindings.rotateEpoch(tx, origins[0]!.key);
+			database!.bindings.recordOwnedBinding(tx, {
+				originKey: origins[0]!.key,
+				epoch,
+				sessionId: "replacement",
+				repo: join(home, "workspace"),
+				authority: database!.bindings.brokerAuthority()!,
+			});
+		});
+		port.setSessionState("replacement", { live: false });
+		return new Set([...port.sends.map((send) => send.sessionId), "replacement"]);
+	};
+	await manager.recover();
+	// Even an inactive row for the replacement cannot use the old epoch's snapshot.
+	expect(port.reads).toEqual(["liveness:replacement"]);
+	expect(database!.bindings.getSessionRecord(origins[0]!.key)?.sessionId).toBe("replacement");
+	expect(port.binds).toHaveLength(3);
+});
+
+test("observer snapshot: pending recovery and new inbox admission do not wait for a blocked list", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port);
+	const pending = sweepOrigin(99);
+	enqueueAt(pending, "pending-before-scan", "real pending turn");
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Set();
+	};
+	const recovering = manager!.recover();
+	await eventually(() => listing, "snapshot did not start");
+	expect(port.sends).toHaveLength(4);
+	const interactive = sweepOrigin(100);
+	enqueueAt(interactive, "interactive-during-scan", "hello");
+	await manager!.notifyInbound(interactive.key);
+	expect(port.sends).toHaveLength(5);
+	gate.resolve();
+	await recovering;
+});
 
 test("restart recovery reads one origin at a time instead of fanning out per origin", async () => {
 	const port = new CountingReadPort();

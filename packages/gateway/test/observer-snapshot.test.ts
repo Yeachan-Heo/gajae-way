@@ -1,0 +1,51 @@
+import { expect, test } from "bun:test";
+import { parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
+
+const inactive = {
+	sessionId: "idle",
+	live: false,
+	deleted: false,
+	ambiguous: false,
+	activity: { state: "idle", at: 1 },
+	hostIncarnation: "incarnation",
+	endpointGeneration: 1,
+	indexSeq: 2,
+};
+const envelope = (sessions: unknown[], extra = {}) =>
+	JSON.stringify({
+		ok: true,
+		result: { version: 2, source: "broker", scope: "all", indexSeq: 2, sessions, warnings: [], ...extra },
+	});
+
+test("snapshot is only a discovery hint for present unambiguous inactive rows", () => {
+	const result = parseObserverSnapshot(envelope([inactive]));
+	expect(result?.has("idle")).toBe(true);
+	expect(result?.has("missing")).toBe(false);
+	for (const patch of [
+		{ live: true },
+		{ ambiguous: true },
+		{ deleted: true },
+		{ terminalUncertain: true },
+		{ activity: { state: "active", at: 1 } },
+		{ hostIncarnation: undefined },
+	]) {
+		expect(parseObserverSnapshot(envelope([{ ...inactive, ...patch }]))?.has("idle")).toBe(false);
+	}
+});
+
+test("incomplete pagination, warnings, duplicate IDs and malformed envelopes are unknown", () => {
+	for (const extra of [
+		{ complete: false },
+		{ continuationCursor: "next" },
+		{ warnings: ["probe_unavailable"] },
+		{ page: { complete: false } },
+		{ version: 99 },
+		{ indexSeq: undefined },
+	]) {
+		expect(parseObserverSnapshot(envelope([inactive], extra))).toBeUndefined();
+	}
+	expect(parseObserverSnapshot(envelope([inactive, inactive]))).toBeUndefined();
+	expect(parseObserverSnapshot(envelope([{ live: false }]))).toBeUndefined();
+	expect(parseObserverSnapshot('{"ok":false,"error":{"code":"endpoint_stale"}}')).toBeUndefined();
+	expect(parseObserverSnapshot("not json")).toBeUndefined();
+});

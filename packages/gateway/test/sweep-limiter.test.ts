@@ -181,6 +181,45 @@ test("a sweep read that straddles a broker replacement is unknown, never evidenc
 	expect(liveCalls).toBe(3);
 });
 
+test("observer snapshots use a bounded background read and endpoint_stale remains exact evidence", async () => {
+	const commands: string[][] = [];
+	let generation = 1;
+	let changeGeneration = false;
+	let fail = false;
+	const cli: CliRunner = async (args, options) => {
+		commands.push([...args]);
+		if (args.includes("list")) {
+			expect(options?.priority).toBe("background");
+			expect(options?.timeoutMs).toBe(2_000);
+			expect(options?.queueTimeoutMs).toBe(2_000);
+			if (fail) throw new Error("timeout");
+			if (changeGeneration) generation++;
+			return {
+				exitCode: 0,
+				stderr: "",
+				stdout: JSON.stringify({
+					ok: true,
+					result: { version: 2, source: "broker", scope: "all", indexSeq: 1, sessions: [], warnings: [] },
+				}),
+			};
+		}
+		return { exitCode: 1, stderr: "", stdout: JSON.stringify({ ok: false, error: { code: "endpoint_stale" } }) };
+	};
+	const { port, repo, sessionIds } = await ownedPort(cli, () => generation);
+	const limiter = new SweepLimiter();
+	const snapshot = await limiter.run(() => port.observerSnapshot());
+	expect(snapshot?.has(sessionIds[0]!)).toBe(false);
+	expect(commands[0]).toEqual(["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"]);
+	expect(await limiter.run(() => port.liveness({ sessionId: sessionIds[0]!, repo }))).toEqual({
+		live: undefined,
+		disowned: true,
+	});
+	changeGeneration = true;
+	expect(await limiter.run(() => port.observerSnapshot())).toBeUndefined();
+	fail = true;
+	expect(await limiter.run(() => port.observerSnapshot())).toBeUndefined();
+});
+
 test("a control operation inside a sweep never waits for the sweep read slot", async () => {
 	const readGate = deferred();
 	const closed: Array<string | undefined> = [];

@@ -1518,17 +1518,37 @@ export class PersonaSessionManager {
 				)
 				.map((row) => row.origin_key),
 		]);
+		const actors: OriginActor[] = [];
 		await this.#sweepActors(
 			"recover",
 			[...origins].map((originKey) => this.#actor(originKey)),
 			async (actor) => {
 				await actor.recover();
 				await actor.reconcile();
-				await actor.recoverObserver();
 				// Admission is ordinary mailbox work and must proceed even if another origin fails.
 				await sweepControl(async () => await actor.admit());
+				actors.push(actor);
 			},
 		);
+		// Recovery and inbox admission never wait for a full-index discovery read.
+		// Capture bindings before the read; an epoch or broker change makes the hint
+		// unusable. This local snapshot is discarded at the end of this pass.
+		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
+		const generation = this.brokerGeneration;
+		const inactive = [...bindings.values()].some(Boolean)
+			? await this.#sweep.run(async () => await this.#port.observerSnapshot?.())
+			: undefined;
+		await this.#sweepActors("observer_discovery", actors, async (actor) => {
+			const before = bindings.get(actor.originKey);
+			const current = actor.observerDiscoveryBinding();
+			const skipDiscovery =
+				generation === this.brokerGeneration &&
+				before !== undefined &&
+				current?.sessionId === before.sessionId &&
+				current?.epoch === before.epoch &&
+				inactive?.has(before.sessionId) === true;
+			await actor.recoverObserver(skipDiscovery);
+		});
 		// Deferred origins are admitted by their next inbound message or the next sweep.
 	}
 
@@ -4303,10 +4323,20 @@ class OriginActor {
 		return binding;
 	}
 
-	async recoverObserver(): Promise<void> {
+	observerDiscoveryBinding(): { sessionId: string; epoch: number } | undefined {
+		if (this.#observer || this.#current || this.#manager.database.inbox.nonterminalTurns(this.originKey).length > 0)
+			return undefined;
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		return binding?.sessionId ? { sessionId: binding.sessionId, epoch: binding.epoch } : undefined;
+	}
+
+	async recoverObserver(skipDiscovery = false): Promise<void> {
 		if (this.#observer || this.#current) return;
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
+		// Only omits observer discovery. It neither changes binding/host state nor
+		// authorizes retirement, replay, rebind or any other lifecycle operation.
+		if (skipDiscovery && this.observerDiscoveryBinding()) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
 			if (live.live !== true || live.disowned) return;

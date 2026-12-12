@@ -1,0 +1,72 @@
+/** A short-lived discovery optimization, never lifecycle or liveness evidence. */
+export const OBSERVER_SNAPSHOT_TIMEOUT_MS = 2_000;
+const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+const MAX_SNAPSHOT_ROWS = 20_000;
+
+function record(value: unknown): Record<string, unknown> | undefined {
+	return value !== null && typeof value === "object" && !Array.isArray(value)
+		? (value as Record<string, unknown>)
+		: undefined;
+}
+
+/**
+ * GJC 0.22's semantic list traverses every broker page before emitting a v2
+ * result (traversal errors exit nonzero). It has no complete flag on success.
+ * Reject partial-page markers as well, rather than accepting another envelope
+ * shape as that complete semantic result. Absence always requires exact lookup.
+ */
+export function parseObserverSnapshot(stdout: string): ReadonlySet<string> | undefined {
+	if (Buffer.byteLength(stdout) > MAX_SNAPSHOT_BYTES) return undefined;
+	try {
+		const envelope = record(JSON.parse(stdout));
+		const result = record(envelope?.result);
+		if (
+			envelope?.ok !== true ||
+			!result ||
+			result.version !== 2 ||
+			result.source !== "broker" ||
+			result.scope !== "all" ||
+			!Number.isSafeInteger(result.indexSeq) ||
+			(result.indexSeq as number) < 0 ||
+			!Array.isArray(result.sessions) ||
+			result.sessions.length > MAX_SNAPSHOT_ROWS ||
+			!Array.isArray(result.warnings) ||
+			result.warnings.length !== 0
+		)
+			return undefined;
+		for (const source of [envelope, result]) {
+			if (
+				source.complete === false ||
+				source.continuationCursor != null ||
+				source.cursor != null ||
+				source.page != null ||
+				(source.warnings !== undefined && (!Array.isArray(source.warnings) || source.warnings.length !== 0))
+			)
+				return undefined;
+		}
+		const seen = new Set<string>();
+		const inactive = new Set<string>();
+		for (const value of result.sessions) {
+			const row = record(value);
+			if (!row || typeof row.sessionId !== "string" || !row.sessionId || seen.has(row.sessionId)) return undefined;
+			seen.add(row.sessionId);
+			if (
+				row.live === false &&
+				row.deleted === false &&
+				row.ambiguous !== true &&
+				row.terminalUncertain !== true &&
+				record(row.activity)?.state === "idle" &&
+				typeof row.hostIncarnation === "string" &&
+				row.hostIncarnation.length > 0 &&
+				Number.isSafeInteger(row.endpointGeneration) &&
+				(row.endpointGeneration as number) >= 0 &&
+				Number.isSafeInteger(row.indexSeq) &&
+				(row.indexSeq as number) <= (result.indexSeq as number)
+			)
+				inactive.add(row.sessionId);
+		}
+		return inactive;
+	} catch {
+		return undefined;
+	}
+}
