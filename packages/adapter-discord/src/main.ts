@@ -2891,7 +2891,6 @@ export class ReconnectingGateway {
 			return this.terminateImage(entry, "image replay exceeds gateway dedupe retention");
 		}
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
-		let declined = false;
 		const verdict = await this.#inbound.join(entry.messageId, async () => {
 			// A delete/edit can invalidate the row while preparation, thread creation, or
 			// this gate's wait is pending. Re-read the authoritative row before dispatch so
@@ -2929,7 +2928,6 @@ export class ReconnectingGateway {
 			}
 			try {
 				const response = await client.request<{ engaged?: boolean; turnId?: string | null }>("chat.send", request);
-				declined = response?.engaged === false;
 				// Presence belongs to a message this process admitted as live and whose
 				// acknowledgement opened a fresh turn. The persisted `live:true` marker is not
 				// eligibility (a restart or restore replay must stay silent), and a duplicate
@@ -2946,8 +2944,18 @@ export class ReconnectingGateway {
 					);
 					this.typing?.begin(origin.conversationId);
 				}
-				return "acked";
+				return response?.engaged === false ? "declined" : "acked";
 			} catch (error) {
+				// A legacy rewind can rediscover an edited image whose original
+				// turn already exists. Retrying cannot replace that turn.
+				if (
+					(error as { code?: unknown } | null)?.code === "invalid_params" &&
+					error instanceof Error &&
+					error.message === "messageId was already accepted with different image content"
+				) {
+					await this.terminateImage(entry, error.message);
+					return "unavailable";
+				}
 				const failure = classifyRecoveryFailure(error);
 				const summary = summarizeRecoveryFailure(error);
 				// Never silent (#176): without this line an operator cannot tell that a
@@ -2989,7 +2997,7 @@ export class ReconnectingGateway {
 			channelId: entry.channelId,
 			completed: true,
 			completedAt: Date.now(),
-			...(declined ? { declined: true } : {}),
+			...(verdict === "declined" ? { declined: true } : {}),
 			...(entry.dm ? { dm: true } : {}),
 		});
 		return "acked";
@@ -3140,11 +3148,7 @@ export class ReconnectingGateway {
 		}
 		if (current.sourceIdentity !== undefined && imageSourceIdentity(inbound) !== current.sourceIdentity)
 			return { ok: false, terminal: true, summary: "image source changed after the message was edited" };
-		if (
-			current.sourceText !== undefined &&
-			typeof inbound.content === "string" &&
-			inbound.content !== current.sourceText
-		)
+		if (current.sourceText !== undefined && (inbound.content ?? "") !== current.sourceText)
 			return { ok: false, terminal: true, summary: "image source changed after the message was edited" };
 		return { ok: true };
 	}
@@ -3928,17 +3932,6 @@ export class ReconnectingGateway {
 					]),
 				),
 			};
-			// A restored completion is also a discovery target: give its DM the replay
-			// floor when it has no in-window watermark so history scans the full restore
-			// horizon instead of the 24h bootstrap window.
-			for (const dm of completedDms) {
-				const existing = next.recoveredThrough[dm.channelId];
-				if (existing === undefined || snowflakeIsAfter(existing, floor))
-					next = {
-						...next,
-						recoveredThrough: { ...next.recoveredThrough, [dm.channelId]: floor },
-					};
-			}
 			const now = Date.now();
 			const cutoff = now - RECOVERY_KNOWN_DM_TTL_MS;
 			// Rebind below every existing live slot: a completed DM that only needs a history
@@ -3953,7 +3946,14 @@ export class ReconnectingGateway {
 				.sort((a, b) => b.at - a.at)) {
 				known[channelId] = { lastSeenAt: new Date(Math.min(at, now)).toISOString(), seq: --seq };
 			}
-			next = { ...next, knownDms: pruneKnownDms({ ...next, knownDms: known }, now).knownDms };
+			const knownDms = pruneKnownDms({ ...next, knownDms: known }, now).knownDms;
+			// Live DM discovery need not have advanced a watermark. On restore,
+			// scan the full horizon instead of the 24h bootstrap window.
+			const recoveredThrough = { ...next.recoveredThrough };
+			// Completed DMs remain recovery targets even when the live set is full.
+			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
+				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
+			next = { ...next, knownDms, recoveredThrough };
 			// Persist the rewind and DM discovery while completion tombstones still
 			// exist. A crash or cursor write failure must not lose the only durable
 			// reference to a non-enumerable DM before the restore can replay it.
@@ -4251,7 +4251,7 @@ export class ReconnectingGateway {
 				...(response?.engaged ? { engaged: true } : {}),
 				...(response?.turnId !== undefined ? { turnId: response.turnId } : {}),
 			};
-		if (verdict === "duplicate") return { verdict };
+		if (verdict === "duplicate" || verdict === "declined") return { verdict: "duplicate" };
 		return {
 			verdict,
 			failure: failure ?? "write-path-unknown",

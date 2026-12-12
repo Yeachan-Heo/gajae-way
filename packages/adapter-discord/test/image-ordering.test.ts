@@ -1574,6 +1574,52 @@ test("a persisted request whose source attachment was replaced is not replayed",
 	}
 }, 12_000);
 
+test("removing an auxiliary attachment from a mixed PNG message prevents stale replay", async () => {
+	for (const auxiliary of [
+		{ name: "animation.gif", contentType: "image/gif", url: "https://cdn.discordapp.com/animation.gif" },
+		{ name: "notes.pdf", contentType: "application/pdf", url: "https://cdn.discordapp.com/notes.pdf" },
+	]) {
+		const home = await mkdtemp(join(tmpdir(), "discord-image-order-auxiliary-removed-"));
+		const cleanupTimers = trackTimers();
+		const cursorPath = join(home, "recovery-cursor.json");
+		const outboxPath = join(home, "image-outbox.json");
+		const channelId = "auxiliary-removed-dm";
+		const id = snowflakeFromTimestamp(Date.now() - 60_000);
+		const original = dmMessage(id, channelId, true);
+		original.attachments.push(auxiliary);
+		const edited = dmMessage(id, channelId, true);
+		const request = { ...imageRequest(id, channelId), text: `describe this\n[image · photo.png]\n${auxiliary.name}` };
+		const requests: Array<{ verb: string; params: any }> = [];
+		try {
+			await saveRecoveryCursors(cursorPath, {
+				...emptyCursors(),
+				recoveredThrough: { [channelId]: snowflakeFromTimestamp(Date.now() - 30_000) },
+				knownDms: { [channelId]: { lastSeenAt: new Date().toISOString(), seq: 1 } },
+				sequence: 1,
+			});
+			await writeFile(
+				outboxPath,
+				JSON.stringify([
+					{ messageId: id, channelId, dm: true, request, sourceIdentity: imageSourceIdentity(original) },
+				]),
+			);
+			const adapter = gateway(
+				cursorPath,
+				async () => ({ messages: { fetch: async (query: unknown) => (singleFetchId(query) === id ? edited : []) } }),
+				requests,
+			);
+			await bounded(adapter.recoverMissedMessages());
+			await adapter.cursorsFlushed;
+			expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+			expect(adapter.deadLetters[0]?.summary).toContain("source changed");
+			expect(JSON.parse(await readFile(outboxPath, "utf8"))[0]).toMatchObject({ messageId: id, terminal: true });
+		} finally {
+			cleanupTimers();
+			await rm(home, { recursive: true, force: true });
+		}
+	}
+}, 20_000);
+
 test("a delete during image preparation cannot resurrect the request", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-prep-race-"));
 	const cleanupTimers = trackTimers();
@@ -1824,6 +1870,55 @@ test("a replaced gateway database invalidates completion tombstones", async () =
 	}
 }, 12_000);
 
+test("a gateway replacement rewinds a known DM without a watermark or completed image row", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-restore-known-dm-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const channelId = "known-unwatermarked-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 20 * 24 * 60 * 60 * 1000);
+	const message = dmMessage(id, channelId);
+	const afters: string[] = [];
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		await writeFile(join(home, "image-outbox.json"), "[]");
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const after = historyAfter(query);
+						if (after) afters.push(after);
+						return after && BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: true, turnId: "turn-1" },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(afters.length).toBeGreaterThan(0);
+		expect(BigInt(afters[0]!)).toBeLessThan(BigInt(snowflakeFromTimestamp(now - 29 * 24 * 60 * 60 * 1000)));
+		expect(BigInt(afters[0]!)).toBeGreaterThan(BigInt(snowflakeFromTimestamp(now - 31 * 24 * 60 * 60 * 1000)));
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([id]);
+		const cursors = await loadRecoveryCursors(cursorPath);
+		expect(cursors.gatewayDbIdentity).toBe("new-db");
+		expect(cursors.recoveredThrough[channelId]).toBe(id);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
 test("live completion compacts eligible evidence without a recovery pass", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-live-compact-"));
 	const cleanupTimers = trackTimers();
@@ -1893,6 +1988,51 @@ test("a declined image is marked reclaimable evidence instead of completion quot
 		]);
 	} finally {
 		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("a declined acknowledgement survives a pre-rename completion failure on same-process retry", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-declined-completion-retry-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "declined-guild-channel";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const message = {
+		...dmMessage(id, channelId, true),
+		channel: { id: channelId, name: "general" },
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const originalPut = ImageOutbox.prototype.put;
+	let failures = 1;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+	) {
+		if (entry.messageId === id && entry.completed && failures > 0) {
+			failures--;
+			expect(entry.declined).toBe(true);
+			// Fail before calling put: neither the file nor its in-memory index is updated.
+			throw Object.assign(new Error("EIO: completion write before rename"), { code: "EIO" });
+		}
+		return originalPut.call(this, entry);
+	});
+	try {
+		const adapter = gateway(cursorPath, async () => ({ messages: { fetch: async () => [] } }), requests);
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("unavailable");
+		expect(failures).toBe(0);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))[0].completed).toBeUndefined();
+		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
+			{ messageId: id, channelId, completed: true, completedAt: expect.any(Number), declined: true },
+		]);
+	} finally {
+		putSpy.mockRestore();
+		held.cleanup();
 		await rm(home, { recursive: true, force: true });
 	}
 }, 12_000);
@@ -2995,6 +3135,66 @@ test("legacy populated cursors rewind on the first gateway identity", async () =
 		const watermark = cursors.recoveredThrough[channelId] ?? cursors.quarantined[channelId]?.watermark;
 		expect(watermark).toBeDefined();
 		expect(BigInt(watermark!)).toBeLessThan(BigInt(snowflakeFromTimestamp(Date.now() - 29 * 24 * 60 * 60 * 1000)));
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("an exact image-content conflict on legacy rewind retires the image and releases subsequent messages", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-order-legacy-conflict-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "legacy-conflict-dm";
+	const now = Date.now();
+	const imageId = snowflakeFromTimestamp(now - 2 * 24 * 60 * 60 * 1000);
+	const textId = snowflakeFromTimestamp(now - 60_000);
+	const messages = [dmMessage(imageId, channelId, true), dmMessage(textId, channelId)];
+	const requests: Array<{ verb: string; params: any }> = [];
+	const conflict = "messageId was already accepted with different image content";
+	try {
+		const { gatewayDbIdentity: _identity, ...legacy } = emptyCursors();
+		await saveRecoveryCursors(cursorPath, {
+			...legacy,
+			recoveredThrough: { [channelId]: snowflakeFromTimestamp(now - 30_000) },
+			knownDms: { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+			sequence: 1,
+		});
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						const single = singleFetchId(query);
+						if (single !== undefined) return messages.find((message) => message.id === single);
+						const after = historyAfter(query);
+						return messages.filter((message) => !after || BigInt(message.id) > BigInt(after));
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb, params) => {
+				if (verb === "gateway.status") return { database: { identity: "first-db" } };
+				if (verb === "chat.send" && (params as { messageId: string }).messageId === imageId)
+					throw Object.assign(new Error(conflict), { code: "invalid_params" });
+				return { engaged: true, turnId: "turn-text" };
+			},
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			imageId,
+			textId,
+		]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
+			{ messageId: imageId, terminal: true, audited: true },
+		]);
+		expect(adapter.deadLetters.find((entry) => entry.messageId === imageId)?.summary).toContain(conflict);
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(textId);
+		await bounded(adapter.recoverMissedMessages());
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(2);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });

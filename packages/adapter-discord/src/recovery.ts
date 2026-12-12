@@ -102,7 +102,7 @@ export interface RecoveryCursorState {
 	readonly gatewayDbIdentity?: string;
 }
 
-export type RecoveryGateResult = "acked" | "duplicate" | "unavailable";
+export type RecoveryGateResult = "acked" | "declined" | "duplicate" | "unavailable";
 
 const EMPTY_STATE: RecoveryCursorState = {
 	recoveredThrough: {},
@@ -121,7 +121,9 @@ export function recoveryCursorPath(home: string = adapterHome()): string {
 /** Snowflake-keyed in-flight/acked gate shared by the live and recovery send paths. */
 export class RecoveryGate {
 	readonly #pending = new Map<string, Promise<RecoveryGateResult>>();
-	readonly #acked = new Set<string>();
+	// An outbox completion write may fail after acknowledgement. Retain the
+	// disposition so retrying the write cannot charge a decline to the quota.
+	readonly #acked = new Map<string, "acked" | "declined">();
 	#generation = 0;
 
 	constructor(readonly limit = 10_000) {
@@ -137,16 +139,17 @@ export class RecoveryGate {
 	join(messageId: string, attempt: () => Promise<RecoveryGateResult>): Promise<RecoveryGateResult> {
 		const pending = this.#pending.get(messageId);
 		if (pending) return pending;
-		if (this.#acked.has(messageId)) return Promise.resolve("duplicate");
+		const cached = this.#acked.get(messageId);
+		if (cached) return Promise.resolve(cached === "declined" ? cached : "duplicate");
 		const generation = this.#generation;
 		const attemptPromise = Promise.resolve()
 			.then(attempt)
 			.then(
 				(verdict) => {
 					this.#pending.delete(messageId);
-					if (verdict === "acked" && generation !== this.#generation) return "unavailable";
-					if (verdict === "acked") {
-						this.#acked.add(messageId);
+					if (verdict === "acked" || verdict === "declined") {
+						if (generation !== this.#generation) return "unavailable";
+						this.#acked.set(messageId, verdict);
 						this.forgetBeyond(this.limit);
 					}
 					return verdict;
@@ -173,7 +176,7 @@ export class RecoveryGate {
 
 	/** Bounded memory: forget acked ids beyond the limit (least-recently added first). */
 	forgetBeyond(limit: number): void {
-		while (this.#acked.size > limit) this.#acked.delete(this.#acked.values().next().value as string);
+		while (this.#acked.size > limit) this.#acked.delete(this.#acked.keys().next().value as string);
 	}
 }
 

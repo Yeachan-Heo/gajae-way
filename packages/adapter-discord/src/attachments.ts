@@ -85,18 +85,18 @@ export function selectImageAttachments(message: AttachmentCarrier): AttachmentLi
 	return collectAttachments(message).filter(isImageAttachment);
 }
 
-/** PNG/JPEG attachments accepted as native prompt inputs, never fetching other formats. */
-/** Stable identity for the image bytes a message currently points at. */
+/** Bind replay to attachment order, identity and every descriptor in the body.
+ * Native image URLs are not rendered, so refreshing their signatures is safe. */
 export function imageSourceIdentity(message: AttachmentCarrier): string {
-	return selectNativeImageAttachments(message)
-		.map((attachment) => {
-			const stable =
-				attachment.id ?? `${attachment.name ?? ""}\u0000${attachment.size ?? ""}\u0000${attachment.contentType ?? ""}`;
-			return stable;
-		})
-		.join("\u0001");
+	return JSON.stringify(
+		collectAttachments(message).map((attachment) => [
+			attachment.id ?? [attachment.name, attachment.size, attachment.contentType],
+			describeAttachment(attachment),
+		]),
+	);
 }
 
+/** PNG/JPEG attachments accepted as native prompt inputs, never fetching other formats. */
 export function selectNativeImageAttachments(message: AttachmentCarrier): AttachmentLike[] {
 	return collectAttachments(message).filter(isNativeImageAttachment);
 }
