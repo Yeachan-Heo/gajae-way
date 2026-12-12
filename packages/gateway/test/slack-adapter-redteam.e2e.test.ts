@@ -89,11 +89,12 @@ test("RT-SLACK-20 unconfigured unmentioned Slack channel is context only", async
 test("RT-SLACK-21 mention-open engages and persona markup is escaped at Slack boundary", async () => {
 	const f = await fixture({ "slack:C1": { engagement: "mention-open" } });
 	expect((await f.adapter.requestInbound("C1:1.0", origin, "addressed", engagement))?.engaged).toBe(true);
-	await settle();
+	await eventually(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.turns).toHaveLength(1);
 	// A channel mention is answered in a thread rooted at the triggering message.
 	expect(f.posts).toEqual([["C1", "&lt;script&gt;&amp;", "1.0"]]);
-	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
+	const [delivery] = f.database.outbox.rows();
+	expect(f.database.inbox.lookupMessageIdAlias("C1:9.0", "slack/channel/C1")).toBe(`post/${delivery?.delivery_id}`);
 });
 
 test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Telegram", async () => {
