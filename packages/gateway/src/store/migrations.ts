@@ -958,10 +958,10 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				ALTER TABLE broker_operations_v43 RENAME TO broker_operations;
 				CREATE INDEX IF NOT EXISTS broker_operations_completed ON broker_operations(state, completed_at);
 			`);
-		host.database
-			.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-			.run(43, new Date().toISOString());
-	});
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(43, new Date().toISOString());
+		});
 	}
 	if (current < 44) {
 		host.withTransaction(() => {

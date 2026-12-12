@@ -1919,7 +1919,7 @@ export class MonitorPropagator {
 					if (updated) noDeliveryRecorded = true;
 				}
 				// Check for change-only suppression (issue #930)
-				const changeOnlySuppressed: Array<{ eventId: string; reason: string }> = [];
+				const changeOnlySuppressed: Array<{ eventId: string }> = [];
 				if (monitor.changeOnlyPolicy && target) {
 					const audienceKey = originKey(target.origin);
 					for (const entry of nonSilentEntries) {
@@ -1932,13 +1932,13 @@ export class MonitorPropagator {
 							);
 							if (lastDelivered === fullEntry.revision) {
 								// Duplicate revision - suppress delivery but record observation
-								changeOnlySuppressed.push({ eventId: entry.eventId, reason: "fact_suppressed" });
+								changeOnlySuppressed.push({ eventId: entry.eventId });
 							}
 						}
 					}
 				}
 				// Mark change-only suppressed entries as authored_no_delivery
-				for (const { eventId, reason } of changeOnlySuppressed) {
+				for (const { eventId } of changeOnlySuppressed) {
 					if (this.#database.monitors.authoredOutput(eventId) === undefined) continue;
 					const updated = this.#database.transaction((tx) =>
 						this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId),
