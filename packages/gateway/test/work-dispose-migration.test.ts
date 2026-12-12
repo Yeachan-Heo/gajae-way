@@ -7,6 +7,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
 		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
+		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
+		INSERT INTO monitors VALUES ('existing');
+		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY);
 		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);`);
 		const states = ["running", "attempt_ended", "awaiting_operator", "awaiting_checks", "stalled", "done", "aborted"];
@@ -31,6 +34,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 			instanceId: "test",
 			withTransaction: (run) => db.transaction(run)(),
 			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT change_only_policy FROM monitors WHERE monitor_id = 'existing'").get()).toEqual({
+			change_only_policy: 0,
 		});
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);

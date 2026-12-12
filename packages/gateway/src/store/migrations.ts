@@ -1028,6 +1028,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					PRIMARY KEY(monitor_id, origin_key, fact_key),
 					FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id)
 				);
+				CREATE INDEX IF NOT EXISTS monitor_fact_history ON monitor_delivered_facts(monitor_id, admission);
 				CREATE TABLE IF NOT EXISTS monitor_fact_reservations (
 					admission INTEGER PRIMARY KEY AUTOINCREMENT,
 					monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),

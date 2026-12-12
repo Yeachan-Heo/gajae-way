@@ -193,7 +193,7 @@ export class OutboxGroup {
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
 		// Use admission order, not ACK order: a late confirm must not undo a newer revision.
-		this.#db
+		const recorded = this.#db
 			.prepare(
 				`INSERT INTO monitor_delivered_facts (monitor_id, origin_key, fact_key, revision, admission)
 			 SELECT monitor_id, origin_key, fact_key, revision, admission FROM monitor_fact_reservations
@@ -203,6 +203,22 @@ export class OutboxGroup {
 			 WHERE excluded.admission > monitor_delivered_facts.admission`,
 			)
 			.run(tx, deliveryId);
+		if (recorded.changes > 0) {
+			// Bound confirmed history per monitor. Pending obligations never count toward eviction.
+			const monitors = this.#db
+				.prepare("SELECT DISTINCT monitor_id FROM monitor_fact_reservations WHERE delivery_id = ?")
+				.all(deliveryId) as Array<{ monitor_id: string }>;
+			for (const { monitor_id } of monitors) {
+				this.#db
+					.prepare(
+						`DELETE FROM monitor_delivered_facts WHERE rowid IN (
+							SELECT rowid FROM monitor_delivered_facts WHERE monitor_id = ?
+							ORDER BY admission DESC LIMIT -1 OFFSET 4096
+						)`,
+					)
+					.run(tx, monitor_id);
+			}
+		}
 		this.#releaseFacts(tx, deliveryId);
 		return "transitioned";
 	}

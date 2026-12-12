@@ -2,6 +2,34 @@ import { expect, test } from "bun:test";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { Store } from "../src/store";
 
+test("confirmed history evicts the oldest admissions without releasing pending facts", async () => {
+	const store = await Store.open(":memory:");
+	try {
+		const { monitorId } = new MonitorRegistry(store).add({
+			name: "history",
+			trigger: { kind: "webhook", route: "history" },
+			eventTypes: ["changes"],
+			changeOnlyPolicy: true,
+		});
+		store.transaction((tx) => {
+			for (const deliveryId of ["pending", "batch", "retry"]) {
+				store.outbox.enqueue(tx, { deliveryId, turnId: deliveryId, originKey: "room", payloadJson: "{}" });
+			}
+			const reserve = (id: string, key: string) =>
+				store.outbox.reserveMonitorFact(tx, id, monitorId, "room", key, "v1");
+			expect(reserve("pending", "waiting")).toBe(true);
+			for (let i = 0; i <= 4096; i++) reserve("batch", `key-${i}`);
+			store.outbox.confirm(tx, "batch");
+			expect(reserve("retry", "waiting")).toBe(false);
+			expect(reserve("retry", "key-1")).toBe(false);
+			expect(reserve("retry", "key-4096")).toBe(false);
+			expect(reserve("retry", "key-0")).toBe(true);
+		});
+	} finally {
+		store.close();
+	}
+});
+
 test("fact reservations roll back with enqueue and late confirms cannot regress newer facts", async () => {
 	const store = await Store.open(":memory:");
 	try {

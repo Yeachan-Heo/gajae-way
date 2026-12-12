@@ -46,6 +46,8 @@ On update only, `contextRollTokens: null` clears the threshold; creating a monit
 
 `changeOnlyPolicy` (optional boolean, default `false`) asks the author to include a stable `factKey` and a `revision` together for change-only channel or owner notifications. Notes without the pair follow normal delivery rules. For each monitor and target origin, a pending delivery reserves each included fact and revision. Repeated observations remain in the event history but are omitted from the message. Confirmation records the last revision per fact; expiry releases the reservation without recording success. A changed revision, including a return to an earlier value after a confirmed change, is reportable.
 
+Each monitor retains up to 4,096 confirmed origin/fact pairs across all targets, ordered by admission rather than acknowledgement time. An evicted fact is reportable again. Pending reservations are not evicted by this limit.
+
 `overlap` decides what a new fire does while an earlier event of the same monitor still owes an authoring turn (stage `admitted`, `batched`, `dispatched`, or `failed` awaiting retry):
 
 - `queue` (default) admits it behind the predecessor. A monitor slower than its cadence then stacks up and its later reports describe old state.
