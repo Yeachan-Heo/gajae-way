@@ -12,14 +12,16 @@ import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 async function startGateway(path: string): Promise<Server> {
 	const server = createServer((socket) => {
 		let negotiated = false;
-		socket.on("data", () => {
+		socket.on("data", async () => {
 			if (negotiated) return;
 			negotiated = true;
+			// Exercise the window between login and negotiation across several log polls.
+			await Bun.sleep(80);
 			socket.write(
 				encodeFrame({
 					v: PROFILE_VERSION,
 					type: "negotiated",
-					payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
+					payload: { profileVersion: PROFILE_VERSION, capabilities: ["chat.images"] },
 				}),
 			);
 		});
@@ -137,17 +139,16 @@ Client.prototype.login = async function () {
 				timedOut = outcome === "timeout";
 				if (timedOut) child.kill();
 			} else {
-				// Successful startup must stay resident, then release its lock on SIGTERM.
-				let loginObserved = false;
+				// Login precedes the gateway hello. Killing at login can break the reply pipe.
+				let startupLog = "";
 				for (let attempt = 0; attempt < 100; attempt++) {
 					const log = Bun.file(join(home, "adapter-discord.log"));
-					if ((await log.exists()) && (await log.text()).includes("fixture login succeeded")) {
-						loginObserved = true;
-						break;
-					}
+					if (await log.exists()) startupLog = await log.text();
+					if (startupLog.includes("Discord adapter connected to gateway.")) break;
 					await Bun.sleep(20);
 				}
-				expect(loginObserved).toBe(true);
+				expect(startupLog).toContain("fixture login succeeded");
+				expect(startupLog).toContain("Discord adapter connected to gateway.");
 				expect(child.exitCode).toBeNull();
 				child.kill("SIGTERM");
 			}
