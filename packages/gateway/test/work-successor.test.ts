@@ -982,7 +982,21 @@ test("response-only successor replacement preserves its original owner and null 
 	await until(() => f.db.work.workAttemptGet(replacement.opRef)?.settledAt != null);
 	expect(f.db.work.workAttemptGet(replacement.opRef)?.decision).toBe("no_target");
 	expect(f.db.outbox.rows()).toHaveLength(0);
-	expect(f.db.inbox.pendingCount("discord/channel/caller-owner")).toBe(0);
+	// Response-only completions stay silent; the predecessor's execution hold
+	// independently owes its captured owner one private intervention (#934).
+	const holdEvent = f.job("predecessor").holdEvents?.[0];
+	expect(holdEvent).toMatchObject({
+		opRef: f.first.opRef,
+		state: "awaiting_operator",
+		sequence: 1,
+		routing: "admitted",
+	});
+	const inbox = f.db.core
+		.collectOpenWork("all")
+		.inbound.filter((row) => row.originKey === "discord/channel/caller-owner" && row.state === "pending");
+	expect(inbox.filter((row) => row.messageId === holdEvent?.id && row.source === "lane_report")).toHaveLength(1);
+	expect(inbox.filter((row) => row.messageId !== holdEvent?.id)).toHaveLength(0);
+	expect(f.db.inbox.pendingOldest("discord/channel/caller-owner")?.body).not.toContain("private replacement answer");
 	expect(f.db.inbox.pendingCount("discord/channel/recovery-owner")).toBe(0);
 	expect(f.notices).toEqual([]);
 	expect(f.db.work.workAttemptGet(f.first.opRef)).toMatchObject({

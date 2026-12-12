@@ -466,6 +466,37 @@ export class WorkLaneManager {
 					? { laneParentAvailable: this.#db.work.laneParentAvailable(admission.report.parentName) }
 					: {}),
 			};
+			if (record.state === "awaiting_operator" || record.state === "stalled") {
+				const owner = runtimeAuthorizationOwner(current);
+				// Only enrich an admission proven private in this transaction. The
+				// existing sanitized public attempt fallback must not gain hold evidence.
+				const reuse =
+					admission?.kind === "persona" &&
+					owner?.kind === "persona" &&
+					owner.originKey === admission.row.originKey &&
+					!admission.holdReason &&
+					checks.personaSessionExists &&
+					!checks.personaMessageExists;
+				record = this.#recordHold(
+					tx,
+					current.sessionKey.slice("work/task/".length),
+					record,
+					{
+						...current,
+						...patch,
+						decision: current.decision,
+					},
+					admission?.kind === "persona" ? admission.row.body : admission?.report.body,
+					reuse ? current.reportId : undefined,
+				);
+				const event = record.holdEvents?.at(-1);
+				if (reuse && event?.id === current.reportId && admission?.kind === "persona")
+					admission = {
+						...admission,
+						row: { ...admission.row, body: event.body },
+						fallbackPayload: { ...admission.fallbackPayload, text: event.body },
+					};
+			}
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
@@ -2657,7 +2688,14 @@ export class WorkLaneManager {
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const effects = this.#db.transaction((tx): ChecksReportEffects => {
-			this.#putJob(name, settled, tx);
+			this.#putJob(name, settled, tx, text);
+			// A privately admitted intervention replaces this internal checks
+			// report. Preserve existing sanitized fallback behavior otherwise.
+			if (
+				(settled.state === "awaiting_operator" || settled.state === "stalled") &&
+				parseLaneJobRecord(this.#db.work.laneJobJson(job.jobId)!).holdEvents?.at(-1)?.routing === "admitted"
+			)
+				return {};
 			if (parent?.kind === "persona") {
 				const refused =
 					Boolean(this.#options.personaHold?.(parent.originKey)) ||
@@ -2719,11 +2757,140 @@ export class WorkLaneManager {
 		});
 		return payload;
 	}
-	#putJob(name: string, job: LaneJobRecord, tx?: WriteTx): void {
-		const write = (inner: WriteTx) =>
-			this.#db.work.putLaneJob(inner, { ...job, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(job) });
+	#putJob(name: string, job: LaneJobRecord, tx?: WriteTx, report?: string): void {
+		const write = (inner: WriteTx) => {
+			const record = this.#recordHold(inner, name, job, undefined, report);
+			this.#db.work.putLaneJob(inner, {
+				...record,
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify(record),
+			});
+		};
 		if (tx) write(tx);
 		else this.#db.transaction(write);
+	}
+	/** A state edge, its private owner admission and routing receipt share one commit. */
+	#recordHold(
+		tx: WriteTx,
+		name: string,
+		job: LaneJobRecord,
+		runtime?: WorkAttemptRuntime,
+		report?: string,
+		privateReportId?: string,
+	): LaneJobRecord {
+		const json = this.#db.work.laneJobJson(job.jobId);
+		const previous = json === undefined ? undefined : parseLaneJobRecord(json);
+		const history = previous?.holdEvents ?? job.holdEvents ?? [];
+		const retained = history.length ? { ...job, holdEvents: history } : job;
+		if (job.state !== "awaiting_operator" && job.state !== "stalled") return retained;
+		const last = job.attempts.at(-1);
+		const existing = previous?.state === job.state ? history.at(-1) : undefined;
+		// Polling and startup never create events for historical holds. Settlement
+		// may enrich a previously emitted uncertain event without re-announcing it.
+		if (previous?.state === job.state && (!existing || !runtime || existing.opRef !== last?.opRef)) return retained;
+		runtime ??= last ? this.#attemptByOpRef(last.opRef) : undefined;
+		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const sequence = existing?.sequence ?? (history.at(-1)?.sequence ?? 0) + 1;
+		const reportRef = `hold-${createHash("sha256")
+			.update(JSON.stringify([last?.opRef ?? null, job.state, sequence]))
+			.digest("hex")}`;
+		const id = existing?.id ?? privateReportId ?? workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
+		const execution = runtime?.turnEndObservedAt
+			? ("ended" as const)
+			: runtime?.terminal?.reasonCode === "send_rejected" &&
+					runtime.terminal.refusalCode === "busy" &&
+					!hasAcceptanceEvidence(runtime)
+				? ("not_admitted" as const)
+				: ("unproven" as const);
+		const observationActive = last !== undefined && last.endedAt === undefined;
+		const reason = utf8Prefix(sanitizeDiagnostic(job.escalations.at(-1) ?? `lane entered ${job.state}`), 512);
+		const nextAction =
+			execution === "unproven"
+				? "Reconcile execution and external effects with the owner. Do not replay, resume or take over this checkout without execution-end proof."
+				: "Owner: inspect the blocker and verified artifacts; resolve it before an explicit resume. This event grants no replay or takeover authority.";
+		const text = utf8Prefix(
+			`[lane ${name}] ${job.state}: Automatic continuation stopped.\nReason: ${reason}\nOwner: ${owner?.kind === "persona" ? owner.originKey : owner?.kind === "lane" ? owner.name : "missing"}\nExecution: ${execution}; observation ${observationActive ? "active" : "inactive"}.\nNext safe action: ${nextAction}${report ? `\nAttempt: ${report}` : ""}`,
+			2048,
+		);
+		if (existing)
+			return {
+				...retained,
+				holdEvents: [
+					...history.slice(0, -1),
+					{ ...existing, reason, body: text, execution, observationActive, nextAction },
+				],
+			};
+		let routing: "admitted" | "no_target" = privateReportId ? "admitted" : "no_target";
+		if (
+			!privateReportId &&
+			owner?.kind === "persona" &&
+			!this.#options.personaHold?.(owner.originKey) &&
+			this.#db.bindings.getSessionRecord(owner.originKey)
+		) {
+			const target = parseOriginKey(owner.originKey);
+			if (target && PERSONA_PARENT_PLATFORMS.includes(target.platform)) {
+				workAssert(
+					this.#db.inbox.enqueue(tx, {
+						messageId: id,
+						originKey: owner.originKey,
+						originRefJson: JSON.stringify(target),
+						body: text,
+						receivedAt: job.updatedAt,
+						source: "lane_report",
+					}),
+				);
+				routing = "admitted";
+			}
+		} else if (!privateReportId && owner?.kind === "lane" && this.#db.work.laneParentAvailable(owner.name)) {
+			// Private control evidence never falls back to the root's public chat.
+			this.#db.work.laneReportInsert(
+				tx,
+				{ reportId: id, parentName: owner.name, childName: name, childOpRef: reportRef, body: text, root: null },
+				job.updatedAt,
+			);
+			routing = "admitted";
+		}
+		const event: NonNullable<LaneJobRecord["holdEvents"]>[number] = {
+			id,
+			sequence,
+			opRef: last?.opRef ?? null,
+			at: job.updatedAt,
+			state: job.state,
+			reason,
+			body: text,
+			owner,
+			execution,
+			observationActive,
+			nextAction,
+			routing,
+			...(routing === "no_target"
+				? { routingFailure: owner ? ("owner_unavailable" as const) : ("owner_missing" as const) }
+				: {}),
+		};
+		if (routing === "admitted" && !privateReportId)
+			queueMicrotask(() => {
+				// A rollback must not nudge an uncommitted event. Inbox/lane report
+				// recovery remains authoritative if this best-effort nudge is lost.
+				if (this.#stopped) return;
+				const saved = this.#db.work.laneJobJson(job.jobId);
+				if (!saved) return;
+				const current = parseLaneJobRecord(saved);
+				if (
+					(current.state !== "awaiting_operator" && current.state !== "stalled") ||
+					!current.holdEvents?.some((entry) => entry.id === id)
+				)
+					return;
+				void this.#dispatchChecksEffects(
+					owner?.kind === "persona"
+						? { persona: owner.originKey }
+						: owner?.kind === "lane"
+							? { laneParent: owner.name }
+							: {},
+				).catch(() => {
+					console.error(`work_hold_nudge_failed reportId=${id}`);
+				});
+			});
+		return { ...retained, holdEvents: [...history, event].slice(-32) };
 	}
 	async #drainLaneReports(parentName: string): Promise<void> {
 		if (this.#stopped) return;
