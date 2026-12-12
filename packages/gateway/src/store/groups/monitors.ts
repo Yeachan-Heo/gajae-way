@@ -5,6 +5,15 @@ import {
 	type ProtocolFailureReason,
 } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
+import {
+	applyCoverage,
+	type CoverageClaim,
+	type CoverageState,
+	coverageEnabledKey,
+	coverageInterval,
+	readCoverage,
+	saveCoverage,
+} from "../monitor-coverage";
 import type { WriteTx } from "../tx";
 
 /** Durable cron catch-up diagnostics for one monitor (issue #157), stored in `meta`. */
@@ -148,6 +157,80 @@ export class MonitorsGroup {
 	constructor(core: StoreCore) {
 		this.#core = core;
 		this.#db = core.groupDb("monitors");
+	}
+
+	coverage(monitorId: string): CoverageState {
+		return readCoverage(this.#core, monitorId);
+	}
+
+	resolveCoverage(_tx: WriteTx, monitorId: string, input: Omit<CoverageClaim, "actor">): void {
+		const interval = coverageInterval(input);
+		if (
+			typeof input.claimId !== "string" ||
+			!input.claimId.trim() ||
+			input.claimId.length > 200 ||
+			typeof input.evidence !== "string" ||
+			!input.evidence.trim() ||
+			input.evidence.length > 1000
+		)
+			throw new Error("coverage claim requires bounded identity and evidence");
+		const state = this.coverage(monitorId);
+		applyCoverage(state, {
+			...interval,
+			claimId: `operator:${input.claimId}`,
+			evidence: input.evidence,
+			actor: "local-operator",
+		});
+		saveCoverage(this.#core, monitorId, state);
+	}
+
+	/** No dispatch or publication: only durable successful event evidence can subtract ranges. */
+	reconcileCoverage(_tx: WriteTx, monitorId: string): void {
+		const state = this.coverage(monitorId);
+		if (!state.pending.length) return;
+		state.pending = state.pending.filter((entry) => {
+			const event = this.eventGet(entry.eventId);
+			if (!event || (event.stage !== "delivered" && event.stage !== "authored_no_delivery")) return true;
+			applyCoverage(
+				state,
+				{
+					...entry.interval,
+					claimId: `event:${entry.eventId}`,
+					evidence: `monitor-event:${entry.eventId}`,
+					actor: "monitor",
+				},
+				entry.eventType,
+			);
+			return false;
+		});
+		saveCoverage(this.#core, monitorId, state);
+	}
+
+	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {
+		const state = this.coverage(monitorId);
+		const gap = state.gaps.find((gap) => gap.eventId === eventId);
+		if (!gap || gap.escalated || !gap.remaining.length || this.eventGet(eventId)?.stage !== "failed_no_retry")
+			return false;
+		gap.escalated = true;
+		saveCoverage(this.#core, monitorId, state);
+		return true;
+	}
+
+	#recordCoverageFailure(eventId: string, reason: string): void {
+		const event = this.eventGet(eventId);
+		if (!event || (event.stage !== "failed" && event.stage !== "failed_no_retry")) return;
+		const state = this.coverage(event.monitor_id);
+		const entry = state.pending.find((entry) => entry.eventId === eventId);
+		if (!entry || state.gaps.some((gap) => gap.eventId === eventId)) return;
+		state.gaps.push({
+			...entry,
+			remaining: [entry.interval],
+			reason,
+			openedAt: new Date().toISOString(),
+			escalated: false,
+			claims: [],
+		});
+		saveCoverage(this.#core, event.monitor_id, state);
 	}
 
 	openCount(): number {
@@ -349,6 +432,13 @@ export class MonitorsGroup {
 			overlap?: "queue" | "skip";
 		},
 	): string | undefined {
+		const continuous =
+			this.#core.metaGet(coverageEnabledKey(row.monitorId)) === "true"
+				? (this.#db.prepare("SELECT enabled FROM monitors WHERE monitor_id = ?").get(row.monitorId) as
+						| { enabled: number }
+						| undefined)
+				: undefined;
+		const interval = continuous?.enabled ? coverageInterval(JSON.parse(row.payloadJson)?.coverage) : undefined;
 		if (row.overlap === "skip") this.#supersedeFailedPredecessors(tx, row.monitorId, row.eventId);
 		const predecessor =
 			row.overlap === "skip"
@@ -368,6 +458,11 @@ export class MonitorsGroup {
 				new Date().toISOString(),
 				...(row.overlap === "skip" ? [row.monitorId] : []),
 			) as { skipped_by: string | null } | null;
+		if (interval && !inserted?.skipped_by) {
+			const state = this.coverage(row.monitorId);
+			state.pending.push({ eventId: row.eventId, eventType: row.eventType, interval });
+			saveCoverage(this.#core, row.monitorId, state);
+		}
 		return inserted?.skipped_by ?? undefined;
 	}
 
@@ -598,6 +693,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				"UPDATE monitor_events SET stage = ?, batch_id = COALESCE(?, batch_id), updated_at = ? WHERE event_id = ? AND stage <> 'contract_unmet'",
 			)
 			.run(tx, stage, batchId, new Date().toISOString(), eventId);
+		this.#recordCoverageFailure(eventId, stage);
 	}
 
 	settleForTurn(tx: WriteTx, turnId: string, stage: "delivered" | "authored"): void {
@@ -964,6 +1060,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		options?: MonitorFailureOptions & { sessionId?: string; opRef?: string },
 	): void {
 		const protocolFailure = options?.protocolFailure;
+		this.#recordCoverageFailure(eventId, code);
 		if (protocolFailure) {
 			if (!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(protocolFailure.reason))
 				throw new Error("invalid monitor protocol failure reason");
