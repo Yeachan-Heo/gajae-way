@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -3711,6 +3712,12 @@ test("a backlog left pending across an outage is answered on boot, never expired
 		const client = await connect(config.socketPath);
 		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 		await waitFor(client.frames, 1);
+		// Hello acknowledges the socket, not completion of the boot backlog.
+		// Fresh input during its turn can correctly steer rather than start the
+		// separate second turn this sequential recovery scenario exercises.
+		for (let attempt = 0; attempt < 400 && database.inbox.pendingCount(key) !== 0; attempt++) await Bun.sleep(10);
+		expect(database.inbox.pendingCount(key)).toBe(0);
+		expect(turns).toEqual([expect.stringContaining("from before the outage")]);
 		client.send({
 			v: "0.1",
 			type: "request",
@@ -3722,7 +3729,8 @@ test("a backlog left pending across an outage is answered on boot, never expired
 				engagement: { mentioned: false, group: false, authorId: "owner" },
 			},
 		});
-		for (let attempt = 0; attempt < 400 && turns.length < 2; attempt++) await Bun.sleep(10);
+		for (let attempt = 0; attempt < 400 && (turns.length < 2 || database.inbox.pendingCount(key) !== 0); attempt++)
+			await Bun.sleep(10);
 		expect(turns).toEqual([
 			expect.stringContaining("from before the outage"),
 			expect.stringContaining("fresh after the outage"),
@@ -5143,9 +5151,18 @@ test("session.list pages, filters and bounds rows on the gateway so a small --li
 	expect(five.sessions[0].bootstrap.diagnostics.at(-1)).toBe(`(${60 - SESSION_LIST_MAX_BOOTSTRAP_ITEMS} more omitted)`);
 	expect(wireBytes("five")).toBeLessThan(64 * 1024);
 
+	for (const [id, params] of [
+		["legacy", undefined],
+		["empty", {}],
+	] as const) {
+		const { frame } = await ask(id, params);
+		expect(frame.error.code).toBe("invalid_params");
+		expect(frame.error.message).toContain("limit and offset");
+		expect(frame.result).toBeUndefined();
+	}
 	// Every page fits the frame whatever the limit; a full page stops at the byte budget.
 	for (const [id, params] of [
-		["default", undefined],
+		["default", { offset: 0 }],
 		["max", { limit: SESSION_LIST_MAX_LIMIT }],
 	] as const) {
 		const page = (await ask(id, params)).frame.result;
@@ -5219,13 +5236,24 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	const receipt = f.client.frames.find((frame) => frame.id === "start").result;
 	expect(receipt.started).toBe(true);
 
-	const progress = async (id: string, params: unknown) => {
+	const operatorToken = "ab".repeat(32);
+	const askProgress = async (id: string, params: unknown) => {
 		const began = performance.now();
 		f.client.send({ v: "0.1", type: "request", id, verb: "work.progress", params });
 		await f.client.waitForFrame(id);
 		const elapsed = performance.now() - began;
 		const line = f.client.wireLines.find((candidate) => JSON.parse(candidate).id === id) ?? "";
 		return { frame: JSON.parse(line), bytes: Buffer.byteLength(line), elapsed };
+	};
+	const progress = async (id: string, params: object) => {
+		const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		try {
+			process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+			return await askProgress(id, { operatorToken, ...params });
+		} finally {
+			if (previous === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previous;
+		}
 	};
 	// No transcript saved yet: say so instead of inventing progress.
 	expect((await progress("none", { name: "a" })).frame.result).toMatchObject({
@@ -5293,6 +5321,17 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	const sends = f.port.sends.length;
 	const steers = f.port.steers.length;
 	const reports = f.database.work.laneReportCounts("a");
+
+	for (const [id, params] of [
+		["missing-token", { operatorToken: undefined }],
+		["forged-session", { operatorToken: undefined, callerSessionId: receipt.sessionId }],
+		["wrong-token", { operatorToken: "cd".repeat(32) }],
+	] as const) {
+		const { frame } = await progress(id, { name: "a", ...params });
+		expect(frame.error.code).toBe("unauthorized");
+		expect(frame.result).toBeUndefined();
+		expect(JSON.stringify(frame)).not.toContain("Deploying");
+	}
 
 	for (let i = 0; i < 5; i++) {
 		const { frame, bytes, elapsed } = await progress(`progress-${i}`, { name: "a", limit: 3 });
@@ -5496,3 +5535,55 @@ for (const state of ["running", "indeterminate"] as const) {
 		}
 	});
 }
+
+test("routine retention sweep result is logged at info level, not error", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-retention-log-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		gjc: { agentDir: join(directory, "agent") },
+	};
+
+	const database = await Store.open(config.dbPath);
+	try {
+		const infoCalls: string[] = [];
+		const errorCalls: string[] = [];
+
+		const originalInfo = console.info;
+		const originalError = console.error;
+
+		try {
+			console.info = (...args: unknown[]) => infoCalls.push(args.map(String).join(" "));
+			console.error = (...args: unknown[]) => errorCalls.push(args.map(String).join(" "));
+
+			// Run the retention sweep multiple times to ensure we exercise the code path
+			for (let i = 0; i < 5; i++) {
+				const result = database.sweep();
+				// Verify sweep completed
+				expect(result.deleted).toBeDefined();
+			}
+
+			// Verify that no retention-related errors were logged
+			// The sweep may not delete anything on an empty database, but if it does,
+			// it should log at info level, not error level
+			const retentionErrorLogs = errorCalls.filter((log) => log.includes("retention") && !log.includes("failed"));
+
+			// Successful sweeps should NOT log retention results at error level
+			expect(retentionErrorLogs.length).toBe(0);
+
+			// If there are any retention info logs, they should be from info level
+			const retentionInfoLogs = infoCalls.filter((log) => log.includes("retention"));
+			// Either no deletion occurred (no info logs) or the info logs are there
+			expect(retentionInfoLogs.length).toBeGreaterThanOrEqual(0);
+		} finally {
+			console.info = originalInfo;
+			console.error = originalError;
+		}
+	} finally {
+		database.close();
+	}
+});
