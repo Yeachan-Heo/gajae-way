@@ -29,6 +29,11 @@ function git(cwd: string, ...args: string[]) {
 	if (result.exitCode !== 0) throw new Error(result.stderr.toString());
 	return result.stdout.toString().trim();
 }
+function pushLaneCommit(cwd: string) {
+	git(cwd, "commit", "--allow-empty", "-m", "lane progress");
+	git(cwd, "push", "-u", "origin", git(cwd, "branch", "--show-current"));
+	return git(cwd, "rev-parse", "HEAD");
+}
 async function fixture(
 	maxLanes = 8,
 	initialTrigger?: string,
@@ -963,7 +968,7 @@ test("response-only successor replacement preserves its original owner and null 
 	const successor = await f.manager.start({ ...f.request(), callerSessionId: f.callerSessionId });
 	if (!successor.started) throw new Error("successor held");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
-	git(initial.cwd, "push", "-u", "origin", git(initial.cwd, "branch", "--show-current"));
+	pushLaneCommit(initial.cwd);
 	f.port.complete(successor.opRef, "first response-only answer");
 	await until(() => f.job("authorized-successor").state === "awaiting_checks");
 	f.port.setSessionState(successor.sessionId, { live: false });
@@ -1207,6 +1212,23 @@ test("store rejects an attempted successor using the predecessor checkout", asyn
 	expect(f.db.work.workAttemptGet(f.first.opRef)?.successor).toBeUndefined();
 });
 
+test("a successor pushing only its admission commit does not adopt ambient checks", async () => {
+	const f = await fixture(8, undefined, {
+		checkStatusClient: {
+			async getCheckStatus(headSha) {
+				return { prNumber: 701, headSha, status: "pending", failingChecks: [] };
+			},
+		},
+	});
+	const successor = await f.manager.start(f.request());
+	if (!successor.started) throw new Error("unexpected successor hold");
+	const cwd = f.job("authorized-successor").lane.worktreePath;
+	git(cwd, "push", "-u", "origin", git(cwd, "branch", "--show-current"));
+	f.port.complete(successor.opRef, "review only");
+	await until(() => f.job("authorized-successor").state === "attempt_ended");
+	expect(f.job("authorized-successor").awaitingChecks).toBeUndefined();
+});
+
 async function successorAwaitingChecks() {
 	let status: "pending" | "red" = "pending";
 	const checks: CheckStatusClient = {
@@ -1218,10 +1240,10 @@ async function successorAwaitingChecks() {
 	const successor = await f.manager.start(f.request());
 	if (!successor.started) throw new Error("unexpected successor hold");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
-	const branch = git(initial.cwd, "branch", "--show-current");
-	git(initial.cwd, "push", "-u", "origin", branch);
+	const headSha = pushLaneCommit(initial.cwd);
 	f.port.complete(successor.opRef, "first isolated work completed");
 	await until(() => f.job("authorized-successor").state === "awaiting_checks");
+	expect(f.job("authorized-successor").awaitingChecks).toMatchObject({ headSha, prNumber: 701 });
 	return {
 		f,
 		successor,
@@ -1284,7 +1306,7 @@ test("source forward link survives definitive completion, check repair, restart 
 	const successor = await f.manager.start(f.request());
 	if (!successor.started) throw new Error("successor held");
 	const link = f.db.work.workAttemptGet(f.first.opRef)!.successor;
-	git(f.runtime.cwd, "push", "-u", "origin", git(f.runtime.cwd, "branch", "--show-current"));
+	pushLaneCommit(f.runtime.cwd);
 	f.port.status = f.liveStatus;
 	f.port.complete(f.first.opRef, "source actually finished");
 	await until(() => f.job().state === "awaiting_checks");
