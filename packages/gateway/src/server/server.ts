@@ -3651,7 +3651,6 @@ async function createInboundTurnLifecycle(
 			const recent = recentConversation(
 				options.database,
 				key,
-				origin.conversationId,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
 			);
