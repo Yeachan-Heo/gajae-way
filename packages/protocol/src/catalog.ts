@@ -577,7 +577,8 @@ export interface MonitorCoverageInterval {
 export interface MonitorCoverageClaim extends MonitorCoverageInterval {
 	claimId: string;
 	evidence: string;
-	actor: "local-operator" | "monitor";
+	actor: "socket-peer" | "monitor";
+	eventType?: string;
 }
 export interface MonitorCoverageState {
 	pending: Array<{ eventId: string; eventType: string; interval: MonitorCoverageInterval }>;
@@ -1428,12 +1429,12 @@ export interface VerbCatalogV01 {
 		};
 	};
 	"monitor.inspect": {
-		params: { readonly monitorId: string };
+		params: { readonly monitorId: string; readonly coverageOffset?: number };
 		result: {
 			readonly monitor: MonitorRecord;
 			readonly schedule: MonitorScheduleProjection;
 			readonly recentEvents: readonly MonitorEventRecord[];
-			readonly coverage: MonitorCoverageState;
+			readonly coverage: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
 		};

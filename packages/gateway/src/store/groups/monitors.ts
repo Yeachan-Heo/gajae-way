@@ -13,6 +13,7 @@ import {
 	coverageInterval,
 	readCoverage,
 	saveCoverage,
+	subtractClaim,
 } from "../monitor-coverage";
 import type { WriteTx } from "../tx";
 
@@ -177,9 +178,9 @@ export class MonitorsGroup {
 		const state = this.coverage(monitorId);
 		applyCoverage(state, {
 			...interval,
-			claimId: `operator:${input.claimId}`,
+			claimId: `socket:${input.claimId}`,
 			evidence: input.evidence,
-			actor: "local-operator",
+			actor: "socket-peer",
 		});
 		saveCoverage(this.#core, monitorId, state);
 	}
@@ -191,16 +192,13 @@ export class MonitorsGroup {
 		state.pending = state.pending.filter((entry) => {
 			const event = this.eventGet(entry.eventId);
 			if (!event || (event.stage !== "delivered" && event.stage !== "authored_no_delivery")) return true;
-			applyCoverage(
-				state,
-				{
-					...entry.interval,
-					claimId: `event:${entry.eventId}`,
-					evidence: `monitor-event:${entry.eventId}`,
-					actor: "monitor",
-				},
-				entry.eventType,
-			);
+			applyCoverage(state, {
+				...entry.interval,
+				claimId: `event:${entry.eventId}`,
+				evidence: `monitor-event:${entry.eventId}`,
+				actor: "monitor",
+				eventType: entry.eventType,
+			});
 			return false;
 		});
 		saveCoverage(this.#core, monitorId, state);
@@ -209,7 +207,12 @@ export class MonitorsGroup {
 	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {
 		const state = this.coverage(monitorId);
 		const gap = state.gaps.find((gap) => gap.eventId === eventId);
-		if (!gap || gap.escalated || !gap.remaining.length || this.eventGet(eventId)?.stage !== "failed_no_retry")
+		if (
+			!gap ||
+			gap.escalated ||
+			!gap.remaining.length ||
+			!["failed_no_retry", "skipped", "contract_unmet"].includes(this.eventGet(eventId)?.stage ?? "")
+		)
 			return false;
 		gap.escalated = true;
 		saveCoverage(this.#core, monitorId, state);
@@ -218,18 +221,20 @@ export class MonitorsGroup {
 
 	#recordCoverageFailure(eventId: string, reason: string): void {
 		const event = this.eventGet(eventId);
-		if (!event || (event.stage !== "failed" && event.stage !== "failed_no_retry")) return;
+		if (!event || !["failed", "failed_no_retry", "skipped", "contract_unmet"].includes(event.stage)) return;
 		const state = this.coverage(event.monitor_id);
 		const entry = state.pending.find((entry) => entry.eventId === eventId);
 		if (!entry || state.gaps.some((gap) => gap.eventId === eventId)) return;
-		state.gaps.push({
+		const gap: CoverageState["gaps"][number] = {
 			...entry,
 			remaining: [entry.interval],
 			reason,
 			openedAt: new Date().toISOString(),
 			escalated: false,
 			claims: [],
-		});
+		};
+		for (const claim of state.claims) if (claim.actor === "monitor") subtractClaim(gap, claim);
+		state.gaps.push(gap);
 		saveCoverage(this.#core, event.monitor_id, state);
 	}
 
@@ -418,6 +423,11 @@ export class MonitorsGroup {
 	}
 
 	delete(tx: WriteTx, id: string): boolean {
+		this.reconcileCoverage(tx, id);
+		const state = this.coverage(id);
+		const discharged = new Set(state.gaps.filter((gap) => !gap.remaining.length).map((gap) => gap.eventId));
+		if (state.gaps.some((gap) => gap.remaining.length) || state.pending.some((entry) => !discharged.has(entry.eventId)))
+			throw new Error("monitor coverage must finish or be resolved with evidence before removal");
 		return this.#db.prepare("DELETE FROM monitors WHERE monitor_id = ?").run(tx, id).changes > 0;
 	}
 
@@ -458,10 +468,11 @@ export class MonitorsGroup {
 				new Date().toISOString(),
 				...(row.overlap === "skip" ? [row.monitorId] : []),
 			) as { skipped_by: string | null } | null;
-		if (interval && !inserted?.skipped_by) {
+		if (interval) {
 			const state = this.coverage(row.monitorId);
 			state.pending.push({ eventId: row.eventId, eventType: row.eventType, interval });
 			saveCoverage(this.#core, row.monitorId, state);
+			if (inserted?.skipped_by) this.#recordCoverageFailure(row.eventId, "overlap_skip");
 		}
 		return inserted?.skipped_by ?? undefined;
 	}

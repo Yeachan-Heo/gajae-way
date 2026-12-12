@@ -199,19 +199,29 @@ coverage splits the remainder. A successful unrelated poll, elapsed time and
 `[SILENT]` alone do not resolve a gap; a quiet successful bounded poll can.
 No recovery action or external side effect is replayed by coverage accounting.
 
-An unresolved `failed_no_retry` gap queues one metadata-only intervention to the
+Previously reconciled successes also count against later gaps of the same type.
+Overlap skips and unmet contracts leave gaps, not successful evidence.
+An unresolved `failed_no_retry`, `skipped` or `contract_unmet` gap queues one metadata-only intervention to the
 monitor's configured `reportTo`, atomically with its durable escalation claim.
 Backfill is checked first; a fully reconciled gap produces no intervention.
 Without `reportTo`, the gap stays discoverable and unclaimed. Disabling a monitor
 does not erase already admitted obligations; disabled and non-continuous monitors
 do not acquire new obligations. History and claims remain after resolution.
 
-The local operator RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
-`from`, `to`, and an `evidence` reference. It journals `actor=local-operator`, rejects
+Removal is blocked until pending work succeeds or its gaps are resolved with
+evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
+claims, and concatenate remaining ranges and claims by gap event ID across pages.
+Pages are live, not snapshots. Schema 44 fences older binaries that cannot track
+admissions; rollback requires restoring the corresponding pre-upgrade database.
+
+The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
+`from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
 conflicting reuse of a claim ID and is idempotent on identical retries. Like
 `monitor.settle`, its trust boundary is the local socket's filesystem permissions
-and hello negotiation, not a separate operator credential; adapter-declared
-connections are rejected. The operator is responsible for verifying the referenced
+and hello negotiation, not a separate operator credential. All socket peers,
+including adapters, have the same authority regardless of hello metadata.
+The caller is responsible for verifying the referenced
 evidence before asserting bounded backfill or supersession.
 
 Native cron, script and watcher monitors cannot opt in: their current payloads do

@@ -7,6 +7,7 @@ import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import { coveragePage } from "../src/store/monitor-coverage";
 import { sessionPortFromScript } from "./session-port.fake";
 
 const homes: string[] = [];
@@ -61,6 +62,69 @@ async function fixture(continuousCoverage = true, enabled = true) {
 	const gaps = () => store.monitors.coverage(monitor.monitorId).gaps;
 	return { store, path, monitor, event, reconcile, gaps };
 }
+
+async function pendingFixture() {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	const admit = (hour: number, eventType = "poll") =>
+		f.store.transaction((tx) =>
+			f.store.monitors.eventCreate(tx, {
+				monitorId: id,
+				eventId: String(hour),
+				eventType,
+				overlap: "skip",
+				payloadJson: JSON.stringify({ coverage: { from: at(hour), to: at(hour + 1) } }),
+				firedAt: at(hour + 1),
+			}),
+		);
+	admit(1);
+	return { ...f, id, admit };
+}
+
+test("prior successful evidence covers matching later failures", async () => {
+	const f = await fixture();
+	f.event("first", 2, 4, "authored_no_delivery");
+	f.reconcile();
+	f.event("later", 1, 5, "failed_no_retry");
+	f.reconcile();
+	expect(f.gaps()[0]?.remaining).toEqual([
+		{ from: at(1), to: at(2) },
+		{ from: at(4), to: at(5) },
+	]);
+	f.store.transaction((tx) => {
+		f.store.monitors.eventCreate(tx, {
+			monitorId: f.monitor.monitorId,
+			eventId: "other",
+			eventType: "other",
+			payloadJson: JSON.stringify({ coverage: { from: at(2), to: at(4) } }),
+			firedAt: at(4),
+		});
+		f.store.monitors.eventUpdate(tx, "other", "failed");
+	});
+	expect(f.gaps()[1]?.remaining).toEqual([{ from: at(2), to: at(4) }]);
+});
+
+test("removal requires discharge of pending and failed intervals", async () => {
+	const f = await pendingFixture();
+	const registry = new MonitorRegistry(f.store);
+	expect(() => registry.remove(f.id)).toThrow("coverage");
+	expect(registry.get(f.id)).toBeDefined();
+	f.store.transaction((tx) => f.store.monitors.eventUpdate(tx, "1", "failed_no_retry"));
+	expect(() => registry.remove(f.id)).toThrow("coverage");
+	f.store.transaction((tx) =>
+		f.store.monitors.resolveCoverage(tx, f.id, { claimId: "manual", from: at(1), to: at(2), evidence: "verified" }),
+	);
+	expect(registry.remove(f.id)).toBe(true);
+});
+
+test("skipped intervals remain owed after predecessor succeeds", async () => {
+	const f = await pendingFixture();
+	expect(f.admit(2)).toBe("1");
+	f.store.transaction((tx) => f.store.monitors.eventUpdate(tx, "1", "authored_no_delivery"));
+	f.reconcile();
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(2), to: at(3) }]);
+	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, f.id, "2"))).toBe(true);
+});
 
 test("failed interval is closed only by fully covering successful evidence", async () => {
 	const f = await fixture();
@@ -135,7 +199,7 @@ test("manual evidence is bounded, journaled and idempotent without replay", asyn
 	f.store.transaction((tx) => f.store.monitors.resolveCoverage(tx, f.monitor.monitorId, claim));
 	expect(f.gaps()[0]?.remaining).toEqual([]);
 	expect(f.gaps()[0]?.claims).toHaveLength(1);
-	expect(f.gaps()[0]?.claims[0]?.actor).toBe("local-operator");
+	expect(f.gaps()[0]?.claims[0]?.actor).toBe("socket-peer");
 	expect(f.store.monitors.eventGet("failed")?.stage).toBe("failed_no_retry");
 	expect(() =>
 		f.store.transaction((tx) =>
@@ -212,7 +276,34 @@ test("verified backfill is reconciled before any public escalation", async () =>
 	expect(f.store.inbox.pendingOldest("discord/channel/operator")).toBeUndefined();
 });
 
-test("coverage resolve requires hello and refuses adapter connections", async () => {
+test("coverage pages bound both retained claims and repeated gap evidence", async () => {
+	const f = await fixture();
+	f.event("failed", 1, 3, "failed_no_retry");
+	const state = f.store.monitors.coverage(f.monitor.monitorId);
+	state.claims = Array.from({ length: 1024 }, (_, i) => ({
+		claimId: String(i),
+		actor: "socket-peer",
+		from: at(1),
+		to: at(2),
+		evidence: "x".repeat(1000),
+	}));
+	state.gaps[0].claims = state.claims;
+	expect(JSON.stringify(state).length).toBeGreaterThan(1048576);
+	let offset: number | undefined = 0;
+	const claims = [];
+	const applied = [];
+	while (offset !== undefined) {
+		const page = coveragePage(state, offset);
+		expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(1048576);
+		claims.push(...page.claims);
+		applied.push(...page.gaps.flatMap((gap) => gap.claims));
+		offset = page.nextOffset;
+	}
+	expect(claims).toEqual(state.claims);
+	expect(applied).toEqual(state.claims);
+});
+
+test("coverage resolve requires hello and records uniform socket provenance", async () => {
 	const f = await fixture();
 	f.event("failed", 1, 3, "failed_no_retry");
 	const home = homes.at(-1);
@@ -268,13 +359,13 @@ test("coverage resolve requires hello and refuses adapter connections", async ()
 				`${JSON.stringify({ v: "0.1", type: "request", id: mode, verb: "monitor.coverage.resolve", params: { monitorId: f.monitor.monitorId, claimId: "rpc", from: at(1), to: at(3), evidence: "receipt:rpc" } })}\n`,
 			);
 			const reply = await wait((frame) => frame.id === mode || frame.type === "error");
-			if (mode === "operator") expect(reply).toMatchObject({ type: "response", result: { done: true } });
+			if (mode !== "no-hello") expect(reply).toMatchObject({ type: "response", result: { done: true } });
 			else {
 				expect(reply.type).toBe("error");
 				expect(f.gaps()[0]?.remaining).toHaveLength(1);
 			}
 		}
-		expect(f.gaps()[0]?.claims[0]?.actor).toBe("local-operator");
+		expect(f.gaps()[0]?.claims[0]?.actor).toBe("socket-peer");
 	} finally {
 		for (const socket of sockets) socket.end();
 		await server.stop();

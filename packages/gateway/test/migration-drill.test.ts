@@ -6,6 +6,50 @@ import { join } from "node:path";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
+test("coverage storage fences schema-43 binaries on fresh databases and upgrades", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-coverage-schema-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		try {
+			expect(fresh.schemaVersion).toBe(44);
+		} finally {
+			fresh.close();
+		}
+
+		const legacy = new Database(path);
+		try {
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 43");
+			legacy.query("INSERT INTO meta (key, value) VALUES (?, ?)").run("monitor_continuous_coverage:existing", "true");
+		} finally {
+			legacy.close();
+		}
+
+		for (let reopen = 0; reopen < 2; reopen++) {
+			const upgraded = await Store.open(path);
+			try {
+				expect(upgraded.schemaVersion).toBe(44);
+				expect(upgraded.core.metaGet("monitor_continuous_coverage:existing")).toBe("true");
+			} finally {
+				upgraded.close();
+			}
+		}
+
+		const persisted = new Database(path, { readonly: true });
+		try {
+			// Old binaries read this same maximum before allowing any migrations or work.
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 44 });
+			expect(persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 44").get()).toEqual({
+				count: 1,
+			});
+		} finally {
+			persisted.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 /** Remove broker-authority and v22-v24 schema objects before replaying historical DDL; missing objects are fixture errors. */
 function dropBrokerAuthoritySchema(database: Database): void {
 	for (const table of ["inbound_messages", "lane_jobs", "work_attempt_runtime", "monitor_events", "authored_outputs"])

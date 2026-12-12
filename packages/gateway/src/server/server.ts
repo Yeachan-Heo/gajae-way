@@ -139,6 +139,7 @@ import {
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { ExpiredDeliveryRow } from "../store/groups/outbox";
+import { coveragePage } from "../store/monitor-coverage";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -2347,6 +2348,9 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.inspect": {
+			const offset = (request.params as { coverageOffset?: unknown } | undefined)?.coverageOffset ?? 0;
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "invalid coverageOffset");
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
@@ -2376,15 +2380,13 @@ async function handleRequest(
 					monitor,
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
-					coverage: options.database.monitors.coverage(monitorId),
+					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
 				},
 			});
 			return;
 		}
 		case "monitor.coverage.resolve": {
-			if (connection.adapterDeclared)
-				throw new ProtocolError("invalid_params", "coverage resolution requires the local operator connection");
 			const params = request.params as
 				| { monitorId: string; claimId: string; from: string; to: string; evidence: string }
 				| undefined;
