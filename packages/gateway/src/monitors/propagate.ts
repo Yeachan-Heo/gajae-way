@@ -918,7 +918,8 @@ export class MonitorPropagator {
 		// A failed report without a receipt is not execution-end proof, regardless
 		// of its error code. Retain the identity until correlated terminal or
 		// definitive no-send evidence resolves it (#827, #918).
-		if (isResolvedFailure(report.status) && !turn.sizeRolled) return { kind: "terminal", raw };
+		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
+			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
 		// A terminal transition that did not complete the turn (refusal, max_tokens,
 		// cancellation, missing/unknown receipt) has no result to recover: keep the
@@ -1043,10 +1044,9 @@ export class MonitorPropagator {
 				continue;
 			}
 			const state = report.status?.status;
-			// Only a resolved end retires the pointer. A `failed` report without a
-			// receipt is unresolved: keep it for a late correlated receipt
-			// instead of forgetting an identity that may still become readable (#827).
-			if (isResolvedFailure(report.status)) {
+			// Check status first: a completed result takes precedence over a busy marker.
+			// Without independent proof of non-admission, preserve the late receipt path.
+			if (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))) {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
@@ -1538,10 +1538,13 @@ export class MonitorPropagator {
 									opRef: prior.opRef,
 								});
 								const state = report.status?.status;
+								const resolvedFailure =
+									isResolvedFailure(report.status) ||
+									(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
 								heldUnresolvedStatus =
 									state === "terminal_ok"
 										? !completedAuthoringTurn(report.status)
-										: state === "failed" && !isResolvedFailure(report.status);
+										: state === "failed" && !resolvedFailure;
 								if (state === "accepted" || state === "in_flight") {
 									// Old turn still running: hold this dispatch, keep the pointer.
 									throw new AuthoringResultUnavailableError("output_pending");
@@ -1551,7 +1554,7 @@ export class MonitorPropagator {
 									// For safety, hold instead of attempting cross-session harvest.
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
-								if (isResolvedFailure(report.status)) {
+								if (resolvedFailure) {
 									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
@@ -2132,20 +2135,8 @@ export class MonitorPropagator {
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (!isResolvedFailure(report.status)) {
-					const authority = this.#database.bindings.brokerAuthority();
-					const neverAdmitted =
-						authority !== null &&
-						(this.#promptBusyRefused(prior) ||
-							prior.eventIds.every((eventId) =>
-								isDurableNoSendFailureForOperation(
-									this.#database.monitors.failure(eventId),
-									prior.sessionId,
-									prior.opRef,
-								),
-							));
-					if (!neverAdmitted) throw new AuthoringResultUnavailableError("output_pending");
-				}
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
+					throw new AuthoringResultUnavailableError("output_pending");
 				forget();
 				return undefined;
 			}
@@ -2157,6 +2148,17 @@ export class MonitorPropagator {
 		}
 		return undefined;
 	}
+	/** A moved binding needs the same complete no-send evidence as an in-place retry. */
+	#batchNeverSent(turn: AuthoringTurnPointer): boolean {
+		return (
+			this.#database.bindings.brokerAuthority() !== null &&
+			turn.eventIds.length > 0 &&
+			turn.eventIds.every((eventId) =>
+				isDurableNoSendFailureForOperation(this.#database.monitors.failure(eventId), turn.sessionId, turn.opRef),
+			)
+		);
+	}
+
 	/** Exact authority-scoped no-send evidence for this session and prompt. */
 	#promptBusyRefused(turn: AuthoringTurnPointer): boolean {
 		const authority = this.#database.bindings.brokerAuthority();
