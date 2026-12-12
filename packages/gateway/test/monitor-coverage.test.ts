@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -274,7 +274,14 @@ test("persistent escalation is atomic, deduplicated across restart, and never re
 		});
 	const first = make(f.store);
 	first.reconcileCoverage();
-	first.reconcileCoverage();
+	const claimEscalated = spyOn(f.store.monitors, "claimCoverageEscalation");
+	try {
+		expect(f.gaps()[0]?.escalated).toBe(true);
+		first.reconcileCoverage();
+		expect(claimEscalated).not.toHaveBeenCalled();
+	} finally {
+		claimEscalated.mockRestore();
+	}
 	expect(notifications).toBe(1);
 	expect(f.store.inbox.pendingOldest("discord/channel/operator")?.message_id).toBe("monitor-coverage:failed");
 	first.dispose();
@@ -310,9 +317,15 @@ test("verified backfill is reconciled before any public escalation", async () =>
 		delivery: new DeliveryService(f.store),
 		emit: () => {},
 	});
-	propagator.reconcileCoverage();
-	propagator.dispose();
-	expect(f.gaps()[0]?.remaining).toEqual([]);
+	const claimResolved = spyOn(f.store.monitors, "claimCoverageEscalation");
+	try {
+		propagator.reconcileCoverage();
+		expect(f.gaps()[0]?.remaining).toEqual([]);
+		expect(claimResolved).not.toHaveBeenCalled();
+	} finally {
+		claimResolved.mockRestore();
+		propagator.dispose();
+	}
 	expect(f.store.inbox.pendingOldest("discord/channel/operator")).toBeUndefined();
 });
 

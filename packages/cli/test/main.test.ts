@@ -1697,6 +1697,48 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"superseded",
+				"--evidence",
+				"review",
+				"--key",
+				"decision-1",
+				"--dry-run",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "superseded",
+					evidence: "review",
+					key: "decision-1",
+					dryRun: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work dispose missing reason never connects", async () => {
+		const output = await run(
+			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
+			{},
+		);
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--reason");
+	});
+
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);

@@ -2902,6 +2902,7 @@ export class MonitorPropagator {
 				this.#database.monitors.reconcileCoverage(tx, monitor.monitorId);
 				if (!monitor.reportTo) return;
 				for (const gap of this.#database.monitors.coverage(monitor.monitorId).gaps) {
+					if (!gap.remaining.length || gap.escalated) continue;
 					if (!this.#database.monitors.claimCoverageEscalation(tx, monitor.monitorId, gap.eventId)) continue;
 					this.#database.inbox.enqueue(tx, {
 						messageId: `monitor-coverage:${gap.eventId}`,
