@@ -355,6 +355,7 @@ export class WorkLaneManager {
 		this.#db = options.database;
 		this.#port = options.port;
 		options.lanes.setRecoveryGate(() => this.recover());
+		options.lanes.setCapacityReleased(() => this.#scheduleQueue());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
 		);
@@ -437,6 +438,14 @@ export class WorkLaneManager {
 		return this.#db.transaction((tx) => {
 			const current = this.#db.work.workAttemptGet(opRef);
 			const updated = this.#db.work.workAttemptUpdate(tx, opRef, expectedVersion, patch);
+			if (
+				current &&
+				updated &&
+				!hasAcceptanceEvidence(current) &&
+				hasAcceptanceEvidence(updated) &&
+				opRef.startsWith("gw-work-queue-")
+			)
+				this.#scheduleQueue(this.#rootForLane(updated.sessionKey.slice("work/task/".length))?.originKey);
 			if (
 				current &&
 				updated &&
@@ -938,7 +947,7 @@ export class WorkLaneManager {
 			const input = parseInput(fields);
 			if (!input.text.trim()) invalid("text");
 			const key = this.queueOriginKey(params);
-			if (notifyOriginKey !== undefined) validateOriginRef(parseOriginKey(notifyOriginKey));
+			this.#queueNotificationOrigin(notifyOriginKey ?? key);
 			const id = randomUUID();
 			const result = this.#db.transaction((tx): WorkQueueAddResult => {
 				if (
@@ -1002,6 +1011,12 @@ export class WorkLaneManager {
 		await this.#autoAdvanceQueue(key);
 		return { set: true, limit };
 	}
+	#queueNotificationOrigin(key: string): OriginRef {
+		const target = validateOriginRef((this.#db.bindings.getOriginByKey(key) ?? parseOriginKey(key)) as OriginRef);
+		if (target.platform === "monitor" || target.platform === "work")
+			throw new ProtocolError("invalid_params", "queue notifications require a chat or loopback origin");
+		return target;
+	}
 	#scheduleQueue(origin?: string): void {
 		if (this.#stopped) return;
 		queueMicrotask(() => {
@@ -1029,6 +1044,10 @@ export class WorkLaneManager {
 					if (!prepared && live >= limit) break;
 					this.#queueStarting.add(entry.name);
 					try {
+						const target = entry.notify_origin_key ?? key;
+						const notificationOrigin = this.#queueNotificationOrigin(target);
+						if (prepared && !hasAcceptanceEvidence(prepared))
+							throw new Error(prepared.terminal?.reasonCode ?? "send_acceptance_uncertain");
 						if (!prepared) this.#options.lanes.assertAdmission(entry.name);
 						const parentOrigin = validateOriginRef(
 							(this.#db.bindings.getOriginByKey(key) ?? parseOriginKey(key)) as OriginRef,
@@ -1054,14 +1073,15 @@ export class WorkLaneManager {
 							);
 							if (!result.started) throw new Error(result.reason ?? "lane admission refused");
 						}
+						const accepted = this.#db.work.workAttemptGet(queuedOpRef);
+						if (!accepted || !hasAcceptanceEvidence(accepted)) throw new Error("send_acceptance_uncertain");
 						this.#db.transaction((tx) => {
 							this.#db.workQueue.updateState(tx, entry.id, "started", queuedOpRef);
 							const remaining = this.#db.workQueue.getQueued(key).length;
-							const target = entry.notify_origin_key ?? key;
 							this.#db.inbox.enqueue(tx, {
 								messageId: `work-queue:${entry.id}`,
 								originKey: target,
-								originRefJson: JSON.stringify(this.#db.bindings.getOriginByKey(target) ?? parseOriginKey(target)),
+								originRefJson: JSON.stringify(notificationOrigin),
 								body: `[queue] started ${entry.name} (${remaining} queued remaining)`,
 								receivedAt: this.#at(),
 								source: "lane_report",

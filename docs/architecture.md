@@ -74,7 +74,9 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 44 (schema 44 adds the per-conversation `work_queue` and `work_queue_limit` tables; schema 43 let the broker operation journal admit the idle-fenced `session.close_if_idle` kind) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 45 (schema 45 limits queue name uniqueness to queued entries, preserving historical rows; schema 44 adds the per-conversation `work_queue` and `work_queue_limit` tables; schema 43 let the broker operation journal admit the idle-fenced `session.close_if_idle` kind) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+
+Queue entries become `started` only with persisted send-acceptance evidence. An ambiguous prepared attempt is observed, never replayed; definitive rejection leaves the entry queued with `last_error`. To retry rejected work through the queue, remove the queue entry and add the task under a fresh lane name to allocate a fresh operation identity; existing lane holds still require explicit reconciliation. Successful lane retirement retries queues across conversations because it frees global capacity. Queue start notices may target chat or loopback origins, never monitor- or work-owned sessions; destinations are checked both at admission and before dispatch.
 
 ### Transaction boundary
 

@@ -6,7 +6,7 @@ import { type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { LaneGovernor, workSessionKey } from "../src/orchestrator/lane-governor";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
 import { Store } from "../src/store";
-import { ScriptedSessionPort } from "./session-port.fake";
+import { ScriptedSessionPort, steerRefused } from "./session-port.fake";
 
 const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -39,11 +39,13 @@ async function fixture(maxLanes = 20) {
 	for (const target of [origin, otherOrigin]) {
 		db.transaction((tx) => db.bindings.rotateEpoch(tx, originKey(target), JSON.stringify(target)));
 	}
-	const createManager = () =>
-		new WorkLaneManager({
+	let lanes: LaneGovernor;
+	const createManager = () => {
+		lanes = new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes });
+		return new WorkLaneManager({
 			database: db,
 			port,
-			lanes: new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes }),
+			lanes,
 			gajaewayHome,
 			serviceDirectory,
 			ownerTarget: () => owner,
@@ -51,6 +53,7 @@ async function fixture(maxLanes = 20) {
 			brokerWait: { deadlineMs: 0 },
 			deliverFallback: () => {},
 		});
+	};
 	let manager = createManager();
 	cleanups.push(async () => {
 		await manager.stop();
@@ -66,6 +69,9 @@ async function fixture(maxLanes = 20) {
 			return manager;
 		},
 		port,
+		get lanes() {
+			return lanes;
+		},
 		directory,
 		entries,
 		seed(name: string, target = origin) {
@@ -111,6 +117,135 @@ test("queue persistence preserves queued entry and per-conversation limit across
 	expect(f.entries()).toEqual(before);
 	expect(f.entries()[0]?.state).toBe("queued");
 	expect(f.db.transaction((tx) => f.db.workQueue.getLimit(tx, originKey(origin)))).toBe(1);
+});
+
+test("rejected prepared queue work remains queued across drains and restart", async () => {
+	const f = await fixture();
+	const send = f.port.send.bind(f.port);
+	f.port.send = async () => {
+		throw steerRefused();
+	};
+	expect((await f.manager.queueAdd({ name: "rejected", text: "task", cwd: f.directory })).queued).toBe(true);
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	expect(f.entries()[0]?.last_error).toContain("send_rejected");
+	expect(f.db.inbox.messageExists(`work-queue:${f.entries()[0]?.id}`)).toBe(false);
+	await f.restart();
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	const oldId = f.entries()[0]?.id;
+	expect((await f.manager.queueRemove(originKey(origin), "rejected")).removed).toBe(true);
+	const rejected = f.db.work.workAttemptGet(`gw-work-queue-${oldId}`);
+	if (!rejected) throw new Error("missing rejected attempt");
+	await f.port.close({ sessionId: rejected.sessionId, repo: f.directory });
+	expect((await f.lanes.retire("rejected", "operator")).retired).toBe(true);
+	f.port.send = send;
+	expect((await f.manager.queueAdd({ name: "retry-rejected", text: "task", cwd: f.directory })).queued).toBe(true);
+	expect(f.entries()[1]).toMatchObject({ state: "started", last_error: null });
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.port.sends[0]?.opRef).not.toBe(`gw-work-queue-${oldId}`);
+});
+
+test("retirement releases global capacity to another conversation's blocked queue", async () => {
+	const f = await fixture(1);
+	const first = await f.start("occupant");
+	f.seed("waiting", otherOrigin);
+	await f.manager.queueSetLimit(originKey(otherOrigin), 1);
+	expect(f.entries(otherOrigin)[0]?.last_error).toBeTruthy();
+	f.port.complete(first.opRef, "done");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	expect((await f.lanes.retire("occupant", "operator")).retired).toBe(true);
+	await until(() => f.entries(otherOrigin)[0]?.state === "started");
+});
+
+for (const retirement of ["forced", "sweep", "dead"] as const) {
+	test(`${retirement} retirement advances a different conversation's blocked queue`, async () => {
+		const f = await fixture(1);
+		await f.manager.recover();
+		const first = await f.start("occupant");
+		f.seed("waiting", otherOrigin);
+		await f.manager.queueSetLimit(originKey(otherOrigin), 1);
+		expect(f.entries(otherOrigin)[0]?.state).toBe("queued");
+		f.port.complete(first.opRef, "done");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+		if (retirement === "sweep") expect(await f.lanes.sweep(Date.now() + f.lanes.idleRetireMs + 1)).toBe(1);
+		else {
+			await f.port.close({ sessionId: first.sessionId, repo: f.directory });
+			if (retirement === "forced") expect((await f.lanes.forceRetire("occupant")).retired).toBe(true);
+			else expect((await f.lanes.retireAllDead()).count).toBe(1);
+		}
+		await until(() => f.entries(otherOrigin)[0]?.state === "started");
+	});
+}
+
+test("ambiguous prepared queue work is not replayed and advances only after acceptance reconciliation", async () => {
+	const f = await fixture();
+	const send = f.port.send.bind(f.port);
+	const status = f.port.status.bind(f.port);
+	let visible = false;
+	f.port.status = async (input) =>
+		visible ? status(input) : { operationRef: input.opRef, status: { status: "unknown" }, summaryCompleted: false };
+	f.port.send = async (input) => {
+		await send(input);
+		throw new Error("receipt unavailable");
+	};
+	await f.manager.queueAdd({ name: "ambiguous", text: "task", cwd: f.directory });
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	expect(f.port.sends).toHaveLength(1);
+	await f.restart();
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	visible = true;
+	expect(f.db.inbox.messageExists(`work-queue:${f.entries()[0]?.id}`)).toBe(false);
+	await until(() => f.entries()[0]?.state === "started");
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.db.inbox.messageExists(`work-queue:${f.entries()[0]?.id}`)).toBe(true);
+});
+
+test("persisted queue notification destinations are validated again before dispatch", async () => {
+	const f = await fixture();
+	f.db.transaction((tx) =>
+		f.db.workQueue.add(tx, {
+			id: "legacy-notice",
+			name: "legacy-notice",
+			text: "task",
+			originKey: originKey(origin),
+			cwd: f.directory,
+			notify: "work/task/worker",
+			state: "queued",
+			createdAt: new Date().toISOString(),
+		}),
+	);
+	await f.restart();
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.state).toBe("queued");
+	expect(f.entries()[0]?.last_error).toContain("chat or loopback");
+	expect(f.port.sends).toHaveLength(0);
+	expect(f.db.inbox.messageExists("work-queue:legacy-notice")).toBe(false);
+});
+
+test("queue notification targets reject separately owned sessions before persistence", async () => {
+	const f = await fixture();
+	for (const notifyOriginKey of ["monitor/eventtype/check", "work/task/worker"]) {
+		expect(await f.manager.queueAdd({ name: "notice", text: "task", cwd: f.directory, notifyOriginKey })).toMatchObject(
+			{ queued: false },
+		);
+	}
+	expect(f.entries()).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(0);
+});
+
+test("historical queue entries do not reserve removed or started names", async () => {
+	const f = await fixture();
+	const removed = f.seed("reuse");
+	await f.manager.queueRemove(originKey(origin), "reuse");
+	const started = f.seed("reuse");
+	f.db.transaction((tx) => f.db.workQueue.updateState(tx, started, "started", "old-op"));
+	f.seed("reuse");
+	expect(f.entries().map((entry) => entry.state)).toEqual(["removed", "started", "queued"]);
+	expect(f.entries()[0]?.id).toBe(removed);
 });
 
 test("queue auto-advance starts the oldest queued entry after lane settlement", async () => {
