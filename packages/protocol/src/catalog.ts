@@ -396,17 +396,6 @@ export interface ChatMessagePayload {
 			kind: string;
 		}[];
 	};
-	/**
-	 * When present, monitors with changeOnlyPolicy=true can track these deliveries for
-	 * deduplication across separate monitor fires. Each entry tracks a distinct fact.
-	 * Adapters must pass this to delivery.confirm so the gateway can update its
-	 * last-delivered revision state for each fact. See issue #930.
-	 */
-	readonly changeOnlyMetadata?: readonly {
-		readonly factKey: string;
-		readonly revision: string;
-		readonly monitorId: string;
-	}[];
 }
 
 export interface DeliveryConfirmParams {
@@ -627,9 +616,8 @@ export interface MonitorSpec {
 	/**
 	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
 	 * The authoring turn should provide structured `factKey` and `revision` fields in each
-	 * JSON response entry when this is enabled. Each unique revision is published once per
-	 * authorized audience; re-delivery of an identical revision is recorded in the audit
-	 * but suppressed from public output. See issue #930.
+	 * JSON response entry when enabled. Pending and last confirmed revisions are
+	 * suppressed per monitor, target origin and fact. See issue #930.
 	 */
 	readonly changeOnlyPolicy?: boolean;
 	readonly enabled?: boolean;

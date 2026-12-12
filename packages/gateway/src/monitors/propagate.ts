@@ -1768,7 +1768,13 @@ export class MonitorPropagator {
 				if (!response.trim()) throw new Error("authoring response is empty");
 				protocolValidationActive = true;
 				for (const row of fenced) this.#emitStage(row, "dispatched");
-				const authored = parseAuthoredArray(response) as Array<{ eventId?: unknown; note?: unknown }>;
+				const authored = parseAuthoredArray(response) as Array<{
+					eventId?: unknown;
+					note?: unknown;
+					factKey?: unknown;
+					revision?: unknown;
+				}>;
+				const facts = new Map<string, { factKey: string; revision: string }>();
 				protocolResponseEntryCount = authored.length;
 				if (!Array.isArray(authored)) throw new Error("authoring response is not an array");
 				// Strict response contract: exactly one valid entry per claimed event —
@@ -1781,31 +1787,13 @@ export class MonitorPropagator {
 					if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
 						throw new Error("authoring response entry missing eventId or note");
 					}
-					// Optional factKey and revision for change-only monitoring (issue #930)
-					if (monitor.changeOnlyPolicy) {
-						const fullEntry = entry as any;
-						if (typeof fullEntry.factKey !== "undefined") {
-							if (typeof fullEntry.factKey !== "string") {
-								throw new Error("authoring response factKey must be a string when provided");
-							}
-							if (fullEntry.factKey.length === 0 || fullEntry.factKey.length > 1024) {
-								throw new Error("authoring response factKey must be 1-1024 characters");
-							}
-							if (!/^[\p{L}\p{N}\-._:/@+]+$/u.test(fullEntry.factKey)) {
-								throw new Error("authoring response factKey contains invalid characters");
-							}
-						}
-						if (typeof fullEntry.revision !== "undefined") {
-							if (typeof fullEntry.revision !== "string") {
-								throw new Error("authoring response revision must be a string when provided");
-							}
-							if (fullEntry.revision.length === 0 || fullEntry.revision.length > 512) {
-								throw new Error("authoring response revision must be 1-512 characters");
-							}
-							if (!/^[\p{L}\p{N}\-._@+]+$/u.test(fullEntry.revision)) {
-								throw new Error("authoring response revision contains invalid characters");
-							}
-						}
+					if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
+						const { factKey, revision } = entry;
+						if (typeof factKey !== "string" || !/^[\p{L}\p{N}\-._:/@+]{1,1024}$/u.test(factKey))
+							throw new Error("authoring response factKey is invalid");
+						if (typeof revision !== "string" || !/^[\p{L}\p{N}\-._@+]{1,512}$/u.test(revision))
+							throw new Error("authoring response revision is invalid");
+						facts.set(entry.eventId, { factKey, revision });
 					}
 					if (!claimedIds.has(entry.eventId)) {
 						throw new Error(`authoring response contains unknown event ${entry.eventId}`);
@@ -1918,40 +1906,8 @@ export class MonitorPropagator {
 					);
 					if (updated) noDeliveryRecorded = true;
 				}
-				// Check for change-only suppression (issue #930)
-				const changeOnlySuppressed: Array<{ eventId: string }> = [];
-				if (monitor.changeOnlyPolicy && target) {
-					const audienceKey = originKey(target.origin);
-					for (const entry of nonSilentEntries) {
-						const fullEntry = authored.find((e) => e.eventId === entry.eventId) as any;
-						if (fullEntry?.factKey && fullEntry?.revision) {
-							const lastDelivered = this.#database.monitors.getDeliveredFactRevision(
-								monitor.monitorId,
-								audienceKey,
-								fullEntry.factKey,
-							);
-							if (lastDelivered === fullEntry.revision) {
-								// Duplicate revision - suppress delivery but record observation
-								changeOnlySuppressed.push({ eventId: entry.eventId });
-							}
-						}
-					}
-				}
-				// Mark change-only suppressed entries as authored_no_delivery
-				for (const { eventId } of changeOnlySuppressed) {
-					if (this.#database.monitors.authoredOutput(eventId) === undefined) continue;
-					const updated = this.#database.transaction((tx) =>
-						this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId),
-					);
-					if (updated) {
-						noDeliveryRecorded = true;
-						this.#emitStage(fenced.find((row) => row.event_id === eventId)!, "authored_no_delivery");
-					}
-				}
 				const validDeliveryEntries: typeof nonSilentEntries = [];
 				for (const entry of nonSilentEntries) {
-					// Skip entries already suppressed by change-only logic
-					if (changeOnlySuppressed.some((s) => s.eventId === entry.eventId)) continue;
 					const eventRow = fenced.find((row) => row.event_id === entry.eventId);
 					const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
 					if (!isEcho) {
@@ -1978,55 +1934,69 @@ export class MonitorPropagator {
 					}
 				}
 				// Deliver only non-silent notes that contain information beyond the contract.
-				const deliveryText = validDeliveryEntries.map((entry) => entry.note).join("\n");
-				if (deliveryText.length > 0) {
+				if (validDeliveryEntries.length > 0) {
 					const origin = target.origin;
 					// Typed mentions (issue #180) are added here, in code: the author is
 					// never asked to remember who to ping, and the recipient list never
 					// has to be recovered from the event type or the instruction prose.
 					const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
-					// Extract change-only metadata from ALL entries in batch (issue #930)
-					// All facts in a batch should be tracked independently for atomic delivery
-					const changeOnlyMetadata: Array<{ factKey: string; revision: string; monitorId: string }> = [];
-					if (monitor.changeOnlyPolicy) {
-						for (const entry of validDeliveryEntries) {
-							const fullEntry = authored.find((e) => e.eventId === entry.eventId) as any;
-							if (fullEntry?.factKey && fullEntry?.revision) {
-								changeOnlyMetadata.push({
-									factKey: fullEntry.factKey,
-									revision: fullEntry.revision,
-									monitorId: monitor.monitorId,
-								});
-							}
-						}
-					}
-					const payload: ChatMessagePayload = {
-						turnId: batchId,
-						origin,
-						role: "assistant",
-						text: mentions ? `${mentions} ${deliveryText}` : deliveryText,
-						final: true,
-						deliveryId,
-						...(changeOnlyMetadata.length > 0 && { changeOnlyMetadata }),
-					};
+					const audience = originKey(origin);
+					const suppressed = new Set<string>();
 					const preparedAt = this.#now();
-					const admitted = this.#database.transaction((tx) => {
+					const payload = this.#database.transaction((tx) => {
 						for (const { event_id: eventId } of fenced) {
 							this.#database.core.assertNotQuarantined("monitor", eventId);
-							if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return false;
+							if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return;
 						}
-						return this.#database.outbox.enqueue(
+						const notes: string[] = [];
+						for (const { eventId, note } of validDeliveryEntries) {
+							const fact = facts.get(eventId);
+							if (
+								!fact ||
+								this.#database.outbox.reserveMonitorFact(
+									tx,
+									deliveryId,
+									monitor.monitorId,
+									audience,
+									fact.factKey,
+									fact.revision,
+								)
+							) {
+								notes.push(note);
+							} else if (
+								this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId)
+							) {
+								suppressed.add(eventId);
+							}
+						}
+						if (!notes.length) return;
+						const deliveryText = notes.join("\n");
+						const message: ChatMessagePayload = {
+							turnId: batchId,
+							origin,
+							role: "assistant",
+							text: mentions ? `${mentions} ${deliveryText}` : deliveryText,
+							final: true,
+							deliveryId,
+						};
+						const admitted = this.#database.outbox.enqueue(
 							tx,
 							{
 								deliveryId,
 								turnId: batchId,
-								originKey: originKey(origin),
-								payloadJson: JSON.stringify(payload),
+								originKey: audience,
+								payloadJson: JSON.stringify(message),
 							},
 							preparedAt,
 						);
+						if (!admitted) throw new Error("monitor delivery already exists");
+						return message;
 					});
-					if (!admitted) return;
+					for (const row of fenced) if (suppressed.has(row.event_id)) this.#emitStage(row, "authored_no_delivery");
+					if (!payload) {
+						if (suppressed.size && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
+						return;
+					}
 					this.#delivery.markInflight(deliveryId);
 					// Push to live adapters NOW: without this the note sat in the ledger
 					// until the next adapter reconnect flushed redeliveries (live finding:

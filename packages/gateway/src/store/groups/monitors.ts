@@ -1138,33 +1138,4 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 		return { events: events.length, slots };
 	}
-
-	/**
-	 * Get the last confirmed delivered revision for a fact.
-	 * Returns undefined if the fact has never been delivered.
-	 */
-	getDeliveredFactRevision(monitorId: string, originKey: string, factKey: string): string | undefined {
-		const row = this.#db
-			.prepare(
-				"SELECT revision FROM monitor_delivered_facts WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND confirmed_at IS NOT NULL",
-			)
-			.get(monitorId, originKey, factKey) as { revision: string } | null;
-		return row?.revision;
-	}
-
-	/**
-	 * Store or update a confirmed fact delivery (issue #930).
-	 * Used after delivery.confirm() to record the last delivered revision.
-	 */
-	setDeliveredFactRevision(tx: WriteTx, monitorId: string, originKey: string, factKey: string, revision: string): void {
-		const now = new Date().toISOString();
-		this.#db
-			.prepare(
-				`INSERT INTO monitor_delivered_facts (monitor_id, origin_key, fact_key, revision, confirmed_at, created_at)
-			 VALUES (?, ?, ?, ?, ?, ?)
-			 ON CONFLICT(monitor_id, origin_key, fact_key)
-			 DO UPDATE SET revision = excluded.revision, confirmed_at = excluded.confirmed_at`,
-			)
-			.run(tx, monitorId, originKey, factKey, revision, now, now);
-	}
 }

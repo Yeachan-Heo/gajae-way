@@ -44,6 +44,8 @@ Every event authored with declared procedure files records the versions it was g
 
 On update only, `contextRollTokens: null` clears the threshold; creating a monitor with `null` is invalid. Omitting the field from an update preserves its current value.
 
+`changeOnlyPolicy` (optional boolean, default `false`) asks the author to include a stable `factKey` and a `revision` together for change-only channel or owner notifications. Notes without the pair follow normal delivery rules. For each monitor and target origin, a pending delivery reserves each included fact and revision. Repeated observations remain in the event history but are omitted from the message. Confirmation records the last revision per fact; expiry releases the reservation without recording success. A changed revision, including a return to an earlier value after a confirmed change, is reportable.
+
 `overlap` decides what a new fire does while an earlier event of the same monitor still owes an authoring turn (stage `admitted`, `batched`, `dispatched`, or `failed` awaiting retry):
 
 - `queue` (default) admits it behind the predecessor. A monitor slower than its cadence then stacks up and its later reports describe old state.

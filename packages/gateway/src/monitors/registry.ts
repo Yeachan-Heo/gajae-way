@@ -142,9 +142,6 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
-			const changeOnlyPolicy = Object.hasOwn(patch, "changeOnlyPolicy")
-				? (patch.changeOnlyPolicy ?? undefined)
-				: current.changeOnlyPolicy;
 			const updated: MonitorRecord = {
 				...current,
 				...patch,
@@ -152,7 +149,6 @@ export class MonitorRegistry {
 				instruction,
 				procedureFiles,
 				contextRollTokens,
-				changeOnlyPolicy,
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
@@ -189,6 +185,7 @@ export class MonitorRegistry {
 	 */
 	remove(monitorId: string): boolean {
 		return this.#database.transaction((tx) => {
+			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
@@ -328,6 +325,8 @@ export function validateSpec(spec: MonitorSpec): void {
 		(!Number.isInteger(spec.contextRollTokens) || spec.contextRollTokens < 10_000 || spec.contextRollTokens > 2_000_000)
 	)
 		throw new Error("monitor contextRollTokens is invalid");
+	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
+		throw new Error("monitor changeOnlyPolicy must be a boolean");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)

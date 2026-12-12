@@ -975,19 +975,26 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			if (!columns.has("change_only_policy")) {
 				host.database.execute("ALTER TABLE monitors ADD COLUMN change_only_policy INTEGER NOT NULL DEFAULT 0");
 			}
-			// Dedicated table for tracking confirmed fact deliveries per (monitor_id, origin_key, fact_key)
 			host.database.execute(`
-				CREATE TABLE monitor_delivered_facts (
+				CREATE TABLE IF NOT EXISTS monitor_delivered_facts (
 					monitor_id TEXT NOT NULL,
 					origin_key TEXT NOT NULL,
 					fact_key TEXT NOT NULL,
 					revision TEXT NOT NULL,
-					confirmed_at TEXT,
-					created_at TEXT NOT NULL,
+					admission INTEGER NOT NULL,
 					PRIMARY KEY(monitor_id, origin_key, fact_key),
-					FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id) ON DELETE CASCADE
+					FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id)
 				);
-				CREATE INDEX monitor_delivered_facts_confirmed ON monitor_delivered_facts(monitor_id, confirmed_at);
+				CREATE TABLE IF NOT EXISTS monitor_fact_reservations (
+					admission INTEGER PRIMARY KEY AUTOINCREMENT,
+					monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					delivery_id TEXT NOT NULL REFERENCES deliveries(delivery_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					UNIQUE(monitor_id, origin_key, fact_key, revision)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
