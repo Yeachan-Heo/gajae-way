@@ -9,26 +9,28 @@ import { encodeFrame, PROFILE_VERSION } from "@gajae-gateway/protocol";
 
 import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
-async function startGateway(path: string): Promise<Server> {
-	const server = createServer((socket) => {
-		// Login failure or SIGTERM can close the child end before our negotiation reply lands.
-		socket.on("error", (error: NodeJS.ErrnoException) => {
-			if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
-			socket.destroy();
-		});
-		let negotiated = false;
-		socket.on("data", () => {
-			if (negotiated) return;
-			negotiated = true;
-			socket.write(
-				encodeFrame({
-					v: PROFILE_VERSION,
-					type: "negotiated",
-					payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
-				}),
-			);
-		});
+function handleGatewayPeer(socket: Socket): void {
+	// Login failure or SIGTERM can close the child end before our negotiation reply lands.
+	socket.on("error", (error: NodeJS.ErrnoException) => {
+		if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
+		socket.destroy();
 	});
+	let negotiated = false;
+	socket.on("data", () => {
+		if (negotiated) return;
+		negotiated = true;
+		socket.write(
+			encodeFrame({
+				v: PROFILE_VERSION,
+				type: "negotiated",
+				payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
+			}),
+		);
+	});
+}
+
+async function startGateway(path: string): Promise<Server> {
+	const server = createServer(handleGatewayPeer);
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(path, resolve);
@@ -104,18 +106,20 @@ describe("the binary answers --help without booting an adapter", () => {
 });
 
 describe("startup failures terminate even with live recovery timers", () => {
-	test("gateway tolerates a child disconnect during negotiation", async () => {
-		const home = await mkdtemp(join(tmpdir(), "discord-peer-"));
-		const gateway = await startGateway(join(home, "gateway.sock"));
-		try {
+	for (const code of ["EPIPE", "ECONNRESET"]) {
+		test(`gateway tolerates ${code} during negotiation`, () => {
 			const peer = new Socket();
-			gateway.emit("connection", peer);
-			peer.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+			handleGatewayPeer(peer);
+			peer.emit("error", Object.assign(new Error(code), { code }));
 			expect(peer.destroyed).toBe(true);
-		} finally {
-			await closeGateway(gateway);
-			await rm(home, { recursive: true, force: true });
-		}
+		});
+	}
+
+	test("gateway surfaces unexpected peer errors", () => {
+		const peer = new Socket();
+		handleGatewayPeer(peer);
+		const error = Object.assign(new Error("unexpected"), { code: "EINVAL" });
+		expect(() => peer.emit("error", error)).toThrow(error);
 	});
 
 	async function runLoginFixture(fail: boolean): Promise<{ code: number; stderr: string; timedOut: boolean }> {
