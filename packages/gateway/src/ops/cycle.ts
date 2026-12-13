@@ -7,10 +7,14 @@ import {
 	type CyclePhase,
 	type CycleSessionView,
 	LOOPBACK_ORIGIN,
+	type MonitorFailureDiagnostic,
 	monitorSessionOrigin,
+	OPS_CYCLE_DEFAULT_LIMIT,
+	type OpsCycleParams,
 	type OpsCycleResult,
 	type OpsSloResult,
 	originKey,
+	type SilentOriginView,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import { type BrokerAgentDrift, readBrokerAgentDrift } from "../broker-agent/drift";
@@ -18,9 +22,11 @@ import { DEFAULT_WORK_MAX_LANES } from "../config";
 import { isBrokerIndexLockBlocked, readBrokerExitRecordSync } from "../orchestrator/broker-liveness";
 import { isVerifiedGjcVersion } from "../orchestrator/gjc-contract";
 import { WORK_LANE_PREFIX } from "../orchestrator/lane-governor";
+import { sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import type { Store } from "../store";
 import type { ConversationContextDiagnostics } from "../store/groups/inbox";
 import type { MonitorsGroup } from "../store/groups/monitors";
+import { findSilentOrigins } from "./origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo } from "./slo";
 
 /**
@@ -45,7 +51,7 @@ const KNOWN_DELIVERY_STATES = new Set(["pending", "inflight", "confirmed", "fail
 /** Inbound queue states defined by the durable queue itself. */
 const KNOWN_INBOUND_STATES = new Set(["pending", "processing", "done"]);
 /** Lane-job states after which the worker owns no unresolved work; only these may vouch for a retired lane. */
-const SETTLED_JOB_STATES = new Set(["attempt_ended", "done", "aborted"]);
+const SETTLED_JOB_STATES = new Set(["attempt_ended", "done", "aborted", "disposed"]);
 /**
  * Oldest replayable pending trigger age, with zero in flight, past which the
  * queue is starved rather than busy. A cold persona bind measures ~10-60s and
@@ -71,6 +77,7 @@ export const MONITOR_AUTHORING_LOSS_CONSECUTIVE = 2;
  * while every liveness signal stayed green; three in a row is already an outage.
  */
 export const MONITOR_TERMINAL_STREAK_THRESHOLD = 3;
+export const MONITOR_FAILURE_DIAGNOSTIC_LIMIT = 5;
 /**
  * Agent-directory headroom floor (issue #15). GJC keeps sessions, blobs and
  * recovery snapshots under its agent directory with no retention or reaper
@@ -146,8 +153,11 @@ export interface RuntimeCycleSources {
 	readonly memoryIntents: ReadonlyMap<string, number>;
 	readonly memoryGitIndexLock: { readonly path: string; readonly ageMs: number } | null;
 	readonly monitorStages: ReadonlyMap<string, number>;
+	readonly monitorFailures: readonly MonitorFailureDiagnostic[];
 	/** Event types whose latest terminal slots in the loss window were lost before authoring. */
 	readonly monitorAuthoringLost: ReturnType<MonitorsGroup["authoringLossStreaks"]>;
+	/** Origins whose user messages went unanswered past ORIGIN_SILENT_MS (#688). */
+	readonly silentOrigins: readonly SilentOriginView[];
 	readonly memoryClosing: boolean;
 	readonly instanceId: string;
 	/** Bound `work.run` lanes and the configured admission cap. */
@@ -221,9 +231,9 @@ export class RuntimeCycleProjector {
 	}
 
 	/** Snapshots durable state and projects the runtime cycle. Read-only; no writes. */
-	project(now = new Date()): OpsCycleResult {
+	project(now = new Date(), pagination: OpsCycleParams = {}): OpsCycleResult {
 		const sources = this.#sources(now.getTime());
-		return projectRuntimeCycle(sources, now.toISOString());
+		return projectRuntimeCycle(sources, now.toISOString(), pagination);
 	}
 
 	#sources(nowMs: number): RuntimeCycleSources {
@@ -247,6 +257,15 @@ export class RuntimeCycleProjector {
 		);
 		const memory = this.#database.memory.intentCounts();
 		const monitors = this.#database.monitors.eventStageCounts();
+		const monitorFailures = this.#database.monitors.recentFailures(MONITOR_FAILURE_DIAGNOSTIC_LIMIT).map((row) => ({
+			eventId: row.event_id,
+			monitorId: row.monitor_id,
+			eventType: row.event_type,
+			stage: row.stage,
+			failedAt: row.failed_at,
+			code: row.code,
+			detail: sanitizeDiagnosticDetail(row.detail, 500),
+		}));
 		const inboundMap = new Map(inbound.map((r) => [r.state, r.n]));
 		const unknownInbound = inbound.map((r) => r.state).filter((state) => !KNOWN_INBOUND_STATES.has(state));
 		const unknownDeliveries = deliveries.map((r) => r.state).filter((state) => !KNOWN_DELIVERY_STATES.has(state));
@@ -263,9 +282,11 @@ export class RuntimeCycleProjector {
 			memoryIntents: new Map(memory.map((r) => [r.state, r.n])),
 			memoryGitIndexLock: observeMemoryGitIndexLock(this.#memoryRoot, nowMs),
 			monitorStages: new Map(monitors.map((r) => [r.stage, r.n])),
+			monitorFailures,
 			monitorAuthoringLost: this.#database.monitors.authoringLossStreaks(
 				new Date(nowMs - MONITOR_AUTHORING_LOSS_WINDOW_MS).toISOString(),
 			),
+			silentOrigins: findSilentOrigins(this.#database, nowMs),
 			inboundPendingByOrigin: pendingByOrigin,
 			oldestStarvedPendingMs,
 			contextByOrigin,
@@ -327,12 +348,21 @@ function parseDeclaredEventTypes(json: string | null): string[] | undefined {
 }
 
 /** Pure projection over already-snapshotted sources — independently unit-testable. */
-export function projectRuntimeCycle(sources: RuntimeCycleSources, generatedAt: string): OpsCycleResult {
+export function projectRuntimeCycle(
+	sources: RuntimeCycleSources,
+	generatedAt: string,
+	pagination: OpsCycleParams = {},
+): OpsCycleResult {
 	const gates = new Set<CycleGateReason>();
 	const cutoverMs = sources.latestCutoverAt === null ? Number.NaN : Date.parse(sources.latestCutoverAt);
 
-	const sessions: CycleSessionView[] = sources.sessionRows.map((row) => {
-		const origin = parseOriginRef(row.origin_ref_json);
+	const sessionsTotal = sources.sessionRows.length;
+	const sessionsOffset = pagination.offset ?? 0;
+	const limit = pagination.limit ?? OPS_CYCLE_DEFAULT_LIMIT;
+	const pageStart = Math.min(sessionsOffset, sessionsTotal);
+	const pageEnd = Math.min(sessionsTotal, pageStart + limit);
+	const sessions: CycleSessionView[] = [];
+	sources.sessionRows.forEach((row, index) => {
 		// A retired worker lane keeps its row (the epoch derives the next create
 		// key) with no bound session; that is the designed idle state, not a
 		// persona origin stuck mid-rebind. Retirement is proven only by a
@@ -351,7 +381,9 @@ export function projectRuntimeCycle(sources: RuntimeCycleSources, generatedAt: s
 			row.gjc_session_id === "" && lastActivityMs <= cutoverMs && !sources.addressedSinceCutover.has(row.origin_key);
 		if ((row.gjc_session_id === "" && !retiredLane && !cutoverRetired) || row.epoch < 0)
 			gates.add("stale_session_identity");
-		return {
+		if (index < pageStart || index >= pageEnd) return;
+		const origin = parseOriginRef(row.origin_ref_json);
+		sessions.push({
 			originKey: row.origin_key,
 			origin,
 			epoch: row.epoch,
@@ -378,7 +410,7 @@ export function projectRuntimeCycle(sources: RuntimeCycleSources, generatedAt: s
 				truncated: row.bootstrap_truncated === 1,
 				diagnostics: parseStringList(row.bootstrap_diagnostics_json),
 			},
-		};
+		});
 	});
 
 	if (sources.unknownDeliveryStates.length > 0 || sources.unknownInboundStates.length > 0)
@@ -430,6 +462,9 @@ export function projectRuntimeCycle(sources: RuntimeCycleSources, generatedAt: s
 	if (sources.monitorTerminalStreak >= MONITOR_TERMINAL_STREAK_THRESHOLD) gates.add("monitor_dispatch_failing");
 	if (sources.brokerRespawnChurn) gates.add("broker_respawn_churn");
 	if (isBrokerIndexLockBlocked(sources.brokerExitRecord)) gates.add("broker_index_lock_blocked");
+	// Issue #688: process liveness stayed green for 2+ hours while two channels
+	// went unanswered. An origin's silence is its own health signal.
+	if (sources.silentOrigins.length > 0) gates.add("origin_silent");
 
 	const pendingInbound = sources.pendingInbound;
 	const unsettled = totalUnsettled(sources);
@@ -449,6 +484,8 @@ export function projectRuntimeCycle(sources: RuntimeCycleSources, generatedAt: s
 		generatedAt,
 		instanceId: sources.instanceId,
 		memoryClosing,
+		sessionsTotal,
+		sessionsOffset,
 		sessions,
 		memoryIntents: {
 			queued,
@@ -461,7 +498,9 @@ export function projectRuntimeCycle(sources: RuntimeCycleSources, generatedAt: s
 		monitorEvents: [...sources.monitorStages.entries()]
 			.map(([stage, count]) => ({ stage, count }))
 			.sort((a, b) => a.stage.localeCompare(b.stage)),
+		monitorFailures: sources.monitorFailures,
 		monitorAuthoringLost: sources.monitorAuthoringLost,
+		silentOrigins: sources.silentOrigins,
 		deliveries: {
 			pending: sources.deliveryCounts.get("pending") ?? 0,
 			inflight: sources.deliveryCounts.get("inflight") ?? 0,

@@ -24,12 +24,52 @@ export type DeliveryErrorCode =
 	| "invalid_request"
 	| "other";
 
+export type FunctionalReadinessCategory = "session_create" | "turn" | "delivery" | "monitor_delivery";
+
+export interface FunctionalReadinessFailure {
+	readonly category: FunctionalReadinessCategory;
+	readonly code: string;
+	readonly detail: string;
+	readonly at: string;
+	readonly origin?: string;
+	readonly consecutiveFailures: number;
+}
+
+export interface GatewayReadinessResult {
+	readonly ready: boolean;
+	readonly state: "ready" | "degraded";
+	readonly windowMs: number;
+	readonly failureThreshold: number;
+	readonly reason: string | null;
+	readonly failure: FunctionalReadinessFailure | null;
+}
+
+/**
+ * `gateway.adapterOwners` (#862 finding 3): an authenticated adapter's live
+ * replacement for the owner set it announced on hello. Sent only by the
+ * adapter that reported those owners; the gateway keeps it per connection.
+ */
+export interface AdapterOwnersParams {
+	/** Platform the ids belong to; must match the connection's declared platform. */
+	readonly platform: string;
+	/** The replacement owner ids. Omitted (or empty) clears the set: revocation fails closed. */
+	readonly ownerIds?: readonly string[];
+}
+
+export interface AdapterOwnersResult {
+	readonly recorded: true;
+	/** The set the gateway now holds: the filtered ids, or undefined when cleared. */
+	readonly ownerIds?: readonly string[];
+}
+
 export interface GatewayStatusResult {
 	readonly profileVersion: string;
 	readonly capabilities: readonly string[];
 	readonly pid: number;
 	readonly startedAt: string;
 	readonly schemaVersion: number;
+	/** Functional health when reported; older gateways may omit this additive field. */
+	readonly readiness?: GatewayReadinessResult;
 	/** Session census (grows in later phases). */
 	readonly sessions: { readonly active: number };
 	/** Delivery ledger health (P1+). */
@@ -114,8 +154,10 @@ export interface ReplyContext {
 
 /** Inbound engagement metadata supplied by adapters for group-capable origins. */
 export interface EngagementContext {
-	/** True when the agent account was explicitly mentioned/addressed. */
+	/** True when channel-policy admission considers the message addressed; open channels may set this for all messages. */
 	readonly mentioned: boolean;
+	/** True only for a literal @mention; unlike `mentioned`, this excludes open-channel admission and replies. */
+	readonly explicitMention?: boolean;
 	/**
 	 * The message must be recorded but must never open a turn. Set by an adapter
 	 * that backfills a message it knows the room has already moved past - e.g. a
@@ -163,9 +205,16 @@ export interface EngagementContext {
 	readonly replyTo?: ReplyContext;
 }
 
+export interface PromptImage {
+	readonly data: string;
+	readonly mimeType: "image/jpeg";
+}
+
 export interface ChatSendParams {
 	readonly origin: OriginRef;
 	readonly text: string;
+	/** Prepared, bounded JPEG images attached to the prompt. */
+	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
 	/** Platform event time, when available; ordering and age policy use this value. */
@@ -403,9 +452,24 @@ export interface SessionListResult {
 
 /**
  * `/model set` choices (session.modelChoices): preset names from the gjc
- * profile's `models.yml` `profiles:` map plus the configured gateway selector.
- * Fails soft: an unreadable catalog yields an empty list, never an error.
+ * profile's `models.yml` `profiles:` map plus the configured gateway selector,
+ * then the `provider/model` ids gjc lists (`gjc --list-models`). Fails soft: an
+ * unreadable catalog yields fewer (or no) choices, never an error. Preset names
+ * are private to the owner: the result is empty unless `authorId` is the
+ * configured owner (`ownerTarget.origin.peerId`) or an owner the Discord
+ * adapter resolved from the application (`adapter.ownerIds`, issue #862).
  */
+export interface SessionModelChoicesParams {
+	/** Platform user id of whoever is typing the `/model set` choice. */
+	readonly authorId?: string;
+	/**
+	 * Platform the typing user speaks on, when the caller is an adapter
+	 * (#862). Adapter-reported application owners are authority only for this
+	 * platform; omitting it still matches the configured `ownerTarget`.
+	 */
+	readonly originPlatform?: "discord";
+}
+
 export interface SessionModelChoicesResult {
 	readonly choices: readonly string[];
 }
@@ -475,7 +539,11 @@ export interface MemorySearchResult {
  */
 export type TriggerSpec =
 	| { readonly kind: "cron"; readonly schedule: string; readonly timezone?: string }
-	| { readonly kind: "webhook"; readonly route: string }
+	| {
+			readonly kind: "webhook";
+			readonly route: string;
+			readonly auth?: { readonly kind: "hmac" | "bearer"; readonly credentialFile: string };
+	  }
 	| { readonly kind: "watcher"; readonly root: string; readonly debounceMs?: number }
 	| { readonly kind: "script"; readonly command: readonly string[]; readonly intervalMs: number };
 
@@ -541,6 +609,12 @@ export interface MonitorSpec {
 	readonly model?: MonitorModelSelection;
 	/** Absent means inherit the gateway default; present overrides this monitor's request tier. */
 	readonly serviceTier?: MonitorServiceTier;
+	/**
+	 * After an answered authoring turn at or above this session context size in
+	 * tokens, arm a roll. The next fresh dispatch starts a new session epoch
+	 * seeded with the monitor digest. Unset means never roll on context size.
+	 */
+	readonly contextRollTokens?: number;
 	/** Inject each reportable authored result as an internal report into this conversation session. */
 	readonly reportTo?: OriginRef | null;
 	readonly enabled?: boolean;
@@ -554,8 +628,22 @@ export interface MonitorRecord extends MonitorSpec {
 	readonly enabled: boolean;
 }
 
-export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger">> {
+/**
+ * A stored monitor that has an invalid cron schedule or does not load at all.
+ * The `loadable` flag indicates whether the monitor can be repaired (true) or must be removed (false).
+ */
+export interface MonitorInvalidRecord {
 	readonly monitorId: string;
+	readonly name: string;
+	readonly reason: string;
+	/** True when the row still loads (repair with `update`); false when it can only be removed. */
+	readonly loadable: boolean;
+}
+
+export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
+	readonly monitorId: string;
+	/** Null clears the observed-usage roll threshold on update. */
+	readonly contextRollTokens?: number | null;
 	/** Replace the trigger spec; use schedule to change only a cron schedule. */
 	readonly trigger?: TriggerSpec;
 	/** Change the schedule while retaining the monitor's existing cron trigger. */
@@ -642,6 +730,22 @@ export interface MonitorProcedureVersion {
 	readonly mtime?: string;
 }
 
+/** Authenticated SDK refusal codes; some can refer to already-admitted logical work. */
+export const WORK_REFUSAL_CODES: ReadonlySet<string> = new Set([
+	"busy",
+	"steer_refused",
+	"invalid_params",
+	"not_running",
+	"no_active_turn",
+	"client_ref_conflict",
+	"session_not_found",
+]);
+
+/** Safe diagnostics include the redacted fallback, which is not itself proof of refusal. */
+export function isWorkRefusalCause(value: unknown): value is string {
+	return typeof value === "string" && (value === "sdk_refused" || WORK_REFUSAL_CODES.has(value));
+}
+
 /** A worker gjc session run: an isolated coding-register session doing delegated work. */
 export interface WorkRunParams {
 	/** Stable worker name; the same name resumes the same gjc session. */
@@ -658,6 +762,20 @@ export interface WorkRunParams {
 	 * the durable job is awaiting_operator (issue #10 hold semantics).
 	 */
 	readonly resume?: boolean;
+	/**
+	 * Explicit operator-authorized successor in a distinct checkout; valid only
+	 * for work.start, with repo and an immutable full SHA base, and without cwd
+	 * or resume. The original unresolved execution is NOT stopped. The operator
+	 * must review and isolate external effects before authorizing this recovery.
+	 * A response-only predecessor retains its null report route; its captured
+	 * authorization owner is checked independently of the delivery destination.
+	 */
+	readonly successorOf?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+		readonly acknowledgeUnresolved: true;
+	};
 	/** Startup model: an explicit model id or a model profile preset; applied at session create and on every send. */
 	readonly model?: string | { readonly preset: string };
 	/** Untrusted routing hint linking this request to the calling GJC session. */
@@ -674,6 +792,8 @@ export type WorkStartResult =
 			readonly opRef: string;
 			readonly sessionKey: string;
 			readonly sessionId: string;
+			/** Exact task/model successor retry: the original accepted operation, never a new send. */
+			readonly alreadyStarted?: true;
 	  }
 	| {
 			readonly started: false;
@@ -697,6 +817,10 @@ export interface PromptStatusBody {
 		readonly kind?: string;
 		readonly reason?: string;
 		readonly provenance?: string;
+		readonly code?: string;
+		readonly providerCode?: string;
+		readonly phase?: string;
+		readonly category?: string;
 		readonly failureCauseDiagnostic?: string;
 	};
 	/** Gateway-filtered safe failure codes/messages, never raw SDK exceptions. */
@@ -709,6 +833,7 @@ export interface WorkStatusParams {
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
 	readonly sessionId: string;
@@ -720,6 +845,33 @@ export interface WorkStatusResult {
 		readonly endState?: string;
 	} | null;
 	readonly op: PromptStatusBody | null;
+	/** Linked recovery remains inspectable when its live operation query is unavailable. */
+	readonly opUnavailable?: true;
+	readonly recoveryHold?: "execution_end_unproven";
+	/** Original lane provenance, retained across later check-repair attempts and session replacement. */
+	readonly successorOf?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+		readonly baseSha: string;
+		readonly authorizedAt: string;
+	};
+	readonly successor?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+	};
+	/**
+	 * A fresh lane whose start is still being admitted (clone, worktree, bind,
+	 * send) has no durable record yet: state `admitting`. If that admission
+	 * failed, state `admission_failed` carries the bounded reason until the next
+	 * start of the name (#707).
+	 */
+	readonly admission?: {
+		readonly startedAt: string;
+		readonly failedAt?: string;
+		readonly reason?: string;
+	};
 	/** Repository binding information (issue #480) */
 	readonly repository?: {
 		/** Repository identity: a Git URL or the absolute local path supplied to work.start. */
@@ -727,6 +879,36 @@ export interface WorkStatusResult {
 		readonly branch: string;
 		readonly base?: string;
 	};
+}
+
+/**
+ * Standing operator directives (#604): constraints added mid-conversation that
+ * every matching lane must follow. A directive added from a persona session
+ * applies to the lanes that conversation started; one added outside any
+ * conversation (the host operator) applies to every lane.
+ */
+export interface WorkDirectiveParams {
+	readonly action: "add" | "list" | "remove";
+	/** The directive text (add). */
+	readonly text?: string;
+	/** The directive to remove (remove). */
+	readonly id?: string;
+	readonly callerSessionId?: string;
+}
+
+export interface WorkDirective {
+	readonly id: string;
+	/** `owner` for every lane, otherwise the persona origin key whose lanes it binds. */
+	readonly scope: string;
+	readonly text: string;
+	readonly createdAt: string;
+}
+
+export interface WorkDirectiveResult {
+	/** Directives visible to the caller after the action. */
+	readonly directives: readonly WorkDirective[];
+	/** Add only: the open lanes the new directive was steered into. */
+	readonly propagated?: readonly { readonly name: string; readonly steered: boolean; readonly reason?: string }[];
 }
 
 export interface WorkSteerParams {
@@ -744,14 +926,42 @@ export interface WorkRetireParams {
 	readonly allDead?: boolean;
 }
 
+export interface WorkDisposition {
+	readonly key: string;
+	readonly opRef: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly at: string;
+	readonly priorState: "awaiting_operator";
+}
+export interface WorkDisposeParams {
+	readonly name: string;
+	readonly opRef: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly callerSessionId?: string;
+	readonly dryRun?: boolean;
+}
+export interface WorkDisposeResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly disposition: WorkDisposition;
+}
+
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
  * so the next `work.run` for that name creates a fresh session. A lane with an
  * open attempt is never retired from under its turn.
  *
- * When `force` is true, skip attempt-state checks and require broker liveness
- * proving the session dead or disowned; if found dead, close as `host_lost` and
- * rebind the epoch. `allDead` retires all dead lanes at once (implies force).
+ * When `force` is true, skip attempt-state checks and apply one of two paths:
+ * 1. Broker liveness proof the session is dead or disowned: close as `host_lost` and rebind the epoch.
+ * 2. Live session with idle foreground activity, unknown broker op status, no running background jobs,
+ *    and an open attempt: settle the attempt as `operator_abandoned` and close the session. This abandonment
+ *    path may fail if close() errors and the session remains live (binding is preserved).
+ * `allDead` retires all dead lanes at once (implies force with path 1).
  */
 export type WorkRetireResult =
 	| {
@@ -810,6 +1020,7 @@ export interface WorkJobsResult {
 	readonly total: number;
 	readonly offset: number;
 	readonly jobs: Array<{
+		readonly disposition?: WorkDisposition;
 		readonly job_id: string;
 		readonly lane_key: string;
 		readonly state: string;
@@ -958,7 +1169,39 @@ export type CycleGateReason =
 	| "monitor_dispatch_failing"
 	| "broker_respawn_churn"
 	| "broker_index_lock_blocked"
-	| "broker_agent_unprovisioned";
+	| "broker_agent_unprovisioned"
+	| "origin_silent";
+
+/**
+ * Why an unanswered origin is not moving, derived from durable state only:
+ * `send_not_attempted` (bound, prompt never sent), `session_busy_wait` (the host
+ * refused the prompt as busy), `operation_state_unknown` (sent, acceptance
+ * unconfirmed), `turn_running` (accepted, not finished), `dispatch_pending`
+ * (nothing bound: waiting on bind, host capacity or dispatch retry).
+ */
+export type OriginHoldReason =
+	| "send_not_attempted"
+	| "session_busy_wait"
+	| "operation_state_unknown"
+	| "turn_running"
+	| "dispatch_pending";
+
+/** An origin whose user messages have gone unanswered past the silence threshold (#688). */
+export interface SilentOriginView {
+	readonly originKey: string;
+	/** Oldest unanswered platform message on the origin. */
+	readonly oldestMessageId: string;
+	readonly oldestPendingAgeMs: number;
+	/** Unanswered platform messages older than the threshold. */
+	readonly unanswered: number;
+	/** Pending lane report backlog (internal diagnostic messages, not user messages). */
+	readonly pendingLaneReports?: number;
+	/** Oldest pending lane report when the backlog exceeds the threshold (#766). */
+	readonly oldestLaneReportAgeMs?: number;
+	/** The nonterminal trigger that owns the origin's current epoch; null when none is bound. */
+	readonly blockingOpRef: string | null;
+	readonly holdReason: OriginHoldReason;
+}
 
 /**
  * Free space on the filesystem holding the broker-bound GJC agent directory.
@@ -1027,9 +1270,33 @@ export interface OpsSloResult {
 	readonly ok: boolean;
 }
 
+/** Bounded, sanitized diagnosis for a recent monitor dispatch failure. */
+export interface MonitorFailureDiagnostic {
+	readonly eventId: string;
+	readonly monitorId: string;
+	readonly eventType: string;
+	readonly stage: string;
+	readonly failedAt: string;
+	readonly code: string;
+	readonly detail: string;
+}
+
 export interface OpsSloParams {
 	readonly days?: number;
 }
+
+/**
+ * One bounded page of per-session cycle details; cycle gates cover every session.
+ * A parameterless legacy request errors rather than returning a partial session list.
+ */
+export interface OpsCycleParams {
+	/** 1..OPS_CYCLE_MAX_LIMIT; defaults to OPS_CYCLE_DEFAULT_LIMIT. */
+	readonly limit?: number;
+	/** Rows to skip; defaults to 0. */
+	readonly offset?: number;
+}
+export const OPS_CYCLE_DEFAULT_LIMIT = 100;
+export const OPS_CYCLE_MAX_LIMIT = 500;
 
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
@@ -1044,6 +1311,10 @@ export interface OpsCycleResult {
 	readonly instanceId: string;
 	/** True when a memory-closure drain is in flight at snapshot time. */
 	readonly memoryClosing: boolean;
+	/** Number of session rows in the home, independent of the requested page. */
+	readonly sessionsTotal: number;
+	/** Requested offset into the session rows; defaults to 0. */
+	readonly sessionsOffset: number;
 	readonly sessions: readonly CycleSessionView[];
 	/** Settlement census of durable memory intents. */
 	readonly memoryIntents: {
@@ -1057,6 +1328,8 @@ export interface OpsCycleResult {
 	readonly memoryGitIndexLock: { readonly path: string; readonly ageMs: number } | null;
 	/** Monitor events not yet terminally settled, by stage. */
 	readonly monitorEvents: { readonly stage: string; readonly count: number }[];
+	/** Most recent monitor dispatch failure records, including their sanitized cause details. */
+	readonly monitorFailures: readonly MonitorFailureDiagnostic[];
 	/**
 	 * Event types whose most recent terminal events (last 24h) exhausted retries
 	 * with no authored output: `consecutive` lost slots, newest at `lastFiredAt`.
@@ -1066,6 +1339,8 @@ export interface OpsCycleResult {
 		readonly consecutive: number;
 		readonly lastFiredAt: string;
 	}[];
+	/** Origins with user messages unanswered past the silence threshold; non-empty raises `origin_silent`. */
+	readonly silentOrigins: readonly SilentOriginView[];
 	/** Delivery ledger census across all states. */
 	readonly deliveries: {
 		readonly pending: number;
@@ -1132,6 +1407,22 @@ export interface OpsDeliveriesResult {
 export interface VerbCatalogV01 {
 	"gateway.status": { params: undefined; result: GatewayStatusResult };
 	"gateway.shutdown": { params: undefined; result: { readonly stopping: true } };
+	"gateway.restart.prepare": {
+		params: { readonly restartId: string; readonly waitMs?: number };
+		result: { readonly ready: true; readonly drained: boolean };
+	};
+	"gateway.restart.cancel": {
+		params: { readonly restartId: string };
+		result: { readonly cancelled: boolean; readonly transferred?: boolean };
+	};
+	/**
+	 * An authenticated adapter replaces the application-owner set it reported on
+	 * its hello (#862 finding 3). Same authority rules as `hello.adapter`: the
+	 * platform must match the connection's declared platform, an explicit
+	 * `ownerTarget` still supersedes the set, and omitting `ownerIds` clears it
+	 * (revocation; lookup failures resolve undefined, never a stale set).
+	 */
+	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.edit": { params: ChatEditParams; result: ChatEditResult };
@@ -1139,7 +1430,7 @@ export interface VerbCatalogV01 {
 	"delivery.fail": { params: DeliveryFailParams; result: { readonly recorded: true } };
 	"session.recall": { params: SessionRecallParams; result: SessionRecallResult };
 	"session.list": { params: undefined; result: SessionListResult };
-	"session.modelChoices": { params: undefined; result: SessionModelChoicesResult };
+	"session.modelChoices": { params: SessionModelChoicesParams; result: SessionModelChoicesResult };
 	"memory.audit": { params: undefined; result: MemoryOperationAccepted };
 	"memory.autolink": { params: undefined; result: MemoryOperationAccepted };
 	"memory.status": { params: { readonly opRef: string }; result: MemoryOperationStatusResult };
@@ -1151,6 +1442,8 @@ export interface VerbCatalogV01 {
 		result: {
 			readonly monitors: readonly MonitorRecord[];
 			readonly schedules: Readonly<Record<string, MonitorScheduleProjection>>;
+			/** Stored monitors with invalid cron schedules or that fail to load; see MonitorInvalidRecord. */
+			readonly invalid?: readonly MonitorInvalidRecord[];
 		};
 	};
 	"monitor.inspect": {
@@ -1187,12 +1480,14 @@ export interface VerbCatalogV01 {
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
+	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
+	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
 
-	"ops.cycle": { params: undefined; result: OpsCycleResult };
+	"ops.cycle": { params: OpsCycleParams | undefined; result: OpsCycleResult };
 }
 
 /** Event catalog: event name -> payload. */
@@ -1200,12 +1495,16 @@ export interface EventCatalogV01 {
 	"chat.message": ChatMessagePayload;
 	"chat.progress": ChatProgressPayload;
 	"gateway.stopping": { readonly reason: string };
+	"gateway.restart.superseded": { readonly restartId: string; readonly ownerRestartId: string };
 	"monitor.event": MonitorEventRecord;
 }
 
 export const VERBS_V01 = [
 	"gateway.status",
 	"gateway.shutdown",
+	"gateway.restart.prepare",
+	"gateway.restart.cancel",
+	"gateway.adapterOwners",
 	"chat.send",
 	"chat.edit",
 	"delivery.confirm",
@@ -1235,6 +1534,8 @@ export const VERBS_V01 = [
 	"work.steer",
 	"work.jobs",
 	"work.retire",
+	"work.dispose",
+	"work.directive",
 	"chat.react",
 	"engagement.reaction",
 	"engagement.panel_response",
@@ -1242,7 +1543,13 @@ export const VERBS_V01 = [
 	"ops.slo",
 	"ops.cycle",
 ] as const;
-export const EVENTS_V01 = ["chat.message", "chat.progress", "gateway.stopping", "monitor.event"] as const;
+export const EVENTS_V01 = [
+	"chat.message",
+	"chat.progress",
+	"gateway.restart.superseded",
+	"gateway.stopping",
+	"monitor.event",
+] as const;
 
 export type VerbName = keyof VerbCatalogV01;
 export type EventName = keyof EventCatalogV01;
@@ -1313,6 +1620,23 @@ export function containsSilenceToken(text: string): boolean {
  */
 export function isSilentOutput(text: string): boolean {
 	return isSilenceToken(text) || containsSilenceToken(text);
+}
+
+/**
+ * Thread mute token (issue #625): when a turn's final reply contains this,
+ * the thread is muted for this bot, suppressing LLM turns for unmentioned follow-ups
+ * until the next mention or reply to the bot. The token must be alone in the final
+ * reply to trigger muting (like [SILENT]).
+ */
+export const SHUTUP_TOKENS = ["[SHUTUP]", "SHUTUP"] as const;
+
+export function isShutupToken(text: string): boolean {
+	const firstLine = text.split(/\r?\n/, 1)[0]?.trim() ?? "";
+	const compactLine = firstLine.replace(/\s/g, "");
+	if (!compactLine) return false;
+	const controls = firstLine.match(/\[[^[\]\n]*\]|SHUTUP/gi);
+	if (!controls || controls.join("").replace(/\s/g, "") !== compactLine) return false;
+	return controls.some((control) => unbracket(control).toUpperCase() === "SHUTUP");
 }
 
 function unbracket(text: string): string {

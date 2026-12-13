@@ -1,15 +1,35 @@
-import { afterEach, expect, test } from "bun:test";
-import { mkdtemp } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { OriginRef } from "@gajae-gateway/protocol";
+import {
+	encodeFrame,
+	MAX_FRAME_BYTES,
+	monitorSessionOrigin,
+	OPS_CYCLE_DEFAULT_LIMIT,
+	OPS_CYCLE_MAX_LIMIT,
+	type OpsCycleResult,
+	type OriginRef,
+	originKey,
+} from "@gajae-gateway/protocol";
+import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
 import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
+import { MonitorRegistry } from "../src/monitors/registry";
 import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
+import { BrokerSessionPort } from "../src/orchestrator/session-port";
+import { TailRunner } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { attachTestBrokerOwnership, ScriptedSessionPort, sessionPortFromResponder } from "./session-port.fake";
+import {
+	attachTestBrokerOwnership,
+	createOwnedSessionFixture,
+	initializeTestBrokerAuthority,
+	noRelay,
+	ScriptedSessionPort,
+	sessionPortFromResponder,
+} from "./session-port.fake";
 
 let directory = "";
 let server: GatewayServer | undefined;
@@ -312,6 +332,11 @@ test("starvation is judged per origin from turn_state: an old accepted trigger i
 				receivedAt: old,
 			}),
 		);
+		// The long turn has been answering (an interim reply landed), so the origin is not silent (#688).
+		database.transaction((tx) => {
+			database.outbox.create(tx, { deliveryId: "gw-d-interim", turnId: "t", originKey: key, payloadJson: "{}" });
+			database.outbox.confirm(tx, "gw-d-interim");
+		});
 		const busy = new RuntimeCycleProjector(database, { queueDepth: 0 }).project();
 		expect(busy.gates).toEqual([]);
 		expect(busy.phase).toBe("dispatching");
@@ -330,7 +355,9 @@ test("starvation is judged per origin from turn_state: an old accepted trigger i
 			}),
 		);
 		const starved = new RuntimeCycleProjector(database, { queueDepth: 0 }).project();
-		expect(starved.gates).toEqual(["inbound_starved"]);
+		// Its user has also gone unanswered for 20 minutes (#688).
+		expect(starved.gates).toEqual(["inbound_starved", "origin_silent"]);
+		expect(starved.silentOrigins.map((origin) => origin.originKey)).toEqual([otherKey]);
 	} finally {
 		database.close();
 	}
@@ -553,5 +580,362 @@ test("ops.cycle serves a fresh fail-closed snapshot and broker provisioning stat
 		else process.env.HOME = previousHome;
 		if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
 		else process.env.XDG_DATA_HOME = previousXdgDataHome;
+	}
+});
+
+test("session_rebound dispatch failure cause reaches ops.cycle diagnostics (#600)", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-600-"));
+	const config = testConfig(directory);
+	const database = await Store.open(config.dbPath);
+	let databaseClosed = false;
+	const closeDatabase = () => {
+		if (databaseClosed) return;
+		database.close();
+		databaseClosed = true;
+	};
+	const agentDir = join(directory, "agent");
+	const repo = join(directory, "workspace");
+	const authority = initializeTestBrokerAuthority(database, agentDir);
+	const registry = new MonitorRegistry(database);
+	const genericErrorMonitor = registry.add({
+		name: "diagnostic-generic-error",
+		trigger: { kind: "cron", schedule: "0 * * * *" },
+		eventTypes: ["memory.audit"],
+		burstPolicy: "dedupe",
+		enabled: true,
+	});
+	const nestedTerminalMonitor = registry.add({
+		name: "diagnostic-nested-terminal",
+		trigger: { kind: "cron", schedule: "0 * * * *" },
+		eventTypes: ["memory.audit"],
+		burstPolicy: "dedupe",
+		enabled: true,
+	});
+	const turnFailureMonitor = registry.add({
+		name: "diagnostic-turn-failure",
+		trigger: { kind: "cron", schedule: "0 * * * *" },
+		eventTypes: ["memory.audit"],
+		burstPolicy: "dedupe",
+		enabled: true,
+	});
+	const genericErrorEventId = crypto.randomUUID();
+	const nestedTerminalEventId = crypto.randomUUID();
+	const turnFailureEventId = crypto.randomUUID();
+	const eventIds = [genericErrorEventId, nestedTerminalEventId, turnFailureEventId];
+	for (const [monitor, eventId] of [
+		[genericErrorMonitor, genericErrorEventId],
+		[nestedTerminalMonitor, nestedTerminalEventId],
+		[turnFailureMonitor, turnFailureEventId],
+	] as const)
+		database.transaction((tx) =>
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "memory.audit",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			}),
+		);
+	const reboundOriginKey = originKey(monitorSessionOrigin(nestedTerminalMonitor.monitorId, "memory.audit"));
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "saved-session",
+		originKey: reboundOriginKey,
+		epoch: 0,
+		repo,
+	});
+	let createdSessions = 0;
+	const cli: CliRunner = async (args) => {
+		if (args.includes("inspect") && args.includes("saved-session"))
+			return {
+				exitCode: 1,
+				stdout: JSON.stringify({
+					ok: false,
+					error: { code: "session_unavailable", message: "saved session unavailable" },
+				}),
+				stderr: "",
+			};
+		if (args.includes("session.create")) {
+			createdSessions++;
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({ ok: true, result: { sessionId: `fresh-session-${createdSessions}` } }),
+				stderr: "",
+			};
+		}
+		if (args.includes("inspect")) {
+			const sessionId = args.at(-1);
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: { session: { sessionId, live: true, deleted: false, locator: { cwd: repo } } },
+				}),
+				stderr: "",
+			};
+		}
+		throw new Error(`unexpected SDK call ${args.join(" ")}`);
+	};
+	const sessionPort = new BrokerSessionPort({
+		database,
+		authority,
+		cli,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	sessionPort.request = async (input) => {
+		if (input.originKey?.includes(genericErrorMonitor.monitorId)) throw new Error("generic request failure");
+		const cause = Object.assign(new Error("sdk_prompt_terminal_failed"), {
+			code: "sdk_prompt_terminal_failed",
+			reason:
+				"The model is temporarily unavailable; token=ghp_attacker-secret https://secret.example/path;/opt/app/credentials with spaces.json",
+		});
+		if (input.originKey?.includes(nestedTerminalMonitor.monitorId))
+			throw new Error("monitor request failed", { cause });
+		throw new GjcCliError("gjc sdk turn.prompt reported failure", 0, "", {
+			code: "internal_error",
+			cause: { code: cause.code, message: cause.code, reason: "model_overloaded" },
+		});
+	};
+	const previousHome = process.env.HOME;
+	const previousXdgDataHome = process.env.XDG_DATA_HOME;
+	const reboundLogs: string[] = [];
+	const info = spyOn(console, "info").mockImplementation((line) => reboundLogs.push(String(line)));
+	process.env.HOME = directory;
+	process.env.XDG_DATA_HOME = join(directory, ".local", "share");
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: closeDatabase });
+		for (let i = 0; i < 200 && eventIds.some((id) => !database.monitors.failure(id)); i++) await Bun.sleep(5);
+		const genericError = database.monitors.failure(genericErrorEventId);
+		const nestedTerminal = database.monitors.failure(nestedTerminalEventId);
+		const turnFailure = database.monitors.failure(turnFailureEventId);
+		expect(genericError?.code).toBe("internal_error");
+		expect(nestedTerminal?.code).toBe("authoring_turn_failed");
+		expect(turnFailure?.code).toBe("authoring_turn_failed");
+		expect(reboundLogs.some((line) => line.startsWith(`session_rebound origin=${reboundOriginKey}`))).toBe(true);
+		expect(database.bindings.getSessionRecord(reboundOriginKey)).toMatchObject({
+			epoch: 1,
+			sessionId: expect.stringMatching(/^fresh-session-/),
+		});
+		expect(createdSessions).toBe(3);
+		for (const detail of [genericError?.detail ?? "", nestedTerminal?.detail ?? "", turnFailure?.detail ?? ""]) {
+			expect(detail).not.toContain("ghp_");
+			expect(detail).not.toContain("secret.example");
+			expect(detail).not.toContain("/opt/");
+			expect(detail).not.toContain("C:\\service");
+		}
+		expect(nestedTerminal?.detail).toContain('"causeCode":"sdk_prompt_terminal_failed"');
+		expect(nestedTerminal?.detail).toContain("The model is temporarily unavailable");
+		expect(turnFailure?.detail).toContain('"causeCode":"sdk_prompt_terminal_failed"');
+		expect(turnFailure?.detail).toContain('"message":"model_overloaded"');
+
+		const frames: unknown[] = [];
+		const conn = await Bun.connect({
+			unix: config.socketPath,
+			socket: {
+				data(_socket, data) {
+					for (const line of new TextDecoder().decode(data).split("\n")) if (line) frames.push(JSON.parse(line));
+				},
+			},
+		});
+		try {
+			conn.write(`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } })}\n`);
+			conn.write(`${JSON.stringify({ v: "0.1", type: "request", id: "cycle", verb: "ops.cycle" })}\n`);
+			for (let i = 0; i < 100 && !frames.some((frame) => (frame as { id?: string }).id === "cycle"); i++)
+				await Bun.sleep(5);
+		} finally {
+			conn.end();
+		}
+		const response = frames.find((frame) => (frame as { id?: string }).id === "cycle") as
+			| { result?: OpsCycleResult }
+			| undefined;
+		expect(response?.result?.monitorFailures).toHaveLength(3);
+		const failures = response?.result?.monitorFailures ?? [];
+		expect(failures.find((failure) => failure.eventId === genericErrorEventId)).toMatchObject({
+			monitorId: genericErrorMonitor.monitorId,
+			eventType: "memory.audit",
+			stage: "failed",
+			code: "internal_error",
+		});
+		expect(failures.find((failure) => failure.eventId === nestedTerminalEventId)).toMatchObject({
+			monitorId: nestedTerminalMonitor.monitorId,
+			eventType: "memory.audit",
+			stage: "failed",
+			code: "authoring_turn_failed",
+		});
+		expect(failures.find((failure) => failure.eventId === turnFailureEventId)).toMatchObject({
+			monitorId: turnFailureMonitor.monitorId,
+			eventType: "memory.audit",
+			stage: "failed",
+			code: "authoring_turn_failed",
+		});
+		expect(failures.find((row) => row.eventId === nestedTerminalEventId)?.detail).toContain(
+			'"causeCode":"sdk_prompt_terminal_failed"',
+		);
+		expect(failures.find((row) => row.eventId === nestedTerminalEventId)?.detail).toContain(
+			"The model is temporarily unavailable",
+		);
+		expect(failures.find((row) => row.eventId === turnFailureEventId)?.detail).toContain(
+			'"message":"model_overloaded"',
+		);
+	} finally {
+		info.mockRestore();
+		await server?.stop("issue #600 regression test");
+		server = undefined;
+		closeDatabase();
+		if (previousHome === undefined) delete process.env.HOME;
+		else process.env.HOME = previousHome;
+		if (previousXdgDataHome === undefined) delete process.env.XDG_DATA_HOME;
+		else process.env.XDG_DATA_HOME = previousXdgDataHome;
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("ops.cycle pages 1200 session rows under the frame cap without hiding whole-home gates (#574)", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-574-"));
+	const config = testConfig(directory);
+	const database = await Store.open(config.dbPath);
+	let databaseClosed = false;
+	const closeDatabase = () => {
+		if (databaseClosed) return;
+		database.close();
+		databaseClosed = true;
+	};
+	try {
+		const lastOrigin: OriginRef = {
+			platform: "discord",
+			kind: "thread",
+			conversationId: `channel-${String(1_199).padStart(4, "0")}${"c".repeat(244)}`,
+			parentId: `parent-${String(1_199).padStart(4, "0")}${"p".repeat(245)}`,
+		};
+		const lastOriginKey = originKey(lastOrigin);
+		database.transaction((tx) => {
+			for (let index = 0; index < 1_200; index++) {
+				const suffix = String(index).padStart(4, "0");
+				const origin: OriginRef = {
+					platform: "discord",
+					kind: "thread",
+					conversationId: `channel-${suffix}${"c".repeat(244)}`,
+					parentId: `parent-${suffix}${"p".repeat(245)}`,
+				};
+				const key = originKey(origin);
+				const epoch = database.bindings.rotateEpoch(tx, key, JSON.stringify(origin));
+				if (index < 1_199) database.bindings.bindAtEpoch(tx, key, `session-${suffix}`, epoch);
+			}
+		});
+
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: sessionPortFromResponder({ respond: async () => "" }),
+			onStop: closeDatabase,
+		});
+		const decoder = new TextDecoder();
+		const frames: Array<{
+			frame: {
+				type?: string;
+				id?: string;
+				result?: OpsCycleResult;
+				error?: { code?: string; message?: string };
+			};
+			bytes: number;
+		}> = [];
+		let buffer = "";
+		const conn = await Bun.connect({
+			unix: config.socketPath,
+			socket: {
+				data(_socket, data) {
+					buffer += decoder.decode(data, { stream: true });
+					for (;;) {
+						const newline = buffer.indexOf("\n");
+						if (newline < 0) break;
+						const line = buffer.slice(0, newline);
+						buffer = buffer.slice(newline + 1);
+						if (line) frames.push({ frame: JSON.parse(line), bytes: Buffer.byteLength(line, "utf8") });
+					}
+				},
+			},
+		});
+		try {
+			const send = (frame: unknown) => conn.write(`${JSON.stringify(frame)}\n`);
+			send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+			send({ v: "0.1", type: "request", id: "default", verb: "ops.cycle", params: {} });
+			send({ v: "0.1", type: "request", id: "legacy", verb: "ops.cycle" });
+			for (const [id, offset] of [
+				["page-0", 0],
+				["page-500", 500],
+				["page-1000", 1_000],
+			] as const)
+				send({
+					v: "0.1",
+					type: "request",
+					id,
+					verb: "ops.cycle",
+					params: { limit: OPS_CYCLE_MAX_LIMIT, offset },
+				});
+			send({
+				v: "0.1",
+				type: "request",
+				id: "invalid-limit",
+				verb: "ops.cycle",
+				params: { limit: OPS_CYCLE_MAX_LIMIT + 1 },
+			});
+			const responseIds = ["default", "legacy", "page-0", "page-500", "page-1000", "invalid-limit"];
+			for (
+				let attempt = 0;
+				attempt < 600 && responseIds.some((id) => !frames.some((entry) => entry.frame.id === id));
+				attempt++
+			)
+				await Bun.sleep(5);
+		} finally {
+			conn.end();
+		}
+
+		const resultFor = (id: string): OpsCycleResult => {
+			const frame = frames.find((entry) => entry.frame.id === id)?.frame;
+			if (frame?.type !== "response" || !frame.result) throw new Error(`missing ops.cycle response ${id}`);
+			return frame.result;
+		};
+		const defaultPage = resultFor("default");
+		const legacy = frames.find((entry) => entry.frame.id === "legacy")?.frame;
+		const pages = [resultFor("page-0"), resultFor("page-500"), resultFor("page-1000")];
+		expect(defaultPage.sessions).toHaveLength(OPS_CYCLE_DEFAULT_LIMIT);
+		expect(defaultPage.sessionsTotal).toBe(1_200);
+		expect(defaultPage.sessionsOffset).toBe(0);
+		expect(defaultPage.sessions.every((session) => session.sessionId !== "")).toBe(true);
+		expect(defaultPage.gates).toContain("stale_session_identity");
+		expect(legacy?.type).toBe("error");
+		expect(legacy?.error?.code).toBe("invalid_params");
+		expect(legacy?.error?.message).toContain("request limit/offset paging");
+		expect(pages.map((page) => page.sessions.length)).toEqual([500, 500, 200]);
+		expect(pages.map((page) => page.sessionsOffset)).toEqual([0, 500, 1_000]);
+		expect(pages.every((page) => page.sessionsTotal === 1_200 && page.gates.includes("stale_session_identity"))).toBe(
+			true,
+		);
+		const allSessions = pages.flatMap((page) => page.sessions);
+		expect(new Set(allSessions.map((session) => session.originKey)).size).toBe(1_200);
+		expect(allSessions.at(-1)).toMatchObject({ originKey: lastOriginKey, sessionId: "" });
+
+		for (const id of ["default", "page-0", "page-500", "page-1000"]) {
+			const frame = frames.find((entry) => entry.frame.id === id);
+			expect(frame?.bytes).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+		}
+		const firstPage = pages[0];
+		if (!firstPage) throw new Error("first session page missing");
+		expect(() =>
+			encodeFrame({
+				v: "0.1",
+				type: "response",
+				id: "legacy-unpaged",
+				result: { ...firstPage, sessions: allSessions },
+			}),
+		).toThrow(`frame exceeds ${MAX_FRAME_BYTES} bytes`);
+		const invalid = frames.find((entry) => entry.frame.id === "invalid-limit")?.frame;
+		expect(invalid?.type).toBe("error");
+		expect(invalid?.error?.code).toBe("invalid_params");
+	} finally {
+		await server?.stop("test teardown");
+		server = undefined;
+		closeDatabase();
+		await rm(directory, { recursive: true, force: true });
+		directory = "";
 	}
 });

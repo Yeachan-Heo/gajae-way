@@ -7,14 +7,14 @@ import {
 	type StatusReport,
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, GjcServiceTier } from "../src/config";
-import type { SessionRelayStream } from "../src/orchestrator/broker";
+import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orchestrator/broker";
 import type { FailedTurnEvidence } from "../src/orchestrator/failed-turn-evidence";
 import type {
 	RunningHostJob,
 	SessionActivity,
 	SessionBindInput,
 	SessionBinding,
-	SessionCompactionStatus,
+	SessionCompactionResult,
 	SessionLiveness,
 	SessionPort,
 	SessionRequestInput,
@@ -103,7 +103,7 @@ export async function createOwnedSessionFixture(
 				stdout: JSON.stringify({
 					ok: true,
 					result: {
-						session: { sessionId: binding.sessionId, live: true, deleted: false, locator: { repo: binding.repo } },
+						session: { sessionId: binding.sessionId, live: true, deleted: false, locator: { cwd: binding.repo } },
 					},
 				}),
 				stderr: "",
@@ -111,10 +111,10 @@ export async function createOwnedSessionFixture(
 		throw new Error(`unexpected creation fixture command ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: authority.canonicalAgentDir,
 		database,
 		authority,
 		cli: run,
-		instanceId: "creation-fixture",
 		tailRunner: new TailRunner({ stream: noRelay, repo: binding.repo }),
 	});
 	return await port.bind(binding);
@@ -145,10 +145,13 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly inspections: Array<{ sessionId: string; repo: string }> = [];
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
-	readonly closes: Array<{ sessionId: string; repo: string }> = [];
+	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
+	/** Per-session close attempts: errors preserve the live host; undefined succeeds. */
+	readonly closeOutcomes = new Map<string, Array<Error | undefined>>();
 	readonly statusReads: Array<{ sessionId: string; repo: string; opRef: string; relayUsed: boolean }> = [];
 	readonly #sessions = new Map<string, string>();
 	readonly #sessionStates = new Map<string, BrokerSession>();
+	readonly #exitedHosts = new Set<string>();
 	readonly #resumeFailures = new Map<string, Error>();
 	readonly #operations = new Map<string, Operation>();
 	readonly #transcripts = new Map<string, string[]>();
@@ -213,25 +216,65 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#sessionStates.get(input.sessionId);
 	}
 
-	async close(input: { sessionId: string; repo: string }): Promise<void> {
+	async close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void> {
 		this.closes.push(input);
+		const outcome = this.closeOutcomes.get(input.sessionId)?.shift();
+		if (outcome) throw outcome;
 		const state = this.#sessionStates.get(input.sessionId);
 		if (state) this.#sessionStates.set(input.sessionId, { ...state, live: false });
 	}
 
 	/** Background jobs each scripted host reports as running; an Error makes the read fail. */
 	readonly hostJobs = new Map<string, readonly RunningHostJob[] | Error>();
+	/** Explicit undefined models incomplete context evidence, rather than the default idle state. */
+	readonly hostTurnRunning = new Map<string, boolean | undefined | Error>();
+	readonly hostQueueEmpty = new Map<string, boolean | Error>();
+	/** Injects tail activity while a caller is awaiting the running-job probe. */
+	beforeRunningJobs?: (input: { sessionId: string; repo: string }) => void | Promise<void>;
+	/** Injects operation changes while a caller is awaiting host inspection. */
+	beforeTerminateHost?: (input: { sessionId: string; repo: string }) => void | Promise<void>;
 
 	async runningJobs(input: { sessionId: string; repo: string }): Promise<readonly RunningHostJob[]> {
+		await this.beforeRunningJobs?.(input);
+		if (this.#sessionStates.get(input.sessionId)?.live !== true) throw new Error("scripted host unavailable");
 		const jobs = this.hostJobs.get(input.sessionId) ?? [];
 		if (jobs instanceof Error) throw jobs;
 		return jobs;
 	}
 
+	async turnRunning(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean | undefined> {
+		if (this.#sessionStates.get(input.sessionId)?.live !== true) throw new Error("scripted host unavailable");
+		if (this.hostTurnRunning.has(input.sessionId)) {
+			const running = this.hostTurnRunning.get(input.sessionId);
+			if (running instanceof Error) throw running;
+			return running;
+		}
+		return [...this.#operations.values()].some((op) => op.sessionId === input.sessionId && op.state === "in_flight");
+	}
+
+	async queueEmpty(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean> {
+		if (this.#sessionStates.get(input.sessionId)?.live !== true) throw new Error("scripted host unavailable");
+		const empty = this.hostQueueEmpty.get(input.sessionId) ?? true;
+		if (empty instanceof Error) throw empty;
+		return empty;
+	}
+
 	/** Ends the host of a retired session; a live seeded session is "terminated", anything else "already_gone". */
-	async terminateHost(input: { sessionId: string; repo: string }): Promise<TerminateHostOutcome> {
+	async terminateHost(input: {
+		sessionId: string;
+		repo: string;
+		shouldTerminate?: () => boolean | Promise<boolean>;
+	}): Promise<TerminateHostOutcome> {
+		await this.beforeTerminateHost?.({ sessionId: input.sessionId, repo: input.repo });
 		const state = this.#sessionStates.get(input.sessionId);
 		if (!state || state.live === false) return { outcome: "already_gone" };
+		if (input.shouldTerminate) {
+			try {
+				if (!(await input.shouldTerminate())) return { outcome: "refused", reason: "termination_guard_rejected" };
+			} catch (error) {
+				return { outcome: "refused", reason: `termination_guard_failed:${String(error)}` };
+			}
+		}
 		await this.close(input);
 		return { outcome: "terminated", pid: 40_000 + this.closes.length };
 	}
@@ -243,12 +286,35 @@ export class ScriptedSessionPort implements SessionPort {
 		this.#activity.set(sessionId, { state, at });
 	}
 
+	readonly #hostIncarnations = new Map<string, string>();
+
+	/** The host process identity `session inspect` reports; a revived host gets a new one. */
+	setHostIncarnation(sessionId: string, hostIncarnation: string): void {
+		this.#hostIncarnations.set(sessionId, hostIncarnation);
+	}
+
 	/** Broker liveness from the scripted state table; an unseeded id is disowned, like an id the broker never indexed. */
 	async liveness(input: { sessionId: string; repo: string }): Promise<SessionLiveness> {
 		const state = this.#sessionStates.get(input.sessionId);
 		if (!state) return { live: undefined, disowned: true };
 		const activity = this.#activity.get(input.sessionId);
-		return { live: state.live, disowned: false, ...(activity ? { activity } : {}) };
+		const hostIncarnation = this.#hostIncarnations.get(input.sessionId);
+		return {
+			live: state.live,
+			disowned: false,
+			...(activity ? { activity } : {}),
+			...(hostIncarnation ? { hostIncarnation } : {}),
+		};
+	}
+
+	async hostExited(input: { sessionId: string; repo: string }): Promise<boolean> {
+		return this.#exitedHosts.has(input.sessionId);
+	}
+
+	/** Explicit process-exit evidence, independent of broker liveness. */
+	setHostExited(sessionId: string, exited: boolean): void {
+		if (exited) this.#exitedHosts.add(sessionId);
+		else this.#exitedHosts.delete(sessionId);
 	}
 
 	async resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding> {
@@ -264,6 +330,7 @@ export class ScriptedSessionPort implements SessionPort {
 
 	async send(input: SessionSendInput): Promise<SendReceipt> {
 		this.sendAttempts.push(input);
+		input.beforeWrite?.();
 		if (this.#operations.has(input.opRef))
 			throw new OpRefRejectedError(input.opRef, "client_ref_conflict", { code: "client_ref_conflict" });
 		this.sends.push(input);
@@ -349,8 +416,17 @@ export class ScriptedSessionPort implements SessionPort {
 		}
 	>();
 
-	setFailedTurnEvidence(sessionId: string, reason: FailedTurnEvidence["reason"], retryAfterMs?: number): void {
-		this.failureEvidence.set(sessionId, retryAfterMs === undefined ? { reason } : { reason, retryAfterMs });
+	setFailedTurnEvidence(
+		sessionId: string,
+		reason: FailedTurnEvidence["reason"],
+		retryAfterMs?: number,
+		refusalCategory?: string,
+	): void {
+		this.failureEvidence.set(sessionId, {
+			reason,
+			...(retryAfterMs === undefined ? {} : { retryAfterMs }),
+			...(refusalCategory === undefined ? {} : { refusalCategory }),
+		});
 	}
 
 	setFailedTransportCause(
@@ -397,7 +473,7 @@ export class ScriptedSessionPort implements SessionPort {
 							clientRef: input.opRef,
 							terminalAt: operation.terminalAt,
 							receiptState: "present",
-							outcome: { reason: "end_turn" },
+							outcome: operation.terminalOutcome ?? { reason: "end_turn" },
 						}
 					: operation.state === "failed"
 						? {
@@ -463,12 +539,12 @@ export class ScriptedSessionPort implements SessionPort {
 		);
 	}
 
-	readonly #assistantRows = new Map<string, Array<{ text: string; at: number }>>();
+	readonly #assistantRows = new Map<string, Array<{ text: string; at: number; stopReason?: string }>>();
 
 	/** Scripts a transcript assistant row; a session with scripted rows answers fetchAssistantSince from them only. */
-	appendAssistant(sessionId: string, text: string, at: number = Date.now()): void {
+	appendAssistant(sessionId: string, text: string, at: number = Date.now(), stopReason?: string): void {
 		const rows = this.#assistantRows.get(sessionId) ?? [];
-		rows.push({ text, at });
+		rows.push({ text, at, stopReason });
 		this.#assistantRows.set(sessionId, rows);
 	}
 
@@ -479,7 +555,7 @@ export class ScriptedSessionPort implements SessionPort {
 			const eligible = rows.filter((row) => row.at + 2_000 >= input.notBeforeMs);
 			const chosen =
 				(input.preferSpoken ? eligible.filter((row) => !isSilentReply(row.text)).at(-1) : undefined) ?? eligible.at(-1);
-			return chosen ? { text: chosen.text, pages: 1, complete: true } : undefined;
+			return chosen ? { text: chosen.text, pages: 1, complete: true, stopReason: chosen.stopReason } : undefined;
 		}
 		const operation = [...this.#operations.values()]
 			.reverse()
@@ -505,11 +581,16 @@ export class ScriptedSessionPort implements SessionPort {
 		return handle;
 	}
 
+	/** Test-only accessor to get tail handles for a session. */
+	getTailHandles(sessionId: string): ReadonlySet<ScriptedTailHandle> {
+		return this.#tails.get(sessionId) ?? new Set();
+	}
+
 	async runCompaction(_input: {
 		sessionId: string;
 		repo: string;
 		originKey: string;
-	}): Promise<{ readonly status: SessionCompactionStatus }> {
+	}): Promise<SessionCompactionResult> {
 		return { status: "unavailable" };
 	}
 
@@ -760,7 +841,10 @@ export class ScriptedSessionPort implements SessionPort {
 	}
 
 	/** Patches a bound session's state, or seeds one the port never bound (a session left on disk by an earlier runtime). */
-	setSessionState(sessionId: string, patch: Partial<Pick<BrokerSession, "repo" | "live" | "deleted">>): void {
+	setSessionState(
+		sessionId: string,
+		patch: Partial<Pick<BrokerSession, "repo" | "live" | "deleted" | "activityState">>,
+	): void {
 		const current = this.#sessionStates.get(sessionId) ?? { sessionId, repo: "", live: false, deleted: false };
 		this.#sessionStates.set(sessionId, { ...current, ...patch });
 	}
@@ -769,7 +853,18 @@ export class ScriptedSessionPort implements SessionPort {
 		this.#resumeFailures.set(sessionId, new Error(message));
 	}
 
-	seedOperation(opRef: string, sessionId: string, state: Operation["state"] = "in_flight", text = ""): void {
+	/**
+	 * Seed an operation the port never sent. `terminalOutcome` overrides the
+	 * canonical successful `end_turn` stop so a test can model a turn that ended
+	 * without completing (refusal, max_tokens, cancellation).
+	 */
+	seedOperation(
+		opRef: string,
+		sessionId: string,
+		state: Operation["state"] = "in_flight",
+		text = "",
+		terminalOutcome?: Record<string, string>,
+	): void {
 		const existing = this.#operations.get(opRef);
 		const now = Date.now();
 		this.#operations.set(opRef, {
@@ -777,12 +872,19 @@ export class ScriptedSessionPort implements SessionPort {
 			state,
 			text,
 			startedAt: existing?.startedAt ?? now,
+			...(terminalOutcome ? { terminalOutcome } : {}),
 			...(state !== "in_flight" ? { terminalAt: now } : {}),
 		});
 	}
 
+	/** The host lost the operation (killed, or its record gone): status reads `unknown` from now on. */
+	forgetOperation(opRef: string): void {
+		this.#operations.delete(opRef);
+	}
+
 	seedAcceptedSend(input: SessionSendInput, state: Operation["state"] = "in_flight", text = ""): void {
 		this.sendAttempts.push(input);
+		input.beforeWrite?.();
 		this.sends.push(input);
 		const now = Date.now();
 		this.#operations.set(input.opRef, {
@@ -945,6 +1047,8 @@ type Operation = {
 	failureOutcome?: Record<string, string>;
 	readonly startedAt: number;
 	terminalAt?: number;
+	/** Terminal stop facts for a `terminal_ok` turn that did not complete. */
+	readonly terminalOutcome?: Record<string, string>;
 	readonly commandId?: string;
 	readonly turnId?: string;
 	omitStartedAtForOp?: boolean;
@@ -961,8 +1065,11 @@ export class ScriptedTailHandle implements TailHandle {
 	#flush: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	readonly #previousCommandIds = new Set<string>();
+	readonly #previousTurnIds = new Set<string>();
 	#running = false;
 	#closed = false;
+	#connectionEpoch = 1;
 
 	constructor(input: TailAttachInput, remove: () => void) {
 		this.#input = input;
@@ -979,20 +1086,28 @@ export class ScriptedTailHandle implements TailHandle {
 		return this.#running;
 	}
 
+	get connectionEpoch(): number | undefined {
+		return this.#closed ? undefined : this.#connectionEpoch;
+	}
+
 	async control(
 		_operation: string,
 		_input: Record<string, unknown>,
 		_options?: RelayRequestOptions,
 	): Promise<RelayResponse> {
-		throw new RelayClosedError(this.sessionId, "scripted relays carry no raw controls; use the port methods");
+		throw new RelayClosedError(this.sessionId, "scripted relays carry no raw controls; use the port methods", false);
 	}
 
 	async query(_name: string, _input: Record<string, unknown>, _options?: RelayRequestOptions): Promise<RelayResponse> {
-		throw new RelayClosedError(this.sessionId, "scripted relays carry no raw queries; use the port methods");
+		throw new RelayClosedError(this.sessionId, "scripted relays carry no raw queries; use the port methods", false);
 	}
 
 	beginTurn(opRef: string, correlation: TurnCorrelation = {}): void {
 		if (this.#closed) return;
+		if (this.#opRef !== opRef) {
+			if (this.#correlation.commandId) this.#previousCommandIds.add(this.#correlation.commandId);
+			if (this.#correlation.turnId) this.#previousTurnIds.add(this.#correlation.turnId);
+		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
 	}
@@ -1006,12 +1121,24 @@ export class ScriptedTailHandle implements TailHandle {
 		this.#running = running;
 	}
 
+	setObserving(_observing: boolean): void {}
+
 	emit(frame: TailFrame): void {
 		if (this.#closed) return;
+		frame = { ...frame, receiptOpRef: this.#opRef };
+		const kind = frame.kind;
+		if (kind === "agent_start" || kind === "agent_end" || kind === "agent_failed") {
+			void this.#input.onObserverLifecycle?.(kind, frame.commandId !== undefined || frame.turnId !== undefined);
+		}
 		if (frame.commandId !== undefined || frame.turnId !== undefined) {
 			if (this.#opRef === undefined) return;
 			const known = this.#correlation;
 			if (known.commandId === undefined && known.turnId === undefined) {
+				if (
+					(frame.commandId && this.#previousCommandIds.has(frame.commandId)) ||
+					(frame.turnId && this.#previousTurnIds.has(frame.turnId))
+				)
+					return;
 				this.#correlation = {
 					...(frame.commandId ? { commandId: frame.commandId } : {}),
 					...(frame.turnId ? { turnId: frame.turnId } : {}),
@@ -1026,8 +1153,9 @@ export class ScriptedTailHandle implements TailHandle {
 			)
 				return;
 		} else if (!frame.idle) return;
+		if (!frame.idle) this.#input.onTurnActivity?.();
 		this.#flush = this.#flush.then(async () => {
-			if (this.#closed) return;
+			if (this.#closed || frame.receiptOpRef !== this.#opRef) return;
 			await this.#input.onFrame?.(frame);
 		});
 		this.#flush.catch(() => {});
@@ -1051,7 +1179,20 @@ export class ScriptedTailHandle implements TailHandle {
 	/** Simulates the relay process dying under a running turn. */
 	lose(): void {
 		if (this.#closed) return;
-		void this.#input.onRelayLost?.({ sessionId: this.sessionId, brokerGeneration: this.brokerGeneration });
+		this.#connectionEpoch++;
+		void this.#input.onRelayLost?.({
+			sessionId: this.sessionId,
+			brokerGeneration: this.brokerGeneration,
+			opRef: this.#opRef,
+		});
+	}
+
+	/** Capture a transport notification now, then admit its callback later. */
+	captureDeathNotice(): () => void {
+		const input = { sessionId: this.sessionId, brokerGeneration: this.brokerGeneration, opRef: this.#opRef };
+		return () => {
+			void this.#input.onRelayDead?.(input);
+		};
 	}
 
 	/**
@@ -1062,7 +1203,11 @@ export class ScriptedTailHandle implements TailHandle {
 	 */
 	die(): void {
 		void this.close();
-		void this.#input.onRelayDead?.({ sessionId: this.sessionId, brokerGeneration: this.brokerGeneration });
+		void this.#input.onRelayDead?.({
+			sessionId: this.sessionId,
+			brokerGeneration: this.brokerGeneration,
+			opRef: this.#opRef,
+		});
 	}
 
 	async sendReverseResponse(_input: {
@@ -1072,7 +1217,7 @@ export class ScriptedTailHandle implements TailHandle {
 		result?: unknown;
 		error?: { code: string; message: string };
 	}): Promise<void> {
-		if (this.#closed) throw new RelayClosedError(this.sessionId, "handle closed");
+		if (this.#closed) throw new RelayClosedError(this.sessionId, "handle closed", false);
 		// Scripted handles do not send reverse responses
 	}
 
@@ -1080,6 +1225,7 @@ export class ScriptedTailHandle implements TailHandle {
 		if (this.#closed) return;
 		this.#closed = true;
 		this.#remove();
+		this.#input.onClosed?.();
 	}
 }
 
@@ -1158,7 +1304,7 @@ export class ScriptedRelayStream implements SessionRelayStream {
 	}
 
 	write(line: string): void {
-		if (this.closed) throw new Error("relay closed");
+		if (this.closed) throw new RelayStreamUnwrittenError("relay closed");
 		const frame = JSON.parse(line) as Record<string, unknown>;
 		this.written.push(frame);
 		if (frame.type === "hello") {

@@ -2,16 +2,19 @@ import {
 	eventTypeOrigin,
 	isChatPlatform,
 	type MonitorChannelTarget,
+	type MonitorInvalidRecord,
 	type MonitorRecord,
 	type MonitorSpec,
 	type MonitorUpdateParams,
 	OriginRefError,
+	parseOriginKey,
 	type TriggerSpec,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
 import { validateProcedureFiles } from "./procedure";
+import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
@@ -28,6 +31,7 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"instruction",
 	"model",
 	"serviceTier",
+	"contextRollTokens",
 	"reportTo",
 	"enabled",
 	"procedureFiles",
@@ -42,6 +46,7 @@ export class MonitorRegistry {
 	}
 	add(spec: MonitorSpec): MonitorRecord {
 		validateSpec(spec);
+		if (spec.trigger.kind === "cron") validateCronSchedule(spec.trigger.schedule, spec.trigger.timezone);
 		const trigger: TriggerSpec =
 			spec.trigger.kind === "webhook"
 				? { ...spec.trigger, route: crypto.randomUUID() }
@@ -74,6 +79,7 @@ export class MonitorRegistry {
 				instruction: instruction ?? null,
 				modelJson: record.model ? JSON.stringify(record.model) : null,
 				serviceTier: record.serviceTier ?? null,
+				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
 			if (record.reportTo)
@@ -82,18 +88,69 @@ export class MonitorRegistry {
 		return record;
 	}
 	list(): MonitorRecord[] {
+		return this.#scan().records;
+	}
+	/**
+	 * Stored monitors that need repair: rows that no longer load (they are left out of `list()`,
+	 * never run, and can only be removed) and loadable cron monitors whose schedule fails write-time
+	 * validation (still in `list()`, repairable with `update --schedule`; they keep running unless
+	 * `notStartable()` also reports them).
+	 */
+	invalid(): MonitorInvalidRecord[] {
+		return this.#scan({ cron: "write" }).invalid;
+	}
+	/**
+	 * Monitors that cannot be started: rows that no longer load and cron monitors whose
+	 * schedule cannot be compiled or never fires (matcher cannot execute). Unlike invalid(),
+	 * this excludes cron schedules that fail write-time policy but can still run
+	 * (e.g., a monitor saved with '5/1' before strict validation was added).
+	 * Used at runtime to distinguish genuinely not-startable from stricter-policy-rejected.
+	 */
+	notStartable(): MonitorInvalidRecord[] {
+		return this.#scan({ cron: "start" }).invalid;
+	}
+	/** `cron` picks the check that reports cron rows: the write policy, or whether the stored schedule can run. */
+	#scan(options: { cron?: "write" | "start" } = {}): {
+		records: MonitorRecord[];
+		invalid: MonitorInvalidRecord[];
+	} {
 		const records: MonitorRecord[] = [];
+		const invalid: MonitorInvalidRecord[] = [];
 		for (const row of this.#database.monitors.rows()) {
+			let record: MonitorRecord;
 			try {
-				records.push(rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))));
-			} catch {
-				console.warn(`monitor registry ignored invalid persisted record: monitor ${row.monitor_id}`);
+				record = rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+			} catch (error) {
+				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable: false });
+				continue;
+			}
+			records.push(record);
+			if (options.cron && record.trigger.kind === "cron") {
+				let reason: string | null = null;
+				if (options.cron === "start") {
+					reason = cronScheduleStartProblem(record.trigger.schedule, record.trigger.timezone);
+				} else {
+					try {
+						validateCronSchedule(record.trigger.schedule, record.trigger.timezone);
+					} catch (error) {
+						reason = errorReason(error);
+					}
+				}
+				if (reason !== null) {
+					invalid.push({ monitorId: record.monitorId, name: record.name, reason, loadable: true });
+				}
 			}
 		}
-		return records;
+		return { records, invalid };
 	}
 	get(monitorId: string): MonitorRecord | undefined {
-		return this.list().find((monitor) => monitor.monitorId === monitorId);
+		const row = this.#database.monitors.row(monitorId);
+		if (!row) return undefined;
+		try {
+			return rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+		} catch {
+			return undefined;
+		}
 	}
 	update(params: MonitorUpdateParams): MonitorRecord | undefined {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
@@ -134,9 +191,16 @@ export class MonitorRegistry {
 					? patch.procedureFiles.map((file) => file.trim())
 					: undefined
 				: current.procedureFiles;
-			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles };
+			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
+				? (patch.contextRollTokens ?? undefined)
+				: current.contextRollTokens;
+			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			// A changed schedule is checked like a new one; an unchanged stored one is left as it is
+			// (so an operator can still disable or rename a monitor saved before this check).
+			if (updated.trigger.kind === "cron" && (schedule !== undefined || patch.trigger !== undefined))
+				validateCronSchedule(updated.trigger.schedule, updated.trigger.timezone);
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -148,6 +212,7 @@ export class MonitorRegistry {
 				instruction: instruction ?? null,
 				modelJson: updated.model ? JSON.stringify(updated.model) : null,
 				serviceTier: updated.serviceTier ?? null,
+				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
 			if (!persisted) return undefined;
@@ -157,12 +222,43 @@ export class MonitorRegistry {
 			return updated;
 		});
 	}
+	/**
+	 * Removes the monitor together with everything that would otherwise keep
+	 * firing in its name: the cron cursor, its claimed slots, and every event
+	 * still waiting for a dispatcher. Left in place, each of those events was
+	 * picked up later, found its monitor gone and ended as
+	 * `monitor dispatch rejected missing or invalid monitor` at error level
+	 * (2026-10-14: five such lines for one removed work-nudge monitor). An
+	 * event whose turn is already in flight keeps its own terminal disposition.
+	 */
 	remove(monitorId: string): boolean {
 		return this.#database.transaction((tx) => {
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
-			return deleted;
+			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
+			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
+				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+					try {
+						const originKey = key.slice(prefix.length);
+						const origin = parseOriginKey(originKey);
+						if (origin.platform === "monitor" && origin.parentId === monitorId) this.#database.core.metaDelete(key);
+					} catch {
+						// Malformed keys cannot identify a monitor origin.
+					}
+				}
+			}
+			if (!deleted) return false;
+			for (const event of this.#database.monitors.eventsAwaitingDispatch(monitorId)) {
+				this.#database.monitors.eventTerminalFail(
+					tx,
+					event.event_id,
+					"monitor_removed",
+					"monitor removed before the event was dispatched",
+				);
+			}
+			this.#database.monitors.slotsDelete(tx, monitorId);
+			return true;
 		});
 	}
 
@@ -212,6 +308,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		instruction: row.instruction ?? undefined,
 		model: row.model_json ? JSON.parse(row.model_json) : undefined,
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
+		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
 		createdAt: row.created_at,
@@ -269,6 +366,11 @@ export function validateSpec(spec: MonitorSpec): void {
 	}
 	if (spec.serviceTier !== undefined && !SERVICE_TIERS.has(spec.serviceTier))
 		throw new Error("monitor serviceTier is invalid");
+	if (
+		spec.contextRollTokens !== undefined &&
+		(!Number.isInteger(spec.contextRollTokens) || spec.contextRollTokens < 10_000 || spec.contextRollTokens > 2_000_000)
+	)
+		throw new Error("monitor contextRollTokens is invalid");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)
@@ -321,4 +423,8 @@ function localTimezone(): string {
 	const timezone = new Intl.DateTimeFormat().resolvedOptions().timeZone;
 	if (!timezone) throw new Error("gateway local IANA timezone is unavailable");
 	return timezone;
+}
+
+function errorReason(error: unknown): string {
+	return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300);
 }

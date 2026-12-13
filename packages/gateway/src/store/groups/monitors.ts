@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	type MonitorEventRecovery,
 	type MonitorProtocolFailureRecord,
@@ -6,6 +7,32 @@ import {
 } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
+
+export interface WebhookAdmissionReceipt {
+	readonly eventId: string;
+	readonly state: "admitted";
+}
+
+export class WebhookIdempotencyConflict extends Error {
+	constructor() {
+		super("idempotency key already admitted with a different payload or event type");
+	}
+}
+
+function webhookReceiptKey(monitorId: string, key: string): string {
+	return `monitor_webhook_receipt:${JSON.stringify([monitorId, key])}`;
+}
+
+// Canonicalize parsed JSON, including nested objects, without changing array order.
+function canonicalJson(value: unknown): string {
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+	if (value !== null && typeof value === "object")
+		return `{${Object.keys(value)
+			.sort()
+			.map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
+			.join(",")}}`;
+	return JSON.stringify(value);
+}
 
 /** Durable cron catch-up diagnostics for one monitor (issue #157), stored in `meta`. */
 export interface MonitorCronState {
@@ -37,6 +64,18 @@ export interface MonitorFailureRow {
 	readonly protocol_reason: ProtocolFailureReason | null;
 	readonly response_byte_length: number | null;
 	readonly response_entry_count: number | null;
+	readonly session_id: string | null;
+	readonly op_ref: string | null;
+}
+
+export interface RecentMonitorFailureRow {
+	readonly event_id: string;
+	readonly monitor_id: string;
+	readonly event_type: string;
+	readonly stage: string;
+	readonly code: string;
+	readonly detail: string;
+	readonly failed_at: string;
 }
 
 export interface MonitorFailureOptions {
@@ -210,11 +249,12 @@ export class MonitorsGroup {
 			modelJson: string | null;
 			serviceTier: string | null;
 			procedureFilesJson?: string | null;
+			contextRollTokens?: number | null;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -231,6 +271,7 @@ export class MonitorsGroup {
 				row.modelJson,
 				row.serviceTier,
 				row.procedureFilesJson ?? null,
+				row.contextRollTokens ?? null,
 			);
 	}
 
@@ -248,10 +289,11 @@ export class MonitorsGroup {
 		model_json: string | null;
 		service_tier: string | null;
 		procedure_files_json: string | null;
+		context_roll_tokens: number | null;
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json FROM monitors ORDER BY created_at",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors ORDER BY created_at",
 			)
 			.all() as Array<{
 			monitor_id: string;
@@ -267,7 +309,24 @@ export class MonitorsGroup {
 			model_json: string | null;
 			service_tier: string | null;
 			procedure_files_json: string | null;
+			context_roll_tokens: number | null;
 		}>;
+	}
+
+	row(monitorId: string): ReturnType<MonitorsGroup["rows"]>[number] | undefined {
+		return (this.#db
+			.prepare(
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors WHERE monitor_id = ?",
+			)
+			.get(monitorId) ?? undefined) as ReturnType<MonitorsGroup["rows"]>[number] | undefined;
+	}
+
+	/** The stored channel target JSON; `undefined` when no such monitor exists. */
+	channelTargetJson(monitorId: string): string | null | undefined {
+		const row = this.#db.prepare("SELECT channel_target_json FROM monitors WHERE monitor_id = ?").get(monitorId) as {
+			channel_target_json: string | null;
+		} | null;
+		return row ? row.channel_target_json : undefined;
 	}
 
 	update(
@@ -284,12 +343,13 @@ export class MonitorsGroup {
 			modelJson: string | null;
 			serviceTier: string | null;
 			procedureFilesJson: string | null;
+			contextRollTokens: number | null;
 		},
 	): boolean {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ? WHERE monitor_id = ?",
+					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ? WHERE monitor_id = ?",
 				)
 				.run(
 					tx,
@@ -303,6 +363,7 @@ export class MonitorsGroup {
 					row.modelJson,
 					row.serviceTier,
 					row.procedureFilesJson,
+					row.contextRollTokens,
 					row.id,
 				).changes > 0
 		);
@@ -310,6 +371,36 @@ export class MonitorsGroup {
 
 	delete(tx: WriteTx, id: string): boolean {
 		return this.#db.prepare("DELETE FROM monitors WHERE monitor_id = ?").run(tx, id).changes > 0;
+	}
+
+	webhookReceipt(monitorId: string, key: string): WebhookAdmissionReceipt | undefined {
+		const stored = this.#core.metaGet(webhookReceiptKey(monitorId, key));
+		if (stored === undefined) return undefined;
+		const { eventId } = JSON.parse(stored) as { eventId: string };
+		return { eventId, state: "admitted" };
+	}
+
+	/** Called within the event admission transaction; a duplicate never reaches eventCreate. */
+	webhookAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		this.#core.assertActive(tx);
+		if (!/^[\x21-\x7e]{1,256}$/.test(key)) throw new Error("invalid idempotency key");
+		const metaKey = webhookReceiptKey(row.monitorId, key);
+		const hash = createHash("sha256")
+			.update(JSON.stringify([row.eventType, canonicalJson(JSON.parse(row.payloadJson))]))
+			.digest("hex");
+		const stored = this.#core.metaGet(metaKey);
+		if (stored !== undefined) {
+			const receipt = JSON.parse(stored) as { eventId: string; hash: string };
+			if (receipt.hash !== hash) throw new WebhookIdempotencyConflict();
+			return { eventId: receipt.eventId, created: false };
+		}
+		const skippedBy = this.eventCreate(tx, row);
+		this.#core.metaSet(metaKey, JSON.stringify({ eventId: row.eventId, hash }));
+		return { eventId: row.eventId, created: true, skippedBy };
 	}
 
 	eventCreate(
@@ -499,7 +590,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		detail: string,
 		now = Date.now(),
 		terminal = false,
-		options?: MonitorFailureOptions,
+		options?: MonitorFailureOptions & { sessionId?: string; opRef?: string },
 	): boolean {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		const changes = this.#db
@@ -691,6 +782,22 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return { retried: true, previousStage: row.stage };
 	}
 
+	/**
+	 * Reopen a given-up event for late-result recovery: back to `failed` with its
+	 * exhausted reclaim budget kept, so reconcile can only resume the saved turn,
+	 * never send a fresh prompt.
+	 */
+	eventReopenGivenUp(tx: WriteTx, eventId: string, now = Date.now()): boolean {
+		const nowIso = new Date(now).toISOString();
+		return (
+			this.#db
+				.prepare(
+					"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+				)
+				.run(tx, nowIso, eventId, nowIso).changes > 0
+		);
+	}
+
 	eventsFailExpiredDelivery(
 		tx: WriteTx,
 		turnId: string,
@@ -780,12 +887,51 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all(batchId) as MonitorEventDbRow[];
 	}
 
+	/**
+	 * The next terminal event after `afterEventId` whose latest failure is `code`
+	 * and whose saved authoring-turn pointer is still kept. A coalesced batch stores
+	 * the same pointer on every member; only its smallest eligible event represents
+	 * that operation, even when the cursor has passed it. Ordered and limited by
+	 * `event_id` so the caller can advance a durable cursor one operation at a time;
+	 * `fired_at` ordering is not cursor-comparable when timestamps tie.
+	 */
+	eventsGivenUp(code: string, afterEventId: string): MonitorEventDbRow[] {
+		return this.#db
+			.prepare(
+				`SELECT * FROM monitor_events WHERE event_id IN (
+				SELECT MIN(monitor_events.event_id) FROM monitor_events
+				JOIN meta m ON m.key = 'monitor_authoring_turn:' || monitor_events.event_id
+				WHERE stage = 'failed_no_retry' AND ${REPLAYABLE_MONITOR}
+				AND (SELECT f.code FROM monitor_failures f WHERE f.event_id = monitor_events.event_id ORDER BY f.rowid DESC LIMIT 1) = ?
+				GROUP BY m.value) AND event_id > ?
+				ORDER BY event_id LIMIT 1`,
+			)
+			.all(code, afterEventId) as MonitorEventDbRow[];
+	}
+
 	eventsOpen(): MonitorEventDbRow[] {
 		return this.#db
 			.prepare(
 				`SELECT * FROM monitor_events WHERE ${OPEN_MONITOR_EVENT} AND ${REPLAYABLE_MONITOR} ORDER BY fired_at, rowid`,
 			)
 			.all() as MonitorEventDbRow[];
+	}
+
+	/**
+	 * One monitor's events that are waiting for a dispatcher: admitted, or failed
+	 * and due for another attempt. Batched and dispatched events have a turn in
+	 * flight and are left to its own terminal disposition.
+	 */
+	eventsAwaitingDispatch(monitorId: string): MonitorEventDbRow[] {
+		return this.#db
+			.prepare(
+				"SELECT * FROM monitor_events WHERE monitor_id = ? AND stage IN ('admitted','failed') ORDER BY fired_at, rowid",
+			)
+			.all(monitorId) as MonitorEventDbRow[];
+	}
+
+	slotsDelete(tx: WriteTx, monitorId: string): number {
+		return this.#db.prepare("DELETE FROM monitor_slots WHERE monitor_id = ?").run(tx, monitorId).changes;
 	}
 
 	authoredBatchIds(): string[] {
@@ -797,12 +943,22 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.map((row) => (row as { batch_id: string }).batch_id);
 	}
 
-	recentAuthoredNotes(monitorId: string, limit: number): Array<{ event_type: string; fired_at: string; note: string }> {
+	/** Authored notes for the session-roll digest; `contract_unmet` echoes never seed a fresh session (#369). */
+	recentAuthoredNotes(
+		monitorId: string,
+		limit: number,
+	): Array<{ event_id: string; event_type: string; payload_json: string; fired_at: string; note: string }> {
 		return this.#db
 			.prepare(
-				`SELECT monitor_events.event_type AS event_type, monitor_events.fired_at AS fired_at, authored_outputs.output_text AS note FROM monitor_events JOIN authored_outputs ON authored_outputs.event_id = monitor_events.event_id WHERE monitor_events.monitor_id = ? AND ${REPLAYABLE_MONITOR} ORDER BY monitor_events.fired_at DESC, monitor_events.rowid DESC LIMIT ?`,
+				`SELECT monitor_events.event_id AS event_id, monitor_events.event_type AS event_type, monitor_events.payload_json AS payload_json, monitor_events.fired_at AS fired_at, authored_outputs.output_text AS note FROM monitor_events JOIN authored_outputs ON authored_outputs.event_id = monitor_events.event_id WHERE monitor_events.monitor_id = ? AND monitor_events.stage <> 'contract_unmet' AND ${REPLAYABLE_MONITOR} ORDER BY monitor_events.fired_at DESC, monitor_events.rowid DESC LIMIT ?`,
 			)
-			.all(monitorId, limit) as Array<{ event_type: string; fired_at: string; note: string }>;
+			.all(monitorId, limit) as Array<{
+			event_id: string;
+			event_type: string;
+			payload_json: string;
+			fired_at: string;
+			note: string;
+		}>;
 	}
 
 	authoredOutputCreate(tx: WriteTx, eventId: string, outputText: string): void {
@@ -846,13 +1002,32 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return (
 			(this.#db
 				.prepare(
-					"SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 1",
+					"SELECT event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 1",
 				)
 				.get(eventId) as MonitorFailureRow | null) ?? undefined
 		);
 	}
 
-	failureRecord(tx: WriteTx, eventId: string, code: string, detail: string, options?: MonitorFailureOptions): void {
+	recentFailures(limit: number): RecentMonitorFailureRow[] {
+		if (!Number.isSafeInteger(limit) || limit < 0 || limit > 100)
+			throw new Error("monitor failure limit must be 0..100");
+		return this.#db
+			.prepare(
+				`SELECT monitor_events.event_id, monitor_events.monitor_id, monitor_events.event_type, monitor_events.stage, monitor_failures.code, monitor_failures.detail, monitor_failures.failed_at
+FROM monitor_failures JOIN monitor_events ON monitor_events.event_id = monitor_failures.event_id
+WHERE ${REPLAYABLE_MONITOR}
+ORDER BY monitor_failures.rowid DESC LIMIT ?`,
+			)
+			.all(limit) as RecentMonitorFailureRow[];
+	}
+
+	failureRecord(
+		tx: WriteTx,
+		eventId: string,
+		code: string,
+		detail: string,
+		options?: MonitorFailureOptions & { sessionId?: string; opRef?: string },
+	): void {
 		const protocolFailure = options?.protocolFailure;
 		if (protocolFailure) {
 			if (!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(protocolFailure.reason))
@@ -870,7 +1045,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		const failedAt = new Date().toISOString();
 		this.#db
 			.prepare(
-				"INSERT INTO monitor_failures (event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count) VALUES (?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitor_failures (event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -881,6 +1056,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				protocolFailure?.reason ?? null,
 				protocolFailure?.responseByteLength ?? null,
 				protocolFailure?.responseEntryCount ?? null,
+				options?.sessionId ?? null,
+				options?.opRef ?? null,
 			);
 		this.#db
 			.prepare(
@@ -1010,6 +1187,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM dispatch_leases WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
+			// A pointer outliving its event can never be recovered or matched again.
+			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
 		}
 		const slots = this.#db
 			.prepare(

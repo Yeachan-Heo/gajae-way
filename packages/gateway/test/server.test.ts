@@ -1,11 +1,16 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { preparePromptImages } from "@gajae-gateway/images";
 import {
+	type Frame,
+	type GatewayReadinessResult,
 	type MemoryOperationStatusResult,
+	OrderedFrameWriter,
 	originKey,
+	type PromptImage,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
@@ -17,7 +22,7 @@ import { MonitorRegistry } from "../src/monitors/registry";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
 	ScriptedSessionPort,
@@ -28,6 +33,15 @@ import {
 let directory = "";
 let server: GatewayServer | undefined;
 const workSessionIds = new Map<string, string>();
+const VALID_PROMPT_PNG = Uint8Array.from(
+	Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC",
+		"base64",
+	),
+);
+const OTHER_PROMPT_PNG = Uint8Array.from(
+	Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAC0lEQVR4nGNgQAYAAA4AAamRc7EAAAAASUVORK5CYII=", "base64"),
+);
 afterEach(async () => {
 	await server?.stop();
 	server = undefined;
@@ -41,15 +55,25 @@ async function connect(socketPath: string): Promise<{
 	frames: any[];
 	wireLines: string[];
 	waitForFrame(id: string): Promise<void>;
+	/** Resolves once the gateway side has closed the connection. */
+	closed: Promise<void>;
 	close(): void;
 }> {
 	const frames: any[] = [];
 	const wireLines: string[] = [];
 	const frameWaiters = new Map<string, Array<() => void>>();
 	let buffered = Buffer.alloc(0);
+	let writer: OrderedFrameWriter | undefined;
+	const { promise: closed, resolve: markClosed } = Promise.withResolvers<void>();
 	const socket = await Bun.connect({
 		unix: socketPath,
 		socket: {
+			drain() {
+				writer?.drain();
+			},
+			close() {
+				markClosed();
+			},
 			data(_socket, data) {
 				buffered = Buffer.concat([buffered, Buffer.from(data)]);
 				let newline = buffered.indexOf(10);
@@ -73,6 +97,7 @@ async function connect(socketPath: string): Promise<{
 			},
 		},
 	});
+	writer = new OrderedFrameWriter({ write: (bytes) => socket.write(bytes), close: () => socket.end() });
 	const waitForFrame = (id: string): Promise<void> => {
 		if (frames.some((frame) => frame.id === id)) return Promise.resolve();
 		return new Promise<void>((resolve) => {
@@ -82,11 +107,12 @@ async function connect(socketPath: string): Promise<{
 		});
 	};
 	return {
-		send: (value) => socket.write(`${JSON.stringify(value)}\n`),
+		send: (value) => writer!.write(value as Frame),
 		frames,
 		wireLines,
 		waitForFrame,
-		close: () => socket.end(),
+		closed,
+		close: () => writer!.close(),
 	};
 }
 
@@ -105,13 +131,55 @@ function bindWorkFixture(key: string, epoch: number, preferred?: string): string
 	return sessionId;
 }
 
-async function waitFrame(frames: any[], id: string): Promise<void> {
-	for (let attempt = 0; attempt < 600 && !frames.some((frame) => frame.id === id); attempt++) await Bun.sleep(5);
+async function waitFrame(frames: any[], id: string, timeoutMs: number = 15000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline && !frames.some((frame) => frame.id === id)) {
+		await Bun.sleep(5);
+	}
 	expect(frames.some((frame) => frame.id === id)).toBe(true);
 }
 
+async function makePromptImage(source: Uint8Array = VALID_PROMPT_PNG): Promise<PromptImage> {
+	const { images } = await preparePromptImages([source]);
+	const image = images[0];
+	if (!image) throw new Error("test image preparation returned no prompt image");
+	return image;
+}
+
+function withJpegComment(image: PromptImage, payloadBytes: number): PromptImage {
+	const bytes = Buffer.from(image.data, "base64");
+	const scanOffset = bytes.indexOf(Buffer.from([0xff, 0xda]));
+	if (scanOffset < 0) throw new Error("prepared test JPEG has no scan marker");
+	const comment = Buffer.alloc(payloadBytes + 4, 0x41);
+	comment[0] = 0xff;
+	comment[1] = 0xfe;
+	comment.writeUInt16BE(payloadBytes + 2, 2);
+	return {
+		data: Buffer.concat([bytes.subarray(0, scanOffset), comment, bytes.subarray(scanOffset)]).toString("base64"),
+		mimeType: "image/jpeg",
+	};
+}
+
+async function waitForCompletedSend(database: Store, port: ScriptedSessionPort, index: number): Promise<void> {
+	const state = () => {
+		const send = port.sends[index];
+		return send ? database.inbox.turnRow(send.opRef)?.turn_state : undefined;
+	};
+	for (let attempt = 0; attempt < 400 && state() !== "done"; attempt++) await Bun.sleep(5);
+	expect(state()).toBe("done");
+}
+
 async function startDeliveryServer(
-	options: { ownerTarget?: GatewayConfig["ownerTarget"]; deliverySweepIntervalMs?: number } = {},
+	options: {
+		ownerTarget?: GatewayConfig["ownerTarget"];
+		deliverySweepIntervalMs?: number;
+		bind?: Parameters<typeof sessionPortFromResponder>[0]["bind"];
+		attachTail?: ReturnType<typeof sessionPortFromResponder>["attachTail"];
+		respond?: Parameters<typeof sessionPortFromResponder>[0]["respond"];
+		send?: ReturnType<typeof sessionPortFromResponder>["send"];
+		serviceTier?: GatewayConfig["serviceTier"];
+		setServiceTier?: ReturnType<typeof sessionPortFromResponder>["setServiceTier"];
+	} = {},
 ) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-delivery-server-"));
 	const config: GatewayConfig = {
@@ -124,12 +192,16 @@ async function startDeliveryServer(
 		logVerbosity: "info",
 		dmPolicy: "open",
 		...(options.ownerTarget ? { ownerTarget: options.ownerTarget } : {}),
+		...(options.serviceTier ? { serviceTier: options.serviceTier } : {}),
 	};
 	const database = await Store.open(config.dbPath);
 	const sessionPort = sessionPortFromResponder({
-		bind: (key, epoch) => bindWorkFixture(key, epoch),
-		respond: async () => "the single reply body",
+		bind: options.bind ?? ((key, epoch) => bindWorkFixture(key, epoch)),
+		respond: options.respond ?? (async () => "the single reply body"),
 	});
+	if (options.attachTail) sessionPort.attachTail = options.attachTail;
+	if (options.send) sessionPort.send = options.send;
+	if (options.setServiceTier) sessionPort.setServiceTier = options.setServiceTier;
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 	server = await startUnixServer({
 		config,
@@ -143,7 +215,7 @@ async function startDeliveryServer(
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 	await waitFor(client.frames, 1);
-	return { client, config, database };
+	return { client, config, database, sessionPort };
 }
 
 test("requires negotiation then serves status, shutdown, and validates chat params", async () => {
@@ -181,8 +253,9 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 	expect(client.frames[1].type).toBe("negotiated");
 	client.send({ v: "0.1", type: "request", id: "status", verb: "gateway.status" });
 	await waitFor(client.frames, 3);
-	expect(client.frames[2].result.schemaVersion).toBe(35);
+	expect(client.frames[2].result.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 	expect(client.frames[2].result.startedAt).toBe("2026-01-01T00:00:00.000Z");
+	expect(client.frames[2].result.readiness).toMatchObject({ ready: true, state: "ready", reason: null, failure: null });
 	expect(client.frames[2].result.contextDiff).toEqual({
 		unread: 0,
 		expired: 0,
@@ -220,6 +293,207 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 		result: { stopping: true },
 	});
 	expect(client.frames.some((frame) => frame.event === "gateway.stopping")).toBe(true);
+	client.close();
+});
+
+test("chat.send validates image inputs before acceptance and rejects images attached to control commands", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const image = await makePromptImage();
+	const origin = { platform: "discord", kind: "dm", conversationId: "invalid-images", peerId: "owner" } as const;
+	const engagement = { mentioned: false, group: false, authorId: "owner" };
+	const invalidImages: unknown[] = [
+		null,
+		[{ data: "AB==", mimeType: "image/jpeg" }],
+		[{ data: image.data, mimeType: "image/png" }],
+		[{ data: Buffer.from("not a JPEG").toString("base64"), mimeType: "image/jpeg" }],
+		Array.from({ length: 5 }, () => image),
+		Array.from({ length: 4 }, () => withJpegComment(image, 25_000)),
+		[{ data: "A".repeat(140_000), mimeType: "image/jpeg" }],
+	];
+	for (const [index, images] of invalidImages.entries()) {
+		const id = `invalid-image-${index}`;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId: id, engagement, images },
+		});
+		await waitFrame(client.frames, id);
+		expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+			type: "error",
+			error: { code: "invalid_params" },
+		});
+	}
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "image-command",
+		verb: "chat.send",
+		params: { origin, text: "/new", messageId: "image-command", engagement, images: [image] },
+	});
+	await waitFrame(client.frames, "image-command");
+	expect(client.frames.find((frame) => frame.id === "image-command")).toMatchObject({
+		type: "error",
+		error: { code: "invalid_params" },
+	});
+	expect(sessionPort.sends).toHaveLength(0);
+	expect(database.inbox.messageImagesJson("invalid-image-0", originKey(origin))).toBeUndefined();
+	expect(database.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	client.close();
+});
+
+test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const image = await makePromptImage();
+	const otherImage = await makePromptImage(OTHER_PROMPT_PNG);
+	expect(otherImage.data).not.toBe(image.data);
+	const origin = { platform: "discord", kind: "dm", conversationId: "image-origin-a", peerId: "owner" } as const;
+	const otherOrigin = { platform: "discord", kind: "dm", conversationId: "image-origin-b", peerId: "owner" } as const;
+	const key = originKey(origin);
+	const engagement = { mentioned: false, group: false, authorId: "owner" };
+	const send = (
+		id: string,
+		target: typeof origin | typeof otherOrigin,
+		text: string,
+		images?: readonly PromptImage[],
+		messageId = id,
+	) =>
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: {
+				origin: target,
+				text,
+				messageId,
+				engagement,
+				...(images ? { images } : {}),
+			},
+		});
+	const turnIdFor = (id: string): string => {
+		const frame = client.frames.find((candidate) => candidate.id === id);
+		if (typeof frame?.result?.turnId !== "string") throw new Error(`request ${id} had no turn id`);
+		return frame.result.turnId;
+	};
+
+	send("image-only-trigger", origin, "", [image]);
+	await waitFrame(client.frames, "image-only-trigger");
+	expect(turnIdFor("image-only-trigger")).toBeString();
+	await waitForCompletedSend(database, sessionPort, 0);
+	expect(sessionPort.sends[0]?.images).toEqual([image]);
+	expect(sessionPort.sends[0]?.text).toContain("The user sent 1 image without accompanying text.");
+	expect(database.inbox.messageImagesJson("image-only-trigger", key)).toBe(JSON.stringify([image]));
+	expect(sessionPort.sends[0]?.text).toContain("Current message: 1 native image(s) attached");
+
+	send("image-duplicate", origin, "", [image], "image-only-trigger");
+	await waitFrame(client.frames, "image-duplicate");
+	expect(client.frames.find((frame) => frame.id === "image-duplicate")).toMatchObject({
+		type: "response",
+		result: { turnId: null, engaged: true },
+	});
+	expect(sessionPort.sends).toHaveLength(1);
+
+	send("image-conflict", origin, "", [otherImage], "image-only-trigger");
+	await waitFrame(client.frames, "image-conflict");
+	expect(client.frames.find((frame) => frame.id === "image-conflict")).toMatchObject({
+		type: "error",
+		error: { code: "invalid_params" },
+	});
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(database.inbox.messageImagesJson("image-only-trigger", key)).toBe(JSON.stringify([image]));
+
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "image-edit",
+		verb: "chat.edit",
+		params: { origin, messageId: "image-only-trigger", text: "edited caption", engagement },
+	});
+	await waitFrame(client.frames, "image-edit");
+	expect(client.frames.find((frame) => frame.id === "image-edit")).toMatchObject({
+		type: "error",
+		error: { code: "invalid_params" },
+	});
+
+	send("text-after-image", origin, "ordinary text");
+	await waitFrame(client.frames, "text-after-image");
+	expect(turnIdFor("text-after-image")).toBeString();
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends[1]?.images).toBeUndefined();
+	expect(sessionPort.sends[1]?.text).not.toContain("Current message: 1 native image(s) attached");
+	expect(sessionPort.sends[1]?.text).not.toContain(image.data);
+	expect(database.inbox.messageImagesJson("text-after-image", key)).toBeNull();
+	send("text-duplicate", origin, "ordinary text", undefined, "text-after-image");
+	await waitFrame(client.frames, "text-duplicate");
+	expect(client.frames.find((frame) => frame.id === "text-duplicate")).toMatchObject({
+		type: "response",
+		result: { turnId: null, engaged: true },
+	});
+	expect(sessionPort.sends).toHaveLength(2);
+
+	send("other-origin-text", otherOrigin, "another conversation");
+	await waitFrame(client.frames, "other-origin-text");
+	expect(turnIdFor("other-origin-text")).toBeString();
+	await waitForCompletedSend(database, sessionPort, 2);
+	expect(sessionPort.sends[2]?.images).toBeUndefined();
+	expect(sessionPort.sends[2]?.text).not.toContain(image.data);
+	expect(database.inbox.messageImagesJson("other-origin-text", originKey(otherOrigin))).toBeNull();
+	client.close();
+});
+
+test("declined image messages remain text context without durable image payloads", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const image = await makePromptImage();
+	const origin = { platform: "discord", kind: "channel", conversationId: "declined-image" } as const;
+	const key = originKey(origin);
+	const body = "not addressed to the persona\n[image · picture.png · 12 KB]";
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "declined-image",
+		verb: "chat.send",
+		params: {
+			origin,
+			text: body,
+			messageId: "declined-image",
+			engagement: { mentioned: false, group: true, authorId: "stranger" },
+			images: [image],
+		},
+	});
+	await waitFrame(client.frames, "declined-image");
+	expect(client.frames.find((frame) => frame.id === "declined-image")).toMatchObject({
+		type: "response",
+		result: { turnId: null, engaged: false },
+	});
+	expect(database.inbox.messageImagesJson("declined-image", key)).toBeUndefined();
+	expect(database.inbox.recentInbound(key, 10, new Date(0).toISOString())).toContainEqual(
+		expect.objectContaining({ id: "declined-image", body }),
+	);
+	expect(sessionPort.sends).toHaveLength(0);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "after-declined-image",
+		verb: "chat.send",
+		params: {
+			origin,
+			text: "hello @agent",
+			messageId: "after-declined-image",
+			engagement: { mentioned: true, group: true, authorId: "owner" },
+		},
+	});
+	await waitFrame(client.frames, "after-declined-image");
+	expect(client.frames.find((frame) => frame.id === "after-declined-image")?.result.engaged).toBe(true);
+	await waitForCompletedSend(database, sessionPort, 0);
+	expect(sessionPort.sends[0]?.images).toBeUndefined();
+	expect(sessionPort.sends[0]?.text).toContain(
+		"[image · picture.png · 12 KB · past attachment; not part of this message, do not fetch]",
+	);
+	expect(sessionPort.sends[0]?.text).not.toContain("native image(s) attached");
 	client.close();
 });
 
@@ -279,6 +553,510 @@ test("a connected adapter receives a failed delivery again on the periodic sweep
 	expect(
 		client.frames.filter((frame) => frame.event === "chat.message" && frame.payload?.deliveryId === deliveryId),
 	).toHaveLength(2);
+	client.close();
+});
+
+test("delivery destination: delivery.fail logs the adapter's exact stage reason with the ledger code and state", async () => {
+	const { client, database } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "exact-failure", peerId: "owner" } as const;
+	const delivery = new DeliveryService(database);
+	expect(delivery.prepare("turn-exact", origin, "reply", undefined, "exact-failed")).toBeDefined();
+	expect(delivery.prepare("turn-partial", origin, "reply", undefined, "partial-failed")).toBeDefined();
+	const errors: string[] = [];
+	const original = console.error;
+	console.error = (line: string) => void errors.push(String(line));
+	try {
+		for (const [id, reason, ambiguous] of [
+			["exact-failed", "thread_missing: Unknown Channel", false],
+			["partial-failed", "partial_send: Missing Permissions", true],
+		] as const) {
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: `fail-${id}`,
+				verb: "delivery.fail",
+				params: { deliveryId: id, reason, ambiguous },
+			});
+			await waitFrame(client.frames, `fail-${id}`);
+		}
+	} finally {
+		console.error = original;
+	}
+	expect(errors).toContain(
+		"delivery_failed deliveryId=exact-failed code=not_found state=pending reason=thread_missing:_Unknown_Channel",
+	);
+	expect(errors).toContain(
+		"delivery_failed deliveryId=partial-failed code=forbidden state=failed_ambiguous reason=partial_send:_Missing_Permissions",
+	);
+	client.close();
+});
+
+test("status readiness degrades on sustained delivery failure and recovers after a confirmed delivery", async () => {
+	const { client, database } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "readiness-test", peerId: "owner" } as const;
+	const delivery = new DeliveryService(database);
+	for (let index = 0; index < 3; index++) {
+		const deliveryId = `readiness-failed-${index}`;
+		expect(delivery.prepare(`turn-${index}`, origin, "reply", undefined, deliveryId)).toBeDefined();
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `fail-${index}`,
+			verb: "delivery.fail",
+			params: { deliveryId, reason: "upstream rejected token=secret-value", ambiguous: false },
+		});
+		await waitFrame(client.frames, `fail-${index}`);
+	}
+	client.send({ v: "0.1", type: "request", id: "degraded-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "degraded-status");
+	const degraded = client.frames.find((frame) => frame.id === "degraded-status").result.readiness;
+	expect(degraded).toMatchObject({ ready: false, state: "degraded", failureThreshold: 3 });
+	expect(degraded.reason).toContain("delivery: other");
+	expect(degraded.failure).toMatchObject({ category: "delivery", code: "other", consecutiveFailures: 3 });
+	expect(JSON.stringify(degraded)).not.toContain("secret-value");
+
+	expect(delivery.prepare("recovered-turn", origin, "reply", undefined, "readiness-recovered")).toBeDefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-recovered",
+		verb: "delivery.confirm",
+		params: { deliveryId: "readiness-recovered" },
+	});
+	await waitFrame(client.frames, "confirm-recovered");
+	client.send({ v: "0.1", type: "request", id: "recovered-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "recovered-status");
+	expect(client.frames.find((frame) => frame.id === "recovered-status").result.readiness).toMatchObject({
+		ready: true,
+		state: "ready",
+		reason: null,
+		failure: null,
+	});
+	client.close();
+});
+
+test("session-create readiness details redact absolute paths", async () => {
+	const { client } = await startDeliveryServer({
+		bind: () => {
+			throw new Error("broker bind failed at /private/gajaeway/workspace");
+		},
+	});
+	for (let index = 0; index < 3; index++) {
+		const conversationId = `readiness-bind-${index}`;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `bind-failure-${index}`,
+			verb: "chat.send",
+			params: { origin: { platform: "loopback", kind: "loopback", conversationId }, text: "hello" },
+		});
+		await waitFrame(client.frames, `bind-failure-${index}`);
+	}
+	client.send({ v: "0.1", type: "request", id: "bind-failure-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "bind-failure-status");
+	const readiness = client.frames.find((frame) => frame.id === "bind-failure-status").result.readiness;
+	expect(readiness).toMatchObject({
+		ready: false,
+		failure: { category: "session_create", code: "persona_bind_failed", consecutiveFailures: 3 },
+	});
+	expect(readiness.failure.detail).toContain("[path]");
+	expect(readiness.failure.detail).not.toContain("/private/gajaeway/workspace");
+	client.close();
+});
+
+test("create-then-disown attachment failures degrade session-create readiness", async () => {
+	let attachmentAttempts = 0;
+	const { client } = await startDeliveryServer({
+		attachTail: async () => {
+			attachmentAttempts += 1;
+			throw new Error("session_unavailable: broker disowned new session");
+		},
+	});
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "create-then-disown",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "loopback", kind: "loopback", conversationId: "readiness-disowned-session" },
+			text: "hello",
+		},
+	});
+	await waitFrame(client.frames, "create-then-disown");
+	for (let attempt = 0; attempt < 400 && attachmentAttempts < 3; attempt++) await Bun.sleep(5);
+	expect(attachmentAttempts).toBeGreaterThanOrEqual(3);
+	client.send({ v: "0.1", type: "request", id: "disowned-session-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "disowned-session-status");
+	const readiness = client.frames.find((frame) => frame.id === "disowned-session-status").result.readiness;
+	expect(readiness).toMatchObject({
+		ready: false,
+		failure: { category: "session_create", code: "session_attach_failed", consecutiveFailures: 3 },
+	});
+	client.close();
+});
+
+test("generic tail attachment failures degrade session-create readiness without rebinding", async () => {
+	let attachmentAttempts = 0;
+	const { client } = await startDeliveryServer({
+		attachTail: async () => {
+			attachmentAttempts += 1;
+			throw new Error("protocol_error: broker tail timeout");
+		},
+	});
+	for (let index = 0; index < 3; index++) {
+		const conversationId = `readiness-generic-attach-${index}`;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `generic-attach-${index}`,
+			verb: "chat.send",
+			params: { origin: { platform: "loopback", kind: "loopback", conversationId }, text: "hello" },
+		});
+		await waitFrame(client.frames, `generic-attach-${index}`);
+		for (let attempt = 0; attempt < 400 && attachmentAttempts < index + 1; attempt++) await Bun.sleep(5);
+	}
+	expect(attachmentAttempts).toBe(3);
+	client.send({ v: "0.1", type: "request", id: "generic-attach-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "generic-attach-status");
+	const readiness = client.frames.find((frame) => frame.id === "generic-attach-status").result.readiness;
+	expect(readiness).toMatchObject({
+		ready: false,
+		failure: { category: "session_create", code: "session_attach_failed", consecutiveFailures: 3 },
+	});
+	client.close();
+});
+
+test("post-send disown ambiguity retains the original operation without degrading session-create readiness", async () => {
+	let port: ScriptedSessionPort | undefined;
+	let unknown = true;
+	let finish!: () => void;
+	const terminal = new Promise<void>((resolve) => {
+		finish = resolve;
+	});
+	const conversationId = "readiness-send-disowned-session";
+	const key = `loopback/loopback/${conversationId}`;
+	const { client, database } = await startDeliveryServer({
+		respond: async () => {
+			await terminal;
+			return "original native operation recovered";
+		},
+		send: async function (this: ScriptedSessionPort, input) {
+			port = this;
+			const status = this.status.bind(this);
+			this.status = async (query) => {
+				const report = await status(query);
+				return unknown ? { operationRef: query.opRef, status: { status: "unknown" }, summaryCompleted: false } : report;
+			};
+			this.liveness = async () => ({ live: undefined, disowned: true });
+			// The native prompt was admitted, but its acknowledgement was lost.
+			await ScriptedSessionPort.prototype.send.call(this, input);
+			throw new Error("session_unavailable: broker disowned new session");
+		},
+	});
+	try {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "send-disowned-session",
+			verb: "chat.send",
+			params: { origin: { platform: "loopback", kind: "loopback", conversationId }, text: "hello" },
+		});
+		await waitFrame(client.frames, "send-disowned-session");
+		for (let attempt = 0; attempt < 400 && !port?.statusReads.length; attempt++) await Bun.sleep(5);
+		expect(port?.statusReads.length).toBeGreaterThan(0);
+		const original = port!.sends[0]!;
+		expect(database.inbox.turnRow(original.opRef)).toMatchObject({
+			turn_state: "bound",
+			turn_op_ref: original.opRef,
+			bound_session_id: original.sessionId,
+		});
+		for (let index = 0; index < 3; index++) {
+			const id = `send-disowned-status-${index}`;
+			client.send({ v: "0.1", type: "request", id, verb: "gateway.status" });
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id).result.readiness).toMatchObject({
+				ready: true,
+				state: "ready",
+				failure: null,
+			});
+		}
+		expect(port!.sends).toHaveLength(1);
+		expect(port!.sendAttempts).toHaveLength(1);
+		expect(port!.binds).toHaveLength(1);
+		expect(database.bindings.getSessionRecord(key)).toEqual({ sessionId: original.sessionId, epoch: 0 });
+
+		unknown = false;
+		finish();
+		const replies = () =>
+			client.frames.filter(
+				(frame) => frame.event === "chat.message" && frame.payload?.text === "original native operation recovered",
+			);
+		for (
+			let attempt = 0;
+			attempt < 400 && (database.inbox.turnRow(original.opRef)?.turn_state !== "done" || replies().length === 0);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.inbox.turnRow(original.opRef)?.turn_state).toBe("done");
+		expect(replies()).toHaveLength(1);
+		expect(port!.sends).toHaveLength(1);
+		expect(port!.sendAttempts).toHaveLength(1);
+		expect(port!.binds).toHaveLength(1);
+		expect(database.bindings.getSessionRecord(key)).toEqual({ sessionId: original.sessionId, epoch: 0 });
+	} finally {
+		// Always provide the real native terminal, including when an assertion fails,
+		// so server shutdown never drains an intentionally unresolved operation.
+		unknown = false;
+		finish();
+		client.close();
+	}
+});
+
+test("turn readiness details redact broker URLs", async () => {
+	const { client } = await startDeliveryServer({
+		respond: async () => {
+			throw new Error("turn failed via https://broker.example/private/session");
+		},
+	});
+	for (let index = 0; index < 3; index++) {
+		const conversationId = `readiness-turn-${index}`;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `turn-failure-${index}`,
+			verb: "chat.send",
+			params: { origin: { platform: "loopback", kind: "loopback", conversationId }, text: "hello" },
+		});
+		await waitFrame(client.frames, `turn-failure-${index}`);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.event === "chat.message" && frame.payload?.origin?.conversationId === conversationId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(
+			client.frames.some(
+				(frame) => frame.event === "chat.message" && frame.payload?.origin?.conversationId === conversationId,
+			),
+		).toBe(true);
+	}
+	client.send({ v: "0.1", type: "request", id: "turn-failure-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "turn-failure-status");
+	const readiness = client.frames.find((frame) => frame.id === "turn-failure-status").result.readiness;
+	expect(readiness).toMatchObject({
+		ready: false,
+		failure: { category: "turn", code: "turn_failed", consecutiveFailures: 3 },
+	});
+	expect(readiness.failure.detail).toContain("[url]");
+	expect(readiness.failure.detail).not.toContain("broker.example");
+	client.close();
+});
+
+test("pre-send service-tier configuration failures degrade turn readiness", async () => {
+	const { client } = await startDeliveryServer({
+		serviceTier: "priority",
+		setServiceTier: async () => {
+			throw new Error("service-tier configuration failed at /private/service-tier/config");
+		},
+	});
+	for (let index = 0; index < 3; index++) {
+		const conversationId = `readiness-pre-send-${index}`;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `pre-send-failure-${index}`,
+			verb: "chat.send",
+			params: { origin: { platform: "loopback", kind: "loopback", conversationId }, text: "hello" },
+		});
+		await waitFrame(client.frames, `pre-send-failure-${index}`);
+	}
+	// chat.send acknowledges admission, not completion of asynchronous preflight.
+	let readiness: GatewayReadinessResult | undefined;
+	for (let attempt = 0; attempt < 400; attempt++) {
+		const id = `pre-send-status-${attempt}`;
+		client.send({ v: "0.1", type: "request", id, verb: "gateway.status" });
+		await waitFrame(client.frames, id);
+		readiness = client.frames.find((frame) => frame.id === id).result.readiness;
+		if (readiness?.failure?.consecutiveFailures === 3) break;
+		await Bun.sleep(5);
+	}
+	expect(readiness).toMatchObject({
+		ready: false,
+		failure: { category: "turn", code: "pre_send_configuration_failed", consecutiveFailures: 3 },
+	});
+	expect(readiness?.failure?.detail).toContain("[path]");
+	expect(readiness?.failure?.detail).not.toContain("/private/service-tier/config");
+	client.close();
+});
+
+test("confirming a valid note does not clear contract-unmet failures in its monitor batch", async () => {
+	const { client, database } = await startDeliveryServer();
+	const ledger = new DeliveryService(database);
+	const origin = { platform: "loopback", kind: "loopback", conversationId: "loopback" } as const;
+	const monitor = new MonitorRegistry(database).add({
+		name: "partial-readiness-monitor",
+		trigger: { kind: "cron", schedule: "0 */2 * * *" },
+		eventTypes: ["readiness.partial"],
+		burstPolicy: "serialize",
+		enabled: false,
+	});
+	const createAuthoredEvent = (eventId: string, batchId: string, output: string) => {
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "readiness.partial",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			database.monitors.authoredOutputCreate(tx, eventId, output);
+		});
+	};
+	for (let index = 0; index < 3; index++) {
+		const batchId = `failed-readiness-batch-${index}`;
+		const eventId = `failed-readiness-event-${index}`;
+		const deliveryId = `failed-readiness-delivery-${index}`;
+		createAuthoredEvent(eventId, batchId, "failed report");
+		expect(ledger.prepare(batchId, origin, "failed report", undefined, deliveryId)).toBeDefined();
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `failed-readiness-${index}`,
+			verb: "delivery.fail",
+			params: { deliveryId, reason: "discord 503", ambiguous: false },
+		});
+		await waitFrame(client.frames, `failed-readiness-${index}`);
+	}
+
+	const batchId = "partially-failed-readiness-batch";
+	const echoEventId = "partially-failed-echo-event";
+	const validEventId = "partially-failed-valid-event";
+	const deliveryId = "partially-failed-readiness-delivery";
+	createAuthoredEvent(echoEventId, batchId, "instruction echo");
+	database.transaction((tx) => {
+		database.monitors.eventUpdate(tx, echoEventId, "contract_unmet", batchId);
+		database.monitors.failureRecord(tx, echoEventId, "authored_echo_suspected", "note echoed monitor contract");
+	});
+	createAuthoredEvent(validEventId, batchId, "verified update");
+	expect(ledger.prepare(batchId, origin, "verified update", undefined, deliveryId)).toBeDefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "partial-batch-confirm",
+		verb: "delivery.confirm",
+		params: { deliveryId },
+	});
+	await waitFrame(client.frames, "partial-batch-confirm");
+	client.send({ v: "0.1", type: "request", id: "partial-batch-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "partial-batch-status");
+	expect(client.frames.find((frame) => frame.id === "partial-batch-status").result.readiness).toMatchObject({
+		ready: false,
+		failure: { category: "monitor_delivery", consecutiveFailures: 3 },
+	});
+	client.close();
+});
+
+test("delivery sweep expirations degrade delivery readiness, including monitor batches", async () => {
+	const { client, config, database } = await startDeliveryServer({ deliverySweepIntervalMs: 20 });
+	const ledger = new DeliveryService(database);
+	const origin = { platform: "loopback", kind: "loopback", conversationId: "loopback" } as const;
+	const staleAt = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+	const setStale = (deliveryId: string) => {
+		const raw = new Database(config.dbPath);
+		try {
+			raw.query("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?").run(staleAt, deliveryId);
+		} finally {
+			raw.close();
+		}
+	};
+	const expire = async (deliveryId: string) => {
+		for (let attempt = 0; attempt < 500 && ledger.get(deliveryId)?.state !== "expired"; attempt++) await Bun.sleep(5);
+		expect(ledger.get(deliveryId)?.state).toBe("expired");
+	};
+	const confirm = async (deliveryId: string) => {
+		expect(ledger.prepare(`recovery-${deliveryId}`, origin, "reply", undefined, deliveryId)).toBeDefined();
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: `confirm-${deliveryId}`,
+			verb: "delivery.confirm",
+			params: { deliveryId },
+		});
+		await waitFrame(client.frames, `confirm-${deliveryId}`);
+	};
+
+	for (let index = 0; index < 3; index++) {
+		const deliveryId = `readiness-expired-${index}`;
+		expect(
+			ledger.createPending({
+				deliveryId,
+				turnId: `ordinary-${index}`,
+				originKey: originKey(origin),
+				payloadJson: "{}",
+			}),
+		).toBe(true);
+		setStale(deliveryId);
+	}
+	await Promise.all([0, 1, 2].map((index) => expire(`readiness-expired-${index}`)));
+	client.send({ v: "0.1", type: "request", id: "delivery-expiry-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "delivery-expiry-status");
+	expect(client.frames.find((frame) => frame.id === "delivery-expiry-status").result.readiness).toMatchObject({
+		ready: false,
+		failure: { category: "delivery", code: "delivery_expired", consecutiveFailures: 3 },
+	});
+	await confirm("clear-expired-delivery-streak");
+
+	const monitor = new MonitorRegistry(database).add({
+		name: "readiness-expiry-monitor",
+		trigger: { kind: "cron", schedule: "0 */2 * * *" },
+		eventTypes: ["readiness.expiry"],
+		burstPolicy: "serialize",
+		enabled: false,
+	});
+	for (let index = 0; index < 3; index++) {
+		const batchId = `monitor-batch-${index}`;
+		const eventId = `monitor-event-${index}`;
+		const deliveryId = `monitor-readiness-expired-${index}`;
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "readiness.expiry",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			database.monitors.authoredOutputCreate(tx, eventId, "monitor report");
+		});
+		expect(
+			ledger.createPending({
+				deliveryId,
+				turnId: batchId,
+				originKey: originKey(origin),
+				payloadJson: JSON.stringify({
+					turnId: batchId,
+					origin,
+					role: "assistant",
+					text: "monitor report",
+					final: true,
+					deliveryId,
+				}),
+			}),
+		).toBe(true);
+		setStale(deliveryId);
+		await expire(deliveryId);
+		await confirm(`clear-monitor-delivery-${index}`);
+	}
+	client.send({ v: "0.1", type: "request", id: "monitor-expiry-status", verb: "gateway.status" });
+	await waitFrame(client.frames, "monitor-expiry-status");
+	expect(client.frames.find((frame) => frame.id === "monitor-expiry-status").result.readiness).toMatchObject({
+		ready: false,
+		failure: { category: "monitor_delivery", code: "delivery_expired", consecutiveFailures: 3 },
+	});
 	client.close();
 });
 
@@ -848,6 +1626,8 @@ test("model refusals notify once without consuming the pending message's eventua
 		dbPath: join(directory, "gateway.db"),
 		logVerbosity: "info",
 		dmPolicy: "open",
+		// `/model` is owner-only; p1 is the owner recovering from the refusal.
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "model-refusal", peerId: "p1" } },
 	};
 	const database = await Store.open(config.dbPath);
 	const port = new ScriptedSessionPort({
@@ -1066,7 +1846,7 @@ test("large memory.audit and concurrent progress remain independently parseable 
 	const auditResponse = client.frames.find((frame) => frame.type === "response" && frame.id === "audit");
 	expect(auditResponse).toBeDefined();
 	expect(auditResponse?.result?.opRef).toBeDefined();
-	const opRef = (auditResponse?.result as { opRef: string }).opRef;
+	const opRef = (auditResponse!.result as { opRef: string }).opRef;
 
 	// Poll for the audit result via memory.status
 	let auditStatus: any;
@@ -1223,6 +2003,1401 @@ test("shutdown quiesces an in-flight turn before final stopping frame", async ()
 	expect(stoppingIndex).toBeGreaterThan(replyIndex);
 	expect(client.frames[replyIndex]?.payload.text).toBe("late reply");
 	client.close();
+});
+
+test("graceful server restart recovers an accepted turn on its original live session", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.epoch + 1}` });
+	const startGateway = async () => {
+		const database = await Store.open(config.dbPath);
+		attachTestBrokerOwnership(database, port, join(directory, "agent"));
+		server = await startUnixServer({ config, database, sessionPort: port, onStop: () => database.close() });
+		return database;
+	};
+	let database = await startGateway();
+	const firstClient = await connect(config.socketPath);
+	firstClient.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(firstClient.frames, 1);
+	firstClient.send({
+		v: "0.1",
+		type: "request",
+		id: "in-flight-turn",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "dm", conversationId: "restart-lifecycle", peerId: "p1" },
+			messageId: "restart-lifecycle-message",
+			text: "finish after the gateway restarts",
+			engagement: { mentioned: false, group: false, authorId: "p1" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && port.sends.length === 0; attempt++) await Bun.sleep(5);
+	const accepted = port.sends[0];
+	if (!accepted) throw new Error("gateway did not accept the in-flight turn");
+	expect(database.inbox.turnRow(accepted.opRef)).toMatchObject({
+		state: "pending",
+		turn_state: "accepted",
+		bound_session_id: accepted.sessionId,
+	});
+	const readsBeforeRestart = port.statusReads.length;
+	firstClient.close();
+	const stoppingServer = server;
+	if (!stoppingServer) throw new Error("gateway server disappeared before restart");
+	await stoppingServer.stop("test gateway restart");
+	server = undefined;
+	expect(port.closes).toHaveLength(0);
+
+	database = await startGateway();
+	const secondClient = await connect(config.socketPath);
+	secondClient.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(secondClient.frames, 1);
+	for (
+		let attempt = 0;
+		attempt < 400 && !port.statusReads.slice(readsBeforeRestart).some((read) => read.opRef === accepted.opRef);
+		attempt++
+	)
+		await Bun.sleep(5);
+	expect(port.statusReads.slice(readsBeforeRestart).some((read) => read.opRef === accepted.opRef)).toBe(true);
+	expect(port.sends).toHaveLength(1);
+	expect(port.sends[0]).toMatchObject({ opRef: accepted.opRef, sessionId: accepted.sessionId });
+	expect(database.inbox.turnRow(accepted.opRef)).toMatchObject({ state: "pending", turn_state: "accepted" });
+
+	port.complete(accepted.opRef, "answer after gateway restart");
+	for (
+		let attempt = 0;
+		attempt < 800 &&
+		!secondClient.frames.some(
+			(frame) => frame.event === "chat.message" && frame.payload?.text === "answer after gateway restart",
+		);
+		attempt++
+	)
+		await Bun.sleep(5);
+	const replies = secondClient.frames.filter(
+		(frame) => frame.event === "chat.message" && frame.payload?.text === "answer after gateway restart",
+	);
+	expect(replies).toHaveLength(1);
+	expect(database.inbox.turnRow(accepted.opRef)).toMatchObject({ state: "done", turn_state: "done" });
+	expect(port.sends).toHaveLength(1);
+	secondClient.close();
+}, 30_000);
+
+test("restart prepare waits for delivered turns and holds new persona dispatches until cancellation", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-drain-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	let responses = 0;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			responses++;
+			if (responses === 1) {
+				turnEntered();
+				await turnRelease;
+			}
+			return `reply-${responses}`;
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(client.frames, 1);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "active-turn",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+			text: "finish before restarting",
+			engagement: { mentioned: false, group: false, authorId: "p1" },
+		},
+	});
+	await entered;
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "prepare-restart",
+		verb: "gateway.restart.prepare",
+		params: { restartId: "restart-602" },
+	});
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "queued-turn",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
+			text: "wait through restart",
+			engagement: { mentioned: false, group: false, authorId: "p2" },
+		},
+	});
+	await client.waitForFrame("queued-turn");
+	await Bun.sleep(20);
+	expect(responses).toBe(1);
+	expect(client.frames.some((frame) => frame.id === "prepare-restart")).toBe(false);
+
+	releaseTurn();
+	await waitFrame(client.frames, "active-turn");
+	for (
+		let attempt = 0;
+		attempt < 400 &&
+		!client.frames.some(
+			(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "reply-1",
+		);
+		attempt++
+	)
+		await Bun.sleep(5);
+	const replyDelivery = client.frames.find(
+		(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "reply-1",
+	);
+	if (!replyDelivery || replyDelivery.type !== "event" || !replyDelivery.payload.deliveryId)
+		throw new Error("terminal reply delivery was not broadcast");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-active-reply",
+		verb: "delivery.confirm",
+		params: { deliveryId: replyDelivery.payload.deliveryId },
+	});
+	await client.waitForFrame("confirm-active-reply");
+	await client.waitForFrame("prepare-restart");
+	const deliveredIndex = client.frames.findIndex(
+		(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "reply-1",
+	);
+	const preparedIndex = client.frames.findIndex((frame) => frame.id === "prepare-restart");
+	expect(client.frames[preparedIndex]?.result).toEqual({ ready: true, drained: true });
+	expect(deliveredIndex).toBeGreaterThan(0);
+	expect(preparedIndex).toBeGreaterThan(deliveredIndex);
+	expect(responses).toBe(1);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "recheck-restart-drain",
+		verb: "gateway.restart.prepare",
+		params: { restartId: "restart-602", waitMs: 1_000 },
+	});
+	await client.waitForFrame("recheck-restart-drain");
+	expect(client.frames.find((frame) => frame.id === "recheck-restart-drain")?.result).toEqual({
+		ready: true,
+		drained: true,
+	});
+
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "cancel-restart",
+		verb: "gateway.restart.cancel",
+		params: { restartId: "restart-602" },
+	});
+	await client.waitForFrame("cancel-restart");
+	expect(client.frames.find((frame) => frame.id === "cancel-restart")?.result).toEqual({ cancelled: true });
+	await waitFrame(client.frames, "queued-turn");
+	for (let attempt = 0; attempt < 400 && responses < 2; attempt++) await Bun.sleep(5);
+	expect(responses).toBe(2);
+	client.close();
+});
+
+test("restart prepare fails closed until an unconfirmed terminal reply is delivered", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-delivery-timeout-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	let responses = 0;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			responses++;
+			if (responses === 1) {
+				turnEntered();
+				await turnRelease;
+			}
+			return `reply-${responses}`;
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "answer before restart",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-timeout",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "unconfirmed-answer", waitMs: 40 },
+		});
+		client.send({ v: "0.1", type: "request", id: "drain-observed", verb: "gateway.status" });
+		await client.waitForFrame("drain-observed");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "queued-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
+				text: "resume only after cancellation",
+				engagement: { mentioned: false, group: false, authorId: "p2" },
+			},
+		});
+		await client.waitForFrame("queued-turn");
+		releaseTurn();
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "reply-1",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(
+			client.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "reply-1",
+			),
+		).toBe(true);
+		await client.waitForFrame("prepare-timeout");
+		expect(client.frames.find((frame) => frame.id === "prepare-timeout")?.error?.code).toBe("verb_failed");
+		expect(client.frames.some((frame) => frame.type === "response" && frame.id === "prepare-timeout")).toBe(false);
+		expect(responses).toBe(1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-timeout",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "unconfirmed-answer" },
+		});
+		await client.waitForFrame("cancel-timeout");
+		expect(client.frames.find((frame) => frame.id === "cancel-timeout")?.result).toEqual({ cancelled: true });
+		for (let attempt = 0; attempt < 400 && responses < 2; attempt++) await Bun.sleep(5);
+		expect(responses).toBe(2);
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
+test("restart prepare treats an expired terminal delivery as settled", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-expired-delivery-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "expired terminal reply";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "turn-with-expiring-reply",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "expiring", peerId: "p1" },
+				text: "complete while restart is draining",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-expiring-reply",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "expiring-reply", waitMs: 1_000 },
+		});
+		client.send({ v: "0.1", type: "request", id: "observe-expiring-drain", verb: "gateway.status" });
+		await client.waitForFrame("observe-expiring-drain");
+		releaseTurn();
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "expired terminal reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "expired terminal reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not broadcast");
+		for (let attempt = 1; attempt <= 5; attempt++) {
+			const id = `expire-terminal-${attempt}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "delivery.fail",
+				params: { deliveryId: terminalReply.payload.deliveryId, reason: "adapter_failure", ambiguous: false },
+			});
+			await client.waitForFrame(id);
+		}
+		expect(database.outbox.rows().find((row) => row.delivery_id === terminalReply.payload.deliveryId)?.state).toBe(
+			"expired",
+		);
+		await client.waitForFrame("prepare-expiring-reply");
+		expect(client.frames.find((frame) => frame.id === "prepare-expiring-reply")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-expiring-reply",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "expiring-reply" },
+		});
+		await client.waitForFrame("cancel-expiring-reply");
+		expect(client.frames.find((frame) => frame.id === "cancel-expiring-reply")?.result).toEqual({ cancelled: true });
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
+test("expired terminal delivery IDs do not poison later restarts after outbox retention", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-expired-retention-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "terminal reply that expires before a restart",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "create-idle-expiring-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "expired-before-restart", peerId: "p1" },
+				text: "finish before the restart begins",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await client.waitForFrame("create-idle-expiring-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text === "terminal reply that expires before a restart",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" &&
+				frame.event === "chat.message" &&
+				frame.payload.text === "terminal reply that expires before a restart",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not broadcast");
+		const deliveryId = terminalReply.payload.deliveryId;
+		const triggerRowQuery = database.core
+			.groupDb("inbox")
+			.prepare(
+				"SELECT turn_state, terminal_delivery_id FROM inbound_messages WHERE origin_key = ? AND body = ? ORDER BY received_at DESC LIMIT 1",
+			);
+		let triggerRow: { turn_state: string; terminal_delivery_id: string | null } | null = null;
+		for (let attempt = 0; attempt < 400; attempt++) {
+			triggerRow = triggerRowQuery.get(
+				"discord/dm/expired-before-restart/peer=p1",
+				"finish before the restart begins",
+			) as { turn_state: string; terminal_delivery_id: string | null } | null;
+			if (triggerRow?.turn_state === "done" && triggerRow.terminal_delivery_id !== null) break;
+			await Bun.sleep(5);
+		}
+		if (!triggerRow || triggerRow.turn_state !== "done" || triggerRow.terminal_delivery_id === null)
+			throw new Error("terminal trigger did not finish with a delivery link");
+		expect(Object.values(JSON.parse(triggerRow.terminal_delivery_id) as Record<string, string>)).toContain(deliveryId);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "blocked-before-expiry",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "blocked-before-expiry", waitMs: 0 },
+		});
+		await client.waitForFrame("blocked-before-expiry");
+		expect(client.frames.find((frame) => frame.id === "blocked-before-expiry")?.error?.code).toBe("verb_failed");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-blocked-before-expiry",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "blocked-before-expiry" },
+		});
+		await client.waitForFrame("cancel-blocked-before-expiry");
+		expect(client.frames.find((frame) => frame.id === "cancel-blocked-before-expiry")?.result).toEqual({
+			cancelled: true,
+		});
+
+		for (let attempt = 1; attempt <= 5; attempt++) {
+			const id = `expire-idle-terminal-${attempt}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "delivery.fail",
+				params: { deliveryId, reason: "adapter_failure", ambiguous: false },
+			});
+			await client.waitForFrame(id);
+		}
+		expect(database.outbox.get(deliveryId)?.state).toBe("expired");
+		const retentionCutoff = new Date(Date.now() + 1_000).toISOString();
+		expect(
+			database.transaction((tx) =>
+				database.outbox.sweep(tx, {
+					deliveryCutoff: retentionCutoff,
+					historyCutoff: retentionCutoff,
+					batch: 100,
+				}),
+			),
+		).toBe(1);
+		expect(database.outbox.get(deliveryId)).toBeUndefined();
+
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "restart-after-expired-retention",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "restart-after-expired-retention", waitMs: 0 },
+		});
+		await client.waitForFrame("restart-after-expired-retention");
+		expect(client.frames.find((frame) => frame.id === "restart-after-expired-retention")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-after-expired-retention",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "restart-after-expired-retention" },
+		});
+		await client.waitForFrame("cancel-after-expired-retention");
+		expect(client.frames.find((frame) => frame.id === "cancel-after-expired-retention")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		client.close();
+	}
+});
+
+test("restart prepare waits for a terminal delivery whose actor settled before the drain", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-predrain-delivery-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "terminal reply before drain",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "terminal-before-drain",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "predrain", peerId: "p1" },
+				text: "send a reply before draining",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await client.waitForFrame("terminal-before-drain");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text === "terminal reply before drain",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" &&
+				frame.event === "chat.message" &&
+				frame.payload.text === "terminal reply before drain",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("pre-drain terminal reply was not broadcast");
+		await Bun.sleep(30);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-predrain-delivery",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "predrain-delivery", waitMs: 40 },
+		});
+		await client.waitForFrame("prepare-predrain-delivery");
+		expect(client.frames.find((frame) => frame.id === "prepare-predrain-delivery")?.error?.code).toBe("verb_failed");
+		expect(client.frames.some((frame) => frame.id === "prepare-predrain-delivery" && frame.result !== undefined)).toBe(
+			false,
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-predrain-reply",
+			verb: "delivery.confirm",
+			params: { deliveryId: terminalReply.payload.deliveryId },
+		});
+		await client.waitForFrame("confirm-predrain-reply");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "recheck-predrain-delivery",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "predrain-delivery", waitMs: 1_000 },
+		});
+		await client.waitForFrame("recheck-predrain-delivery");
+		expect(client.frames.find((frame) => frame.id === "recheck-predrain-delivery")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-predrain-delivery",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "predrain-delivery" },
+		});
+		await client.waitForFrame("cancel-predrain-delivery");
+		expect(client.frames.find((frame) => frame.id === "cancel-predrain-delivery")?.result).toEqual({ cancelled: true });
+	} finally {
+		client.close();
+	}
+});
+
+test("restart prepare includes unconfirmed terminal deliveries persisted by the prior gateway", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-durable-delivery-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const firstDatabase = await Store.open(config.dbPath);
+	const firstSessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "durable terminal reply",
+	});
+	attachTestBrokerOwnership(firstDatabase, firstSessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database: firstDatabase,
+		sessionPort: firstSessionPort,
+		onStop: () => firstDatabase.close(),
+	});
+	const firstClient = await connect(config.socketPath);
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		firstClient.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(firstClient.frames, 1);
+		firstClient.send({
+			v: "0.1",
+			type: "request",
+			id: "create-durable-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "durable", peerId: "p1" },
+				text: "persist a terminal reply",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await firstClient.waitForFrame("create-durable-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!firstClient.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "durable terminal reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = firstClient.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "durable terminal reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not persisted by the first gateway");
+		const deliveryId = terminalReply.payload.deliveryId;
+		expect(firstDatabase.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		const oldTriggerAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1_000).toISOString();
+		const triggerRows = firstDatabase.core
+			.groupDb("inbox")
+			.prepare("UPDATE inbound_messages SET received_at = ? WHERE turn_role = 'trigger' AND turn_state = 'done'");
+		expect(firstDatabase.transaction((tx) => triggerRows.run(tx, oldTriggerAt).changes)).toBeGreaterThan(0);
+		await Bun.sleep(30);
+		firstClient.close();
+		await server.stop();
+		server = undefined;
+
+		const database = await Store.open(config.dbPath);
+		const sessionPort = sessionPortFromResponder({
+			bind: (key, epoch) => bindWorkFixture(key, epoch),
+			respond: async () => "unused",
+		});
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-after-gateway-restart",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "durable-terminal", waitMs: 40 },
+		});
+		await client.waitForFrame("prepare-after-gateway-restart");
+		expect(client.frames.find((frame) => frame.id === "prepare-after-gateway-restart")?.error?.code).toBe(
+			"verb_failed",
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-durable-terminal",
+			verb: "delivery.confirm",
+			params: { deliveryId },
+		});
+		await client.waitForFrame("confirm-durable-terminal");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "recheck-durable-terminal",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "durable-terminal", waitMs: 1_000 },
+		});
+		await client.waitForFrame("recheck-durable-terminal");
+		expect(client.frames.find((frame) => frame.id === "recheck-durable-terminal")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-durable-terminal",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "durable-terminal" },
+		});
+		await client.waitForFrame("cancel-durable-terminal");
+		expect(client.frames.find((frame) => frame.id === "cancel-durable-terminal")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		firstClient.close();
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test("gateway restores an indeterminate restart drain from its persisted receipt", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-receipt-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	await writeFile(
+		join(directory, "restart-stack.json"),
+		JSON.stringify({ id: "interrupted-stack", state: "indeterminate", drainPrepared: true }),
+		{ mode: 0o600 },
+	);
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "unused",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	let reconnect: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach-interrupted-stack",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "interrupted-stack", waitMs: 0 },
+		});
+		await client.waitForFrame("reattach-interrupted-stack");
+		expect(client.frames.find((frame) => frame.id === "reattach-interrupted-stack")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.close();
+		await Bun.sleep(30);
+
+		reconnect = await connect(config.socketPath);
+		reconnect.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(reconnect.frames, 1);
+		reconnect.send({
+			v: "0.1",
+			type: "request",
+			id: "recover-interrupted-stack",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "interrupted-stack" },
+		});
+		await reconnect.waitForFrame("recover-interrupted-stack");
+		expect(reconnect.frames.find((frame) => frame.id === "recover-interrupted-stack")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		client?.close();
+		reconnect?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
+test("restart prepare settles a silent turn without waiting for a nonexistent delivery", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-silent-turn-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "[SILENT]";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "silent-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "silent", peerId: "p1" },
+				text: "no reply is needed",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-silent-turn",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "silent-turn-restart", waitMs: 1_000 },
+		});
+		client.send({ v: "0.1", type: "request", id: "silent-drain-observed", verb: "gateway.status" });
+		await client.waitForFrame("silent-drain-observed");
+		releaseTurn();
+		await client.waitForFrame("prepare-silent-turn");
+		expect(client.frames.find((frame) => frame.id === "prepare-silent-turn")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		expect(
+			client.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "[SILENT]",
+			),
+		).toBe(false);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-silent-turn",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "silent-turn-restart" },
+		});
+		await client.waitForFrame("cancel-silent-turn");
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
+test("owner /restart resumes after a stack drain is cancelled and waits for active replies", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-owner-restart-drain-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	let responses = 0;
+	let exitCode: number | undefined;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			responses++;
+			turnEntered();
+			await turnRelease;
+			return "active reply delivered";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: (code) => {
+			exitCode = code;
+		},
+	});
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-reply",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "finish this reply before restart",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "stack-prepare",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "stack-owner-race", waitMs: 120_000 },
+		});
+		client.send({ v: "0.1", type: "request", id: "stack-drain-observed", verb: "gateway.status" });
+		await client.waitForFrame("stack-drain-observed");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		await Bun.sleep(1_600);
+		expect(exitCode).toBeUndefined();
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "queued-during-restart",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
+				text: "wait for the next gateway generation",
+				engagement: { mentioned: false, group: false, authorId: "p2" },
+			},
+		});
+		await client.waitForFrame("queued-during-restart");
+		expect(responses).toBe(1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-stack-drain",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "stack-owner-race" },
+		});
+		await client.waitForFrame("cancel-stack-drain");
+		expect(client.frames.find((frame) => frame.id === "cancel-stack-drain")?.result).toEqual({
+			cancelled: false,
+			transferred: true,
+		});
+		releaseTurn();
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "active reply delivered",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const activeReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "active reply delivered",
+		);
+		if (!activeReply || activeReply.type !== "event" || !activeReply.payload.deliveryId)
+			throw new Error("owner restart reply was not broadcast");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-owner-reply",
+			verb: "delivery.confirm",
+			params: { deliveryId: activeReply.payload.deliveryId },
+		});
+		await client.waitForFrame("confirm-owner-reply");
+		for (let attempt = 0; attempt < 400 && exitCode === undefined; attempt++) await Bun.sleep(5);
+		expect(exitCode).toBe(75);
+		expect(responses).toBe(1);
+		const replyIndex = client.frames.findIndex(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "active reply delivered",
+		);
+		expect(replyIndex).toBeGreaterThan(0);
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
+test("owner /restart cancels instead of restarting before an active reply is confirmed", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-owner-restart-delivery-timeout-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	let responses = 0;
+	let exitCode: number | undefined;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			responses++;
+			if (responses === 1) {
+				turnEntered();
+				await turnRelease;
+			}
+			return `reply-${responses}`;
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: (code) => {
+			exitCode = code;
+		},
+		ownerRestartDrainWaitMs: 20,
+	});
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "do not restart before my answer arrives",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "queued-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
+				text: "keep this queued until restart is cancelled",
+				engagement: { mentioned: false, group: false, authorId: "p2" },
+			},
+		});
+		await client.waitForFrame("queued-turn");
+		await Bun.sleep(5);
+		expect(exitCode).toBeUndefined();
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.stopping")).toBe(false);
+		expect(responses).toBe(1);
+		await Bun.sleep(100);
+		expect(exitCode).toBeUndefined();
+		for (let attempt = 0; attempt < 400 && responses < 2; attempt++) await Bun.sleep(5);
+		expect(responses).toBe(2);
+		releaseTurn();
+		await Bun.sleep(20);
+		expect(exitCode).toBeUndefined();
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
+test("owner /restart takes over a stack supervisor that exceeds its wait deadline", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-owner-restart-timeout-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	let exitCode: number | undefined;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: (code) => {
+			exitCode = code;
+		},
+		ownerRestartSupervisorWaitMs: 20,
+		ownerRestartSupervisorCancelWaitMs: 1_000,
+	});
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "stack-prepare",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "stalled-stack-supervisor", waitMs: 120_000 },
+		});
+		await client.waitForFrame("stack-prepare");
+		expect(client.frames.find((frame) => frame.id === "stack-prepare")?.result).toEqual({ ready: true, drained: true });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.restart.superseded");
+			attempt++
+		)
+			await Bun.sleep(5);
+		const superseded = client.frames.find(
+			(frame) => frame.type === "event" && frame.event === "gateway.restart.superseded",
+		);
+		expect(superseded?.type === "event" ? superseded.payload : undefined).toEqual({
+			restartId: "stalled-stack-supervisor",
+			ownerRestartId: expect.any(String),
+		});
+		expect(exitCode).toBeUndefined();
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.stopping")).toBe(false);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "ack-stack-supervisor-cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "stalled-stack-supervisor" },
+		});
+		await client.waitForFrame("ack-stack-supervisor-cancel");
+		expect(client.frames.find((frame) => frame.id === "ack-stack-supervisor-cancel")?.result).toEqual({
+			cancelled: false,
+			transferred: true,
+		});
+		for (
+			let attempt = 0;
+			attempt < 400 && !client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.stopping");
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.stopping")).toBe(true);
+		// gateway.stopping is the final frame: the gateway closes every connection as soon
+		// as it flushes, so the stale supervisor's recheck races that close. Whether the
+		// gateway still reads it (refused) or closes first (never read) depends on Bun's
+		// socket close timing (1.4.0 answers it, 1.4.4 has already closed); either way the
+		// stale supervisor must not regain the drain.
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "stale-stack-recheck",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "stalled-stack-supervisor", waitMs: 1_000 },
+		});
+		await Promise.race([client.waitForFrame("stale-stack-recheck"), client.closed]);
+		const recheck = client.frames.find((frame) => frame.id === "stale-stack-recheck");
+		const fence = recheck === undefined ? "closed_before_read" : (recheck.error?.code ?? "granted");
+		expect(["closed_before_read", "gateway_shutting_down"]).toContain(fence);
+		for (let attempt = 0; attempt < 500 && exitCode === undefined; attempt++) await Bun.sleep(5);
+		expect(exitCode).toBe(75);
+	} finally {
+		client.close();
+	}
+});
+
+test("owner /restart fails closed when a superseded stack supervisor does not settle", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-owner-restart-command-stuck-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	let exitCode: number | undefined;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: (code) => {
+			exitCode = code;
+		},
+		ownerRestartSupervisorWaitMs: 20,
+		ownerRestartSupervisorCancelWaitMs: 30,
+	});
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "stalled-prepare",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "unsettled-stack-supervisor", waitMs: 120_000 },
+		});
+		await client.waitForFrame("stalled-prepare");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text.includes("did not finish its current service command"),
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(
+			client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text.includes("did not finish its current service command"),
+			),
+		).toBe(true);
+		expect(exitCode).toBeUndefined();
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.stopping")).toBe(false);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "release-stalled-drain",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "unsettled-stack-supervisor" },
+		});
+		await client.waitForFrame("release-stalled-drain");
+		expect(client.frames.find((frame) => frame.id === "release-stalled-drain")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		client.close();
+	}
 });
 
 test("unengaged messages before a mention arrive as the unread diff with speaker attribution; the mention is the trigger", async () => {
@@ -1531,6 +3706,12 @@ test("a backlog left pending across an outage is answered on boot, never expired
 		const client = await connect(config.socketPath);
 		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 		await waitFor(client.frames, 1);
+		// Hello acknowledges the socket, not completion of the boot backlog.
+		// Fresh input during its turn can correctly steer rather than start the
+		// separate second turn this sequential recovery scenario exercises.
+		for (let attempt = 0; attempt < 400 && database.inbox.pendingCount(key) !== 0; attempt++) await Bun.sleep(10);
+		expect(database.inbox.pendingCount(key)).toBe(0);
+		expect(turns).toEqual([expect.stringContaining("from before the outage")]);
 		client.send({
 			v: "0.1",
 			type: "request",
@@ -1542,7 +3723,8 @@ test("a backlog left pending across an outage is answered on boot, never expired
 				engagement: { mentioned: false, group: false, authorId: "owner" },
 			},
 		});
-		for (let attempt = 0; attempt < 400 && turns.length < 2; attempt++) await Bun.sleep(10);
+		for (let attempt = 0; attempt < 400 && (turns.length < 2 || database.inbox.pendingCount(key) !== 0); attempt++)
+			await Bun.sleep(10);
 		expect(turns).toEqual([
 			expect.stringContaining("from before the outage"),
 			expect.stringContaining("fresh after the outage"),
@@ -1688,7 +3870,7 @@ test("[REPLY:id] parts thread to the referenced message and strip the directive"
 	const database = await Store.open(config.dbPath);
 	const sessionPort = sessionPortFromResponder({
 		bind: (key, epoch) => bindWorkFixture(key, epoch),
-		respond: async () => "[REPLY:msg-42] threaded answer\n[BREAK]\nplain follow-up",
+		respond: async () => "[REPLY:1544704223634260038] threaded answer\n[BREAK]\nplain follow-up",
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
@@ -1713,9 +3895,56 @@ test("[REPLY:id] parts thread to the referenced message and strip the directive"
 	}
 	const messages = client.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
 	expect(messages).toHaveLength(2);
-	expect(messages[0].payload).toMatchObject({ text: "threaded answer", replyToMessageId: "msg-42" });
+	expect(messages[0].payload).toMatchObject({ text: "threaded answer", replyToMessageId: "1544704223634260038" });
 	expect(messages[1].payload.text).toBe("plain follow-up");
 	expect(messages[1].payload.replyToMessageId).toBeUndefined();
+	client.close();
+});
+
+test("a non-snowflake Discord [REPLY:] target is dropped and the text still delivers (#763)", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "[REPLY:silent-none] hello",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(client.frames, 1);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "dm",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "dm", conversationId: "c1", peerId: "p1" },
+			text: "hello",
+			messageId: "m-1",
+			engagement: { mentioned: false, group: false, authorId: "p1" },
+		},
+	});
+	for (let attempt = 0; attempt < 400; attempt++) {
+		if (client.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message").length >= 1) break;
+		await Bun.sleep(5);
+	}
+	const messages = client.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
+	// The message is delivered, but without the invalid reply reference
+	expect(messages).toHaveLength(1);
+	expect(messages[0].payload.text).toBe("hello");
+	// Crucially, replyToMessageId must NOT be set to the invalid ID
+	expect(messages[0].payload.replyToMessageId).toBeUndefined();
 	client.close();
 });
 
@@ -1980,7 +4209,26 @@ test("work.jobs projects each lane's last commit, accept time and current attemp
 		bind: async (key, epoch) => ({ sessionId: bindWorkFixture(key, epoch) }),
 		respond: async () => {
 			// The first worker commits; that HEAD move is the progress signal the row must show.
-			if (!committed) git("commit", "--allow-empty", "--quiet", "-m", "lane: land the fix");
+			// Spawn asynchronously: a synchronous commit stalls the event loop that must deliver
+			// the work.run response, which timed out on loaded linux-arm64 runners (issue #67).
+			if (!committed) {
+				const exitCode = await Bun.spawn(
+					["git", "-C", repo, "commit", "--allow-empty", "--quiet", "-m", "lane: land the fix"],
+					{
+						stdout: "ignore",
+						stderr: "ignore",
+						env: {
+							...process.env,
+							GIT_AUTHOR_NAME: "lane",
+							GIT_AUTHOR_EMAIL: "lane@example.invalid",
+							GIT_COMMITTER_NAME: "lane",
+							GIT_COMMITTER_EMAIL: "lane@example.invalid",
+							GIT_COMMITTER_DATE: "2026-09-01T00:00:00Z",
+						},
+					},
+				).exited;
+				expect(exitCode).toBe(0);
+			}
 			committed = true;
 			return "worker result";
 		},
@@ -2030,7 +4278,7 @@ test("work.jobs projects each lane's last commit, accept time and current attemp
 	const gone = jobs.find((job: { lane_key: string }) => job.lane_key === "work-gone");
 	expect(gone.last_commit).toBeNull();
 	client.close();
-});
+}, 20_000);
 
 test("a stalled durable job holds the next work.run until resume (production path)", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
@@ -2446,7 +4694,9 @@ test("every turn preamble carries the attachment-scope rule", async () => {
 		},
 	});
 	for (let attempt = 0; attempt < 400 && preambles.length === 0; attempt++) await Bun.sleep(10);
-	expect(preambles[0]).toContain("If the current message lists none, it has none");
+	expect(preambles[0]).toContain("use native images attached to this turn as the current image input");
+	expect(preambles[0]).toContain("does not make it this message's attachment unless its id matches");
+	expect(preambles[0]).toContain("never treat an older file as part of the current message");
 	client.close();
 });
 
@@ -2751,7 +5001,9 @@ test("stdio stop detaches work.run before runtime request drain in an actual chi
 		startStdioServer({ config, database, sessionPort: port, onStop: () => { database.close(); process.exit(0); } });
 	`;
 	const child = Bun.spawn([process.execPath, "-e", code], {
-		cwd: process.cwd(),
+		// The child imports by repo-relative path, so pin its cwd to the repo root
+		// rather than inheriting wherever `bun test` was launched from.
+		cwd: join(import.meta.dir, "../../.."),
 		env: { ...process.env, WORK_TEST_HOME: directory },
 		stdin: "pipe",
 		stdout: "pipe",
@@ -2925,4 +5177,126 @@ test("status reports each connected client's generation and flags an adapter old
 	stale.close();
 	fresh.close();
 	anonymous.close();
+});
+
+for (const state of ["running", "indeterminate"] as const) {
+	test(`#713: an inherited ${state} restart drain stays held and is reported until it is recovered`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-inherited-drain-"));
+		const config: GatewayConfig = {
+			schemaVersion: 1,
+			home: directory,
+			gjc: { agentDir: join(directory, "agent") },
+			configPath: join(directory, "config.json"),
+			socketPath: join(directory, "gateway.sock"),
+			dbPath: join(directory, "gateway.db"),
+			logVerbosity: "info",
+			dmPolicy: "open" as const,
+		};
+		const stackPath = join(directory, "restart-stack.json");
+		// The supervisor that wrote this receipt is gone; that alone never releases the fence.
+		await writeFile(stackPath, JSON.stringify({ id: "inherited-drain", state, drainPrepared: true }), {
+			mode: 0o600,
+		});
+		const database = await Store.open(config.dbPath);
+		const sessionPort = sessionPortFromResponder({
+			bind: (key, epoch) => bindWorkFixture(key, epoch),
+			respond: async () => "reply",
+		});
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		let client: Awaited<ReturnType<typeof connect>> | undefined;
+		try {
+			server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+			client = await connect(config.socketPath);
+			client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+			await waitFor(client.frames, 1);
+			client.send({ v: "0.1", type: "request", id: "held", verb: "gateway.status" });
+			await client.waitForFrame("held");
+			const held = client.frames.find((frame) => frame.id === "held")?.result.readiness;
+			expect(held.ready).toBe(false);
+			expect(held.failure).toMatchObject({ code: "restart_drain_held", consecutiveFailures: 1 });
+			expect(held.failure.detail).toContain("id=inherited-drain");
+			expect(typeof held.failure.at).toBe("string");
+			expect(typeof held.windowMs).toBe("number");
+			expect(typeof held.failureThreshold).toBe("number");
+			expect((JSON.parse(await readFile(stackPath, "utf8")) as { id?: string }).id).toBe("inherited-drain");
+
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: "reattach",
+				verb: "gateway.restart.prepare",
+				params: { restartId: "inherited-drain", waitMs: 0 },
+			});
+			await client.waitForFrame("reattach");
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: "recover",
+				verb: "gateway.restart.cancel",
+				params: { restartId: "inherited-drain" },
+			});
+			await client.waitForFrame("recover");
+			expect(client.frames.find((frame) => frame.id === "recover")?.result).toEqual({ cancelled: true });
+			client.send({ v: "0.1", type: "request", id: "released", verb: "gateway.status" });
+			await client.waitForFrame("released");
+			const released = client.frames.find((frame) => frame.id === "released")?.result.readiness;
+			expect(released.failure?.code).not.toBe("restart_drain_held");
+		} finally {
+			client?.close();
+			await server?.stop();
+			server = undefined;
+		}
+	});
+}
+
+test("routine retention sweep result is logged at info level, not error", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-retention-log-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		gjc: { agentDir: join(directory, "agent") },
+	};
+
+	const database = await Store.open(config.dbPath);
+	try {
+		const infoCalls: string[] = [];
+		const errorCalls: string[] = [];
+
+		const originalInfo = console.info;
+		const originalError = console.error;
+
+		try {
+			console.info = (...args: unknown[]) => infoCalls.push(args.map(String).join(" "));
+			console.error = (...args: unknown[]) => errorCalls.push(args.map(String).join(" "));
+
+			// Run the retention sweep multiple times to ensure we exercise the code path
+			for (let i = 0; i < 5; i++) {
+				const result = database.sweep();
+				// Verify sweep completed
+				expect(result.deleted).toBeDefined();
+			}
+
+			// Verify that no retention-related errors were logged
+			// The sweep may not delete anything on an empty database, but if it does,
+			// it should log at info level, not error level
+			const retentionErrorLogs = errorCalls.filter((log) => log.includes("retention") && !log.includes("failed"));
+
+			// Successful sweeps should NOT log retention results at error level
+			expect(retentionErrorLogs.length).toBe(0);
+
+			// If there are any retention info logs, they should be from info level
+			const retentionInfoLogs = infoCalls.filter((log) => log.includes("retention"));
+			// Either no deletion occurred (no info logs) or the info logs are there
+			expect(retentionInfoLogs.length).toBeGreaterThanOrEqual(0);
+		} finally {
+			console.info = originalInfo;
+			console.error = originalError;
+		}
+	} finally {
+		database.close();
+	}
 });

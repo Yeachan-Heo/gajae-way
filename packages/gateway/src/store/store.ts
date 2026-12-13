@@ -1,21 +1,30 @@
-import { type ChatMessagePayload, originKey } from "@gajae-gateway/protocol";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { StoreCore, type StoreOpenOptions } from "./core";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
 import { InboxGroup, RETENTION_BATCH_ROWS } from "./groups/inbox";
+import { JournalGroup } from "./groups/journal";
 import { MemoryGroup } from "./groups/memory";
 import { MonitorsGroup } from "./groups/monitors";
 import { OutboxGroup } from "./groups/outbox";
-import { resolveLaneReportOrigin, WorkAttemptStateError, WorkGroup } from "./groups/work";
+import { WorkAttemptStateError, WorkGroup } from "./groups/work";
 import { type OwnedTable, TABLE_OWNER } from "./ownership";
 import type { WriteTx } from "./tx";
 
 export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const CONFIRMED_DELIVERY_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+// Non-latest attempt_updated rows are never read by replay (only latest snapshot per key is used).
+// Superseded rows can be deleted aggressively without affecting recovery.
+export const ATTEMPT_UPDATE_RETENTION_MS = 60 * 60 * 1000; // 1 hour
 
 export interface RetentionSweepResult {
 	readonly deleted: Readonly<Record<string, number>>;
 	readonly more: boolean;
+}
+
+export interface JournalReplayResult {
+	readonly attempts: number;
+	readonly laneJobs: number;
+	readonly deliveries: number;
 }
 
 export interface BrokerAuthorityCensus {
@@ -35,6 +44,7 @@ export class Store {
 	readonly work: WorkGroup;
 	readonly monitors: MonitorsGroup;
 	readonly memory: MemoryGroup;
+	readonly journal: JournalGroup;
 
 	constructor(core: StoreCore) {
 		this.core = core;
@@ -44,6 +54,7 @@ export class Store {
 		this.work = new WorkGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);
+		this.journal = new JournalGroup(core);
 	}
 
 	static async open(path: string, options: StoreOpenOptions = {}): Promise<Store> {
@@ -70,51 +81,15 @@ export class Store {
 		return this.core.transaction(fn);
 	}
 
-	reconcileWorkAttempts(log: (line: string) => void = console.error): number {
-		return this.transaction((tx) =>
-			this.work.workAttemptReconcile(
-				tx,
-				(runtime, at, childFallback, personaReport) => {
-					this.bindings.touchWorkSession(
-						tx,
-						runtime.sessionKey,
-						runtime.sessionId,
-						runtime.epoch,
-						at,
-						JSON.stringify({
-							platform: "work",
-							kind: "task",
-							conversationId: runtime.sessionKey.slice("work/task/".length),
-						}),
-					);
-					const enqueueFallback = (payload: ChatMessagePayload) => {
-						if (typeof payload.deliveryId !== "string") throw new Error("reconciled work fallback has no delivery id");
-						this.outbox.enqueue(tx, {
-							deliveryId: payload.deliveryId,
-							turnId: payload.turnId,
-							originKey: originKey(payload.origin),
-							payloadJson: JSON.stringify(payload),
-						});
-					};
-					if (personaReport) {
-						const enqueued =
-							this.bindings.getSessionRecord(personaReport.row.originKey) !== undefined &&
-							this.inbox.enqueue(tx, {
-								messageId: personaReport.row.messageId,
-								originKey: personaReport.row.originKey,
-								originRefJson: resolveLaneReportOrigin(runtime.parent, personaReport.row.originRefJson),
-								body: personaReport.row.body,
-								receivedAt: personaReport.row.receivedAt,
-								source: "lane_report",
-							});
-						if (!enqueued) enqueueFallback(personaReport.fallbackPayload);
-					}
-					if (childFallback) enqueueFallback(childFallback);
-				},
-				(jobId) => this.bindings.quarantineInvalidWork(tx, jobId),
-				log,
-			),
-		);
+	/**
+	 * Rebuild the work-attempt, lane-job and outbox projections from the journal alone. Rows that
+	 * already equal their latest journaled snapshot are left untouched; the counts are rows rewritten.
+	 */
+	replayJournal(): JournalReplayResult {
+		return this.transaction((tx) => {
+			const work = this.work.replayProjection(tx, this.journal.latest("attempt"), this.journal.latest("lane_job"));
+			return { ...work, deliveries: this.outbox.replayProjection(tx, this.journal.latest("delivery")) };
+		});
 	}
 
 	inspectBrokerAuthority(): BrokerAuthorityCensus {
@@ -137,7 +112,8 @@ export class Store {
 				if (job.jobId !== row.job_id) throw new WorkAttemptStateError();
 				if (
 					!this.bindings.isQuarantined("work", job.jobId) &&
-					(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+					(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+						!["done", "aborted", "disposed"].includes(job.state))
 				)
 					openWork++;
 			}
@@ -188,6 +164,15 @@ export class Store {
 			note("monitor_slots", monitors.slots);
 			note("deliveries", this.outbox.sweep(tx, cutoffs));
 			note("lane_reports", this.work.sweep(tx, cutoffs));
+			let journalDeleted = this.journal.sweep(tx, cutoffs);
+			const remainingBudget = batch - journalDeleted;
+			if (remainingBudget > 0) {
+				journalDeleted += this.journal.sweepAttemptUpdated(tx, {
+					updateCutoff: new Date(now.getTime() - ATTEMPT_UPDATE_RETENTION_MS).toISOString(),
+					batch: remainingBudget,
+				});
+			}
+			note("work_journal", journalDeleted);
 			return { deleted, more };
 		});
 	}

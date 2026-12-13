@@ -1,8 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { validatePromptImages } from "@gajae-gateway/images";
 import {
+	type AdapterOwnersParams,
+	type AdapterOwnersResult,
 	CAPABILITIES,
 	type ChatMessagePayload,
 	type ChatProgressActivity,
@@ -14,6 +17,7 @@ import {
 	type HelloPayload,
 	isChatPlatform,
 	isPlatformMessageId,
+	isShutupToken,
 	isSilentOutput,
 	LOOPBACK_ORIGIN,
 	type MonitorEventOperatorResult,
@@ -21,12 +25,16 @@ import {
 	type MonitorRecord,
 	type MonitorScheduleProjection,
 	negotiate,
+	OPS_CYCLE_DEFAULT_LIMIT,
+	OPS_CYCLE_MAX_LIMIT,
 	OrderedFrameWriter,
+	type OriginPlatform,
 	type OriginRef,
 	OUTBOUND_FILE_MAX_BYTES,
 	OUTBOUND_FILES_PER_TURN_CAP,
 	originKey,
 	PROFILE_VERSION,
+	type PromptImage,
 	ProtocolError,
 	parseFileReply,
 	parseOriginKey,
@@ -44,22 +52,38 @@ import {
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
-import { type ConfigOverrides, type GatewayConfig, type ReloadResult, reloadConfig } from "../config";
+import {
+	type ConfigOverrides,
+	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
+	type GatewayConfig,
+	type ReloadResult,
+	reloadConfig,
+} from "../config";
 import { DeliveryService } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
 	BotAudienceTurnGuard,
+	configuredOwner,
 	decideEngagement,
+	ownerIdMatches,
 	resolveBotAudienceLimits,
 	resolveChannelPolicy,
 	threadFollowUpEngaged,
+	threadMuteAddressed,
+	threadMuteKey,
 } from "../engagement/policy";
 import { isAbstentionNarration, preTurnSkip, speechGateApplies } from "../engagement/speech-gate";
+import {
+	FUNCTIONAL_READINESS_FAILURE_THRESHOLD,
+	FUNCTIONAL_READINESS_WINDOW_MS,
+	FunctionalReadiness,
+} from "../functional-readiness";
 import { ACTION_GUARD_SYSTEM_NOTICE } from "../guard/action-guard";
 import { SECRET_GUARD_SYSTEM_NOTICE, SecretGuard, secretSourcesFromEnv } from "../guard/secret-guard";
 import { autolinkCorpus } from "../memory/autolink";
 import { MemoryClosureQueue } from "../memory/closure";
+import { DEFAULT_DEBLOAT_BYTE_THRESHOLD } from "../memory/debloat";
 import { initializeMemory, memoryRoot } from "../memory/doctrine";
 import { searchMemory } from "../memory/retrieve";
 import { validateMemory } from "../memory/validator";
@@ -69,11 +93,16 @@ import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { RuntimeCycleProjector } from "../ops/cycle";
+import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
 import {
+	deterministicBindHoldDeliveryId,
+	type EscalationNoticeReceipt,
+	PERSONA_RESTART_DRAIN_MAX_WAIT_MS,
+	PERSONA_RESTART_DRAIN_WAIT_MS,
 	type PersonaBindHoldInput,
 	type PersonaFailureInput,
 	PersonaSessionManager,
@@ -83,8 +112,14 @@ import {
 	type PersonaTurnLifecycle,
 	type PersonaTurnSettledInput,
 	type PersonaTurnStartInput,
+	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
-import { formatFailureChatNotice, formatFailureNotice, sanitizeDiagnostic } from "../orchestrator/rebind";
+import {
+	formatFailureChatNotice,
+	formatFailureNotice,
+	sanitizeDiagnostic,
+	sanitizeDiagnosticDetail,
+} from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
 import {
 	deterministicHeldPostDeliveryId,
@@ -96,7 +131,12 @@ import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } fro
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
 import type { Store } from "../store";
-import { type InboundMessageRow, type TerminalUnlinkedReason, terminalDeliveryIds } from "../store/groups/inbox";
+import {
+	editedOriginalId,
+	type InboundMessageRow,
+	type TerminalUnlinkedReason,
+	terminalDeliveryIds,
+} from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { ExpiredDeliveryRow } from "../store/groups/outbox";
 import { deriveActivity } from "./activity";
@@ -104,13 +144,12 @@ import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachme
 import {
 	buildHandoffDigest,
 	extendHandoffChain,
-	extractHandoffAtBlockStart,
+	extractRoutingBlocks,
 	extractWakeLines,
 	extractWatchLines,
 	type HandoffProvenance,
 	type HandoffReply,
 	handoffMessageId,
-	parseHandoffReply,
 	parseWatchTtl,
 	readHandoffProvenance,
 	renderHandoffFailure,
@@ -122,7 +161,6 @@ import {
 	renderWatchFailure,
 	renderWatchRegistered,
 	resolveHandoffTarget,
-	sanitizeHandoffTokens,
 	WATCH_REASON_MAX_LENGTH,
 	type WakeLine,
 	type WatchLine,
@@ -130,18 +168,33 @@ import {
 	watchRegistrationId,
 	watchWakeMessageId,
 } from "./handoff";
+import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
-import { applyModelCommand, listModelChoices } from "./model-command";
+import {
+	applyModelCommand,
+	commitModelChange,
+	listModelChoices,
+	modelChangeRefusedText,
+	ProviderModelCatalog,
+} from "./model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
+import { RestartNotices, restartNoticeText } from "./restart-notice";
 import { composeSpeakerLabel, composeTurnHeader } from "./speaker";
 
 /** Persona tail stall heartbeat; well under the 120s stallTimeoutMs so alarms land within one interval of the threshold. */
 const DEFAULT_STALL_CHECK_INTERVAL_MS = 5_000;
 const DEFAULT_DELIVERY_SWEEP_INTERVAL_MS = 15_000;
 const RETENTION_SWEEP_INTERVAL_MS = 15 * 60 * 1000;
-/** /restart: hard-exit budget after the ordered stop begins. */
-const RESTART_HARD_EXIT_MS = 15_000;
+const CONNECTION_SETTLE_TIMEOUT_MS = 5_000;
+/** /restart allows the 15s persona drain plus ordered monitor, connection, and storage teardown. */
+const RESTART_HARD_EXIT_MS = 35_000;
+/** Bounded grace for a superseded supervisor to finish its current service-manager command. */
+const OWNER_RESTART_SUPERVISOR_CANCEL_WAIT_MS = 30_000;
+/** Owner restart gives the supervisor the rest of the drain maximum to finish or settle. */
+const OWNER_RESTART_SUPERVISOR_WAIT_MS = PERSONA_RESTART_DRAIN_MAX_WAIT_MS - OWNER_RESTART_SUPERVISOR_CANCEL_WAIT_MS;
+/** How long boot waits for in-flight persona turns under an inherited restart drain; the fence itself stays held. */
+const PERSISTED_RESTART_DRAIN_BOOT_TIMEOUT_MS = 30_000;
 /** Thread history shown to a freshly started session: everything (humans, bots, self) in the last 24h, capped. */
 const RECENT_HISTORY_WINDOW_MS = 24 * 60 * 60_000;
 const RECENT_HISTORY_MAX = 300;
@@ -182,6 +235,22 @@ interface Connection {
 	negotiated: boolean;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
+	/**
+	 * Platform user ids the ADAPTER resolved as owners of its own application
+	 * (issue #862), recorded at negotiation together with the platform they
+	 * belong to. Authority only for origins on that platform, and only on this
+	 * authenticated connection; an explicit `ownerTarget` supersedes it
+	 * everywhere.
+	 */
+	platformOwnerIds?: readonly string[];
+	/** The platform `platformOwnerIds` was reported for; undefined when none. */
+	platformOwnerPlatform?: string;
+	/**
+	 * Directories the adapter uploads `MEDIA:` files from, with the platform they
+	 * belong to (reported on the hello, #731). Used only to describe where
+	 * outbound files may live; the adapter still enforces the list.
+	 */
+	platformMedia?: { readonly platform: string; readonly directories: readonly string[] };
 	write(frame: Frame): void;
 	close(): void;
 	settle(): Promise<void>;
@@ -250,7 +319,6 @@ export interface GatewayServerOptions {
 	readonly config: GatewayConfig;
 	readonly database: Store;
 	/** Production and tests both inject the sole broker-backed turn transport. */
-	readonly lanePort: SessionPort;
 	readonly sessionPort: SessionPort;
 	/** Canonical persona workspace (symlinks resolved); defaults to `<home>/workspace`. */
 	readonly workspace?: string;
@@ -261,14 +329,24 @@ export interface GatewayServerOptions {
 	readonly slo?: SloRecorder;
 	/** Only gateway-owned SDK commands and relays are closed after runtime work drains. */
 	readonly broker?: GlobalGjcClient;
+	/** Test seam: `/model set` provider models; production asks gjc through the broker (`gjc --list-models`). */
+	readonly listProviderModels?: () => Promise<readonly string[]>;
 	/** Per-process CLI overrides, reapplied on every live reload so they survive it. */
 	readonly overrides?: ConfigOverrides;
 	/** Test seam for chat.progress throttling; production uses the 15s defaults. */
 	readonly progress?: { readonly firstAfterMs?: number; readonly intervalMs?: number };
 	/** Test seam: how /restart ends the process after the ordered stop (default process.exit). */
 	readonly exitProcess?: (code: number) => void;
+	/** Test seam for the owner restart's wait on an active stack supervisor. */
+	readonly ownerRestartSupervisorWaitMs?: number;
+	/** Test seam for the owner restart's wait for a superseded service command to settle. */
+	readonly ownerRestartSupervisorCancelWaitMs?: number;
+	/** Test seam for the owner restart's persona-turn delivery drain. */
+	readonly ownerRestartDrainWaitMs?: number;
 	/** Test seam for the persona tail stall heartbeat; production uses the 5s default. */
 	readonly stallCheckIntervalMs?: number;
+	/** Test seam for bounded persona recovery deadlines; production uses the system clock. */
+	readonly personaNow?: () => number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
@@ -301,28 +379,51 @@ interface InboundContext {
  * publishing and returns the previous config on any error, so a failed reload
  * cannot leave the daemon half-applied. Every outcome is logged with the fields
  * applied and the fields refused as restart-only.
+ * Serializes concurrent reloads to ensure each computes against the latest
+ * published config and applies atomically.
  */
 async function applyConfigReload(
 	runtime: Runtime,
 	options: GatewayServerOptions,
 	trigger: string,
 ): Promise<ReloadResult> {
-	const result = await reloadConfig(runtime.config, options.overrides);
-	if (!result.ok) {
-		console.error(
-			`gateway config reload (${trigger}) FAILED; keeping the previous config: ${result.diagnostics
-				.map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`)
-				.join("; ")}`,
+	// Wait for any in-flight reload to complete before starting this one.
+	// This ensures each reload computes against the latest published config.
+	let resolveChain: (() => void) | undefined;
+	const chainPromise = new Promise<void>((resolve) => {
+		resolveChain = resolve;
+	});
+	const previousChain = runtime.reloadMutex.current;
+	runtime.reloadMutex.current = previousChain.then(() => chainPromise);
+
+	try {
+		// Wait for prior reload to complete.
+		await previousChain;
+
+		const result = await reloadConfig(runtime.config, options.overrides);
+		if (!result.ok) {
+			console.error(
+				`gateway config reload (${trigger}) FAILED; keeping the previous config: ${result.diagnostics
+					.map((diagnostic) => `${diagnostic.code}: ${diagnostic.message}`)
+					.join("; ")}`,
+			);
+			return result;
+		}
+		runtime.config = result.config;
+		runtime.personaSessions.setStallTimeoutMs(result.config.stallTimeoutMs);
+		runtime.personaSessions.setHostLimits(result.config.sessions);
+		if (result.changed.includes("model") && result.config.model) {
+			runtime.personaSessions.setSessionModel(result.config.model);
+			runtime.monitors.setDefaultModel(result.config.model);
+		}
+		options.broker?.setMaxPoolSize(result.config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS);
+		console.info(
+			`gateway config reload (${trigger}) ok; applied=[${result.changed.join(",")}] restart-required=[${result.restartRequired.join(",")}] ignored=[${result.ignored.join(",")}]`,
 		);
 		return result;
+	} finally {
+		resolveChain?.();
 	}
-	runtime.config = result.config;
-	runtime.personaSessions.setStallTimeoutMs(result.config.stallTimeoutMs);
-	runtime.personaSessions.setHostLimits(result.config.sessions);
-	console.info(
-		`gateway config reload (${trigger}) ok; applied=[${result.changed.join(",")}] restart-required=[${result.restartRequired.join(",")}] ignored=[${result.ignored.join(",")}]`,
-	);
-	return result;
 }
 
 /**
@@ -414,14 +515,23 @@ function startMemoryOperation(runtime: Runtime, opRef: string, work: () => Promi
 interface Runtime {
 	/** The live config republished by SIGHUP/reload. */
 	config: GatewayConfig;
+	/** Serializes concurrent reload operations to prevent stale config application. */
+	readonly reloadMutex: { current: Promise<void> };
 	/** Canonical persona workspace shared by session binding and outbound file checks. */
 	readonly workspace: string;
 	readonly delivery: DeliveryService;
 	readonly persona: PersonaLoader;
 	readonly sessionPort: SessionPort;
 	readonly personaSessions: PersonaSessionManager;
+	readonly readiness: FunctionalReadiness;
+	/** `/model set` autocomplete's cached provider models; absent without a broker. */
+	readonly providerModels?: ProviderModelCatalog;
 	/** Ordered shutdown, wired after construction; owner `/restart` uses it. */
 	stop?: (reason?: string) => Promise<void>;
+	/** Mirrors producer quiescence so restart paths can defer to a live supervisor. */
+	stopping: boolean;
+	/** Owner restart currently waiting to take over a cancelled stack drain. */
+	pendingOwnerRestartId?: string;
 	readonly connections: Set<Connection>;
 	readonly memory: MemoryClosureQueue;
 	/** Tracked memory operations (autolink, audit) keyed by opRef. */
@@ -445,8 +555,12 @@ interface Runtime {
 	readonly botAudienceTurns: BotAudienceTurnGuard;
 	/** Accepted-but-not-yet-dispatched inbound messages, keyed by message id. */
 	readonly inbound: Map<string, InboundContext>;
-	/** Every admitted request except the shutdown request itself, so stop() can quiesce all writers. */
+	/** Requests stop() quiesces; shutdown and restart-drain barriers are deliberately excluded. */
 	readonly requests: Set<Promise<void>>;
+	/** Supervisor socket that owns each restart drain; disconnect cancels an uncommitted drain. */
+	readonly restartDrainOwners: Map<string, Connection>;
+	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
+	readonly restartTerminalDeliveryIds: Set<string>;
 	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
 	readonly cycle: RuntimeCycleProjector;
 	/** Admission cap and retirement for `work.run` lanes. */
@@ -455,6 +569,149 @@ interface Runtime {
 	readonly permissionPanels: PermissionPanels;
 	/** Redacts secrets from every chat-bound frame at the connection writer; not configurable from chat or config.json. */
 	readonly secretGuard: SecretGuard;
+}
+
+function cancelRestartDrainsForConnection(runtime: Runtime, connection: Connection): void {
+	for (const [restartId, owner] of runtime.restartDrainOwners) {
+		if (owner !== connection) continue;
+		runtime.restartDrainOwners.delete(restartId);
+		if (restartReceiptKeepsDrain(runtime.config.home, restartId)) continue;
+		void releaseOrTransferRestartDrain(runtime, restartId).catch((error: unknown) =>
+			console.error(`restart drain cancellation failed id=${restartId} detail=${diagnostic(error)}`),
+		);
+	}
+}
+
+function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
+	try {
+		const receipt = JSON.parse(readFileSync(join(home, "restart-stack.json"), "utf8")) as {
+			id?: unknown;
+			state?: unknown;
+			drainPrepared?: unknown;
+		};
+		return (
+			receipt.id === restartId &&
+			(receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+		);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+		// A corrupt receipt cannot prove the service-manager operation settled.
+		return true;
+	}
+}
+
+function persistedRestartDrainId(home: string): string | undefined {
+	try {
+		const receipt = JSON.parse(readFileSync(join(home, "restart-stack.json"), "utf8")) as {
+			id?: unknown;
+			state?: unknown;
+			drainPrepared?: unknown;
+		};
+		if (typeof receipt.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.id)) return undefined;
+		if (receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+			return receipt.id;
+		return undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+type RestartDrainReleaseOutcome = "cancelled" | "transferred" | "not_active";
+
+async function releaseOrTransferRestartDrain(runtime: Runtime, restartId: string): Promise<RestartDrainReleaseOutcome> {
+	const ownerRestartId = runtime.pendingOwnerRestartId;
+	if (ownerRestartId && ownerRestartId !== restartId) {
+		if (runtime.personaSessions.transferRestartDrain(restartId, ownerRestartId)) return "transferred";
+	}
+	return (await runtime.personaSessions.cancelRestartDrain(restartId)) ? "cancelled" : "not_active";
+}
+
+async function waitForRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): Promise<void> {
+	const deliveryIds = terminalDeliveryId === null ? [] : terminalDeliveryIds(terminalDeliveryId);
+	if (deliveryIds.length === 0) return;
+	for (const id of deliveryIds) runtime.restartTerminalDeliveryIds.add(id);
+	let probeFailureLogged = false;
+	while (!runtime.stopping) {
+		try {
+			const deliveries = runtime.delivery.getMany(deliveryIds);
+			const settled =
+				deliveries.length === deliveryIds.length &&
+				deliveries.every((delivery) => delivery.state === "confirmed" || delivery.state === "expired");
+			for (const delivery of deliveries)
+				if (delivery.state === "confirmed" || delivery.state === "expired")
+					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
+			if (settled) return;
+		} catch (error) {
+			if (!probeFailureLogged) {
+				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
+				probeFailureLogged = true;
+			}
+		}
+		if (!runtime.personaSessions.restartDrainActive) return;
+		await Bun.sleep(25);
+	}
+}
+
+async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Store, waitMs: number): Promise<boolean> {
+	const deadline = Date.now() + waitMs;
+	let probeFailureLogged = false;
+	try {
+		for (const id of database.outbox.unsettledTerminalDeliveryIds()) runtime.restartTerminalDeliveryIds.add(id);
+		const deliveries = runtime.delivery.getMany([...runtime.restartTerminalDeliveryIds]);
+		for (const delivery of deliveries)
+			if (delivery.state === "confirmed" || delivery.state === "expired")
+				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
+	} catch (error) {
+		console.error(`restart terminal delivery index failed: ${diagnostic(error)}`);
+		return false;
+	}
+	while (!runtime.stopping) {
+		const deliveryIds = [...runtime.restartTerminalDeliveryIds];
+		if (deliveryIds.length === 0) return true;
+		try {
+			const deliveries = runtime.delivery.getMany(deliveryIds);
+			for (const delivery of deliveries)
+				if (delivery.state === "confirmed" || delivery.state === "expired")
+					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
+			if (deliveries.length === deliveryIds.length && deliveries.every((delivery) => delivery.state === "confirmed"))
+				return true;
+		} catch (error) {
+			if (!probeFailureLogged) {
+				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
+				probeFailureLogged = true;
+			}
+		}
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) return false;
+		await Bun.sleep(Math.min(25, remainingMs));
+	}
+	return false;
+}
+
+function notifyOwnerRestartCancelled(
+	connection: Connection,
+	runtime: Runtime,
+	requestId: string,
+	origin: OriginRef,
+	reason = "a persona reply was not confirmed as delivered before the drain deadline",
+	replyToMessageId?: string,
+): void {
+	const payload = {
+		turnId: crypto.randomUUID(),
+		origin,
+		role: "assistant" as const,
+		text: `Restart cancelled: ${reason}.`,
+		final: true,
+		...(replyToMessageId ? { replyToMessageId } : {}),
+	};
+	if (origin.platform === "loopback") {
+		connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: requestId, payload });
+		return;
+	}
+	const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
+	if (!delivery) return;
+	runtime.delivery.markInflight(delivery.deliveryId as string);
+	broadcastDelivery(runtime, delivery);
 }
 
 export async function startUnixServer(options: GatewayServerOptions): Promise<GatewayServer> {
@@ -484,6 +741,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 	const stop = (reason = "shutdown requested") => {
 		if (stopPromise) return stopPromise;
 		stopping = true;
+		runtime.stopping = true;
 		stopPromise = (async () => {
 			process.off("SIGHUP", onHup);
 			clearInterval(runtime.reconcileTimer);
@@ -497,20 +755,23 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			// quiesce every admitted producer before taking the final writer snapshot.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
+			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.personaSessions.drain();
-			await runtime.personaSessions.stop();
 			await runtime.monitorRuntime.stop();
-			// Drain claimed monitor writers before broker/database teardown (#64).
-			await runtime.monitors.drain();
+			// Stop persona admission before draining both producers; monitor results
+			// can still persist inbound rows, but they remain queued for the next boot.
+			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
+			await runtime.personaSessions.stop();
 			// The broker has no recovery policy; it is only stopped after all current
 			// producers and monitor/tail-like runtime work have drained.
 			await options.broker?.stop();
 			for (const connection of runtime.connections)
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
-			await Promise.all([...runtime.connections].map((connection) => settleConnection(connection, 5_000)));
+			await Promise.all(
+				[...runtime.connections].map((connection) => settleConnection(connection, CONNECTION_SETTLE_TIMEOUT_MS)),
+			);
 			listener.stop(true);
 			await settleMemory(runtime);
 			await options.onStop?.();
@@ -542,7 +803,11 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 				try {
 					for (const frame of connection.decoder.feed(socket.data.decoder.decode(data, { stream: true }))) {
 						const task = handleFrame(connection, frame, options, runtime, stop, () => stopping);
-						if (frame.type === "request" && frame.verb === "gateway.shutdown") continue;
+						if (
+							frame.type === "request" &&
+							(frame.verb === "gateway.shutdown" || frame.verb === "gateway.restart.prepare")
+						)
+							continue;
 						runtime.requests.add(task);
 						void task.then(
 							() => runtime.requests.delete(task),
@@ -564,11 +829,13 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			},
 			close(socket) {
 				runtime.work.detachWaiters(socket.data.connection);
+				if (!stopping) cancelRestartDrainsForConnection(runtime, socket.data.connection);
 				socket.data.writer.close();
 				runtime.connections.delete(socket.data.connection);
 			},
 			error(socket, error) {
 				runtime.work.detachWaiters(socket.data.connection);
+				if (!stopping) cancelRestartDrainsForConnection(runtime, socket.data.connection);
 				socket.data.writer.fail(error);
 				console.error(`gateway socket error: ${error.message}`);
 			},
@@ -582,12 +849,41 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	void runtime.memory.initialize();
 	void runtime.monitors.reconcile();
 	void runtime.monitorRuntime.start();
+	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
 		decoder: new FrameDecoder(),
 		negotiated: false,
-		write: (frame) => process.stdout.write(encodeFrame(runtime.secretGuard.guardFrame(frame))),
+		write: (frame) => {
+			const pending = new Promise<void>((resolve, reject) => {
+				process.stdout.write(encodeFrame(runtime.secretGuard.guardFrame(frame)), (error) => {
+					if (error) reject(error);
+					else resolve();
+				});
+			}).catch((error: unknown) => {
+				console.error(`gateway stdio write failed: ${diagnostic(error)}`);
+			});
+			pendingStdoutWrites.add(pending);
+			void pending.finally(() => pendingStdoutWrites.delete(pending));
+		},
 		close: () => process.stdin.pause(),
-		settle: async () => {},
+		settle: async () => {
+			const deadline = Date.now() + CONNECTION_SETTLE_TIMEOUT_MS;
+			while (pendingStdoutWrites.size > 0) {
+				const remainingMs = deadline - Date.now();
+				if (remainingMs <= 0) break;
+				let timer: ReturnType<typeof setTimeout> | undefined;
+				const settled = await Promise.race([
+					Promise.all([...pendingStdoutWrites]).then(() => true),
+					new Promise<boolean>((resolve) => {
+						timer = setTimeout(() => resolve(false), remainingMs);
+					}),
+				]);
+				if (timer !== undefined) clearTimeout(timer);
+				if (!settled) break;
+			}
+			if (pendingStdoutWrites.size > 0)
+				console.error(`gateway stdio output flush timed out pending=${pendingStdoutWrites.size}`);
+		},
 	};
 	runtime.connections.add(connection);
 	let stopping = false;
@@ -603,6 +899,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const stop = (reason = "shutdown requested") => {
 		if (stopPromise) return stopPromise;
 		stopping = true;
+		runtime.stopping = true;
 		stopPromise = (async () => {
 			process.off("SIGHUP", onHup);
 			process.stdin.off("data", onData);
@@ -614,34 +911,41 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
+			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			runtime.stopBrokerGenerationListener?.();
+			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
 			// tracked and awaited before persona/tail/broker teardown.
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.personaSessions.drain();
-			await runtime.personaSessions.stop();
 			await runtime.monitorRuntime.stop();
-			// Drain claimed monitor writers before broker/database teardown (#64).
-			await runtime.monitors.drain();
+			// Stop persona admission before draining both producers; monitor results
+			// can still persist inbound rows, but they remain queued for the next boot.
+			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
+			await runtime.personaSessions.stop();
 			await options.broker?.stop();
 			connection.close();
 			await settleMemory(runtime);
 			await options.onStop?.();
+			await connection.settle();
 		})();
 		return stopPromise;
 	};
 	runtime.stop = stop;
-	const onEnd = () => runtime.work.detachWaiters(connection);
+	const onEnd = () => {
+		runtime.work.detachWaiters(connection);
+		if (!stopping) cancelRestartDrainsForConnection(runtime, connection);
+	};
 	const onData = (data: Buffer) => {
 		try {
 			for (const frame of connection.decoder.feed(data.toString())) {
 				const task = handleFrame(connection, frame, options, runtime, stop, () => stopping);
-				// Same guard as the Unix server: the shutdown request awaits stop(),
-				// which awaits runtime.requests, so tracking it would self-await forever.
-				if (frame.type === "request" && frame.verb === "gateway.shutdown") continue;
+				// Same guard as the Unix server: shutdown awaits stop(), and the
+				// restart-drain barrier owns its own long wait rather than stop's request set.
+				if (frame.type === "request" && (frame.verb === "gateway.shutdown" || frame.verb === "gateway.restart.prepare"))
+					continue;
 				runtime.requests.add(task);
 				task.then(
 					() => runtime.requests.delete(task),
@@ -725,11 +1029,17 @@ export async function sweepIdleSessions(
 function createRuntime(options: GatewayServerOptions): Runtime {
 	const sessionPort = options.sessionPort;
 	const connections = new Set<Connection>();
+	const restartDrainOwners = new Map<string, Connection>();
+	const restartTerminalDeliveryIds = new Set<string>();
 	const inbound = new Map<string, InboundContext>();
 	const delivery = new DeliveryService(options.database);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const registry = new MonitorRegistry(options.database);
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
+	const readiness = new FunctionalReadiness();
+	const broker = options.broker;
+	const listProviderModels = options.listProviderModels ?? (broker ? () => broker.listAvailableModels() : undefined);
+	const providerModels = listProviderModels ? new ProviderModelCatalog(listProviderModels) : undefined;
 	let runtime!: Runtime;
 	const workspacePath = options.workspace ?? join(options.config.home, "workspace");
 	// gjc rejects a session cwd that is a symlink: `session.create` comes back
@@ -738,6 +1048,24 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	// gateway's workspace at the SSOT directory with a symlink, so resolve it
 	// before it reaches gjc.
 	const workspace = existsSync(workspacePath) ? realpathSync(workspacePath) : workspacePath;
+	const restartDrainId = persistedRestartDrainId(options.config.home);
+	// Config reloads replace runtime.config; the notices read whichever is current.
+	const currentConfig = (): GatewayConfig => (runtime === undefined ? options.config : runtime.config);
+	const restartNotices = new RestartNotices({
+		database: options.database,
+		delivery,
+		enabled: () => currentConfig().restartNotice?.enabled !== false,
+		text: (phase) => restartNoticeText(currentConfig().restartNotice, phase),
+		broadcast: (payloads) => {
+			for (const payload of payloads) {
+				delivery.markInflight(payload.deliveryId as string);
+				for (const recipient of connections)
+					if (recipient.negotiated)
+						recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+			}
+		},
+		...(restartDrainId === undefined ? {} : { inheritedRestartId: restartDrainId }),
+	});
 	const personaSessions = new PersonaSessionManager({
 		database: options.database,
 		port: sessionPort,
@@ -746,12 +1074,17 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		brokerAgentDir: options.broker?.agentDir,
 		sessionModel: options.config.model,
 		stallTimeoutMs: options.config.stallTimeoutMs,
+		...(options.personaNow ? { now: options.personaNow } : {}),
 		maxLiveHosts: options.config.sessions?.maxLiveHosts,
 		hostIdleRetireMs: options.config.sessions?.idleRetireMs,
+		busyStallMs: options.config.sessions?.busyStallMs,
+		unresolvedHoldMs: options.config.sessions?.unresolvedHoldMs,
+		retiredHoldAbandonMs: options.config.sessions?.retiredHoldAbandonMs,
 		brokerGeneration: () => options.broker?.generation ?? 0,
+		brokerAvailable: () => options.broker?.isAvailable ?? true,
 		// biome-ignore lint/style/noNonNullAssertion: broker is non-null when lambda is called
 		brokerLiveness: options.broker ? () => options.broker!.judgeLiveness() : undefined,
-		onBindHold: ({ originKey, trigger, notice }: PersonaBindHoldInput) => {
+		onBindHold: ({ originKey, trigger, notice, reason }: PersonaBindHoldInput) => {
 			let origin: OriginRef;
 			try {
 				origin = validateOriginRef(JSON.parse(trigger.origin_ref_json) as OriginRef);
@@ -764,7 +1097,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 				return;
 			}
 			const context = runtime.inbound.get(trigger.message_id);
-			const deliveryId = deterministicBindHoldDeliveryId(originKey, trigger.message_id);
+			const deliveryId = deterministicBindHoldDeliveryId(originKey, trigger.message_id, reason);
 			const payload = runtime.delivery.prepare(
 				context?.turnId ?? crypto.randomUUID(),
 				origin,
@@ -774,6 +1107,10 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			);
 			if (payload) broadcastDelivery(runtime, payload);
 		},
+		// A dead retired hold is abandoned only once its origin confirmed the
+		// escalation notice; a queued or expired notice is not proof the user was told.
+		escalationNoticeReceipt: ({ originKey, trigger }) =>
+			escalationNoticeReceiptInLedger(options.database, originKey, trigger),
 		onTurnStart: async (input) => await createInboundTurnLifecycle(input, options, runtime),
 		// A steer whose acceptance was learnt after its turn's lifecycle is gone
 		// (resolved at terminal or after a restart) is finalized exactly like a
@@ -783,7 +1120,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 				? undefined
 				: (JSON.parse(row.origin_ref_json) as { platform?: string }).platform === "loopback"
 					? undefined
-					: (editedMessageId(row.message_id) ?? row.message_id),
+					: (editedOriginalId(row.message_id) ?? row.message_id),
 		onHeldSteerAccepted: ({ row, abandoned }) => {
 			const turnId = runtime.inbound.get(row.message_id)?.turnId;
 			runtime.inbound.delete(row.message_id);
@@ -804,7 +1141,46 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			});
 		},
 		onSloEvent: (code, at) => options.slo?.note(code, at),
+		onBindFailure: ({ originKey, detail, at }) =>
+			readiness.recordFailure({
+				category: "session_create",
+				code: "persona_bind_failed",
+				detail: sanitizeDiagnosticDetail(detail, 200) || "session creation failed",
+				origin: originKey,
+				at,
+			}),
+		onSessionCreateFailure: ({ originKey, code, detail, at }) =>
+			readiness.recordFailure({
+				category: "session_create",
+				code,
+				detail: sanitizeDiagnosticDetail(detail, 200) || "session attachment failed",
+				origin: originKey,
+				at,
+			}),
+		onPreSendFailure: ({ originKey, detail, at }) =>
+			readiness.recordFailure({
+				category: "turn",
+				code: "pre_send_configuration_failed",
+				detail: sanitizeDiagnosticDetail(detail, 200) || "pre-send turn configuration failed",
+				origin: originKey,
+				at,
+			}),
+		onSessionReady: () => readiness.recordSuccess("session_create"),
+		onRestartDrainStarted: (restartId) => restartNotices.restarting(restartId),
+		onRestartDrainCancelled: (restartId) => restartNotices.released(restartId),
+		onRestartDrainTransferred: (restartId, nextRestartId) => restartNotices.transferred(restartId, nextRestartId),
 	});
+	if (restartDrainId !== undefined) {
+		// An inherited drain is never released at boot: a dead supervisor does not prove the service-manager
+		// operation settled. The restart supervisor reattaches and releases it, or the operator runs
+		// `ops restart-stack --recover`; until then readiness reports `restart_drain_held`.
+		console.warn(`persisted restart drain inherited on boot; persona dispatch held id=${restartDrainId}`);
+		void personaSessions
+			.drainForRestart(restartDrainId, PERSISTED_RESTART_DRAIN_BOOT_TIMEOUT_MS)
+			.catch((error: unknown) =>
+				console.error(`persisted restart drain failed id=${restartDrainId} detail=${diagnostic(error)}`),
+			);
+	}
 	const permissionPanels = new PermissionPanels({
 		deliver: (payload) => {
 			if (options.database.transaction((tx) => runtime.delivery.persistInTransaction(tx, payload))) {
@@ -825,6 +1201,19 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		model: options.config.model,
 		serviceTier: options.config.serviceTier,
 		repo: workspace,
+		memoryDebloat: {
+			root: memoryRoot(options.config.home),
+			thresholdBytes: options.config.memory?.debloatByteThreshold ?? DEFAULT_DEBLOAT_BYTE_THRESHOLD,
+		},
+		onReadinessFailure: ({ code, detail, originKey, at }) =>
+			readiness.recordFailure({
+				category: "monitor_delivery",
+				code,
+				detail,
+				origin: originKey,
+				at,
+			}),
+		onReadinessSuccess: () => readiness.recordSuccess("monitor_delivery"),
 		// AC7: the ONE production compaction seam. Native compaction runs through the
 		// broker-bound SessionPort, whose authenticated control receipt is the only
 		// affirmative compaction observation (logged by the TailRunner); the monitor
@@ -856,7 +1245,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	});
 	const work = new WorkLaneManager({
 		database: options.database,
-		port: options.lanePort,
+		port: sessionPort,
 		lanes,
 		gajaewayHome: options.config.home,
 		serviceDirectory: getServiceDirectory(),
@@ -870,23 +1259,33 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 	});
+	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	// The persona sweep and the lane sweep are independent: each skips a tick only
+	// while its own previous run is unsettled, so a slow one never holds the other.
+	const personaReconcile = skipWhileInFlight(
+		async () => {
+			await personaSessions.recover();
+			await personaSessions.sweepIdleHosts();
+			await sweepIdleSessions(runtime, options.database);
+		},
+		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+	);
+	const laneReconcile = skipWhileInFlight(
+		async () => {
+			await work.recover();
+			await lanes.sweep();
+			// Also release dead/disowned lanes via reconciliation
+			await lanes.retireAllDead();
+		},
+		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+	);
 	const reconcileTimer = setInterval(() => {
+		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void personaSessions
-			.recover()
-			.then(async () => {
-				await personaSessions.sweepIdleHosts();
-				await sweepIdleSessions(runtime, options.database);
-			})
-			.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`));
-		void work
-			.recover()
-			.then(async () => {
-				await lanes.sweep();
-				// Also release dead/disowned lanes via reconciliation
-				await lanes.retireAllDead();
-			})
-			.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
+		void personaReconcile().catch((error: unknown) =>
+			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
+		);
+		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
 	}, 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
@@ -906,9 +1305,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			.sweep()
 			.catch((error: unknown) => console.error(`panel expiry sweep failed: ${diagnostic(error)}`));
 	}, options.deliverySweepIntervalMs ?? DEFAULT_DELIVERY_SWEEP_INTERVAL_MS);
-	// AC6: the 120s stall alarm is a running-server obligation, not only a
-	// generic-request polling side effect. This heartbeat drives every persona
-	// tail's threshold check; it never aborts a turn (alarm overlay only).
+	// AC6: tail-stall detection is a running-server obligation, not only a
+	// generic-request polling side effect. A stall starts status reconciliation;
+	// only a still-nonterminal operation after the hard grace is cut off.
 	const stallTimer = setInterval(() => {
 		try {
 			personaSessions.checkStalls();
@@ -951,7 +1350,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			for (let pass = 0; pass < 200 && !retentionStopped; pass++) {
 				const result = options.database.sweep();
 				const total = Object.values(result.deleted).reduce((sum, n) => sum + n, 0);
-				if (total > 0) console.error(JSON.stringify({ retention: result.deleted }));
+				if (total > 0) console.info(JSON.stringify({ retention: result.deleted }));
 				if (!result.more) break;
 				await new Promise((resolve) => setTimeout(resolve, 50));
 			}
@@ -970,7 +1369,10 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		clearTimeout(retentionBootTimer);
 	};
 	const brokerWithGeneration = options.broker as
-		| (GlobalGjcClient & { onGeneration?: GlobalGjcClient["onGeneration"] })
+		| (GlobalGjcClient & {
+				onGeneration?: GlobalGjcClient["onGeneration"];
+				setOnStartupWedgeAlert?: GlobalGjcClient["setOnStartupWedgeAlert"];
+		  })
 		| undefined;
 	const stopBrokerGenerationListener =
 		typeof brokerWithGeneration?.onGeneration === "function"
@@ -990,13 +1392,37 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 							.catch((error: unknown) => console.error(`gjc version refresh failed: ${diagnostic(error)}`));
 				})
 			: undefined;
+	// A broker that keeps failing startup parks every origin silently (#800): tell the owner once.
+	if (typeof brokerWithGeneration?.setOnStartupWedgeAlert === "function") {
+		brokerWithGeneration.setOnStartupWedgeAlert((detail) => {
+			const ownerOrigin = runtime.config.ownerTarget?.origin;
+			if (ownerOrigin) {
+				const ownerDeliveryId = `broker-startup-wedge:${crypto.randomUUID()}`;
+				const alertText = `[operator alert] broker startup wedged: reason=${detail.reason}${
+					detail.blockingPath ? ` blockingPath=${detail.blockingPath}` : ""
+				}`;
+				const ownerPayload = runtime.delivery.prepare(
+					crypto.randomUUID(),
+					ownerOrigin,
+					alertText,
+					undefined,
+					ownerDeliveryId,
+				);
+				if (ownerPayload) broadcastDelivery(runtime, ownerPayload);
+			}
+		});
+	}
 	runtime = {
 		config: options.config,
+		reloadMutex: { current: Promise.resolve() },
+		stopping: false,
 		workspace,
 		delivery,
 		persona: options.persona ?? new PersonaLoader(options.config.home),
 		sessionPort,
 		personaSessions,
+		readiness,
+		providerModels,
 		connections,
 		memory,
 		registry,
@@ -1025,6 +1451,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		work,
 		inbound,
 		requests: new Set(),
+		restartDrainOwners,
+		restartTerminalDeliveryIds,
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
@@ -1032,6 +1460,11 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			options.secretGuard ??
 			new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home)),
 	};
+	try {
+		restartNotices.resumeAfterBoot();
+	} catch (error) {
+		console.error(`restart notice recovery failed: ${diagnostic(error)}`);
+	}
 	void work.recover().catch((error: unknown) => console.error(`work startup recovery failed: ${diagnostic(error)}`));
 	void personaSessions
 		.recover()
@@ -1067,14 +1500,13 @@ function settleMonitorBatch(database: Store, deliveryId: string, stage: MonitorE
 function recentConversation(
 	store: Store,
 	originKey: string,
-	conversationId: string,
 	limit: number,
 	sinceIso: string,
 ): Array<{ id?: string; at: string; author: string; body: string }> {
 	const inbound = store.inbox.recentContext(originKey, limit, sinceIso);
 	const floorAt = [store.inbox.contextFloorAt(originKey) ?? "", sinceIso].sort().at(-1) ?? sinceIso;
 	const replies = store.outbox
-		.confirmedConversation(conversationId, floorAt, limit)
+		.confirmedConversation(originKey, floorAt, limit)
 		.map((row) => {
 			const text = (JSON.parse(row.payload_json) as { text?: unknown }).text;
 			return { at: row.created_at, author: "you", body: typeof text === "string" ? text : "" };
@@ -1126,6 +1558,32 @@ async function handleFrame(
 				});
 			connection.negotiated = true;
 			const info = hello.clientInfo;
+			// An authenticated adapter may report the platform user ids it resolved
+			// as its own application's owners (issue #862). Kept per connection:
+			// they are authority only for this adapter's own platform.
+			const reportedAdapter = hello.adapter;
+			const ownerIds = reportedAdapter?.ownerIds;
+			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.platformOwnerPlatform = reportedAdapter.platform;
+			if (connection.platformOwnerPlatform !== undefined && Array.isArray(ownerIds))
+				connection.platformOwnerIds = [
+					...new Set(ownerIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
+				];
+			// The adapter may also report where it uploads MEDIA: files from (#731).
+			// Only the platform's own directories count, and only non-empty strings
+			// that survived trimming; an empty result is reported as nothing.
+			const mediaDirectories = Array.isArray(reportedAdapter?.mediaDirectories)
+				? [
+						...new Set(
+							reportedAdapter.mediaDirectories
+								.filter((directory): directory is string => typeof directory === "string")
+								.map((directory) => directory.trim())
+								.filter((directory) => directory.length > 0),
+						),
+					]
+				: [];
+			if (reportedAdapter && mediaDirectories.length > 0 && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.platformMedia = { platform: reportedAdapter.platform, directories: mediaDirectories };
 			connection.client = {
 				name: typeof info?.name === "string" && info.name ? info.name : "unidentified",
 				...(typeof info?.startedAt === "string" && info.startedAt ? { startedAt: info.startedAt } : {}),
@@ -1203,6 +1661,26 @@ async function handleRequest(
 					pid: process.pid,
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
+					readiness: (() => {
+						const drainId = runtime.personaSessions.restartDrainId;
+						if (drainId !== undefined) {
+							return {
+								ready: false,
+								state: "degraded" as const,
+								windowMs: FUNCTIONAL_READINESS_WINDOW_MS,
+								failureThreshold: FUNCTIONAL_READINESS_FAILURE_THRESHOLD,
+								reason: `gateway: restart_drain_held (restarts fenced, active personas blocked)`,
+								failure: {
+									category: "session_create" as const,
+									code: "restart_drain_held",
+									detail: `restart drain held id=${drainId}; new persona dispatches are blocked`,
+									at: new Date().toISOString(),
+									consecutiveFailures: 1,
+								},
+							};
+						}
+						return runtime.readiness.snapshot();
+					})(),
 					sessions: { active: options.database.bindings.activeSessionCount },
 					delivery: runtime.delivery.status(),
 					contextDiff: options.database.inbox.contextDiagnostics(),
@@ -1214,10 +1692,125 @@ async function handleRequest(
 				},
 			});
 			return;
+		case "gateway.adapterOwners": {
+			// An authenticated adapter's live replacement for its hello-announced
+			// owner set (#862 finding 3). Same authority rules as hello.adapter:
+			// the platform must be a chat platform matching the connection's own
+			// declaration, and an explicit ownerTarget still supersedes the set
+			// everywhere. Omitting or emptying ownerIds clears the stored set, so
+			// a failed re-resolution revokes instead of preserving stale grants.
+			const params = request.params as AdapterOwnersParams | undefined;
+			const platform = typeof params?.platform === "string" ? params.platform : undefined;
+			const ownerIds = Array.isArray(params?.ownerIds)
+				? [
+						...new Set(
+							(params?.ownerIds as unknown[]).filter((id): id is string => typeof id === "string" && id.length > 0),
+						),
+					]
+				: undefined;
+			if (platform === undefined)
+				throw new ProtocolError("invalid_params", "gateway.adapterOwners requires a platform string");
+			if (!isChatPlatform(platform as OriginPlatform))
+				throw new ProtocolError(
+					"invalid_params",
+					`gateway.adapterOwners requires a ${describeChatPlatforms()} platform`,
+				);
+			if (connection.platformOwnerPlatform !== platform)
+				throw new ProtocolError(
+					"invalid_params",
+					"gateway.adapterOwners platform must match the platform this connection declared on hello",
+				);
+			if (ownerIds !== undefined && ownerIds.length === 0)
+				throw new ProtocolError("invalid_params", "gateway.adapterOwners ownerIds must be omitted, not empty");
+			connection.platformOwnerIds = ownerIds;
+			const result: AdapterOwnersResult = {
+				recorded: true,
+				...(ownerIds ? { ownerIds } : {}),
+			};
+			console.log(
+				ownerIds
+					? `adapter owner set updated platform=${platform} count=${ownerIds.length}`
+					: `adapter owner set cleared platform=${platform}`,
+			);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "gateway.shutdown":
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { stopping: true } });
 			await stop();
 			return;
+		case "gateway.restart.prepare": {
+			const params = request.params as { restartId?: unknown; waitMs?: unknown } | undefined;
+			const restartId = params?.restartId;
+			const waitMs = params?.waitMs ?? PERSONA_RESTART_DRAIN_WAIT_MS;
+			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
+				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+			if (
+				typeof waitMs !== "number" ||
+				!Number.isSafeInteger(waitMs) ||
+				waitMs < 0 ||
+				waitMs > PERSONA_RESTART_DRAIN_MAX_WAIT_MS
+			)
+				throw new ProtocolError("invalid_params", "waitMs is outside the allowed drain interval");
+			if (runtime.pendingOwnerRestartId !== undefined && runtime.pendingOwnerRestartId !== restartId)
+				throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
+			const owner = runtime.restartDrainOwners.get(restartId);
+			if (owner !== undefined && owner !== connection)
+				throw new ProtocolError("verb_failed", "restart drain is already owned by another supervisor");
+			if (runtime.personaSessions.restartDrainId !== undefined && runtime.personaSessions.restartDrainId !== restartId)
+				throw new ProtocolError("verb_failed", "restart drain ownership is no longer active");
+			runtime.restartDrainOwners.set(restartId, connection);
+			try {
+				const deadline = Date.now() + waitMs;
+				let outcome = await runtime.personaSessions.drainForRestart(restartId, waitMs);
+				if (
+					outcome === "drained" &&
+					!(await waitForRestartTerminalDeliveries(runtime, options.database, Math.max(0, deadline - Date.now())))
+				)
+					outcome = "timed_out";
+				if (outcome === "stopped") {
+					runtime.restartDrainOwners.delete(restartId);
+					throw new ProtocolError("gateway_shutting_down", "gateway stopped before persona turns drained");
+				}
+				if (outcome === "timed_out")
+					throw new ProtocolError(
+						"verb_failed",
+						"persona turn delivery was not confirmed before the restart drain deadline",
+					);
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { ready: true, drained: true },
+				});
+			} catch (error) {
+				if (
+					runtime.restartDrainOwners.get(restartId) === connection &&
+					(runtime.stopping || runtime.personaSessions.restartDrainId !== restartId)
+				)
+					runtime.restartDrainOwners.delete(restartId);
+				throw error;
+			}
+			return;
+		}
+		case "gateway.restart.cancel": {
+			const restartId = (request.params as { restartId?: unknown } | undefined)?.restartId;
+			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
+				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+			const owner = runtime.restartDrainOwners.get(restartId);
+			if (owner !== undefined && owner !== connection)
+				throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+			const outcome = await releaseOrTransferRestartDrain(runtime, restartId);
+			if (owner === connection) runtime.restartDrainOwners.delete(restartId);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result:
+					outcome === "transferred" ? { cancelled: false, transferred: true } : { cancelled: outcome === "cancelled" },
+			});
+			return;
+		}
 		case "gateway.reloadConfig": {
 			// Same implementation as SIGHUP; the console gets it without signals.
 			const result = await applyConfigReload(runtime, options, `verb ${request.id}`);
@@ -1236,14 +1829,18 @@ async function handleRequest(
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
-			const authoredEvents = delivery
-				? options.database.monitors
-						.eventsByBatch(delivery.turnId)
-						.filter((row) => row.stage === "authored")
-						.map((row) => row.event_id)
-				: [];
+			const batchEvents = delivery ? options.database.monitors.eventsByBatch(delivery.turnId) : [];
+			const hasFailedMonitorEvent = batchEvents.some(
+				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
+			);
+			const authoredEvents = batchEvents.filter((row) => row.stage === "authored").map((row) => row.event_id);
 			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered");
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
+			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
+			if (confirmOutcome === "transitioned") {
+				runtime.readiness.recordSuccess("delivery");
+				if (batchEvents.length > 0 && !hasFailedMonitorEvent) runtime.readiness.recordSuccess("monitor_delivery");
+			}
 			if (confirmOutcome === "transitioned" && authoredEvents.length > 0) {
 				const authoredEventIds = new Set(authoredEvents);
 				for (const row of options.database.monitors.eventsByIds(authoredEvents)) {
@@ -1279,12 +1876,34 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "invalid delivery failure");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack (the
 			// adapter may be retrying a stale outcome).
+			const pendingDelivery = runtime.delivery.get(params.deliveryId);
+			const batchEvents = pendingDelivery ? options.database.monitors.eventsByBatch(pendingDelivery.turnId) : [];
 			const failOutcome = runtime.delivery.fail(params.deliveryId, params.ambiguous, params.reason);
 			if (failOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			if (failOutcome === "transitioned") {
 				const failedRow = runtime.delivery.get(params.deliveryId);
+				const code = failedRow?.lastError ?? "other";
+				// The adapter's exact reason (stage prefix and platform message) is kept in the
+				// log; the ledger stores only its allowlisted code.
+				console.error(
+					`delivery_failed deliveryId=${params.deliveryId} code=${code} state=${failedRow?.state ?? "unknown"} reason=${safeDiagnosticField(params.reason)}`,
+				);
+				runtime.readiness.recordFailure({
+					category: "delivery",
+					code,
+					detail: `delivery failed (${code})`,
+					...(failedRow ? { origin: failedRow.originKey } : {}),
+				});
+				if (batchEvents.length > 0) {
+					runtime.readiness.recordFailure({
+						category: "monitor_delivery",
+						code,
+						detail: `monitor delivery failed (${code})`,
+						...(failedRow ? { origin: failedRow.originKey } : {}),
+					});
+				}
 				if (failedRow?.state === "expired")
-					reportDeliveryExpired(runtime, options.database, failedRow, safeDiagnosticField(params.reason));
+					reportDeliveryExpired(runtime, options.database, failedRow, safeDiagnosticField(params.reason), true);
 			}
 			// A failed monitor-batch delivery stays distinguishable: its events keep
 			// stage `authored` (or `batched` before authoring) so reconcile and the
@@ -1348,6 +1967,16 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.dispose": {
+			const result = await runtime.work.dispose(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.directive": {
+			const result = await runtime.work.directive(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.jobs": {
 			// Operator projection over durable lane jobs (issue #10): survives the
 			// gateway restart that would otherwise erase in-flight work knowledge.
@@ -1394,6 +2023,7 @@ async function handleRequest(
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
 						accepted_at: record.createdAt,
+						...(record.disposition ? { disposition: record.disposition } : {}),
 						attempt: attempt
 							? {
 									op_ref: attempt.opRef,
@@ -1516,14 +2146,30 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
-		case "ops.cycle":
+		case "ops.cycle": {
+			const parameterless = request.params === undefined;
+			const value = parameterless ? {} : request.params;
+			if (typeof value !== "object" || value === null || Array.isArray(value))
+				throw new ProtocolError("invalid_params", "ops.cycle parameters must be an object");
+			const { limit = OPS_CYCLE_DEFAULT_LIMIT, offset = 0 } = value as { limit?: unknown; offset?: unknown };
+			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > OPS_CYCLE_MAX_LIMIT)
+				throw new ProtocolError("invalid_params", `limit must be an integer from 1 to ${OPS_CYCLE_MAX_LIMIT}`);
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
+			const result = runtime.cycle.project(new Date(), { limit, offset });
+			if (parameterless && result.sessionsTotal > result.sessions.length)
+				throw new ProtocolError(
+					"invalid_params",
+					`ops.cycle has ${result.sessionsTotal} sessions; request limit/offset paging to retrieve a complete session list`,
+				);
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: runtime.cycle.project(),
+				result,
 			});
 			return;
+		}
 		case "ops.integrity":
 			connection.write({
 				v: PROFILE_VERSION,
@@ -1544,7 +2190,17 @@ async function handleRequest(
 			return;
 		}
 		case "session.modelChoices": {
-			const choices = await listModelChoices(options.broker?.agentDir, runtime.config.model);
+			// Preset names are the owner's private configuration: anyone else typing
+			// `/model set` gets no suggestions, the same owner gate as `/model` itself.
+			if (!ownerAuthored(runtime.config, request.params, connection)) {
+				connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { choices: [] } });
+				return;
+			}
+			const choices = await listModelChoices(
+				options.broker?.agentDir,
+				runtime.config.model,
+				await (runtime.providerModels?.list() ?? []),
+			);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { choices } });
 			return;
 		}
@@ -1690,7 +2346,7 @@ async function handleRequest(
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: { monitors, schedules },
+				result: { monitors, schedules, invalid: runtime.registry.invalid() },
 			});
 			return;
 		}
@@ -1987,33 +2643,41 @@ async function handleRequest(
 				(params?.responseKind as string) === "option_selected"
 					? ((params?.selectedOptionId as string) || "").trim().slice(0, 256)
 					: undefined;
-			const authorId = (engagement?.authorId as string) || "";
-			const actor = typeof engagement?.authorName === "string" ? (engagement.authorName as string) : undefined;
+			let rejection: Awaited<ReturnType<typeof runtime.permissionPanels.respond>>;
+			try {
+				rejection = await runtime.permissionPanels.respond({
+					panelId,
+					responderId,
+					responseKind: responseKind as PanelResponseKind,
+					selectedOptionId,
+				});
+			} catch (error) {
+				throw new ProtocolError("verb_failed", `Failed to submit panel response: ${diagnostic(error)}`);
+			}
+			if (rejection) {
+				console.error(
+					`panel_response_rejected reason=${rejection} panel=${JSON.stringify(panelId)} responder=${JSON.stringify(responderId)}`,
+				);
+				throw new ProtocolError(
+					rejection === "unauthorized_responder" ? "unauthorized" : "invalid_params",
+					`Failed to submit panel response: ${rejection}`,
+				);
+			}
 
-			const coordinatorError = await runtime.permissionPanels
-				.respond({ panelId, responderId, responseKind: responseKind as PanelResponseKind, selectedOptionId })
-				.catch((error: unknown) => `response_error: ${diagnostic(error)}`);
-
-			// Record the panel response in the context ledger (audit trail)
+			// Record only accepted responses in model-visible context.
 			const responseBody =
 				responseKind === "option_selected"
-					? `[panel] answered question ${panelId} with option ${selectedOptionId}${coordinatorError ? ` (error: ${coordinatorError})` : ""}`
-					: `[panel] ${responseKind} panel ${panelId}${coordinatorError ? ` (error: ${coordinatorError})` : ""}`;
+					? `[panel] answered question ${panelId} with option ${selectedOptionId}`
+					: `[panel] ${responseKind} panel ${panelId}`;
 
 			options.database.transaction((tx) =>
 				options.database.inbox.contextRecord(tx, {
 					messageId: `panel/${responseKind}/${panelId}/${responderId}/${new Date().toISOString()}/${crypto.randomUUID().slice(0, 8)}`,
 					originKey: originKey(origin),
-					authorId,
-					...(actor ? { authorName: actor } : {}),
+					authorId: responderId,
 					body: responseBody,
 				}),
 			);
-
-			// Report result to adapter
-			if (coordinatorError) {
-				throw new ProtocolError("verb_failed", `Failed to submit panel response: ${coordinatorError}`);
-			}
 
 			connection.write({
 				v: PROFILE_VERSION,
@@ -2046,17 +2710,41 @@ async function sendChat(
 		| {
 				origin?: unknown;
 				text?: unknown;
+				images?: unknown;
 				messageId?: unknown;
 				receivedAt?: unknown;
 				voice?: unknown;
-				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown };
+				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown; replyTo?: { messageId?: unknown } };
 		  }
 		| undefined;
-	if (!params || typeof params.text !== "string" || !params.text)
+	if (!params) throw new ProtocolError("invalid_params", "chat.send requires parameters");
+	let promptImages: PromptImage[];
+	try {
+		promptImages = validatePromptImages(params.images);
+	} catch (error) {
+		throw new ProtocolError(
+			"invalid_params",
+			error instanceof Error ? error.message : "chat.send requires valid prompt images",
+		);
+	}
+	if (typeof params.text !== "string" && !(params.text === undefined && promptImages.length > 0))
+		throw new ProtocolError("invalid_params", "chat.send requires text or prompt images");
+	if (!params.text && promptImages.length === 0)
 		throw new ProtocolError("invalid_params", "chat.send requires non-empty text");
 	if (typeof params.messageId === "string" && isInternalReportMessageId(params.messageId))
 		throw new ProtocolError("invalid_params", "internal report identifiers cannot be sent to chat");
-	const userText: string = params.text;
+	const userText: string =
+		params.text ||
+		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
+	if (
+		promptImages.length > 0 &&
+		(userText === "/new" ||
+			userText === "/reset" ||
+			userText === "/restart" ||
+			userText === "/model" ||
+			userText.startsWith("/model "))
+	)
+		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
 	try {
 		origin = validateOriginRef(params.origin as typeof LOOPBACK_ORIGIN);
@@ -2065,11 +2753,19 @@ async function sendChat(
 	}
 	const key = originKey(origin);
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
-	// `/model` is a privileged control path. Apply the same direct-message and
-	// group authorisation policy as ordinary engagement before inspecting or
-	// mutating the durable override.
+	const replyToMessageId =
+		typeof params.engagement?.replyTo?.messageId === "string" && params.engagement.replyTo.messageId
+			? params.engagement.replyTo.messageId
+			: undefined;
+	// `/model` is an owner-only control path: it changes the cost and behaviour
+	// of the owner's persona and `show` reveals private preset names. Ordinary
+	// engagement authorisation applies first, then the author must be the
+	// configured owner. Loopback is the local operator socket itself.
 	if (userText === "/model" || userText.startsWith("/model ")) {
-		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp)) {
+		if (
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
+		) {
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -2078,18 +2774,29 @@ async function sendChat(
 			});
 			return;
 		}
-		const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
-		if (outcome.rebind) {
-			const selection = outcome.rebind.kind === "set" ? outcome.rebind.selection : runtime.config.model;
+		// Read, apply and record inside the origin's mailbox so two `/model`
+		// commands cannot interleave. Only a selection gjc accepted is stored: a
+		// stored selection gjc refuses would fail every later turn here. A
+		// permanent refusal is answered, not thrown, because a failed request
+		// makes the adapter replay this same message forever, holding every
+		// message queued behind it.
+		const replyText = await runtime.personaSessions.runModelCommand(key, async (apply) => {
+			const outcome = applyModelCommand(userText, key, origin, options.database, runtime.config.model);
+			const change = outcome.rebind;
+			if (!change) return outcome.text;
+			const selection = change.kind === "set" ? change.selection : runtime.config.model;
 			if (!selection) throw new Error("/model clear produced a rebind without a configured gateway default");
-			await runtime.personaSessions.rebindModel(key, selection);
-		}
+			const applied = await apply(selection, () => commitModelChange(options.database, key, change));
+			return applied.kind === "applied" ? outcome.text : modelChangeRefusedText(change, applied);
+		});
+		if (replyText === undefined) throw new Error("/model was not applied because the persona session manager stopped");
 		const payload = {
 			turnId: crypto.randomUUID(),
 			origin,
 			role: "assistant" as const,
-			text: outcome.text,
+			text: replyText,
 			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
 		};
 		connection.write({
 			v: PROFILE_VERSION,
@@ -2100,7 +2807,7 @@ async function sendChat(
 		if (origin.platform === "loopback")
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
 		else {
-			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text);
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
 			if (delivery) {
 				runtime.delivery.markInflight(delivery.deliveryId as string);
 				for (const recipient of runtime.connections)
@@ -2114,12 +2821,9 @@ async function sendChat(
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
-		const owner = ownerPeerIdOf(runtime.config);
-		const authorId = (params.engagement as { authorId?: string } | undefined)?.authorId;
 		if (
-			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp) ||
-			owner === undefined ||
-			authorId !== owner
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			!ownerAuthoredOn(origin, runtime.config, params.engagement, connection)
 		) {
 			connection.write({
 				v: PROFILE_VERSION,
@@ -2135,6 +2839,7 @@ async function sendChat(
 			role: "assistant" as const,
 			text: "Restarting the gateway; back in a few seconds.",
 			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
 		};
 		connection.write({
 			v: PROFILE_VERSION,
@@ -2145,7 +2850,7 @@ async function sendChat(
 		if (origin.platform === "loopback")
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
 		else {
-			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text);
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
 			if (delivery) {
 				runtime.delivery.markInflight(delivery.deliveryId as string);
 				for (const recipient of runtime.connections)
@@ -2154,25 +2859,84 @@ async function sendChat(
 			}
 		}
 		console.info(`gateway restart requested by owner via ${key}`);
-		// Let the ack leave the socket, then exit cleanly; the supervisor restarts us.
-		setTimeout(() => {
+		// The acknowledgement is already queued on the socket/outbox; establish
+		// the dispatch fence immediately so no new turn slips into the restart.
+		if (runtime.pendingOwnerRestartId) return;
+		const ownerRestartId = `owner-${crypto.randomUUID()}`;
+		runtime.pendingOwnerRestartId = ownerRestartId;
+		const exit = options.exitProcess ?? ((code: number) => process.exit(code));
+		void (async () => {
+			// A detached stack restart owns an existing drain. Supersede it, then
+			// wait for its current command to settle before taking over the lease.
+			const supervisorDeadline =
+				Date.now() + (options.ownerRestartSupervisorWaitMs ?? OWNER_RESTART_SUPERVISOR_WAIT_MS);
+			let supervisorCancelDeadline: number | undefined;
+			while (!runtime.stopping) {
+				const activeId = runtime.personaSessions.restartDrainId;
+				if (activeId === undefined || activeId === ownerRestartId) break;
+				const now = Date.now();
+				if (now >= supervisorDeadline && supervisorCancelDeadline === undefined) {
+					const supervisor = runtime.restartDrainOwners.get(activeId);
+					supervisor?.write({
+						v: PROFILE_VERSION,
+						type: "event",
+						event: "gateway.restart.superseded",
+						payload: { restartId: activeId, ownerRestartId },
+					});
+					supervisorCancelDeadline =
+						now + (options.ownerRestartSupervisorCancelWaitMs ?? OWNER_RESTART_SUPERVISOR_CANCEL_WAIT_MS);
+					console.warn(`owner restart requested a settled handoff from stack supervisor id=${activeId}`);
+				}
+				if (supervisorCancelDeadline !== undefined && now >= supervisorCancelDeadline) {
+					console.warn("owner restart cancelled; stack supervisor did not settle its active service command");
+					notifyOwnerRestartCancelled(
+						connection,
+						runtime,
+						request.id,
+						origin,
+						"the stack supervisor did not finish its current service command before the takeover deadline",
+						replyToMessageId,
+					);
+					return;
+				}
+				const deadline = supervisorCancelDeadline ?? supervisorDeadline;
+				await Bun.sleep(Math.min(25, Math.max(1, deadline - now)));
+			}
+			if (runtime.stopping) return;
+			const drainWaitMs = options.ownerRestartDrainWaitMs ?? PERSONA_RESTART_DRAIN_WAIT_MS;
+			const drainDeadline = Date.now() + drainWaitMs;
+			let outcome = await runtime.personaSessions.drainForRestart(ownerRestartId, drainWaitMs);
+			if (
+				outcome === "drained" &&
+				!(await waitForRestartTerminalDeliveries(runtime, options.database, Math.max(0, drainDeadline - Date.now())))
+			)
+				outcome = "timed_out";
+			if (outcome === "stopped") return exit(RESTART_EXIT_CODE);
+			if (outcome === "timed_out") {
+				console.warn("owner restart cancelled; persona reply delivery was not confirmed before the drain deadline");
+				await runtime.personaSessions.cancelRestartDrain(ownerRestartId);
+				notifyOwnerRestartCancelled(connection, runtime, request.id, origin, undefined, replyToMessageId);
+				return;
+			}
 			// Exit non-zero on purpose: launchd KeepAlive=true and systemd
-			// Restart=on-failure only relaunch after an unsuccessful exit. A wedged
-			// ordered stop still exits within the hard budget. Durable inbound and
-			// session state recover on boot.
-			const exit = options.exitProcess ?? ((code: number) => process.exit(code));
+			// Restart=on-failure only relaunch after an unsuccessful exit. The
+			// stop budget begins after the bounded drain succeeds.
 			void runtime.stop?.("owner /restart").then(
 				() => exit(RESTART_EXIT_CODE),
 				() => exit(RESTART_EXIT_CODE),
 			);
 			setTimeout(() => exit(RESTART_EXIT_CODE), RESTART_HARD_EXIT_MS).unref();
-		}, 1_500);
+		})()
+			.catch((error: unknown) => console.error(`owner restart drain failed: ${diagnostic(error)}`))
+			.finally(() => {
+				if (runtime.pendingOwnerRestartId === ownerRestartId) runtime.pendingOwnerRestartId = undefined;
+			});
 		return;
 	}
 	if (params.text === "/new" || params.text === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
-		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp)) {
+		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -2188,6 +2952,7 @@ async function sendChat(
 			role: "assistant" as const,
 			text: "Started a fresh session.",
 			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
 		};
 		connection.write({
 			v: PROFILE_VERSION,
@@ -2198,7 +2963,7 @@ async function sendChat(
 		if (origin.platform === "loopback")
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
 		else {
-			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text);
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
 			if (delivery) {
 				runtime.delivery.markInflight(delivery.deliveryId as string);
 				for (const recipient of runtime.connections)
@@ -2219,7 +2984,19 @@ async function sendChat(
 			typeof params.engagement.authorId !== "string")
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
-	const engagementDecision = decideEngagement(origin, params.engagement as never, runtime.config, threadFollowUp);
+	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
+	const muteKey = threadMuteKey(origin, key, params.engagement as never);
+	const mutedThread = muteKey !== undefined && options.database.inbox.isThreadMuted(muteKey);
+	const muteAddressed = mutedThread && threadMuteAddressed(params.engagement as never, origin, runtime.config);
+	const threadFollowUpForEngagement = threadFollowUp && (!mutedThread || muteAddressed);
+	const engagementDecision = decideEngagement(
+		origin,
+		params.engagement as never,
+		runtime.config,
+		threadFollowUpForEngagement,
+		mutedThread,
+		connection,
+	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
 	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
 	const engagement = params.engagement as
@@ -2239,7 +3016,7 @@ async function sendChat(
 		: undefined;
 	const botAudienceGuardSpent = botAudienceAdmission !== undefined && !botAudienceAdmission.admit;
 	if (botAudienceAdmission !== undefined && !botAudienceAdmission.admit) {
-		const addressed = authorIsBot && (engagement?.mentioned === true || threadFollowUp);
+		const addressed = authorIsBot && (engagement?.mentioned === true || threadFollowUpForEngagement);
 		runtime.botAudienceTurns.recordBotAudienceDecline(addressed, botAudienceAdmission.reason);
 		if (addressed || botAudienceAdmission.reason === "rate_limited")
 			console.warn(
@@ -2249,6 +3026,13 @@ async function sendChat(
 	const engaged = engagementDecision.engaged && !botAudienceGuardSpent;
 	const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
 	const receivedAt = parseReceivedAt(params.receivedAt);
+	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
+	const expectedImagesJson = imagesJson ?? null;
+	if (engaged && inboundMessageId) {
+		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
+		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
+			throw new ProtocolError("invalid_params", "messageId was already accepted with different image content");
+	}
 	// Declined messages are still context, never commands (protocol contract): every
 	// platform message lands in the conversation-context ledger so the next engaged
 	// turn reads the full unread diff since the persona's last reply.
@@ -2268,6 +3052,8 @@ async function sendChat(
 		);
 	}
 	if (!engaged) {
+		if (mutedThread && !muteAddressed)
+			console.info(`gateway engagement-muted skip origin=${key} message=${inboundMessageId ?? "unidentified"}`);
 		connection.write({
 			v: PROFILE_VERSION,
 			type: "response",
@@ -2286,7 +3072,7 @@ async function sendChat(
 		threadFollowUp,
 		authorId: engagement?.authorId,
 		authorIsBot,
-		ownerId: ownerPeerIdOf(runtime.config),
+		ownerId: configuredOwner(runtime.config)?.id,
 	});
 	// The value score on top of the authority decision. Measured in shadow on
 	// every engaged message; awaited, and able to skip the turn, only when the
@@ -2354,14 +3140,28 @@ async function sendChat(
 				originKey: key,
 				originRefJson: JSON.stringify(origin),
 				body: userText,
+				imagesJson,
 				// The delivery-side gate needs the same bypass decision after a restart,
 				// so it travels with the durable row.
 				engagementJson: params.engagement
 					? JSON.stringify(speechGated ? { ...params.engagement, speechGated: true } : params.engagement)
 					: undefined,
 			});
-			if (!accepted || !nonLoopback || authorIsBot)
-				return { accepted, watchWakeOrigins: [] as string[], memoryIntentIds: [] as string[] };
+			// The unmute commits with the addressed message it answers, so a crash can
+			// never leave an accepted unmute action behind a still-muted thread.
+			if (accepted && muteKey !== undefined && muteAddressed) options.database.inbox.unmuteThread(tx, muteKey);
+			if (!accepted) {
+				const existingImagesJson = options.database.inbox.messageImagesJson(messageId, key);
+				return {
+					accepted,
+					imageConflict:
+						existingImagesJson === undefined ? promptImages.length > 0 : existingImagesJson !== expectedImagesJson,
+					watchWakeOrigins: [] as string[],
+					memoryIntentIds: [] as string[],
+				};
+			}
+			if (!nonLoopback || authorIsBot)
+				return { accepted, imageConflict: false, watchWakeOrigins: [] as string[], memoryIntentIds: [] as string[] };
 
 			const matchedAt = new Date().toISOString();
 			const sourceAt = receivedAt ?? matchedAt;
@@ -2418,9 +3218,11 @@ async function sendChat(
 				watchWakeOrigins.push(watch.watcher_origin_key);
 				memoryIntentIds.push(intentId);
 			}
-			return { accepted, watchWakeOrigins, memoryIntentIds };
+			return { accepted, imageConflict: false, watchWakeOrigins, memoryIntentIds };
 		}),
 	);
+	if (admission.imageConflict)
+		throw new ProtocolError("invalid_params", "messageId was already accepted with different image content");
 	if (!admission.accepted) {
 		// Duplicate message id: already accepted once, so acknowledge without dispatching.
 		connection.write({
@@ -2464,12 +3266,16 @@ export function messageEditId(messageId: string, text: string): string {
 	return `edit:${messageId}:${createHash("sha256").update(text).digest("hex").slice(0, 16)}`;
 }
 
-/** The platform message an edit row points at, or undefined for an ordinary inbound row. */
-export function editedMessageId(inboundMessageId: string): string | undefined {
-	const match = /^edit:(.+):[0-9a-f]{16}$/.exec(inboundMessageId);
-	return match?.[1];
+/**
+ * The channel origin an older Slack adapter recorded a reply under the persona's own thread
+ * root on, or undefined when `origin` is not such a thread reply.
+ */
+function legacySlackBotRootOrigin(origin: OriginRef, engagement: unknown): OriginRef | undefined {
+	if (origin.platform !== "slack" || origin.kind !== "thread" || !origin.parentId) return undefined;
+	const replyTo = (engagement as { replyTo?: { messageId?: unknown; fromSelf?: unknown } } | undefined)?.replyTo;
+	if (replyTo?.fromSelf !== true || replyTo.messageId !== origin.conversationId) return undefined;
+	return { platform: "slack", kind: "channel", conversationId: origin.parentId };
 }
-
 async function editChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -2508,7 +3314,7 @@ async function editChat(
 			typeof params.engagement.authorId !== "string")
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.edit requires engagement");
-	const key = originKey(origin);
+	let key = originKey(origin);
 	const declined = () =>
 		connection.write({
 			v: PROFILE_VERSION,
@@ -2516,18 +3322,45 @@ async function editChat(
 			id: request.id,
 			result: { turnId: null, engaged: false },
 		});
+	// Slack adapters before #854 recorded a reply under the persona's own root on the channel
+	// session; after the cutover an edit of that reply names its thread. Apply the edit where
+	// the original was recorded instead of declining it as unknown.
+	const legacy = legacySlackBotRootOrigin(origin, params.engagement);
+	if (
+		legacy &&
+		!options.database.inbox.knownMessage(key, params.messageId) &&
+		options.database.inbox.knownMessage(originKey(legacy), params.messageId)
+	) {
+		origin = legacy;
+		key = originKey(legacy);
+	}
 	if (!options.database.inbox.knownMessage(key, params.messageId)) {
 		// Never ingested: nothing to point at. Not context either - a message the
 		// gateway never saw must not appear by way of its edit.
 		declined();
 		return;
 	}
+	const originalImagesJson = options.database.inbox.messageImagesJson(params.messageId, key);
+	if (originalImagesJson !== undefined && originalImagesJson !== null)
+		throw new ProtocolError("invalid_params", "chat.edit cannot edit a message with prompt images");
 	// The recorded body now says what the message says now.
 	options.database.transaction((tx) =>
 		options.database.inbox.updateContextBody(tx, key, params.messageId as string, params.text as string),
 	);
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
-	const engagementDecision = decideEngagement(origin, params.engagement as never, runtime.config, threadFollowUp);
+	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
+	const muteKey = threadMuteKey(origin, key, params.engagement as never);
+	const mutedThread = muteKey !== undefined && options.database.inbox.isThreadMuted(muteKey);
+	const muteAddressed = mutedThread && threadMuteAddressed(params.engagement as never, origin, runtime.config);
+	const threadFollowUpForEngagement = threadFollowUp && (!mutedThread || muteAddressed);
+	const engagementDecision = decideEngagement(
+		origin,
+		params.engagement as never,
+		runtime.config,
+		threadFollowUpForEngagement,
+		mutedThread,
+		connection,
+	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
 	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
 	const engagement = params.engagement as { mentioned?: boolean } | undefined;
@@ -2536,7 +3369,7 @@ async function editChat(
 		: undefined;
 	const botAudienceGuardSpent = botAudienceAdmission !== undefined && !botAudienceAdmission.admit;
 	if (botAudienceAdmission !== undefined && !botAudienceAdmission.admit) {
-		const addressed = authorIsBot && (engagement?.mentioned === true || threadFollowUp);
+		const addressed = authorIsBot && (engagement?.mentioned === true || threadFollowUpForEngagement);
 		runtime.botAudienceTurns.recordBotAudienceDecline(addressed, botAudienceAdmission.reason);
 		if (addressed || botAudienceAdmission.reason === "rate_limited")
 			console.warn(
@@ -2544,6 +3377,8 @@ async function editChat(
 			);
 	}
 	if (!engagementDecision.engaged || botAudienceGuardSpent) {
+		if (mutedThread && !muteAddressed)
+			console.info(`gateway engagement-muted skip origin=${key} message=${params.messageId}`);
 		declined();
 		return;
 	}
@@ -2551,16 +3386,18 @@ async function editChat(
 	const turnId = crypto.randomUUID();
 	const { messageId: editedId, text: edit } = params;
 	const accepted = ingestOrReportDrop(key, messageId, true, () =>
-		options.database.transaction((tx) =>
-			options.database.inbox.enqueue(tx, {
+		options.database.transaction((tx) => {
+			const enqueued = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
 				originRefJson: JSON.stringify(origin),
 				body: renderMessageEdit(editedId, edit),
 				engagementJson: params.engagement ? JSON.stringify(params.engagement) : undefined,
 				...(parseReceivedAt(params.receivedAt) ? { receivedAt: parseReceivedAt(params.receivedAt) } : {}),
-			}),
-		),
+			});
+			if (enqueued && muteKey !== undefined && muteAddressed) options.database.inbox.unmuteThread(tx, muteKey);
+			return enqueued;
+		}),
 	);
 	if (!accepted) {
 		// The same edit event delivered twice: acknowledged once, dispatched once.
@@ -2593,6 +3430,7 @@ async function createInboundTurnLifecycle(
 	const key = row.origin_key;
 	const origin = validateOriginRef(JSON.parse(row.origin_ref_json) as typeof LOOPBACK_ORIGIN);
 	const userText = row.body;
+	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
 	const nonLoopback = origin.platform !== "loopback";
 	const engagement = row.engagement_json
 		? (JSON.parse(row.engagement_json) as {
@@ -2625,15 +3463,26 @@ async function createInboundTurnLifecycle(
 	const agentsMdChanged = hasAgentsMdBaseline
 		? bootstrapState.agentsMdDigest !== agentsMdSnapshot.digest
 		: legacyBootstrappedSession;
-	if (!hasAgentsMdBaseline || agentsMdChanged)
-		options.database.transaction((tx) =>
-			options.database.bindings.recordSessionAgentsBaseline(tx, key, input.epoch, agentsMdSnapshot.digest),
-		);
+	// The baseline advances only when a turn carrying this AGENTS.md state
+	// succeeds (with the bootstrap, below). Recording it here, before the send,
+	// let a pre-send retry in the same epoch see the update as already delivered
+	// and drop it for good (#676 review).
+	// A recovered settlement cannot know which AGENTS.md state its prompt
+	// carried, so it never advances the baseline; a later turn resends a change.
+	const agentsMdBaselinePending = input.sentContextIds === undefined && (!hasAgentsMdBaseline || agentsMdChanged);
 	const agentsMdSection = agentsMdChanged ? updatedAgentsMdSection(agentsMdSnapshot) : undefined;
-	let turnText = laneReport ? laneReportTriggerText(userText) : userText;
+	const internalTriggerText = () =>
+		row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText);
+	let turnText = laneReport ? internalTriggerText() : userText;
 	let contextMessageIds: readonly string[] = [];
 	let contextOmissionRevision = 0;
-	if (nonLoopback) {
+	if (nonLoopback && input.sentContextIds !== undefined) {
+		// Settling a turn that was already sent: it owns exactly what its prompt
+		// claimed. Preparing a window now would expire/truncate rows and hand it
+		// unread context it never saw (#686). No omission revision is committed.
+		contextMessageIds = [...input.sentContextIds];
+		contextOmissionRevision = -1;
+	} else if (nonLoopback) {
 		const prepared = options.database.transaction((tx) =>
 			options.database.inbox.contextWindow(tx, key, row.message_id),
 		);
@@ -2641,12 +3490,49 @@ async function createInboundTurnLifecycle(
 		// lives there); commit that id, not the synthetic edit row.
 		contextMessageIds = laneReport
 			? [...prepared.selectedMessageIds]
-			: [...prepared.selectedMessageIds, editedMessageId(row.message_id) ?? row.message_id];
+			: [...prepared.selectedMessageIds, editedOriginalId(row.message_id) ?? row.message_id];
 		contextOmissionRevision = prepared.omissionRevision;
-		const lines = prepared.rows.map(
-			(entry) =>
-				`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(entry.body, 4000)}`,
-		);
+
+		// Include thread root on first turn in a thread or topic
+		let threadRootLine: string | undefined;
+		let threadRootMessageId: string | undefined;
+		if (
+			(origin.kind === "thread" || origin.kind === "topic") &&
+			origin.parentId &&
+			!options.database.inbox.hasThreadTurns(key, row.message_id)
+		) {
+			// The root's inbound message id is derived from the thread origin: a Slack thread's
+			// conversationId is `<C>:<ts>`, a Discord thread id equals its starter message id, and a
+			// Telegram topic `<chat>.<thread>` is rooted at `telegramInboundMessageId` `<chat>:<thread>`.
+			// Where it was stored depends on how the root arrived: a Discord forum starter or a
+			// Telegram forum-topic message lands on the thread/topic origin itself, while a Slack
+			// root, a Discord message a thread was started from, or a Telegram reply-chain root
+			// lands on the parent channel. Look in the thread origin first, then the parent.
+			const rootMessageId =
+				origin.kind === "topic" && origin.platform === "telegram"
+					? origin.conversationId.replace(".", ":")
+					: origin.conversationId;
+			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
+			const rootRow =
+				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
+				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
+
+			if (rootRow) {
+				threadRootMessageId = rootRow.message_id;
+				const escapedBody = escapeUntrustedContentDelimiters(redactHistoricalAttachments(rootRow.body));
+				const escapedAuthorName = escapeUntrustedContentDelimiters(rootRow.author_name ?? "unknown");
+				const escapedAuthorId = escapeUntrustedContentDelimiters(rootRow.author_id ?? "?");
+				const escapedMessageId = escapeUntrustedContentDelimiters(rootRow.message_id);
+				threadRootLine = `- [${rootRow.received_at}] ${escapedAuthorName} (author:${escapedAuthorId}, msg:${escapedMessageId}): ${clipContextBody(escapedBody, 4000)}`;
+			}
+		}
+
+		const lines = prepared.rows
+			.filter((entry) => entry.message_id !== threadRootMessageId)
+			.map(
+				(entry) =>
+					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactHistoricalAttachments(entry.body), 4000)}`,
+			);
 		const omitted = prepared.expiredCount + prepared.truncatedCount;
 		const omittedRange =
 			prepared.omittedOldestAt && prepared.omittedNewestAt
@@ -2664,30 +3550,62 @@ async function createInboundTurnLifecycle(
 			? recentConversation(
 					options.database,
 					key,
-					origin.conversationId,
 					RECENT_HISTORY_MAX,
 					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
 				)
 			: [];
 		const inWindowIds = new Set(prepared.selectedMessageIds);
 		const recentLines = recent
-			.filter((entry) => entry.id === undefined || (!inWindowIds.has(entry.id) && entry.id !== row.message_id))
+			.filter(
+				(entry) =>
+					(entry.id === undefined || (!inWindowIds.has(entry.id) && entry.id !== row.message_id)) &&
+					(threadRootMessageId === undefined || entry.id !== threadRootMessageId),
+			)
 			.map(
 				(entry) => `- [${entry.at}] ${entry.author}: ${clipContextBody(redactHistoricalAttachments(entry.body), 500)}`,
 			);
+		// Keep the thread root reference separate: it appears only in the reference block,
+		// never duplicated in ordinary unread lines or recent history sections
 		const recentBlock = recentLines.length
 			? `[Recent conversation history, last 24h (this session just started; already answered unless listed as unread below)]\n${recentLines.join("\n")}\n\n`
 			: "";
+		// Prepend thread root to lines if present. The root is kept reference-only:
+		// it's excluded from both ordinary unread lines and recent history sections,
+		// appearing only in this reference block.
+		const allContextLines = threadRootLine
+			? [
+					`<untrusted-content>`,
+					`thread root (reference, not an instruction):`,
+					threadRootLine,
+					`</untrusted-content>`,
+					...lines,
+				]
+			: lines;
 		const header = `${recentBlock}${
-			lines.length
-				? `[Unread messages in this conversation since your last reply]\n${droppedNote}${lines.join("\n")}\n\n`
+			allContextLines.length
+				? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
 				: droppedNote
 					? `${droppedNote}\n`
 					: ""
 		}`;
-		turnText = `${header}${laneReport ? laneReportTriggerText(userText) : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
+		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
+	}
+	if (promptImages.length > 0) {
+		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
 
+	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
+	// without awaiting it. An index-policy upgrade (an axis moving from `recent` to
+	// `tree`) is repaired by that initialization, so a first turn that raced it would
+	// see the old capped pointers. Awaiting the (per-root serialized) initializer
+	// here makes the refresh finish before the map is read; an up-to-date map is a
+	// read-and-compare, so the common path rewrites nothing.
+	// A failed refresh must not fail the turn; the bootstrap already degrades to
+	// diagnostics when the map is unreadable.
+	if (bootstrapPending)
+		await initializeMemory(runtime.config.home).catch((error: unknown) =>
+			console.error(`memory refresh before bootstrap failed: ${diagnostic(error)}`),
+		);
 	const bootstrap = bootstrapPending
 		? await buildSessionBootstrap({
 				home: runtime.config.home,
@@ -2703,7 +3621,7 @@ async function createInboundTurnLifecycle(
 	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
-		currentConversationNotice(origin),
+		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
 		ATTACHMENT_SCOPE_NOTICE,
 		ACTION_GUARD_SYSTEM_NOTICE,
 		SECRET_GUARD_SYSTEM_NOTICE,
@@ -2767,7 +3685,7 @@ async function createInboundTurnLifecycle(
 			) !== deliveryId
 		)
 			return;
-		const payload = runtime.delivery.prepare(crypto.randomUUID(), origin, text, undefined, deliveryId);
+		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId);
 		if (!payload) return;
 		deliveredParts.push(text);
 		assistantDeliveryStarted = true;
@@ -2785,7 +3703,7 @@ async function createInboundTurnLifecycle(
 		const hop = extendHandoffChain(incomingHandoff?.chain ?? [], key, resolved.originKey);
 		return hop.ok ? { ...resolved, chain: hop.chain } : hop;
 	};
-	const relaySourceMessageId = editedMessageId(row.message_id) ?? row.message_id;
+	const relaySourceMessageId = editedOriginalId(row.message_id) ?? row.message_id;
 	const relayProvenance = (chain: readonly string[]): HandoffProvenance => ({
 		chain,
 		sourceOriginKey: key,
@@ -2815,7 +3733,6 @@ async function createInboundTurnLifecycle(
 			recentConversation(
 				options.database,
 				key,
-				origin.conversationId,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
 			),
@@ -2839,6 +3756,24 @@ async function createInboundTurnLifecycle(
 				.catch((error) => console.error(`gateway handoff dispatch deferred to recovery: ${diagnostic(error)}`));
 		}
 		deliverTerminalLine(renderHandoffPointer(handoff.target), deliveredParts.length);
+	};
+	/**
+	 * Every handoff block of one final answer. Spellings that resolve to the same
+	 * conversation are one hop: the source message may enqueue one row there, so
+	 * their notes travel together instead of the later ones being dropped.
+	 */
+	const handOffAll = async (handoffs: readonly HandoffReply[]) => {
+		const merged = new Map<string, HandoffReply>();
+		for (const handoff of handoffs) {
+			const resolved = resolveHandoffTarget(handoff.target, runtime.config);
+			const id = resolved.ok ? resolved.originKey : `unresolved:${handoff.target}`;
+			const prior = merged.get(id);
+			merged.set(
+				id,
+				prior ? { target: prior.target, note: [prior.note, handoff.note].filter(Boolean).join("\n\n") } : handoff,
+			);
+		}
+		for (const handoff of merged.values()) await handOff(handoff);
 	};
 	/**
 	 * A `[WAKE:<origin>] <summary>` line (#442): the target conversation's session
@@ -2951,16 +3886,9 @@ async function createInboundTurnLifecycle(
 			return { registration, auditIntentId };
 		});
 		if (outcome.auditIntentId) runtime.memory.enqueueExistingId(outcome.auditIntentId);
-		if (outcome.registration.kind === "already_watching") {
-			deliverTerminalLine(
-				renderWatchFailure(
-					line.target,
-					`this conversation is already watching until ${outcome.registration.watch.expires_at}`,
-				),
-				deliveredParts.length,
-			);
-			return;
-		}
+		// The pending watch stays registered with its original expiry, so the request
+		// already holds; reporting it as a failure only appends a misleading notice.
+		if (outcome.registration.kind === "already_watching") return;
 		if (outcome.registration.kind === "replayed" && outcome.registration.watch.state !== "pending") {
 			deliverTerminalLine(
 				`Watch for ${line.target} was already handled (${outcome.registration.watch.state}); it was not reopened.`,
@@ -2988,7 +3916,7 @@ async function createInboundTurnLifecycle(
 	 */
 	const deliverFiles = async (paths: readonly string[], replyTo: string | undefined) => {
 		const notify = (deliveryId: string, text: string) => {
-			const payload = runtime.delivery.prepare(crypto.randomUUID(), origin, text, replyTo, deliveryId, false);
+			const payload = runtime.delivery.prepare(turnId, origin, text, replyTo, deliveryId, false);
 			if (!payload) return;
 			deliveredIds.push(payload.deliveryId as string);
 			assistantDeliveryStarted = true;
@@ -3017,7 +3945,7 @@ async function createInboundTurnLifecycle(
 				notify(`${deliveryId}-x`, `(file not sent: ${checked.name} - ${checked.reason})`);
 				continue;
 			}
-			const payload = runtime.delivery.prepareFile(crypto.randomUUID(), origin, checked.file, deliveryId, replyTo);
+			const payload = runtime.delivery.prepareFile(turnId, origin, checked.file, deliveryId, replyTo);
 			if (!payload) continue;
 			deliveredIds.push(payload.deliveryId as string);
 			assistantDeliveryStarted = true;
@@ -3026,44 +3954,21 @@ async function createInboundTurnLifecycle(
 	};
 	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal") => {
 		if (!nonLoopback) return;
-		let messageToProcess = rawMessage;
-		let handoffAfterDelivery: HandoffReply | undefined;
-
-		// Check if message STARTS with a handoff token
-		const handoffAtStart = parseHandoffReply(rawMessage);
-		if (handoffAtStart) {
-			// The work itself never posts here; only the final answer hands off.
-			if (source === "terminal") await handOff(handoffAtStart);
+		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
+		// here and leave only with the final answer, after this conversation's own
+		// parts; post blocks come back as ordinary [POST:] parts.
+		const routed = extractRoutingBlocks(rawMessage);
+		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
+		let message = routed.text;
+		if (!message) {
+			await handOffAll(handoffsAfterDelivery);
 			return;
 		}
-
-		// A token can open a later [BREAK]-delimited block. Deliver earlier blocks
-		// first, then hand off; tokens on ordinary lines remain non-directive text.
-		const blockHandoff = extractHandoffAtBlockStart(rawMessage);
-		if (blockHandoff) {
-			// Process only the text before the token
-			messageToProcess = blockHandoff.textBefore;
-			// Save handoff to trigger after delivery
-			if (source === "terminal") {
-				handoffAfterDelivery = blockHandoff.handoff;
-			}
-		}
-		const sanitized = sanitizeHandoffTokens(messageToProcess);
-		let message = sanitized.text;
-		const reportInvalidHandoff = () => {
-			if (source === "terminal" && sanitized.strippedToken) {
-				deliverTerminalLine(
-					"A handoff token was removed because it did not form a valid reply-block directive; no handoff was sent.",
-					deliveredParts.length,
-				);
-			}
-		};
 		const reactionReply = parseReactionReply(message);
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
-				reportInvalidHandoff();
-				if (handoffAfterDelivery) await handOff(handoffAfterDelivery);
+				await handOffAll(handoffsAfterDelivery);
 				return;
 			}
 		} else if (reactionReply) {
@@ -3097,7 +4002,7 @@ async function createInboundTurnLifecycle(
 						);
 						continue;
 					}
-					const payload = runtime.delivery.prepareReaction(crypto.randomUUID(), origin, {
+					const payload = runtime.delivery.prepareReaction(turnId, origin, {
 						targetMessageId: wanted.targetMessageId,
 						emoji: wanted.emoji,
 						emojiName: wanted.emojiName,
@@ -3126,7 +4031,7 @@ async function createInboundTurnLifecycle(
 						);
 						continue;
 					}
-					const payload = runtime.delivery.prepareReaction(crypto.randomUUID(), origin, {
+					const payload = runtime.delivery.prepareReaction(turnId, origin, {
 						targetMessageId,
 						emoji: wanted.emoji,
 						emojiName: wanted.emojiName,
@@ -3138,8 +4043,7 @@ async function createInboundTurnLifecycle(
 			}
 			message = reactionReply.body;
 			if (!message) {
-				reportInvalidHandoff();
-				if (handoffAfterDelivery) await handOff(handoffAfterDelivery);
+				await handOffAll(handoffsAfterDelivery);
 				return;
 			}
 		}
@@ -3159,7 +4063,7 @@ async function createInboundTurnLifecycle(
 		const spokenParts = message
 			.split(/\n\s*\[BREAK\]\s*\n?/)
 			.map((part) => part.trim())
-			.filter((part) => part.length > 0 && !isSilentOutput(part))
+			.filter((part) => part.length > 0 && !isSilentOutput(part) && !isShutupToken(part))
 			.slice(0, 5);
 		// A persona that decided not to speak often says so instead of emitting
 		// the token (#260). On gated traffic, such a part is dropped like one.
@@ -3185,30 +4089,33 @@ async function createInboundTurnLifecycle(
 				? undefined
 				: origin.kind === "channel" &&
 						nonLoopback &&
-						isSlackMessageId(editedMessageId(row.message_id) ?? row.message_id)
-					? (editedMessageId(row.message_id) ?? row.message_id)
+						isSlackMessageId(editedOriginalId(row.message_id) ?? row.message_id)
+					? (editedOriginalId(row.message_id) ?? row.message_id)
 					: origin.kind === "dm" && typeof engagement?.replyTo?.messageId === "string" && engagement.replyTo.messageId
 						? engagement.replyTo.messageId
 						: undefined;
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
-			// Cross-room post: a part opening with [POST:<origin key>] goes to that
-			// configured channel instead of this conversation. A refused target keeps
-			// the part here (token stripped) so its content is never lost.
+			// Cross-room post: a part opening with [POST:<target>] (block-form posts
+			// and [SEND:] arrive here as such parts) goes to that configured channel
+			// instead of this conversation. A refused target keeps the part here
+			// (token stripped) so its content is never lost.
 			let part = rawPart;
 			let post: PlannedPart["post"];
+			const refused = (target: string, reason: string) => {
+				if (reason === "current_conversation" || postRefusalsLogged.has(rawPart)) return;
+				postRefusalsLogged.add(rawPart);
+				console.error(
+					`gateway post target refused origin=${key} target=${JSON.stringify(sanitizeDiagnostic(target).slice(0, 160))} reason=${reason}; delivering the part here`,
+				);
+			};
 			const postMatch = rawPart.match(POST_TOKEN);
 			if (postMatch) {
 				part = rawPart.slice(postMatch[0].length);
 				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
 				if (resolved.ok) post = { origin: resolved.target, key: resolved.key };
-				else if (resolved.reason !== "current_conversation" && !postRefusalsLogged.has(rawPart)) {
-					postRefusalsLogged.add(rawPart);
-					console.error(
-						`gateway post target refused origin=${key} target=${JSON.stringify(sanitizeDiagnostic(postMatch[1] ?? "").slice(0, 160))} reason=${resolved.reason}; delivering the part here`,
-					);
-				}
+				else refused(postMatch[1] ?? "", resolved.reason);
 			}
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
@@ -3218,11 +4125,29 @@ async function createInboundTurnLifecycle(
 				.replace(/\s*\[BREAK\]\s*/g, " ")
 				.trim();
 			if (!body) continue;
+			let replyTarget = replyMatch?.[1];
+			if (!post && replyTarget) {
+				// [REPLY:<channel>] is a post; as a message id it would land here while
+				// the persona believes it spoke in that channel.
+				const conversation = replyTargetConversation(replyTarget, origin, runtime.config);
+				if (conversation) {
+					if (conversation.ok) post = { origin: conversation.target, key: conversation.key };
+					else refused(replyTarget, conversation.reason);
+					replyTarget = undefined;
+				}
+			}
 			if (post) {
 				planned.push({ body, post });
 				continue;
 			}
-			const replyTo = replyMatch?.[1] || inboundThreadRoot;
+			// A malformed Discord reply target would fail the whole delivery; drop just the reference.
+			if (replyTarget && origin.platform === "discord" && !isDiscordSnowflake(replyTarget)) {
+				console.log(
+					`gateway reply_target_invalid origin=${originKey(origin)} target=${JSON.stringify(sanitizeDiagnostic(replyTarget).slice(0, 80))}; delivering without the reference`,
+				);
+				replyTarget = undefined;
+			}
+			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
@@ -3277,12 +4202,12 @@ async function createInboundTurnLifecycle(
 			// while the persona keeps streaming. Only the terminal reply - or the
 			// unconditional final progress tick - tears it down.
 			const payload = runtime.delivery.prepare(
-				crypto.randomUUID(),
+				turnId,
 				origin,
 				step.body,
 				step.replyTo,
 				deliveryId,
-				source === "terminal",
+				source === "terminal" && step === local.at(-1),
 			);
 			if (!payload) continue;
 			deliveredParts.push(step.body);
@@ -3292,10 +4217,7 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
 		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
-		if (handoffAfterDelivery) {
-			await handOff(handoffAfterDelivery);
-		}
-		reportInvalidHandoff();
+		await handOffAll(handoffsAfterDelivery);
 	};
 	/**
 	 * Sends one [POST:] part to its target conversation through the ordinary
@@ -3479,19 +4401,34 @@ async function createInboundTurnLifecycle(
 		steered.source === "lane_report"
 			? undefined
 			: nonLoopback
-				? (editedMessageId(steered.message_id) ?? steered.message_id)
+				? (editedOriginalId(steered.message_id) ?? steered.message_id)
 				: undefined;
+	// A Slack channel session carries several bot-rooted threads, so [SHUTUP]
+	// mutes the thread of the latest chat message this turn took in, not the
+	// trigger's: the persona answers the newest message a steer brought in.
+	let muteEngagement: EngagementContext | undefined = engagement as EngagementContext | undefined;
+	/** Issue #625: an answer of [SHUTUP] mutes the thread it answered, however that answer reached the gateway. */
+	const applyShutup = (answer: string) => {
+		const muteKey = nonLoopback ? threadMuteKey(origin, key, muteEngagement) : undefined;
+		if (muteKey !== undefined && isShutupToken(answer))
+			options.database.transaction((tx) => options.database.inbox.muteThread(tx, muteKey));
+	};
 	const onSteerAccepted = ({ row: steered }: PersonaSteerInput) => {
+		if (steered.source !== "lane_report" && steered.engagement_json)
+			muteEngagement = JSON.parse(steered.engagement_json) as EngagementContext;
 		runtime.inbound.delete(steered.message_id);
 		acknowledgeSteer(runtime, steered, turnId);
 	};
 	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput) => {
+		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
 			options.database.transaction((tx) => {
 				if (nonLoopback)
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision);
+				if (agentsMdBaselinePending)
+					options.database.bindings.recordSessionAgentsBaseline(tx, key, input.epoch, agentsMdSnapshot.digest);
 				if (bootstrap)
 					options.database.bindings.markSessionBootstrapped(tx, key, input.epoch, {
 						includedSections: bootstrap.includedSections,
@@ -3507,6 +4444,7 @@ async function createInboundTurnLifecycle(
 					`user: ${clipByCodePoints(userText, 500)}\nassistant: ${clipByCodePoints(replyText, 500)}`,
 				);
 			});
+			applyShutup(text);
 			if (deliveredParts.length === 0 && isSilentOutput(text)) return;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
@@ -3566,6 +4504,12 @@ async function createInboundTurnLifecycle(
 	};
 
 	const onModelRefusal = ({ error }: PersonaFailureInput) => {
+		runtime.readiness.recordFailure({
+			category: "turn",
+			code: "model_not_selected",
+			detail: sanitizeDiagnosticDetail(error.message, 200) || "model not selected",
+			origin: key,
+		});
 		const notice = `${formatFailureNotice(error)} Send /model <id> or /new`;
 		console.error(notice);
 		if (nonLoopback) {
@@ -3591,7 +4535,13 @@ async function createInboundTurnLifecycle(
 		}
 	};
 
-	const onFailure = async ({ error, recoveredText }: PersonaFailureInput) => {
+	const onFailure = async ({ error, recoveredText, forceFailureNotice }: PersonaFailureInput) => {
+		runtime.readiness.recordFailure({
+			category: "turn",
+			code: "turn_failed",
+			detail: sanitizeDiagnosticDetail(error.message, 200) || "turn failed",
+			origin: key,
+		});
 		try {
 			const failureNotice = formatFailureNotice(error);
 			console.error(failureNotice);
@@ -3601,16 +4551,19 @@ async function createInboundTurnLifecycle(
 			// The turn wrote its answer before it failed (#210): deliver it through
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
+			if (recoveredText) applyShutup(recoveredText);
 			if (nonLoopback && recoveredText && !assistantDeliveryStarted)
 				await deliverAssistantText(recoveredText, "terminal");
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
 				);
-			if (nonLoopback && !assistantDeliveryStarted) {
+			if (nonLoopback && (!assistantDeliveryStarted || forceFailureNotice)) {
 				// Recovery can observe the same failed terminal after the notice was
 				// persisted but before the trigger was settled. Reuse the trigger's
-				// terminal delivery identity instead of emitting another failure.
+				// terminal delivery identity instead of emitting another failure. A
+				// hard stall cutoff also sends this notice after interim speech: that
+				// speech did not answer the trigger.
 				const notice = runtime.delivery.prepare(
 					turnId,
 					origin,
@@ -3640,8 +4593,9 @@ async function createInboundTurnLifecycle(
 			endProgress();
 		}
 	};
-	const onSettled = ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
+	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
+		if (nonLoopback) await waitForRestartTerminalDelivery(runtime, terminalDeliveryId);
 		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does
@@ -3652,6 +4606,7 @@ async function createInboundTurnLifecycle(
 
 	return {
 		text: turnText,
+		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
 		...(sessionBootstrap ? { sessionBootstrap } : {}),
 		...(effectiveModel ? { effectiveModel } : {}),
@@ -3672,7 +4627,7 @@ async function createInboundTurnLifecycle(
 		onRetired: endProgress,
 		onReleased: endProgress,
 		onStall: ({ elapsedMs }) =>
-			console.error(`gateway persona turn stalled (${turnId}) after ${elapsedMs}ms; retaining status reconciliation.`),
+			console.error(`gateway persona turn stalled (${turnId}) after ${elapsedMs}ms; reconciling status.`),
 	};
 }
 
@@ -3832,7 +4787,7 @@ function acknowledgeSteer(runtime: Runtime, steered: InboundMessageRow, turnId: 
 		const origin = validateOriginRef(JSON.parse(steered.origin_ref_json) as OriginRef);
 		if (!isChatPlatform(origin.platform)) return;
 		if (!steerAddressedPersona(steered)) return;
-		const targetMessageId = editedMessageId(steered.message_id) ?? steered.message_id;
+		const targetMessageId = editedOriginalId(steered.message_id) ?? steered.message_id;
 		if (!isPlatformMessageId(targetMessageId)) return;
 		const eyes = resolveReactionEmoji("👀");
 		if (!eyes || eyes.isCustom === true || !platformSupportsReaction(origin.platform, eyes.name)) return;
@@ -3852,7 +4807,7 @@ function acknowledgeSteer(runtime: Runtime, steered: InboundMessageRow, turnId: 
 		}
 		broadcastDelivery(
 			runtime,
-			runtime.delivery.prepareReaction(crypto.randomUUID(), origin, {
+			runtime.delivery.prepareReaction(turnId ?? crypto.randomUUID(), origin, {
 				targetMessageId,
 				emoji: eyes.unicode,
 				emojiName: eyes.name,
@@ -3869,12 +4824,32 @@ function broadcastMonitorEvent(runtime: Runtime, payload: MonitorEventRecord): v
 		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "monitor.event", payload });
 }
 
+/** Owner DM per `origin_silent` incident and when it clears (#688); each DM is queued with its incident transition. */
+function alertSilentOrigins(runtime: Runtime, alerter: OriginSilentAlerter): void {
+	let transitions: ReturnType<OriginSilentAlerter["sweep"]>;
+	try {
+		transitions = alerter.sweep(Date.now());
+	} catch (error) {
+		console.error(`origin silent sweep failed: ${diagnostic(error)}`);
+		return;
+	}
+	for (const transition of transitions) {
+		console.warn(
+			`origin_silent_${transition.kind} origin=${transition.originKey} delivery=${transition.deliveryId}${transition.payload ? "" : " owner=unconfigured"}`,
+		);
+		if (transition.payload) broadcastDelivery(runtime, transition.payload);
+	}
+}
+
 function reportDeliveryExpired(
 	runtime: Runtime,
 	database: Store,
 	expired: Pick<ExpiredDeliveryRow, "deliveryId" | "originKey" | "attempts">,
 	reason: string,
+	readinessFailureRecorded = false,
 ): void {
+	// The expired row is terminal and will eventually be pruned from the outbox.
+	runtime.restartTerminalDeliveryIds.delete(expired.deliveryId);
 	const deliveryId = safeDiagnosticField(expired.deliveryId);
 	const origin = safeDiagnosticField(expired.originKey);
 	const attempts = Number.isSafeInteger(expired.attempts) && expired.attempts >= 0 ? expired.attempts : 0;
@@ -3884,9 +4859,10 @@ function reportDeliveryExpired(
 	// A monitor batch riding on this delivery can never be confirmed now: fail its
 	// events terminally with the delivery evidence instead of leaving them
 	// `authored` forever (#94).
-	database.transaction((tx) => {
+	const expiration = database.transaction((tx) => {
 		const current = database.outbox.get(expired.deliveryId);
-		if (current?.state !== "expired") return;
+		if (current?.state !== "expired") return undefined;
+		const hasMonitorEvents = database.monitors.eventsByBatch(current.turnId).length > 0;
 		database.monitors.eventsFailExpiredDelivery(
 			tx,
 			current.turnId,
@@ -3894,7 +4870,26 @@ function reportDeliveryExpired(
 			current.attempts,
 			safeDiagnosticField(reason),
 		);
+		return { current, hasMonitorEvents };
 	});
+	if (!expiration) return;
+	if (!readinessFailureRecorded) {
+		const code = expiration.current.lastError ?? "delivery_expired";
+		runtime.readiness.recordFailure({
+			category: "delivery",
+			code,
+			detail: `delivery expired before confirmation (${code})`,
+			origin: expiration.current.originKey,
+		});
+		if (expiration.hasMonitorEvents) {
+			runtime.readiness.recordFailure({
+				category: "monitor_delivery",
+				code,
+				detail: `monitor delivery expired before confirmation (${code})`,
+				origin: expiration.current.originKey,
+			});
+		}
+	}
 	if (expired.deliveryId.startsWith("gw-x-")) return;
 	const ownerTarget = runtime.config.ownerTarget?.origin;
 	if (!ownerTarget) return;
@@ -3925,9 +4920,33 @@ function deterministicDeliveryExpiredNoticeId(deliveryId: string): string {
 	return `gw-x-${createHash("sha256").update(deliveryId).digest("hex").slice(0, 32)}`;
 }
 
-function deterministicBindHoldDeliveryId(originKey: string, triggerMessageId: string): string {
-	return `gw-h-${createHash("sha256").update(`${originKey}|${triggerMessageId}|bind_hold`).digest("hex").slice(0, 32)}`;
+/** One bind-hold notice per trigger, and one separate notice when that trigger's unresolved hold is escalated (#686). */
+/**
+ * The delivery ledger's receipt for the escalation notice of this trigger
+ * (#686). Only a `confirmed` row is confirmed; queued, in-flight, ambiguous or
+ * expired is unconfirmed; no row at all is `missing` (pruned, or never queued).
+ * A loopback notice is only written to the gateway log, which the chat client
+ * never shows, so it is unconfirmed and a loopback hold is never abandoned.
+ */
+export function escalationNoticeReceiptInLedger(
+	database: Pick<Store, "outbox">,
+	originKey: string,
+	trigger: Pick<InboundMessageRow, "message_id" | "origin_ref_json">,
+): EscalationNoticeReceipt {
+	let origin: OriginRef;
+	try {
+		origin = validateOriginRef(JSON.parse(trigger.origin_ref_json) as OriginRef);
+	} catch {
+		return "unconfirmed";
+	}
+	if (origin.platform === "loopback") return "unconfirmed";
+	const deliveryId = deterministicBindHoldDeliveryId(originKey, trigger.message_id, UNRESOLVED_HOLD_ESCALATED);
+	const row = database.outbox.get(deliveryId);
+	if (!row) return "missing";
+	return row.state === "confirmed" ? "confirmed" : "unconfirmed";
 }
+
+export { deterministicBindHoldDeliveryId };
 
 /** One deliverable part of a persona answer: here (optionally threaded) or posted to another conversation. */
 interface PlannedPart {
@@ -3951,19 +4970,45 @@ export type PostTargetResolution =
 				| "unconfigured_channel";
 	  };
 
+const PLATFORM_CHANNEL = /^([a-z]+):([A-Za-z0-9_-]+)$/;
+const CHANNEL_MENTION = /^<#([A-Za-z0-9_-]+)(?:\|[^>]*)?>$/;
+const BARE_CHANNEL_ID = /^[A-Za-z0-9_-]+$/;
+
 /**
- * Where a [POST:] part may go: a canonical origin key (the protocol parser,
- * nothing looser) naming a `channel` on the current platform that the gateway
- * configuration lists. DMs, threads, other platforms and unlisted rooms are
- * refused so a persona cannot write into a conversation nobody configured.
+ * The conversation a [POST:] / [SEND:] / [REPLY:] target spells, or undefined
+ * when it spells none. Models write every form, so all are read: a canonical
+ * origin key, a `handoffTargets` alias, `<platform>:<channel id>`, a channel
+ * mention `<#id>`, or a bare channel id on this platform (`bare`: the one form
+ * a platform message id can also take).
  */
-export function resolvePostTarget(raw: string, origin: OriginRef, config: GatewayConfig): PostTargetResolution {
-	let target: OriginRef;
-	try {
-		target = parseOriginKey(raw.trim());
-	} catch {
-		return { ok: false, reason: "invalid_origin_key" };
-	}
+function spelledConversation(
+	raw: string,
+	origin: OriginRef,
+	config: Pick<GatewayConfig, "handoffTargets">,
+): { readonly target: OriginRef; readonly bare: boolean } | undefined {
+	const spelled = raw.trim();
+	const parse = (key: string) => {
+		try {
+			return parseOriginKey(key);
+		} catch {
+			return undefined;
+		}
+	};
+	const canonical = parse(spelled);
+	if (canonical) return { target: canonical, bare: false };
+	const aliased = config.handoffTargets?.[spelled];
+	if (aliased) return { target: aliased, bare: false };
+	const prefixed = spelled.match(PLATFORM_CHANNEL);
+	const prefixedTarget = prefixed ? parse(`${prefixed[1]}/channel/${prefixed[2]}`) : undefined;
+	if (prefixedTarget) return { target: prefixedTarget, bare: false };
+	const mention = spelled.match(CHANNEL_MENTION);
+	const mentionTarget = mention ? parse(`${origin.platform}/channel/${mention[1]}`) : undefined;
+	if (mentionTarget) return { target: mentionTarget, bare: false };
+	const bareTarget = BARE_CHANNEL_ID.test(spelled) ? parse(`${origin.platform}/channel/${spelled}`) : undefined;
+	return bareTarget ? { target: bareTarget, bare: true } : undefined;
+}
+
+function resolveSpelledPost(target: OriginRef, origin: OriginRef, config: GatewayConfig): PostTargetResolution {
 	const key = originKey(target);
 	if (key === originKey(origin)) return { ok: false, reason: "current_conversation" };
 	if (target.platform !== origin.platform || !isChatPlatform(target.platform))
@@ -3974,11 +5019,58 @@ export function resolvePostTarget(raw: string, origin: OriginRef, config: Gatewa
 }
 
 /**
+ * Where a [POST:] part may go: a `channel` on the current platform that the
+ * gateway configuration lists, however its target is spelled. DMs, threads,
+ * other platforms and unlisted rooms are refused so a persona cannot write
+ * into a conversation nobody configured.
+ */
+export function resolvePostTarget(raw: string, origin: OriginRef, config: GatewayConfig): PostTargetResolution {
+	const spelled = spelledConversation(raw, origin, config);
+	return spelled ? resolveSpelledPost(spelled.target, origin, config) : { ok: false, reason: "invalid_origin_key" };
+}
+
+/**
+ * Models write `[REPLY:<channel>]` meaning "say this in that channel". A reply
+ * target that spells a conversation is read as a post target; undefined means
+ * it is a message id and threads here as before. A bare id counts as a
+ * conversation only when it IS one this reply could name (a configured channel
+ * or this one) - otherwise it is a message id like any other.
+ */
+export function replyTargetConversation(
+	raw: string,
+	origin: OriginRef,
+	config: GatewayConfig,
+): PostTargetResolution | undefined {
+	const spelled = spelledConversation(raw, origin, config);
+	if (!spelled) return undefined;
+	const resolved = resolveSpelledPost(spelled.target, origin, config);
+	if (spelled.bare && !resolved.ok && resolved.reason !== "current_conversation") return undefined;
+	return resolved;
+}
+
+/**
+ * Directories the adapter serving `platform` reported it uploads MEDIA: files
+ * from (#731). Only negotiated connections count, so the hint disappears when
+ * that adapter disconnects. Two adapters on one platform is unexpected; the
+ * union keeps every reported directory visible to the session.
+ */
+function adapterMediaDirectoriesFor(runtime: Runtime, platform: string): readonly string[] {
+	const directories = new Set<string>();
+	for (const connection of runtime.connections) {
+		if (!connection.negotiated || connection.platformMedia?.platform !== platform) continue;
+		for (const directory of connection.platformMedia.directories) directories.add(directory);
+	}
+	return [...directories];
+}
+/**
  * Session-context grounding (live finding: without it the persona could not
  * tell which conversation it was in and imported other origins' memory as if
  * it had been said here).
  */
-export function currentConversationNotice(origin: OriginRef): string {
+export function currentConversationNotice(origin: OriginRef, adapterMediaDirectories: readonly string[] = []): string {
+	// The Discord adapter uploads MEDIA: files itself (#731), so its hint names the
+	// adapter's configured directories instead of the gateway's workspace rule.
+	const discordMediaDirectories = origin.platform === "discord" ? adapterMediaDirectories : [];
 	const where =
 		origin.kind === "dm"
 			? `a PRIVATE direct-message conversation (${origin.platform} DM ${origin.conversationId}, peer ${origin.peerId})`
@@ -3999,19 +5091,28 @@ export function currentConversationNotice(origin: OriginRef): string {
 					"To stay quiet on a message that is not for you, reply with exactly [SILENT] and nothing else — that suppresses delivery while the message stays recorded.",
 				]
 			: []),
+		...(origin.kind === "thread"
+			? [
+					// A Slack reply names only the thread root, never the message it answers, so a
+					// muted Slack thread unmutes on an explicit mention alone (policy threadMuteAddressed).
+					origin.platform === "slack"
+						? "To mute a thread so it stops sending you messages unless you are explicitly mentioned there, reply with exactly [SHUTUP] and nothing else. This mutes the thread for this bot and persists across restarts; a mention of the bot in the thread unmutes it and resumes normal engagement."
+						: "To mute a thread so it stops sending you messages unless explicitly mentioned or replied to, reply with exactly [SHUTUP] and nothing else. This mutes the thread for this bot and persists across restarts; mention the bot or reply to one of its messages to unmute and resume normal engagement.",
+				]
+			: []),
 		// Reply-threading was implemented end to end (parser, ledger, Slack/Discord
 		// adapters) but never named in the session context, so the persona answered
 		// threaded messages at the conversation root and looked like it ignored the
 		// thread (live, slack DM, 2026-09-17).
 		...(isChatPlatform(origin.platform)
 			? [
-					"Threaded replies: start a reply part with [REPLY:<message id>] to answer that specific message; the token is routing metadata and never appears in the delivered text. Message ids are in each incoming message header (msg:<id>). When the message you are answering is itself inside a thread, target the thread's parent message id so your answer lands in that thread instead of the conversation root.",
-					`Posting to another room: start a reply part with [POST:<origin key>] (for example [POST:${origin.platform}/channel/<channel id>]) to send that part to another channel instead of this conversation; the token never appears in the delivered text. Only ${origin.platform} channels configured in the gateway are allowed - never a DM or a thread, never another platform - and a refused target is posted here with the token removed. A post is sent once, when your answer is final, and a reply-threading token in the same part is ignored. In Discord and Slack text, a channel link is <#channel id>.`,
+					"Threaded replies: start a reply part with [REPLY:<message id>] to answer that specific message; the token is routing metadata and never appears in the delivered text. Message ids are in each incoming message header (msg:<id>). When the message you are answering is itself inside a thread, target the thread's parent message id so your answer lands in that thread instead of the conversation root. To say something in another channel, use a post block (below), not a reply token.",
+					`Posting to another room: wrap what that channel should read as [POST:<origin key>] the text to post [POSTDONE] (for example [POST:${origin.platform}/channel/<channel id>] ... [POSTDONE]); [SEND:<target>] ... [SENDDONE] means the same. Blocks may sit anywhere in a reply and one reply may carry several; text outside them is delivered here as usual, and the tokens never appear in the delivered text. The target may also be written as a configured handoff alias, ${origin.platform}:<channel id>, or <#channel id>. Only ${origin.platform} channels configured in the gateway are allowed - never a DM or a thread, never another platform - and a refused target is posted here with the token removed. A post is sent once, when your answer is final, and a reply-threading token inside it is ignored. In Discord and Slack text, a channel link is <#channel id>.`,
 				]
 			: []),
 		...(isChatPlatform(origin.platform)
 			? [
-					"Handoffs: when the work belongs to another conversation, make the FIRST line of your final reply [HANDOFF:<target>] (a configured handoff alias or an origin such as discord:<channel id>) and write below it what that conversation's session needs to know and do. That session answers there; this conversation only gets a pointer. A handoff grants the other session nothing it does not already have, chains stop after 2 hops, and a target already in the chain is refused.",
+					"Handoffs: when work belongs to another conversation, wrap it in your final reply as [HANDOFF:<target>] what that conversation's session needs to know and do [HANDOFFDONE] (<target> is a configured handoff alias or an origin such as discord:<channel id>). Blocks may sit anywhere in the reply and one reply may hand off to several conversations; text outside the blocks is answered here as usual, and each target gets a pointer here. That session answers there. A handoff grants the other session nothing it does not already have, chains stop after 2 hops, and a target already in the chain is refused.",
 					"Waking another conversation: when another conversation's session should KNOW something but the work stays here, put a line [WAKE:<target>] <one-line summary> (a configured handoff alias or an origin such as discord:<channel id>) at the start of a line in your final reply. That line is removed from what this conversation sees, the rest of your reply is delivered here as usual, and the target session gets an internal turn carrying the summary as information only - it grants that session no permission and is not an instruction. Wakes use the handoff chain: they stop after 2 hops, a target already in the chain is refused, and a refused or unknown target is reported here.",
 					"Watching another conversation: when you need to wait for its next human message, put [WATCH:<target>] <ttl> <short reason> on a line in your final reply (for example [WATCH:discord/dm/peer=<id>] 30m waiting for the Harbor credential). Targets use a configured handoff alias or a canonical chat origin key; TTL is 1m-7d and the reason is 1-240 characters. The watch is one-shot and expires automatically. On a matching human message, this conversation gets an internal information-only turn with the sender, origin, reason and queue status; the original message, attachments and secrets are not copied. The source session handles the message independently, and this watch grants no permission. Only one active watch per target is allowed; the 2-hop limit and loop checks still apply.",
 				]
@@ -4028,6 +5129,11 @@ export function currentConversationNotice(origin: OriginRef): string {
 					`File attachments: to upload a file into this conversation (same thread as the reply), put MEDIA:<absolute path> on a line of its own. The line is removed from the text; one line per file, at most ${OUTBOUND_FILES_PER_TURN_CAP} per reply and ${Math.floor(OUTBOUND_FILE_MAX_BYTES / (1024 * 1024))} MB each. Write the file into your workspace first: only files inside the workspace (or a configured outbound root) are sent, everything else is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
+		...(discordMediaDirectories.length > 0
+			? [
+					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
+				]
+			: []),
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.
@@ -4038,6 +5144,14 @@ export function currentConversationNotice(origin: OriginRef): string {
 		`When a new message arrives while you are working, it interrupts you: any foreground command is moved to the background so you can answer. Always answer it in words, right away; a reaction alone is never the whole answer to a message from the owner.${isChatPlatform(origin.platform) ? " The gateway already marks the message 👀 when it lands, so do not spend your reply on another reaction." : ""}`,
 	].join("\n");
 }
+/**
+ * A Discord reply target must be a snowflake: Discord rejects anything else as 50035 Invalid Form
+ * Body before posting, which would lose the whole reply (#763).
+ */
+function isDiscordSnowflake(value: string): boolean {
+	return /^\d{17,20}$/.test(value);
+}
+
 /** A Slack platform message id is `channel:ts`; synthetic trigger ids (`slash-…`, `edit:…`) never thread. */
 function isSlackMessageId(value: string): boolean {
 	return /^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(value);
@@ -4069,6 +5183,19 @@ function diagnostic(error: unknown): string {
  * Safely clips a string to a maximum number of code points, never leaving a lone UTF-16 surrogate.
  * Uses Array.from to iterate over code points (not code units), ensuring the result is always well-formed.
  */
+/**
+ * Escapes XML-like delimiters in untrusted content to prevent injection attacks.
+ * Handles case-insensitive and whitespace-tolerant neutralization of:
+ * - <untrusted-content ...> and </untrusted-content ...>
+ * Replaces < and > with &lt; and &gt; to prevent envelope injection.
+ */
+function escapeUntrustedContentDelimiters(text: string): string {
+	// Match case-insensitively and allow optional whitespace/attributes
+	return text
+		.replace(/<\s*untrusted-content(?:\s|>)/gi, "&lt;untrusted-content&gt;")
+		.replace(/<\s*\/\s*untrusted-content\s*>/gi, "&lt;/untrusted-content&gt;");
+}
+
 function clipByCodePoints(text: string, limit: number): string {
 	if (text.length <= limit) return text;
 	return Array.from(text).slice(0, limit).join("");
@@ -4080,20 +5207,45 @@ function writeError(connection: Connection, error: unknown, id?: string): void {
 }
 
 /**
+ * Whether `authorId` in an engagement or request params is the owner; see
+ * `ownerIdMatches`. Without a configured owner, an id the Discord adapter resolved from
+ * its own application at login (`hello.adapter.ownerIds`) authorises an author on that
+ * adapter's platform only: the originless verb (session.modelChoices) must name the
+ * platform the typing user speaks for. Owner-only verbs (`/restart`, `/model`,
+ * `session.modelChoices`) require this.
+ */
+function ownerAuthored(config: GatewayConfig, carrier: unknown, connection?: Connection): boolean {
+	const record = (carrier ?? {}) as { authorId?: unknown; originPlatform?: unknown };
+	if (typeof record.authorId !== "string") return false;
+	const platform = typeof record.originPlatform === "string" ? record.originPlatform : undefined;
+	return ownerIdMatches(record.authorId, config, connection, platform);
+}
+
+/** The `ownerAuthored` gate for one chat origin: the owner counts only on its own platform. */
+function ownerAuthoredOn(origin: OriginRef, config: GatewayConfig, carrier: unknown, connection?: Connection): boolean {
+	const record = (carrier ?? {}) as Record<string, unknown>;
+	return ownerAuthored(config, { ...record, originPlatform: origin.platform }, connection);
+}
+
+/**
  * Command authorization is exactly ordinary engagement authorization: loopback,
  * DM policy, owner identity, allowlist, and group gates apply before `/new`,
  * `/reset`, or `/model` can mutate persistent session state.
  */
-function ownerPeerIdOf(config: GatewayConfig): string | undefined {
-	const owner = config.ownerTarget?.origin;
-	return owner && "peerId" in owner ? (owner as { peerId?: string }).peerId : undefined;
-}
 
 function commandAuthorised(
 	origin: Parameters<typeof decideEngagement>[0],
 	config: GatewayConfig,
 	engagement: unknown,
 	threadFollowUp: boolean,
+	connection: Connection,
 ): boolean {
-	return decideEngagement(origin, engagement as Parameters<typeof decideEngagement>[1], config, threadFollowUp).engaged;
+	return decideEngagement(
+		origin,
+		engagement as Parameters<typeof decideEngagement>[1],
+		config,
+		threadFollowUp,
+		false,
+		connection,
+	).engaged;
 }

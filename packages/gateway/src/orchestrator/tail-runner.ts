@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import type { SessionRelayStream } from "./broker";
+import { RelayStreamUnwrittenError, type SessionRelayStream } from "./broker";
 import { isSessionGoneCode } from "./gjc-contract";
 import { runtimeErrorOfLine, sanitizeDiagnostic } from "./rebind";
 
@@ -19,9 +19,21 @@ import { runtimeErrorOfLine, sanitizeDiagnostic } from "./rebind";
  * is attributed by correlation; the checks that used to reconstruct that from
  * three overlapping snapshot sources (turn floors, ring high-water marks,
  * text-hash dedupe, timestamp fences) do not exist any more.
+ * Work observers additionally negotiate session content for activity-only
+ * observation after reconnect; uncorrelated copies never become turn output.
  */
 
 export const HELLO_CAPABILITIES = ["tool_activity_v2"] as const;
+
+/** A fresh connection is not the original invocation's content recipient. */
+const OBSERVER_CAPABILITIES = ["turn_stream", "session_host_observer_v1"] as const;
+const SESSION_CONTENT_KINDS: ReadonlySet<string> = new Set([
+	"message_update",
+	"message_end",
+	"tool_execution_start",
+	"tool_execution_update",
+	"tool_execution_end",
+]);
 
 /** Frame kinds the actor keys on (host `AgentSessionEvent` names plus lifecycle). */
 export type TailEventKind =
@@ -64,6 +76,8 @@ const MIRRORED_EVENT_KINDS: ReadonlySet<string> = new Set([
 export interface TailFrame {
 	readonly kind: TailEventKind;
 	readonly rawKind: string;
+	/** Gateway turn identity captured before asynchronous delivery. */
+	readonly receiptOpRef?: string;
 	/** Host correlation, present on every frame the host attributes to a turn. */
 	readonly commandId?: string;
 	readonly turnId?: string;
@@ -88,9 +102,25 @@ export interface TailAttachInput {
 	readonly repo: string;
 	/** Caller-owned origin identity for grep-stable observability. */
 	readonly originKey?: string;
+	/** Cancels attachment only; the returned handle remains owned by its caller. */
+	readonly signal?: AbortSignal;
 	/** Current tails may wait for capacity; parked retired holds must not consume it. */
 	priority?: "current" | "retired";
+	/** Lifecycle-only notification; no content stream capabilities required. */
+	onObserverLifecycle?: (
+		kind: "agent_start" | "agent_end" | "agent_failed",
+		correlated: boolean,
+	) => void | Promise<void>;
+	onClosed?: () => void;
+	/** Synchronous correlation-validated non-idle ingress, before ordered frame delivery. */
+	onTurnActivity?: () => void;
 	onFrame?: (frame: TailFrame) => void | Promise<void>;
+	/**
+	 * Live session content observed without invocation correlation (e.g. after
+	 * reconnect). Observation only: never turn output, receipt, or end proof.
+	 * Called at ingress, not after the turn-frame delivery queue drains.
+	 */
+	onSessionActivity?: () => void;
 	onReverseRequest?: (input: {
 		id: string;
 		connectionId: string;
@@ -100,9 +130,9 @@ export interface TailAttachInput {
 	}) => void | Promise<void>;
 	onStall?: (input: { sessionId: string; brokerGeneration: number; elapsedMs: number }) => void | Promise<void>;
 	/** The relay died mid-turn; frames emitted while it was down are lost (best-effort content). It reopens. */
-	onRelayLost?: (input: { sessionId: string; brokerGeneration: number }) => void | Promise<void>;
+	onRelayLost?: (input: { sessionId: string; brokerGeneration: number; opRef?: string }) => void | Promise<void>;
 	/** The relay could not be kept open (repeated immediate deaths); the handle is closed and will not reopen. */
-	onRelayDead?: (input: { sessionId: string; brokerGeneration: number }) => void | Promise<void>;
+	onRelayDead?: (input: { sessionId: string; brokerGeneration: number; opRef?: string }) => void | Promise<void>;
 	onDiagnostic?: (line: string, level?: LogLevel) => void;
 }
 
@@ -110,6 +140,10 @@ export interface RelayRequestOptions {
 	readonly timeoutMs?: number;
 	/** Continuation cursor of a paged query, sent as the top-level `cursor` of `query_request` (as gjc's CLI does). */
 	readonly cursor?: string;
+	/** Called synchronously after exact-envelope validation and before the stream write. */
+	readonly beforeWrite?: () => void;
+	/** Called synchronously when exact-envelope validation proves the request was not written. */
+	readonly onPayloadTooLarge?: (error: RelayPayloadTooLargeError) => void;
 }
 
 export type RelayResponse = {
@@ -124,6 +158,8 @@ export type RelayResponse = {
 export interface TailHandle {
 	readonly sessionId: string;
 	readonly brokerGeneration: number;
+	/** Connected transport incarnation; undefined before hello, during gaps, and after close. */
+	readonly connectionEpoch: number | undefined;
 	/** Resolves once the host hello was exchanged on the relay. */
 	readonly ready: Promise<void>;
 	/** Sends `control_request` and resolves with its `control_response`. */
@@ -140,9 +176,11 @@ export interface TailHandle {
 	}): Promise<void>;
 	/**
 	 * Names the turn whose content this handle delivers. Frames with a different
-	 * correlation are dropped; uncorrelated frames were never turn content.
+	 * correlation are dropped; uncorrelated observer content is not turn evidence.
 	 */
 	beginTurn(opRef: string, correlation?: TurnCorrelation): void;
+	/** Observers resist TTL reaping but remain capacity-evictable. */
+	setObserving(observing: boolean): void;
 	/** Adds host correlation learned after beginTurn (from the accept receipt or agent_start). */
 	correlate(opRef: string, correlation: TurnCorrelation): void;
 	setTurnRunning(running: boolean): void;
@@ -174,6 +212,16 @@ const HELLO_TIMEOUT_MS = 15_000;
 const STREAM_REOPEN_GIVE_UP = 6;
 const REOPEN_BASE_BACKOFF_MS = 250;
 const UNKNOWN_KIND_DIAGNOSTIC_CAP = 20;
+export const MAX_RELAY_REQUEST_FRAME_BYTES = 262_144;
+
+/** Serializes one SDK request and rejects it before any stream write if it exceeds the wire limit. */
+export function serializeRelayRequestFrame(sessionId: string, frame: Record<string, unknown>): string {
+	const serialized = JSON.stringify(frame);
+	const frameBytes = Buffer.byteLength(serialized, "utf8");
+	if (frameBytes > MAX_RELAY_REQUEST_FRAME_BYTES)
+		throw new RelayPayloadTooLargeError(sessionId, frameBytes, MAX_RELAY_REQUEST_FRAME_BYTES);
+	return serialized;
+}
 
 export class TailCapacityError extends Error {
 	constructor() {
@@ -184,10 +232,35 @@ export class TailCapacityError extends Error {
 
 export class RelayClosedError extends Error {
 	readonly code = "relay_closed";
-	constructor(sessionId: string, detail: string) {
+	/** False only when the request frame provably never reached the stream: nothing was submitted. */
+	readonly requestWritten: boolean;
+	constructor(sessionId: string, detail: string, requestWritten: boolean) {
 		super(`relay for ${sessionId} closed before the host answered: ${detail}`);
 		this.name = "RelayClosedError";
+		this.requestWritten = requestWritten;
 	}
+}
+
+/** A request exceeded the frame limit and was conclusively never submitted. */
+export class RelayPayloadTooLargeError extends Error {
+	readonly code = "prompt_too_large";
+	constructor(
+		readonly sessionId: string,
+		readonly frameBytes: number,
+		readonly maxBytes = MAX_RELAY_REQUEST_FRAME_BYTES,
+	) {
+		super(`relay request frame is ${frameBytes} bytes; limit is ${maxBytes}`);
+		this.name = "RelayPayloadTooLargeError";
+	}
+}
+
+/** The relay failed before the request frame was written, so the host never saw it. */
+export function isUnwrittenRelayRequest(error: unknown): boolean {
+	return (
+		error instanceof RelayPayloadTooLargeError ||
+		(error instanceof RelayClosedError && !error.requestWritten) ||
+		error instanceof RelayHelloError
+	);
 }
 
 /** A relay never completed its hello handshake before a prompt could be sent. */
@@ -246,6 +319,7 @@ export class TailRunner {
 	readonly #log: (line: string, level?: LogLevel) => void;
 	readonly #handles = new Set<ManagedTailHandle>();
 	readonly #waiters: Array<() => void> = [];
+	#reservedSlots = 0;
 	#lastSaturationAlertAt: number | undefined;
 
 	constructor(options: TailRunnerOptions) {
@@ -298,16 +372,44 @@ export class TailRunner {
 	 * changing durable inbound state; callers retain their bound turn.
 	 */
 	async attach(input: TailAttachInput): Promise<TailHandle> {
-		await this.#acquireSlot(input.priority ?? "current");
-		const handle = new ManagedTailHandle(this, { ...input, repo: input.repo || this.#repo });
-		this.#handles.add(handle);
-		handle.start();
+		const { signal } = input;
 		try {
-			await handle.ready;
+			await this.#acquireSlot(input.priority ?? "current", signal);
+		} catch (error) {
+			// An aborted caller may have consumed a wake-up before reserving a slot.
+			if (signal?.aborted) this.notifyEvictable();
+			throw error;
+		}
+		let reserved = true;
+		let handle: ManagedTailHandle | undefined;
+		let onAbort: (() => void) | undefined;
+		try {
+			signal?.throwIfAborted();
+			handle = new ManagedTailHandle(this, { ...input, repo: input.repo || this.#repo });
+			this.#reservedSlots--;
+			reserved = false;
+			this.#handles.add(handle);
+			let ready = handle.ready;
+			if (signal) {
+				const aborted = new Promise<never>((_resolve, reject) => {
+					onAbort = () => reject(signal.reason);
+					signal.addEventListener("abort", onAbort, { once: true });
+				});
+				ready = Promise.race([ready, aborted]);
+			}
+			handle.start();
+			await ready;
+			signal?.throwIfAborted();
 			return handle;
 		} catch (error) {
-			await handle.close();
+			await handle?.close();
 			throw error;
+		} finally {
+			if (onAbort) signal?.removeEventListener("abort", onAbort);
+			if (reserved) {
+				this.#reservedSlots--;
+				this.notifyEvictable();
+			}
 		}
 	}
 
@@ -338,9 +440,11 @@ export class TailRunner {
 		);
 	}
 
-	async #acquireSlot(priority: "current" | "retired"): Promise<void> {
+	async #acquireSlot(priority: "current" | "retired", signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
 		await this.reapIdle();
-		while (this.#handles.size >= this.#maxTailProcesses) {
+		signal?.throwIfAborted();
+		while (this.#handles.size + this.#reservedSlots >= this.#maxTailProcesses) {
 			const evictable = [...this.#handles]
 				.filter((handle) => !handle.running)
 				.sort(
@@ -348,12 +452,35 @@ export class TailRunner {
 				)[0];
 			if (evictable) {
 				await evictable.close();
+				signal?.throwIfAborted();
 				continue;
 			}
 			this.#logSaturation();
 			if (priority === "retired") throw new TailCapacityError();
-			await new Promise<void>((resolve) => this.#waiters.push(resolve));
+			signal?.throwIfAborted();
+			await new Promise<void>((resolve, reject) => {
+				const wake = () => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve();
+				};
+				const onAbort = () => {
+					const index = this.#waiters.indexOf(wake);
+					if (index !== -1) this.#waiters.splice(index, 1);
+					signal?.removeEventListener("abort", onAbort);
+					reject(signal?.reason);
+				};
+				this.#waiters.push(wake);
+				signal?.addEventListener("abort", onAbort, { once: true });
+			});
+			signal?.throwIfAborted();
 		}
+		// Reserve before yielding back to attach: eviction's release can wake a
+		// second waiter before the first caller has installed its new handle.
+		this.#reservedSlots++;
+	}
+
+	notifyEvictable(): void {
+		this.#waiters.shift()?.();
 	}
 
 	release(handle: ManagedTailHandle): void {
@@ -388,21 +515,27 @@ class ManagedTailHandle implements TailHandle {
 	#ready = false;
 	#closed = false;
 	#running = false;
+	#observing = false;
+	#lastObserverLifecycle?: { key: string; positioned: boolean };
 	#lastEventAt: number;
 	#idleSince: number | undefined;
 	#stallReported = false;
 	#unknownDiagnostics = 0;
 	#stream: TailStream | undefined;
 	#connectionId: string | undefined;
+	#connectionEpoch = 0;
 	#helloResolve: (() => void) | undefined;
 	#refusal: RelayRefusedError | undefined;
 	#reopenFailures = 0;
+	#lostOpRef?: string;
 	#requestSeq = 0;
 	readonly #pending = new Map<string, PendingRequest>();
 	/** Ordered delivery: a later frame's side effects wait on the earlier one's. */
 	#deliveries: Promise<void> = Promise.resolve();
 	#opRef: string | undefined;
 	#correlation: TurnCorrelation = {};
+	readonly #previousCommandIds = new Set<string>();
+	readonly #previousTurnIds = new Set<string>();
 	#droppedForeign = 0;
 	#streamWithRegisteredProviders: TailStream | undefined;
 	/** Map of capability -> leaseId for active provider leases */
@@ -430,12 +563,20 @@ class ManagedTailHandle implements TailHandle {
 		return this.#running;
 	}
 
+	get connectionEpoch(): number | undefined {
+		return !this.#closed && this.#stream && this.#connectionId ? this.#connectionEpoch : undefined;
+	}
+
 	get running(): boolean {
 		return this.#running;
 	}
 
 	get idleSince(): number | undefined {
-		return this.#idleSince;
+		return this.#observing ? undefined : this.#idleSince;
+	}
+
+	setObserving(observing: boolean): void {
+		this.#observing = observing;
 	}
 
 	start(): void {
@@ -443,6 +584,10 @@ class ManagedTailHandle implements TailHandle {
 	}
 
 	beginTurn(opRef: string, correlation: TurnCorrelation = {}): void {
+		if (this.#opRef !== opRef) {
+			if (this.#correlation.commandId) this.#previousCommandIds.add(this.#correlation.commandId);
+			if (this.#correlation.turnId) this.#previousTurnIds.add(this.#correlation.turnId);
+		}
 		this.#opRef = opRef;
 		this.#correlation = { ...correlation };
 		this.#droppedForeign = 0;
@@ -464,12 +609,14 @@ class ManagedTailHandle implements TailHandle {
 
 	setTurnRunning(running: boolean): void {
 		if (this.#closed) return;
+		const wasRunning = this.#running;
 		this.#running = running;
 		this.#stallReported = false;
 		// A stall is silence DURING a turn: the clock starts at the turn start.
 		this.#lastEventAt = this.#runner.now();
 		if (running) this.#idleSince = undefined;
 		else this.#idleSince ??= this.#runner.now();
+		if (wasRunning && !running) this.#runner.notifyEvictable();
 	}
 
 	checkStall(now: number): void {
@@ -500,10 +647,10 @@ class ManagedTailHandle implements TailHandle {
 		result?: unknown;
 		error?: { code: string; message: string };
 	}): Promise<void> {
-		if (this.#closed) throw new RelayClosedError(this.sessionId, "handle closed");
+		if (this.#closed) throw new RelayClosedError(this.sessionId, "handle closed", false);
 		await this.ready;
 		const stream = this.#stream;
-		if (!stream) throw new RelayClosedError(this.sessionId, "relay not open");
+		if (!stream) throw new RelayClosedError(this.sessionId, "relay not open", false);
 		const frame: Record<string, unknown> = {
 			type: "reverse_response",
 			id: input.id,
@@ -522,7 +669,11 @@ class ManagedTailHandle implements TailHandle {
 		try {
 			stream.write(JSON.stringify(frame));
 		} catch (error) {
-			throw new RelayClosedError(this.sessionId, sanitizeDiagnostic(messageOf(error)) || "write_failed");
+			throw new RelayClosedError(
+				this.sessionId,
+				sanitizeDiagnostic(messageOf(error)) || "write_failed",
+				!(error instanceof RelayStreamUnwrittenError),
+			);
 		}
 	}
 
@@ -532,12 +683,20 @@ class ManagedTailHandle implements TailHandle {
 		body: Record<string, unknown>,
 		options?: RelayRequestOptions,
 	): Promise<RelayResponse> {
-		if (this.#closed) throw new RelayClosedError(this.sessionId, "handle closed");
+		if (this.#closed) throw new RelayClosedError(this.sessionId, "handle closed", false);
 		await this.ready;
 		const stream = this.#stream;
 		const connectionId = this.#connectionId;
-		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open");
+		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open", false);
 		const id = `gw-${this.brokerGeneration}-${++this.#requestSeq}`;
+		let serialized: string;
+		try {
+			serialized = serializeRelayRequestFrame(this.sessionId, { type, id, connectionId, ...body });
+		} catch (error) {
+			if (error instanceof RelayPayloadTooLargeError) options?.onPayloadTooLarge?.(error);
+			throw error;
+		}
+		options?.beforeWrite?.();
 		const timeoutMs = options?.timeoutMs ?? this.#runner.requestTimeoutMs;
 		return await new Promise<RelayResponse>((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -546,11 +705,19 @@ class ManagedTailHandle implements TailHandle {
 			}, timeoutMs);
 			this.#pending.set(id, { kind: responseType, resolve, reject, timer });
 			try {
-				stream.write(JSON.stringify({ type, id, connectionId, ...body }));
+				stream.write(serialized);
 			} catch (error) {
 				clearTimeout(timer);
 				this.#pending.delete(id);
-				reject(new RelayClosedError(this.sessionId, sanitizeDiagnostic(messageOf(error)) || "write_failed"));
+				// Only the stream's own pre-write refusal proves the host never saw the
+				// frame; a throw after stdin.write (e.g. its flush) may follow delivery.
+				reject(
+					new RelayClosedError(
+						this.sessionId,
+						sanitizeDiagnostic(messageOf(error)) || "write_failed",
+						!(error instanceof RelayStreamUnwrittenError),
+					),
+				);
 			}
 		});
 	}
@@ -559,7 +726,7 @@ class ManagedTailHandle implements TailHandle {
 		for (const [id, pending] of this.#pending) {
 			clearTimeout(pending.timer);
 			this.#pending.delete(id);
-			pending.reject(new RelayClosedError(this.sessionId, detail));
+			pending.reject(new RelayClosedError(this.sessionId, detail, true));
 		}
 	}
 
@@ -590,9 +757,7 @@ class ManagedTailHandle implements TailHandle {
 			const hello = new Promise<void>((resolve) => {
 				this.#helloResolve = resolve;
 			});
-			let helloTimedOut = false;
 			const helloTimer = setTimeout(() => {
-				helloTimedOut = true;
 				this.#helloResolve?.();
 			}, this.#runner.helloTimeoutMs);
 			try {
@@ -603,22 +768,29 @@ class ManagedTailHandle implements TailHandle {
 							this.#receiveLine(line);
 						}
 					} finally {
+						this.#lostOpRef = this.#opRef;
 						streamEnded = true;
 						// The relay ended: whether or not hello arrived, nobody is waiting on it any more.
 						// If stream ended without hello or refusal, this resolves the hello promise and fails immediately.
 						this.#helloResolve?.();
 					}
 				})();
-				stream.write(JSON.stringify({ type: "hello", protocolVersion: 3, capabilities: [...HELLO_CAPABILITIES] }));
+				stream.write(
+					JSON.stringify({
+						type: "hello",
+						protocolVersion: 3,
+						capabilities: [...HELLO_CAPABILITIES, ...(this.#input.onSessionActivity ? OBSERVER_CAPABILITIES : [])],
+					}),
+				);
 				await hello;
 				clearTimeout(helloTimer);
 				if (this.#refusal) throw this.#refusal;
 				if (!this.#connectionId) {
 					const elapsedMs = this.#runner.now() - openedAt;
 					const childState = streamEnded ? "stream_ended" : "stream_open";
-					if (helloTimedOut) throw new RelayHelloError(elapsedMs, childState);
-					throw new Error(`host hello did not arrive after ${elapsedMs}ms (${childState})`);
+					throw new RelayHelloError(elapsedMs, childState);
 				}
+				if (this.#opRef && this.#streamWithRegisteredProviders !== stream) this.#registerProviders(stream);
 				if (!this.#ready) {
 					this.#ready = true;
 					this.#readyResolve();
@@ -652,9 +824,13 @@ class ManagedTailHandle implements TailHandle {
 			// host streamed while it was down is gone (content is best-effort by
 			// host contract). The actor reconciles through status and the
 			// transcript; this handle only reopens so later commands have a channel.
-			if (this.#running) {
+			if (this.#running || this.#observing) {
 				this.#input.onDiagnostic?.(`tail_relay_lost session=${this.sessionId} opRef=${this.#opRef ?? "-"}`, "warn");
-				await this.#input.onRelayLost?.({ sessionId: this.sessionId, brokerGeneration: this.brokerGeneration });
+				await this.#input.onRelayLost?.({
+					sessionId: this.sessionId,
+					brokerGeneration: this.brokerGeneration,
+					opRef: this.#lostOpRef,
+				});
 			}
 			const sinceOpen = this.#runner.now() - openedAt;
 			this.#reopenFailures = sinceOpen < 5_000 ? this.#reopenFailures + 1 : 0;
@@ -667,7 +843,11 @@ class ManagedTailHandle implements TailHandle {
 		if (this.#reopenFailures >= STREAM_REOPEN_GIVE_UP) {
 			this.#input.onDiagnostic?.(`tail_stream_dead session=${this.sessionId} reopens=${this.#reopenFailures}`, "error");
 			await this.close();
-			await this.#input.onRelayDead?.({ sessionId: this.sessionId, brokerGeneration: this.brokerGeneration });
+			await this.#input.onRelayDead?.({
+				sessionId: this.sessionId,
+				brokerGeneration: this.brokerGeneration,
+				opRef: this.#lostOpRef,
+			});
 			return false;
 		}
 		const backoff = Math.min(30_000, REOPEN_BASE_BACKOFF_MS * 2 ** this.#reopenFailures);
@@ -729,6 +909,7 @@ class ManagedTailHandle implements TailHandle {
 		if (frame.type === "hello") {
 			if (typeof frame.connectionId === "string" && frame.connectionId.length > 0) {
 				this.#connectionId = frame.connectionId;
+				this.#connectionEpoch++;
 				this.#helloResolve?.();
 			}
 			return;
@@ -777,17 +958,52 @@ class ManagedTailHandle implements TailHandle {
 			);
 			return;
 		}
+		if (this.#input.onObserverLifecycle) {
+			const positioned = frame.type === "event";
+			const kind = positioned ? frame.kind : frame.type;
+			const payload = positioned ? recordOf(frame.payload) : frame;
+			if ((kind === "agent_start" || kind === "agent_end" || kind === "agent_failed") && payload) {
+				const commandId = payload.commandId ?? frame.commandId;
+				const turnId = payload.turnId ?? frame.turnId;
+				const correlated = commandId !== undefined || turnId !== undefined;
+				const key = JSON.stringify([kind, commandId, turnId]);
+				const last = this.#lastObserverLifecycle;
+				// The host broadcasts raw + positioned copies of one lifecycle boundary.
+				if (last?.key === key && last.positioned !== positioned) this.#lastObserverLifecycle = undefined;
+				else {
+					this.#lastObserverLifecycle = { key, positioned };
+					// Admit at receipt; the actor captures its observer identity now.
+					void Promise.resolve(this.#input.onObserverLifecycle?.(kind, correlated)).catch((error: unknown) =>
+						this.#input.onDiagnostic?.(
+							`agent_run_observer_lost origin=${this.#input.originKey ?? "-"} session=${this.sessionId} reason=callback_failed detail=${sanitizeDiagnostic(messageOf(error))}`,
+							"warn",
+						),
+					);
+				}
+			}
+		}
 		for (const decoded of decodeStreamFrame(frame)) this.#accept(decoded);
 	}
 
 	#accept(frame: TailFrame): void {
+		frame = { ...frame, receiptOpRef: this.#opRef };
 		if (frame.kind === "unknown" && this.#unknownDiagnostics < UNKNOWN_KIND_DIAGNOSTIC_CAP) {
 			this.#unknownDiagnostics++;
 			this.#input.onDiagnostic?.(`unknown_runtime_event session=${this.sessionId} kind=${frame.rawKind}`, "warn");
 		}
-		if (frame.commandId === undefined && frame.turnId === undefined) {
-			// Uncorrelated: lifecycle noise (activity, identity_header, notifications
-			// turn_stream). Only the idle marker matters to the actor.
+		const correlated = frame.commandId !== undefined || frame.turnId !== undefined;
+		if (!correlated) {
+			// The SDK sends content to the original submitting connection, or an
+			// uncorrelated copy to explicitly negotiated session observers. Never
+			// invent an attempt correlation for that copy, even on a running handle.
+			if (this.#opRef && SESSION_CONTENT_KINDS.has(frame.rawKind)) {
+				try {
+					this.#input.onSessionActivity?.();
+				} catch {
+					this.#input.onDiagnostic?.(`tail_session_activity_failed session=${this.sessionId}`, "warn");
+				}
+			}
+			// Lifecycle/idle broadcasts still reach the actor as a status hint.
 			if (!frame.idle) return;
 		} else if (!this.#matchesTurn(frame)) {
 			if (this.#droppedForeign++ === 0)
@@ -798,12 +1014,17 @@ class ManagedTailHandle implements TailHandle {
 			return;
 		}
 		// Only the turn's own activity moves the stall clock: hello, request
-		// replies and unrelated notifications say nothing about the turn.
-		this.#lastEventAt = this.#runner.now();
-		this.#stallReported = false;
+		// replies, unrelated notifications and uncorrelated lifecycle/idle
+		// broadcasts (which reach every relay on the session) say nothing about
+		// the turn. A stray uncorrelated end during a stall must not restart it.
+		if (correlated) {
+			this.#lastEventAt = this.#runner.now();
+			this.#stallReported = false;
+		}
+		if (!frame.idle) this.#input.onTurnActivity?.();
 		this.#deliveries = this.#deliveries
 			.then(async () => {
-				if (this.#closed) return;
+				if (this.#closed || frame.receiptOpRef !== this.#opRef) return;
 				await this.#input.onFrame?.(frame);
 			})
 			.catch((error: unknown) => {
@@ -824,6 +1045,13 @@ class ManagedTailHandle implements TailHandle {
 		if (this.#opRef === undefined) return false;
 		const known = this.#correlation;
 		if (known.commandId === undefined && known.turnId === undefined) {
+			// History prevents provisional adoption, not an authoritative receipt
+			// from naming the current turn. Once known, correlation matching wins.
+			if (
+				(frame.commandId && this.#previousCommandIds.has(frame.commandId)) ||
+				(frame.turnId && this.#previousTurnIds.has(frame.turnId))
+			)
+				return false;
 			this.#correlation = {
 				...(frame.commandId ? { commandId: frame.commandId } : {}),
 				...(frame.turnId ? { turnId: frame.turnId } : {}),
@@ -858,17 +1086,9 @@ class ManagedTailHandle implements TailHandle {
 				definitions: { methods: ["request"] },
 			}),
 		);
-		// Register for 'ui' capability with select and confirm methods
-		const uiId = `gw-ui-${this.brokerGeneration}-${this.sessionId}`;
-		stream.write(
-			JSON.stringify({
-				type: "register_provider",
-				id: uiId,
-				connectionId: this.#connectionId,
-				capability: "ui",
-				definitions: { methods: ["select", "confirm"] },
-			}),
-		);
+		// Do not advertise `ui`: GJC treats any UI provider registration as support
+		// for `ui.elicit`, which this gateway does not handle. Selector asks use the
+		// permission provider when the transport supports interactive panels.
 		// Start heartbeat timer to keep leases alive
 		this.#startHeartbeat();
 	}
@@ -971,6 +1191,7 @@ class ManagedTailHandle implements TailHandle {
 	async close(): Promise<void> {
 		if (this.#closed) return;
 		this.#closed = true;
+		this.#input.onClosed?.();
 		// Clear heartbeat timer
 		if (this.#heartbeatTimer) {
 			clearInterval(this.#heartbeatTimer);

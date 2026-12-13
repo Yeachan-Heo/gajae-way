@@ -40,7 +40,9 @@ function sources(overrides: Partial<RuntimeCycleSources> = {}): RuntimeCycleSour
 		memoryIntents: new Map(),
 		memoryGitIndexLock: null,
 		monitorStages: new Map(),
+		monitorFailures: [],
 		monitorAuthoringLost: [],
+		silentOrigins: [],
 		memoryClosing: false,
 		instanceId: "test-instance",
 		activeLanes: 0,
@@ -78,10 +80,19 @@ const boundSession = {
 
 describe("runtime cycle projection", () => {
 	test("a gjc newer than the verified contract is a gate; verified and unknown versions are not", () => {
-		expect(projectRuntimeCycle(sources({ gjcVersion: "0.19.0" }), generatedAt).gates).toContain(
+		expect(projectRuntimeCycle(sources({ gjcVersion: "0.23.0" }), generatedAt).gates).toContain(
 			"gjc_unverified_version",
 		);
-		expect(projectRuntimeCycle(sources({ gjcVersion: "0.18.7" }), generatedAt).gates).not.toContain(
+		expect(projectRuntimeCycle(sources({ gjcVersion: "0.22.0" }), generatedAt).gates).not.toContain(
+			"gjc_unverified_version",
+		);
+		expect(projectRuntimeCycle(sources({ gjcVersion: "0.21.0" }), generatedAt).gates).not.toContain(
+			"gjc_unverified_version",
+		);
+		expect(projectRuntimeCycle(sources({ gjcVersion: "0.20.0" }), generatedAt).gates).not.toContain(
+			"gjc_unverified_version",
+		);
+		expect(projectRuntimeCycle(sources({ gjcVersion: "0.19.3" }), generatedAt).gates).not.toContain(
 			"gjc_unverified_version",
 		);
 		expect(projectRuntimeCycle(sources({ gjcVersion: undefined }), generatedAt).gates).not.toContain(
@@ -614,5 +625,51 @@ describe("runtime cycle projection", () => {
 		);
 		expect(result.sessions).toHaveLength(1);
 		expect(result.sessions[0].originKey).toBe(boundSession.origin_key);
+	});
+
+	test("runtime-cycle diagnostics include only the five newest monitor failures", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-monitor-failures-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		try {
+			for (let index = 0; index < 6; index++) {
+				const eventId = `failure-${index}`;
+				database.transaction((tx) => {
+					database.monitors.eventCreate(tx, {
+						eventId,
+						monitorId: "monitor-1",
+						eventType: "memory.audit",
+						payloadJson: "{}",
+						firedAt: new Date(index).toISOString(),
+					});
+					database.monitors.eventUpdate(tx, eventId, "failed");
+					database.monitors.failureRecord(
+						tx,
+						eventId,
+						"internal_error",
+						index === 5
+							? "delivery failed: https://api.example/private-token; inspect /opt/app/credentials with spaces.json"
+							: '{"causeCode":"sdk_prompt_terminal_failed","message":"The model is temporarily unavailable"}',
+					);
+				});
+			}
+			const result = new RuntimeCycleProjector(database, { queueDepth: 0 }).project();
+			expect(result.monitorFailures.map((failure) => failure.eventId)).toEqual([
+				"failure-5",
+				"failure-4",
+				"failure-3",
+				"failure-2",
+				"failure-1",
+			]);
+			expect(result.monitorFailures[0]).toMatchObject({
+				code: "internal_error",
+				detail: "delivery failed: [url] inspect [path]",
+				stage: "failed",
+			});
+			expect(result.monitorFailures[0]?.detail).not.toContain("api.example");
+			expect(result.monitorFailures[0]?.detail).not.toContain("/opt/app");
+		} finally {
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
 	});
 });

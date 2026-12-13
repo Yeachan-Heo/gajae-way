@@ -14,12 +14,14 @@ export const SUPPORTED_PROFILE_VERSIONS: readonly string[] = ["0.1", "1.0"];
 
 /** Capability identifiers advertised at negotiation. Grows additively per phase. */
 export const CAPABILITIES = [
-	/** Core gateway lifecycle verbs: gateway.status, gateway.shutdown. */
+	/** Core gateway lifecycle verbs: status, shutdown, and a persona-turn restart drain. */
 	"gateway.core",
 	/** Loopback chat verbs: chat.send + chat.* events (P0). */
 	"chat.loopback",
 	/** Emoji reactions in both directions: chat.react + engagement.reaction. */
 	"chat.reactions",
+	/** Durable native image inputs on chat.send. */
+	"chat.images",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
@@ -37,6 +39,26 @@ export interface HelloPayload {
 	 * against the previous gateway generation (issue #251).
 	 */
 	readonly clientInfo?: { readonly name?: string; readonly version?: string; readonly startedAt?: string };
+	/**
+	 * Platform user ids the ADAPTER resolved as owners of its own application,
+	 * reported only by an authenticated adapter connection and accepted only for
+	 * `platform`'s origins (issue #862). The Discord adapter resolves the
+	 * application owner (`client.application.fetch()`: the `owner` user, or
+	 * every accepted team member when the owner is a Team); it is owner
+	 * evidence, never a credential, and an explicit `ownerTarget` on the gateway
+	 * still supersedes it. Absent, empty, or unknown-platform keeps every gate
+	 * closed.
+	 *
+	 * `mediaDirectories` names the directories the adapter itself uploads
+	 * `MEDIA:` files from (the Discord adapter's config, #731). The gateway only
+	 * uses it to tell `platform`'s sessions where outbound files must live;
+	 * absent or empty means the adapter sends no files.
+	 */
+	readonly adapter?: {
+		readonly platform: string;
+		readonly ownerIds?: readonly string[];
+		readonly mediaDirectories?: readonly string[];
+	};
 }
 
 export interface NegotiatedPayload {

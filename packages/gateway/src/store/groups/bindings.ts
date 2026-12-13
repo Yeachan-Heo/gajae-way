@@ -352,7 +352,7 @@ export class BindingsGroup {
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT origin_key, origin_ref_json, gjc_session_id, epoch, created_at, last_activity_at, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions ORDER BY created_at",
+				"SELECT origin_key, origin_ref_json, gjc_session_id, epoch, created_at, last_activity_at, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions ORDER BY created_at, origin_key",
 			)
 			.all() as Array<{
 			origin_key: string;
@@ -642,7 +642,8 @@ export class BindingsGroup {
 			if (job.jobId !== row.job_id) throw new Error("invalid lane job identity");
 			if (
 				!this.isQuarantined("work", job.jobId) &&
-				(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+				(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+					!["done", "aborted", "disposed"].includes(job.state))
 			)
 				openWork++;
 		}
@@ -802,4 +803,303 @@ export class BindingsGroup {
 			)
 			.run(tx, brokerAuthorityKey(authority), sessionId, cursor, new Date().toISOString());
 	}
+
+	/**
+	 * Records the intent of one broker mutation before it is issued, or returns the
+	 * row a previous attempt left. A `pending` row means an earlier call may or may
+	 * not have reached the broker (crash, restart, torn transport): the caller
+	 * replays it under the SAME `operationRef`. A `complete` row carries the
+	 * original result and the broker is not called again. The exception is an
+	 * authenticated busy refusal: the same prompt fingerprint may atomically
+	 * re-arm that unused reference before another submission.
+	 */
+	beginBrokerOperation(
+		tx: WriteTx,
+		authority: BrokerAuthority,
+		input: {
+			readonly operation: BrokerOperationKind;
+			readonly scope: string;
+			readonly operationRef: string;
+			readonly requestJson: string;
+		},
+	): BrokerOperationRecord {
+		this.assertAuthority(authority);
+		const key = brokerAuthorityKey(authority);
+		const existing = this.#db
+			.prepare(
+				"SELECT operation, scope, operation_ref, request_json, state, result_json FROM broker_operations WHERE authority_key = ? AND operation = ? AND scope = ?",
+			)
+			.getWithWrite(tx, key, input.operation, input.scope) as BrokerOperationRow | null;
+		if (existing) return brokerOperationRecord(existing);
+		this.#db
+			.prepare(
+				"INSERT INTO broker_operations(authority_key, operation, scope, operation_ref, request_json, state, created_at) VALUES (?, ?, ?, ?, ?, 'pending', ?)",
+			)
+			.run(tx, key, input.operation, input.scope, input.operationRef, input.requestJson, new Date().toISOString());
+		return { ...input, state: "pending", resumed: false };
+	}
+
+	/** Claim a known-refused prompt immediately before submission, not during preflight. */
+	rearmBrokerPromptOperation(
+		tx: WriteTx,
+		authority: BrokerAuthority,
+		intent: BrokerOperationRecord,
+	): BrokerOperationRecord {
+		this.assertAuthority(authority);
+		const existing = this.#db
+			.prepare(
+				"SELECT operation, scope, operation_ref, request_json, state, result_json FROM broker_operations WHERE authority_key = ? AND operation = 'turn.prompt' AND scope = ?",
+			)
+			.getWithWrite(tx, brokerAuthorityKey(authority), intent.scope) as BrokerOperationRow | null;
+		if (
+			!existing ||
+			intent.operation !== "turn.prompt" ||
+			existing.operation_ref !== intent.operationRef ||
+			existing.request_json !== intent.requestJson
+		)
+			throw new Error("prompt refusal identity changed before submission");
+		const record = brokerOperationRecord(existing);
+		if (!isBrokerPromptBusyRefusal(record)) return record;
+		const changed = this.#db
+			.prepare(
+				"UPDATE broker_operations SET state = 'pending', result_json = NULL, completed_at = NULL WHERE authority_key = ? AND operation = 'turn.prompt' AND scope = ? AND operation_ref = ? AND request_json = ? AND state = 'complete' AND result_json = ?",
+			)
+			.run(
+				tx,
+				brokerAuthorityKey(authority),
+				intent.scope,
+				intent.operationRef,
+				intent.requestJson,
+				JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL),
+			).changes;
+		if (changed !== 1) throw new Error("busy prompt refusal could not be re-armed");
+		return {
+			operation: "turn.prompt",
+			scope: intent.scope,
+			operationRef: intent.operationRef,
+			requestJson: intent.requestJson,
+			state: "pending",
+			resumed: false,
+		};
+	}
+
+	/** Stores the broker's answer for a pending operation; a retry of the same operation then returns it. */
+	completeBrokerOperation(
+		tx: WriteTx,
+		authority: BrokerAuthority,
+		operation: BrokerOperationKind,
+		scope: string,
+		operationRef: string,
+		resultJson: string,
+	): void {
+		this.assertAuthority(authority);
+		const changed = this.#db
+			.prepare(
+				"UPDATE broker_operations SET state = 'complete', result_json = ?, completed_at = ? WHERE authority_key = ? AND operation = ? AND scope = ? AND operation_ref = ? AND state = 'pending'",
+			)
+			.run(
+				tx,
+				resultJson,
+				new Date().toISOString(),
+				brokerAuthorityKey(authority),
+				operation,
+				scope,
+				operationRef,
+			).changes;
+		if (changed !== 1) {
+			// A concurrent same-reference caller can have completed a re-armed
+			// prompt while the original caller was waiting out a busy refusal.
+			const existing = this.brokerOperation(authority, operation, scope);
+			if (
+				operation === "turn.prompt" &&
+				existing?.operationRef === operationRef &&
+				existing.state === "complete" &&
+				existing.resultJson === resultJson
+			)
+				return;
+			throw new Error(`broker operation ${operation} ${operationRef} is not pending`);
+		}
+	}
+
+	/**
+	 * Drops an operation row: the broker definitively refused it (nothing applied),
+	 * or the caller recorded the outcome in its own durable state in this same
+	 * transaction and the intent must not be served to any later attempt.
+	 */
+	releaseBrokerOperation(
+		tx: WriteTx,
+		authority: BrokerAuthority,
+		operation: BrokerOperationKind,
+		scope: string,
+		operationRef: string,
+	): void {
+		this.assertAuthority(authority);
+		this.#db
+			.prepare(
+				"DELETE FROM broker_operations WHERE authority_key = ? AND operation = ? AND scope = ? AND operation_ref = ?",
+			)
+			.run(tx, brokerAuthorityKey(authority), operation, scope, operationRef);
+	}
+
+	/**
+	 * Called after a non-work owner durably abandons this prompt in the same
+	 * transaction. Absence or age alone never authorizes this release.
+	 */
+	abandonBrokerPromptBusyRefusal(
+		tx: WriteTx,
+		owner: { sessionId: string; opRef: string; originKey: string; epoch: number; repo: string },
+	): number {
+		if (owner.originKey.startsWith("work/task/")) return 0;
+		return this.#db
+			.prepare(
+				`DELETE FROM broker_operations
+				WHERE operation = 'turn.prompt' AND scope = ? AND operation_ref = ?
+					AND state = 'complete' AND result_json = ?
+					AND EXISTS (
+						SELECT 1 FROM broker_owned_bindings binding
+						JOIN broker_authority authority ON authority.authority_key = binding.authority_key
+						WHERE authority.singleton = 1 AND binding.authority_key = broker_operations.authority_key
+							AND binding.session_id = ? AND binding.origin_key = ? AND binding.epoch = ? AND binding.repo = ?
+					)
+					AND NOT EXISTS (SELECT 1 FROM work_attempt_runtime WHERE op_ref = broker_operations.operation_ref)
+					AND NOT EXISTS (
+						SELECT 1 FROM inbound_messages WHERE turn_op_ref = broker_operations.operation_ref
+							AND turn_state IN ('bound', 'accepted')
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM meta WHERE key GLOB 'monitor_authoring_turn:*' AND
+							CASE WHEN json_valid(value) THEN
+								json_type(value, '$.opRef') IS NOT 'text'
+								OR json_type(value, '$.sessionId') IS NOT 'text'
+								OR json_extract(value, '$.opRef') = broker_operations.operation_ref
+							ELSE 1 END
+					)`,
+			)
+			.run(
+				tx,
+				JSON.stringify([owner.sessionId, owner.opRef]),
+				owner.opRef,
+				JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL),
+				owner.sessionId,
+				owner.originKey,
+				owner.epoch,
+				owner.repo,
+			).changes;
+	}
+
+	/**
+	 * Bounds the journal: completed operations older than `completedBefore` and
+	 * old pending close intents. Pending creates and prompts are never age-pruned:
+	 * a create may have applied before its binding was recorded, and an unknown
+	 * prompt status never authorizes resending its non-idempotent clientRef.
+	 * Busy refusals retain their fingerprint while retry/recovery is unresolved.
+	 * Only a durably settled work attempt with matching current-authority
+	 * ownership makes its refusal eligible for the normal completed cutoff.
+	 */
+	pruneBrokerOperations(
+		tx: WriteTx,
+		cutoff: { readonly completedBefore: string; readonly pendingBefore: string },
+	): number {
+		return this.#db
+			.prepare(
+				`DELETE FROM broker_operations
+				WHERE (state = 'complete' AND completed_at < ? AND (
+					operation != 'turn.prompt' OR COALESCE(result_json, '') != ? OR EXISTS (
+						SELECT 1 FROM work_attempt_runtime runtime
+						JOIN lane_jobs job ON job.job_id = runtime.job_id AND job.lane_key = runtime.lane_key
+						JOIN broker_owned_bindings owner ON owner.session_id = runtime.session_id
+						JOIN broker_authority authority ON authority.authority_key = owner.authority_key
+						WHERE authority.singleton = 1
+							AND owner.authority_key = broker_operations.authority_key
+							AND runtime.op_ref = broker_operations.operation_ref
+							AND broker_operations.scope = json_array(runtime.session_id, runtime.op_ref)
+							AND runtime.settled_at IS NOT NULL
+							AND json_extract(runtime.record_json, '$.settledAt') = runtime.settled_at
+							AND owner.origin_key = json_extract(runtime.record_json, '$.sessionKey')
+							AND owner.epoch = json_extract(runtime.record_json, '$.epoch')
+							AND owner.repo = json_extract(runtime.record_json, '$.cwd')
+							AND NOT EXISTS (
+								SELECT 1 FROM broker_quarantine quarantine
+								WHERE quarantine.kind = 'work' AND quarantine.subject_id = runtime.job_id
+							)
+					)
+				)) OR (state = 'pending' AND operation IN ('session.close', 'session.close_if_idle') AND created_at < ?)`,
+			)
+			.run(tx, cutoff.completedBefore, JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL), cutoff.pendingBefore).changes;
+	}
+
+	brokerOperation(
+		authority: BrokerAuthority,
+		operation: BrokerOperationKind,
+		scope: string,
+	): BrokerOperationRecord | undefined {
+		const row = this.#db
+			.prepare(
+				"SELECT operation, scope, operation_ref, request_json, state, result_json FROM broker_operations WHERE authority_key = ? AND operation = ? AND scope = ?",
+			)
+			.get(brokerAuthorityKey(authority), operation, scope) as BrokerOperationRow | null;
+		return row ? brokerOperationRecord(row) : undefined;
+	}
+
+	/** Observation only (#688): whether any authority holds a durable `busy` refusal for this prompt op-ref. */
+	promptBusyRefused(operationRef: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM broker_operations WHERE operation = 'turn.prompt' AND operation_ref = ? AND state = 'complete' AND result_json = ? LIMIT 1",
+				)
+				.get(operationRef, JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL)) !== null
+		);
+	}
+}
+
+/**
+ * `session.close` is the forced close; `session.close_if_idle` is the same broker op
+ * sent with `ifIdle: true`. Separate rows keep a replay from turning one kind into
+ * the other under a shared idempotency key.
+ */
+export type BrokerOperationKind = "session.create" | "turn.prompt" | "session.close" | "session.close_if_idle";
+
+/** Normalized authenticated control refusal, never an accepted prompt receipt. */
+export const BROKER_PROMPT_BUSY_REFUSAL = { ok: false, error: { code: "busy" } } as const;
+
+export function isBrokerPromptBusyRefusal(record: BrokerOperationRecord | undefined): boolean {
+	return (
+		record?.operation === "turn.prompt" &&
+		record.state === "complete" &&
+		record.resultJson === JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL)
+	);
+}
+
+export interface BrokerOperationRecord {
+	readonly operation: BrokerOperationKind;
+	readonly scope: string;
+	/** The broker-side dedup reference: `--idempotency-key` for global ops, `clientRef` for prompts. */
+	readonly operationRef: string;
+	readonly requestJson: string;
+	readonly state: "pending" | "complete";
+	readonly resultJson?: string;
+	/** True when an earlier attempt left this row, false when this call recorded the intent. */
+	readonly resumed: boolean;
+}
+
+interface BrokerOperationRow {
+	operation: BrokerOperationKind;
+	scope: string;
+	operation_ref: string;
+	request_json: string;
+	state: "pending" | "complete";
+	result_json: string | null;
+}
+
+function brokerOperationRecord(row: BrokerOperationRow): BrokerOperationRecord {
+	return {
+		operation: row.operation,
+		scope: row.scope,
+		operationRef: row.operation_ref,
+		requestJson: row.request_json,
+		state: row.state,
+		...(row.result_json !== null ? { resultJson: row.result_json } : {}),
+		resumed: true,
+	};
 }

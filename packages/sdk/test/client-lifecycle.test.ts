@@ -2,13 +2,13 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROFILE_VERSION } from "@gajae-gateway/protocol";
+import { type HelloPayload, negotiate, PROFILE_VERSION } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "../src/client";
 
 type Peer = { end(): void; write(data: string): unknown };
 
 async function withSocket(
-	configure: (socket: Peer, frame: { type: string; id?: string; verb?: string }) => void,
+	configure: (socket: Peer, frame: { type: string; id?: string; verb?: string; params?: unknown }) => void,
 	body: (path: string, peers: Set<Peer>) => Promise<void>,
 ): Promise<void> {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-sdk-lifecycle-"));
@@ -52,6 +52,35 @@ function negotiated(): string {
 	})}\n`;
 }
 
+test("required image capability refuses a text-only gateway before any request", async () => {
+	let requests = 0;
+	let requirements: readonly string[] | undefined;
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "request") requests++;
+			if (frame.type !== "hello") return;
+			const hello = (frame as unknown as { payload: HelloPayload }).payload;
+			requirements = hello.requiredCapabilities;
+			const result = negotiate(hello, [PROFILE_VERSION], ["chat.loopback"]);
+			if (result.ok) throw new Error("image client must reject text-only gateway");
+			socket.write(
+				`${JSON.stringify({
+					v: PROFILE_VERSION,
+					type: "error",
+					error: { code: result.code, message: result.detail },
+				})}\n`,
+			);
+		},
+		async (path) => {
+			await expect(
+				GajaewayClient.connectSocket(path, { requiredCapabilities: ["chat.images"], requestTimeoutMs: 500 }),
+			).rejects.toThrow("chat.images");
+			expect(requirements).toEqual(["chat.images"]);
+			expect(requests).toBe(0);
+		},
+	);
+});
+
 test("invalid request params do not leak pending work or disconnect the client", async () => {
 	let held: { socket: Peer; id: string } | undefined;
 	let requests = 0;
@@ -86,6 +115,29 @@ test("invalid request params do not leak pending work or disconnect the client",
 			expect(requests).toBe(2);
 			expect(disconnects).toBe(0);
 			await client.close();
+		},
+	);
+});
+
+test("opsCycle without paging params stays parameterless for older-gateway safety", async () => {
+	let request: { type: string; verb?: string; params?: unknown } | undefined;
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "hello") socket.write(negotiated());
+			if (frame.type !== "request") return;
+			if (!frame.id) throw new Error("request missing id");
+			request = frame;
+			socket.write(`${JSON.stringify({ v: PROFILE_VERSION, type: "response", id: frame.id, result: {} })}\n`);
+		},
+		async (path) => {
+			const client = await GajaewayClient.connectSocket(path);
+			try {
+				await client.opsCycle();
+				expect(request?.verb).toBe("ops.cycle");
+				expect(Object.hasOwn(request ?? {}, "params")).toBe(false);
+			} finally {
+				await client.close();
+			}
 		},
 	);
 });

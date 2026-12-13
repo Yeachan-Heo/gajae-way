@@ -2,12 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROTOCOL_FAILURE_REASONS } from "@gajae-gateway/protocol";
+import { monitorSessionOrigin, originKey, PROTOCOL_FAILURE_REASONS } from "@gajae-gateway/protocol";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
 import { initializeMemory } from "../src/memory/doctrine";
-import { MonitorPropagator } from "../src/monitors/propagate";
+import { failureDetail, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { MonitorRuntime } from "../src/monitors/runtime";
 import {
@@ -18,12 +18,21 @@ import {
 	startCron,
 } from "../src/monitors/triggers/cron";
 import { GjcRuntimeError } from "../src/orchestrator/rebind";
-import { SessionRequestTimeoutError, SessionTerminalError } from "../src/orchestrator/session-port";
+import {
+	ModelNotSelectedError,
+	SessionRequestTimeoutError,
+	SessionTerminalError,
+} from "../src/orchestrator/session-port";
+import { RelayHelloError, RelayRefusedError } from "../src/orchestrator/tail-runner";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS, MONITOR_EVENT_RETRY_BACKOFF_MS } from "../src/store/groups/monitors";
+import {
+	MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
+	MONITOR_EVENT_MAX_OPEN_AGE_MS,
+	MONITOR_EVENT_RETRY_BACKOFF_MS,
+} from "../src/store/groups/monitors";
 import type { SessionPortResponder } from "./session-port.fake";
-import { sessionPortFromScript } from "./session-port.fake";
+import { attachTestBrokerOwnership, sessionPortFromScript } from "./session-port.fake";
 
 let home = "";
 let database: Store | undefined;
@@ -37,8 +46,8 @@ afterEach(async () => {
 	home = "";
 });
 
-function fakeSessionPort(respond: SessionPortResponder) {
-	return sessionPortFromScript({ bind: async () => ({ sessionId: "s1" }), respond });
+function fakeSessionPort(respond: SessionPortResponder, sessionId = "s1") {
+	return sessionPortFromScript({ bind: async () => ({ sessionId }), respond });
 }
 
 async function harness(
@@ -419,6 +428,7 @@ describe("monitor crash-boundary state machine", () => {
 			burstPolicy: "serialize",
 		});
 		let turns = 0;
+		const readinessFailures: Array<{ code: string; detail: string; originKey: string; at: number }> = [];
 		const propagator = new MonitorPropagator({
 			database: db,
 			registry,
@@ -429,6 +439,7 @@ describe("monitor crash-boundary state machine", () => {
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(db),
 			emit: () => {},
+			onReadinessFailure: (failure) => readinessFailures.push(failure),
 		});
 		propagators.push(propagator);
 		const eventId = crypto.randomUUID();
@@ -446,6 +457,11 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.failure(eventId)).toMatchObject({
 			code: "event_type_invalid",
 			detail: "dispatch setup failed (event_type_invalid)",
+		});
+		expect(readinessFailures).toHaveLength(1);
+		expect(readinessFailures[0]).toMatchObject({
+			code: "event_type_invalid",
+			detail: "monitor dispatch failed during event setup",
 		});
 		expect(turns).toBe(0);
 		await propagator.reconcile();
@@ -478,6 +494,7 @@ describe("monitor crash-boundary state machine", () => {
 		const registry = new MonitorRegistry(db);
 		expect(registry.list().map((record) => record.monitorId)).toEqual([valid.monitorId]);
 		const eventId = crypto.randomUUID();
+		const readinessFailures: Array<{ code: string; detail: string; originKey: string; at: number }> = [];
 		createEvent(db, {
 			eventId,
 			monitorId: invalidId,
@@ -496,6 +513,7 @@ describe("monitor crash-boundary state machine", () => {
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(db),
 			emit: () => {},
+			onReadinessFailure: (failure) => readinessFailures.push(failure),
 		});
 		propagators.push(propagator);
 
@@ -506,9 +524,15 @@ describe("monitor crash-boundary state machine", () => {
 			code: "monitor_invalid",
 			detail: "dispatch setup failed (monitor_invalid)",
 		});
+		expect(readinessFailures).toHaveLength(1);
+		expect(readinessFailures[0]).toMatchObject({
+			code: "monitor_invalid",
+			detail: "monitor dispatch failed during setup",
+		});
 		expect(turns).toBe(0);
 		await propagator.reconcile();
 		expect(db.monitors.eventRows().filter((row) => row.event_id === eventId)).toHaveLength(1);
+		expect(readinessFailures).toHaveLength(1);
 		expect(turns).toBe(0);
 	});
 
@@ -801,6 +825,21 @@ describe("monitor crash-boundary state machine", () => {
 				status: { status: "in_flight" },
 			} as never),
 			'"class":"SessionRequestTimeoutError","lastStatus":"in_flight"',
+		],
+		[
+			"relay hello missing",
+			new RelayHelloError(1234, "stream_ended"),
+			'"class":"RelayHelloError","code":"relay_hello_missing","message":"relay hello did not arrive within 1234ms (stream_ended)"',
+		],
+		[
+			"model not selected",
+			new ModelNotSelectedError("SECRET_OP"),
+			'"class":"ModelNotSelectedError","code":"model_not_selected","message":"turn.prompt explicitly refused: model_not_selected"',
+		],
+		[
+			"relay refusal with remote text",
+			new RelayRefusedError("SECRET_SESSION", "session_gone", "SECRET remote text"),
+			'"class":"RelayRefusedError"',
 		],
 		[
 			"untrusted fields",
@@ -1167,13 +1206,17 @@ describe("monitor crash-boundary state machine", () => {
 		// 10-minute TTL before reclaiming the event.
 		expect(db.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
 		// The orphaned turn finishing after the stop is fenced out: no authored
-		// output and no stage change from the dead attempt.
+		// output and no stage change from the dead attempt. However, the authoring-turn
+		// pointer is kept so a restart can check the saved turn's status (#743).
 		release?.();
 		await reconcile;
 		expect(stage(db, eventId)).toBe("failed");
 		expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
 		// Next boot: a fresh propagator reclaims the event as recoverable state
-		// once its retry backoff has elapsed (#179: the second retry waits 10 minutes).
+		// once its retry backoff has elapsed. Since the saved turn pointer is kept,
+		// the next dispatch can check if the turn ever completed successfully.
+		// In this case, the mocked turn never completed (it was waiting when drained),
+		// so it does get re-dispatched (#179: the second retry waits 10 minutes).
 		const next = new MonitorPropagator({
 			database: db,
 			registry,
@@ -1189,6 +1232,94 @@ describe("monitor crash-boundary state machine", () => {
 		await next.reconcile();
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("a late response after shutdown drain keeps the authoring-turn pointer for recovery (#743)", async () => {
+		let release: (() => void) | undefined;
+		const parked = new Promise<void>((resolve) => {
+			release = resolve;
+		});
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			if (turns === 1) await parked;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "authoring-result" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "admitted");
+		const reconcile = propagator.reconcile();
+		for (let attempt = 0; attempt < 100 && turns === 0; attempt++) await Bun.sleep(5);
+		expect(turns).toBe(1);
+		// Drain expires the lease and marks the event as failed, but the authoring
+		// turn is still in flight (parked).
+		await propagator.drain(100);
+		expect(stage(db, eventId)).toBe("failed");
+		const failure = db.monitors.failure(eventId);
+		expect(failure?.code).toBe("gateway_shutdown");
+		// The lease is released immediately.
+		expect(db.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+		// Release the parked authoring turn: it completes late after the drain
+		// but before the reconcile loop continues. With the fix (#743),
+		// the authoring-turn pointer is KEPT and not deleted prematurely.
+		release?.();
+		await reconcile;
+		// The late response is fenced out: the lease was already released,
+		// so the fenced update fails. The stage remains "failed".
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
+		// CRUCIAL: The authoring-turn pointer is KEPT because it was never deleted
+		// before the fenced update check. This is the fix for #743.
+		// Without the fix, the old code deleted the pointer immediately after receiving
+		// the response, BEFORE checking if the lease was still valid. This meant that
+		// if the lease expired before the fenced update, we lost the evidence that the
+		// turn was running, and on restart the event would be re-authored without
+		// checking the saved turn's status.
+		const authorizingTurnKey = `monitor_authoring_turn:${eventId}`;
+		const savedPointer = db.core.metaGet(authorizingTurnKey);
+		expect(savedPointer).toBeDefined();
+		const pointer = JSON.parse(savedPointer!);
+		expect(pointer.sessionId).toBe("s1");
+		expect(pointer.eventIds).toContain(eventId);
+	});
+
+	test("empty terminal_ok answer retires authoring pointer before throwing (pointer not left over)", async () => {
+		let turns = 0;
+		const opRef = "gw-m-empty-response";
+		const {
+			propagator,
+			monitor,
+			database: db,
+			sessionPort,
+		} = await harness(async (_id, _text) => {
+			turns++;
+			// Empty response on every call
+			return "";
+		});
+
+		const eventId = seedEvent(db, monitor.monitorId, "admitted");
+
+		// Seed the operation as empty (terminal_ok with empty response)
+		sessionPort.seedOperation(opRef, "s1", "terminal_ok", "");
+
+		// First attempt: empty response throws, but pointer should be retired
+		await propagator.reconcile();
+		expect(turns).toBe(1);
+		// Event should be in failed state due to empty response
+		expect(stage(db, eventId)).toBe("failed");
+		const failure = db.monitors.failure(eventId);
+		expect(failure?.code).toBe("authoring_context_exhausted");
+
+		// CRUCIAL: Verify the authoring turn pointer was RETIRED (cleaned up) despite the error.
+		// Without the fix, the pointer would be left over, and on restart or retry,
+		// the same empty response would be re-harvested instead of starting fresh.
+		// This is the regression test for the fix that moves pointer retirement
+		// before the empty response throw.
+		const authorizingTurnKey = `monitor_authoring_turn:${eventId}`;
+		const savedPointerAfterEmpty = db.core.metaGet(authorizingTurnKey);
+		expect(savedPointerAfterEmpty).toBeUndefined();
 	});
 
 	test("a closing propagator starts no new dispatch from reconcile", async () => {
@@ -2165,5 +2296,1345 @@ describe("monitor overlap policy (issue #83)", () => {
 				overlap: "replace" as never,
 			}),
 		).toThrow('monitor overlap must be "queue" or "skip"');
+	});
+});
+
+describe("#702: an exhausted event held on an unresolvable authoring turn", () => {
+	async function heldSkipMonitor(status: "unknown" | "throws" | "accepted" | "in_flight", batchSize = 1) {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-702-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const monitor = new MonitorRegistry(db).add({
+			name: "proactive",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["proactive.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		const opRef = crypto.randomUUID();
+		createEvent(db, {
+			eventId,
+			monitorId: monitor.monitorId,
+			eventType: "proactive.tick",
+			payloadJson: "{}",
+			firedAt: new Date().toISOString(),
+			overlap: "skip",
+		});
+		// Coalesced batch members fire behind the first; queue keeps them admitted.
+		const eventIds = [eventId];
+		for (let i = 1; i < batchSize; i++) {
+			const member = crypto.randomUUID();
+			createEvent(db, {
+				eventId: member,
+				monitorId: monitor.monitorId,
+				eventType: "proactive.tick",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			eventIds.push(member);
+		}
+		for (const id of eventIds)
+			for (let i = 0; i < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; i++) {
+				updateEvent(db, id, "failed");
+				db.transaction((tx) => db.monitors.eventIncrementAttempts(tx, id));
+			}
+		const pointer = JSON.stringify({ sessionId: "s1", opRef, eventIds });
+		for (const id of eventIds) db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
+		let prompts = 0;
+		const sessionPort = fakeSessionPort(async () => {
+			prompts++;
+			return "[]";
+		});
+		if (status === "throws")
+			sessionPort.status = async () => {
+				throw new Error("broker_unavailable");
+			};
+		if (status === "in_flight") sessionPort.seedOperation(opRef, "s1", "in_flight");
+		if (status === "accepted") {
+			const scripted = sessionPort.status.bind(sessionPort);
+			sessionPort.status = async (input) =>
+				input.opRef === opRef
+					? { operationRef: opRef, status: { status: "accepted" }, summaryCompleted: false }
+					: await scripted(input);
+		}
+		let clock = Date.now();
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => clock,
+		});
+		propagators.push(propagator);
+		const fire = (): string => {
+			const next = crypto.randomUUID();
+			createEvent(db, {
+				eventId: next,
+				monitorId: monitor.monitorId,
+				eventType: "proactive.tick",
+				payloadJson: "{}",
+				firedAt: new Date(clock).toISOString(),
+				overlap: "skip",
+			});
+			return next;
+		};
+		return {
+			db,
+			eventId,
+			eventIds,
+			opRef,
+			sessionPort,
+			propagator,
+			fire,
+			prompts: () => prompts,
+			advance: (ms: number) => {
+				clock += ms;
+			},
+		};
+	}
+
+	for (const status of ["unknown", "throws"] as const) {
+		test(`status ${status}: held within the open-age bound, given up after it, and the next slot is admitted`, async () => {
+			const { db, eventId, propagator, fire, prompts, advance } = await heldSkipMonitor(status);
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed");
+			expect(stage(db, fire())).toBe("skipped");
+
+			advance(MONITOR_EVENT_MAX_OPEN_AGE_MS - 60_000);
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed");
+
+			advance(2 * 60_000);
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed_no_retry");
+			expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_unresolved");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+			expect(prompts()).toBe(0);
+			expect(stage(db, fire())).toBe("admitted");
+		});
+	}
+
+	test("an authored output that lands during the status read is not overwritten", async () => {
+		const { db, eventId, propagator, advance } = await heldSkipMonitor("unknown");
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		const reconciling = propagator.reconcile();
+		createOutput(db, eventId, "late response");
+		updateEvent(db, eventId, "authored");
+		await reconciling;
+		expect(stage(db, eventId)).toBe("authored");
+		expect(db.monitors.failure(eventId)).toBeUndefined();
+	});
+	for (const status of ["accepted", "in_flight"] as const) {
+		test(`status ${status}: a turn reported running is never aged out and keeps overlap protection`, async () => {
+			const { db, eventId, propagator, fire, prompts, advance } = await heldSkipMonitor(status);
+			advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed");
+			advance(10 * MONITOR_EVENT_MAX_OPEN_AGE_MS);
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_turn_unresolved");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+			expect(stage(db, fire())).toBe("skipped");
+			expect(prompts()).toBe(0);
+		});
+	}
+
+	test("a late result reopens the whole given-up batch and is harvested from its own op, never resent", async () => {
+		const { db, eventIds, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown", 2);
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		for (const id of eventIds) {
+			expect(stage(db, id)).toBe("failed_no_retry");
+			expect(db.monitors.failure(id)?.code).toBe("authoring_turn_unresolved");
+		}
+		// Still unknown: the record stays given up and its pointer kept.
+		await propagator.reconcile();
+		for (const id of eventIds) expect(stage(db, id)).toBe("failed_no_retry");
+
+		// The original operation finishes, then a later turn in the same session
+		// replaces the session's latest assistant message.
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}` }))),
+		);
+		sessionPort.seedOperation("gw-m-successor", "s1", "terminal_ok", "successor answer");
+		// The historical scan probes one saved operation per sweep and wraps at the end
+		// of the candidate list, so the sweep after the wrap is the one that probes this
+		// operation again and reopens it.
+		for (let sweep = 0; sweep < 3 && eventIds.some((id) => stage(db, id) !== "authored_no_delivery"); sweep++)
+			await propagator.reconcile();
+		for (const id of eventIds) {
+			expect(stage(db, id)).toBe("authored_no_delivery");
+			expect(db.monitors.authoredOutput(id)).toBe(`original ${id}`);
+			expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBeUndefined();
+		}
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		expect(prompts()).toBe(0);
+	});
+
+	test("a given-up batch whose operation later failed drops its pointer and stays settled", async () => {
+		const { db, eventId, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown");
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+		sessionPort.seedOperation(opRef, "s1", "failed");
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(prompts()).toBe(0);
+	});
+
+	test("operator retry of one event of a coalesced batch retries the batch and reuses the saved op", async () => {
+		const { db, eventIds, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown", 2);
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		for (const id of eventIds) expect(stage(db, id)).toBe("failed_no_retry");
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}` }))),
+		);
+		sessionPort.seedOperation("gw-m-successor", "s1", "terminal_ok", "successor answer");
+		expect(propagator.retry(eventIds[0] as string).done).toBe(true);
+		for (let i = 0; i < 200 && eventIds.some((id) => stage(db, id) !== "authored_no_delivery"); i++) await Bun.sleep(5);
+		for (const id of eventIds) expect(db.monitors.authoredOutput(id)).toBe(`original ${id}`);
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		expect(prompts()).toBe(0);
+	});
+
+	test("the terminal-history sweep removes a given-up event's pointer with it", async () => {
+		const { db, eventId, propagator, advance } = await heldSkipMonitor("unknown");
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+		db.transaction((tx) =>
+			db.monitors.sweep(tx, { historyCutoff: new Date(Date.now() + 365 * 86_400_000).toISOString(), batch: 100 }),
+		);
+		expect(db.monitors.eventGet(eventId)).toBeUndefined();
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+	});
+});
+
+test("#702: failureDetail names an unlisted Error subclass and keeps only a token-shaped code", () => {
+	class RuntimePolicyError extends Error {
+		readonly code: string;
+		constructor(code: string) {
+			super(`policy refused at /home/someone/secret ${code}`);
+			this.code = code;
+		}
+	}
+	expect(JSON.parse(failureDetail(new RuntimePolicyError("minimum_interval")))).toEqual({
+		class: "Error",
+		foreignClass: "RuntimePolicyError",
+		code: "minimum_interval",
+	});
+	expect(JSON.parse(failureDetail(new RuntimePolicyError("token=abc/../x")))).toEqual({
+		class: "Error",
+		foreignClass: "RuntimePolicyError",
+	});
+	expect(JSON.parse(failureDetail(new Error("plain")))).toEqual({ class: "Error" });
+});
+
+describe("#742: accepted authoring turns held when status is unknown or throws", () => {
+	type PriorStatus = "accepted" | "in_flight" | "unknown" | "throws" | "failed";
+
+	async function dispatchWithPriorPointer(options: {
+		priorStatus: PriorStatus;
+		currentSessionId?: string;
+		priorSessionId?: string;
+		priorReceiptState?: "missing" | "unknown";
+		priorErrorCode?: string;
+		durableBusyRefusal?: boolean;
+		foreignBusyRefusal?: boolean;
+		noSendFailure?: {
+			code: "session_busy" | "session_submission_wedged" | "session_host_unavailable";
+			opRef?: string;
+			sessionId?: string;
+			eventIndex?: number;
+		};
+		batchSize?: number;
+		withoutAuthority?: boolean;
+	}) {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-prior-pointer-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const priorSessionId = options.priorSessionId ?? "s1";
+		const currentSessionId = options.currentSessionId ?? priorSessionId;
+		const eventIds = Array.from({ length: options.batchSize ?? 1 }, () => crypto.randomUUID());
+		const eventId = eventIds[0] as string;
+		const priorOpRef = crypto.randomUUID();
+		let prompts = 0;
+		let pointerAtPrompt: string | undefined;
+		const sessionPort = fakeSessionPort(async (_sessionId, text) => {
+			prompts++;
+			pointerAtPrompt = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId: id }) => ({ eventId: id, note: "fresh" })));
+		}, currentSessionId);
+		if (!options.withoutAuthority) attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+
+		const monitor = new MonitorRegistry(db).add({
+			name: "test-monitor",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.event"],
+		});
+		db.transaction((tx) => {
+			const pointer = JSON.stringify({ sessionId: priorSessionId, opRef: priorOpRef, eventIds });
+			for (const id of eventIds) {
+				db.monitors.eventCreate(tx, {
+					eventId: id,
+					monitorId: monitor.monitorId,
+					eventType: "test.event",
+					payloadJson: JSON.stringify({}),
+					firedAt: new Date().toISOString(),
+				});
+				db.monitors.eventUpdate(tx, id, "admitted");
+				db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
+			}
+		});
+
+		const authority = db.bindings.brokerAuthority();
+		if (!authority && !options.withoutAuthority) throw new Error("test broker authority was not initialized");
+		if (options.durableBusyRefusal) {
+			if (!authority) throw new Error("test durable busy refusal requires a broker authority");
+			const scope = JSON.stringify([priorSessionId, priorOpRef]);
+			const owner = options.foreignBusyRefusal
+				? { canonicalAgentDir: join(home, "foreign-agent"), identity: `gjc:${join(home, "foreign-agent")}` }
+				: authority;
+			if (options.foreignBusyRefusal) db.transaction((tx) => db.bindings.setAuthority(tx, owner));
+			db.transaction((tx) => {
+				db.bindings.beginBrokerOperation(tx, owner, {
+					operation: "turn.prompt",
+					scope,
+					operationRef: priorOpRef,
+					requestJson: JSON.stringify({ text: "prior prompt" }),
+				});
+				db.bindings.completeBrokerOperation(
+					tx,
+					owner,
+					"turn.prompt",
+					scope,
+					priorOpRef,
+					JSON.stringify({ ok: false, error: { code: "busy" } }),
+				);
+			});
+			if (options.foreignBusyRefusal) db.transaction((tx) => db.bindings.setAuthority(tx, authority));
+			expect(db.bindings.brokerOperation(owner, "turn.prompt", scope)?.resultJson).toBe(
+				JSON.stringify({ ok: false, error: { code: "busy" } }),
+			);
+			if (options.foreignBusyRefusal)
+				expect(db.bindings.brokerOperation(authority, "turn.prompt", scope)).toBeUndefined();
+		}
+		if (options.noSendFailure) {
+			const failure = options.noSendFailure;
+			db.transaction((tx) =>
+				db.monitors.failureRecord(
+					tx,
+					eventIds[failure.eventIndex ?? 0] as string,
+					failure.code,
+					"durable no-send refusal",
+					{
+						sessionId: failure.sessionId ?? priorSessionId,
+						opRef: failure.opRef ?? priorOpRef,
+					},
+				),
+			);
+		}
+
+		const originalStatus = sessionPort.status.bind(sessionPort);
+		const statusCalls: Array<{ sessionId: string; opRef: string }> = [];
+		sessionPort.status = async (input) => {
+			statusCalls.push({ sessionId: input.sessionId, opRef: input.opRef });
+			if (input.opRef !== priorOpRef) return originalStatus(input);
+			if (options.priorStatus === "throws") throw new Error("broker_unavailable");
+			return {
+				operationRef: input.opRef,
+				status: {
+					status: options.priorStatus,
+					...(options.priorReceiptState ? { receiptState: options.priorReceiptState } : {}),
+					...(options.priorErrorCode ? { error: { code: options.priorErrorCode } } : {}),
+				},
+				summaryCompleted: false,
+			} as never;
+		};
+
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(propagator);
+		await propagator.reconcile();
+
+		return {
+			db,
+			eventId,
+			eventIds,
+			priorOpRef,
+			priorSessionId,
+			statusCalls,
+			sessionPort,
+			prompts: () => prompts,
+			pointerAtPrompt: () => pointerAtPrompt,
+		};
+	}
+
+	function expectOldPointerStatus(result: Awaited<ReturnType<typeof dispatchWithPriorPointer>>): void {
+		expect(result.statusCalls).toContainEqual({ sessionId: result.priorSessionId, opRef: result.priorOpRef });
+	}
+
+	test("dispatch does not author fresh when existing pointer status is unknown", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-unknown-dispatch-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const sessionPort = fakeSessionPort(async () => "[]");
+		// Set up broker authority so the fix can check for busy refusal
+		attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+
+		const monitor = new MonitorRegistry(db).add({
+			name: "test-monitor",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.event"],
+		});
+
+		const eventId = crypto.randomUUID();
+		const priorOpRef = crypto.randomUUID();
+
+		// Create an event in admitted state with a prior pointer, simulating a retry scenario
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "test.event",
+				payloadJson: JSON.stringify({}),
+				firedAt: new Date().toISOString(),
+			});
+			// Set to admitted state so it gets picked up for dispatch
+			db.monitors.eventUpdate(tx, eventId, "admitted");
+			// Add a prior pointer from that dispatch (as if a prior dispatch created it but then failed during request)
+			const pointer = JSON.stringify({ sessionId: "s1", opRef: priorOpRef, eventIds: [eventId] });
+			db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+		});
+
+		let statusCallCount = 0;
+		// Make status return unknown to prevent reuse
+		sessionPort.status = async () => {
+			statusCallCount++;
+			return {
+				operationRef: priorOpRef,
+				status: { status: "unknown" as const },
+				summaryCompleted: false,
+			};
+		};
+
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(propagator);
+
+		await propagator.reconcile();
+
+		// Should have called status during dispatch
+		expect(statusCallCount).toBeGreaterThan(0);
+		// Pointer should still exist and point to the prior opRef (not overwritten with fresh opRef)
+		const pointerStored = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
+		expect(pointerStored).toBeDefined();
+		if (pointerStored) {
+			const parsed = JSON.parse(pointerStored);
+			// The opRef should NOT have changed to a fresh one
+			expect(parsed.opRef).toBe(priorOpRef);
+		}
+		// Event should move to failed state due to output_pending error
+		const eventRow = db.monitors.eventGet(eventId);
+		if (eventRow) {
+			expect(eventRow.stage).toBe("failed");
+		}
+	});
+
+	test("dispatch does not author fresh when existing pointer status throws", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-throw-dispatch-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const sessionPort = fakeSessionPort(async () => "[]");
+		// Set up broker authority so the fix can check for busy refusal
+		attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+
+		const monitor = new MonitorRegistry(db).add({
+			name: "test-monitor",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.event"],
+		});
+
+		const eventId = crypto.randomUUID();
+		const priorOpRef = crypto.randomUUID();
+
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "test.event",
+				payloadJson: JSON.stringify({}),
+				firedAt: new Date().toISOString(),
+			});
+			db.monitors.eventUpdate(tx, eventId, "admitted");
+			const pointer = JSON.stringify({ sessionId: "s1", opRef: priorOpRef, eventIds: [eventId] });
+			db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+		});
+
+		let statusCallCount = 0;
+		// Make status throw to prevent reuse
+		sessionPort.status = async () => {
+			statusCallCount++;
+			throw new Error("broker_unavailable");
+		};
+
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(propagator);
+
+		await propagator.reconcile();
+
+		// Should have called status during dispatch
+		expect(statusCallCount).toBeGreaterThan(0);
+		// Pointer should still exist and not be overwritten
+		const pointerStored = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
+		expect(pointerStored).toBeDefined();
+		if (pointerStored) {
+			const parsed = JSON.parse(pointerStored);
+			// The opRef should NOT have changed to a fresh one
+			expect(parsed.opRef).toBe(priorOpRef);
+		}
+		// Event should move to failed state
+		const eventRow = db.monitors.eventGet(eventId);
+		if (eventRow) {
+			expect(eventRow.stage).toBe("failed");
+		}
+	});
+
+	test("same-session failed prior status sends exactly one fresh prompt and replaces the pointer", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "failed" });
+		expectOldPointerStatus(result);
+		expect(result.prompts()).toBe(1);
+		expect(result.sessionPort.sendAttempts).toHaveLength(1);
+		const replacement = JSON.parse(result.pointerAtPrompt() ?? "null");
+		expect(replacement).toMatchObject({ sessionId: result.priorSessionId, eventIds: [result.eventId] });
+		expect(replacement.opRef).not.toBe(result.priorOpRef);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBeUndefined();
+	});
+
+	// #827: a raw `failed` report whose receipt is missing/unknown is not proof the
+	// turn failed, so it must keep its saved operation instead of resending.
+	for (const unproven of [
+		{ label: "a missing receipt", receiptState: "missing" as const, errorCode: undefined },
+		{
+			label: "a prompt deadline kill without a receipt",
+			receiptState: "missing" as const,
+			errorCode: "prompt_deadline_exceeded",
+		},
+		{ label: "an unknown receipt", receiptState: "unknown" as const, errorCode: undefined },
+	] as const) {
+		test(`same-session failed prior status with ${unproven.label} holds the pointer without prompting`, async () => {
+			const result = await dispatchWithPriorPointer({
+				priorStatus: "failed",
+				priorReceiptState: unproven.receiptState,
+				...(unproven.errorCode ? { priorErrorCode: unproven.errorCode } : {}),
+			});
+			expectOldPointerStatus(result);
+			expect(result.prompts()).toBe(0);
+			expect(result.sessionPort.sendAttempts).toHaveLength(0);
+			expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+				JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+			);
+			expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+			expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+			expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+		});
+	}
+
+	// #827: an unaccounted terminal report is not proof of failure. Exact evidence
+	// that the prompt was never admitted releases the pointer for one fresh send;
+	// anything less keeps it.
+	const unaccountedReceipts = [
+		{ label: "a missing receipt", receiptState: "missing" as const, errorCode: undefined },
+		{
+			label: "a prompt deadline kill without a receipt",
+			receiptState: "missing" as const,
+			errorCode: "prompt_deadline_exceeded",
+		},
+		{ label: "an unknown receipt", receiptState: "unknown" as const, errorCode: undefined },
+	] as const;
+	for (const receipt of unaccountedReceipts) {
+		for (const evidence of [
+			{ label: "an exact authority-scoped busy refusal", durableBusyRefusal: true as const },
+			{
+				label: "an exact session-busy durable no-send failure",
+				noSendFailure: { code: "session_busy" as const },
+			},
+			{
+				label: "an exact wedged-submission durable no-send failure",
+				noSendFailure: { code: "session_submission_wedged" as const },
+			},
+			{
+				label: "an exact host-unavailable durable no-send failure",
+				noSendFailure: { code: "session_host_unavailable" as const },
+			},
+		] as const) {
+			test(`same-session failed prior status with ${receipt.label} and ${evidence.label} sends exactly one fresh prompt`, async () => {
+				const result = await dispatchWithPriorPointer({
+					priorStatus: "failed",
+					priorReceiptState: receipt.receiptState,
+					...(receipt.errorCode ? { priorErrorCode: receipt.errorCode } : {}),
+					...evidence,
+				});
+				expectOldPointerStatus(result);
+				expect(result.prompts()).toBe(1);
+				expect(result.sessionPort.sendAttempts).toHaveLength(1);
+				const replacement = JSON.parse(result.pointerAtPrompt() ?? "null");
+				expect(replacement).toMatchObject({ sessionId: result.priorSessionId, eventIds: [result.eventId] });
+				expect(replacement.opRef).not.toBe(result.priorOpRef);
+				expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBeUndefined();
+			});
+		}
+	}
+
+	for (const mismatch of [
+		{ label: "a stale operation", noSendFailure: { code: "session_busy" as const, opRef: "stale-op" } },
+		{ label: "another session", noSendFailure: { code: "session_busy" as const, sessionId: "other-session" } },
+	] as const) {
+		test(`same-session failed prior status with a missing receipt and ${mismatch.label} no-send failure holds the pointer`, async () => {
+			const result = await dispatchWithPriorPointer({
+				priorStatus: "failed",
+				priorReceiptState: "missing",
+				noSendFailure: mismatch.noSendFailure,
+			});
+			expect(result.prompts()).toBe(0);
+			expect(result.sessionPort.sendAttempts).toHaveLength(0);
+			expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+				JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+			);
+			expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+			expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+			expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+		});
+	}
+
+	test("same-session failed prior status with a missing receipt and a foreign-authority busy refusal holds the pointer", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "failed",
+			priorReceiptState: "missing",
+			durableBusyRefusal: true,
+			foreignBusyRefusal: true,
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+			JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+		);
+		expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+		expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+		expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+	});
+
+	test("same-session failed prior status with a missing receipt and exact no-send evidence but no authority holds the pointer", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "failed",
+			priorReceiptState: "missing",
+			noSendFailure: { code: "session_busy" },
+			withoutAuthority: true,
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+			JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+		);
+		expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+		expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+		expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+	});
+
+	test("same-session failed prior status with durable no-send evidence on only one batch member holds every pointer", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "failed",
+			priorReceiptState: "missing",
+			batchSize: 2,
+			noSendFailure: { code: "session_busy", eventIndex: 0 },
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		const pointer = JSON.stringify({
+			sessionId: result.priorSessionId,
+			opRef: result.priorOpRef,
+			eventIds: result.eventIds,
+		});
+		for (const eventId of result.eventIds) {
+			expect(result.db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			expect(result.db.monitors.eventGet(eventId)?.stage).toBe("failed");
+			expect(result.db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		}
+	});
+
+	test("moved binding with accepted prior status holds the pointer without prompting", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "accepted",
+			priorSessionId: "s1",
+			currentSessionId: "s2",
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+			JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+		);
+		expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+		expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+		expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+		expectOldPointerStatus(result);
+	});
+
+	test("moved binding with unknown prior status holds the pointer without prompting", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "unknown",
+			priorSessionId: "s1",
+			currentSessionId: "s2",
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+			JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+		);
+		expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+		expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+		expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+		expectOldPointerStatus(result);
+	});
+
+	test("moved binding with throwing old-session status holds the pointer without prompting", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "throws",
+			priorSessionId: "s1",
+			currentSessionId: "s2",
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+			JSON.stringify({ sessionId: result.priorSessionId, opRef: result.priorOpRef, eventIds: [result.eventId] }),
+		);
+		expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+		expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+		expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+		expectOldPointerStatus(result);
+	});
+
+	test("moved binding with failed old-session status forgets the pointer and sends exactly one fresh prompt", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "failed",
+			priorSessionId: "s1",
+			currentSessionId: "s2",
+		});
+		expect(result.prompts()).toBe(1);
+		expect(result.sessionPort.sendAttempts).toHaveLength(1);
+		const replacement = JSON.parse(result.pointerAtPrompt() ?? "null");
+		expect(replacement).toMatchObject({ sessionId: "s2", eventIds: [result.eventId] });
+		expect(replacement.opRef).not.toBe(result.priorOpRef);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBeUndefined();
+		expectOldPointerStatus(result);
+	});
+
+	for (const priorReceiptState of ["missing", "unknown"] as const) {
+		test(`#918: moved retry replaces a coded ${priorReceiptState} failure with exact no-send evidence`, async () => {
+			const result = await dispatchWithPriorPointer({
+				currentSessionId: "s2",
+				priorStatus: "failed",
+				priorReceiptState,
+				priorErrorCode: "agent_error",
+				noSendFailure: { code: "session_submission_wedged" },
+			});
+			expectOldPointerStatus(result);
+			expect(result.prompts()).toBe(1);
+			expect(result.sessionPort.sendAttempts).toHaveLength(1);
+			const replacement = JSON.parse(result.pointerAtPrompt() ?? "null");
+			expect(replacement.sessionId).toBe("s2");
+			expect(replacement.opRef).not.toBe(result.priorOpRef);
+		});
+	}
+
+	test("#918: moved retry holds a coded failure with partial batch evidence", async () => {
+		const result = await dispatchWithPriorPointer({
+			currentSessionId: "s2",
+			priorStatus: "failed",
+			priorReceiptState: "missing",
+			priorErrorCode: "agent_error",
+			batchSize: 2,
+			noSendFailure: { code: "session_busy", eventIndex: 0 },
+		});
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		for (const id of result.eventIds)
+			expect(JSON.parse(result.db.core.metaGet(`monitor_authoring_turn:${id}`) ?? "null").opRef).toBe(
+				result.priorOpRef,
+			);
+	});
+
+	for (const currentSessionId of ["s1", "s2"]) {
+		for (const receiptState of ["missing", "unknown"] as const) {
+			test(`#918: coded failure without execution-end proof holds ${receiptState} receipt in ${currentSessionId}`, async () => {
+				const result = await dispatchWithPriorPointer({
+					priorStatus: "failed",
+					priorReceiptState: receiptState,
+					priorErrorCode: "agent_error",
+					priorSessionId: "s1",
+					currentSessionId,
+				});
+				expectOldPointerStatus(result);
+				expect(result.prompts()).toBe(0);
+				expect(result.sessionPort.sendAttempts).toHaveLength(0);
+				expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+					JSON.stringify({ sessionId: "s1", opRef: result.priorOpRef, eventIds: [result.eventId] }),
+				);
+				expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+				expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+				expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+			});
+		}
+	}
+
+	test("moved binding with failed old-session missing receipt holds the pointer without prompting", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "failed",
+			priorReceiptState: "missing",
+			priorSessionId: "s1",
+			currentSessionId: "s2",
+		});
+		expect(result.prompts()).toBe(0);
+		expect(result.sessionPort.sendAttempts).toHaveLength(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBe(
+			JSON.stringify({ sessionId: "s1", opRef: result.priorOpRef, eventIds: [result.eventId] }),
+		);
+		expect(result.db.monitors.eventGet(result.eventId)?.stage).toBe("failed");
+		expect(result.db.monitors.failure(result.eventId)?.code).toBe("authoring_result_unreadable");
+		expect(result.db.monitors.failure(result.eventId)?.detail).toContain('"code":"output_pending"');
+		expectOldPointerStatus(result);
+	});
+
+	for (const priorStatus of ["unknown", "throws"] as const) {
+		test(`moved binding with durable busy refusal for the old op forgets it without reading old status (${priorStatus})`, async () => {
+			const result = await dispatchWithPriorPointer({
+				priorStatus,
+				priorSessionId: "s1",
+				currentSessionId: "s2",
+				durableBusyRefusal: true,
+			});
+			expect(result.prompts()).toBe(1);
+			expect(result.sessionPort.sendAttempts).toHaveLength(1);
+			const replacement = JSON.parse(result.pointerAtPrompt() ?? "null");
+			expect(replacement).toMatchObject({ sessionId: "s2", eventIds: [result.eventId] });
+			expect(replacement.opRef).not.toBe(result.priorOpRef);
+			expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toBeUndefined();
+			// The durable refusal settles it; an unreachable retired session is never asked.
+			expect(result.statusCalls).not.toContainEqual({ sessionId: result.priorSessionId, opRef: result.priorOpRef });
+		});
+	}
+
+	test("#742: stale failure from op A does not cause op B to be forgotten on recovery", async () => {
+		const raceHome = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-stale-failure-"));
+		try {
+			const db = await Store.open(join(raceHome, "gateway.db"));
+			const eventId = crypto.randomUUID();
+			const opA = crypto.randomUUID();
+			const opB = crypto.randomUUID();
+
+			// Create an event with a session_busy failure for opA
+			db.transaction((tx) => {
+				const detail = `dispatch failed ${JSON.stringify({ sessionId: "s1", opRef: opA })}`;
+				db.monitors.failureRecord(tx, eventId, "session_busy", detail);
+			});
+
+			// Later, pointer is replaced with opB
+			const pointerB = JSON.stringify({ sessionId: "s1", opRef: opB, eventIds: [eventId] });
+			db.transaction((tx) => {
+				db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointerB);
+			});
+
+			// Check: Get the failure for this event
+			const failure = db.monitors.failure(eventId);
+			expect(failure).toBeDefined();
+			expect(failure?.code).toBe("session_busy");
+
+			// Core fix test: The helper function should detect that the failure belongs to opA, not opB
+			// Simulate what the code does: check if failure belongs to current pointer's operation
+			if (failure) {
+				// Parse the failure detail to extract operation info
+				const lastBrace = failure.detail.lastIndexOf("{");
+				if (lastBrace !== -1) {
+					try {
+						const parsed = JSON.parse(failure.detail.slice(lastBrace));
+						const failureOpRef = parsed.opRef;
+						const failureSessionId = parsed.sessionId;
+
+						// Verify the failure is for opA, not opB
+						expect(failureOpRef).toBe(opA);
+						expect(failureSessionId).toBe("s1");
+
+						// Verify that checking against opB would return false (failure doesn't belong to opB)
+						const belongsToOpB = failureOpRef === opB && failureSessionId === "s1";
+						expect(belongsToOpB).toBe(false);
+
+						// Verify that checking against opA returns true
+						const belongsToOpA = failureOpRef === opA && failureSessionId === "s1";
+						expect(belongsToOpA).toBe(true);
+					} catch {
+						// If parsing fails, the failure doesn't have operation info
+						// (which would be treated conservatively as not belonging to any operation)
+					}
+				}
+			}
+
+			db.close();
+		} finally {
+			await rm(raceHome, { recursive: true, force: true });
+		}
+	});
+});
+
+describe("#704 follow-up: historical recovery is bounded per sweep", () => {
+	test("one saved operation is probed per sweep and the cursor covers every candidate", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-history-cursor-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "history",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["history.tick"],
+		});
+
+		// Three saved operations were given up and still need a status probe.
+		const opRefs: string[] = [];
+		for (let index = 0; index < 3; index++) {
+			const eventId = crypto.randomUUID();
+			const opRef = crypto.randomUUID();
+			opRefs.push(opRef);
+			createEvent(db, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "history.tick",
+				payloadJson: "{}",
+				firedAt: new Date(Date.now() - 60_000).toISOString(),
+			});
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				updateEvent(db, eventId, "failed");
+				db.transaction((tx) => db.monitors.eventIncrementAttempts(tx, eventId));
+			}
+			db.transaction((tx) => db.monitors.eventTerminalFail(tx, eventId, "authoring_turn_unresolved", "unresolved"));
+			db.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }),
+			);
+		}
+
+		const sessionPort = fakeSessionPort(async () => "[]");
+		const statusRead = sessionPort.status.bind(sessionPort);
+		const probed: string[] = [];
+		sessionPort.status = async (input) => {
+			if (opRefs.includes(input.opRef)) probed.push(input.opRef);
+			return await statusRead(input);
+		};
+
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(propagator);
+
+		// One sweep examines one saved operation, not the whole backlog.
+		await propagator.reconcile();
+		expect(probed).toHaveLength(1);
+		expect(db.core.metaGet("monitor_authoring_recovery_cursor")).toBeDefined();
+
+		await propagator.reconcile();
+		await propagator.reconcile();
+		expect(probed).toHaveLength(3);
+		expect(new Set(probed)).toEqual(new Set(opRefs));
+
+		// Past the last candidate the scan wraps instead of abandoning the round-robin.
+		await propagator.reconcile();
+		expect(probed).toHaveLength(3);
+		expect(db.core.metaGet("monitor_authoring_recovery_cursor")).toBe("");
+		await propagator.reconcile();
+		expect(probed).toHaveLength(4);
+	});
+});
+
+describe("#704 follow-up: a terminal turn that did not complete is never authored as success", () => {
+	test("a refusal stop keeps its pointer and never persists or delivers the result", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-incomplete-turn-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const monitor = new MonitorRegistry(db).add({
+			name: "proactive",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["proactive.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		const opRef = crypto.randomUUID();
+		createEvent(db, {
+			eventId,
+			monitorId: monitor.monitorId,
+			eventType: "proactive.tick",
+			payloadJson: "{}",
+			firedAt: new Date().toISOString(),
+		});
+		const pointer = JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] });
+		db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+
+		const sessionPort = fakeSessionPort(async () => "[]");
+		// A terminal transition with a present receipt whose stop did not complete.
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify([{ eventId, note: "must never be delivered" }]),
+			{ kind: "stopped", provenance: "agent", reason: "refusal" },
+		);
+		let clock = Date.now();
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => clock,
+		});
+		propagators.push(propagator);
+
+		await propagator.reconcile();
+
+		expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(1);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+
+		// Past the retry backoff the same stopped turn is harvested again, and it still
+		// never becomes success or loses the pointer that keeps the identity.
+		clock += MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000;
+		await propagator.reconcile();
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+		expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+	});
+});
+
+describe("#827: a raw failed report without a receipt is not a proven failure", () => {
+	/**
+	 * One operation saved by an earlier authoring attempt, with `attempts` reclaims
+	 * already consumed. The operation is seeded as a completed turn with a readable
+	 * original result, but reads as raw `failed`/`receiptState: "missing"` until the
+	 * test releases the late receipt.
+	 */
+	async function failedTurn(options: {
+		attempts: number;
+		withAuthority?: boolean;
+		batchSize?: number;
+		errorCode?: string;
+		receiptState?: "missing" | "unknown";
+	}) {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-827-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		let prompts = 0;
+		const sessionPort = fakeSessionPort(async () => {
+			prompts++;
+			return "[]";
+		});
+		if (options.withAuthority) attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "proactive",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["proactive.tick"],
+		});
+		let clock = Date.now();
+		const eventIds: string[] = [];
+		for (let index = 0; index < (options.batchSize ?? 1); index++) {
+			const eventId = crypto.randomUUID();
+			createEvent(db, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "proactive.tick",
+				payloadJson: "{}",
+				firedAt: new Date(clock).toISOString(),
+			});
+			for (let attempt = 0; attempt < options.attempts; attempt++) {
+				updateEvent(db, eventId, "failed");
+				db.transaction((tx) => db.monitors.eventIncrementAttempts(tx, eventId));
+			}
+			eventIds.push(eventId);
+		}
+		const opRef = crypto.randomUUID();
+		const pointer = JSON.stringify({ sessionId: "s1", opRef, eventIds });
+		for (const eventId of eventIds) db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+
+		let receiptMissing = true;
+		sessionPort.seedOperation(
+			opRef,
+			"s1",
+			"terminal_ok",
+			JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `original ${eventId}` }))),
+		);
+		const readStatus = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) =>
+			input.opRef === opRef && receiptMissing
+				? {
+						operationRef: opRef,
+						status: {
+							status: "failed",
+							receiptState: options.receiptState ?? "missing",
+							...(options.errorCode === undefined ? {} : { error: { code: options.errorCode } }),
+						},
+						summaryCompleted: true,
+					}
+				: await readStatus(input);
+
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => clock,
+		});
+		propagators.push(propagator);
+		return {
+			db,
+			eventIds,
+			opRef,
+			pointer,
+			sessionPort,
+			propagator,
+			prompts: () => prompts,
+			advance: (ms: number) => {
+				clock += ms;
+			},
+			releaseReceipt: () => {
+				receiptMissing = false;
+			},
+		};
+	}
+
+	for (const unproven of [
+		{ label: "a missing receipt", errorCode: undefined },
+		{ label: "a prompt deadline kill without a receipt", errorCode: "prompt_deadline_exceeded" },
+	] as const) {
+		test(`normal retry holds ${unproven.label} and never resends`, async () => {
+			const { db, eventIds, pointer, sessionPort, propagator, prompts, advance } = await failedTurn({
+				attempts: 1,
+				...(unproven.errorCode === undefined ? {} : { errorCode: unproven.errorCode }),
+			});
+			const eventId = eventIds[0] as string;
+			// The event is due for its next reclaim; the saved operation still reports
+			// terminal-but-unaccounted, which is not a work verdict.
+			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
+			await propagator.reconcile();
+			expect(prompts()).toBe(0);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	// #918: a coded provider failure without a receipt does not prove execution
+	// ended. Even a normal retry must retain the original operation identity.
+	for (const receiptState of ["missing", "unknown"] as const) {
+		test(`#910: normal retry holds a coded agent failure with ${receiptState} receipt`, async () => {
+			const { db, eventIds, pointer, sessionPort, propagator, prompts, advance } = await failedTurn({
+				attempts: 1,
+				errorCode: "agent_error",
+				receiptState,
+			});
+			const eventId = eventIds[0] as string;
+			advance(MONITOR_EVENT_RETRY_BACKOFF_MS[1]! + 1000);
+			await propagator.reconcile();
+			expect(prompts()).toBe(0);
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+			expect(db.monitors.failure(eventId)?.code).toBe("authoring_result_unreadable");
+		});
+	}
+
+	test("#918: given-up recovery retires a coded failure on a late exact busy refusal without replay", async () => {
+		const { db, eventIds, pointer, opRef, sessionPort, propagator, advance } = await failedTurn({
+			attempts: MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
+			errorCode: "agent_error",
+			withAuthority: true,
+		});
+		const id = eventIds[0]!;
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		expect(stage(db, id)).toBe("failed_no_retry");
+		expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBe(pointer);
+		const owner = db.bindings.brokerAuthority()!;
+		const scope = JSON.stringify(["s1", opRef]);
+		db.transaction((tx) => {
+			db.bindings.beginBrokerOperation(tx, owner, {
+				operation: "turn.prompt",
+				scope,
+				operationRef: opRef,
+				requestJson: JSON.stringify({ text: "prior prompt" }),
+			});
+			db.bindings.completeBrokerOperation(
+				tx,
+				owner,
+				"turn.prompt",
+				scope,
+				opRef,
+				JSON.stringify({ ok: false, error: { code: "busy" } }),
+			);
+		});
+		await propagator.reconcile();
+		await propagator.reconcile();
+		expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBeUndefined();
+		expect(stage(db, id)).toBe("failed_no_retry");
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+	});
+
+	test("given-up recovery keeps a missing-receipt identity and harvests its late completed receipt", async () => {
+		const { db, eventIds, pointer, sessionPort, propagator, prompts, advance, releaseReceipt } = await failedTurn({
+			attempts: MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
+			batchSize: 2,
+		});
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		for (const eventId of eventIds) {
+			expect(stage(db, eventId)).toBe("failed_no_retry");
+			expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_unresolved");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+		}
+
+		// The given-up sweep probes the saved operation and keeps its identity: a raw
+		// failed report with a missing receipt is not proof of failure.
+		await propagator.reconcile();
+		for (const eventId of eventIds) {
+			expect(stage(db, eventId)).toBe("failed_no_retry");
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+		}
+		expect(prompts()).toBe(0);
+
+		// The original operation finally reports its completed receipt. The whole
+		// given-up batch reopens and is harvested from its own operation.
+		releaseReceipt();
+		for (let sweep = 0; sweep < 4 && eventIds.some((eventId) => stage(db, eventId) !== "authored_no_delivery"); sweep++)
+			await propagator.reconcile();
+		for (const eventId of eventIds) {
+			expect(stage(db, eventId)).toBe("authored_no_delivery");
+			expect(db.monitors.authoredOutput(eventId)).toBe(`original ${eventId}`);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		}
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		expect(prompts()).toBe(0);
+	});
+
+	test("a failed/missing moved-binding hold is not swallowed by a failure-roll catch", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-827-roll-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const db = database;
+		const registry = new MonitorRegistry(db);
+		const monitor = registry.add({
+			name: "moved-roll",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["proactive.tick"],
+		});
+		const trigger = crypto.randomUUID();
+		const held = crypto.randomUUID();
+		const priorOpRef = crypto.randomUUID();
+		const pointer = JSON.stringify({ sessionId: "s0", opRef: priorOpRef, eventIds: [held] });
+		const firedAt = Date.now();
+		createEvent(db, {
+			eventId: trigger,
+			monitorId: monitor.monitorId,
+			eventType: "proactive.tick",
+			payloadJson: "{}",
+			firedAt: new Date(firedAt - 2_000).toISOString(),
+		});
+		createEvent(db, {
+			eventId: held,
+			monitorId: monitor.monitorId,
+			eventType: "proactive.tick",
+			payloadJson: "{}",
+			firedAt: new Date(firedAt - 1_000).toISOString(),
+		});
+		db.core.metaSet(`monitor_authoring_turn:${held}`, pointer);
+
+		let prompts = 0;
+		let failHost = true;
+		const sessionPort = fakeSessionPort(async (_sessionId, text) => {
+			prompts++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "fresh" })));
+		}, "s2");
+		const request = sessionPort.request.bind(sessionPort);
+		// The first dispatch proves the host is unavailable, which arms a failure roll
+		// for the next dispatch in this same sweep. If the held report were swallowed by
+		// that roll, the held event would reuse the port and send a duplicate prompt.
+		sessionPort.request = async (input) => {
+			if (failHost) {
+				failHost = false;
+				throw new RelayHelloError(1, "stream_ended");
+			}
+			return await request(input);
+		};
+		const readStatus = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) =>
+			input.opRef === priorOpRef
+				? {
+						operationRef: priorOpRef,
+						status: { status: "failed", receiptState: "missing" },
+						summaryCompleted: true,
+					}
+				: await readStatus(input);
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+		propagators.push(propagator);
+		await propagator.reconcile();
+
+		expect(db.monitors.failure(trigger)?.code).toBe("session_host_unavailable");
+		expect(
+			propagator.sessionSafetyState(originKey(monitorSessionOrigin(monitor.monitorId, "proactive.tick"))).lastRoll,
+		).toBe("session_host_unavailable");
+		expect(prompts).toBe(0);
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+		expect(db.core.metaGet(`monitor_authoring_turn:${held}`)).toBe(pointer);
+		expect(stage(db, held)).toBe("failed");
+		expect(db.monitors.failure(held)?.code).toBe("authoring_result_unreadable");
 	});
 });

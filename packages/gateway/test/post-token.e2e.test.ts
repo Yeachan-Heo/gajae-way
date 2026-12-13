@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { deterministicPostDeliveryId } from "../src/orchestrator/tail-runner";
-import { type GatewayServer, resolvePostTarget, startUnixServer } from "../src/server/server";
+import { type GatewayServer, replyTargetConversation, resolvePostTarget, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
 
@@ -77,6 +77,15 @@ async function startGateway(port: ScriptedSessionPort) {
 	return client;
 }
 
+// Convert test ID to a realistic Discord snowflake (17-20 digits)
+function testIdToSnowflake(id: string): string {
+	// Generate a deterministic snowflake from the test ID
+	// Use timestamp-based snowflake format: 18 digits is typical
+	const base = 154470000000000000n; // Base snowflake value
+	const idNum = id.charCodeAt(0) * 100 + Number.parseInt(id.slice(1), 10);
+	return (base + BigInt(idNum)).toString();
+}
+
 function sendChannelMessage(client: { send(value: unknown): void }, id: string, text: string): void {
 	client.send({
 		v: "0.1",
@@ -86,7 +95,7 @@ function sendChannelMessage(client: { send(value: unknown): void }, id: string, 
 		params: {
 			origin: { platform: "discord", kind: "channel", conversationId: "chan-1" },
 			text,
-			messageId: `m-${id}`,
+			messageId: testIdToSnowflake(id),
 			engagement: { mentioned: true, group: true, authorId: "human-1" },
 		},
 	});
@@ -132,6 +141,65 @@ test("resolvePostTarget accepts only configured channels of the current platform
 		expect(resolvePostTarget(raw, here, config)).toEqual({ ok: false, reason });
 });
 
+test("resolvePostTarget reads every spelling models use for a configured channel", () => {
+	const here: OriginRef = { platform: "discord", kind: "channel", conversationId: "chan-1" };
+	const report: OriginRef = { platform: "discord", kind: "channel", conversationId: "report-room" };
+	const config: GatewayConfig = { ...({ channels } as GatewayConfig), handoffTargets: { 업무보고: report } };
+	for (const raw of ["discord:report-room", "<#report-room>", "<#report-room|업무보고>", "report-room", "업무보고"])
+		expect(resolvePostTarget(raw, here, config)).toMatchObject({ ok: true, key: REPORT });
+	expect(resolvePostTarget("chan-1", here, config)).toEqual({ ok: false, reason: "current_conversation" });
+	expect(resolvePostTarget("unlisted", here, config)).toEqual({ ok: false, reason: "unconfigured_channel" });
+	expect(resolvePostTarget("slack:C9", here, config)).toEqual({ ok: false, reason: "other_platform" });
+});
+
+test("[REPLY:] names a conversation only when it is one; a message id still threads here", () => {
+	const here: OriginRef = { platform: "discord", kind: "channel", conversationId: "chan-1" };
+	const config = { channels } as GatewayConfig;
+	expect(replyTargetConversation(REPORT, here, config)).toMatchObject({ ok: true, key: REPORT });
+	expect(replyTargetConversation("discord:report-room", here, config)).toMatchObject({ ok: true, key: REPORT });
+	expect(replyTargetConversation("report-room", here, config)).toMatchObject({ ok: true, key: REPORT });
+	expect(replyTargetConversation("chan-1", here, config)).toEqual({ ok: false, reason: "current_conversation" });
+	// An explicit spelling of a room the persona may not post in is refused, not misread as a message id.
+	expect(replyTargetConversation("discord:unlisted", here, config)).toEqual({
+		ok: false,
+		reason: "unconfigured_channel",
+	});
+	for (const messageId of ["1544704223634260038", "msg-42", "C1:9.0", "1726543210.123456"])
+		expect(replyTargetConversation(messageId, here, config)).toBeUndefined();
+});
+
+test("[SEND:]/[POST:] blocks anywhere in a reply post once each; the text around them stays here", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "b1");
+	port.complete(
+		send.opRef,
+		"배포 끝났습니다 [SEND:discord:report-room] 완료: 배포 [SENDDONE] 확인 부탁\n[POST:<#report-room>]\n두 번째 보고\n[POSTDONE]",
+	);
+	await eventually(() => rows(REPORT).length === 2, "both posts were not sent");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	await Bun.sleep(50);
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["완료: 배포", "두 번째 보고"]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["배포 끝났습니다", "확인 부탁"]);
+	expect(messages(client).some((frame) => /\[(SEND|POST)/.test(frame.payload.text))).toBe(false);
+});
+
+test("[REPLY:<channel>] posts there; [REPLY:<message id>] in the same reply threads here", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "c1");
+	const replyTarget = testIdToSnowflake("c1");
+	port.complete(send.opRef, `[REPLY:discord:report-room] 보고 올립니다\n[BREAK]\n[REPLY:${replyTarget}] 여기 답`);
+	await eventually(() => messages(client).length === 2, "both parts were not delivered");
+	const delivered = messages(client).map((frame) => [
+		frame.payload.origin.conversationId,
+		frame.payload.text,
+		frame.payload.replyToMessageId,
+	]);
+	expect(delivered).toContainEqual(["report-room", "보고 올립니다", undefined]);
+	expect(delivered).toContainEqual(["chan-1", "여기 답", replyTarget]);
+});
+
 test("a [POST:] part goes to the configured target once, recorded there as the persona's own words", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
@@ -145,7 +213,7 @@ test("a [POST:] part goes to the configured target once, recorded there as the p
 		origin: { platform: "discord", kind: "channel", conversationId: "report-room" },
 		final: false,
 	});
-	const postId = deterministicPostDeliveryId(HERE, REPORT, "m-a1", 1);
+	const postId = deterministicPostDeliveryId(HERE, REPORT, testIdToSnowflake("a1"), 1);
 	expect(report.payload.deliveryId).toBe(postId);
 	expect(rows(REPORT).map((row) => row.delivery_id)).toEqual([postId]);
 	// The target's next turn reads the post as unread context from "you".
@@ -161,7 +229,7 @@ test("a [POST:] part goes to the configured target once, recorded there as the p
 	expect(recent[0]?.id).toBe(`post/${postId}`);
 	expect(recent[0]?.author).toStartWith("you (posted here from");
 	// ...and not also as a confirmed delivery: the context row is the single carrier.
-	expect(database!.outbox.confirmedConversation("report-room", since, 20)).toHaveLength(0);
+	expect(database!.outbox.confirmedConversation(REPORT, since, 20)).toHaveLength(0);
 	// The source room's history keeps the local part only.
 	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["여기 답"]);
 });
@@ -245,7 +313,7 @@ test("a second terminal pass or a regenerated answer for the same trigger posts 
 	const send = await startTurn(port, client, "d1");
 	port.complete(send.opRef, `[POST:${REPORT}] 한 번만`);
 	await eventually(() => rows(REPORT).length === 1, "post was not sent");
-	const postId = deterministicPostDeliveryId(HERE, REPORT, "m-d1", 0);
+	const postId = deterministicPostDeliveryId(HERE, REPORT, testIdToSnowflake("d1"), 0);
 	expect(rows(REPORT)[0]?.delivery_id).toBe(postId);
 	// The slot is owned: a regenerated answer's claim returns the existing post.
 	expect(
@@ -254,7 +322,7 @@ test("a second terminal pass or a regenerated answer for the same trigger posts 
 				tx,
 				send.opRef,
 				0,
-				deterministicPostDeliveryId(HERE, "discord/channel/x", "m-d1", 0),
+				deterministicPostDeliveryId(HERE, "discord/channel/x", testIdToSnowflake("d1"), 0),
 			),
 		),
 	).toBe(postId);
@@ -280,7 +348,7 @@ test("the post survives a gateway restart exactly once: held before the crash, p
 	await startGateway(port);
 	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "recovered turn never completed", 2_000);
 	expect(rows(REPORT).map((row) => [row.delivery_id, JSON.parse(row.payload_json).text])).toEqual([
-		[deterministicPostDeliveryId(HERE, REPORT, "m-s1", 1), "재시작 보고"],
+		[deterministicPostDeliveryId(HERE, REPORT, testIdToSnowflake("s1"), 1), "재시작 보고"],
 	]);
 	// The local part kept its pre-restart row.
 	expect(rows(HERE)).toHaveLength(1);

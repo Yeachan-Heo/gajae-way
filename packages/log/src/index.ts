@@ -6,6 +6,20 @@ export const DEFAULT_LOG_ROTATION_BYTES = 10 * 1024 * 1024;
 export const DEFAULT_LOG_RETAINED_FILES = 5;
 export const DEFAULT_LOG_HEARTBEAT_INTERVAL_MS = 60 * 60 * 1000;
 
+/**
+ * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
+ * Use this to sanitize untrusted error messages, paths, and other diagnostic text
+ * before logging to prevent control-character smuggling and terminal manipulation.
+ */
+export function stripControlCharacters(value: string): string {
+	let stripped = "";
+	for (const character of value) {
+		const code = character.codePointAt(0) ?? 0;
+		stripped += code < 0x20 || code === 0x7f ? " " : character;
+	}
+	return stripped;
+}
+
 export type LogLevel = "error" | "warn" | "info";
 type ConsoleMethod = LogLevel | "log";
 
@@ -36,6 +50,8 @@ export interface StructuredLoggingOptions {
 	readonly console?: Pick<Console, ConsoleMethod>;
 	readonly setInterval?: (handler: () => void, delayMs: number) => unknown;
 	readonly clearInterval?: (timer: unknown) => void;
+	/** In stdio mode, info and log messages route to stderr to preserve stdout for protocol. */
+	readonly stdio?: boolean;
 }
 
 interface PendingRun {
@@ -93,6 +109,7 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 	const details = options.heartbeatDetails;
 	const target = options.console ?? console;
 	const fs = options.filesystem ?? DEFAULT_FILE_SYSTEM;
+	const stdio = options.stdio ?? false;
 	let liveBytes = 0;
 	const startedAtMs = now();
 	let disposed = false;
@@ -178,7 +195,12 @@ export function installStructuredLogging(options: StructuredLoggingOptions): () 
 			const prefixed = messageLines(message)
 				.map((line) => `${timestamp} ${method === "log" ? "info" : method} ${line}`)
 				.join("\n");
-			originalMethods[method].call(target, prefixed);
+			// In stdio mode, info and log messages route to stderr to preserve stdout for protocol.
+			if (stdio && (method === "info" || method === "log")) {
+				originalError.call(target, prefixed);
+			} else {
+				originalMethods[method].call(target, prefixed);
+			}
 		} catch {
 			// A hostile test double must not disable the owned sink.
 		}

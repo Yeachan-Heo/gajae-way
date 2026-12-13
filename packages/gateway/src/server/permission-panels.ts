@@ -28,6 +28,7 @@ interface PendingPermissionPanel {
 }
 
 export type PanelResponseKind = "option_selected" | "approved" | "denied";
+export type PanelResponseRejection = "panel_not_found" | "unauthorized_responder" | "option_not_offered";
 
 export interface PermissionPanelsOptions {
 	/** Persists and broadcasts the panel message to the adapters. */
@@ -74,10 +75,13 @@ export class PermissionPanels {
 					error: { code: "unavailable", message },
 				})
 				.catch(() => {});
+		const reverseMethod = request.payload.method.startsWith(`${request.capability}.`)
+			? request.payload.method
+			: `${request.capability}.${request.payload.method}`;
 		if (request.capability !== "permission" || request.payload.method !== "request")
-			return await decline(`${request.capability}.${request.payload.method} not available`);
+			return await decline(`${reverseMethod} not available`);
 		if (!origin) return await decline("session origin not found");
-		if (origin.platform !== "slack") return await decline("panels not available for this platform");
+		if (origin.platform !== "slack") return await decline(`panels not available for ${origin.platform}`);
 		if (!triggerAuthorId) return await decline("no trigger author to answer the panel");
 		const payload = (request.payload.payload ?? {}) as { toolCall?: unknown; options?: unknown };
 		const options = offeredOptions(payload.options);
@@ -104,7 +108,7 @@ export class PermissionPanels {
 		responderId: string;
 		responseKind: PanelResponseKind;
 		selectedOptionId?: string;
-	}): Promise<string | undefined> {
+	}): Promise<PanelResponseRejection | undefined> {
 		const panel = this.#pending.get(input.panelId);
 		if (!panel || panel.expiresAt <= this.#now()) return "panel_not_found";
 		if (input.responderId !== panel.authorId) return "unauthorized_responder";

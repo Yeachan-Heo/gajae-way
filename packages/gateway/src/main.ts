@@ -9,6 +9,7 @@ import { gatewayHome, loadConfig } from "./config";
 import { checkConfigFile, configCheckExitCode, defaultConfigPath, renderConfigCheck } from "./config-check";
 import { DEFAULT_EXIT_WRITER, installExitReporter } from "./exit-report";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
+import { installLivenessWatchdog } from "./liveness-watchdog";
 import { assertNoRestoreJournal } from "./offline";
 import { runCensus } from "./ops/census";
 import { runCutover } from "./ops/cutover";
@@ -16,11 +17,11 @@ import { runRestore } from "./ops/restore";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 
 /**
- * Hard ceiling on an ordered stop. Below the 30s `TimeoutStopSec` the service
+ * Hard ceiling on an ordered stop. Below the 40s gateway `TimeoutStopSec` the service
  * files ship with, so a stop that cannot settle still exits under its own
  * name instead of being SIGKILLed with nothing in the journal (#225).
  */
-const SHUTDOWN_DEADLINE_MS = 25_000;
+const SHUTDOWN_DEADLINE_MS = 35_000;
 
 const [command, ...args] = process.argv.slice(2);
 if (command === "config" && args[0] === "check") {
@@ -107,8 +108,10 @@ if (command === "config" && args[0] === "check") {
 	}
 } else if (command === "daemon") {
 	let booted: BootedGateway | undefined;
+	const stdio = args.includes("--stdio");
 	const disposeLogging = installStructuredLogging({
 		path: join(gatewayHome(), "gateway.log"),
+		stdio,
 		// A heartbeat that ticks while every request fails must say so (#246).
 		heartbeatDetails: () => booted?.broker.outage() ?? "",
 	});
@@ -135,15 +138,17 @@ if (command === "config" && args[0] === "check") {
 		};
 		if (!booted) return exit();
 		// An ordered stop that wedges must not keep the dead gateway resident.
-		setTimeout(exit, 30_000);
+		setTimeout(exit, SHUTDOWN_DEADLINE_MS);
 		void booted.stop("broker unreachable").then(exit, exit);
 	};
 	try {
 		const server = await bootGateway({
-			stdio: args.includes("--stdio"),
+			stdio,
 			broker: { onLiveOutageExceeded },
 		});
 		booted = server;
+		// A wedged main thread never exits on its own, so Restart=always never fires (#615).
+		installLivenessWatchdog();
 		const shutdown = (signal: NodeJS.Signals) => {
 			reporter.report("signal", signal, 0);
 			// The stop is bounded and the exit explicit (#225): relays, session hosts

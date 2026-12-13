@@ -4,11 +4,16 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { monitorSessionOrigin, originKey } from "@gajae-gateway/protocol";
-import type { CliRunner } from "@gajae-gateway/subsession";
+import type { CliRunner, StatusReport } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
-import { BrokerSessionPort, LastAssistantUnreadableError, sessionRequestStep } from "../src/orchestrator/session-port";
+import {
+	BrokerSessionPort,
+	LastAssistantUnreadableError,
+	SessionTerminalError,
+	sessionRequestStep,
+} from "../src/orchestrator/session-port";
 import { RelayClosedError, RelayHelloError, TailRunner } from "../src/orchestrator/tail-runner";
 import { type MonitorEventStage, Store } from "../src/store";
 import { MONITOR_EVENT_MAX_OPEN_AGE_MS } from "../src/store/groups/monitors";
@@ -43,6 +48,7 @@ async function harness(
 		readonly now?: () => number;
 		readonly respond?: SessionPortResponder;
 		readonly initializeAuthority?: boolean;
+		readonly overlap?: "skip" | "queue";
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stuck-"));
@@ -55,7 +61,7 @@ async function harness(
 		trigger: { kind: "cron", schedule: "0 * * * *" },
 		eventTypes: ["test.tick"],
 		burstPolicy: "serialize",
-		overlap: "skip",
+		overlap: options.overlap ?? "skip",
 		enabled: true,
 	});
 	const sessionPort = sessionPortFromScript({
@@ -346,7 +352,6 @@ test("an ambiguous send-stage relay close does not roll the session", async () =
 		database: db,
 		authority: authority!,
 		cli: (async () => ({ exitCode: 0, stdout: "", stderr: "" })) as CliRunner,
-		instanceId: "monitor-stuck-recovery-test",
 		tailRunner: new TailRunner({ stream: noRelay, repo: process.cwd() }),
 	});
 	let step: string | undefined;
@@ -357,7 +362,7 @@ test("an ambiguous send-stage relay close does not roll the session", async () =
 	};
 	brokerPort.attachTail = async () => relay as never;
 	brokerPort.send = async () => {
-		throw new RelayClosedError("s1", "connection closed after prompt submission");
+		throw new RelayClosedError("s1", "connection closed after prompt submission", true);
 	};
 	brokerPort.status = async () => ({ status: { status: "unknown" } }) as never;
 	const brokerRequest = brokerPort.request.bind(brokerPort);
@@ -392,4 +397,127 @@ test("a relay hello failure is positive pre-send evidence and arms a session rol
 	const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
 	expect(db.monitors.failure(eventId)?.code).toBe("session_host_unavailable");
 	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_host_unavailable");
+});
+
+/**
+ * The terminal submission failure a session wedged on a prior agent run reports:
+ * the runtime took the prompt, no run ever started, and the cause is the agent
+ * runtime itself. Measured live (memory.canonicalize, every slot from
+ * 2026-10-13T21:30Z): `Timed out waiting for prior agent run to finish before
+ * prompting.`
+ */
+function wedgedSubmissionReport(outcome: Record<string, string> = {}): StatusReport {
+	return {
+		operationRef: "gw-p-wedged-submission",
+		status: {
+			status: "failed",
+			commandId: "command-wedged-submission",
+			turnId: "turn-wedged-submission",
+			terminalAt: Date.now(),
+			error: { code: "internal", message: "Prompt submission failed." },
+			outcome: {
+				kind: "failed",
+				code: "prompt_failed",
+				message: "Prompt submission failed.",
+				phase: "submission",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+				providerCode: "internal",
+				...outcome,
+			},
+		},
+		summaryCompleted: true,
+	};
+}
+
+test("a wedged prompt submission is positive pre-send evidence and arms a session roll", async () => {
+	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness();
+	sessionPort.request = async () => {
+		throw new SessionTerminalError(wedgedSubmissionReport());
+	};
+	const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
+	expect(db.monitors.failure(eventId)?.code).toBe("session_submission_wedged");
+	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBe("session_submission_wedged");
+});
+
+test("a post-start agent failure stays on its session and never rolls", async () => {
+	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness();
+	sessionPort.request = async () => {
+		throw new SessionTerminalError(wedgedSubmissionReport({ phase: "post_start" }));
+	};
+	const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
+	expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_failed");
+	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBeUndefined();
+});
+
+test("a cancelled prompt submission never rolls the session", async () => {
+	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness();
+	sessionPort.request = async () => {
+		throw new SessionTerminalError(wedgedSubmissionReport({ providerCode: "aborted" }));
+	};
+	const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
+	expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_failed");
+	expect(propagator.sessionSafetyState(sessionOriginKey).pendingRoll).toBeUndefined();
+});
+
+test("only consecutive prior-run-busy terminal failures enter the recovery streak", async () => {
+	const { db, monitor, propagator, sessionPort, sessionOriginKey } = await harness({ overlap: "queue" });
+	const outcomes = [
+		{
+			reason: "Timed out waiting for prior agent run to finish before prompting.",
+			code: "session_submission_wedged",
+			streak: 1,
+		},
+		{ reason: "The model is temporarily unavailable.", code: "authoring_turn_failed", streak: 0 },
+		{
+			reason: "Timed out waiting for prior agent run to finish before prompting.",
+			code: "session_submission_wedged",
+			streak: 1,
+		},
+	];
+	let nextOutcome = 0;
+	sessionPort.request = async () => {
+		const outcome = outcomes[nextOutcome++];
+		if (!outcome) throw new Error("unexpected extra request");
+		const cause = Object.assign(new Error("sdk_prompt_terminal_failed"), {
+			code: "sdk_prompt_terminal_failed",
+			reason: outcome.reason,
+		});
+		throw new Error("monitor prompt terminal failure", { cause });
+	};
+	for (const outcome of outcomes) {
+		const eventId = await propagator.submitAwaitable(monitor.monitorId, "test.tick", {});
+		expect(db.monitors.failure(eventId)?.code).toBe(outcome.code);
+		expect(propagator.sessionSafetyState(sessionOriginKey)).toMatchObject({
+			priorRunBusyFailures: outcome.streak,
+			pendingRoll: undefined,
+		});
+	}
+	expect(db.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0).toBe(0);
+});
+
+test("the authoring pointer retires atomically with its fenced dispatch transition", async () => {
+	const { db, monitor, propagator, databasePath } = await harness();
+	const eventId = seedEvent(db, monitor.monitorId, "admitted");
+	const pointerKey = `monitor_authoring_turn:${eventId}`;
+	// Fault injection: block the pointer retirement and the catch-path failure
+	// transition, so the only observable state is what the fenced write committed.
+	const faults = new Database(databasePath);
+	try {
+		faults.exec(
+			`CREATE TRIGGER block_authoring_pointer_delete BEFORE DELETE ON meta WHEN old.key = '${pointerKey}' BEGIN SELECT RAISE(ABORT, 'authoring pointer delete blocked'); END;`,
+		);
+		faults.exec(
+			`CREATE TRIGGER block_event_failure BEFORE UPDATE ON monitor_events WHEN NEW.event_id = '${eventId}' AND NEW.stage = 'failed' BEGIN SELECT RAISE(ABORT, 'event failure transition blocked'); END;`,
+		);
+	} finally {
+		faults.close();
+	}
+
+	await expect(propagator.reconcile()).rejects.toThrow();
+
+	// A stale attempt must not commit `dispatched` while its pointer cleanup fails:
+	// both land in one transaction, so the failed retirement rolls the fence back.
+	expect(stageOf(db, eventId)).toBe("batched");
+	expect(db.core.metaGet(pointerKey)).toBeDefined();
 });

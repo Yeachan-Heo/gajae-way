@@ -2,7 +2,7 @@ import { chmod, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 
-import { type ConfigOverrides, loadConfig } from "./config";
+import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
 import { seedDefaultMonitors } from "./monitors/defaults";
 import { MonitorRegistry } from "./monitors/registry";
@@ -10,15 +10,16 @@ import { assertNoRestoreJournal } from "./offline";
 import { reapLeftoverWorkers } from "./ops/process-reaper";
 import { SloRecorder } from "./ops/slo";
 import {
-	GjcCliUnavailableError,
+	type BrokerWaitOptions,
 	GlobalGjcClient,
 	type GlobalGjcClientDependencies,
 	readPinnedGjcVersion,
+	waitForBroker,
 } from "./orchestrator/broker";
+import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
 import { TailRunner } from "./orchestrator/tail-runner";
-import { createLaneCliRunner } from "./orchestrator/lane-cli-runner";
 import { PersonaLoader } from "./persona/persona";
 import { type GatewayServer, startStdioServer, startUnixServer } from "./server/server";
 import { Store } from "./store";
@@ -34,18 +35,6 @@ export interface BootGatewayOptions {
 	/** How long boot waits for an unavailable shared broker before exiting; see {@link waitForBroker}. */
 	readonly brokerWait?: BrokerWaitOptions;
 }
-
-export interface BrokerWaitOptions {
-	readonly initialMs?: number;
-	readonly maxMs?: number;
-	/** Total time boot keeps retrying before the failure is fatal. */
-	readonly deadlineMs?: number;
-	readonly sleep?: (ms: number) => Promise<void>;
-	readonly now?: () => number;
-	readonly log?: (line: string) => void;
-}
-
-export const BROKER_WAIT_DEFAULTS = { initialMs: 1_000, maxMs: 30_000, deadlineMs: 10 * 60_000 } as const;
 
 /**
  * The persona workspace, created if missing and resolved through any symlink.
@@ -67,51 +56,13 @@ export async function resolvePersonaWorkspace(home: string): Promise<string> {
 	return await realpath(workspaceDir);
 }
 
-/**
- * Runs one broker boot step, waiting out a broker that is not up yet.
- *
- * After a host reboot the shared broker needs minutes to clear a stale lock and
- * come back; a gateway that exits 1 on the first failed probe spins its service
- * manager's fixed-delay restart loop until then (#182: 9 exits in 5 minutes,
- * 131 in 72). Only {@link GjcCliUnavailableError} is waited on — a wrong gjc
- * version or a rejected argv will not heal and still fails immediately. Every
- * retry logs one line naming the cause, and the wait is bounded so a broker that
- * never returns still ends in a supervised exit.
- */
-export async function waitForBroker<T>(
-	step: string,
-	run: () => Promise<T>,
-	options: BrokerWaitOptions = {},
-): Promise<T> {
-	const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-	const now = options.now ?? Date.now;
-	const log = options.log ?? console.error;
-	const maxMs = options.maxMs ?? BROKER_WAIT_DEFAULTS.maxMs;
-	const deadline = now() + (options.deadlineMs ?? BROKER_WAIT_DEFAULTS.deadlineMs);
-	let wait = options.initialMs ?? BROKER_WAIT_DEFAULTS.initialMs;
-	for (let attempt = 1; ; attempt++) {
-		try {
-			return await run();
-		} catch (error) {
-			if (!(error instanceof GjcCliUnavailableError) || now() + wait > deadline) throw error;
-			log(`gateway_boot_waiting_for_broker step=${step} attempt=${attempt} retry_in_ms=${wait} ${diagnostic(error)}`);
-			await sleep(wait);
-			wait = Math.min(wait * 2, maxMs);
-		}
-	}
-}
-
 export interface BootedGateway extends GatewayServer {
 	/** The shared-broker client, so the daemon can report its outage state. */
 	readonly broker: GlobalGjcClient;
 }
 
 export async function bootGateway(options: BootGatewayOptions = {}): Promise<BootedGateway> {
-	if (options.stdio) {
-		// stdout carries protocol frames in stdio mode; every log line goes to stderr.
-		console.log = console.error;
-		console.info = console.error;
-	}
+	// In stdio mode, the structured logger already handles routing info and log messages to stderr.
 	const config = await loadConfig({ home: options.home, overrides: options.overrides });
 	await mkdir(config.home, { recursive: true, mode: 0o700 });
 	await chmod(config.home, 0o700);
@@ -177,6 +128,9 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			cwd: personaWorkspace,
 			agentDir: config.gjc.agentDir,
 			pinnedVersion,
+			// The effective host cap (persona default when unset), so the CLI pool
+			// is never smaller than the session hosts it serves.
+			maxPoolSize: config.sessions?.maxLiveHosts ?? DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
 			onUnavailable: (at) => {
 				sloRecorder?.note("broker_unavailable", at);
 				options.broker?.onUnavailable?.(at);
@@ -190,7 +144,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 		const slo = new SloRecorder(database.core, { home: config.home });
 		sloRecorder = slo;
 		try {
-			database.reconcileWorkAttempts();
+			database.replayJournal();
 			const authority = { canonicalAgentDir: broker.agentDir, identity: `gjc:${broker.agentDir}` }; // Note: broker.agentDir has been canonicalized by GlobalGjcClient
 			// Authority already checked in Store.open(); this assertion confirms immutability.
 			database.bindings.assertAuthority(authority);
@@ -199,10 +153,14 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			await waitForBroker("preflight", () => client.preflight(), options.brokerWait);
 			const persona = new PersonaLoader(config.home);
 			await persona.ensureWorkspace();
-			// Generic product default: memory maintenance crons exist on every fresh
-			// deployment (seeded once; operator removals are never resurrected).
-			seedDefaultMonitors(new MonitorRegistry(database), database);
+			// Opt-out skips seeding before the runtime starts, without consuming seed
+			// flags or changing existing monitors. Unset preserves the seed-once default.
+			if (config.memory?.seedDefaultMonitors !== false) seedDefaultMonitors(new MonitorRegistry(database), database);
 			const ledger = new DeliveryService(database);
+			// Holds escalated by an older gateway have no retention link yet; link
+			// them before the first prune, or a confirmed notice near the cutoff is
+			// lost before persona recovery gets to it.
+			linkOpenEscalatedHoldNotices(database);
 			const pruned = ledger.prune(7 * 24 * 60 * 60 * 1000);
 			const pending = ledger.listUndelivered(24 * 60 * 60 * 1000).length;
 			// The process start, not this line: preflight and database open take
@@ -221,18 +179,9 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				stallTimeoutMs: config.stallTimeoutMs,
 			});
 			const sessionPort = new BrokerSessionPort({
+				gatewayHome: config.home,
 				database,
 				cli: broker.cli,
-				instanceId: database.instanceId,
-				tailRunner,
-				authority,
-			});
-			// Lane sessions get a guarded CLI runner that prevents merge operations
-			const laneCliRunner = createLaneCliRunner(broker.cli);
-			const lanePort = new BrokerSessionPort({
-				database,
-				cli: laneCliRunner,
-				instanceId: database.instanceId,
 				tailRunner,
 				authority,
 			});
@@ -253,7 +202,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						config,
 						database,
 						sessionPort,
-						lanePort,
 						persona,
 						broker,
 						slo,
@@ -267,7 +215,6 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						config,
 						database,
 						sessionPort,
-						lanePort,
 						persona,
 						broker,
 						slo,

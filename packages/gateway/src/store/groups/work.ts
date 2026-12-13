@@ -2,14 +2,16 @@ import { createHash } from "node:crypto";
 import {
 	type ChatMessagePayload,
 	isSilentOutput,
+	isWorkRefusalCause,
 	type OriginRef,
 	originKey,
+	parseOriginKey,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
-	closeAttempt,
 	type LaneJobRecord,
+	type LaneJobState,
 	type PromptStatusBody,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
@@ -18,6 +20,7 @@ import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { OpenWorkRows, OpenWorkScope } from "../open-work";
 import type { WriteTx } from "../tx";
+import { JOURNAL_PROJECTIONS, JournalGroup, type JournalRows, staleJournalKeys } from "./journal";
 
 export type WorkAttemptMode = "start" | "run" | "historical";
 export type WorkAttemptDecision =
@@ -39,26 +42,9 @@ export function workAttemptEndState(
 			? "terminal_missing_receipt"
 			: ["terminal_uncertain", "session_dead", "session_disowned", "recovery_indeterminate"].includes(reason)
 				? "terminal_uncertain"
-				: ["sdk_failed", "send_rejected"].includes(reason)
+				: ["sdk_failed", "send_rejected", "provider_transport"].includes(reason)
 					? "failed"
 					: "attempt_ended";
-}
-
-function reconciliationReportText(runtime: WorkAttemptRuntime): string {
-	const reason = runtime.terminal?.reasonCode ?? "recovery_indeterminate";
-	const endState = workAttemptEndState(reason);
-	const label = endState === "completed" ? "completed" : endState === "failed" ? "failed" : "attempt_ended";
-	const head = `[lane ${runtime.sessionKey.slice("work/task/".length)}] ${label}: ${reason === "end_turn" ? "" : `${reason}: `}`;
-	const body =
-		runtime.output.disposition === "available"
-			? (runtime.output.excerpt ?? "")
-			: reason === "terminal_missing_receipt"
-				? `final_response_missing opRef=${runtime.opRef}`
-				: "output_unavailable";
-	const text = head + body;
-	return Buffer.byteLength(text, "utf8") <= 2048
-		? text
-		: `${head}output excerpt omitted during startup reconciliation opRef=${runtime.opRef}`;
 }
 
 export interface WorkReportRoot {
@@ -71,10 +57,14 @@ export type WorkParent =
 			readonly kind: "persona";
 			readonly originKey: string;
 			readonly origin: OriginRef;
-			/** Trigger message ID for threading lane reports (channel root origins only). */
+			/** Trigger message ID for threading Slack lane reports (channel root origins only). */
 			readonly triggerMessageId?: string;
 	  }
 	| { readonly kind: "lane"; readonly name: string; readonly root: WorkReportRoot | null };
+
+export type WorkAuthorizationOwner =
+	| { readonly kind: "persona"; readonly originKey: string }
+	| { readonly kind: "lane"; readonly name: string; readonly rootOriginKey: string | null };
 
 export interface WorkAttemptOutputProof {
 	readonly opRef: string;
@@ -117,7 +107,74 @@ export interface WorkAttemptTerminalEvidence {
 	readonly kind: "broker" | "local";
 	readonly observedAt: string;
 	readonly reasonCode: string;
+	readonly refusalCode?: string;
 	readonly status?: PromptStatusBody;
+}
+
+/** Classified SDK tokens only: never persist provider messages or diagnostics. */
+export const WORK_OUTCOME_TOKENS = {
+	kind: ["stopped", "success", "failure", "failed", "cancelled", "completed"],
+	provenance: ["client_cancel", "runtime", "broker", "receipt", "agent", "agent_end", "agent_failed", "deadline"],
+	code: ["prompt_failed", "prompt_deadline_exceeded"],
+	providerCode: [
+		"provider_down",
+		"provider_unavailable",
+		"upstream_stream_interrupted",
+		"upstream_error",
+		"transport_reset",
+		"stream_first_event_timeout",
+		"empty_response",
+		"server_is_overloaded",
+		"provider_rejected",
+		"agent_failed",
+		"internal",
+		"local_snapshot_failure",
+		"local_buffer_overflow",
+		"argument_validation",
+		"execution",
+		"io_error",
+		"skill_runtime",
+		"escaped_arguments_discarded",
+		"prompt_failed",
+		"aborted",
+		...Array.from({ length: 200 }, (_, index) => `provider_http_${400 + index}`),
+	],
+	phase: ["submission", "post_start"],
+	category: ["provider_transport", "provider_rejected", "agent_runtime", "deadline", "unknown"],
+} as const;
+
+/** Receipt availability is not an execution-end verdict or a failure cause. */
+export function unresolvedTerminalReceipt(terminal: WorkAttemptTerminalEvidence | null | undefined): boolean {
+	return (
+		terminal?.kind === "broker" &&
+		(terminal.status?.status === "failed"
+			? terminal.status.receiptState !== "present"
+			: terminal.status?.receiptState === "missing")
+	);
+}
+
+/** The caller must first validate and sanitize the correlated status. */
+export function terminalEvidence(
+	status: PromptStatusBody,
+	observedAt: string,
+): WorkAttemptTerminalEvidence | undefined {
+	if (status.status !== "terminal_ok" && status.status !== "failed") return undefined;
+	let reasonCode: string;
+	if (status.status === "failed") {
+		reasonCode =
+			status.error?.code === "prompt_deadline_exceeded" || status.outcome?.code === "prompt_deadline_exceeded"
+				? "prompt_deadline_exceeded"
+				: status.outcome?.category === "provider_transport"
+					? "provider_transport"
+					: "sdk_failed";
+	} else if (status.receiptState === "missing") reasonCode = "terminal_missing_receipt";
+	else if (status.receiptState === "unknown") reasonCode = "terminal_uncertain";
+	else if (status.receiptState === "present" && status.outcome?.reason === "end_turn") reasonCode = "end_turn";
+	else
+		reasonCode = ["cancelled", "max_tokens", "max_turn_requests", "refusal"].includes(status.outcome?.reason ?? "")
+			? status.outcome!.reason!
+			: "stopped_incomplete";
+	return { kind: "broker", observedAt, reasonCode, status };
 }
 
 export interface WorkAttemptRuntime {
@@ -130,13 +187,24 @@ export interface WorkAttemptRuntime {
 	readonly cwd: string;
 	readonly startedAt: string;
 	readonly mode: WorkAttemptMode;
+	readonly successorOf?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+		readonly baseSha: string;
+		readonly authorizedAt: string;
+	};
+	/** Privacy-safe identity of the original successor request; immutable with its link. */
+	readonly successorRequestFingerprint?: string;
+	readonly successor?: { readonly name: string; readonly opRef: string; readonly sessionId: string };
 	readonly sendPhase: "prepared" | "accepted" | "uncertain";
 	readonly sendEvidence: { readonly source: "receipt" | "status"; readonly observedAt: string } | null;
-	/** Lifecycle proof that the session turn ended; a missing receipt alone is not terminal proof. */
+	/** Turn-end proof from lifecycle or live idle reconciliation; a missing receipt alone is not proof. */
 	readonly turnEndObservedAt?: string;
 	readonly terminal: WorkAttemptTerminalEvidence | null;
 	readonly output: WorkAttemptOutput;
 	readonly parent: WorkParent | null;
+	readonly authorizationOwner?: WorkAuthorizationOwner | null;
 	readonly reportId: string;
 	readonly wakeReportId: string | null;
 	readonly noticeHash: string | null;
@@ -147,7 +215,7 @@ export interface WorkAttemptRuntime {
 }
 
 export type WorkAttemptPatch = Partial<
-	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output">
+	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output" | "successor">
 >;
 export interface WorkAttemptSettlement extends WorkAttemptPatch {
 	readonly decision: WorkAttemptRequestedDecision;
@@ -251,6 +319,7 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 const WORK_REASON_CODES = new Set([
 	"end_turn",
 	"prompt_deadline_exceeded",
+	"provider_transport",
 	"cancelled",
 	"max_tokens",
 	"max_turn_requests",
@@ -258,6 +327,7 @@ const WORK_REASON_CODES = new Set([
 	"stopped_incomplete",
 	"sdk_failed",
 	"send_rejected",
+	"send_undelivered",
 	"terminal_missing_receipt",
 	"terminal_uncertain",
 	"session_dead",
@@ -265,6 +335,7 @@ const WORK_REASON_CODES = new Set([
 	"host_lost",
 	"recovery_indeterminate",
 	"output_unavailable",
+	"operator_abandoned",
 ]);
 
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {
@@ -302,6 +373,17 @@ export function validateWorkParent(parent: WorkParent, mode: WorkAttemptMode): v
 	if (parent.root !== null) validateWorkRoot(parent.root);
 }
 
+function validateAuthorizationOrigin(key: unknown): void {
+	workAssert(typeof key === "string");
+	let origin: OriginRef;
+	try {
+		origin = parseOriginKey(key);
+	} catch {
+		throw new WorkAttemptStateError(undefined, "authorization origin key is canonical");
+	}
+	workAssert(["discord", "slack", "telegram", "loopback"].includes(origin.platform));
+}
+
 export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: string): void {
 	workAssert(value && typeof value === "object");
 	workAssert(workString(value.opRef));
@@ -313,12 +395,47 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(Number.isSafeInteger(value.epoch) && value.epoch >= 0);
 	workAssert(workString(value.cwd, 4096) && value.cwd.startsWith("/") && workTime(value.startedAt));
 	workAssert(["start", "run", "historical"].includes(value.mode));
+	for (const link of [value.successorOf, value.successor]) {
+		if (link === undefined) continue;
+		workAssert(link && typeof link === "object");
+		workAssert(typeof link.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(link.name));
+		workAssert(workString(link.opRef));
+		assertValidOpRef(link.opRef);
+		workAssert(
+			typeof link.sessionId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(link.sessionId),
+		);
+		workAssert(link.opRef !== value.opRef && link.sessionId !== value.sessionId);
+		workAssert(link.name !== value.sessionKey.slice("work/task/".length));
+	}
+	if (value.successorOf !== undefined) {
+		workAssert(value.mode === "start");
+		workAssert(typeof value.successorOf.baseSha === "string" && /^[0-9a-f]{40}$/.test(value.successorOf.baseSha));
+		workAssert(workTime(value.successorOf.authorizedAt));
+	}
+	if (value.successorRequestFingerprint !== undefined) {
+		workAssert(value.successorOf !== undefined);
+		workAssert(
+			typeof value.successorRequestFingerprint === "string" && /^[0-9a-f]{64}$/.test(value.successorRequestFingerprint),
+		);
+	}
 	workAssert(["prepared", "accepted", "uncertain"].includes(value.sendPhase));
 	workAssert(Number.isSafeInteger(value.version) && value.version >= 0);
 	workAssert(value.deliveryId === workAttemptDeliveryId(instanceId, value.jobId, value.opRef));
 	workAssert(!Object.hasOwn(value, "target"));
 	workAssert(value.parent === null || (value.parent && typeof value.parent === "object"));
 	if (value.parent !== null) validateWorkParent(value.parent, value.mode);
+	const owner = value.authorizationOwner;
+	if (owner !== undefined && owner !== null) {
+		workAssert(typeof owner === "object");
+		if (owner.kind === "persona") {
+			workAssert(Object.keys(owner).length === 2);
+			validateAuthorizationOrigin(owner.originKey);
+		} else {
+			workAssert(owner.kind === "lane" && Object.keys(owner).length === 3);
+			workAssert(typeof owner.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(owner.name));
+			if (owner.rootOriginKey !== null) validateAuthorizationOrigin(owner.rootOriginKey);
+		}
+	}
 	workAssert(value.mode !== "run" || value.parent === null);
 	workAssert(value.reportId === workAttemptReportId(instanceId, value.jobId, value.opRef));
 	workAssert(value.wakeReportId === null || /^lane-report-[0-9a-f]{64}$/.test(value.wakeReportId));
@@ -333,12 +450,17 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		const terminal = value.terminal;
 		workAssert(["broker", "local"].includes(terminal.kind) && workTime(terminal.observedAt));
 		workAssert(WORK_REASON_CODES.has(terminal.reasonCode));
+		if (terminal.refusalCode !== undefined) {
+			workAssert(terminal.kind === "local" && terminal.reasonCode === "send_rejected" && terminal.status === undefined);
+			workAssert(isWorkRefusalCause(terminal.refusalCode));
+		}
 		if (terminal.kind === "broker") workAssert(terminal.status !== undefined);
 		if (terminal.status !== undefined) {
 			const status = terminal.status;
 			workAssert(["terminal_ok", "failed"].includes(status.status));
 			for (const id of [status.turnId, status.commandId, status.clientRef])
-				workAssert(id === undefined || workString(id));
+				workAssert(id === undefined || (typeof id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(id)));
+			workAssert(status.clientRef === undefined || status.clientRef === value.opRef);
 			for (const at of [status.acceptedAt, status.startedAt, status.terminalAt])
 				workAssert(at === undefined || Number.isFinite(at));
 			workAssert(
@@ -346,12 +468,18 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 			);
 			workAssert(
 				status.error === undefined ||
-					(status.error.message === undefined && WORK_REASON_CODES.has(status.error.code ?? "")),
+					(Object.keys(status.error).every((key) => key === "code") &&
+						(status.error.code === "agent_error" || WORK_REASON_CODES.has(status.error.code ?? ""))),
 			);
 			if (status.outcome) {
 				workAssert(status.outcome.reason === undefined || WORK_REASON_CODES.has(status.outcome.reason));
-				workAssert(status.outcome.kind === undefined || workString(status.outcome.kind, 64));
-				workAssert(status.outcome.provenance === undefined || workString(status.outcome.provenance, 64));
+				workAssert(
+					Object.keys(status.outcome).every((key) => key === "reason" || Object.hasOwn(WORK_OUTCOME_TOKENS, key)),
+				);
+				for (const key of Object.keys(WORK_OUTCOME_TOKENS) as Array<keyof typeof WORK_OUTCOME_TOKENS>) {
+					const token = status.outcome[key];
+					workAssert(token === undefined || (WORK_OUTCOME_TOKENS[key] as readonly string[]).includes(token));
+				}
 			}
 		}
 	}
@@ -420,14 +548,24 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRuntime): boolean {
 	const before = current.terminal;
 	const after = next.terminal;
+	const proof = next.output.proof;
 	return (
 		before?.kind === "broker" &&
 		after?.kind === "broker" &&
 		before.observedAt === after.observedAt &&
-		before.status?.receiptState === "missing" &&
-		JSON.stringify({ ...before.status, receiptState: "present" }) === JSON.stringify(after.status) &&
+		before.status !== undefined &&
+		unresolvedTerminalReceipt(before) &&
+		after.status?.receiptState === "present" &&
+		after.status.status === "terminal_ok" &&
+		after.reasonCode === terminalEvidence(after.status, after.observedAt)?.reasonCode &&
+		after.status.clientRef === current.opRef &&
+		(before.status.commandId === undefined || before.status.commandId === after.status.commandId) &&
+		(before.status.turnId === undefined || before.status.turnId === after.status.turnId) &&
 		current.output.proof === null &&
-		next.output.proof !== null &&
+		proof !== null &&
+		after.status.commandId === proof.commandId &&
+		after.status.turnId === proof.turnId &&
+		after.status.terminalAt === proof.terminalAt &&
 		(next.output.disposition === "available" || next.output.disposition === "silent")
 	);
 }
@@ -443,25 +581,20 @@ function laneReportRoot(row: LaneReportRow): WorkReportRoot | null {
 	return root;
 }
 
-/** Resolve Slack or Discord channel roots to trigger threads when their platform semantics permit it. */
+/** Resolve Slack channel roots to trigger threads; Discord reports keep their admitted origin. */
 export function resolveLaneReportOrigin(parent: WorkParent | null, admissionOriginRefJson: string): string {
 	if (parent?.kind !== "persona" || !parent.triggerMessageId) return admissionOriginRefJson;
 	// Synthetic lane report ids are internal row ids, not platform messages or thread ids.
 	if (/^lane-report-[0-9a-f]{64}$/.test(parent.triggerMessageId)) return admissionOriginRefJson;
 	try {
 		const origin = JSON.parse(admissionOriginRefJson) as OriginRef;
-		if (origin.kind !== "channel") return admissionOriginRefJson;
-		if (origin.platform === "slack") {
-			if (!parent.triggerMessageId.startsWith(`${origin.conversationId}:`)) return admissionOriginRefJson;
-		} else if (origin.platform !== "discord") {
-			return admissionOriginRefJson;
-		}
+		if (origin.kind !== "channel" || origin.platform !== "slack") return admissionOriginRefJson;
+		if (!parent.triggerMessageId.startsWith(`${origin.conversationId}:`)) return admissionOriginRefJson;
 		const threadOrigin: OriginRef = {
 			platform: origin.platform,
 			kind: "thread",
 			conversationId: parent.triggerMessageId,
 			parentId: origin.conversationId,
-			...(origin.platform === "discord" ? { threadVisibility: "public" as const } : {}),
 		};
 		validateOriginRef(threadOrigin);
 		return JSON.stringify(threadOrigin);
@@ -492,6 +625,28 @@ function validateLaneReportRow(row: LaneReportRow): void {
 	laneReportRoot(row);
 }
 
+export interface WorkAttemptDbRow {
+	readonly op_ref: string;
+	readonly job_id: string;
+	readonly lane_key: string;
+	readonly session_id: string;
+	readonly version: number;
+	readonly settled_at: string | null;
+	readonly delivery_id: string;
+	readonly record_json: string;
+}
+
+export interface LaneJobDbRow {
+	readonly job_id: string;
+	readonly lane_key: string;
+	readonly branch: string;
+	readonly worktree_path: string;
+	readonly state: string;
+	readonly record_json: string;
+	readonly created_at: string;
+	readonly updated_at: string;
+}
+
 export interface WorkLaneJobInput {
 	readonly jobId: string;
 	readonly laneKey: string;
@@ -505,10 +660,12 @@ export interface WorkLaneJobInput {
 export class WorkGroup {
 	readonly #core: StoreCore;
 	readonly #db: GroupDb;
+	readonly #journal: JournalGroup;
 
 	constructor(core: StoreCore) {
 		this.#core = core;
 		this.#db = core.groupDb("work");
+		this.#journal = new JournalGroup(core);
 	}
 
 	get instanceId(): string {
@@ -521,16 +678,9 @@ export class WorkGroup {
 	}
 
 	workAttemptGet(opRef: string): WorkAttemptRuntime | undefined {
-		const row = this.#db.prepare("SELECT * FROM work_attempt_runtime WHERE op_ref = ?").get(opRef) as {
-			op_ref: string;
-			job_id: string;
-			lane_key: string;
-			session_id: string;
-			version: number;
-			settled_at: string | null;
-			delivery_id: string;
-			record_json: string;
-		} | null;
+		const row = this.#db
+			.prepare("SELECT * FROM work_attempt_runtime WHERE op_ref = ?")
+			.get(opRef) as WorkAttemptDbRow | null;
 
 		if (!row) return undefined;
 		try {
@@ -556,318 +706,6 @@ export class WorkGroup {
 				error instanceof WorkAttemptStateError ? error.assertion : "runtime record parsing",
 			);
 		}
-	}
-
-	/** Repair torn settlement state and refresh lane activity before normal recovery starts. */
-	workAttemptReconcile(
-		tx: WriteTx,
-		refreshWorkSession: (
-			runtime: WorkAttemptRuntime,
-			at: string,
-			childFallback?: ChatMessagePayload,
-			personaReport?: WorkAttemptAdmissionPersona,
-		) => void,
-		quarantineInvalidWork: (jobId: string) => void,
-		log: (line: string) => void = console.error,
-	): number {
-		const rows = this.#db
-			.prepare(
-				`SELECT op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json
-				FROM work_attempt_runtime
-				WHERE settled_at IS NULL
-					OR (
-						settled_at IS NOT NULL
-						AND CASE WHEN json_valid(work_attempt_runtime.record_json) THEN
-							work_attempt_runtime.op_ref IS NOT json_extract(work_attempt_runtime.record_json, '$.opRef')
-							OR work_attempt_runtime.job_id IS NOT json_extract(work_attempt_runtime.record_json, '$.jobId')
-							OR work_attempt_runtime.lane_key IS NOT json_extract(work_attempt_runtime.record_json, '$.laneKey')
-							OR work_attempt_runtime.session_id IS NOT json_extract(work_attempt_runtime.record_json, '$.sessionId')
-							OR work_attempt_runtime.version IS NOT json_extract(work_attempt_runtime.record_json, '$.version')
-							OR work_attempt_runtime.delivery_id IS NOT json_extract(work_attempt_runtime.record_json, '$.deliveryId')
-							OR work_attempt_runtime.settled_at IS NOT json_extract(work_attempt_runtime.record_json, '$.settledAt')
-						ELSE 1 END
-					)
-					OR CASE WHEN json_valid(work_attempt_runtime.record_json)
-						THEN settled_at IS NOT json_extract(work_attempt_runtime.record_json, '$.settledAt')
-						ELSE 0
-					END
-					OR EXISTS (
-						SELECT 1
-						FROM lane_jobs AS history,
-							json_each(
-								CASE WHEN json_valid(history.record_json) THEN history.record_json ELSE '{}' END,
-								'$.attempts'
-							) AS history_attempt
-						WHERE history.job_id = work_attempt_runtime.job_id
-							AND history.lane_key = work_attempt_runtime.lane_key
-							AND CASE
-								WHEN history_attempt.type = 'object' AND json_valid(work_attempt_runtime.record_json)
-									THEN json_extract(history_attempt.value, '$.opRef') = work_attempt_runtime.op_ref
-										AND (
-											json_extract(history.record_json, '$.jobId') IS NOT json_extract(work_attempt_runtime.record_json, '$.jobId')
-											OR json_extract(history.record_json, '$.lane.worktreePath') IS NOT json_extract(work_attempt_runtime.record_json, '$.cwd')
-											OR
-											json_extract(history_attempt.value, '$.sessionId') IS NOT json_extract(work_attempt_runtime.record_json, '$.sessionId')
-											OR json_extract(history_attempt.value, '$.startedAt') IS NOT json_extract(work_attempt_runtime.record_json, '$.startedAt')
-											OR json_extract(history_attempt.value, '$.endedAt') IS NOT json_extract(work_attempt_runtime.record_json, '$.settledAt')
-										)
-								ELSE 0
-							END
-					)
-					OR NOT EXISTS (
-						SELECT 1
-						FROM lane_jobs AS history,
-							json_each(
-								CASE WHEN json_valid(history.record_json) THEN history.record_json ELSE '{}' END,
-								'$.attempts'
-							) AS history_attempt
-						WHERE history.job_id = work_attempt_runtime.job_id
-							AND history.lane_key = work_attempt_runtime.lane_key
-							AND history_attempt.type = 'object'
-							AND json_valid(work_attempt_runtime.record_json)
-							AND json_extract(history_attempt.value, '$.opRef') = work_attempt_runtime.op_ref
-					)`,
-			)
-			.all() as Array<{
-			op_ref: string;
-			job_id: string;
-			lane_key: string;
-			session_id: string;
-			version: number;
-			settled_at: string | null;
-			delivery_id: string;
-			record_json: string;
-		}>;
-		let reconciled = 0;
-		const skipped: string[] = [];
-		const quarantinedJobs = new Set<string>();
-		const updates: {
-			runtime: WorkAttemptRuntime;
-			next: WorkAttemptRuntime;
-			priorSettledAt: string | null;
-			admission?: WorkAttemptAdmission;
-		}[] = [];
-		const reconcileHistory = (record: LaneJobRecord, runtime: WorkAttemptRuntime, settledAt: string): LaneJobRecord => {
-			const attempt = record.attempts.find((item) => item.opRef === runtime.opRef);
-			workAssert(attempt !== undefined);
-			const terminal = runtime.terminal ?? {
-				kind: "local" as const,
-				reasonCode: "recovery_indeterminate",
-				observedAt: settledAt,
-			};
-			return attempt.endedAt === undefined
-				? closeAttempt({
-						record,
-						opRef: runtime.opRef,
-						endState: workAttemptEndState(terminal.reasonCode),
-						...(terminal.reasonCode === "end_turn" ? {} : { errorCode: terminal.reasonCode }),
-						endedAt: settledAt,
-					})
-				: {
-						...record,
-						attempts: record.attempts.map((item) =>
-							item.opRef === runtime.opRef ? { ...item, endedAt: settledAt } : item,
-						),
-					};
-		};
-
-		for (const row of rows) {
-			let runtimeJobId: string | undefined;
-			let conflictingSettlements = false;
-			try {
-				const runtime = JSON.parse(row.record_json) as WorkAttemptRuntime;
-				validateWorkRuntime(runtime, this.instanceId);
-				runtimeJobId = runtime.jobId;
-				workAssert(
-					runtime.opRef === row.op_ref &&
-						runtime.jobId === row.job_id &&
-						runtime.laneKey === row.lane_key &&
-						runtime.sessionId === row.session_id &&
-						runtime.version === row.version &&
-						runtime.deliveryId === row.delivery_id,
-				);
-				const json = this.laneJobJson(runtime.jobId);
-				workAssert(json !== undefined && this.laneJobJsonByLaneKey(runtime.laneKey) === json);
-				const record = parseLaneJobRecord(json);
-				const attempt = record.attempts.find((item) => item.opRef === runtime.opRef);
-				workAssert(attempt !== undefined);
-				this.#workValidateHistory({ ...runtime, settledAt: attempt.endedAt ?? null }, record);
-				if (attempt.endedAt === undefined && runtime.settledAt === null && row.settled_at === null) continue;
-				this.#assertNotQuarantined(runtime.jobId);
-
-				const sharedSettledAt =
-					runtime.settledAt !== null && runtime.settledAt === attempt.endedAt
-						? runtime.settledAt
-						: runtime.settledAt !== null && runtime.settledAt === row.settled_at
-							? runtime.settledAt
-							: attempt.endedAt !== undefined && attempt.endedAt === row.settled_at
-								? attempt.endedAt
-								: undefined;
-				const storedSettledAt = [runtime.settledAt, attempt.endedAt ?? null, row.settled_at].filter(
-					(at): at is string => at !== null,
-				);
-				conflictingSettlements = sharedSettledAt === undefined && storedSettledAt.length > 1;
-				workAssert(!conflictingSettlements, "settlement timestamps conflict without corroboration");
-				const settledAt = sharedSettledAt ?? storedSettledAt[0] ?? runtime.terminal?.observedAt;
-				workAssert(settledAt !== undefined && settledAt !== null && workTime(settledAt));
-				const terminal = runtime.terminal ?? {
-					kind: "local" as const,
-					reasonCode: "recovery_indeterminate",
-					observedAt: settledAt,
-				};
-				const decision =
-					runtime.decision !== "undecided"
-						? runtime.decision
-						: runtime.output.knownSilence !== null
-							? "suppressed"
-							: runtime.wakeReportId !== null && !workAccepted(runtime)
-								? "wake_unaccepted"
-								: "recovery_indeterminate";
-				const next: WorkAttemptRuntime = {
-					...runtime,
-					terminal,
-					output:
-						runtime.output.knownSilence !== null
-							? { ...runtime.output, disposition: "silent", nextReadAt: null }
-							: runtime.output.disposition === "pending"
-								? { ...runtime.output, disposition: "unavailable", nextReadAt: null }
-								: runtime.output,
-					decision,
-					settledAt,
-				};
-				validateWorkRuntime(next, this.instanceId);
-				const admission =
-					runtime.decision === "undecided" &&
-					decision === "recovery_indeterminate" &&
-					next.parent !== null &&
-					next.output.knownSilence === null
-						? (() => {
-								const body = reconciliationReportText(next);
-								if (next.parent?.kind === "persona") {
-									const fallbackPayload = buildDeliveryPayload(next.opRef, next.parent.origin, body, next.deliveryId);
-									workAssert(fallbackPayload !== undefined);
-									return {
-										kind: "persona" as const,
-										row: {
-											messageId: next.reportId,
-											originKey: next.parent.originKey,
-											originRefJson: JSON.stringify(next.parent.origin),
-											body,
-											receivedAt: settledAt,
-										},
-										fallbackPayload,
-									};
-								}
-								workAssert(next.parent?.kind === "lane");
-								const root = next.parent.root;
-								return {
-									kind: "lane" as const,
-									report: {
-										reportId: next.reportId,
-										parentName: next.parent.name,
-										childName: next.sessionKey.slice("work/task/".length),
-										childOpRef: next.opRef,
-										body,
-										root,
-									},
-									fallbackPayload: root
-										? (buildDeliveryPayload(next.opRef, root.origin, body, next.deliveryId) ?? null)
-										: null,
-								};
-							})()
-						: undefined;
-				if (admission?.kind === "lane") this.#assertLaneReportMatches(admission.report);
-				const history = reconcileHistory(record, next, settledAt);
-				this.#workValidateHistory(next, history);
-				if (next.wakeReportId !== null) {
-					const report = this.#laneReportGetInside(next.wakeReportId);
-					workAssert(report !== undefined);
-					const ownsWakeClaim = report.claim_kind === "wake" && report.claim_ref === next.opRef;
-					if (workAccepted(next)) {
-						workAssert(ownsWakeClaim);
-						workAssert(
-							report.state === "claimed" ||
-								report.state === "held" ||
-								(report.state === "consumed" && report.consumed_op_ref === next.opRef),
-						);
-					} else if (runtime.decision === "wake_unaccepted" && runtime.settledAt !== null) {
-						const refusalSettledReport =
-							runtime.terminal?.reasonCode === "send_rejected" &&
-							((report.state === "pending" && report.claim_kind === null && report.claim_ref === null) ||
-								(ownsWakeClaim && (report.state === "fallback" || report.state === "undeliverable")));
-						const uncertainReport =
-							ownsWakeClaim &&
-							(report.state === "claimed" ||
-								(report.state === "held" && report.hold_reason === "wake_acceptance_uncertain"));
-						workAssert(refusalSettledReport || uncertainReport);
-					} else {
-						workAssert(ownsWakeClaim);
-						workAssert(
-							report.state === "claimed" ||
-								(report.state === "held" && report.hold_reason === "wake_acceptance_uncertain"),
-						);
-					}
-				}
-				updates.push({ runtime, next, priorSettledAt: row.settled_at, ...(admission ? { admission } : {}) });
-			} catch (error) {
-				skipped.push(row.op_ref);
-				if (row.settled_at !== null || conflictingSettlements) quarantinedJobs.add(row.job_id);
-				log(
-					`work_attempt_reconcile_skip opRef=${row.op_ref} reason=${error instanceof Error ? error.message : String(error)}`,
-				);
-			}
-		}
-
-		for (const jobId of quarantinedJobs) quarantineInvalidWork(jobId);
-		for (const { runtime, next, priorSettledAt, admission } of updates) {
-			if (quarantinedJobs.has(runtime.jobId)) continue;
-			const json = this.laneJobJson(runtime.jobId);
-			workAssert(json !== undefined && this.laneJobJsonByLaneKey(runtime.laneKey) === json);
-			const record = parseLaneJobRecord(json);
-			const settledAt = next.settledAt;
-			workAssert(settledAt !== null && workTime(settledAt));
-			const history = reconcileHistory(record, next, settledAt);
-			this.#workValidateHistory(next, history);
-			const changed = this.#db
-				.prepare("UPDATE work_attempt_runtime SET record_json = ?, settled_at = ? WHERE op_ref = ? AND settled_at IS ?")
-				.run(tx, JSON.stringify(next), next.settledAt, runtime.opRef, priorSettledAt).changes;
-			workAssert(changed === 1);
-			this.#workPutHistory(tx, next, history);
-			let childFallback: ChatMessagePayload | undefined;
-			if (next.wakeReportId !== null) {
-				if (workAccepted(next)) this.#consumeWakeReport(tx, next);
-				else {
-					const report = this.#laneReportGetInside(next.wakeReportId);
-					const unresolvedClaim =
-						report !== undefined &&
-						report.claim_kind === "wake" &&
-						report.claim_ref === next.opRef &&
-						(report.state === "claimed" ||
-							(report.state === "held" && report.hold_reason === "wake_acceptance_uncertain"));
-					if (next.decision === "wake_unaccepted" && next.terminal?.reasonCode === "send_rejected" && unresolvedClaim) {
-						workAssert(report !== undefined);
-						childFallback = this.#settleWakeReport(tx, next, history, report).childFallback;
-					} else if (report?.state === "claimed" && report.claim_kind === "wake" && report.claim_ref === next.opRef)
-						workAssert(this.laneReportHold(tx, next.wakeReportId, "wake_acceptance_uncertain"));
-				}
-			}
-			if (admission?.kind === "lane") {
-				const existing = this.#laneReportGetInside(admission.report.reportId);
-				if (existing) this.#putLaneReport(tx, admission.report, settledAt);
-				else if (this.laneParentAvailable(admission.report.parentName))
-					this.#putLaneReport(tx, admission.report, settledAt);
-				else childFallback ??= admission.fallbackPayload ?? undefined;
-			}
-			refreshWorkSession(next, settledAt, childFallback, admission?.kind === "persona" ? admission : undefined);
-			reconciled++;
-		}
-
-		if (skipped.length > 0)
-			log(
-				`work_attempt_reconcile_report reconciled=${reconciled} skipped=${skipped.length} opRefs=${skipped.join(",")}`,
-			);
-		log(`work_attempt_runtime_reconciled count=${reconciled}`);
-		return reconciled;
 	}
 
 	/** Keyset pagination keeps recovery reads bounded; invalid rows can be quarantined by the caller. */
@@ -907,6 +745,37 @@ export class WorkGroup {
 		return row ? this.workAttemptGet(row.op_ref) : undefined;
 	}
 
+	/** Traverse history once via primary-key lookups, then strictly validate only the selected link. */
+	workAttemptLinkedByLane(laneKey: string, direction: "successorOf" | "successor"): WorkAttemptRuntime | undefined {
+		workAssert(direction === "successorOf" || direction === "successor");
+		const json = this.laneJobJsonByLaneKey(laneKey);
+		if (json === undefined) return undefined;
+		let record: LaneJobRecord;
+		try {
+			record = parseLaneJobRecord(json);
+		} catch {
+			throw new WorkAttemptStateError(undefined, "lane history parsing");
+		}
+		const order = direction === "successorOf" ? "ASC" : "DESC";
+		let row: { op_ref: string } | null;
+		try {
+			row = this.#db
+				.prepare(
+					`SELECT runtime.op_ref FROM json_each(?) AS history CROSS JOIN work_attempt_runtime AS runtime ON runtime.op_ref = json_extract(history.value, '$.opRef') WHERE json_type(runtime.record_json, ?) IS NOT NULL ORDER BY CAST(history.key AS INTEGER) ${order} LIMIT 1`,
+				)
+				.get(JSON.stringify(record.attempts), `$.${direction}`) as { op_ref: string } | null;
+		} catch {
+			throw new WorkAttemptStateError(undefined, "linked runtime record parsing");
+		}
+		if (!row) return undefined;
+		const runtime = this.workAttemptGet(row.op_ref);
+		workAssert(
+			runtime && runtime.laneKey === laneKey && runtime.jobId === record.jobId,
+			"linked runtime matches lane history",
+		);
+		return runtime;
+	}
+
 	workAttemptJobId(opRef: string): string | undefined {
 		return (
 			this.#db.prepare("SELECT job_id FROM work_attempt_runtime WHERE op_ref = ?").get(opRef) as {
@@ -934,6 +803,7 @@ export class WorkGroup {
 				runtime.output.nextReadAt === null,
 		);
 		workAssert(runtime.sendEvidence === null);
+		workAssert(runtime.successor === undefined, "successor is assigned only after prepare");
 		workAssert(runtime.sendPhase === (runtime.mode === "historical" ? "uncertain" : "prepared"));
 		this.#workValidateHistory(runtime, record);
 		if (runtime.wakeReportId !== null) {
@@ -949,6 +819,40 @@ export class WorkGroup {
 			workAssert(!previous?.attempts.some((attempt) => attempt.endedAt === undefined));
 			workAssert(record.attempts.length === (previous?.attempts.length ?? 0) + 1);
 			workAssert(JSON.stringify(record.attempts.slice(0, -1)) === JSON.stringify(previous?.attempts ?? []));
+		}
+		if (runtime.successorOf !== undefined) {
+			const source = this.workAttemptGet(runtime.successorOf.opRef);
+			workAssert(
+				source &&
+					source.sessionKey === `work/task/${runtime.successorOf.name}` &&
+					source.sessionId === runtime.successorOf.sessionId &&
+					source.opRef === runtime.successorOf.opRef,
+				"successor predecessor identity matches runtime",
+			);
+			workAssert(
+				source.settledAt === null &&
+					source.turnEndObservedAt === undefined &&
+					(source.terminal === null || unresolvedTerminalReceipt(source.terminal)) &&
+					source.successor === undefined &&
+					workAccepted(source),
+				"successor predecessor is accepted and execution remains open",
+			);
+			workAssert(
+				source.cwd !== runtime.cwd &&
+					source.jobId !== runtime.jobId &&
+					JSON.stringify(source.parent) === JSON.stringify(runtime.parent),
+				"successor uses a distinct checkout and job with the same parent report route",
+			);
+			workAssert(
+				this.workAttemptUpdate(tx, source.opRef, source.version, {
+					successor: {
+						name: runtime.sessionKey.slice("work/task/".length),
+						opRef: runtime.opRef,
+						sessionId: runtime.sessionId,
+					},
+				}) !== undefined,
+				"successor predecessor link is assigned atomically",
+			);
 		}
 		this.#workPutHistory(tx, runtime, record);
 		this.#db
@@ -966,6 +870,7 @@ export class WorkGroup {
 				runtime.deliveryId,
 				JSON.stringify(runtime),
 			);
+		this.#journal.record(tx, "attempt", runtime.opRef, "attempt_started");
 	}
 
 	workAttemptUpdate(
@@ -977,9 +882,34 @@ export class WorkGroup {
 		const current = this.workAttemptGet(opRef);
 		if (!current || current.version !== expectedVersion || current.settledAt !== null) return undefined;
 		this.#assertNotQuarantined(current.jobId);
+		// Skip no-op updates where patch contains no actual field changes (only version bumps).
+		const patchedFields = [
+			"sendPhase",
+			"sendEvidence",
+			"turnEndObservedAt",
+			"terminal",
+			"output",
+			"successor",
+		] as const;
+		workAssert(Object.keys(patch).every((key) => (patchedFields as readonly string[]).includes(key)));
+		const changed = patchedFields.some((field) => {
+			if (!Object.hasOwn(patch, field)) return false;
+			return JSON.stringify(current[field]) !== JSON.stringify(patch[field as keyof typeof patch]);
+		});
+		if (!changed) return current;
 		const next = this.#workPatched(current, patch);
 		workAssert(next.decision === "undecided" && next.settledAt === null);
 		if (!this.#workCas(tx, current, next)) return undefined;
+		this.#journal.record(
+			tx,
+			"attempt",
+			opRef,
+			current.terminal === null && next.terminal !== null
+				? "attempt_terminal"
+				: !workAccepted(current) && workAccepted(next)
+					? "attempt_accepted"
+					: "attempt_updated",
+		);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		return next;
 	}
@@ -1070,6 +1000,7 @@ export class WorkGroup {
 		workAssert(record.attempts.length === previous.attempts.length);
 		workAssert(JSON.stringify(record.attempts.slice(0, -1)) === JSON.stringify(previous.attempts.slice(0, -1)));
 		if (!this.#workCas(tx, current, next)) return undefined;
+		this.#journal.record(tx, "attempt", opRef, "attempt_settled");
 		this.#workPutHistory(tx, next, record);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane")
@@ -1119,11 +1050,19 @@ export class WorkGroup {
 		if (json === undefined) return false;
 		try {
 			const parent = parseLaneJobRecord(json);
+			if (parent.jobId !== jobId) return false;
+			if (parent.state === "awaiting_operator") {
+				const runtime = this.workAttemptOpenByLane(`work-${name}`);
+				if (!runtime || runtime.jobId !== jobId || runtime.sendPhase !== "accepted") return false;
+				const binding = this.#db
+					.prepare("SELECT gjc_session_id, epoch FROM sessions WHERE origin_key = ?")
+					.get(runtime.sessionKey) as { gjc_session_id: string; epoch: number } | null;
+				return binding?.gjc_session_id === runtime.sessionId && binding.epoch === runtime.epoch;
+			}
 			return (
-				parent.jobId === jobId &&
 				parent.state !== "aborted" &&
+				parent.state !== "disposed" &&
 				parent.state !== "awaiting_checks" &&
-				parent.state !== "awaiting_operator" &&
 				parent.state !== "stalled" &&
 				parent.state !== "done"
 			);
@@ -1213,10 +1152,18 @@ export class WorkGroup {
 	}
 
 	#workPatched(current: WorkAttemptRuntime, patch: WorkAttemptPatch): WorkAttemptRuntime {
-		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output"]);
+		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output", "successor"]);
 		workAssert(Object.keys(patch).every((key) => allowed.has(key)));
 		const next = { ...current, ...patch, version: current.version + 1 };
 		validateWorkRuntime(next, this.instanceId);
+		workAssert(
+			current.successor === undefined ||
+				(next.successor !== undefined &&
+					current.successor.name === next.successor.name &&
+					current.successor.opRef === next.successor.opRef &&
+					current.successor.sessionId === next.successor.sessionId),
+			"successor link is immutable once assigned",
+		);
 		workAssert(current.sendPhase !== "accepted" || next.sendPhase === "accepted");
 		workAssert(current.sendPhase === "prepared" || next.sendPhase !== "prepared");
 		workAssert(current.turnEndObservedAt === undefined || next.turnEndObservedAt === current.turnEndObservedAt);
@@ -1295,6 +1242,75 @@ export class WorkGroup {
 				job.createdAt,
 				job.updatedAt,
 			);
+		this.#journal.record(tx, "lane_job", job.jobId, `lane_job_${job.state as LaneJobState}`);
+	}
+
+	/** Every column of every attempt and lane-job row, as the journal snapshots them. */
+	projectionRows(): { readonly attempts: WorkAttemptDbRow[]; readonly laneJobs: LaneJobDbRow[] } {
+		return {
+			attempts: this.#db
+				.prepare(`SELECT ${JOURNAL_PROJECTIONS.attempt.columns.join(", ")} FROM work_attempt_runtime ORDER BY op_ref`)
+				.all() as WorkAttemptDbRow[],
+			laneJobs: this.#db
+				.prepare(`SELECT ${JOURNAL_PROJECTIONS.lane_job.columns.join(", ")} FROM lane_jobs ORDER BY job_id`)
+				.all() as LaneJobDbRow[],
+		};
+	}
+
+	/**
+	 * Make the attempt and lane-job projections equal to the journaled snapshots: rows that differ
+	 * or have no journal entry are removed, then journaled rows are written back verbatim.
+	 */
+	replayProjection(
+		tx: WriteTx,
+		attempts: ReadonlyMap<string, JournalRows["attempt"] | null>,
+		laneJobs: ReadonlyMap<string, JournalRows["lane_job"] | null>,
+	): { readonly attempts: number; readonly laneJobs: number } {
+		const current = this.projectionRows();
+		const staleAttempts = staleJournalKeys("attempt", current.attempts, attempts);
+		const staleJobs = staleJournalKeys("lane_job", current.laneJobs, laneJobs);
+		for (const opRef of staleAttempts)
+			this.#db.prepare("DELETE FROM work_attempt_runtime WHERE op_ref = ?").run(tx, opRef);
+		for (const jobId of staleJobs) this.#db.prepare("DELETE FROM lane_jobs WHERE job_id = ?").run(tx, jobId);
+		for (const jobId of staleJobs) {
+			const row = laneJobs.get(jobId);
+			if (row)
+				this.#db
+					.prepare(
+						"INSERT INTO lane_jobs (job_id, lane_key, branch, worktree_path, state, record_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+					)
+					.run(
+						tx,
+						row.job_id,
+						row.lane_key,
+						row.branch,
+						row.worktree_path,
+						row.state,
+						row.record_json,
+						row.created_at,
+						row.updated_at,
+					);
+		}
+		for (const opRef of staleAttempts) {
+			const row = attempts.get(opRef);
+			if (row)
+				this.#db
+					.prepare(
+						"INSERT INTO work_attempt_runtime (op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+					)
+					.run(
+						tx,
+						row.op_ref,
+						row.job_id,
+						row.lane_key,
+						row.session_id,
+						row.version,
+						row.settled_at,
+						row.delivery_id,
+						row.record_json,
+					);
+		}
+		return { attempts: staleAttempts.length, laneJobs: staleJobs.length };
 	}
 
 	laneJobJson(jobId: string): string | undefined {

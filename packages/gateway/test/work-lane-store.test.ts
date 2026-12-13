@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LOOPBACK_ORIGIN, type OriginRef, originKey } from "@gajae-gateway/protocol";
@@ -8,14 +8,17 @@ import { appendAttempt, closeAttempt, createLaneJobRecord, parseLaneJobRecord } 
 import { bootGateway } from "../src/boot";
 import { buildDeliveryPayload, DeliveryService } from "../src/delivery/delivery";
 import { readPinnedGjcVersion } from "../src/orchestrator/broker";
-import { DatabaseStartupError, Store } from "../src/store";
+import { DatabaseStartupError, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	resolveLaneReportOrigin,
+	terminalEvidence,
+	validateWorkRuntime,
 	type WorkAttemptAdmission,
 	type WorkAttemptPatch,
 	type WorkAttemptRuntime,
 	type WorkAttemptSettlement,
 	WorkAttemptStateError,
+	type WorkAttemptTerminalEvidence,
 	workAccepted,
 	workAttemptDeliveryId,
 	workAttemptReportId,
@@ -238,785 +241,635 @@ function seedLinkedWakeReport(
 	return reportId;
 }
 
-describe("work attempt boot reconciliation", () => {
-	test("reconciliation restores a settled attempt when only its database column is torn", async () => {
-		const f = await fixture();
-		const settledAt = "2026-09-08T00:00:20.000Z";
-		const settlement = { ...f.settlement, settledAt };
-		const closed = closeAttempt({
-			record: f.record,
+function successorAttempt(f: Awaited<ReturnType<typeof fixture>>, name = "successor") {
+	const sessionId = name === "successor" ? PARENT_SESSION : "c7360739-d04c-4177-a379-ab6b98f73a40";
+	const opRef = `gw-work-${name}`;
+	const jobId = `lanejob-${Buffer.from(name, "utf8").toString("hex")}`;
+	const cwd = `/work-${name}`;
+	const record = appendAttempt(
+		createLaneJobRecord({ jobId, branch: "main", worktreePath: cwd, sessionId, now: () => new Date(END) }),
+		{ opRef, sessionId, startedAt: END },
+	);
+	const runtime: WorkAttemptRuntime = {
+		...f.runtime,
+		opRef,
+		jobId,
+		laneKey: `work-${name}`,
+		sessionKey: `work/task/${name}`,
+		sessionId,
+		cwd,
+		startedAt: END,
+		reportId: workAttemptReportId(f.database.instanceId, jobId, opRef),
+		deliveryId: workAttemptDeliveryId(f.database.instanceId, jobId, opRef),
+		successorOf: {
+			name: "a",
 			opRef: f.runtime.opRef,
-			endState: "completed",
-			endedAt: settledAt,
-		});
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) => settleAttempt(f.database, tx, f.runtime.opRef, 0, closed, settlement, f.admission));
-		const deliveries = f.database.outbox.rows();
-		f.raw.query("UPDATE work_attempt_runtime SET settled_at = NULL WHERE op_ref = ?").run(f.runtime.opRef);
+			sessionId: SESSION,
+			baseSha: "a".repeat(40),
+			authorizedAt: END,
+		},
+	};
+	f.database.transaction((tx) =>
+		f.database.bindings.recordOwnedBinding(tx, {
+			authority: f.authority,
+			sessionId,
+			originKey: runtime.sessionKey,
+			epoch: 0,
+			repo: cwd,
+		}),
+	);
+	return { runtime, record };
+}
 
-		const reconciled = f.database.reconcileWorkAttempts(() => {});
-		expect(reconciled).toBe(1);
-		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.settledAt).toBe(settledAt);
-		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.terminal?.observedAt).toBe(END);
-		expect(f.database.outbox.rows()).toEqual(deliveries);
-	});
+function holdParent(f: Awaited<ReturnType<typeof fixture>>, record = f.record): void {
+	const held = { ...record, state: "awaiting_operator" as const, updatedAt: END };
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, { ...held, laneKey: f.runtime.laneKey, json: JSON.stringify(held) }),
+	);
+}
 
-	test("reconciliation prefers the matching history and SQL timestamp over torn runtime JSON", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-		);
-		const runtime = f.database.work.workAttemptGet(f.runtime.opRef);
-		if (runtime === undefined) throw new Error("settled work attempt is missing");
-		const tornRuntime = { ...runtime, settledAt: "2026-09-08T00:00:30.000Z" };
-		f.raw
-			.query("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?")
-			.run(JSON.stringify(tornRuntime), runtime.opRef);
-
-		expect(() => f.database.work.workAttemptGet(runtime.opRef)).toThrow(WorkAttemptStateError);
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(1);
-		expect(f.database.work.workAttemptGet(runtime.opRef)?.settledAt).toBe(END);
-		const historyJson = f.database.work.laneJobJson(runtime.jobId);
-		expect(historyJson).toBeDefined();
-		if (historyJson === undefined) throw new Error("reconciled lane history is missing");
-		expect(parseLaneJobRecord(historyJson).attempts[0]?.endedAt).toBe(END);
-	});
-
-	test("reconciliation quarantines conflicting settled timestamps without corroboration", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-		);
-		const runtime = f.database.work.workAttemptGet(f.runtime.opRef);
-		if (runtime === undefined) throw new Error("settled work attempt is missing");
-		const tornRuntime = { ...runtime, settledAt: "2026-09-08T00:00:20.000Z" };
-		f.raw
-			.query("UPDATE work_attempt_runtime SET record_json = ?, settled_at = ? WHERE op_ref = ?")
-			.run(JSON.stringify(tornRuntime), "2026-09-08T00:00:30.000Z", runtime.opRef);
-
-		expect(() => f.database.work.workAttemptGet(runtime.opRef)).toThrow(WorkAttemptStateError);
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-		expect(f.database.bindings.isQuarantined("work", runtime.jobId)).toBe(true);
-	});
-
-	test("reconciliation quarantines conflicting runtime and history timestamps with a NULL SQL settlement", async () => {
-		const f = await fixture();
-		const runtimeSettledAt = "2026-09-08T00:00:20.000Z";
-		const historySettledAt = "2026-09-08T00:00:30.000Z";
-		const runtime: WorkAttemptRuntime = {
-			...f.runtime,
-			terminal: { kind: "local", observedAt: runtimeSettledAt, reasonCode: "recovery_indeterminate" },
-			output: { ...f.runtime.output, disposition: "unavailable" },
-			decision: "recovery_indeterminate",
-			settledAt: runtimeSettledAt,
-		};
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.raw
-			.query("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?")
-			.run(JSON.stringify(runtime), runtime.opRef);
-		const history = closeAttempt({
-			record: f.record,
-			opRef: runtime.opRef,
-			endState: "terminal_uncertain",
-			errorCode: "recovery_indeterminate",
-			endedAt: historySettledAt,
-		});
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, {
-				...history,
-				laneKey: runtime.laneKey,
-				json: JSON.stringify(history),
-			}),
-		);
-
-		expect(() => f.database.work.workAttemptGet(runtime.opRef)).toThrow(WorkAttemptStateError);
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-		expect(f.database.bindings.isQuarantined("work", runtime.jobId)).toBe(true);
-		expect(f.database.inspectBrokerAuthority().openWork).toBe(0);
-	});
-
-	test("reconciliation quarantines settled attempts with mismatched history identity", async () => {
-		for (const [field, value] of [
-			["sessionId", "59bd7e80-cfbb-429a-b06b-bcf28cf75890"],
-			["startedAt", "2026-09-08T00:00:01.000Z"],
-		] as const) {
-			const f = await fixture();
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-			f.database.transaction((tx) =>
-				settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-			);
-			const historyJson = f.database.work.laneJobJson(f.runtime.jobId);
-			if (historyJson === undefined) throw new Error("settled lane history is missing");
-			const history = parseLaneJobRecord(historyJson);
-			const corrupted = {
-				...history,
-				attempts: history.attempts.map((attempt) =>
-					attempt.opRef === f.runtime.opRef ? { ...attempt, [field]: value } : attempt,
-				),
-			};
-			f.raw
-				.query("UPDATE lane_jobs SET record_json = ? WHERE job_id = ?")
-				.run(JSON.stringify(corrupted), f.runtime.jobId);
-
-			expect(() => f.database.work.workAttemptGet(f.runtime.opRef)).toThrow(WorkAttemptStateError);
-			expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-			expect(f.database.bindings.isQuarantined("work", f.runtime.jobId)).toBe(true);
-			expect(f.database.inspectBrokerAuthority().openWork).toBe(0);
-		}
-	});
-
-	test("reconciliation quarantines settled attempts with mismatched top-level history identity", async () => {
-		for (const field of ["jobId", "worktreePath"] as const) {
-			const f = await fixture();
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-			f.database.transaction((tx) =>
-				settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-			);
-			const historyJson = f.database.work.laneJobJson(f.runtime.jobId);
-			if (historyJson === undefined) throw new Error("settled lane history is missing");
-			const history = parseLaneJobRecord(historyJson);
-			const corrupted =
-				field === "jobId"
-					? { ...history, jobId: "lanejob-62" }
-					: { ...history, lane: { ...history.lane, worktreePath: "/other" } };
-			f.raw
-				.query("UPDATE lane_jobs SET record_json = ? WHERE job_id = ?")
-				.run(JSON.stringify(corrupted), f.runtime.jobId);
-
-			expect(() => f.database.work.workAttemptGet(f.runtime.opRef)).toThrow(WorkAttemptStateError);
-			expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-			expect(f.database.bindings.isQuarantined("work", f.runtime.jobId)).toBe(true);
-		}
-	});
-
-	test("reconciliation settles a stale database column without replaying the open attempt", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.raw.query("UPDATE work_attempt_runtime SET settled_at = ? WHERE op_ref = ?").run(END, f.runtime.opRef);
-
-		const reconciled = f.database.reconcileWorkAttempts();
-		expect(reconciled).toBe(1);
-		expect(f.database.work.workAttemptGet(f.runtime.opRef)).toMatchObject({
-			decision: "recovery_indeterminate",
-			settledAt: END,
-			terminal: { reasonCode: "recovery_indeterminate" },
-		});
-		const historyJson = f.database.work.laneJobJson(f.runtime.jobId);
-		expect(historyJson).toBeDefined();
-		if (historyJson === undefined) throw new Error("reconciled lane history is missing");
-		expect(parseLaneJobRecord(historyJson).attempts[0]?.endedAt).toBe(END);
-		expect(f.database.work.workAttemptOpen()).toEqual([]);
-	});
-
-	test("reconciliation repairs a settled runtime whose lane history is still open", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		const runtime: WorkAttemptRuntime = {
-			...f.runtime,
-			terminal: { kind: "local", observedAt: END, reasonCode: "recovery_indeterminate" },
-			output: { ...f.runtime.output, disposition: "unavailable" },
-			decision: "recovery_indeterminate",
-			settledAt: END,
-		};
-		f.raw
-			.query("UPDATE work_attempt_runtime SET record_json = ?, settled_at = ? WHERE op_ref = ?")
-			.run(JSON.stringify(runtime), END, runtime.opRef);
-
-		expect(() => f.database.work.workAttemptGet(runtime.opRef)).toThrow(WorkAttemptStateError);
-		const reconciled = f.database.reconcileWorkAttempts(() => {});
-
-		expect(reconciled).toBe(1);
-		expect(f.database.work.workAttemptGet(runtime.opRef)).toMatchObject({
-			decision: "recovery_indeterminate",
-			settledAt: END,
-		});
-		const historyJson = f.database.work.laneJobJson(runtime.jobId);
-		expect(historyJson).toBeDefined();
-		if (historyJson === undefined) throw new Error("reconciled lane history is missing");
-		expect(parseLaneJobRecord(historyJson).attempts[0]?.endedAt).toBe(END);
-	});
-
-	test("reconciliation preserves a definitive completion when lane history is open", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-		);
-		f.raw
-			.query("UPDATE lane_jobs SET state = ?, record_json = ?, updated_at = ? WHERE job_id = ?")
-			.run(f.record.state, JSON.stringify(f.record), f.record.updatedAt, f.runtime.jobId);
-
-		expect(() => f.database.work.workAttemptGet(f.runtime.opRef)).toThrow(WorkAttemptStateError);
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(1);
-		const historyJson = f.database.work.laneJobJson(f.runtime.jobId);
-		expect(historyJson).toBeDefined();
-		if (historyJson === undefined) throw new Error("reconciled lane history is missing");
-		expect(parseLaneJobRecord(historyJson)).toMatchObject({
-			state: "attempt_ended",
-			attempts: [{ endedAt: END, endState: "completed" }],
-		});
-	});
-
-	test("reconciliation quarantines invalid settled candidates", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-		);
-		f.raw.query("UPDATE work_attempt_runtime SET version = version + 1 WHERE op_ref = ?").run(f.runtime.opRef);
-
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-		expect(f.database.bindings.isQuarantined("work", f.runtime.jobId)).toBe(true);
-		expect(f.database.work.laneParentAvailable("a")).toBe(false);
-	});
-
-	test("reconciliation quarantines only the job whose row indicates a problem", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-		);
-		const unrelated = createLaneJobRecord({
-			jobId: "lanejob-62",
+function prepareRootlessChild(f: Awaited<ReturnType<typeof fixture>>) {
+	const name = "child";
+	const jobId = `lanejob-${Buffer.from(name, "utf8").toString("hex")}`;
+	const opRef = "gw-work-child";
+	const record = appendAttempt(
+		createLaneJobRecord({
+			jobId,
 			branch: "main",
-			worktreePath: "/other",
-			sessionId: SESSION,
+			worktreePath: "/child",
+			sessionId: PARENT_SESSION,
 			now: () => new Date(START),
-		});
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, {
-				...unrelated,
-				laneKey: "work-b",
-				json: JSON.stringify(unrelated),
-			}),
-		);
-		f.raw.query("UPDATE work_attempt_runtime SET job_id = ? WHERE op_ref = ?").run(unrelated.jobId, f.runtime.opRef);
-
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-		expect(f.database.bindings.isQuarantined("work", f.runtime.jobId)).toBe(false);
-		expect(f.database.bindings.isQuarantined("work", unrelated.jobId)).toBe(true);
-	});
-
-	test("quarantining a settled candidate skips other repairs in the same lane", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, f.settlement, f.admission),
-		);
-		const secondOpRef = "gw-work-store-b";
-		const secondStartedAt = "2026-09-08T00:00:20.000Z";
-		const secondSettledAt = "2026-09-08T00:00:30.000Z";
-		const secondRecord = appendAttempt(f.closed, {
-			opRef: secondOpRef,
-			sessionId: SESSION,
-			startedAt: secondStartedAt,
-		});
-		const secondRuntime: WorkAttemptRuntime = {
-			...f.runtime,
-			opRef: secondOpRef,
-			startedAt: secondStartedAt,
-			reportId: workAttemptReportId(f.database.instanceId, f.runtime.jobId, secondOpRef),
-			deliveryId: workAttemptDeliveryId(f.database.instanceId, f.runtime.jobId, secondOpRef),
-		};
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, secondRuntime, secondRecord));
-		const tornSettledRuntime: WorkAttemptRuntime = {
-			...secondRuntime,
-			terminal: { kind: "local", observedAt: secondSettledAt, reasonCode: "recovery_indeterminate" },
-			output: { ...secondRuntime.output, disposition: "unavailable" },
-			decision: "recovery_indeterminate",
-			settledAt: secondSettledAt,
-		};
-		f.raw
-			.query("UPDATE work_attempt_runtime SET record_json = ?, settled_at = ?, version = version + 1 WHERE op_ref = ?")
-			.run(JSON.stringify(tornSettledRuntime), secondSettledAt, secondOpRef);
-		f.raw.query("UPDATE work_attempt_runtime SET settled_at = NULL WHERE op_ref = ?").run(f.runtime.opRef);
-
-		expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-		expect(f.database.bindings.isQuarantined("work", f.runtime.jobId)).toBe(true);
-		const first = f.raw.query("SELECT settled_at FROM work_attempt_runtime WHERE op_ref = ?").get(f.runtime.opRef) as {
-			settled_at: string | null;
-		};
-		expect(first.settled_at).toBeNull();
-	});
-
-	test("reconciliation preserves every repaired attempt in a shared lane history", async () => {
-		const f = await fixture();
-		const secondOpRef = "gw-work-store-b";
-		const secondStartedAt = "2026-09-08T00:00:20.000Z";
-		const secondEndedAt = "2026-09-08T00:00:30.000Z";
-		const firstReconciledAt = "2026-09-08T00:00:11.000Z";
-		const secondReconciledAt = "2026-09-08T00:00:31.000Z";
-		const firstHistory = closeAttempt({
-			record: f.record,
-			opRef: f.runtime.opRef,
-			endState: "terminal_uncertain",
-			errorCode: "recovery_indeterminate",
-			endedAt: END,
-		});
-		const secondRecord = appendAttempt(firstHistory, {
-			opRef: secondOpRef,
-			sessionId: SESSION,
-			startedAt: secondStartedAt,
-		});
-		const secondHistory = closeAttempt({
-			record: secondRecord,
-			opRef: secondOpRef,
-			endState: "terminal_uncertain",
-			errorCode: "recovery_indeterminate",
-			endedAt: secondEndedAt,
-		});
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, {
-				...secondHistory,
-				laneKey: f.runtime.laneKey,
-				json: JSON.stringify(secondHistory),
-			}),
-		);
-		const tornRuntime = (opRef: string, startedAt: string, settledAt: string): WorkAttemptRuntime => ({
-			...f.runtime,
-			opRef,
-			startedAt,
-			terminal: { kind: "local", observedAt: settledAt, reasonCode: "recovery_indeterminate" },
-			output: { ...f.runtime.output, disposition: "unavailable" },
-			reportId: workAttemptReportId(f.database.instanceId, f.runtime.jobId, opRef),
-			deliveryId: workAttemptDeliveryId(f.database.instanceId, f.runtime.jobId, opRef),
-			decision: "recovery_indeterminate",
-			settledAt,
-		});
-		for (const [runtime, columnSettledAt] of [
-			[tornRuntime(f.runtime.opRef, START, firstReconciledAt), END],
-			[tornRuntime(secondOpRef, secondStartedAt, secondReconciledAt), secondEndedAt],
-		] as const)
-			f.raw
-				.query(
-					"INSERT INTO work_attempt_runtime (op_ref, job_id, lane_key, session_id, version, settled_at, delivery_id, record_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-				)
-				.run(
-					runtime.opRef,
-					runtime.jobId,
-					runtime.laneKey,
-					runtime.sessionId,
-					runtime.version,
-					columnSettledAt,
-					runtime.deliveryId,
-					JSON.stringify(runtime),
-				);
-
-		const reconciled = f.database.reconcileWorkAttempts(() => {});
-		expect(reconciled).toBe(2);
-		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.settledAt).toBe(END);
-		expect(f.database.work.workAttemptGet(secondOpRef)?.settledAt).toBe(secondEndedAt);
-		const historyJson = f.database.work.laneJobJson(f.runtime.jobId);
-		expect(historyJson).toBeDefined();
-		if (historyJson === undefined) throw new Error("reconciled lane history is missing");
-		expect(parseLaneJobRecord(historyJson).attempts.map((attempt) => attempt.endedAt)).toEqual([END, secondEndedAt]);
-		expect(f.database.bindings.workLaneRows()[0]?.last_activity_at).toBe(secondEndedAt);
-	});
-
-	for (const parentSessionExists of [false, true]) {
-		test(`reconciliation reports an indeterminate persona child when parent session exists=${parentSessionExists}`, async () => {
-			const f = await fixture();
-			const parentOriginKey = originKey(LOOPBACK_ORIGIN);
-			if (parentSessionExists)
-				expect(
-					f.database.transaction((tx) =>
-						f.database.bindings.recordOwnedBinding(tx, {
-							authority: f.authority,
-							sessionId: PARENT_SESSION,
-							originKey: parentOriginKey,
-							epoch: 0,
-							repo: "/work",
-						}),
-					),
-				).toBe(true);
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-			f.database.transaction((tx) =>
-				f.database.work.putLaneJob(tx, {
-					...f.closed,
-					laneKey: f.runtime.laneKey,
-					json: JSON.stringify(f.closed),
-				}),
-			);
-
-			expect(f.database.reconcileWorkAttempts(() => {})).toBe(1);
-			expect(f.database.work.workAttemptGet(f.runtime.opRef)).toMatchObject({
-				decision: "recovery_indeterminate",
-				settledAt: END,
-			});
-			if (parentSessionExists) {
-				expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(true);
-				expect(f.database.outbox.rows()).toEqual([]);
-			} else {
-				const fallback = f.database.outbox.rows()[0];
-				expect(fallback).toMatchObject({ delivery_id: f.runtime.deliveryId, origin_key: parentOriginKey });
-				expect(JSON.parse(fallback?.payload_json ?? "{}")).toMatchObject({
-					turnId: f.runtime.opRef,
-					text: expect.stringContaining("recovery_indeterminate"),
-				});
-			}
-		});
-	}
-
-	for (const parentAvailable of [false, true]) {
-		test(`reconciliation reports an indeterminate lane child when parent is available=${parentAvailable}`, async () => {
-			const f = await fixture();
-			const parentName = parentAvailable ? "parent" : "missing-parent";
-			const root = parentAvailable ? null : { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN };
-			const runtime: WorkAttemptRuntime = {
-				...f.runtime,
-				parent: { kind: "lane", name: parentName, root },
-			};
-			if (parentAvailable) {
-				const parentJob = createLaneJobRecord({
-					jobId: `lanejob-${Buffer.from(parentName, "utf8").toString("hex")}`,
-					branch: "main",
-					worktreePath: "/parent",
-					sessionId: SESSION,
-					now: () => new Date(START),
-				});
-				f.database.transaction((tx) =>
-					f.database.work.putLaneJob(tx, {
-						...parentJob,
-						laneKey: `work-${parentName}`,
-						json: JSON.stringify(parentJob),
-					}),
-				);
-			}
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
-			f.database.transaction((tx) =>
-				f.database.work.putLaneJob(tx, {
-					...f.closed,
-					laneKey: runtime.laneKey,
-					json: JSON.stringify(f.closed),
-				}),
-			);
-
-			expect(f.database.reconcileWorkAttempts(() => {})).toBe(1);
-			if (parentAvailable) {
-				expect(f.database.work.laneReportsByParent(parentName)).toMatchObject([
-					{
-						report_id: runtime.reportId,
-						child_op_ref: runtime.opRef,
-						state: "pending",
-						body: expect.stringContaining("recovery_indeterminate"),
-					},
-				]);
-				expect(f.database.outbox.rows()).toEqual([]);
-			} else {
-				expect(f.database.work.laneReportsByParent(parentName)).toEqual([]);
-				expect(f.database.outbox.rows()).toMatchObject([
-					{ delivery_id: runtime.deliveryId, origin_key: originKey(LOOPBACK_ORIGIN) },
-				]);
-			}
-		});
-	}
-
-	test("boot heals a torn work-history settlement before normal recovery starts", async () => {
-		const f = await fixture();
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, {
-				...f.closed,
-				laneKey: f.runtime.laneKey,
-				json: JSON.stringify(f.closed),
-			}),
-		);
-		await mkdir(f.authority.canonicalAgentDir, { recursive: true });
-		await Bun.write(
-			join(f.directory, "config.json"),
-			JSON.stringify({
-				schemaVersion: 1,
-				dbPath: f.path,
-				gjc: { agentDir: f.authority.canonicalAgentDir },
-			}),
-		);
-		const server = await bootGateway({
-			home: f.directory,
-			broker: {
-				executable: "/test-only/gjc",
-				command: async (args) => ({
-					exitCode: 0,
-					stdout:
-						args[0] === "--version"
-							? `gjc/${readPinnedGjcVersion()}\n`
-							: JSON.stringify({ ok: true, result: { sessions: [] } }),
-					stderr: "",
-				}),
-				healthProbe: async () => true,
-				discovery: async () => ({
-					pid: 1,
-					url: "ws://127.0.0.1:1",
-					token: "test-only",
-					heartbeatAt: Date.now(),
-				}),
-				healthIntervalMs: 60_000,
-				log: () => {},
-			},
-		});
-		try {
-			expect(f.database.work.workAttemptGet(f.runtime.opRef)).toMatchObject({
-				decision: "recovery_indeterminate",
-				settledAt: END,
-				terminal: { reasonCode: "recovery_indeterminate" },
-			});
-			expect(f.database.work.workAttemptOpen()).toEqual([]);
-			expect(f.database.bindings.workLaneRows()[0]?.last_activity_at).toBe(END);
-		} finally {
-			await server.stop("test shutdown");
-		}
-	});
-
-	test("a torn unaccepted wake is held for operator recovery instead of discarded", async () => {
-		const f = await fixture();
-		const wakeReportId = seedLinkedWakeReport(f, null);
-		const runtime = { ...f.runtime, parent: null, wakeReportId };
-		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
-		const history = closeAttempt({
-			record: f.record,
-			opRef: runtime.opRef,
-			endState: "terminal_uncertain",
-			errorCode: "recovery_indeterminate",
-			endedAt: END,
-		});
-		f.database.transaction((tx) =>
-			f.database.work.putLaneJob(tx, { ...history, laneKey: runtime.laneKey, json: JSON.stringify(history) }),
-		);
-
-		const lines: string[] = [];
-		const reconciled = f.database.reconcileWorkAttempts((line) => lines.push(line));
-		expect(reconciled).toBe(1);
-		expect(f.database.work.workAttemptGet(runtime.opRef)).toMatchObject({
-			decision: "wake_unaccepted",
-			settledAt: END,
-			terminal: { reasonCode: "recovery_indeterminate" },
-		});
-		expect(f.database.work.laneReportGet(wakeReportId)).toMatchObject({
-			state: "held",
-			hold_reason: "wake_acceptance_uncertain",
-			claim_ref: runtime.opRef,
-		});
-		expect(f.database.work.workAttemptOpen()).toEqual([]);
-		expect(f.database.outbox.rows()).toEqual([]);
-		expect(lines).toEqual(["work_attempt_runtime_reconciled count=1"]);
-	});
-
-	for (const scenario of [
-		{ evidence: "output proof", disposition: "available", decision: "recovery_indeterminate" },
-		{ evidence: "known silence", disposition: "silent", decision: "suppressed" },
-	] as const) {
-		test(`reconciliation preserves ${scenario.evidence} with a linked wake report`, async () => {
-			const f = await fixture();
-			const wakeReportId = seedLinkedWakeReport(f, null);
-			const runtime = { ...f.runtime, parent: null, wakeReportId };
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
-			const proof = {
-				opRef: runtime.opRef,
-				sessionId: runtime.sessionId,
-				epoch: runtime.epoch,
-				observedAtMs: Date.parse(END),
-				source: "turn.result" as const,
-				attribution: "operation_ref" as const,
-				fullness: "original" as const,
-				clientRef: runtime.opRef,
-				repo: runtime.cwd,
-				terminalAt: Date.parse(END),
-				contentVersion: 1 as const,
-				byteLength: scenario.evidence === "known silence" ? 0 : 15,
-			};
-			const output =
-				scenario.evidence === "known silence"
-					? { ...runtime.output, disposition: "silent" as const, knownSilence: proof }
-					: { ...runtime.output, disposition: "available" as const, excerpt: "verified output", proof };
-			const updated = f.database.transaction((tx) =>
-				f.database.work.workAttemptUpdate(tx, runtime.opRef, 0, {
-					terminal: { kind: "local", observedAt: END, reasonCode: "end_turn" },
-					output,
-				}),
-			);
-			expect(updated).toBeDefined();
-			if (updated === undefined) throw new Error("durable output evidence was not saved");
-			f.database.transaction((tx) =>
-				f.database.work.putLaneJob(tx, {
-					...f.closed,
-					laneKey: runtime.laneKey,
-					json: JSON.stringify(f.closed),
-				}),
-			);
-
-			const reconciled = f.database.reconcileWorkAttempts(() => {});
-
-			expect(reconciled).toBe(1);
-			expect(f.database.work.workAttemptGet(runtime.opRef)).toMatchObject({
-				decision: scenario.decision,
-				settledAt: END,
-				output: { disposition: scenario.disposition },
-			});
-			expect(f.database.work.laneReportGet(wakeReportId)).toMatchObject({
-				state: "consumed",
-				consumed_op_ref: runtime.opRef,
-			});
-			expect(f.database.work.workAttemptOpen()).toEqual([]);
-		});
-	}
-
-	for (const scenario of [
-		{ state: "pending", parentHeld: false, root: null },
-		{
-			state: "fallback",
-			parentHeld: true,
-			root: { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
+		}),
+		{ opRef, sessionId: PARENT_SESSION, startedAt: START },
+	);
+	const runtime: WorkAttemptRuntime = {
+		...f.runtime,
+		opRef,
+		jobId,
+		laneKey: "work-child",
+		sessionKey: "work/task/child",
+		sessionId: PARENT_SESSION,
+		cwd: "/child",
+		parent: { kind: "lane", name: "a", root: null },
+		reportId: workAttemptReportId(f.database.instanceId, jobId, opRef),
+		deliveryId: workAttemptDeliveryId(f.database.instanceId, jobId, opRef),
+	};
+	const admission: WorkAttemptAdmission = {
+		kind: "lane",
+		report: {
+			reportId: runtime.reportId,
+			parentName: "a",
+			childName: name,
+			childOpRef: opRef,
+			body: "child result",
+			root: null,
 		},
-		{ state: "undeliverable", parentHeld: true, root: null },
-	] as const) {
-		test(`reconciliation preserves an already-settled wake report in ${scenario.state}`, async () => {
-			const f = await fixture();
-			const wakeReportId = seedLinkedWakeReport(f, scenario.root);
-			const runtime = { ...f.runtime, parent: null, wakeReportId };
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
-			const record = scenario.parentHeld
-				? closeAttempt({ record: f.record, opRef: runtime.opRef, endState: "terminal_uncertain", endedAt: END })
-				: f.closed;
-			const settlement: WorkAttemptSettlement = {
-				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
-				output: { ...runtime.output, disposition: "unavailable" },
-				decision: "wake_unaccepted",
-				settledAt: END,
-			};
-			f.database.transaction((tx) => settleAttempt(f.database, tx, runtime.opRef, 0, record, settlement));
-			const deliveries = f.database.outbox.rows();
-			expect(f.database.work.laneReportGet(wakeReportId)?.state).toBe(scenario.state);
-
-			f.raw.query("UPDATE work_attempt_runtime SET settled_at = NULL WHERE op_ref = ?").run(runtime.opRef);
-			const reconciled = f.database.reconcileWorkAttempts(() => {});
-
-			expect(reconciled).toBe(1);
-			expect(f.database.work.workAttemptGet(runtime.opRef)).toMatchObject({
-				decision: "wake_unaccepted",
-				settledAt: END,
-			});
-			expect(f.database.work.laneReportGet(wakeReportId)?.state).toBe(scenario.state);
-			expect(f.database.outbox.rows()).toEqual(deliveries);
-			expect(f.database.work.workAttemptOpen()).toEqual([]);
+		fallbackPayload: null,
+	};
+	f.database.transaction((tx) => {
+		f.database.bindings.recordOwnedBinding(tx, {
+			authority: f.authority,
+			sessionId: PARENT_SESSION,
+			originKey: runtime.sessionKey,
+			epoch: 0,
+			repo: runtime.cwd,
 		});
-	}
-
-	for (const scenario of [
-		{ state: "pending", reportState: "claimed", parentHeld: false, root: null },
-		{
-			state: "fallback",
-			reportState: "held",
-			parentHeld: true,
-			root: { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
-		},
-		{ state: "undeliverable", reportState: "claimed", parentHeld: true, root: null },
-	] as const) {
-		test(`reconciliation settles a definitively rejected wake report in ${scenario.state}`, async () => {
-			const f = await fixture();
-			const wakeReportId = seedLinkedWakeReport(f, scenario.root);
-			const runtime = { ...f.runtime, parent: null, wakeReportId };
-			const record = scenario.parentHeld
-				? closeAttempt({ record: f.record, opRef: runtime.opRef, endState: "terminal_uncertain", endedAt: END })
-				: f.closed;
-			const settlement: WorkAttemptSettlement = {
-				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
-				output: { ...runtime.output, disposition: "unavailable" },
-				decision: "wake_unaccepted",
-				settledAt: END,
-			};
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
-			f.database.transaction((tx) => settleAttempt(f.database, tx, runtime.opRef, 0, record, settlement));
-			f.raw
-				.query(
-					"UPDATE lane_reports SET state = ?, claim_kind = 'wake', claim_ref = ?, claim_target_op_ref = NULL, hold_reason = ?, consumed_op_ref = NULL WHERE report_id = ?",
-				)
-				.run(
-					scenario.reportState,
-					runtime.opRef,
-					scenario.reportState === "held" ? "wake_acceptance_uncertain" : null,
-					wakeReportId,
-				);
-			f.raw.query("UPDATE work_attempt_runtime SET settled_at = NULL WHERE op_ref = ?").run(runtime.opRef);
-			if (scenario.state === "fallback") {
-				const delivery = f.database.outbox.rows()[0];
-				expect(delivery).toBeDefined();
-				if (!delivery) throw new Error("expected the settled fallback delivery");
-				f.raw.query("DELETE FROM deliveries WHERE delivery_id = ?").run(delivery.delivery_id);
-			}
-
-			const reconciled = f.database.reconcileWorkAttempts(() => {});
-
-			expect(reconciled).toBe(1);
-			expect(f.database.work.laneReportGet(wakeReportId)).toMatchObject({ state: scenario.state });
-			expect(f.database.work.workAttemptGet(runtime.opRef)).toMatchObject({
-				decision: "wake_unaccepted",
-				settledAt: END,
-			});
-			expect(f.database.outbox.rows()).toHaveLength(scenario.state === "fallback" ? 1 : 0);
-		});
-	}
-
-	for (const scenario of [
-		{ state: "pending", parentHeld: false, root: null },
-		{
-			state: "fallback",
-			parentHeld: true,
-			root: { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN },
-		},
-	] as const) {
-		test(`reconciliation completes a rejected wake as ${scenario.state}`, async () => {
-			const f = await fixture();
-			const wakeReportId = seedLinkedWakeReport(f, scenario.root);
-			const openRuntime = { ...f.runtime, parent: null, wakeReportId };
-			f.database.transaction((tx) => prepareAttempt(f.database, tx, openRuntime, f.record));
-			const history = scenario.parentHeld
-				? closeAttempt({
-						record: f.record,
-						opRef: openRuntime.opRef,
-						endState: "terminal_uncertain",
-						errorCode: "recovery_indeterminate",
-						endedAt: END,
-					})
-				: f.closed;
-			f.database.transaction((tx) =>
-				f.database.work.putLaneJob(tx, {
-					...history,
-					laneKey: openRuntime.laneKey,
-					json: JSON.stringify(history),
-				}),
-			);
-			const settledRuntime: WorkAttemptRuntime = {
-				...openRuntime,
-				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
-				output: { ...openRuntime.output, disposition: "unavailable" },
-				decision: "wake_unaccepted",
-				settledAt: END,
-			};
-			f.raw
-				.query("UPDATE work_attempt_runtime SET record_json = ? WHERE op_ref = ?")
-				.run(JSON.stringify(settledRuntime), openRuntime.opRef);
-			expect(f.database.work.laneReportGet(wakeReportId)?.state).toBe("claimed");
-
-			const reconciled = f.database.reconcileWorkAttempts(() => {});
-
-			expect(reconciled).toBe(1);
-			expect(f.database.work.laneReportGet(wakeReportId)).toMatchObject({ state: scenario.state });
-			const deliveries = f.database.outbox.rows();
-			expect(deliveries).toHaveLength(scenario.state === "fallback" ? 1 : 0);
-			if (scenario.state === "fallback") {
-				const delivery = deliveries[0];
-				expect(delivery).toBeDefined();
-				if (delivery === undefined) throw new Error("reconciled wake fallback delivery is missing");
-				expect(JSON.parse(delivery.payload_json)).toMatchObject({ text: "[lane child] completed: child output" });
-			}
-			expect(f.database.reconcileWorkAttempts(() => {})).toBe(0);
-			expect(f.database.outbox.rows()).toEqual(deliveries);
-		});
-	}
-});
+		prepareAttempt(f.database, tx, runtime, record);
+	});
+	const closed = closeAttempt({ record, opRef, endState: "completed", endedAt: END });
+	return { runtime, admission, closed };
+}
 
 describe("work attempt durable transactions", () => {
+	test("authorization owner identities are canonical, optional, and immutable", async () => {
+		const f = await fixture();
+		const persona = { kind: "persona" as const, originKey: originKey(LOOPBACK_ORIGIN) };
+		const valid = [
+			undefined,
+			null,
+			persona,
+			{ kind: "lane" as const, name: "parent", rootOriginKey: null },
+			{ kind: "lane" as const, name: "parent", rootOriginKey: persona.originKey },
+		];
+		for (const authorizationOwner of valid)
+			expect(() =>
+				validateWorkRuntime({ ...f.runtime, parent: null, mode: "run", authorizationOwner }, f.database.instanceId),
+			).not.toThrow();
+		for (const authorizationOwner of [
+			{ kind: "persona", originKey: "loopback/loopback/loopback/extra" },
+			{ kind: "persona", originKey: "work/task/parent" },
+			{ kind: "persona", originKey: persona.originKey, extra: true },
+			{ kind: "lane", name: "bad/name", rootOriginKey: null },
+			{ kind: "lane", name: "parent", rootOriginKey: "monitor/eventtype/child" },
+			{ kind: "lane", name: "parent" },
+			{ kind: "unknown" },
+		]) {
+			expect(() =>
+				validateWorkRuntime({ ...f.runtime, authorizationOwner } as WorkAttemptRuntime, f.database.instanceId),
+			).toThrow();
+		}
+		const runtime: WorkAttemptRuntime = { ...f.runtime, mode: "run", parent: null, authorizationOwner: persona };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+		expect(f.database.work.workAttemptGet(runtime.opRef)?.authorizationOwner).toEqual(persona);
+		expect(() =>
+			f.database.transaction((tx) =>
+				updateAttempt(f.database, tx, runtime.opRef, 0, {
+					authorizationOwner: null,
+				} as WorkAttemptPatch),
+			),
+		).toThrow(WorkAttemptStateError);
+		expect(f.database.work.workAttemptGet(runtime.opRef)).toEqual(runtime);
+	});
+
+	test("rootless child settlement still reports to an ordinary running parent", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		const child = prepareRootlessChild(f);
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, child.runtime.opRef, 0, child.closed, f.settlement, child.admission),
+		);
+		expect(result?.runtime.decision).toBe("reported");
+		expect(f.database.work.laneReportGet(child.runtime.reportId)).toMatchObject({
+			parent_name: "a",
+			root_json: null,
+			state: "pending",
+		});
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
+	test("rootless child settlement retains a durable report for an accepted open held parent", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => {
+			prepareAttempt(f.database, tx, f.runtime, f.record);
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: START },
+			});
+		});
+		holdParent(f);
+		const child = prepareRootlessChild(f);
+		const before = f.database.work.workAttemptGet(f.runtime.opRef);
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, child.runtime.opRef, 0, child.closed, f.settlement, child.admission),
+		);
+		expect(result?.runtime.decision).toBe("reported");
+		expect(f.database.work.laneReportGet(child.runtime.reportId)).toMatchObject({
+			parent_name: "a",
+			child_name: "child",
+			child_op_ref: child.runtime.opRef,
+			body: "child result",
+			root_json: null,
+			state: "pending",
+		});
+		expect(f.database.outbox.rows()).toHaveLength(0);
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)).toEqual(before);
+		expect(before).toMatchObject({ settledAt: null, terminal: null, decision: "undecided" });
+		expect(before?.turnEndObservedAt).toBeUndefined();
+		expect(parseLaneJobRecord(f.database.work.laneJobJson(f.runtime.jobId)!).attempts[0]?.endedAt).toBeUndefined();
+	});
+
+	test("held parent admission requires an accepted open attempt and current binding, including during terminal reconciliation", async () => {
+		for (const scenario of ["prepared", "settled", "turn_end", "terminal", "wrong_session", "wrong_epoch"] as const) {
+			const f = await fixture();
+			f.database.transaction((tx) => {
+				prepareAttempt(f.database, tx, f.runtime, f.record);
+				if (scenario !== "prepared")
+					updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+						sendPhase: "accepted",
+						sendEvidence: { source: "receipt", observedAt: START },
+					});
+			});
+			if (scenario === "settled") {
+				f.database.transaction((tx) =>
+					settleAttempt(f.database, tx, f.runtime.opRef, 1, f.closed, f.settlement, f.admission),
+				);
+				holdParent(f, f.closed);
+			} else {
+				if (scenario === "turn_end")
+					f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 1, { turnEndObservedAt: END }));
+				if (scenario === "terminal")
+					f.database.transaction((tx) =>
+						updateAttempt(f.database, tx, f.runtime.opRef, 1, {
+							terminal: { kind: "local", observedAt: END, reasonCode: "session_dead" },
+						}),
+					);
+				holdParent(f);
+			}
+			if (scenario === "wrong_session")
+				f.raw
+					.query("UPDATE sessions SET gjc_session_id = ? WHERE origin_key = ?")
+					.run(PARENT_SESSION, f.runtime.sessionKey);
+			if (scenario === "wrong_epoch")
+				f.raw.query("UPDATE sessions SET epoch = epoch + 1 WHERE origin_key = ?").run(f.runtime.sessionKey);
+			const outboxBeforeChild = f.database.outbox.rows();
+			const child = prepareRootlessChild(f);
+			const result = f.database.transaction((tx) =>
+				settleAttempt(f.database, tx, child.runtime.opRef, 0, child.closed, f.settlement, child.admission),
+			);
+			if (scenario === "turn_end" || scenario === "terminal") {
+				expect(result?.runtime.decision).toBe("reported");
+				expect(f.database.work.laneReportGet(child.runtime.reportId)).toMatchObject({
+					state: "pending",
+					root_json: null,
+				});
+			} else {
+				expect(result?.runtime.decision).toBe("no_target");
+				expect(f.database.work.laneReportGet(child.runtime.reportId)).toBeUndefined();
+			}
+			expect(f.database.outbox.rows()).toEqual(outboxBeforeChild);
+		}
+	});
+
+	test("rootless child admission cannot substitute a different owner or disclosure root", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => {
+			prepareAttempt(f.database, tx, f.runtime, f.record);
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: START },
+			});
+		});
+		holdParent(f);
+		const child = prepareRootlessChild(f);
+		const admission = child.admission;
+		if (admission.kind !== "lane") throw new Error("expected lane admission");
+		for (const report of [
+			{ ...admission.report, parentName: "other" },
+			{ ...admission.report, root: { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN } },
+		]) {
+			expect(() =>
+				f.database.transaction((tx) =>
+					settleAttempt(f.database, tx, child.runtime.opRef, 0, child.closed, f.settlement, { ...admission, report }),
+				),
+			).toThrow(WorkAttemptStateError);
+		}
+		expect(f.database.work.workAttemptGet(child.runtime.opRef)?.settledAt).toBeNull();
+		expect(f.database.work.laneReportGet(child.runtime.reportId)).toBeUndefined();
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
+	test("successor prepare links both directions, preserves open execution and refuses a second successor", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => {
+			prepareAttempt(f.database, tx, f.runtime, f.record);
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: START },
+			});
+		});
+		const successor = successorAttempt(f);
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, successor.runtime, successor.record));
+		const link = { name: "successor", opRef: successor.runtime.opRef, sessionId: successor.runtime.sessionId };
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)).toMatchObject({
+			successor: link,
+			settledAt: null,
+			terminal: null,
+			version: 2,
+		});
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.turnEndObservedAt).toBeUndefined();
+		expect(parseLaneJobRecord(f.database.work.laneJobJson(f.runtime.jobId)!).attempts[0]?.endedAt).toBeUndefined();
+		expect(f.database.work.workAttemptGet(successor.runtime.opRef)?.successorOf).toEqual(successor.runtime.successorOf);
+		f.database.transaction((tx) => {
+			updateAttempt(f.database, tx, f.runtime.opRef, 2, { output: { ...f.runtime.output, nextReadAt: END } });
+			updateAttempt(f.database, tx, successor.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: END },
+			});
+		});
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.successor).toEqual(link);
+		expect(f.database.work.workAttemptGet(successor.runtime.opRef)?.successorOf).toEqual(successor.runtime.successorOf);
+		expect(
+			f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 3, { successor: link }))?.version,
+		).toBe(3);
+		for (const replacement of [undefined, { ...link, name: "other" }]) {
+			expect(() =>
+				f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 3, { successor: replacement })),
+			).toThrow(WorkAttemptStateError);
+		}
+		const duplicate = successorAttempt(f, "duplicate");
+		expect(() =>
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, duplicate.runtime, duplicate.record)),
+		).toThrow(WorkAttemptStateError);
+		expect(f.database.work.workAttemptGet(duplicate.runtime.opRef)).toBeUndefined();
+		expect(f.database.work.laneJobJson(duplicate.runtime.jobId)).toBeUndefined();
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.successor).toEqual(link);
+		expect(() =>
+			f.database.transaction((tx) =>
+				updateAttempt(f.database, tx, successor.runtime.opRef, 1, {
+					output: successor.runtime.output,
+					successorOf: { ...successor.runtime.successorOf!, baseSha: "b".repeat(40) },
+				} as WorkAttemptPatch),
+			),
+		).toThrow(WorkAttemptStateError);
+		f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, f.runtime.opRef, 3, f.closed, f.settlement, f.admission),
+		);
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.successor).toEqual(link);
+	});
+
+	test("successor prepare rejects mismatched predecessor identity and rolls back link on insert failure", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => {
+			prepareAttempt(f.database, tx, f.runtime, f.record);
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: START },
+			});
+		});
+		const successor = successorAttempt(f);
+		for (const source of [
+			{ ...successor.runtime.successorOf!, name: "wrong" },
+			{ ...successor.runtime.successorOf!, name: "bad/name" },
+			{ ...successor.runtime.successorOf!, sessionId: "c7360739-d04c-4177-a379-ab6b98f73a40" },
+			{ ...successor.runtime.successorOf!, sessionId: "not-a-uuid" },
+			{ ...successor.runtime.successorOf!, opRef: "gw-missing-source" },
+			{ ...successor.runtime.successorOf!, baseSha: "not-a-sha" },
+			{ ...successor.runtime.successorOf!, authorizedAt: "not-a-timestamp" },
+		]) {
+			expect(() =>
+				f.database.transaction((tx) =>
+					prepareAttempt(f.database, tx, { ...successor.runtime, successorOf: source }, successor.record),
+				),
+			).toThrow(WorkAttemptStateError);
+		}
+		f.raw.exec("CREATE TRIGGER fault BEFORE INSERT ON work_attempt_runtime BEGIN SELECT RAISE(ABORT, 'fault'); END");
+		expect(() =>
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, successor.runtime, successor.record)),
+		).toThrow();
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.successor).toBeUndefined();
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.version).toBe(1);
+		expect(f.database.work.workAttemptGet(successor.runtime.opRef)).toBeUndefined();
+		expect(f.database.work.laneJobJson(successor.runtime.jobId)).toBeUndefined();
+	});
+
+	test("successor prepare fences definitive terminal evidence but permits an unresolved missing receipt", async () => {
+		for (const evidence of [
+			{ status: "terminal_ok", receiptState: "present", reasonCode: "end_turn" },
+			{ status: "failed", receiptState: "present", reasonCode: "sdk_failed" },
+			{ status: "terminal_ok", receiptState: "missing", reasonCode: "terminal_missing_receipt" },
+		] as const) {
+			const f = await fixture();
+			f.database.transaction((tx) => {
+				prepareAttempt(f.database, tx, f.runtime, f.record);
+				updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+					sendPhase: "accepted",
+					sendEvidence: { source: "receipt", observedAt: START },
+					terminal: {
+						kind: "broker",
+						observedAt: END,
+						reasonCode: evidence.reasonCode,
+						status: { status: evidence.status, receiptState: evidence.receiptState, outcome: { reason: "end_turn" } },
+					},
+				});
+			});
+			const successor = successorAttempt(f);
+			const before = f.database.work.workAttemptGet(f.runtime.opRef)!;
+			expect(before).toMatchObject({ sendPhase: "accepted", settledAt: null, decision: "undecided" });
+			expect(before.turnEndObservedAt).toBeUndefined();
+			const prepare = () =>
+				f.database.transaction((tx) => prepareAttempt(f.database, tx, successor.runtime, successor.record));
+			if (evidence.receiptState === "present") {
+				expect(prepare).toThrow(WorkAttemptStateError);
+				expect(f.database.work.workAttemptGet(f.runtime.opRef)).toEqual(before);
+				expect(f.database.work.workAttemptGet(successor.runtime.opRef)).toBeUndefined();
+				expect(f.database.work.laneJobJson(successor.runtime.jobId)).toBeUndefined();
+			} else {
+				prepare();
+				expect(f.database.work.workAttemptGet(f.runtime.opRef)).toMatchObject({
+					terminal: before.terminal,
+					settledAt: null,
+					decision: "undecided",
+					successor: { opRef: successor.runtime.opRef },
+				});
+				expect(f.database.work.workAttemptGet(successor.runtime.opRef)?.parent).toEqual(before.parent);
+			}
+			expect(parseLaneJobRecord(f.database.work.laneJobJson(f.runtime.jobId)!).attempts[0]?.endedAt).toBeUndefined();
+			expect(f.database.outbox.rows()).toHaveLength(0);
+		}
+	});
+
+	test("successor request fingerprint is optional, canonical, linked, private and immutable", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => {
+			prepareAttempt(f.database, tx, f.runtime, f.record);
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: START },
+			});
+		});
+		const successor = successorAttempt(f);
+		const fingerprint = "a1".repeat(32);
+		expect(() => validateWorkRuntime(successor.runtime, f.database.instanceId)).not.toThrow();
+		expect(() =>
+			validateWorkRuntime({ ...successor.runtime, successorRequestFingerprint: fingerprint }, f.database.instanceId),
+		).not.toThrow();
+		for (const value of [null, 42, {}, "", "a".repeat(63), "a".repeat(65), "A".repeat(64), "g".repeat(64)]) {
+			expect(() =>
+				validateWorkRuntime(
+					{ ...successor.runtime, successorRequestFingerprint: value } as WorkAttemptRuntime,
+					f.database.instanceId,
+				),
+			).toThrow(WorkAttemptStateError);
+		}
+		expect(() =>
+			validateWorkRuntime({ ...f.runtime, successorRequestFingerprint: fingerprint }, f.database.instanceId),
+		).toThrow(WorkAttemptStateError);
+		const runtime = { ...successor.runtime, successorRequestFingerprint: fingerprint };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, successor.record));
+		expect(f.database.work.workAttemptGet(runtime.opRef)).toMatchObject({ successorRequestFingerprint: fingerprint });
+		const stored = f.raw.query("SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?").get(runtime.opRef) as {
+			record_json: string;
+		};
+		expect(stored.record_json).not.toContain('"task"');
+		expect(stored.record_json).not.toContain('"model"');
+		for (const replacement of [undefined, "b".repeat(64)]) {
+			expect(() =>
+				f.database.transaction((tx) =>
+					updateAttempt(f.database, tx, runtime.opRef, 0, {
+						successorRequestFingerprint: replacement,
+					} as WorkAttemptPatch),
+				),
+			).toThrow(WorkAttemptStateError);
+		}
+		expect(f.database.work.workAttemptGet(runtime.opRef)).toEqual(runtime);
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.settledAt).toBeNull();
+	});
+
+	test("linked lane lookup is bounded and projects the newest forward link without rewriting old links", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => {
+			prepareAttempt(f.database, tx, f.runtime, f.record);
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: START },
+			});
+		});
+		const first = successorAttempt(f);
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, first.runtime, first.record));
+		const reportAdmission = (runtime: WorkAttemptRuntime): WorkAttemptAdmission => {
+			const payload = buildDeliveryPayload(runtime.opRef, LOOPBACK_ORIGIN, "completed", runtime.deliveryId)!;
+			return {
+				kind: "persona",
+				row: {
+					messageId: runtime.reportId,
+					originKey: originKey(LOOPBACK_ORIGIN),
+					originRefJson: JSON.stringify(LOOPBACK_ORIGIN),
+					body: payload.text,
+					receivedAt: END,
+				},
+				fallbackPayload: payload,
+			};
+		};
+		const firstClosed = closeAttempt({
+			record: first.record,
+			opRef: first.runtime.opRef,
+			endState: "completed",
+			endedAt: END,
+		});
+		f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, first.runtime.opRef, 0, firstClosed, f.settlement, reportAdmission(first.runtime)),
+		);
+		const nextOpRef = "gw-work-successor-continuation";
+		const nextRecord = appendAttempt(firstClosed, { opRef: nextOpRef, sessionId: PARENT_SESSION, startedAt: END });
+		const nextSuccessor = {
+			...first.runtime,
+			opRef: nextOpRef,
+			startedAt: END,
+			successorOf: undefined,
+			reportId: workAttemptReportId(f.database.instanceId, first.runtime.jobId, nextOpRef),
+			deliveryId: workAttemptDeliveryId(f.database.instanceId, first.runtime.jobId, nextOpRef),
+		};
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, nextSuccessor, nextRecord));
+		let record = f.record;
+		let current = f.database.work.workAttemptGet(f.runtime.opRef)!;
+		for (let i = 1; i <= 24; i++) {
+			const closed = closeAttempt({ record, opRef: current.opRef, endState: "completed", endedAt: END });
+			f.database.transaction((tx) =>
+				settleAttempt(f.database, tx, current.opRef, current.version, closed, f.settlement, reportAdmission(current)),
+			);
+			const opRef = `gw-work-history-${i}`;
+			record = appendAttempt(closed, { opRef, sessionId: SESSION, startedAt: END });
+			current = {
+				...f.runtime,
+				opRef,
+				startedAt: END,
+				reportId: workAttemptReportId(f.database.instanceId, f.runtime.jobId, opRef),
+				deliveryId: workAttemptDeliveryId(f.database.instanceId, f.runtime.jobId, opRef),
+			};
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, current, record));
+		}
+		const get = spyOn(f.database.work, "workAttemptGet");
+		try {
+			expect(f.database.work.workAttemptLinkedByLane(f.runtime.laneKey, "successor")?.opRef).toBe(f.runtime.opRef);
+			expect(get.mock.calls.length).toBeLessThanOrEqual(1);
+			get.mockClear();
+			expect(f.database.work.workAttemptLinkedByLane(first.runtime.laneKey, "successorOf")?.opRef).toBe(
+				first.runtime.opRef,
+			);
+			expect(get.mock.calls.length).toBeLessThanOrEqual(1);
+			get.mockClear();
+			expect(f.database.work.workAttemptLinkedByLane(f.runtime.laneKey, "successorOf")).toBeUndefined();
+			expect(get.mock.calls.length).toBeLessThanOrEqual(1);
+		} finally {
+			get.mockRestore();
+		}
+		f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, current.opRef, 0, {
+				sendPhase: "accepted",
+				sendEvidence: { source: "receipt", observedAt: END },
+			}),
+		);
+		const second = successorAttempt({ ...f, runtime: current }, "duplicate");
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, second.runtime, second.record));
+		expect(f.database.work.workAttemptLinkedByLane(f.runtime.laneKey, "successor")?.opRef).toBe(current.opRef);
+		expect(f.database.work.workAttemptGet(f.runtime.opRef)?.successor?.opRef).toBe(first.runtime.opRef);
+		expect(f.database.work.workAttemptGet(current.opRef)?.successor?.opRef).toBe(second.runtime.opRef);
+		f.raw.query("UPDATE work_attempt_runtime SET version = 99 WHERE op_ref = ?").run(current.opRef);
+		expect(() => f.database.work.workAttemptLinkedByLane(f.runtime.laneKey, "successor")).toThrow(
+			WorkAttemptStateError,
+		);
+	});
+
+	for (const cause of ["provider", "deadline", "rejected", "runtime"] as const) {
+		test(`#696 ${cause} cause and missing receipt survive durable round-trip`, async () => {
+			const f = await fixture();
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+			const status = {
+				status: "failed" as const,
+				receiptState: "missing" as const,
+				clientRef: f.runtime.opRef,
+				error: { code: cause === "deadline" ? "prompt_deadline_exceeded" : "agent_error" },
+				outcome: {
+					kind: "failed",
+					code: cause === "deadline" ? "prompt_deadline_exceeded" : "prompt_failed",
+					phase: "post_start",
+					provenance: cause === "deadline" ? "deadline" : "agent_failed",
+					category:
+						cause === "provider"
+							? "provider_transport"
+							: cause === "rejected"
+								? "provider_rejected"
+								: cause === "runtime"
+									? "agent_runtime"
+									: "deadline",
+					...(cause === "provider" ? { providerCode: "server_is_overloaded" } : {}),
+				},
+			};
+			const terminal = terminalEvidence(status, END)!;
+			f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal }));
+			expect(f.database.work.workAttemptGet(f.runtime.opRef)?.terminal).toEqual(terminal);
+			expect(terminal.reasonCode).toBe(
+				cause === "provider" ? "provider_transport" : cause === "deadline" ? "prompt_deadline_exceeded" : "sdk_failed",
+			);
+		});
+	}
+	for (const [field, token] of [
+		["kind", "arbitrary"],
+		["code", "private-token"],
+		["providerCode", "PRIVATE_SECRET"],
+		["phase", "arbitrary"],
+		["category", "arbitrary"],
+		["provenance", "arbitrary"],
+		["message", "private text"],
+		["failureCauseDiagnostic", "private diagnostic"],
+		["toString", "private token"],
+	] as const) {
+		test(`#696 durable outcome rejects unsafe ${field}`, async () => {
+			const f = await fixture();
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+			expect(() =>
+				f.database.transaction((tx) =>
+					updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+						terminal: {
+							kind: "broker",
+							observedAt: END,
+							reasonCode: "sdk_failed",
+							status: { status: "failed", receiptState: "missing", outcome: { [field]: token } },
+						},
+					}),
+				),
+			).toThrow();
+			expect(f.database.work.workAttemptGet(f.runtime.opRef)?.terminal).toBeNull();
+		});
+	}
+	test("#696 durable terminal identity must belong to the operation", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		for (const identity of [{ clientRef: "gw-foreign" }, { turnId: "private arbitrary identity" }]) {
+			expect(() =>
+				f.database.transaction((tx) =>
+					updateAttempt(f.database, tx, f.runtime.opRef, 0, {
+						terminal: {
+							kind: "broker",
+							observedAt: END,
+							reasonCode: "sdk_failed",
+							status: { status: "failed", receiptState: "missing", ...identity },
+						},
+					}),
+				),
+			).toThrow();
+		}
+	});
 	for (const mode of ["start", "run"] as const) {
 		test(`${mode} publishes worker metadata and activity atomically at prepare and settlement`, async () => {
 			const f = await fixture();
@@ -1314,6 +1167,84 @@ describe("work attempt durable transactions", () => {
 		).toThrow();
 	});
 
+	for (const refusalCode of [
+		"busy",
+		"steer_refused",
+		"invalid_params",
+		"not_running",
+		"no_active_turn",
+		"client_ref_conflict",
+		"session_not_found",
+		"sdk_refused",
+	]) {
+		test(`send rejection persists validated refusal diagnostic ${refusalCode}`, async () => {
+			const f = await fixture();
+			f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+			const terminal = { kind: "local" as const, observedAt: END, reasonCode: "send_rejected", refusalCode };
+			const staged = f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal }))!;
+			expect(f.database.work.workAttemptGet(staged.opRef)?.terminal).toEqual(terminal);
+			const closed = closeAttempt({
+				record: f.record,
+				opRef: staged.opRef,
+				endState: "failed",
+				errorCode: "send_rejected",
+				endedAt: END,
+			});
+			expect(
+				f.database.transaction((tx) =>
+					settleAttempt(
+						f.database,
+						tx,
+						staged.opRef,
+						staged.version,
+						closed,
+						{ ...f.settlement, terminal },
+						f.admission,
+					),
+				)?.runtime.decision,
+			).toBe("fallback");
+			const reopened = await Store.open(f.path);
+			handles.push(reopened);
+			expect(reopened.work.workAttemptGet(staged.opRef)?.terminal).toEqual(terminal);
+			expect(parseLaneJobRecord(reopened.work.laneJobJson(staged.jobId)!).attempts[0]?.endState).toBe("failed");
+		});
+	}
+
+	test("refusal diagnostics reject unsafe values and non-rejection terminal evidence", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		const terminal = { kind: "local" as const, observedAt: END, reasonCode: "send_rejected", refusalCode: "busy" };
+		for (const invalid of [
+			...["unknown", "Busy", "busy\n", "", "private diagnostic", null, 7, {}].map((refusalCode) => ({
+				...terminal,
+				refusalCode: refusalCode as string,
+			})),
+			{ ...terminal, reasonCode: "session_dead" },
+			{ ...terminal, status: f.settlement.terminal!.status },
+			{ ...terminal, kind: "broker" as const, status: f.settlement.terminal!.status },
+		]) {
+			expect(() =>
+				f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: invalid })),
+			).toThrow(WorkAttemptStateError);
+			expect(f.database.work.workAttemptGet(f.runtime.opRef)).toEqual(f.runtime);
+		}
+	});
+
+	test("refusal diagnostic is immutable once terminal evidence is recorded", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		const terminal = { kind: "local" as const, observedAt: END, reasonCode: "send_rejected", refusalCode: "busy" };
+		const staged = f.database.transaction((tx) => updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal }))!;
+		for (const refusalCode of ["steer_refused", "sdk_refused", undefined]) {
+			expect(() =>
+				f.database.transaction((tx) =>
+					updateAttempt(f.database, tx, staged.opRef, staged.version, { terminal: { ...terminal, refusalCode } }),
+				),
+			).toThrow(WorkAttemptStateError);
+			expect(f.database.work.workAttemptGet(staged.opRef)).toEqual(staged);
+		}
+	});
+
 	test("terminal evidence is write-once except a proven missing-to-present receipt (#248)", async () => {
 		const f = await fixture();
 		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
@@ -1321,7 +1252,13 @@ describe("work attempt durable transactions", () => {
 			kind: "broker" as const,
 			observedAt: END,
 			reasonCode: "terminal_missing_receipt",
-			status: { status: "terminal_ok" as const, receiptState: "missing" as const, outcome: { reason: "end_turn" } },
+			status: {
+				status: "terminal_ok" as const,
+				receiptState: "missing" as const,
+				clientRef: f.runtime.opRef,
+				terminalAt: Date.parse(END),
+				outcome: { reason: "end_turn" },
+			},
 		};
 		const present = {
 			...missing,
@@ -1670,7 +1607,7 @@ describe("work attempt durable transactions", () => {
 
 		const migrated = await Store.open(f.path);
 		handles.push(migrated);
-		expect(migrated.schemaVersion).toBe(35);
+		expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		expect(migrated.work.workAttemptGet(f.runtime.opRef)).toMatchObject({
 			decision: "fallback",
 			parent: { kind: "persona", origin: LOOPBACK_ORIGIN, originKey: originKey(LOOPBACK_ORIGIN) },
@@ -1739,7 +1676,7 @@ DELETE FROM schema_migrations WHERE version > 34;
 
 		const migrated = await Store.open(f.path);
 		handles.push(migrated);
-		expect(migrated.schemaVersion).toBe(35);
+		expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		expect(migrated.work.laneJobJson(f.record.jobId)).toBe(JSON.stringify(f.record));
 		expect(() =>
 			f.raw.query("UPDATE lane_jobs SET updated_at = ? WHERE job_id = ?").run(END, f.record.jobId),
@@ -1811,7 +1748,7 @@ DELETE FROM schema_migrations WHERE version >= 21;
 			originKey: f.runtime.sessionKey,
 			epoch: f.runtime.epoch,
 		});
-		expect(migrated.schemaVersion).toBe(35);
+		expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		expect(migrated.work.laneJobJson(f.runtime.jobId)).toBe(JSON.stringify(f.record));
 		const historical = { ...f.runtime, mode: "historical" as const, sendPhase: "uncertain" as const, parent: null };
 		migrated.transaction((tx) => prepareAttempt(migrated, tx, historical, f.record));
@@ -1823,4 +1760,172 @@ DELETE FROM schema_migrations WHERE version >= 21;
 		).toBe("no_target");
 		expect(migrated.outbox.rows()).toHaveLength(0);
 	});
+
+	test("no-op update does not journal attempt_updated and does not bump version", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+
+		// Attempt a no-op patch (all fields already set to same values)
+		const patched = f.database.transaction((tx) => {
+			const current = f.database.work.workAttemptGet(f.runtime.opRef)!;
+			const patch: WorkAttemptPatch = {
+				sendPhase: current.sendPhase,
+				output: current.output,
+			};
+			return updateAttempt(f.database, tx, f.runtime.opRef, current.version, patch);
+		});
+
+		// No-op update should return the current runtime without bumping version
+		expect(patched).toBeTruthy();
+		expect(patched!.version).toBe(0);
+
+		// No journal entry should be created for no-op update
+		const journalEvents = f.raw
+			.query<{ event_type: string }, [string]>(
+				"SELECT event_type FROM work_journal WHERE entity = 'attempt' AND entity_key = ? ORDER BY seq",
+			)
+			.all(f.runtime.opRef)
+			.map((row) => row.event_type);
+
+		// Should only have the initial "attempt_started" event
+		expect(journalEvents).toEqual(["attempt_started"]);
+	});
+
+	test("real field change journals attempt_updated and bumps version", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+
+		// Attempt an actual update (changing a field)
+		const patched = f.database.transaction((tx) => {
+			const current = f.database.work.workAttemptGet(f.runtime.opRef)!;
+			const patch: WorkAttemptPatch = {
+				sendPhase: "accepted",
+				sendEvidence: { source: "status", observedAt: START },
+			};
+			return updateAttempt(f.database, tx, f.runtime.opRef, current.version, patch);
+		});
+
+		// Update should succeed and bump version
+		expect(patched).toBeTruthy();
+		expect(patched!.version).toBe(1);
+		expect(patched!.sendPhase).toBe("accepted");
+
+		// Journal should have the acceptance event (not update, since this changes acceptance status)
+		const journalEventsReal = f.raw
+			.query<{ event_type: string }, [string]>(
+				"SELECT event_type FROM work_journal WHERE entity = 'attempt' AND entity_key = ? ORDER BY seq",
+			)
+			.all(f.runtime.opRef)
+			.map((row) => row.event_type);
+
+		expect(journalEventsReal).toEqual(["attempt_started", "attempt_accepted"]);
+	});
+
+	test("stale expected version on no-op patch still conflicts", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+
+		// First, bump the version with a real update
+		f.database.transaction((tx) => {
+			const current = f.database.work.workAttemptGet(f.runtime.opRef)!;
+			const patch: WorkAttemptPatch = {
+				sendPhase: "accepted",
+				sendEvidence: { source: "status", observedAt: START },
+			};
+			updateAttempt(f.database, tx, f.runtime.opRef, current.version, patch);
+		});
+
+		// Now try a no-op update with the stale version (0, but current is 1)
+		const patched = f.database.transaction((tx) => {
+			const current = f.database.work.workAttemptGet(f.runtime.opRef)!;
+			const patch: WorkAttemptPatch = {
+				sendPhase: current.sendPhase,
+			};
+			// Use stale version
+			return updateAttempt(f.database, tx, f.runtime.opRef, 0, patch);
+		});
+
+		// Should fail due to version mismatch
+		expect(patched).toBeUndefined();
+	});
+
+	test("boot replay with no-op updates still reconstructs state correctly", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+
+		// Do some mixed updates: real changes and no-ops
+		f.database.transaction((tx) => {
+			let current = f.database.work.workAttemptGet(f.runtime.opRef)!;
+			const realPatch: WorkAttemptPatch = {
+				sendPhase: "accepted",
+				sendEvidence: { source: "status", observedAt: START },
+			};
+			current = updateAttempt(f.database, tx, f.runtime.opRef, current.version, realPatch)!;
+
+			// No-op update (should not journal)
+			const noopPatch: WorkAttemptPatch = {
+				sendPhase: current.sendPhase,
+			};
+			current = updateAttempt(f.database, tx, f.runtime.opRef, current.version, noopPatch) || current;
+
+			// Another no-op update
+			const anotherNoop: WorkAttemptPatch = {
+				output: current.output,
+			};
+			updateAttempt(f.database, tx, f.runtime.opRef, current.version, anotherNoop);
+		});
+
+		// Store the runtime before wiping
+		const beforeWipe = f.database.work.workAttemptGet(f.runtime.opRef)!;
+
+		// Wipe the runtime table and replay from journal
+		f.raw.exec("DELETE FROM work_attempt_runtime");
+		const replayResult = f.database.replayJournal();
+		expect(replayResult.attempts).toBe(1);
+
+		// Verify replayed state matches what we had before
+		const afterReplay = f.database.work.workAttemptGet(f.runtime.opRef)!;
+		expect(afterReplay.version).toBe(beforeWipe.version);
+		expect(afterReplay.sendPhase).toBe(beforeWipe.sendPhase);
+		expect(afterReplay.sendEvidence).toEqual(beforeWipe.sendEvidence);
+	});
+});
+
+test("#778: settles and validates force-retired attempt with operator_abandoned reason", async () => {
+	const f = await fixture();
+	f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+
+	// Create terminal evidence with operator_abandoned reason
+	const terminalWithAbandon: WorkAttemptTerminalEvidence = {
+		kind: "local",
+		observedAt: END,
+		reasonCode: "operator_abandoned",
+	};
+
+	const settlement: WorkAttemptSettlement = {
+		terminal: terminalWithAbandon,
+		output: f.settlement.output,
+		decision: "report",
+		settledAt: END,
+	};
+
+	// Should not throw during settlement
+	const result = f.database.transaction((tx) =>
+		settleAttempt(f.database, tx, f.runtime.opRef, 0, f.closed, settlement, f.admission),
+	);
+
+	// Verify settlement succeeded
+	expect(result).toBeDefined();
+	// This fixture has no deliverable persona target, so the report settles as fallback
+	expect(result?.runtime.decision).toBe("fallback");
+	// Verify the terminal reason code is preserved
+	expect(result?.runtime.terminal?.reasonCode).toBe("operator_abandoned");
+
+	// Verify the runtime can be retrieved and validates
+	const retrieved = f.database.work.workAttemptGet(f.runtime.opRef);
+	expect(retrieved).toBeDefined();
+	if (retrieved) {
+		expect(retrieved.terminal?.reasonCode).toBe("operator_abandoned");
+		// validateWorkRuntime is called internally when retrieving, so if we got here, validation passed
+	}
 });

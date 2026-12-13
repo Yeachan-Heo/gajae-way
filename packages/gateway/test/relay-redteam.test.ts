@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OpRefRejectedError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
-import type { SessionRelayStream } from "../src/orchestrator/broker";
+import { RelayStreamUnwrittenError, type SessionRelayStream } from "../src/orchestrator/broker";
 import { LaneGovernor } from "../src/orchestrator/lane-governor";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { BrokerSessionPort } from "../src/orchestrator/session-port";
@@ -65,7 +65,7 @@ class Host implements SessionRelayStream {
 		this.raw(JSON.stringify(frame));
 	}
 	write(line: string) {
-		if (this.closed) throw new Error("closed");
+		if (this.closed) throw new RelayStreamUnwrittenError("closed");
 		const frame = JSON.parse(line) as Record<string, unknown>;
 		this.written.push(frame);
 		if (frame.type === "hello" && this.hello) this.host({ type: "hello", connectionId: this.connectionId });
@@ -122,7 +122,6 @@ async function broker(host: Host, extra: Partial<ConstructorParameters<typeof Br
 		database: db,
 		authority,
 		tailRunner: tail,
-		instanceId: "redteam",
 		cli: async () => {
 			throw new Error("unexpected CLI");
 		},
@@ -139,6 +138,7 @@ async function actor(port = new ScriptedSessionPort()) {
 	const terminal: string[] = [];
 	const speech: string[] = [];
 	const released: string[] = [];
+	const failures: string[] = [];
 	const manager = new PersonaSessionManager({
 		database: db,
 		port,
@@ -153,6 +153,9 @@ async function actor(port = new ScriptedSessionPort()) {
 			onTerminal: ({ text }) => {
 				terminal.push(text);
 			},
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
 			onReleased: ({ turn }) => {
 				released.push(turn.opRef);
 			},
@@ -165,7 +168,7 @@ async function actor(port = new ScriptedSessionPort()) {
 		);
 		return manager.notifyInbound(key);
 	};
-	return { db, port, manager, logs, terminal, speech, released, enqueue };
+	return { db, port, manager, logs, terminal, speech, released, failures, enqueue };
 }
 
 test("RT01 duplicate message_end reaches callback twice but deterministic ledger permits one delivery", async () => {
@@ -224,6 +227,23 @@ test("RT03 stale pre-receipt agent_end is adopted but receipt replaces both corr
 	expect(frames.map((frame) => frame.assistantText ?? frame.rawKind)).toEqual(["agent_end", "real"]);
 });
 
+test("RT03b an uncorrelated agent_end on a correlated turn reaches the actor only as an uncorrelated idle frame", async () => {
+	const host = new Host();
+	const frames: TailFrame[] = [];
+	await attached(host, (frame) => {
+		frames.push(frame);
+	});
+	host.host(message("mid-work"));
+	host.host({ type: "agent_end" });
+	host.host(message("sentinel"));
+	await until(() => frames.some((frame) => frame.assistantText === "sentinel"));
+	const end = frames.find((frame) => frame.rawKind === "agent_end");
+	expect(frames.map((frame) => frame.assistantText ?? frame.rawKind)).toEqual(["mid-work", "agent_end", "sentinel"]);
+	expect(end).toMatchObject({ idle: true });
+	expect(end?.commandId).toBeUndefined();
+	expect(end?.turnId).toBeUndefined();
+});
+
 test("RT04 relay death rejects in-flight send before receipt", async () => {
 	const host = new Host((frame, stream) => {
 		if (frame.type === "control_request") stream.close();
@@ -238,8 +258,9 @@ for (const state of ["unknown", "accepted", "in_flight"] as const) {
 		const sequence: string[] = [];
 		port.send = async (input) => {
 			port.sendAttempts.push(input);
+			input.beforeWrite?.();
 			sequence.push("send");
-			throw new RelayClosedError(input.sessionId, "before receipt");
+			throw new RelayClosedError(input.sessionId, "before receipt", true);
 		};
 		port.status = async (input) => {
 			sequence.push("status");
@@ -292,7 +313,101 @@ test("RT05b (#228) an idle broadcast on a reopened relay never settles the turn 
 	expect(f.logs.some((line) => line.includes("tail_evidence=unavailable"))).toBe(true);
 });
 
-test("RT04 unknown bound operation releases only after a second status sweep proves live idle", async () => {
+test("RT05c an uncorrelated agent_end on the live owner relay never settles the turn with its mid-work line as the answer", async () => {
+	const f = await actor();
+	await f.enqueue("trigger");
+	const send = f.port.sends[0]!;
+	f.port.emitAssistant(send.sessionId, "Now canonicalizing.");
+	await until(() => f.speech.length === 1);
+	// The relay is still the turn's owner, but the host's lifecycle end arrives
+	// without commandId/turnId and the final message never reached this relay.
+	const body = "FINAL ".repeat(3000).trim();
+	f.port.seedOperation(send.opRef, send.sessionId, "terminal_ok", body);
+	for (const tail of f.port.tailsOf(send.sessionId))
+		tail.emit({
+			kind: "agent_end",
+			rawKind: "agent_end",
+			payload: { outcome: { reason: "end_turn" } },
+			steerEcho: false,
+			idle: true,
+		});
+	await until(() => f.terminal.length === 1);
+	expect(f.terminal).toEqual([body]);
+	expect(f.port.workerOutputReads).toHaveLength(1);
+	expect(f.logs.some((line) => line.includes("tail_evidence=unavailable"))).toBe(true);
+});
+
+test("RT05d a correlated agent_end on the owner relay still settles from the tail without a status grace", async () => {
+	const f = await actor();
+	await f.enqueue("trigger");
+	const send = f.port.sends[0]!;
+	f.port.complete(send.opRef, "final from tail");
+	await until(() => f.terminal.length === 1);
+	expect(f.terminal).toEqual(["final from tail"]);
+	expect(f.port.workerOutputReads).toHaveLength(0);
+	expect(f.logs.some((line) => line.includes("tail_evidence=unavailable"))).toBe(false);
+	expect(f.logs.some((line) => line.includes("reason=tail_terminal_evidence_unavailable"))).toBe(false);
+});
+
+test("RT05e an uncorrelated agent_failed on the owner relay fails the turn once, from status", async () => {
+	const f = await actor();
+	await f.enqueue("trigger");
+	const send = f.port.sends[0]!;
+	f.port.emitAssistant(send.sessionId, "Checking the order.");
+	await until(() => f.speech.length === 1);
+	f.port.seedOperation(send.opRef, send.sessionId, "failed");
+	for (const tail of f.port.tailsOf(send.sessionId))
+		tail.emit({
+			kind: "agent_failed",
+			rawKind: "agent_failed",
+			payload: { error: { code: "sdk_failed" } },
+			steerEcho: false,
+			idle: true,
+		});
+	await until(() => f.failures.length === 1);
+	// The failure settled after the status grace; later reconciles must not fail the turn again.
+	await Bun.sleep(400);
+	await f.manager.reconcile(key);
+	expect(f.failures).toHaveLength(1);
+	expect(f.terminal).toEqual([]);
+	expect(f.logs.some((line) => line.includes("reason=tail_terminal_evidence_unavailable"))).toBe(true);
+});
+
+test("RT05f an uncorrelated agent_end whose status read fails settles on a later reconcile, not from the mid-work line", async () => {
+	const port = new ScriptedSessionPort();
+	const status = port.status.bind(port);
+	let statusFailures = 1;
+	port.status = async (input) => {
+		if (statusFailures > 0) {
+			statusFailures--;
+			throw new Error("status relay unavailable");
+		}
+		return status(input);
+	};
+	const f = await actor(port);
+	await f.enqueue("trigger");
+	const send = f.port.sends[0]!;
+	f.port.emitAssistant(send.sessionId, "Now canonicalizing.");
+	await until(() => f.speech.length === 1);
+	const body = "final from the operation";
+	f.port.seedOperation(send.opRef, send.sessionId, "terminal_ok", body);
+	for (const tail of f.port.tailsOf(send.sessionId))
+		tail.emit({
+			kind: "agent_end",
+			rawKind: "agent_end",
+			payload: { outcome: { reason: "end_turn" } },
+			steerEcho: false,
+			idle: true,
+		});
+	await until(() => statusFailures === 0);
+	await Bun.sleep(50);
+	expect(f.terminal).toEqual([]);
+	await f.manager.reconcile(key);
+	await until(() => f.terminal.length === 1);
+	expect(f.terminal).toEqual([body]);
+});
+
+test("RT04 unknown bound operation survives repeated live-idle sweeps until its original native terminal", async () => {
 	const port = new ScriptedSessionPort();
 	Object.assign(port, { queueEmpty: async () => true });
 	let statuses = 0;
@@ -302,7 +417,8 @@ test("RT04 unknown bound operation releases only after a second status sweep pro
 		if (firstOp) return send(input);
 		firstOp = input.opRef;
 		port.sendAttempts.push(input);
-		throw new RelayClosedError(input.sessionId, "before receipt");
+		input.beforeWrite?.();
+		throw new RelayClosedError(input.sessionId, "before receipt", true);
 	};
 	const status = port.status.bind(port);
 	port.status = async (input) => {
@@ -314,11 +430,35 @@ test("RT04 unknown bound operation releases only after a second status sweep pro
 	expect(statuses).toBe(1);
 	expect(f.released).toEqual([]);
 	expect(port.sendAttempts).toHaveLength(1);
-	await f.manager.reconcile(key);
-	expect(statuses).toBeGreaterThanOrEqual(2);
-	expect(f.released).toEqual([firstOp]);
+	const first = port.sendAttempts[0]!;
+	for (let sweep = 0; sweep < 3; sweep++) await f.manager.reconcile(key);
+	expect(statuses).toBeGreaterThanOrEqual(4);
+	expect(f.released).toEqual([]);
+	expect(f.terminal).toEqual([]);
 	expect(port.sendAttempts).toHaveLength(1);
+	expect(port.sends).toEqual([]);
+	expect(port.binds).toHaveLength(1);
+	expect(f.db.inbox.turnRow(firstOp)).toMatchObject({
+		state: "pending",
+		turn_state: "bound",
+		turn_op_ref: firstOp,
+		bound_session_id: first.sessionId,
+		turn_epoch: 0,
+	});
+	expect(f.db.bindings.getSessionRecord(key)).toMatchObject({ epoch: 0, sessionId: first.sessionId });
 	expect(f.db.inbox.pendingCount(key)).toBe(1);
+	port.seedOperation(firstOp, first.sessionId, "terminal_ok", "original native output");
+	await f.manager.reconcile(key);
+	await f.manager.reconcile(key);
+	await until(() => f.terminal.length === 1);
+	await f.manager.reconcile(key);
+	expect(f.terminal).toEqual(["original native output"]);
+	expect(port.workerOutputReads).toHaveLength(1);
+	expect(port.workerOutputReads[0]).toMatchObject({ sessionId: first.sessionId, opRef: firstOp });
+	expect(f.db.inbox.turnRow(firstOp)?.turn_state).toBe("done");
+	expect(f.db.inbox.pendingCount(key)).toBe(0);
+	expect(port.sendAttempts).toHaveLength(1);
+	expect(f.released).toEqual([]);
 });
 
 test("RT06 status query timeout keeps actor accepted and held", async () => {
@@ -379,6 +519,7 @@ test("RT08 client_ref_conflict is typed and actor queries status without resendi
 	let statuses = 0;
 	port.send = async (input) => {
 		port.sendAttempts.push(input);
+		input.beforeWrite?.();
 		throw new OpRefRejectedError(input.opRef, "client_ref_conflict", {});
 	};
 	port.status = async (input) => {
@@ -409,7 +550,7 @@ test("RT09 steer uses owned connection and held steer replay retains clientRef w
 	let accept = false;
 	const port = new ScriptedSessionPort({
 		onSteer: () => {
-			if (!accept) throw new RelayClosedError("s", "torn");
+			if (!accept) throw new RelayClosedError("s", "torn", true);
 		},
 	});
 	const f = await actor(port);
@@ -530,4 +671,69 @@ test("RT14 work start survives observer spawn failure, sends once without relay 
 	await until(() => db.work.workAttemptGet(result.opRef)?.settledAt != null);
 	expect(port.sendAttempts).toHaveLength(1);
 	expect(port.workerOutputReads).toHaveLength(1);
+});
+
+test("work session activity survives loss of the submitting relay without claiming turn ownership", async () => {
+	const { db, home } = await database();
+	const gajaewayHome = join(home, "gajaeway");
+	const port = new ScriptedSessionPort({ sessionIdForBind: () => crypto.randomUUID() });
+	attachTestBrokerOwnership(db, port, join(home, "agent"));
+	const hosts: Host[] = [];
+	const tail = new TailRunner({
+		repo: home,
+		sleep: async () => {},
+		stream: () => {
+			const host = new Host(undefined, true, `connection-${hosts.length}`);
+			hosts.push(host);
+			return host;
+		},
+	});
+	port.attachTail = (input) => tail.attach(input);
+	let now = Date.now();
+	const manager = new WorkLaneManager({
+		database: db,
+		port,
+		lanes: new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes: 1 }),
+		gajaewayHome,
+		serviceDirectory: join(home, "service"),
+		pollMs: 5,
+		now: () => now,
+	});
+	cleanups.push(() => manager.stop());
+	const result = await manager.start({ name: "relay-activity", text: "work", cwd: home });
+	if (!result.started) throw new Error("work held");
+	await until(() => hosts.length === 1 && port.sends.length === 1);
+	const correlation = { commandId: `command-${result.opRef}`, turnId: `turn-${result.opRef}` };
+	const activity = () =>
+		db.bindings.workLaneRows().find((row) => row.origin_key === result.sessionKey)!.last_activity_at;
+	// The original submitter receives correlated content and advances activity.
+	now += 2_000;
+	hosts[0]!.host(message("owned", correlation));
+	await until(() => activity() === new Date(now).toISOString());
+	const beforeLoss = activity();
+	hosts[0]!.close();
+	await until(() => hosts.length === 2 && hosts[1]!.written.some((frame) => frame.type === "hello"));
+	// SDK publishContentFrames keeps the old invocation connectionId. A fresh
+	// connection only gets an uncorrelated copy if BOTH observer caps were offered.
+	now += 2_000;
+	const hello = hosts[1]!.written.find((frame) => frame.type === "hello")!;
+	const caps = hello.capabilities as string[];
+	if (caps.includes("turn_stream") && caps.includes("session_host_observer_v1"))
+		hosts[1]!.host({ type: "event", kind: "tool_execution_end", payload: { toolCallId: "after-reopen" } });
+	await until(() => activity() !== beforeLoss);
+	expect(activity()).toBe(new Date(now).toISOString());
+	expect(db.work.workAttemptGet(result.opRef)).toMatchObject({ settledAt: null });
+	expect(db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeUndefined();
+	expect(port.sendAttempts).toHaveLength(1);
+	expect(port.workerOutputReads).toHaveLength(0);
+	// Observation, hello, and lifecycle broadcasts are not execution progress.
+	const observed = activity();
+	now += 2_000;
+	hosts[1]!.host({ type: "activity", state: "active", at: now });
+	hosts[1]!.host({ type: "agent_end" });
+	hosts[1]!.host(message("foreign", { commandId: "foreign", turnId: "foreign" }));
+	await Bun.sleep(25);
+	expect(activity()).toBe(observed);
+	expect(db.work.workAttemptGet(result.opRef)?.settledAt).toBeNull();
+	expect(db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeUndefined();
 });
