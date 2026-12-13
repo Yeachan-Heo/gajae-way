@@ -947,7 +947,7 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
-	/** JSON terminal-slot claims after the trigger row reached `done`; NULL means no answer. */
+	/** JSON terminal-slot claims after the trigger row reached `done`; NULL means no slot claimed yet. */
 	readonly terminalDeliveryId: string | null;
 }
 
@@ -2784,12 +2784,16 @@ class OriginActor {
 			sessionId,
 			triggerMessageId: trigger.message_id,
 		};
-		const found = await this.#readLateTerminalText(turn, sessionId);
+		let found = await this.#readLateTerminalText(turn, sessionId);
 		if (this.#stopped || this.#manager.stopped) return;
 		if (current.legacyNotice && (found === "lost" || found?.text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)) {
-			// A real answer identical to the notice is already in slot zero.
-			database.core.metaDelete(key);
-			return;
+			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
+			if (found === "lost" || receipt?.state === "confirmed") {
+				database.core.metaDelete(key);
+				return;
+			}
+			// Let the outbox retry an unsettled row; keep probing in case it expires.
+			if (receipt && receipt.state !== "expired") found = undefined;
 		}
 		if (found && found !== "lost") {
 			const lifecycle = await this.#manager.startTurn({

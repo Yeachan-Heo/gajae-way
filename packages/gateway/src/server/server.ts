@@ -1114,6 +1114,14 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 				deliveryId,
 			);
 			if (payload) broadcastDelivery(runtime, payload);
+			if (
+				reason === TERMINAL_TEXT_LOST &&
+				trigger.engagement_json &&
+				(JSON.parse(trigger.engagement_json) as Partial<EngagementContext>).authorIsBot === true &&
+				terminalDeliveryIds(trigger.terminal_delivery_id).length === 0
+			) {
+				runtime.botAudienceTurns.releaseUnansweredAdmission(originKey, trigger.message_id);
+			}
 		},
 		// A dead retired hold is abandoned only once its origin confirmed the
 		// escalation notice; a queued or expired notice is not proof the user was told.
@@ -3635,13 +3643,13 @@ async function createInboundTurnLifecycle(
 	const deliveredParts: string[] = [];
 	/** Ledger ids of every text part and reaction this turn put on the wire, in order. */
 	const deliveredIds: string[] = [];
-	// Legacy slot zero has no provenance. A matching first part is a replay,
-	// even when its text happens to equal the fallback notice.
+	// A matching legacy notice is a replay unless its receipt expired or was swept.
 	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
 	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
 	// A base sweep may already have erased the payload. Never submit new
 	// content under that consumed id: adapters may still remember it.
 	const missingClaim = !firstTerminalRow && terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId);
+	const canReplayNotice = !missingClaim && firstTerminalRow?.state !== "expired";
 	let terminalPartOffset =
 		missingClaim ||
 		(terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
@@ -3695,7 +3703,7 @@ async function createInboundTurnLifecycle(
 	 * so a replayed or reconciled answer can never post it twice.
 	 */
 	const deliverTerminalLine = (text: string, partIndex = 0) => {
-		if (!missingClaim && partIndex === 0 && text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) terminalPartOffset = 0;
+		if (canReplayNotice && partIndex === 0 && text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) terminalPartOffset = 0;
 		partIndex += terminalPartOffset;
 		const deliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, partIndex);
 		if (
@@ -4156,7 +4164,7 @@ async function createInboundTurnLifecycle(
 			voiceTurn,
 		);
 		if (
-			!missingClaim &&
+			canReplayNotice &&
 			source === "terminal" &&
 			!planned[0]?.post &&
 			planned[0]?.body === TERMINAL_TEXT_UNRECOVERABLE_NOTICE
@@ -4455,7 +4463,9 @@ async function createInboundTurnLifecycle(
 	 * the trigger's terminal slot - linking interim speech to it would make that
 	 * answer look already delivered.
 	 */
+	let answerPending = false;
 	const onAnswerPending = () => {
+		answerPending = true;
 		runtime.readiness.recordSuccess("turn");
 		try {
 			commitFinishedTurn(undefined);
@@ -4621,7 +4631,8 @@ async function createInboundTurnLifecycle(
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
 		if (nonLoopback) await waitForRestartTerminalDelivery(runtime, terminalDeliveryId);
-		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null) return;
+		// A pending watch owns this admission until it delivers or reports loss.
+		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null || answerPending) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does
 		// not claim this trigger's terminal reply slot. Refund from the durable slot

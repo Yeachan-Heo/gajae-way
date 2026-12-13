@@ -44,9 +44,12 @@ test.each([
 	"pruned",
 	"old",
 	"matching answer",
+	"expired matching answer",
+	"confirmed matching answer",
 ])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
 	const legacyNotice = slot !== "empty";
-	const answer = slot === "matching answer" ? TERMINAL_TEXT_UNRECOVERABLE_NOTICE : "LATE-ANSWER";
+	const completed = slot === "completed" || slot === "expired matching answer" || slot === "confirmed matching answer";
+	const answer = slot.endsWith("matching answer") ? TERMINAL_TEXT_UNRECOVERABLE_NOTICE : "LATE-ANSWER";
 	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-terminal-")));
 	const workspace = join(home, "workspace");
 	await mkdir(workspace, { recursive: true });
@@ -115,8 +118,10 @@ test.each([
 					replyToMessageId: triggerId,
 				}),
 			});
-			db.outbox.confirm(tx, legacyId);
-			if (slot === "completed" || slot === "old") db.inbox.turnComplete(tx, opRef);
+			if (slot === "expired matching answer") {
+				for (let i = 0; i < 5; i++) db.outbox.fail(tx, legacyId);
+			} else db.outbox.confirm(tx, legacyId);
+			if (completed || slot === "old") db.inbox.turnComplete(tx, opRef);
 		});
 		if (slot === "notice") {
 			db.transaction((tx) => db.outbox.prune(tx, 7 * 86400000, Date.now() + 8 * 86400000));
@@ -160,14 +165,18 @@ test.each([
 		expect(db.core.metaGet(lateKey)).toBeUndefined();
 		return;
 	}
-	if (slot === "completed") {
+	if (completed) {
 		await until(() => db.core.metaGet(lateKey) !== undefined, "completed base trigger was skipped", 3000);
 		expect(rows()).toHaveLength(1);
 		port.pending.delete(opRef);
 		offsetMs += 3 * MINUTE;
 		await restart();
 		await until(() => db.core.metaGet(lateKey) === undefined, "adopted watch was not cleared");
-		expect(db.outbox.get(legacyId)?.state).toBe("confirmed");
+		expect(db.outbox.get(legacyId)?.state).toBe(slot === "expired matching answer" ? "expired" : "confirmed");
+		if (slot === "confirmed matching answer") {
+			expect(rows()).toHaveLength(1);
+			return;
+		}
 		expect(rows()).toContainEqual({
 			deliveryId: deterministicTerminalDeliveryId(originKey, triggerId, 1),
 			payload: expect.objectContaining({ text: answer, replyToMessageId: triggerId }),

@@ -148,8 +148,13 @@ export class BotAudienceTurnGuard {
 		const admissions =
 			admissionId === undefined ? state.admissions.slice(1) : state.admissions.filter((id) => id !== admissionId);
 		const count = Math.max(0, state.count - 1);
-		// The refunded turn produced no reply, so it also gives back its rate slot.
-		const recent = state.recent.slice(0, -1);
+		// Late watches settle out of order. Both lists append in admission order
+		// but age out from the front independently, so align from the newest end.
+		const newer =
+			admissionId !== undefined && state.admissions.length > 0
+				? state.admissions.length - 1 - state.admissions.indexOf(admissionId)
+				: 0;
+		const recent = state.recent.filter((_, index) => index !== state.recent.length - 1 - newer);
 		if (count === 0 && recent.length === 0) this.#delete(originKey);
 		else this.#save(originKey, { admissions, count, recent });
 	}
