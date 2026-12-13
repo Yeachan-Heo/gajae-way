@@ -2481,7 +2481,11 @@ class OriginActor {
 	async #escalateUnresolvedHold(
 		turn: InboundTurn,
 		bound: BoundTurn | undefined,
-		evidence: { readonly status?: PromptStatus | "unavailable"; readonly holdKind?: HoldKind } = {},
+		evidence: {
+			readonly status?: PromptStatus | "unavailable";
+			readonly holdKind?: HoldKind;
+			readonly recoveryReport?: StatusReport;
+		} = {},
 	): Promise<boolean> {
 		if (this.#stopped || this.#manager.stopped || bound?.retired) return false;
 		if (bound && this.#current !== bound) return false;
@@ -2496,7 +2500,7 @@ class OriginActor {
 			if (bound || !heldSession) return false;
 			if (this.#current?.turn.opRef === turn.opRef || this.#retired.has(retiredKey({ epoch: turn.epoch, turn })))
 				return false;
-			if (!(await this.#adoptEscalatedHold(turn, heldSession))) return false;
+			if (!(await this.#adoptEscalatedHold(turn, heldSession, evidence.recoveryReport))) return false;
 			this.#manager.log(
 				`retired_hold originKey=${this.originKey} epoch=${turn.epoch} opRef=${turn.opRef} reason=unresolved_hold_readopted`,
 				"warn",
@@ -2604,7 +2608,7 @@ class OriginActor {
 			this.#scheduleRetiredReattach(bound);
 		} else {
 			// On failure the escalation marker stays durable: the next recovery scan re-adopts it.
-			await this.#adoptEscalatedHold(turn, sessionId);
+			await this.#adoptEscalatedHold(turn, sessionId, evidence.recoveryReport);
 		}
 		this.#manager.log(
 			`retired_hold originKey=${this.originKey} epoch=${turn.epoch} opRef=${turn.opRef} reason=unresolved_hold_escalated`,
@@ -2619,11 +2623,13 @@ class OriginActor {
 	 * periodic sweep reads its status and a late answer is still delivered. Used
 	 * by the escalation itself and by recovery after a restart that lost it.
 	 */
-	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string): Promise<boolean> {
+	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string, recoveryReport?: StatusReport): Promise<boolean> {
 		try {
 			// Adopted without a relay: the host is gone. Periodic reconcile reads
 			// its status; a reattach is tried on the bounded retired schedule.
 			const adopted = await this.#adoptRecoveredTurn(turn, sessionId, true, true);
+			// Ambiguous broker authority does not negate matching producer activity.
+			if (recoveryReport) this.#recordActivity(adopted, recoveryReport);
 			// No bounded-cadence rechecks for an escalated hold: the sweep reads it (#715).
 			adopted.tailEvidenceUnavailable = false;
 			this.#clearStallReconciliation(adopted);
@@ -2860,7 +2866,10 @@ class OriginActor {
 			case "operator_hold": {
 				// Unknown status and an empty queue do not authenticate non-admission.
 				// Also escalate terminal_uncertain and ambiguous authority holds after unresolvedHoldMs (#772).
-				if (await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind })) return;
+				if (
+					await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind, recoveryReport: status })
+				)
+					return;
 				this.#logRecoveryHoldOnce(turn, decision.reason);
 				return;
 			}

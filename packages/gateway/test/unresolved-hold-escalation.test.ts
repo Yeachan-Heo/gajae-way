@@ -2328,6 +2328,38 @@ test("ordinary active recovery stamps legacy escalated holds (#860)", async () =
 	}
 });
 
+for (const active of ["accepted", "in_flight"] as const) {
+	test(`operator hold retains ${active} across inspect and endpoint failure (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`operator-${active}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+		staleHold(f);
+		f.port.inspect = async () => {
+			throw endpointStale();
+		};
+		let reads = 0;
+		f.port.status = async () => {
+			if (reads++) throw endpointStale();
+			return { operationRef: f.heldOpRef, status: { status: active }, summaryCompleted: false };
+		};
+		try {
+			await f.manager.recover();
+			expect(f.logs).toContainEqual(expect.stringContaining("reason=unresolved_hold_readopted"));
+			await clock.advance(121 * MINUTE);
+			await expect(f.manager.drainForRestart("operator-drain", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
 for (const source of ["drain", "reconcile"] as const) {
 	test(`active evidence from ${source} survives the age cutoff (#860)`, async () => {
 		const clock = new VirtualClock();
