@@ -2976,7 +2976,12 @@ export class WorkLaneManager {
 				);
 				routing = "admitted";
 			}
-		} else if (!privateReportId && owner?.kind === "lane" && this.#db.work.laneParentAvailable(owner.name)) {
+		} else if (
+			!privateReportId &&
+			owner?.kind === "lane" &&
+			this.#db.work.laneParentAvailable(owner.name) &&
+			!["awaiting_operator", "stalled"].includes(this.#job(owner.name)!.state)
+		) {
 			// Private control evidence never falls back to the root's public chat.
 			this.#db.work.laneReportInsert(
 				tx,

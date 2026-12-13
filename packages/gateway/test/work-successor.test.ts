@@ -412,6 +412,59 @@ test("rootless child report survives a held parent's end evidence until late rec
 	}
 });
 
+test("a private child hold retains an unavailable-owner receipt for an accepted open held parent", async () => {
+	const f = await fixture(8, undefined, { allowNested: true });
+	const parent = await f.manager.start({ name: "held-parent", text: "parent work", repo: f.repo, base: f.base });
+	if (!parent.started) throw new Error("unexpected parent hold");
+	const child = await f.manager.start({
+		name: "held-child",
+		text: "child work",
+		cwd: f.dir,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("unexpected child hold");
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.sendPhase === "accepted");
+	const missing = new Set([parent.opRef]);
+	const live = f.port.status;
+	f.port.status = async (input) => {
+		if (!missing.has(input.opRef)) return live(input);
+		const startedAt = Date.parse(f.db.work.workAttemptGet(input.opRef)!.startedAt);
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "failed",
+				clientRef: input.opRef,
+				commandId: `command-${input.opRef}`,
+				turnId: `turn-${input.opRef}`,
+				startedAt,
+				terminalAt: startedAt + 1,
+				receiptState: "missing",
+				error: { code: "prompt_deadline_exceeded" },
+			},
+			summaryCompleted: true,
+		};
+	};
+	await until(() => f.job("held-parent").state === "awaiting_operator");
+	// Ordinary settlement still considers this accepted, bound open parent available.
+	expect(f.db.work.laneParentAvailable("held-parent")).toBe(true);
+	expect(f.db.bindings.getSessionRecord(workSessionKey("held-parent"))?.sessionId).toBe(parent.sessionId);
+	expect(f.job("held-parent").attempts.at(-1)?.endedAt).toBeUndefined();
+	missing.add(child.opRef);
+	await until(() => f.job("held-child").state === "awaiting_operator");
+	expect(f.job("held-child").holdEvents).toEqual([
+		expect.objectContaining({
+			opRef: child.opRef,
+			owner: { kind: "lane", name: "held-parent", rootOriginKey: "discord/channel/recovery-owner" },
+			routing: "no_target",
+			routingFailure: "owner_unavailable",
+			execution: "unproven",
+		}),
+	]);
+	expect(f.db.work.laneReportsByParent("held-parent")).toEqual([]);
+	expect(f.notices).toEqual([]);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("a child report drained after the parent's hold lands is retained instead of steered", async () => {
 	const f = await fixture(8, undefined, { allowNested: true });
 	const parent = await f.manager.start({ name: "steady", text: "steady parent work", repo: f.repo, base: f.base });
