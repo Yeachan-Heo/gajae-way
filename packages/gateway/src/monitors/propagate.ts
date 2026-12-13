@@ -2467,13 +2467,13 @@ export class MonitorPropagator {
 		return { ...this.#safetyState(sessionOriginKey) };
 	}
 
-	/** Clear the per-origin alert marker after the adapter-confirmed stage is durable. */
+	/** Recheck failures that arrived before the adapter confirmed recovery. */
 	deliveryConfirmed(turnId: string): void {
 		for (const row of this.#database.monitors.eventsByBatch(turnId)) {
 			if (row.stage !== "delivered") continue;
 			if (!row.session_origin_key) continue;
 			this.#clearConsecutiveFailedEventCount(row.session_origin_key, row.monitor_id, row.escalation_epoch);
-			this.#trackTerminalFailure(row);
+			if (this.#trackTerminalFailure(row)) this.#database.monitors.clearExpiredEscalation(row.event_id);
 		}
 	}
 
@@ -2482,7 +2482,10 @@ export class MonitorPropagator {
 		for (const eventId of eventIds) {
 			try {
 				const row = this.#database.monitors.eventGet(eventId);
-				if ((row?.stage === "failed_no_retry" || row?.stage === "contract_unmet") && !this.#trackTerminalFailure(row))
+				if (
+					(row?.stage === "failed_no_retry" || row?.stage === "contract_unmet" || row?.stage === "delivered") &&
+					!this.#trackTerminalFailure(row)
+				)
 					continue;
 				this.#database.monitors.clearExpiredEscalation(eventId);
 			} catch {

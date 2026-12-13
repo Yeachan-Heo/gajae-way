@@ -725,8 +725,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			if (row.session_origin_key) {
 				const key = this.escalationKey(row.session_origin_key, row.monitor_id, row.escalation_epoch);
 				const marker = this.#core.metaGet(key);
-				if (marker && this.escalationRecovered(marker, row.monitor_id, row.session_origin_key, row.escalation_epoch))
+				if (marker && this.escalationRecovered(marker, row.monitor_id, row.session_origin_key, row.escalation_epoch)) {
 					this.#core.metaDelete(key);
+					// The old marker may have suppressed a newer streak before this acknowledgment.
+					this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+				}
 			}
 			return true;
 		}

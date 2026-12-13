@@ -157,35 +157,60 @@ for (const failure of ["contract", "retry exhaustion"] as const) {
 	});
 }
 
-test("delayed delivery acknowledgment escalates the already-thresholded newer streak", async () => {
-	const f = await reviewFixture();
-	try {
-		for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
-		expect(f.alerts()).toHaveLength(1);
-		f.control.response = "success";
-		const recovered = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
-		const turnId = f.database.monitors.eventGet(recovered)?.batch_id;
-		const delivery = f.delivered.find((payload) => payload.turnId === turnId);
-		if (!delivery?.deliveryId) throw new Error("missing recovery delivery");
-		f.control.response = "failure";
-		for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
-		expect(f.alerts()).toHaveLength(1);
-		const origin = f.database.monitors.eventGet(recovered)?.session_origin_key;
-		const key = `monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`;
-		expect(f.database.core.metaGet(key)).toBeDefined();
-		f.database.transaction((tx) => {
-			f.database.outbox.confirm(tx, delivery.deliveryId!);
-			f.database.monitors.settleForTurn(tx, delivery.turnId, "delivered");
-		});
-		expect(f.database.core.metaGet(key)).toBeUndefined();
-		f.pipeline.deliveryConfirmed(delivery.turnId);
-		expect(f.alerts()).toHaveLength(2);
-		f.pipeline.deliveryConfirmed(delivery.turnId);
-		expect(f.alerts()).toHaveLength(2);
-	} finally {
-		await f.close();
-	}
-});
+for (const callbackFailure of [false, true]) {
+	test(`delayed delivery acknowledgment escalates the already-thresholded newer streak${callbackFailure ? " after callback outbox failure and reconcile" : " immediately"}`, async () => {
+		const f = await reviewFixture();
+		const enqueue = spyOn(f.database.outbox, "enqueue");
+		try {
+			for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+			expect(f.alerts()).toHaveLength(1);
+			f.control.response = "success";
+			const recovered = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+			const turnId = f.database.monitors.eventGet(recovered)?.batch_id;
+			const delivery = f.delivered.find((payload) => payload.turnId === turnId);
+			if (!delivery?.deliveryId) throw new Error("missing recovery delivery");
+			f.control.response = "failure";
+			for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+			expect(f.alerts()).toHaveLength(1);
+			const origin = f.database.monitors.eventGet(recovered)?.session_origin_key;
+			const key = `monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`;
+			expect(f.database.core.metaGet(key)).toBeDefined();
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+			f.database.transaction((tx) => {
+				f.database.outbox.confirm(tx, delivery.deliveryId!);
+				f.database.monitors.settleForTurn(tx, delivery.turnId, "delivered");
+			});
+			expect(f.database.core.metaGet(key)).toBeUndefined();
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([recovered]);
+			const outboxCount = f.database.outbox.list({}).length;
+			if (callbackFailure) {
+				enqueue.mockImplementationOnce(() => {
+					throw new Error("outbox unavailable during delivery acknowledgment");
+				});
+			}
+			f.pipeline.deliveryConfirmed(delivery.turnId);
+			if (callbackFailure) {
+				expect(f.alerts()).toHaveLength(1);
+				expect(f.database.core.metaGet(key)).toBeUndefined();
+				expect(f.database.monitors.pendingExpiredEscalations()).toEqual([recovered]);
+				expect(f.database.outbox.list({})).toHaveLength(outboxCount);
+				await f.pipeline.reconcile();
+			}
+			expect(f.alerts()).toHaveLength(2);
+			expect(f.database.core.metaGet(key)).toBeDefined();
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+			expect(f.database.outbox.list({})).toHaveLength(outboxCount + 1);
+			f.pipeline.deliveryConfirmed(delivery.turnId);
+			await f.pipeline.reconcile();
+			expect(f.alerts()).toHaveLength(2);
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+			expect(f.database.outbox.list({})).toHaveLength(outboxCount + 1);
+		} finally {
+			enqueue.mockRestore();
+			await f.close();
+		}
+	});
+}
 
 test("coalescing separates captured origins across an eventTypes update", async () => {
 	const f = await reviewFixture("coalesce");
