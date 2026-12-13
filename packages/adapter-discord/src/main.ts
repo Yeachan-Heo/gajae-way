@@ -2395,22 +2395,20 @@ export class ReconnectingGateway {
 					}
 				}
 				if (error instanceof ImagePreparationBudgetError) {
-					// Park the intent on its own durable quota: local backpressure must never
-					// consume the pool that authorized images compete for.
+					// Move backpressure off the work quota when a parked slot is available.
+					const parked = { ...entry, deferred: true };
 					try {
-						entry = { ...entry, deferred: true };
-						await this.#imageOutbox.put(entry);
+						await this.#imageOutbox.put(parked);
 					} catch (error) {
-						// Only a genuinely full parked pool means this backpressure cannot be
-						// absorbed; refuse the intent rather than hold a slot it can never use.
+						// Keep the original admitted slot and ordering until budget recovers.
 						if (!(error instanceof ImageOutboxCapacityError)) throw error;
-						return this.terminateImage(entry, "image budget backlog exceeded");
+						return this.deferImageFailure(entry);
 					}
 					// A parked row is a durable retry target, not pending delivery, so the ordered
 					// ingress must not stay behind it. Release the waiters here as well: a first
 					// park that failed on the journal only becomes visible a retry later.
 					this.releaseImageWaiters(entry.messageId);
-					return this.deferImageFailure(entry);
+					return this.deferImageFailure(parked);
 				}
 				if (error instanceof DiscordImagePreparationError && error.disposition === "terminal") {
 					return this.terminateImage(entry, "image input rejected");
@@ -2484,7 +2482,10 @@ export class ReconnectingGateway {
 				await this.#imageOutbox.put(entry);
 			}
 		}
-		const body = withTranscript(describeInboundBody(message), await transcribeIfVoice(message, this.config.voice));
+		const body = withTranscript(
+			describeInboundBody(imageSource),
+			await transcribeIfVoice(imageSource, this.config.voice),
+		);
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
 		const request = {

@@ -85,13 +85,22 @@ export function selectImageAttachments(message: AttachmentCarrier): AttachmentLi
 	return collectAttachments(message).filter(isImageAttachment);
 }
 
-/** Bind replay to attachment order, identity and every descriptor in the body.
- * Native image URLs are not rendered, so refreshing their signatures is safe. */
+/** Discord re-signs companion files too. Keep the path and non-signature
+ * parameters in the edit check, but render the original URL in the body. */
+function identityDescriptor(attachment: AttachmentLike): string {
+	const url = attachment.url && URL.parse(attachment.url);
+	if (!url || (url.origin !== "https://cdn.discordapp.com" && url.origin !== "https://media.discordapp.net"))
+		return describeAttachment(attachment);
+	for (const key of ["ex", "is", "hm"]) url.searchParams.delete(key);
+	return describeAttachment({ ...attachment, url: url.href });
+}
+
+/** Bind replay to attachment order, identity and stable descriptors. */
 export function imageSourceIdentity(message: AttachmentCarrier): string {
 	return JSON.stringify(
 		collectAttachments(message).map((attachment) => [
 			attachment.id ?? [attachment.name, attachment.size, attachment.contentType],
-			describeAttachment(attachment),
+			identityDescriptor(attachment),
 		]),
 	);
 }

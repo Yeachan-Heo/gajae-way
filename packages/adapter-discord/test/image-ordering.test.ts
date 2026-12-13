@@ -1393,6 +1393,14 @@ test("an expired signed url is refreshed with a forced fetch, not a cached messa
 	// Re-signing changes the url, not the attachment identity the intent was recorded for.
 	const fresh = dmMessage(id, channelId, true);
 	(fresh.attachments[0] as { url?: string }).url = "https://cdn.discordapp.com/photo.png?signature=fresh";
+	const companion = (signature: string) => ({
+		id: "42",
+		name: "notes.txt",
+		contentType: "text/plain",
+		url: `https://cdn.discordapp.com/attachments/1/42/notes.txt?ex=123&is=456&hm=${signature}`,
+	});
+	expired.attachments.push(companion("old"));
+	fresh.attachments.push(companion("new"));
 	const requests: Array<{ verb: string; params: any }> = [];
 	let served = "expired";
 	try {
@@ -1428,6 +1436,7 @@ test("an expired signed url is refreshed with a forced fetch, not a cached messa
 		expect(engagement).toBeDefined();
 		expect(await bounded(adapter.processImage(expired as never, engagement!))).toBe("acked");
 		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
+		expect(requests.find((entry) => entry.verb === "chat.send")?.params.text).toContain(companion("new").url);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
@@ -2174,7 +2183,7 @@ test("a budget-refused live image releases ingress while retrying", async () => 
 	}
 }, 12_000);
 
-test("an unabsorbable budget backlog dead-letters instead of holding a parked slot", async () => {
+test("a full deferred pool preserves the admitted image for retry after budget reset", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-budget-overflow-"));
 	const cleanupTimers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
@@ -2192,24 +2201,31 @@ test("an unabsorbable budget backlog dead-letters instead of holding a parked sl
 	try {
 		await saveRecoveryCursors(cursorPath, emptyCursors());
 		await writeFile(outboxPath, JSON.stringify([...parked, { messageId: id, channelId, dm: true }]));
+		let exhausted = true;
+		const requests: Array<{ verb: string; params: any }> = [];
 		const adapter = gateway(
 			cursorPath,
 			async () => ({ messages: { fetch: async () => message } }),
-			[],
+			requests,
 			{},
 			undefined,
 			async () => {
-				throw new ImagePreparationBudgetError();
+				if (exhausted) throw new ImagePreparationBudgetError();
+				return { images: [image], notice: "" };
 			},
 		);
 		const engagement = decideInbound(message as never, bot, {});
 		if (!engagement) throw new Error("expected the DM to engage");
-		// A refusal must release ingress: a parked slot the intent can never use is worse
-		// than an audited dead letter.
-		expect(await bounded(adapter.processImage(message as never, engagement))).toBe("skip");
-		expect(adapter.deadLetters.map((entry) => entry.messageId)).toEqual([id]);
-		const persisted: Array<{ messageId: string; terminal?: boolean }> = JSON.parse(await readFile(outboxPath, "utf8"));
-		expect(persisted.find((entry) => entry.messageId === id)).toMatchObject({ terminal: true });
+		expect(await bounded(adapter.processImage(message as never, engagement))).toBe("unavailable");
+		expect(adapter.deadLetters).toHaveLength(0);
+		const persisted: PendingImage[] = JSON.parse(await readFile(outboxPath, "utf8"));
+		expect(persisted.filter((entry) => entry.deferred)).toEqual(parked);
+		const pending = persisted.find((entry) => entry.messageId === id);
+		expect(pending?.failureAt).toEqual(expect.any(Number));
+		expect(pending?.terminal).not.toBe(true);
+		exhausted = false;
+		expect(await bounded(adapter.processImage(message as never, engagement))).toBe("acked");
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
