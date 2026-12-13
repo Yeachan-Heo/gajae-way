@@ -3029,12 +3029,21 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
-	if (origin.platform === "discord" && inboundMessageId) {
-		const sweptOrigin = options.database.inbox.discordSweptOrigin(inboundMessageId);
-		if (sweptOrigin !== undefined && sweptOrigin !== key)
-			throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
 		if (
-			sweptOrigin === key ||
+			params.recovery === true &&
+			origin.kind === "channel" &&
+			options.database.inbox.discordSweptStarterParent(id) === origin.conversationId
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
+	if (origin.platform === "discord" && inboundMessageId) {
+		if (
+			sweptDuplicate(inboundMessageId) ||
 			(params.recovery === true && options.database.inbox.discordCompleted(key, inboundMessageId))
 		) {
 			connection.write({
@@ -3154,7 +3163,7 @@ async function sendChat(
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
 			// A sweep can run while the speech gate is awaited.
-			if (origin.platform === "discord" && options.database.inbox.discordSweptOrigin(messageId) === key)
+			if (origin.platform === "discord" && sweptDuplicate(messageId))
 				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,

@@ -382,6 +382,48 @@ test("Discord recovery cannot replay an answered mention after inbound retention
 	client.close();
 });
 
+test("Discord recovery recognizes a completed public thread starter replayed from its parent after retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "962100",
+		parentId: "962200",
+		threadVisibility: "public",
+	} as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" };
+	const messageId = thread.conversationId;
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", thread)).toMatchObject({ result: { engaged: true, turnId: expect.any(String) } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow(messageId, key);
+	expect(original).toMatchObject({ state: "done" });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("non-recovery", parent)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
 test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer();
 	const image = await makePromptImage();

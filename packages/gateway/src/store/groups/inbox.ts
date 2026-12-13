@@ -145,6 +145,10 @@ export class InboxGroup {
 		return this.#core.metaGet(`discord-swept:${messageId}`);
 	}
 
+	discordSweptStarterParent(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-starter-parent:${messageId}`);
+	}
+
 	discordCompleted(originKey: string, messageId: string): boolean {
 		return (
 			this.#db
@@ -1365,17 +1369,25 @@ export class InboxGroup {
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
 		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
 			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
 			message_id: string;
 			origin_key: string;
 			source: string;
+			origin_ref_json: string;
 		}[];
 		// Recovery can lag indefinitely. Commit identity evidence with the deletion, never the payload.
 		for (const row of deleted) {
-			if (row.source === "platform" && row.origin_key.startsWith("discord/"))
-				this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
+			if (row.source !== "platform" || !row.origin_key.startsWith("discord/")) continue;
+			this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
+			// Discord assigns a public thread the ID of its starter in parent history.
+			// Visibility is not part of the canonical origin key.
+			if (row.origin_key.startsWith("discord/thread/")) {
+				const origin = JSON.parse(row.origin_ref_json);
+				if (origin.threadVisibility === "public" && origin.conversationId === row.message_id && origin.parentId)
+					this.#core.metaSet(`discord-starter-parent:${row.message_id}`, origin.parentId);
+			}
 		}
 		return deleted.length;
 	}
