@@ -720,6 +720,14 @@ async function runRestartStackWithLease(
 		try {
 			if (restartDrain !== undefined && !gatewayRestarted) await restartDrain.assertActive();
 		} catch (error) {
+			// Prepare rejects as soon as an owner is pending, before the gateway
+			// sends its superseded event. Yield via cancel() without starting recovery.
+			if (
+				error instanceof ProtocolError &&
+				error.code === "verb_failed" &&
+				error.message === "restart drain is being superseded by an owner restart"
+			)
+				throw error;
 			throw new RestartDrainRejectedError(error instanceof Error ? error.message : String(error));
 		}
 		if (restartDrain?.superseded.aborted)

@@ -2132,7 +2132,10 @@ test("a timed-out launchd broker restore retains the drain and persists the rest
 	}
 });
 
-test("broker restart with superseded drain does not attempt recovery", async () => {
+test.each([
+	"signal abort",
+	"gateway RPC rejection",
+])("superseded drain skips broker recovery: %s", async (supersession) => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
 	await mkdir(binDir);
@@ -2159,6 +2162,8 @@ test("broker restart with superseded drain does not attempt recovery", async () 
 	let brokerStopped = false;
 	let brokerRunning = true;
 	let clock = Date.now();
+	let drainCancelled = false;
+	const drainController = new AbortController();
 
 	try {
 		const receipt = await runRestartStack({
@@ -2201,17 +2206,21 @@ test("broker restart with superseded drain does not attempt recovery", async () 
 			verifyTimeoutMs: 5_000,
 			pollMs: 1_000,
 			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
 				const obj = {
 					superseded: drainController.signal,
 					assertActive: async () => {
 						if (brokerStopped) {
+							if (supersession === "gateway RPC rejection") {
+								throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
+							}
 							// Abort with superseded error after stop
 							drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
 							throw new Error("gateway restart drain was superseded by an owner restart");
 						}
 					},
-					cancel: async () => {},
+					cancel: async () => {
+						drainCancelled = true;
+					},
 					close: async () => {},
 				};
 				return obj;
@@ -2233,6 +2242,8 @@ test("broker restart with superseded drain does not attempt recovery", async () 
 		expect(brokerStep?.detail).toContain("superseded");
 		// Recovery should NOT have been attempted
 		expect(brokerStep?.brokerRecoveryState).not.toBe("recovered");
+		expect(drainCancelled).toBe(true);
+		expect(drainController.signal.aborted).toBe(supersession === "signal abort");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
