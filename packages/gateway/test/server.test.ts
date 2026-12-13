@@ -19,6 +19,7 @@ import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
@@ -1614,6 +1615,99 @@ test("a failed platform turn still delivers a visible ledgered failure notice", 
 	expect(client.frames.find((frame) => frame.type === "error" && frame.id === "dm")).toBeUndefined();
 	client.close();
 });
+
+for (const scenario of ["failed after withheld answer", "concluded stall after reaction"] as const) {
+	test(`an unsteered turn ${scenario} delivers its terminal answer exactly once`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-held-answer-"));
+		const config: GatewayConfig = {
+			schemaVersion: 1,
+			home: directory,
+			gjc: { agentDir: join(directory, "agent") },
+			configPath: join(directory, "config.json"),
+			socketPath: join(directory, "gateway.sock"),
+			dbPath: join(directory, "gateway.db"),
+			logVerbosity: "info",
+			dmPolicy: "open",
+		};
+		const database = await Store.open(config.dbPath);
+		const sessionPort = new ScriptedSessionPort({
+			onBind: (input) => bindWorkFixture(input.originKey, input.epoch),
+		});
+		const clock = { now: Date.now() };
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort,
+			personaNow: () => clock.now,
+			onStop: () => database.close(),
+		});
+		const client = await connect(config.socketPath);
+		const origin = { platform: "discord", kind: "dm", conversationId: "held-answer", peerId: "p1" } as const;
+		const messageId = "held-answer-trigger";
+		const answer = "The deployment completed successfully; all three replicas are healthy.";
+		const messages = () => client.frames.filter((frame) => frame.event === "chat.message" && !frame.payload.reaction);
+		try {
+			client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+			await waitFor(client.frames, 1);
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: "held-answer",
+				verb: "chat.send",
+				params: {
+					origin,
+					text: "Report the deployment result.",
+					messageId,
+					engagement: { mentioned: false, group: false, authorId: "p1" },
+				},
+			});
+			await waitFrame(client.frames, "held-answer");
+			for (let attempt = 0; attempt < 400 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+			expect(sessionPort.sends).toHaveLength(1);
+			const send = sessionPort.sends[0]!;
+			if (scenario === "concluded stall after reaction")
+				sessionPort.emitAssistant(send.sessionId, "[REACT:eyes]", "reaction-frame", send.opRef);
+			sessionPort.appendAssistant(send.sessionId, answer, clock.now, "stop");
+			sessionPort.emitAssistant(send.sessionId, answer, "answer-frame", send.opRef);
+			await Bun.sleep(50);
+			expect(messages()).toEqual([]);
+			expect(sessionPort.steers).toHaveLength(0);
+
+			if (scenario === "failed after withheld answer") {
+				sessionPort.fail(send.opRef, "runtime failed after writing the answer");
+			} else {
+				sessionPort.setActivity(send.sessionId, "tool", clock.now);
+				const statusReads = sessionPort.statusReads.length;
+				sessionPort.emitStall(send.sessionId);
+				for (let attempt = 0; attempt < 400 && sessionPort.statusReads.length === statusReads; attempt++)
+					await Bun.sleep(5);
+				expect(sessionPort.statusReads.length).toBeGreaterThan(statusReads);
+				expect(database.inbox.turnRow(send.opRef)?.turn_state).toBe("accepted");
+				clock.now += STALLED_TURN_TERMINAL_TIMEOUT_MS;
+			}
+			await waitForCompletedSend(database, sessionPort, 0);
+			for (let attempt = 0; attempt < 400 && messages().length === 0; attempt++) await Bun.sleep(5);
+			expect(messages()).toHaveLength(1);
+			expect(messages()[0].payload).toMatchObject({
+				text: answer,
+				deliveryId: deterministicTerminalDeliveryId(originKey(origin), messageId, 0),
+			});
+			expect(database.inbox.turnRow(send.opRef)?.terminal_delivery_id).toBe(
+				JSON.stringify({ "0": deterministicTerminalDeliveryId(originKey(origin), messageId, 0) }),
+			);
+			expect(sessionPort.sends).toHaveLength(1);
+			if (scenario === "concluded stall after reaction") {
+				const reactions = client.frames.filter((frame) => frame.event === "chat.message" && frame.payload.reaction);
+				expect(reactions).toHaveLength(1);
+				expect(reactions[0].payload.reaction).toMatchObject({ targetMessageId: messageId, emojiName: "eyes" });
+				expect(sessionPort.closes.map((close) => close.sessionId)).toEqual([send.sessionId]);
+			}
+		} finally {
+			client.close();
+		}
+	});
+}
 
 test("model refusals notify once without consuming the pending message's eventual answer", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-model-refusal-"));

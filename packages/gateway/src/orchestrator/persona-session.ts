@@ -799,7 +799,7 @@ export interface PersonaTurnLifecycle {
 	steerContextMessageId?(row: InboundMessageRow): string | undefined;
 	/** The steer landed in the session (durably, context consumed): release transient ownership. */
 	onSteerAccepted?(input: PersonaSteerInput): void | Promise<void>;
-	onFrame?(input: PersonaTailFrameInput): boolean | void | Promise<boolean | void>;
+	onFrame?(input: PersonaTailFrameInput): boolean | void | "held" | Promise<boolean | void | "held">;
 	onTerminal?(input: PersonaTerminalInput): void | Promise<void>;
 	onFailure?(input: PersonaFailureInput): void | Promise<void>;
 	/** Persists one safe notice for an authenticated prompt refusal after its trigger is requeued. */
@@ -1743,6 +1743,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	staleOutput?: { count: number; firstAt: number; lastAt: number };
 	/** Last assistant message the owned relay delivered for THIS turn (correlation-fenced by the handle). */
 	lastAssistantText?: string;
+	/** The latest assistant frame contained local speech withheld until settlement. */
+	lastAssistantHeld?: boolean;
 	/** A tool ran during this turn; replaying its trigger could repeat external side effects. */
 	hadToolActivity: boolean;
 	/** A permission request may already have displayed an approval panel for this turn. */
@@ -4465,6 +4467,7 @@ class OriginActor {
 	 */
 	async #recoverFailedTurnAnswer(bound: BoundTurn): Promise<string | undefined> {
 		const port = this.#manager.port;
+		if (bound.lastAssistantHeld) return bound.lastAssistantText;
 		if (bound.replyVisible || bound.lastAssistantText !== undefined) return undefined;
 		if (!port.fetchAssistantSince || bound.dispatchedAtMs === undefined) return undefined;
 		try {
@@ -4808,6 +4811,7 @@ class OriginActor {
 				};
 			else if (frame.rawKind === "tool_execution_end") bound.openTool = undefined;
 			const replyVisible = await bound.lifecycle.onFrame?.({ ...bound, frame });
+			if (frame.assistantText && !frame.steerEcho) bound.lastAssistantHeld = replyVisible === "held";
 			if (replyVisible === true) bound.replyVisible = true;
 			if (!bound.lifecycle.onFrame && frame.assistantText && frame.eventId && !frame.steerEcho) {
 				const key = `${sessionId}:${frame.eventId}`;

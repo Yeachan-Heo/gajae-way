@@ -189,6 +189,18 @@ test("real tail: an injected human steer unlocks its assistant answer", async ()
 	});
 });
 
+test("real tail: reaction-only speech leaves the steer reply available", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.message("assistant", "reaction", "[REACT:eyes]");
+		await h.message("assistant", "answer", "The fix preserves ordering.");
+		await eventually(() => h.messages().includes("The fix preserves ordering."), "steer answer was not delivered");
+		await h.finish("Finished.");
+		expect(h.messages()).toEqual(["The fix preserves ordering.", "Finished."]);
+	});
+});
+
 test("real tail: one steer delivers only one answer, not subsequent narration", async () => {
 	await withRunningTurn(async (h) => {
 		await h.steer();

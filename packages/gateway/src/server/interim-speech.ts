@@ -26,21 +26,19 @@ export type InterimSpeechDecision =
 /**
  * Per-turn admission state for mid-work speech.
  *
- * Delivery is steer-driven: notifySteered() is called by the gateway when
- * frame.steerEcho is true, and the next call to admit() will deliver the
- * assistant text. All subsequent admit() calls suppress with reason 'narration'
- * until the next steer.
+ * Each verified echo reserves one conversational reply, including when
+ * several steers arrive before the first reply.
  */
 export class InterimSpeechGate {
-	#shouldDeliverNext = false;
+	#pending = 0;
 
-	/**
-	 * Signal that a steer was received. The next call to admit() will deliver,
-	 * and all subsequent admit() calls suppress with reason 'narration' until
-	 * the next notifySteered() call.
-	 */
 	notifySteered(): void {
-		this.#shouldDeliverNext = true;
+		this.#pending++;
+	}
+
+	/** Return an admission when processing produced no local text delivery. */
+	restoreAdmission(): void {
+		this.#pending++;
 	}
 
 	/**
@@ -51,8 +49,8 @@ export class InterimSpeechGate {
 	admit(text: string): InterimSpeechDecision {
 		const trimmed = text.trim();
 		if (!trimmed) return { deliver: false, reason: "empty" };
-		if (this.#shouldDeliverNext) {
-			this.#shouldDeliverNext = false;
+		if (this.#pending > 0) {
+			this.#pending--;
 			return { deliver: true };
 		}
 		return { deliver: false, reason: "narration" };

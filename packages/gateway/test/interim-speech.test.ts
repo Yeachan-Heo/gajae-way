@@ -3,6 +3,15 @@ import { InterimSpeechGate } from "../src/server/interim-speech";
 
 // The real tail/server path is covered in mid-work-steer-delivery.test.ts.
 
+test("two pending steers admit two replies, not subsequent narration", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	gate.notifySteered();
+	expect(gate.admit("first response")).toEqual({ deliver: true });
+	expect(gate.admit("second response")).toEqual({ deliver: true });
+	expect(gate.admit("working")).toEqual({ deliver: false, reason: "narration" });
+});
+
 test("empty text is never delivered", () => {
 	const gate = new InterimSpeechGate();
 	expect(gate.admit("")).toEqual({ deliver: false, reason: "empty" });

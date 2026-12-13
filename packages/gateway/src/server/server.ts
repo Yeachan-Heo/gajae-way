@@ -4188,6 +4188,7 @@ async function createInboundTurnLifecycle(
 		if (fileReply && source !== "held")
 			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
+		if (source === "held" && local.length > 0) return "held" as const;
 	};
 	/**
 	 * Sends one [POST:] part to its target conversation through the ordinary
@@ -4229,8 +4230,8 @@ async function createInboundTurnLifecycle(
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
 		const watchOutput = extractWatchLines(wakeOutput.text);
-		await deliverTurnText(watchOutput.text, source);
-		if (source !== "terminal" || !nonLoopback) return;
+		const disposition = await deliverTurnText(watchOutput.text, source);
+		if (source !== "terminal" || !nonLoopback) return disposition;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
 		for (const [postKey, held] of heldPosts) {
@@ -4310,6 +4311,7 @@ async function createInboundTurnLifecycle(
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
+		let disposition: "held" | undefined;
 		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
 		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
 		// true, and the next assistant message is delivered as a response.
@@ -4323,10 +4325,17 @@ async function createInboundTurnLifecycle(
 			};
 			try {
 				const decision = interimSpeech.admit(frame.assistantText);
-				if (decision.deliver) await deliverAssistantText(frame.assistantText, "interim");
-				else {
+				if (decision.deliver) {
+					const before = deliveredParts.length;
+					try {
+						await deliverAssistantText(frame.assistantText, "interim");
+					} finally {
+						// Reactions, held posts and duplicate frames aren't replies.
+						if (deliveredParts.length === before) interimSpeech.restoreAdmission();
+					}
+				} else {
 					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
-					await deliverAssistantText(frame.assistantText, "held");
+					disposition = await deliverAssistantText(frame.assistantText, "held");
 				}
 			} catch (error) {
 				console.error(`gateway intermediate delivery failed (${turnId}): ${diagnostic(error)}`);
@@ -4355,7 +4364,7 @@ async function createInboundTurnLifecycle(
 					: lastKnown.outputTokens,
 		};
 		emitProgress(lastKnown, false, activityChanged);
-		return assistantDeliveryStarted;
+		return disposition ?? assistantDeliveryStarted;
 	};
 
 	const renderSteer = (steered: InboundMessageRow): string => {
@@ -4420,7 +4429,7 @@ async function createInboundTurnLifecycle(
 				);
 			});
 			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return;
+			if (deliveredParts.length === 0 && heldPosts.size === 0 && isSilentOutput(text)) return;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) return;
@@ -4527,8 +4536,7 @@ async function createInboundTurnLifecycle(
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
 			if (recoveredText) applyShutup(recoveredText);
-			if (nonLoopback && recoveredText && !assistantDeliveryStarted)
-				await deliverAssistantText(recoveredText, "terminal");
+			if (nonLoopback && recoveredText) await deliverAssistantText(recoveredText, "terminal");
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),

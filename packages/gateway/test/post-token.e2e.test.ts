@@ -288,6 +288,18 @@ test("[REPLY:] in a [POST:] part is ignored: the post carries no reply target", 
 	expect(post.payload.replyToMessageId).toBeUndefined();
 });
 
+test("a silent terminal still sends a held post exactly once", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "s2");
+	port.emitAssistant(send.sessionId, `[POST:${REPORT}] Report`, "post-mid", send.opRef);
+	port.emitAssistant(send.sessionId, "[SILENT]", "silent-final", send.opRef);
+	port.complete(send.opRef, "[SILENT]");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	expect(rows(REPORT)).toHaveLength(1);
+	expect(rows(HERE)).toHaveLength(0);
+});
+
 test("mid-work speech holds a [POST:] part; the terminal answer posts it exactly once", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);
