@@ -69,6 +69,19 @@ import {
 } from "./compaction";
 import { readMonitorProcedure } from "./procedure";
 import type { MonitorRegistry } from "./registry";
+import { nextCronFire } from "./triggers/cron";
+
+function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefined {
+	const trigger = monitor.trigger;
+	if (trigger.kind !== "cron") return undefined;
+	const from = new Date(firedAt);
+	const next = nextCronFire(
+		trigger.schedule,
+		from,
+		trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+	);
+	return next ? next.getTime() - from.getTime() : undefined;
+}
 
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
 const DIGEST_NOTE_SCAN_FACTOR = 4;
@@ -1325,6 +1338,7 @@ export class MonitorPropagator {
 			// old, and the failure may well have been produced against a session that
 			// no longer exists.
 			const replayedBatch = claimed.some((row) => row.dispatch_attempts > 0);
+			let periodAlarm: ReturnType<typeof setTimeout> | undefined;
 			let protocolResponseByteLength: number | undefined;
 			let protocolResponseEntryCount: number | null = null;
 			let protocolValidationActive = false;
@@ -1340,6 +1354,38 @@ export class MonitorPropagator {
 				readinessFailure = undefined;
 			};
 			try {
+				const slot =
+					monitor.trigger.kind === "cron" && claimed.find((row) => this.#database.monitors.isScheduledSlot(row));
+				const period = slot ? cronPeriodMs(monitor, slot.fired_at) : undefined;
+				if (period && period <= 2_147_483_647) {
+					periodAlarm = setTimeout(() => {
+						console.warn(
+							`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
+						);
+					}, period);
+					periodAlarm.unref();
+				}
+				// Recheck after waiting for the origin, not just at admission. Only
+				// untouched scheduled slots can yield to a newer queued batch.
+				if (
+					period &&
+					!resumeTurn &&
+					!replayedBatch &&
+					monitor.burstPolicy === "coalesce" &&
+					monitor.overlap === "queue"
+				) {
+					for (const row of [...claimed]) {
+						const rowPeriod = row === slot ? period : cronPeriodMs(monitor, row.fired_at);
+						if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
+						const successor = this.#database.transaction((tx) =>
+							this.#database.monitors.eventSkipForNewerSlot(tx, row.event_id, leaseId, batchId, now()),
+						);
+						if (!successor) continue;
+						claimed.splice(claimed.indexOf(row), 1);
+						this.#emitStage(row, "skipped");
+					}
+					if (!claimed.length) return;
+				}
 				if (!resumeTurn) {
 					const liveSessionId = this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId;
 					for (const row of claimed) {
@@ -1449,6 +1495,7 @@ export class MonitorPropagator {
 							eventId: row.event_id,
 							eventType: row.event_type,
 							payload: await this.#authoringPayload(row),
+							coalescedSlots: period ? this.#database.monitors.skippedSlotWindow(row.event_id) : undefined,
 						})),
 					),
 				});
@@ -1654,6 +1701,7 @@ export class MonitorPropagator {
 					originKey: sessionOriginKey,
 					text: prompt,
 					opRef,
+					...(period ? { maxWaitMs: period } : {}),
 					...(reusedOpRef === undefined && this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined
 						? { sampleContext: true }
 						: {}),
@@ -2016,9 +2064,10 @@ export class MonitorPropagator {
 					monitor,
 				});
 			} finally {
+				clearTimeout(periodAlarm);
 				flushReadinessFailure();
 				stopHeartbeat();
-				for (const row of claimed) this.#claims.delete(row.event_id);
+				for (const row of leased) this.#claims.delete(row.event_id);
 				// Release the leases this attempt holds. Lease-guarded: if this attempt
 				// expired and another process stole the claim, this release is a no-op,
 				// and a stale attempt's completion can never overwrite the newer claim.
@@ -2059,6 +2108,8 @@ export class MonitorPropagator {
 		if (turn.sizeRolled && report.status.status !== "terminal_ok")
 			throw new AuthoringResultUnavailableError("output_pending");
 		if (report.status.status === "accepted" || report.status.status === "in_flight") {
+			// A saved scheduled prompt must not reacquire a full period on every sweep.
+			if (requestInput.maxWaitMs !== undefined) throw new AuthoringResultUnavailableError("output_pending");
 			await this.#sessionPort.request(requestInput);
 			report = await readStatus();
 		}

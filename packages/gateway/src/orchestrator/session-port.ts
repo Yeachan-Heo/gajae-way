@@ -413,6 +413,8 @@ export interface SessionRequestInput extends SessionSendInput {
 	 * (tool calls, deltas) is observed for as long as it progresses (issue #9).
 	 */
 	readonly waitTimeoutMs?: number;
+	/** Non-renewable observation budget. Expiry is not evidence of cancellation. */
+	readonly maxWaitMs?: number;
 	readonly pollMs?: number;
 }
 
@@ -2280,6 +2282,7 @@ export class BrokerSessionPort implements SessionPort {
 		// final read. Monitor/batch authoring consumes no mid-turn content, so
 		// the handle's frames only feed the stall alarm and the activity lease.
 		let lastActivityAt = this.#now();
+		const waitUntil = lastActivityAt + (input.maxWaitMs ?? Infinity);
 		let relay: TailHandle;
 		try {
 			relay = await this.attachTail({
@@ -2330,7 +2333,15 @@ export class BrokerSessionPort implements SessionPort {
 			let receipt: SendReceipt;
 			let status: StatusReport | undefined;
 			try {
-				receipt = await this.send({ ...input, relay });
+				receipt = await this.send({
+					...input,
+					relay,
+					...(input.maxWaitMs === undefined
+						? {}
+						: {
+								busyWaitMs: Math.min(input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS, Math.max(0, waitUntil - this.#now())),
+							}),
+				});
 				relay.correlate(input.opRef, receipt);
 			} catch (sendError) {
 				if (sendError instanceof BrokerAuthorityError) throw markSessionRequestStep(sendError, "authority");
@@ -2359,9 +2370,9 @@ export class BrokerSessionPort implements SessionPort {
 			const leaseMs = input.waitTimeoutMs ?? DEFAULT_REQUEST_WAIT_MS;
 			const pollMs = input.pollMs ?? DEFAULT_STATUS_POLL_MS;
 			status ??= await readStatus();
-			while (!isTerminalStatus(status.status.status) && this.#now() < lastActivityAt + leaseMs) {
+			while (!isTerminalStatus(status.status.status) && this.#now() < Math.min(lastActivityAt + leaseMs, waitUntil)) {
 				this.checkStalls();
-				await this.#sleep(pollMs);
+				await this.#sleep(Math.min(pollMs, Math.max(0, waitUntil - this.#now())));
 				status = await readStatus();
 			}
 			if (!isTerminalStatus(status.status.status))

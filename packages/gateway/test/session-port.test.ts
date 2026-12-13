@@ -2311,7 +2311,7 @@ test("request keeps observing an accepted op on the CLI when its relay tears mid
 // lease: frames attributed to the turn refresh it; silence still ends it.
 // Uncorrelated session broadcasts (lifecycle/idle hints that reach every relay)
 // are not the turn's activity and must not extend it.
-for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
+for (const traffic of ["correlated", "silent", "uncorrelated", "capped"] as const) {
 	const progressing = traffic === "correlated";
 	test(`request wait is an activity lease: a turn with ${traffic} traffic ${progressing ? "survives past" : "is not spared past"} waitTimeoutMs`, async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
@@ -2350,7 +2350,7 @@ for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
 			now: () => clock,
 			sleep: async (ms) => {
 				clock += ms;
-				if (traffic === "correlated")
+				if (traffic === "correlated" || traffic === "capped")
 					relay.streams[0]!.host({ type: "event", kind: "tool_execution_update", ...ids, payload: { event: {} } });
 				else if (traffic === "uncorrelated") {
 					relay.streams[0]!.host({ type: "agent_end" });
@@ -2367,6 +2367,7 @@ for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
 			opRef: "gw-lease-1",
 			pollMs: 1000,
 			waitTimeoutMs: 2500,
+			maxWaitMs: traffic === "capped" ? 3500 : undefined,
 		});
 		if (progressing) {
 			const result = await attempt;
@@ -2377,7 +2378,7 @@ for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
 			const failure = await attempt.catch((error: unknown) => error);
 			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
 			expect((failure as SessionRequestTimeoutError).lastStatus.status.status).toBe("in_flight");
-			expect(clock).toBe(3000);
+			expect(clock).toBe(traffic === "capped" ? 3500 : 3000);
 		}
 	});
 }
