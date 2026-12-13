@@ -2950,12 +2950,13 @@ export class MonitorPropagator {
 		const intentId = `monitor-event-intent:${eventId}`;
 		let recovered: ChatMessagePayload | undefined;
 		let echoSettled = false;
+		let intentInserted = false;
 		let reportInserted = false;
 		const result = this.#database.transaction((tx) => {
 			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, noDelivery);
 			if (updated) {
 				// Row was successfully updated: create/update intent with new note and enqueue report.
-				if (!this.#database.memory.get(intentId))
+				if (!this.#database.memory.get(intentId)) {
 					this.#database.memory.createIntent(tx, {
 						id: intentId,
 						kind: "monitor-event",
@@ -2967,6 +2968,8 @@ export class MonitorPropagator {
 							replyText: note,
 						}),
 					});
+					intentInserted = true;
+				}
 				if (reportable && monitor) reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, note);
 			} else {
 				// Row update failed (authorFenced returned false): persisted output
@@ -2980,7 +2983,7 @@ export class MonitorPropagator {
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (!storedOutput) return false;
 				const silentStored = isSilentOutput(storedOutput);
-				if (!this.#database.memory.coversEvent(eventId))
+				if (!this.#database.memory.coversEvent(eventId)) {
 					this.#database.memory.createIntent(tx, {
 						id: intentId,
 						kind: "monitor-event",
@@ -2992,6 +2995,8 @@ export class MonitorPropagator {
 							replyText: storedOutput,
 						}),
 					});
+					intentInserted = true;
+				}
 				const current = this.#database.monitors.eventGet(eventId);
 				if (!current) return false;
 				const regressed = ["admitted", "batched", "dispatched", "failed"].includes(current.stage);
@@ -3046,9 +3051,8 @@ export class MonitorPropagator {
 			this.#delivery.markInflight(recovered.deliveryId);
 			this.#deliver?.(recovered);
 		}
-		if (this.#database.memory.get(intentId)) this.#memory.enqueueExistingId(intentId);
-		// A pending channel delivery can keep the event open across many sweeps.
-		// Only the transaction that admitted the report should wake its recipient.
+		// Pending delivery can span many sweeps. Wake each queue only on admission.
+		if (intentInserted) this.#memory.enqueueExistingId(intentId);
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
 		if (echoSettled) this.#emitStage(eventRow, "contract_unmet");
 		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");

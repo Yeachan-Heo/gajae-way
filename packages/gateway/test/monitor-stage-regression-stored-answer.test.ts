@@ -72,6 +72,7 @@ for (const recipient of ["channel", "owner"] as const) {
 				});
 				const legacyRow = database.memory.get(legacyId);
 				const delivered: ChatMessagePayload[] = [];
+				const memoryWakes: string[] = [];
 				let prompts = 0;
 				pipeline = new MonitorPropagator({
 					database,
@@ -83,7 +84,7 @@ for (const recipient of ["channel", "owner"] as const) {
 							return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
 						},
 					}),
-					memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+					memory: { enqueueExistingId: (id: string) => memoryWakes.push(id) } as never,
 					delivery: new DeliveryService(database),
 					emit: () => {},
 					ownerTarget: { origin: owner },
@@ -116,6 +117,7 @@ for (const recipient of ["channel", "owner"] as const) {
 				expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
 				expect(database.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
 				expect(database.memory.rows()).toHaveLength(1);
+				expect(memoryWakes).toEqual(legacyIntent ? [] : [`monitor-event-intent:${eventId}`]);
 				if (legacyIntent) {
 					expect(database.memory.get(legacyId)).toEqual(legacyRow);
 					expect(database.memory.get(`monitor-event-intent:${eventId}`)).toBeUndefined();
