@@ -153,6 +153,21 @@ async function fixture() {
 }
 
 describe("console dashboard", () => {
+	test("uses GAJAEWAY_SOCKET_PATH when no socket is supplied", async () => {
+		const f = await fixture();
+		const previous = process.env.GAJAEWAY_SOCKET_PATH;
+		const connect = spyOn(GajaewayClient, "connectSocket").mockResolvedValue(f.client as unknown as GajaewayClient);
+		try {
+			process.env.GAJAEWAY_SOCKET_PATH = "/tmp/dashboard-env.sock";
+			await runConsole({ home: f.home, renderer: f.renderer, input: new MockInput(["q"]) });
+			expect(connect.mock.calls[0]?.[0]).toBe("/tmp/dashboard-env.sock");
+		} finally {
+			connect.mockRestore();
+			if (previous === undefined) delete process.env.GAJAEWAY_SOCKET_PATH;
+			else process.env.GAJAEWAY_SOCKET_PATH = previous;
+		}
+	});
+
 	test("initializes over the requested gateway socket and closes the connection", async () => {
 		const f = await fixture();
 		const connect = spyOn(GajaewayClient, "connectSocket").mockResolvedValue(f.client as unknown as GajaewayClient);

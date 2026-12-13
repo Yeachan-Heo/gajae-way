@@ -280,7 +280,7 @@ interface ConsoleOptions {
 function runConsole(options?: ConsoleOptions): Promise<void>;
 ```
 
-Runs until quit or input termination; resolves without a result object. `home` defaults to `GAJAEWAY_HOME` or the user's `.gajaeway` directory. `panel` defaults to `status`. Pass `socket` explicitly for predictable routing, especially in tests. A supplied client bypasses connection creation. The dashboard closes its client and input, including injected instances, unsubscribes handlers, cancels its refresh timer, and restores cursor/style on exit.
+Runs until quit or input termination; resolves without a result object. `home` defaults to `GAJAEWAY_HOME` or the user's `.gajaeway` directory. `panel` defaults to `status`. The dashboard uses `options.socket`, then `GAJAEWAY_SOCKET_PATH`, then `<home>/gateway.sock`. A supplied client bypasses connection creation. The dashboard closes its client and input, including injected instances, unsubscribes handlers, cancels its refresh timer, and restores cursor/style on exit.
 
 Status, sessions, and lanes use `gateway.status`, `session.list`, and `work.jobs`. Logs read `<home>/gateway.log` with bounded reads (last 128 KiB, up to 1,000 lines). Data refreshes every two seconds and on relevant gateway events. Disconnects require quitting and reopening to reconnect; unavailable capabilities are displayed rather than simulated. The updates panel delegates to the existing CLI updater and can perform network requests.
 

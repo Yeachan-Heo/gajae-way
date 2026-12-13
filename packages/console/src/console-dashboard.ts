@@ -55,7 +55,7 @@ async function tailLog(path: string): Promise<string[]> {
 /** Interactive read-mostly dashboard. No unrecognized management RPCs are sent. */
 export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 	const home = options.home ?? process.env.GAJAEWAY_HOME ?? join(homedir(), ".gajaeway");
-	const socket = options.socket ?? process.env.GAJAEWAY_SOCKET ?? join(home, "gateway.sock");
+	const socket = options.socket ?? process.env.GAJAEWAY_SOCKET_PATH ?? join(home, "gateway.sock");
 	const renderer = options.renderer ?? new ANSIRenderer();
 	const input = options.input ?? new KeyboardInput();
 	const secrets = Object.entries(process.env)
