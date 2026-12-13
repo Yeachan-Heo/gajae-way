@@ -1,9 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type OriginRef, originKey } from "@gajae-gateway/protocol";
-import { LaneGovernor, workSessionKey } from "../src/orchestrator/lane-governor";
+import { LaneGovernor, laneJobIdentity, workSessionKey } from "../src/orchestrator/lane-governor";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
 import { Store } from "../src/store";
 import { ScriptedSessionPort, steerRefused } from "./session-port.fake";
@@ -258,6 +258,25 @@ test("historical queue entries do not reserve removed or started names", async (
 	expect(f.entries()[0]?.id).toBe(removed);
 });
 
+test("a removed snapshot cannot dispatch through a same-name replacement", async () => {
+	const f = await fixture();
+	f.seed("first");
+	const removed = f.seed("second");
+	const bind = f.port.bind.bind(f.port);
+	f.port.bind = async (input) => {
+		if (input.originKey === workSessionKey("first")) {
+			f.db.transaction((tx) => f.db.workQueue.removeByName(tx, originKey(origin), "second"));
+			f.seed("second");
+		}
+		return bind(input);
+	};
+	await f.manager.queueSetLimit(originKey(origin), 2);
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.db.work.workAttemptGet(`gw-work-queue-${removed}`)).toBeUndefined();
+	await f.manager.queueSetLimit(originKey(origin), 2);
+	expect(f.port.sends[1]?.opRef).toBe(`gw-work-queue-${f.entries()[2]?.id}`);
+});
+
 test("queue auto-advance starts the oldest queued entry after lane settlement", async () => {
 	const f = await fixture();
 	f.limit(1);
@@ -325,6 +344,116 @@ test("queue admission failure leaves entry queued with an error and retries on r
 	await until(() => f.entries()[0]?.state === "started");
 	expect(f.entries()[0]?.last_error).toBeNull();
 	expect(f.port.sends).toHaveLength(2);
+});
+
+test("repo and base queue admission retries the persisted checkout exactly once after restart", async () => {
+	const f = await fixture();
+	const repo = join(f.directory, "repo");
+	await mkdir(repo);
+	const git = (cwd: string, ...args: string[]) => {
+		const result = Bun.spawnSync(["git", "-C", cwd, ...args], {
+			env: {
+				...process.env,
+				GIT_AUTHOR_NAME: "t",
+				GIT_AUTHOR_EMAIL: "t@t",
+				GIT_COMMITTER_NAME: "t",
+				GIT_COMMITTER_EMAIL: "t@t",
+			},
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		if (result.exitCode !== 0) throw new Error(result.stderr.toString());
+		return result.stdout.toString().trim();
+	};
+	git(repo, "init", "-q", "-b", "queue-base");
+	git(repo, "commit", "-q", "--allow-empty", "-m", "initial");
+	const baseSha = git(repo, "rev-parse", "HEAD");
+	const name = "repo-retry";
+	const bind = f.port.bind.bind(f.port);
+	const bindRepos: string[] = [];
+	f.port.bind = async (input) => {
+		if (input.originKey === workSessionKey(name)) {
+			bindRepos.push(input.repo);
+			if (bindRepos.length === 1) throw new Error("injected queue bind failure");
+		}
+		return bind(input);
+	};
+	expect(await f.manager.queueAdd({ name, text: "task repo-retry", repo, base: "queue-base" })).toMatchObject({
+		queued: true,
+	});
+	const entry = f.entries()[0]!;
+	expect(entry).toMatchObject({ state: "queued", repo, base_ref: "queue-base" });
+	expect(entry.last_error).toContain("bind failed");
+	expect(f.port.sends).toHaveLength(0);
+	expect(bindRepos).toHaveLength(1);
+	const jobId = laneJobIdentity(name).jobId;
+	const persisted = f.db.work.laneJobJson(jobId);
+	if (!persisted) throw new Error("missing retained checkout job");
+	const job = JSON.parse(persisted);
+	const checkout = job.lane.worktreePath;
+	expect(checkout).toBe(bindRepos[0]);
+	expect(git(checkout, "rev-parse", "HEAD")).toBe(baseSha);
+	const marker = join(checkout, "retained.txt");
+	await writeFile(marker, "keep this checkout");
+	git(repo, "commit", "-q", "--allow-empty", "-m", "advance base after failed bind");
+	expect(git(repo, "rev-parse", "HEAD")).not.toBe(baseSha);
+
+	await f.restart();
+	await until(() => f.entries()[0]?.state === "started");
+	await f.manager.recover();
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]).toMatchObject({ id: entry.id, state: "started", last_error: null });
+	expect(bindRepos).toEqual([checkout, checkout]);
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.port.sends[0]?.opRef).toBe(`gw-work-queue-${entry.id}`);
+	const resumed = f.db.work.laneJobJson(jobId);
+	if (!resumed) throw new Error("missing resumed checkout job");
+	expect(JSON.parse(resumed).lane).toEqual(job.lane);
+	expect(git(checkout, "rev-parse", "HEAD")).toBe(baseSha);
+	expect(await readFile(marker, "utf8")).toBe("keep this checkout");
+	expect(f.db.inbox.messageExists(`work-queue:${entry.id}`)).toBe(true);
+});
+
+test("stop awaits background queue admission while bind is blocked", async () => {
+	const f = await fixture();
+	f.seed("invalid/name");
+	const id = f.seed("blocked");
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.last_error).toBeTruthy();
+	const bind = f.port.bind.bind(f.port);
+	let releaseBind!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		releaseBind = resolve;
+	});
+	let bindEntered = false;
+	f.port.bind = async (input) => {
+		if (input.originKey === workSessionKey("blocked")) {
+			bindEntered = true;
+			await blocked;
+		}
+		return bind(input);
+	};
+	let stopping: Promise<void> | undefined;
+	try {
+		// Removing the failed head schedules a drain not owned by a foreground admission or observer.
+		expect(await f.manager.queueRemove(originKey(origin), "invalid/name")).toEqual({ removed: true });
+		await until(() => bindEntered);
+		let stopped = false;
+		stopping = f.manager.stop().then(() => {
+			stopped = true;
+		});
+		await Bun.sleep(25);
+		expect(stopped).toBe(false);
+		expect(f.entries()[1]).toMatchObject({ id, state: "queued", last_error: null });
+		expect(f.port.sends).toHaveLength(0);
+	} finally {
+		releaseBind();
+		await stopping;
+	}
+	expect(f.entries()[1]).toMatchObject({ id, state: "queued" });
+	expect(f.entries()[1]?.last_error).toContain("gateway is stopping");
+	expect(f.port.sends).toHaveLength(0);
+	expect(f.db.inbox.messageExists(`work-queue:${id}`)).toBe(false);
 });
 
 test("authority cutover quarantines pending queue entries across startup until explicitly resubmitted", async () => {

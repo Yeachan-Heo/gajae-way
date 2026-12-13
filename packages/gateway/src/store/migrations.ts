@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 46;
+export const LATEST_SCHEMA_VERSION = 47;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1007,6 +1007,32 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 45) {
+		// Preserve the rowids used by context floors through VACUUM and future deletes.
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE conversation_context_v45 (
+					context_row_id INTEGER PRIMARY KEY AUTOINCREMENT,
+					message_id TEXT UNIQUE, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT,
+					body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT
+				);
+				INSERT INTO conversation_context_v45 (context_row_id, message_id, origin_key, author_id, author_name, body, received_at, consumed_at)
+					SELECT rowid, message_id, origin_key, author_id, author_name, body, received_at, consumed_at FROM conversation_context;
+				DROP TABLE conversation_context;
+				ALTER TABLE conversation_context_v45 RENAME TO conversation_context;
+				CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);
+				CREATE INDEX conversation_context_retention ON conversation_context (consumed_at, received_at);
+				INSERT INTO sqlite_sequence (name, seq)
+					SELECT 'conversation_context', (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state)
+					WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'conversation_context');
+				UPDATE sqlite_sequence SET seq = MAX(seq, (SELECT COALESCE(MAX(floor_row_id), 0) FROM conversation_context_state))
+					WHERE name = 'conversation_context';
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(45, new Date().toISOString());
+		});
+	}
+	if (current < 46) {
 		host.withTransaction(() => {
 			host.database.execute(`
 				CREATE TABLE IF NOT EXISTS work_queue (
@@ -1032,13 +1058,13 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(45, new Date().toISOString());
+				.run(46, new Date().toISOString());
 		});
 	}
-	if (current < 46) {
+	if (current < 47) {
 		host.withTransaction(() => {
 			host.database.execute(`
-				CREATE TABLE work_queue_v46 (
+				CREATE TABLE work_queue_v47 (
 					id TEXT PRIMARY KEY,
 					conversation_origin_key TEXT NOT NULL,
 					name TEXT NOT NULL,
@@ -1053,14 +1079,14 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					created_at TEXT NOT NULL,
 					last_error TEXT
 				);
-				INSERT INTO work_queue_v46 SELECT * FROM work_queue;
+				INSERT INTO work_queue_v47 SELECT * FROM work_queue;
 				DROP TABLE work_queue;
-				ALTER TABLE work_queue_v46 RENAME TO work_queue;
+				ALTER TABLE work_queue_v47 RENAME TO work_queue;
 				CREATE UNIQUE INDEX work_queue_active_name ON work_queue(conversation_origin_key, name) WHERE state = 'queued';
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(46, new Date().toISOString());
+				.run(47, new Date().toISOString());
 		});
 	}
 }

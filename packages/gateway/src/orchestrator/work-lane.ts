@@ -1339,6 +1339,10 @@ export class WorkLaneManager {
 				reasonCode: "lane_cwd_mismatch",
 				name: input.name,
 			});
+		// A failed bind can leave this queue operation's checkout persisted.
+		// Reuse its pinned baseline, never re-resolve a moving branch on retry.
+		if (job && context.opRef && job.creationOpRef === context.opRef && !job.attempts.length)
+			input = { ...input, base: undefined };
 		if (job && input.base !== undefined)
 			throw new ProtocolError("invalid_params", "base can only be selected when creating a work lane", {
 				reasonCode: "lane_base_already_bound",
@@ -1434,6 +1438,7 @@ export class WorkLaneManager {
 				branch: facts?.branch ?? managedLaneBranchName(input.name),
 				worktreePath,
 				baselineSha: createdWorktree?.baseSha ?? facts?.headSha,
+				...(context.opRef ? { creationOpRef: context.opRef } : {}),
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
 			});
@@ -3682,6 +3687,7 @@ export class WorkLaneManager {
 			for (const waiter of [...set]) waiter.finish(new ProtocolError("gateway_shutting_down", "gateway is stopping"));
 		const lanesStopped = this.#options.lanes.stop();
 		this.#stopPromise = (async () => {
+			await this.#queueDrain;
 			await this.#detachObservers();
 			await this.#recovery;
 			await lanesStopped;
