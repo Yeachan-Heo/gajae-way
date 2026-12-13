@@ -234,6 +234,26 @@ describe("cli arguments", () => {
 		expect(parseArgs(["--socket", "/tmp/x", "status"])).toEqual({ command: "status", rest: [], socket: "/tmp/x" });
 	});
 
+	test("update defaults to the service home socket when GAJAEWAY_HOME is empty", () => {
+		const saved = {
+			HOME: process.env.HOME,
+			GAJAEWAY_HOME: process.env.GAJAEWAY_HOME,
+			GAJAEWAY_SOCKET_PATH: process.env.GAJAEWAY_SOCKET_PATH,
+		};
+		try {
+			process.env.HOME = "/tmp/operator";
+			process.env.GAJAEWAY_HOME = "";
+			delete process.env.GAJAEWAY_SOCKET_PATH;
+			expect(parseArgs(["update"]).socket).toBe("/tmp/operator/.gajaeway/gateway.sock");
+			process.env.GAJAEWAY_SOCKET_PATH = "/tmp/custom.sock";
+			expect(parseArgs(["update"]).socket).toBe("/tmp/custom.sock");
+		} finally {
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+		}
+	});
+
 	test("--version prints the package version without requiring a gateway", async () => {
 		const output: string[] = [];
 		const originalLog = console.log;

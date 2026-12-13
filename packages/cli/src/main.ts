@@ -106,8 +106,8 @@ function successorRefusalMessage(error: unknown): string | undefined {
 	return undefined;
 }
 
-export function socketPath(home = process.env.GAJAEWAY_HOME): string {
-	return `${home ?? `${process.env.HOME ?? "~"}/.gajaeway`}/gateway.sock`;
+export function socketPath(home = homeForEnvironment(process.env)): string {
+	return join(home, "gateway.sock");
 }
 
 /**
