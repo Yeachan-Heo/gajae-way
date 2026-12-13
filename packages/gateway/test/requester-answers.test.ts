@@ -136,6 +136,33 @@ test("loopback rejects requester obligations before admitting work but allows or
 	expect(result.started).toBe(true);
 });
 
+for (const mode of ["text", "delivery"] as const) {
+	test(`edited Slack channel requests keep their edit ID and resolve via ${mode} in the original thread`, async () => {
+		const target: OriginRef = { platform: "slack", kind: "channel", conversationId: "C123" };
+		const f = await fixture(target);
+		const root = "C123:100.001";
+		const edit = `edit:${root}:0123456789abcdef`;
+		f.accept(edit);
+		await f.start(edit);
+		const params = { action: "resolve", requestIds: [edit] };
+		if (mode === "text") {
+			f.answers({ ...params, text: "Edited request answer" });
+			expect(f.sent[0].origin).toEqual({
+				platform: "slack",
+				kind: "thread",
+				conversationId: root,
+				parentId: "C123",
+			});
+		} else {
+			f.delivery("reply", target, root);
+			f.db.transaction((tx) => f.db.outbox.confirm(tx, "reply"));
+			f.answers({ ...params, deliveryId: "reply" });
+			expect(f.db.answers.get(edit)?.state).toBe("delivered");
+		}
+		expect(f.db.answers.get(root)).toBeUndefined();
+	});
+}
+
 test("Slack DM threaded requests answer the engagement root, not the triggering reply", async () => {
 	const dm: OriginRef = { platform: "slack", kind: "dm", conversationId: "D123", peerId: "U123" };
 	const f = await fixture(dm);

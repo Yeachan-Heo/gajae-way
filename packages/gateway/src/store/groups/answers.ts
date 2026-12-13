@@ -10,6 +10,7 @@ import {
 } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import type { WriteTx } from "../tx";
+import { editedOriginalId } from "./inbox";
 import { resolveLaneReportOrigin } from "./work";
 
 export const ANSWER_CHECK_MS = 15 * 60_000;
@@ -106,7 +107,7 @@ export class AnswersGroup {
 		const engagement = request.engagement_json ? JSON.parse(request.engagement_json) : undefined;
 		const routedOrigin = answerDeliveryOrigin(origin, engagement?.replyTo?.messageId);
 		const originRefJson = resolveLaneReportOrigin(
-			{ kind: "persona", originKey: owner, origin, triggerMessageId: requestId },
+			{ kind: "persona", originKey: owner, origin, triggerMessageId: editedOriginalId(requestId) ?? requestId },
 			JSON.stringify(routedOrigin),
 		);
 		return { originRefJson, answerOriginKey: originKey(validateOriginRef(JSON.parse(originRefJson))) };
