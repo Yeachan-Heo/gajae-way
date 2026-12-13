@@ -5,6 +5,27 @@
 ### Features
 - **gateway**: Run an optional `work.completionCheck` command for explicitly trusted local worktrees. Exit 1 re-steers within `maxResteers`, exit 3 reports waiting, and execution errors fail open with a status (#803).
 
+## [0.5.4] - 2026-12-13
+
+### Features
+- **work**: `gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]` (and the `work.dispose` RPC) records an audited terminal disposition for an unbound `awaiting_operator` lane with a settled attempt. It is accounting, not task success or report delivery, and never closes a session; an identical retry returns the original disposition. Migrates the database to schema 44 (#941, #944)
+- **monitors**: An importable producer recipe for change-driven webhooks (`scripts/change-driven-monitor.ts`): it skips a run only on complete trusted proof that nothing changed since a verified processed checkpoint, and records every skip (#940, #948)
+
+### Fixes
+- **gateway**: Reclaim free database pages with incremental vacuum (one-time `VACUUM` on first open, then bounded steps while more than 25% of pages are free), report page and freelist counts in the census, and keep context row ids stable through it, which migrates the database to schema 45; routine retention progress is logged at info level (#678, #680)
+- **gateway**: Once an origin's poisoned-create rotation budget is spent, hold `session.create` (`session_create_held`) instead of sending a new create on every retry (#909)
+- **gateway**: Judge the broker heartbeat by its observed advance on the monotonic clock, so a stepping wall clock no longer makes a healthy broker look stale (#912, #913)
+- **gateway**: Give the dead-session sweep probe its own pool queue budget, so a busy gjc command pool no longer times the probe out before it runs, and keep sweeps from overlapping (#928)
+- **gateway**: Tell Discord sessions which directories the adapter uploads `MEDIA:` files from; the adapter reports its `mediaDirectories` in the hello (#731, #923)
+- **monitors**: Opt-in `Idempotency-Key` for webhooks with a durable admission receipt: a duplicate returns the original event, a changed payload answers 409, and `GET` on the same route reads the receipt (#947, #952)
+- **monitors**: After a binding moved, author a failed turn again only when every member of the original batch has durable no-send evidence for the old session and operation (#910, #918)
+- **monitors**: Validate a cron schedule on write, and skip an invalid stored monitor at start instead of exiting (#724, #726)
+- **memory**: Capture up to 16,000 code points of user and reply text in the daily log and mark any cut with `[cut: N more characters]` (#906)
+- **cli**: `gajaeway work retire <name>` exits 1 when the retirement is refused (#666, #954)
+
+### Docs
+- **monitors**: Evaluate the safety and resident cost of reclaiming idle monitor hosts (#953)
+
 ## [0.5.3] - 2026-11-29
 
 ### Fixes
