@@ -117,6 +117,8 @@ test("migrated legacy routing supports target changes, unrelated updates, cleari
 	}));
 
 for (const [label, configuration] of Object.entries({
+	falseChannelTarget: { channelTarget: false },
+	emptyChannelTarget: { channelTarget: "" },
 	null: { publication: null },
 	string: { publication: "none" },
 	array: { publication: [] },
