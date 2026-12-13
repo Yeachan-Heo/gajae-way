@@ -206,7 +206,7 @@ test("a control operation inside a sweep never waits for the sweep read slot", a
 	expect((await reading).live).toBe(true);
 });
 
-test("a persona unit yields to an ordinary sweep waiter at the next read boundary", async () => {
+test("a persona unit yields once then competes with bounded priority under sustained contention", async () => {
 	const limiter = new SweepLimiter();
 	const turns = new SweepTurns();
 	const order: string[] = [];
@@ -216,18 +216,15 @@ test("a persona unit yields to an ordinary sweep waiter at the next read boundar
 			await Bun.sleep(2);
 		});
 	const turn = await turns.take();
-	const unit = limiter.runTurn(turn, async () => {
-		await read("unit-1");
-		await Bun.sleep(5); // non-read work between reads: the slot stays with the unit
-		await read("unit-2");
-		await read("unit-3");
+	await limiter.runTurn(turn, () => read("unit-1"));
+	const other = limiter.run(async () => Promise.all([read("lane"), read("monitor")]));
+	await limiter.runTurn(turn, async () => {
+		for (let i = 2; i <= 12; i++) await read(`unit-${i}`);
 	});
-	await Bun.sleep(1);
-	const other = limiter.run(async () => await read("lane"));
-	await unit;
 	turn.release();
 	await other;
-	expect(order).toEqual(["unit-1", "lane", "unit-2", "unit-3"]);
+	expect(order.slice(0, 4)).toEqual(["unit-1", "lane", "unit-2", "unit-3"]);
+	expect(order.indexOf("monitor")).toBeLessThan(order.indexOf("unit-12"));
 });
 
 test("transcript continuation hands off the persona turn without losing the earlier spoken answer", async () => {

@@ -103,7 +103,8 @@ class Slot {
  * call. A persona sweep unit occupies an origin mailbox a user message may be
  * waiting on, so its reads are served ahead of those, one at a time, and while
  * it holds its turn it keeps the slot between its reads rather than queueing
- * behind other sweeps unless either class has a waiter at a read boundary.
+ * behind other sweeps. It yields at the first contested read boundary, then
+ * competes under the slot's bounded priority policy at subsequent boundaries.
  * A unit that hands its turn on (control, host termination or transcript
  * pagination) gives the slot up too and continues with per-read
  * acquisition, so nothing that holds the slot ever waits for a turn: there is
@@ -126,9 +127,16 @@ export class SweepLimiter {
 		// A read a finished unit left behind (a fire-and-forget promise) is an ordinary sweep read.
 		if (turn && !turn.finished)
 			return await turn.serialRead(async () => {
-				if (turn.readSlotHeld && this.#reads.waiting) turn.dropReadSlot();
-				if (turn.readSlotHeld) return await work();
-				await this.#reads.acquire("priority");
+				if (turn.readSlotHeld && !this.#reads.waiting) return await work();
+				if (turn.readSlotHeld && !turn.yieldedReadSlot) {
+					turn.yieldedReadSlot = true;
+					turn.dropReadSlot();
+				}
+				// Queue before releasing after the initial yield. Otherwise every
+				// ordinary waiter wins by default, bypassing PRIORITY_RUN entirely.
+				const grant = this.#reads.acquire("priority");
+				turn.dropReadSlot();
+				await grant;
 				// Only a unit that holds its turn keeps the slot between reads.
 				if (!turn.held) {
 					try {
@@ -185,6 +193,8 @@ export class SweepTurn {
 	#activeReads = 0;
 	#readCount = 0;
 	#handedOn = false;
+	/** @internal Whether this unit already let a waiter go first between reads. */
+	yieldedReadSlot = false;
 
 	constructor(slot: Slot) {
 		this.#slot = slot;
