@@ -5134,6 +5134,9 @@ test("#924 silent report stays open through refusal and retries without chat fal
 	expect(runtime.decision).toBe("undecided");
 	expect(runtime.settledAt).toBeNull();
 	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: false });
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
 	held = false;
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.decision === "reported");
 	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);

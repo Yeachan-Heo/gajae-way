@@ -644,6 +644,9 @@ export class WorkLaneManager {
 		if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 			decision = "wake_unaccepted";
 		} else if (runtime.output.knownSilence !== null) {
+			// Only normal reconciliation can admit the internal report. Retirement
+			// must not settle a held report as suppressed and discard its retry.
+			if (runtime.parent !== null) return false;
 			decision = "suppressed";
 		} else if (runtime.parent === null) {
 			decision = "no_target";
