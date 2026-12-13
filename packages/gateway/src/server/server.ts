@@ -4237,6 +4237,7 @@ async function createInboundTurnLifecycle(
 				step.replyTo,
 				deliveryId,
 				source === "terminal" && step === local.at(-1),
+				key,
 			);
 			if (!payload) continue;
 			deliveredParts.push(step.body);

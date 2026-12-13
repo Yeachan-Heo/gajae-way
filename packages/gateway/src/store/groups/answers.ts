@@ -165,9 +165,11 @@ export class AnswersGroup {
 		)
 			return;
 		const delivery = this.#db
-			.prepare("SELECT origin_key, state, payload_json, updated_at FROM deliveries WHERE delivery_id = ?")
-			.get(deliveryId) as { origin_key: string; state: string; payload_json: string; updated_at: string } | null;
-		if (!delivery) throw new ProtocolError("invalid_params", "unknown answer delivery");
+			.prepare(
+				"SELECT origin_key, state, payload_json, updated_at FROM deliveries WHERE delivery_id = ? AND coordinator_origin_key = ?",
+			)
+			.get(deliveryId, owner) as { origin_key: string; state: string; payload_json: string; updated_at: string } | null;
+		if (!delivery) throw new ProtocolError("invalid_params", "unknown or non-coordinator answer delivery");
 		const payload = JSON.parse(delivery.payload_json) as {
 			text?: unknown;
 			reaction?: unknown;
@@ -200,6 +202,11 @@ export class AnswersGroup {
 				);
 			return row;
 		});
+		if (delivery.state === "expired")
+			throw new ProtocolError(
+				"invalid_params",
+				`Answer delivery expired. Ask an operator to verify no receipt before running gajaeway ops redeliver ${deliveryId}`,
+			);
 		for (const row of rows) {
 			const confirmed = delivery.state === "confirmed";
 			this.put(tx, {

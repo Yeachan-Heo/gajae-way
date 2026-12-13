@@ -107,16 +107,23 @@ export class OutboxGroup {
 			readonly turnId: string;
 			readonly originKey: string;
 			readonly payloadJson: string;
+			readonly coordinatorOriginKey?: string;
 		},
 		now = Date.now(),
 	): boolean {
 		const existing = this.#db
-			.prepare("SELECT turn_id, origin_key, payload_json FROM deliveries WHERE delivery_id = ?")
-			.get(row.deliveryId) as { turn_id: string; origin_key: string; payload_json: string } | null;
+			.prepare("SELECT turn_id, origin_key, payload_json, coordinator_origin_key FROM deliveries WHERE delivery_id = ?")
+			.get(row.deliveryId) as {
+			turn_id: string;
+			origin_key: string;
+			payload_json: string;
+			coordinator_origin_key: string | null;
+		} | null;
 		if (existing) {
 			if (
 				existing.turn_id !== row.turnId ||
 				existing.origin_key !== row.originKey ||
+				existing.coordinator_origin_key !== (row.coordinatorOriginKey ?? null) ||
 				existing.payload_json !== row.payloadJson
 			)
 				throw new Error("delivery id conflicts with a different obligation");
@@ -125,9 +132,9 @@ export class OutboxGroup {
 		const at = new Date(now).toISOString();
 		this.#db
 			.prepare(
-				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
 			)
-			.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, at, at);
+			.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, row.coordinatorOriginKey ?? null, at, at);
 		this.#journal.record(tx, "delivery", row.deliveryId, "delivery_queued");
 		return true;
 	}
@@ -140,6 +147,7 @@ export class OutboxGroup {
 			readonly turnId: string;
 			readonly originKey: string;
 			readonly payloadJson: string;
+			readonly coordinatorOriginKey?: string;
 		},
 		now = Date.now(),
 	): boolean {
@@ -147,9 +155,10 @@ export class OutboxGroup {
 		const created =
 			this.#db
 				.prepare(
-					"INSERT OR IGNORE INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+					"INSERT OR IGNORE INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
 				)
-				.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, at, at).changes === 1;
+				.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, row.coordinatorOriginKey ?? null, at, at)
+				.changes === 1;
 		if (created) this.#journal.record(tx, "delivery", row.deliveryId, "delivery_queued");
 		return created;
 	}

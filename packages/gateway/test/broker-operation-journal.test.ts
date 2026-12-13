@@ -1802,6 +1802,7 @@ test("schema 43 migrates existing journal rows and admits the idle-fenced close 
 	legacy.close();
 
 	database = await Store.open(path);
+	expect(database.schemaVersion).toBe(46);
 	expect(database.bindings.brokerOperation(authority, "session.close", "sdk-legacy")).toMatchObject({
 		state: "pending",
 		operationRef: "gw-close-legacy",

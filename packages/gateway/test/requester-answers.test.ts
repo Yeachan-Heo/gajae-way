@@ -68,9 +68,10 @@ async function fixture(targetOrigin = origin) {
 		manager.start({ name, text: "Review", cwd, callerSessionId, ...(requestId === undefined ? {} : { requestId }) });
 	const answers = (params: Record<string, unknown> = {}) =>
 		manager.answers({ action: "list", callerSessionId, ...params });
-	const delivery = (id: string, target = targetOrigin, replyToMessageId?: string) =>
+	const delivery = (id: string, target = targetOrigin, replyToMessageId?: string, coordinator = true) =>
 		db.transaction((tx) =>
 			db.outbox.enqueue(tx, {
+				...(coordinator ? { coordinatorOriginKey: key } : {}),
 				deliveryId: id,
 				turnId: `answer-${id}`,
 				originKey: originKey(target),
@@ -254,6 +255,31 @@ test("parent report admission and unrelated confirmed answer do not close the re
 	await f.manager.recover();
 	expect(f.answers().answers[0].state).toBe("open");
 	expect(f.db.inbox.pendingOldest(key)?.body).not.toContain("private review result");
+});
+
+test("confirmed same-route worker fallback lacks coordinator provenance", async () => {
+	const f = await fixture();
+	await f.start();
+	f.delivery("fallback", origin, undefined, false);
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, "fallback"));
+	await f.restart();
+	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: "fallback" })).toThrow(
+		"non-coordinator",
+	);
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: null });
+});
+
+test("expired pending answers direct retries to operator redelivery without resending", async () => {
+	const f = await fixture();
+	await f.start();
+	const params = { action: "resolve", requestIds: ["request-1"], text: "The answer" };
+	f.answers(params);
+	const id = required(f.sent[0].deliveryId);
+	f.db.transaction((tx) => f.db.outbox.expireStale(tx, 1000, Date.now() + 60000));
+	expect(() => f.answers(params)).toThrow(`gajaeway ops redeliver ${id}`);
+	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: id })).toThrow("ops redeliver");
+	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: id });
+	expect(f.sent).toHaveLength(1);
 });
 
 test("only explicitly correlated confirmed delivery closes; restart does not resend", async () => {
