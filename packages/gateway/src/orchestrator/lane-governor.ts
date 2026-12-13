@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, realpathSync, rmSync, statfsSync } from "node:fs";
-import { lstat, mkdir, readdir } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
@@ -514,6 +515,11 @@ export class LaneGovernor {
 						return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unpushed: false };
 					}
 					if (!existsSync(worktreePath)) {
+						// The surviving worktree index may be the only record of staged work.
+						if (record.state === "attempt_ended") {
+							this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_needs_recovery`, "warn");
+							return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unpushed: false };
+						}
 						try {
 							let stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath));
 							// If stale registration remains after external deletion (interrupted git worktree remove),
@@ -553,20 +559,32 @@ export class LaneGovernor {
 						);
 						return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unpushed: false };
 					}
-					if (record.state === "attempt_ended") {
-						// Fail cheap and local first: a dirty worktree is retained on
-						// its own evidence, before any remote proof is consulted.
-						const status = await runGit(["status", "--porcelain", "--untracked-files=all"], {
+					// Non-forced worktree removal still deletes ignored files.
+					const status = await runGit(
+						[
+							"-c",
+							"core.fsmonitor=false",
+							"-c",
+							"core.hooksPath=/dev/null",
+							"status",
+							"--porcelain",
+							"--untracked-files=all",
+							"--ignored",
+							"--ignore-submodules=none",
+						],
+						{
 							cwd: worktreePath,
-						});
-						if (status.exitCode !== 0) {
-							this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
-							return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unpushed: false };
-						}
-						if (status.stdout.length > 0) {
-							this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-							return { reclaimed: false, eligible: false, bytes: 0, dirty: true, unpushed: false };
-						}
+						},
+					);
+					if (status.exitCode !== 0) {
+						this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+						return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unpushed: false };
+					}
+					if (status.stdout.length > 0) {
+						this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+						return { reclaimed: false, eligible: false, bytes: 0, dirty: true, unpushed: false };
+					}
+					if (record.state === "attempt_ended") {
 						const head = await runGit(["rev-parse", "--verify", "HEAD^{commit}"], { cwd: worktreePath });
 						if (head.exitCode !== 0 || !/^[0-9a-f]{40}\s*$/.test(head.stdout)) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_head_failed`, "warn");
@@ -587,7 +605,19 @@ export class LaneGovernor {
 						}
 					}
 					if (existsSync(worktreePath)) {
-						const removed = await runGit(["worktree", "remove", "--", worktreePath], { cwd: repositoryPath });
+						const removed = await runGit(
+							[
+								"-c",
+								"core.fsmonitor=false",
+								"-c",
+								"core.hooksPath=/dev/null",
+								"worktree",
+								"remove",
+								"--",
+								worktreePath,
+							],
+							{ cwd: repositoryPath },
+						);
 						if (removed.exitCode !== 0) {
 							this.#log(`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed`, "error");
 							return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unpushed: false };
@@ -758,8 +788,8 @@ export class LaneGovernor {
 		headSha: string,
 		repositoryPath: string,
 	): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-		const origin = await runGit(["config", "remote.origin.url"], { cwd: repositoryPath });
-		if (origin.exitCode !== 0 || !origin.stdout.trim()) return { ok: false, reason: "remote_url_missing" };
+		const origin = record.integrationUrl;
+		if (!origin) return { ok: false, reason: "remote_url_missing" };
 		// The integration ref is the lane's OWN record: what `work.start`
 		// selected (persisted as `integrationRef`), or for legacy records the
 		// unique branch still pointing at the recorded baseline sha. The remote's
@@ -776,43 +806,67 @@ export class LaneGovernor {
 			cwd: repositoryPath,
 		});
 		if (resolved.exitCode !== 0) return { ok: false, reason: "base_ref_unresolved" };
-		// Refresh only that base tip into a scratch namespace; a packed ref survives
-		// this no-op fetch, so the base is always resolved with
-		// `rev-parse --verify --quiet` below, never via ref files on disk.
-		const fetch = await runGit(["fetch", "origin", `+${fetchRef}:refs/remotes/origin-fresh/HEAD`], {
-			cwd: repositoryPath,
-			timeoutMs: RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
-		});
-		if (fetch.exitCode !== 0) return { ok: false, reason: "remote_unreachable" };
-		const base = await runGit(["rev-parse", "--verify", "--quiet", "refs/remotes/origin-fresh/HEAD^{commit}"], {
-			cwd: repositoryPath,
-		});
-		const baseSha = base.stdout.trim();
-		if (base.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(baseSha)) return { ok: false, reason: "base_ref_unresolved" };
-		if (baseSha === headSha) return { ok: true };
-		const ancestor = await runGit(["merge-base", "--is-ancestor", headSha, baseSha], { cwd: repositoryPath });
-		if (ancestor.exitCode === 0) return { ok: true };
-		const mergeBase = await runGit(["merge-base", headSha, baseSha], { cwd: repositoryPath });
-		const mergeBaseSha = mergeBase.stdout.trim();
-		if (mergeBase.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(mergeBaseSha))
-			return { ok: false, reason: "head_not_in_base_history" };
-		// Unlike cherry/patch-id, raw changes include exact before/after blob
-		// IDs, modes and paths, retaining significant whitespace and binary data.
-		const raw = ["--raw", "--no-abbrev", "--no-renames", "--ignore-submodules=none"];
-		const log = ["log", "--format=%x00", "--no-notes", "--diff-merges=off", ...raw];
-		const baseLog = await runGit([...log, "--no-merges", `${mergeBaseSha}..${baseSha}`], { cwd: repositoryPath });
-		const laneLog = await runGit([...log, `${baseSha}..${headSha}`], { cwd: repositoryPath });
-		if (baseLog.exitCode !== 0 || laneLog.exitCode !== 0) return { ok: false, reason: "git_log_failed" };
-		const known = new Set(commitChanges(baseLog.stdout).filter(Boolean));
-		// Keep merge commits as empty entries: only a whole-lane comparison
-		// can account for changes introduced during conflict resolution.
-		const laneCommits = commitChanges(laneLog.stdout);
-		if (laneCommits.length > 0 && laneCommits.every((change) => known.has(change))) return { ok: true };
-		const laneDiff = await runGit(["diff", ...raw, mergeBaseSha, headSha], { cwd: repositoryPath });
-		if (laneDiff.exitCode !== 0) return { ok: false, reason: "lane_diff_failed" };
-		if (known.has(laneDiff.stdout)) return { ok: true };
-		this.#log(`lane_reclaim_merged_check name=${name} lane_commits=${laneCommits.length}`, "info");
-		return { ok: false, reason: "work_not_merged_into_base" };
+		// Read lane objects, never the worker's configuration, hooks, or ref overrides.
+		const cwd = await mkdtemp(join(tmpdir(), "lane-proof-"));
+		try {
+			const env = {
+				PATH: process.env.PATH,
+				HOME: cwd,
+				GIT_CONFIG_NOSYSTEM: "1",
+				GIT_CONFIG_GLOBAL: "/dev/null",
+				GIT_ALLOW_PROTOCOL: "file:https:ssh",
+				GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
+				GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repositoryPath, "objects"),
+			};
+			const git = (args: string[], timeoutMs?: number) =>
+				runGit(["-c", "core.hooksPath=/dev/null", ...args], {
+					cwd,
+					env,
+					...(timeoutMs === undefined ? {} : { timeoutMs }),
+				});
+			const init = await git(["init", "--bare", "--template="]);
+			if (init.exitCode !== 0) return { ok: false, reason: "proof_init_failed" };
+			const fetch = await git(
+				["fetch", "--no-tags", "--no-recurse-submodules", "--", origin, `+${fetchRef}:refs/remotes/origin-fresh/HEAD`],
+				RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
+			);
+			if (fetch.exitCode !== 0) return { ok: false, reason: "remote_unreachable" };
+			const base = await git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin-fresh/HEAD^{commit}"]);
+			const baseSha = base.stdout.trim();
+			if (base.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(baseSha)) return { ok: false, reason: "base_ref_unresolved" };
+			if (baseSha === headSha) return { ok: true };
+			const ancestor = await git(["merge-base", "--is-ancestor", headSha, baseSha]);
+			if (ancestor.exitCode === 0) return { ok: true };
+			const mergeBase = await git(["merge-base", headSha, baseSha]);
+			const mergeBaseSha = mergeBase.stdout.trim();
+			if (mergeBase.exitCode !== 0 || !/^[0-9a-f]{40}$/.test(mergeBaseSha))
+				return { ok: false, reason: "head_not_in_base_history" };
+			const patch = [
+				"--patch",
+				"--binary",
+				"--full-index",
+				"--no-textconv",
+				"--no-ext-diff",
+				"--no-renames",
+				"--ignore-submodules=none",
+			];
+			const log = ["log", "--format=%x00", "--no-notes", "--diff-merges=off", ...patch];
+			const baseLog = await git([...log, "--no-merges", `${mergeBaseSha}..${baseSha}`]);
+			const laneLog = await git([...log, `${baseSha}..${headSha}`]);
+			if (baseLog.exitCode !== 0 || laneLog.exitCode !== 0) return { ok: false, reason: "git_log_failed" };
+			const known = new Set(commitChanges(baseLog.stdout).filter(Boolean));
+			// Keep merge commits as empty entries: only a whole-lane comparison
+			// can account for changes introduced during conflict resolution.
+			const laneCommits = commitChanges(laneLog.stdout);
+			if (laneCommits.length > 0 && laneCommits.every((change) => known.has(change))) return { ok: true };
+			const laneDiff = await git(["diff", ...patch, mergeBaseSha, headSha]);
+			if (laneDiff.exitCode !== 0) return { ok: false, reason: "lane_diff_failed" };
+			if (known.has(changeKey(laneDiff.stdout))) return { ok: true };
+			this.#log(`lane_reclaim_merged_check name=${name} lane_commits=${laneCommits.length}`, "info");
+			return { ok: false, reason: "work_not_merged_into_base" };
+		} finally {
+			await rm(cwd, { recursive: true, force: true });
+		}
 	}
 
 	/**
@@ -1410,7 +1464,16 @@ function commitChanges(stdout: string): string[] {
 	return stdout
 		.split("\0")
 		.slice(1)
-		.map((change) => change.replace(/^\n+/, ""));
+		.map((change) => changeKey(change.replace(/^\n+/, "")));
+}
+
+// A clean rebase can shift hunks and change both blobs. Retain the exact
+// context, whitespace, paths and modes. Binary patches keep their full IDs.
+function changeKey(patch: string): string {
+	if (patch.includes("\uFFFD")) return "";
+	return patch
+		.replace(/^index [a-f0-9]{40}\.\.[a-f0-9]{40}(?=(?: \d+)?\n--- )/gm, "index")
+		.replace(/^@@ -\d+(,\d+)? \+\d+(,\d+)? @@.*$/gm, "@@ -$1 +$2 @@");
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {

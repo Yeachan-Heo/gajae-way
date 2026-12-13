@@ -12,6 +12,7 @@ export interface GitCommandResult {
 export interface GitCommandOptions {
 	readonly cwd?: string;
 	readonly timeoutMs?: number;
+	readonly env?: Record<string, string | undefined>;
 }
 
 /**
@@ -30,7 +31,7 @@ export async function runGit(args: readonly string[], options: GitCommandOptions
 	const timeoutMs = options.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS;
 	const child = Bun.spawn(["git", ...args], {
 		...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+		env: { ...(options.env ?? process.env), GIT_TERMINAL_PROMPT: "0" },
 		stdin: "ignore",
 		stdout: "pipe",
 		stderr: "pipe",

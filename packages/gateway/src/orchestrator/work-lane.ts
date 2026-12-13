@@ -1234,6 +1234,7 @@ export class WorkLaneManager {
 				// Persist the lane's selected integration branch so reclamation can
 				// prove landing against exactly that remote ref (issue #834 review).
 				...(createdWorktree?.baseBranchRef !== undefined ? { integrationRef: createdWorktree.baseBranchRef } : {}),
+				...(createdWorktree?.integrationUrl !== undefined ? { integrationUrl: createdWorktree.integrationUrl } : {}),
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
 			});
@@ -4231,6 +4232,7 @@ type CreatedRepoWorktree = {
 	readonly baseSha: string;
 	/** Branch name the base resolved through; absent for SHA or tag bases. */
 	readonly baseBranchRef?: string;
+	readonly integrationUrl?: string;
 };
 /**
  * The branch name a resolved base belongs to: `refs/heads/<ref>` must exist and
@@ -4267,6 +4269,17 @@ function resolveLocalRemoteUrl(sourceRepository: string, remoteUrl: string): str
 	const scpLikeUrl = !windowsDrivePath && /^(?:[^/@:\s]+@)?[^/:\\\s]+:.+/.test(remoteUrl);
 	if (isAbsolute(remoteUrl) || windowsAbsolutePath || transportUrl || scpLikeUrl) return remoteUrl;
 	return resolve(sourceRepository, remoteUrl);
+}
+
+function credentialFreeIntegrationUrl(value: string): string | undefined {
+	if (isAbsolute(value)) return value;
+	try {
+		const url = new URL(value);
+		if (url.password || (url.protocol !== "ssh:" && url.username) || url.search || url.hash) return undefined;
+		return value;
+	} catch {
+		return /^[^/@:\s]+@[^/:\s]+:.+/.test(value) ? value : undefined;
+	}
 }
 
 function canonicalPathIncludingMissing(target: string): string {
@@ -4318,6 +4331,7 @@ async function createWorktreeFromRepo(
 	const lanesDir = join(absoluteLaneRoot, "lanes");
 	const worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
+	let integrationUrl = isRemote ? credentialFreeIntegrationUrl(repo) : undefined;
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
@@ -4419,6 +4433,7 @@ async function createWorktreeFromRepo(
 					.filter(Boolean)
 					.map((url) => resolveLocalRemoteUrl(sourceRepository, url));
 				sourceHasOrigin = fetchUrls.length > 0;
+				integrationUrl = fetchUrls[0] === undefined ? undefined : credentialFreeIntegrationUrl(fetchUrls[0]);
 				for (const [index, fetchUrl] of fetchUrls.entries()) {
 					const setFetchUrl = await runGit(
 						index === 0
@@ -4635,6 +4650,7 @@ async function createWorktreeFromRepo(
 			// SHA or tag base resolves through a raw sha, not a branch, and stays
 			// unrecorded: the reclaimer then fails closed (issue #834 review).
 			...(baseBranchRef !== undefined ? { baseBranchRef } : {}),
+			...(integrationUrl !== undefined ? { integrationUrl } : {}),
 		};
 	} catch (error) {
 		let partialWorktreeCleanupFailed = false;

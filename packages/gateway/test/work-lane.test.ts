@@ -3245,6 +3245,7 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 		const job = f.job("remote-binding");
 		expect(job.lane.worktreePath).toBe(managedLaneWorktreePath(f.gajaewayHome, "remote-binding"));
 		expect(job.lane.repository).toBe(repositoryUrl);
+		expect(job.integrationUrl).toBe(repositoryUrl);
 		expect(job.lane.repositoryPath).toBe(managedLaneRepositoryPath(f.gajaewayHome, "remote-binding"));
 		expect(job.baselineSha).toMatch(/^[0-9a-f]{40}$/);
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
@@ -6357,6 +6358,7 @@ test("#481 a local checkout lane pushes to its configured origin push URL", asyn
 		const job = f.job(name);
 		const branch = managedLaneBranchName(name);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "origin")).toBe(fetchUrl);
+		expect(job.integrationUrl).toBe(fetchUrl);
 		expect(git(job.lane.worktreePath, "remote", "get-url", "--push", "origin")).toBe(bareRepo);
 		git(job.lane.worktreePath, "push", "-u", "origin", branch);
 		git(bareRepo, "show-ref", "--verify", `refs/heads/${branch}`);
@@ -7949,6 +7951,7 @@ test("work.start normalizes a nested local repository path to its checkout root"
 		expect(sourceHead.exitCode).toBe(0);
 		expect(job.baselineSha).toBe(sourceHead.stdout?.toString().trim());
 		expect(job.lane.repository).toBe(nestedPath);
+		expect(job.integrationUrl).toBeUndefined();
 		const originUrl = Bun.spawnSync(["git", "-C", job.lane.worktreePath, "remote", "get-url", "origin"], {
 			stdout: "pipe",
 			stderr: "pipe",

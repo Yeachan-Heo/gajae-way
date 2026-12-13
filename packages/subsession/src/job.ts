@@ -176,6 +176,8 @@ export type LaneJobRecord = {
 	readonly reclaimedAt?: string;
 	/** The integration branch this lane's work lands on (recorded by work.start). */
 	readonly integrationRef?: string;
+	/** Trusted original fetch URL for the integration repository, without credentials. */
+	readonly integrationUrl?: string;
 	/**
 	 * Present while the job is in a PR-checks cycle: always in `awaiting_checks`,
 	 * and kept through a re-steered attempt so its retries carry over.
@@ -192,6 +194,8 @@ export type CreateLaneJobInput = {
 	readonly baselineSha?: string;
 	/** The integration branch the worktree was created from; omitted for SHA/tag bases. */
 	readonly integrationRef?: string;
+	/** Trusted original fetch URL for the integration repository, without credentials. */
+	readonly integrationUrl?: string;
 	/** Repository identity (absolute local path or Git URL) used for worktree creation and push target (issue #480). */
 	readonly repository?: string;
 	/** Gateway-owned bare clone path associated with this lane's repository identity. */
@@ -216,6 +220,7 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 		throw new LaneJobError(`baselineSha is not a full commit sha`);
 	}
 	if (input.integrationRef !== undefined) assertIntegrationRef(input.integrationRef);
+	if (input.integrationUrl !== undefined) asString(input.integrationUrl);
 	if (input.repository !== undefined && typeof input.repository !== "string") {
 		throw new LaneJobError(`repository must be a string`);
 	}
@@ -243,6 +248,7 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 		stalledContinuations: 0,
 		...(input.baselineSha !== undefined ? { baselineSha: input.baselineSha } : {}),
 		...(input.integrationRef !== undefined ? { integrationRef: input.integrationRef } : {}),
+		...(input.integrationUrl !== undefined ? { integrationUrl: input.integrationUrl } : {}),
 		escalations: Object.freeze([]),
 	});
 }
@@ -371,6 +377,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		record.reclaimedAt === undefined ? undefined : assertRequiredTimestamp(record.reclaimedAt, "reclaimedAt");
 	const integrationRef =
 		record.integrationRef === undefined ? undefined : assertIntegrationRef(asString(record.integrationRef));
+	const integrationUrl = record.integrationUrl === undefined ? undefined : asString(record.integrationUrl);
 	if (record.state === "awaiting_checks" && awaitingChecks === undefined) {
 		throw new LaneJobError("awaiting_checks job is missing its awaitingChecks block");
 	}
@@ -406,6 +413,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		...(reclaimedAt === undefined ? {} : { reclaimedAt }),
 		escalations,
 		...(integrationRef === undefined ? {} : { integrationRef }),
+		...(integrationUrl === undefined ? {} : { integrationUrl }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
 	});
 }

@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -228,6 +228,7 @@ function persistJob(
 		branch: paths.branch,
 		worktreePath: paths.worktreePath,
 		repository: paths.upstream,
+		integrationUrl: paths.upstream,
 		repositoryPath: paths.repositoryPath,
 		baselineSha: options.baselineSha ?? paths.baselineSha,
 		now: () => new Date(updatedAt),
@@ -293,6 +294,31 @@ test("a done lane past its grace period is removed and marked reclaimed", async 
 		await f.close();
 	}
 });
+
+for (const state of ["done", "attempt_ended"] as const) {
+	test(`an ignored-only stale ${state} lane is retained without deleting local files`, async () => {
+		const f = await fixture();
+		try {
+			const name = `ignored-${state}`;
+			const paths = await managedWorktree(f, name);
+			await writeFile(join(paths.repositoryPath, "info", "exclude"), "local-cache/\n");
+			await mkdir(join(paths.worktreePath, "local-cache"));
+			const ignoredPath = join(paths.worktreePath, "local-cache", "result.txt");
+			await writeFile(ignoredPath, "local results must survive\n");
+			expect(git(["status", "--porcelain", "--untracked-files=all"], paths.worktreePath)).toBe("");
+			expect(git(["ls-files", "--others", "--ignored", "--exclude-standard"], paths.worktreePath)).toBe(
+				"local-cache/result.txt\n",
+			);
+			persistJob(f.database, name, paths, state, NOW - 8 * DAY);
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(await readFile(ignoredPath, "utf8")).toBe("local results must survive\n");
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+			expect(git(["worktree", "list", "--porcelain"], paths.repositoryPath)).toContain(paths.worktreePath);
+		} finally {
+			await f.close();
+		}
+	});
+}
 
 test("a done lane inside its grace period is kept", async () => {
 	const f = await fixture();
@@ -524,6 +550,31 @@ test("regression: stale git worktree registration after external deletion is pru
 	}
 });
 
+test("a missing attempt_ended worktree retains its registration and staged index for recovery", async () => {
+	const f = await fixture();
+	try {
+		const name = "missing-ended-staged";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "staged.txt"), "staged results must survive\n");
+		git(["add", "staged.txt"], paths.worktreePath);
+		const gitDirectory = git(["rev-parse", "--absolute-git-dir"], paths.worktreePath).trim();
+		const indexPath = join(gitDirectory, "index");
+		const indexBefore = await readFile(indexPath);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		await rm(paths.worktreePath, { recursive: true });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(git(["worktree", "list", "--porcelain"], paths.repositoryPath)).toContain(paths.worktreePath);
+		expect(await readFile(indexPath)).toEqual(indexBefore);
+		expect(git([`--git-dir=${gitDirectory}`, "show", ":staged.txt"], paths.repositoryPath)).toBe(
+			"staged results must survive\n",
+		);
+	} finally {
+		await f.close();
+	}
+});
+
 test("regression: reclaim requires remote reachability to verify pushed HEAD (issue #833, finding #2)", async () => {
 	const f = await fixture();
 	try {
@@ -532,16 +583,28 @@ test("regression: reclaim requires remote reachability to verify pushed HEAD (is
 		await addCommit(paths.worktreePath, "test commit");
 		await pushHead(paths);
 		persistJob(f.database, "remote-unreachable", paths, "attempt_ended", NOW - DAY * 7);
-		// Point remote URL to a non-existent location to simulate unreachable remote
-		Bun.spawnSync(["git", "remote", "set-url", "origin", "https://invalid.example.test/repo.git"], {
-			cwd: paths.repositoryPath,
-			stdout: "pipe",
-		});
+		await rm(paths.upstream, { recursive: true });
 		// Reclaim should fail when remote is unreachable, fail closed (with 10s timeout)
 		const reclaimed = await f.governor.reclaimTerminalWorktrees(NOW);
 		expect(reclaimed).toBe(0);
 		expect(existsSync(paths.worktreePath)).toBe(true);
 		expect(f.logs).toContain("lane_reclaim_skipped name=remote-unreachable reason=remote_unreachable");
+	} finally {
+		await f.close();
+	}
+});
+
+test("reclamation uses recorded upstream despite worker changes to origin and transport config", async () => {
+	const f = await fixture();
+	try {
+		const paths = await managedWorktree(f, "trusted-origin");
+		persistJob(f.database, "trusted-origin", paths, "attempt_ended", NOW - DAY * 8);
+		git(["remote", "set-url", "origin", "/nonexistent"], paths.worktreePath);
+		git(["config", "protocol.file.allow", "never"], paths.worktreePath);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(
+			gitAllow(["rev-parse", "--verify", "refs/remotes/origin-fresh/HEAD"], paths.repositoryPath).exitCode,
+		).not.toBe(0);
 	} finally {
 		await f.close();
 	}
@@ -610,6 +673,45 @@ test("two-commit lane rebase-merged onto a moved base is reclaimed (issue #834)"
 		persistJob(f.database, "rebase-merged", paths, "attempt_ended", NOW - DAY * 7);
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("independent edits at opposite ends of the same file are reclaimed after a clean cherry-pick", async () => {
+	const f = await fixture();
+	try {
+		const name = "same-file-independent";
+		const paths = await managedWorktree(f, name);
+		const seed = join(f.directory, `seed-${name}`);
+		const lines = Array.from({ length: 80 }, (_, index) => `line ${index + 1}\n`);
+		await writeFile(join(seed, "shared.txt"), lines.join(""));
+		git(["add", "shared.txt"], seed);
+		git(["commit", "-m", "shared baseline"], seed);
+		git(["push", "origin", "main"], seed);
+		git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], paths.repositoryPath);
+		git(["reset", "--hard", "origin/main"], paths.worktreePath);
+		const baselineSha = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		const laneLines = [...lines];
+		laneLines[0] = "lane edit at the beginning\n";
+		await writeFile(join(paths.worktreePath, "shared.txt"), laneLines.join(""));
+		git(["add", "shared.txt"], paths.worktreePath);
+		git(["commit", "-m", "lane beginning edit"], paths.worktreePath);
+		await pushHead(paths);
+		const baseLines = [...lines];
+		baseLines[79] = "base edit at the end\n";
+		await writeFile(join(seed, "shared.txt"), baseLines.join(""));
+		git(["add", "shared.txt"], seed);
+		git(["commit", "-m", "base ending edit"], seed);
+		git(["push", "origin", "main"], seed);
+		await rebaseMergeLaneToBase(paths);
+		const mergedLines = [...laneLines];
+		mergedLines[79] = baseLines[79]!;
+		expect(git(["show", "refs/remotes/origin/main:shared.txt"], paths.repositoryPath)).toBe(mergedLines.join(""));
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY, { baselineSha });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
 	} finally {
 		await f.close();
 	}
