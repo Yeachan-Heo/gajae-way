@@ -610,6 +610,30 @@ test("reclamation uses recorded upstream despite worker changes to origin and tr
 	}
 });
 
+test("HTTPS proof fetch reads gateway global config but not worker transport settings", async () => {
+	const f = await fixture();
+	const previous = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		const name = "trusted-https";
+		const paths = await managedWorktree(f, name);
+		// An invalid port precludes network access. Only the gateway config
+		// maps this URL to the disposable upstream, standing in for auth.
+		const upstream = "https://example.invalid:bad/repo";
+		persistJob(f.database, name, { ...paths, upstream }, "attempt_ended", NOW - DAY * 8);
+		git(["config", "url./nonexistent.insteadOf", upstream], paths.worktreePath);
+		const config = join(f.directory, "gateway.gitconfig");
+		process.env.GIT_CONFIG_GLOBAL = config;
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=remote_unreachable`);
+		git(["config", "--file", config, `url.${paths.upstream}.insteadOf`, upstream], f.directory);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+	} finally {
+		if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = previous;
+		await f.close();
+	}
+});
+
 test("regression: reclaim detects when HEAD was not pushed to current remote state", async () => {
 	const f = await fixture();
 	try {

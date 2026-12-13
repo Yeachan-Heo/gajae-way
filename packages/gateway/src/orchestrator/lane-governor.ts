@@ -818,17 +818,28 @@ export class LaneGovernor {
 				GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
 				GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repositoryPath, "objects"),
 			};
-			const git = (args: string[], timeoutMs?: number) =>
+			const git = (args: string[], timeoutMs?: number, commandEnv: Record<string, string | undefined> = env) =>
 				runGit(["-c", "core.hooksPath=/dev/null", ...args], {
 					cwd,
-					env,
+					env: commandEnv,
 					...(timeoutMs === undefined ? {} : { timeoutMs }),
 				});
 			const init = await git(["init", "--bare", "--template="]);
 			if (init.exitCode !== 0) return { ok: false, reason: "proof_init_failed" };
+			// Only the HTTPS transport needs the gateway user's global credential
+			// helpers. Keep the scratch cwd and never inherit Git repo/config overrides.
+			const fetchEnv = /^https:\/\//i.test(origin)
+				? {
+						...env,
+						HOME: process.env.HOME,
+						XDG_CONFIG_HOME: process.env.XDG_CONFIG_HOME,
+						GIT_CONFIG_GLOBAL: process.env.GIT_CONFIG_GLOBAL,
+					}
+				: env;
 			const fetch = await git(
 				["fetch", "--no-tags", "--no-recurse-submodules", "--", origin, `+${fetchRef}:refs/remotes/origin-fresh/HEAD`],
 				RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
+				fetchEnv,
 			);
 			if (fetch.exitCode !== 0) return { ok: false, reason: "remote_unreachable" };
 			const base = await git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin-fresh/HEAD^{commit}"]);
