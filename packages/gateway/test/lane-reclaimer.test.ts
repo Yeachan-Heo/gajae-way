@@ -678,6 +678,35 @@ test("two-commit lane rebase-merged onto a moved base is reclaimed (issue #834)"
 	}
 });
 
+test("an identical edit in a different repeated block does not prove publication", async () => {
+	const f = await fixture();
+	try {
+		const name = "repeated-blocks";
+		const paths = await managedWorktree(f, name);
+		const seed = join(f.directory, `seed-${name}`);
+		const block = (value: number) => `x += 1\nx += 2\nx += 3\nx += ${value}\nx += 5\nx += 6\nx += 7\n`;
+		const commit = async (cwd: string, first: number, second: number) => {
+			await writeFile(join(cwd, "shared.txt"), `first\n${block(first)}second\n${block(second)}`);
+			git(["add", "shared.txt"], cwd);
+			git(["commit", "-m", `values ${first} ${second}`], cwd);
+		};
+		await commit(seed, 4, 4);
+		git(["push", "origin", "main"], seed);
+		git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], paths.repositoryPath);
+		git(["reset", "--hard", "origin/main"], paths.worktreePath);
+		const baselineSha = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		await commit(paths.worktreePath, 40, 4);
+		await commit(seed, 4, 40);
+		git(["push", "origin", "main"], seed);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY, { baselineSha });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
+
 test("independent edits at opposite ends of the same file are reclaimed after a clean cherry-pick", async () => {
 	const f = await fixture();
 	try {

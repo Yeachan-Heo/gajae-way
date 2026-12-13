@@ -854,14 +854,36 @@ export class LaneGovernor {
 			const baseLog = await git([...log, "--no-merges", `${mergeBaseSha}..${baseSha}`]);
 			const laneLog = await git([...log, `${baseSha}..${headSha}`]);
 			if (baseLog.exitCode !== 0 || laneLog.exitCode !== 0) return { ok: false, reason: "git_log_failed" };
-			const known = new Set(commitChanges(baseLog.stdout).filter(Boolean));
+			const known = new Map<string, string[]>();
+			for (const change of commitChanges(baseLog.stdout)) {
+				const key = changeKey(change);
+				if (!key) continue;
+				const candidates = known.get(key) ?? [];
+				candidates.push(change);
+				known.set(key, candidates);
+			}
+			const published = async (change: string) => {
+				const candidates = known.get(changeKey(change)) ?? [];
+				if (candidates.includes(change)) return true;
+				for (const candidate of candidates) {
+					if (await matchesReplayedBlobs(change, candidate, git)) return true;
+				}
+				return false;
+			};
+			const laneDiff = await git(["diff", ...patch, mergeBaseSha, headSha]);
+			if (laneDiff.exitCode !== 0) return { ok: false, reason: "lane_diff_failed" };
+			if (await published(laneDiff.stdout)) return { ok: true };
 			// Keep merge commits as empty entries: only a whole-lane comparison
 			// can account for changes introduced during conflict resolution.
 			const laneCommits = commitChanges(laneLog.stdout);
-			if (laneCommits.length > 0 && laneCommits.every((change) => known.has(change))) return { ok: true };
-			const laneDiff = await git(["diff", ...patch, mergeBaseSha, headSha]);
-			if (laneDiff.exitCode !== 0) return { ok: false, reason: "lane_diff_failed" };
-			if (known.has(changeKey(laneDiff.stdout))) return { ok: true };
+			let allPublished = laneCommits.length > 0;
+			for (const change of laneCommits) {
+				if (!(await published(change))) {
+					allPublished = false;
+					break;
+				}
+			}
+			if (allPublished) return { ok: true };
 			this.#log(`lane_reclaim_merged_check name=${name} lane_commits=${laneCommits.length}`, "info");
 			return { ok: false, reason: "work_not_merged_into_base" };
 		} finally {
@@ -1464,16 +1486,50 @@ function commitChanges(stdout: string): string[] {
 	return stdout
 		.split("\0")
 		.slice(1)
-		.map((change) => changeKey(change.replace(/^\n+/, "")));
+		.map((change) => change.replace(/^\n+/, ""));
 }
 
-// A clean rebase can shift hunks and change both blobs. Retain the exact
-// context, whitespace, paths and modes. Binary patches keep their full IDs.
+// Candidate index only: a clean rebase can shift hunks and change both blobs.
 function changeKey(patch: string): string {
 	if (patch.includes("\uFFFD")) return "";
 	return patch
 		.replace(/^index [a-f0-9]{40}\.\.[a-f0-9]{40}(?=(?: \d+)?\n--- )/gm, "index")
 		.replace(/^@@ -\d+(,\d+)? \+\d+(,\d+)? @@.*$/gm, "@@ -$1 +$2 @@");
+}
+
+// Matching context may refer to another copy of a repeated block. Replay the
+// lane edit on the candidate's preimage and require its exact result. Git
+// writes the temporary blobs inside the disposable proof repository.
+async function matchesReplayedBlobs(
+	lane: string,
+	base: string,
+	git: (args: string[]) => ReturnType<typeof runGit>,
+): Promise<boolean> {
+	const ids = /^index ([a-f0-9]{40})\.\.([a-f0-9]{40})(?=(?: \d+)?\n--- )/gm;
+	const targets = [...base.matchAll(ids)];
+	const edits = [...lane.matchAll(ids)];
+	if (!edits.length || edits.length !== targets.length) return false;
+	for (const [i, edit] of edits.entries()) {
+		const target = targets[i];
+		if (!target) return false;
+		if (edit[1] === target[1]) {
+			if (edit[2] !== target[2]) return false;
+			continue;
+		}
+		const files: string[] = [];
+		for (const oid of [target[1], edit[1], edit[2]]) {
+			if (!oid) return false;
+			const unpack = await git(["unpack-file", oid]);
+			if (unpack.exitCode !== 0) return false;
+			files.push(unpack.stdout.trim());
+		}
+		const merge = await git(["merge-file", "--", ...files]);
+		if (merge.exitCode !== 0) return false;
+		if (!files[0]) return false;
+		const hash = await git(["hash-object", "--no-filters", "--", files[0]]);
+		if (hash.exitCode !== 0 || hash.stdout.trim() !== target[2]) return false;
+	}
+	return true;
 }
 
 function positiveInteger(value: number | undefined, fallback: number, name: string): number {
