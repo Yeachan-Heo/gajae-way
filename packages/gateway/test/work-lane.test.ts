@@ -5825,7 +5825,7 @@ async function laneRepo(directory: string, branch: string, push: boolean) {
 }
 
 /** Creates a repository with no origin remote. */
-async function laneRepoNoOrigin(directory: string, branch: string) {
+async function laneRepoNoOrigin(directory: string, branch: string, publishByUrl = false) {
 	const env = {
 		...process.env,
 		GIT_AUTHOR_NAME: "t",
@@ -5840,6 +5840,13 @@ async function laneRepoNoOrigin(directory: string, branch: string) {
 	};
 	git(directory, "init", "-q", "-b", branch);
 	git(directory, "commit", "-q", "--allow-empty", "-m", "lane head");
+	if (publishByUrl) {
+		const remote = `${directory}-published.git`;
+		cleanups.push(() => rm(remote, { recursive: true, force: true }));
+		git(directory, "init", "-q", "--bare", remote);
+		git(directory, "push", "-q", `file://${remote}`, branch);
+		expect(git(directory, "remote")).toBe("");
+	}
 	return git(directory, "rev-parse", "HEAD");
 }
 
@@ -6737,9 +6744,10 @@ test("#481 a detached checkout is not parked when no PR lookup can be attempted"
 	expect(checks.calls).toEqual([]);
 });
 
-test("#794 completed lane with no origin does not enter awaiting_checks", async () => {
+test("#794 no remotes means no retries for a remote-dependent client", async () => {
 	const checks = scriptedChecks(undefined);
-	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	const client = { ...checks.client, requiresGitRemote: true };
+	const f = await fixture({ checkStatusClient: client, ownerTarget: () => origin });
 	const head = await laneRepoNoOrigin(f.directory, "fix/no-origin");
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "done");
@@ -6748,14 +6756,28 @@ test("#794 completed lane with no origin does not enter awaiting_checks", async 
 	expect(f.job().awaitingChecks).toBeUndefined();
 	const notice = checksNotice(f, "[lane a] attempt_ended");
 	expect(notice).toBeDefined();
-	expect(notice).toContain("pushed=false");
-	// With no origin, pushed=false prevents awaiting_checks entry
+	expect(notice).toContain("pushed=unknown");
 	expect(checks.calls).toEqual([{ headSha: head, cwd: f.directory }]);
+});
+
+test("#794 a URL-only push recovers from a failed lookup with independent repository context", async () => {
+	const checks = scriptedChecks(undefined);
+	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	const head = await laneRepoNoOrigin(f.directory, "fix/url-only", true);
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "done");
+	await until(() => f.job().state === "awaiting_checks");
+	expect(f.job().awaitingChecks).toMatchObject({ prNumber: null, headSha: head });
+	expect(checks.calls).toEqual([{ headSha: head, cwd: f.directory }]);
+	checks.set({ prNumber: 795, headSha: head, status: "green", failingChecks: [], prState: "open" });
+	await pollUntil(f, () => f.job().state === "done");
+	expect(checksNotice(f, "[lane a] checks passed")).toContain(`head=${head.slice(0, 12)} pr=795 checks=green`);
 });
 
 test("#794 an alternate publishing remote keeps checks tracking after a lookup failure", async () => {
 	const checks = scriptedChecks(undefined);
-	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	const client = { ...checks.client, requiresGitRemote: true };
+	const f = await fixture({ checkStatusClient: client, ownerTarget: () => origin });
 	const head = await laneRepo(f.directory, "fix/alternate-remote", true);
 	const rename = Bun.spawnSync(["git", "-C", f.directory, "remote", "rename", "origin", "upstream"], {
 		stdout: "pipe",

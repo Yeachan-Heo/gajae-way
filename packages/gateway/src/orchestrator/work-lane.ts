@@ -187,6 +187,8 @@ export interface CheckStatusSnapshot {
 }
 
 export interface CheckStatusClient {
+	/** Only clients that rely on a named Git remote can rule out retries without one. */
+	readonly requiresGitRemote?: boolean;
 	/**
 	 * Snapshot the PR for `headSha`, preferring `prNumber` when supplied and
 	 * `branchName` when several exact-head PRs are available. Returns null only
@@ -2102,6 +2104,7 @@ export class WorkLaneManager {
 					facts.branch &&
 					facts.branch !== "HEAD" &&
 					facts.pushed !== false &&
+					!facts.noCheckRepository &&
 					checks === undefined &&
 					this.#options.checkStatusClient
 				) {
@@ -3634,6 +3637,7 @@ async function collectRepoFacts(
 			branch?: string;
 			/** true/false when known; null when remote probes were unavailable. */
 			pushed?: boolean | null;
+			noCheckRepository?: boolean;
 			/** Known branch head shared by every configured push URL. */
 			remoteHeadSha?: string;
 			/** null: no PR has this exact head; absent: not pushed, no client, or the lookup failed. */
@@ -3666,17 +3670,16 @@ async function collectRepoFacts(
 				.map((url) => url.trim())
 				.filter(Boolean);
 			if (pushUrlsResult.exitCode !== 0) {
-				if (pushUrlsResult.exitCode === 2) {
-					// A --cwd checkout can publish through a remote other than origin.
-					// With any such remote (or a failed listing), publication is unknown.
+				// A direct URL push leaves no named remote. Only rule out lookup
+				// retries, not publication, when the client needs a remote.
+				result.pushed = null;
+				if (pushUrlsResult.exitCode === 2 && checkClient?.requiresGitRemote) {
 					try {
 						const remotes = await runGit(["-C", worktreePath, "remote"], { timeoutMs: timeouts.local });
-						result.pushed = remotes.exitCode === 0 && remotes.stdout.trim() === "" ? false : null;
+						result.noCheckRepository = remotes.exitCode === 0 && remotes.stdout.trim() === "";
 					} catch {
-						result.pushed = null;
+						// A failed listing cannot rule out another remote.
 					}
-				} else {
-					result.pushed = null;
 				}
 			} else if (pushUrls.length === 0) {
 				result.pushed = false;
