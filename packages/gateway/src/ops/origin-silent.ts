@@ -197,13 +197,24 @@ export class OriginSilentAlerter {
 				transitions.push({ kind, originKey, deliveryId, payload });
 			};
 			const itemNotices = new Set<string>();
-			for (const row of database.inbox.reconciliationCandidates(new Date(nowMs - this.#thresholdMs).toISOString())) {
+			// Rotate past even a full batch of deferred turns, including across restarts.
+			const cursorKey = "inbox_reconciliation_cursor";
+			const candidates = database.inbox.reconciliationCandidates(
+				new Date(nowMs - this.#thresholdMs).toISOString(),
+				core.metaGet(cursorKey) ?? "[]",
+			);
+			const last = candidates.at(-1);
+			if (last) core.metaSet(cursorKey, JSON.stringify([last.received_at, last.message_id]));
+			for (const row of candidates) {
 				if (row.turn_epoch === null || row.turn_op_ref === null) continue;
 				// The actor may be awaiting a control or terminal callback. Leave no
 				// receipt: a later sweep must still be able to recover an abandoned turn.
 				if (this.#ownsTurn?.(row.origin_key, row.turn_op_ref)) continue;
 				const muted = inMutedThread(database, row);
 				const key = inboxReconciliationKey(row.message_id, row.turn_epoch);
+				// The first receipt fences replay for the entire epoch, not settlement
+				// of a later operation. Keep that evidence when recording later checks.
+				const fenced = core.metaGet(key) !== undefined;
 				const binding = database.bindings.getSessionRecord(row.origin_key);
 				const sendAttempted = database.inbox.sendAttempted(row.turn_op_ref);
 				const promptJournalPresent = database.inbox.promptJournalPresent(row.turn_op_ref);
@@ -240,6 +251,7 @@ export class OriginSilentAlerter {
 					outcome = "delivered";
 					reason = "exact_terminal_deliveries_confirmed";
 				} else if (
+					!fenced &&
 					sameOwner &&
 					!muted &&
 					row.turn_role === "trigger" &&
@@ -277,7 +289,10 @@ export class OriginSilentAlerter {
 						terminalDeliveryIds: ids,
 					},
 				};
-				core.metaSet(key, JSON.stringify(receipt));
+				core.metaSet(
+					fenced ? inboxReconciliationKey(row.message_id, row.turn_epoch, row.turn_op_ref) : key,
+					JSON.stringify(receipt),
+				);
 				if (outcome === "held" && !muted) {
 					const block = blockingTurn(database, row.origin_key);
 					queue(

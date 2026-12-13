@@ -210,6 +210,19 @@ describe("ops cycle paging CLI", () => {
 		expect(() => renderCycle(legacy)).toThrow("paging is unsupported by the running gateway");
 	});
 
+	test("rejects gateways without inbox reconciliation diagnostics in text and JSON modes", async () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		for (const args of [[], ["--json"]]) {
+			const output = await runOpsCycleCli(olderGatewayResult as OpsCycleResult, args);
+			expect(output.requests).toEqual([{ verb: "ops.cycle", params: {} }]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain(
+				"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+			);
+			expect(output.exitCode).toBe(1);
+		}
+	});
+
 	test("rejects malformed paging options before connecting", async () => {
 		for (const args of [
 			["--limit"],

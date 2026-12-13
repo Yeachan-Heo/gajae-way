@@ -11,8 +11,8 @@ export type InboundTurnRole = (typeof INBOUND_TURN_ROLES)[number];
 export const INBOX_RECONCILIATION_PREFIX = "inbox_reconciliation:";
 export type InboxReconciliationReceipt = OpsCycleResult["inboxReconciliations"][number];
 
-export function inboxReconciliationKey(messageId: string, epoch: number): string {
-	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify([messageId, epoch])}`;
+export function inboxReconciliationKey(messageId: string, epoch: number, opRef?: string): string {
+	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify(opRef === undefined ? [messageId, epoch] : [messageId, epoch, opRef])}`;
 }
 
 /** One durable platform or lane-report message and its turn lifecycle. */
@@ -434,15 +434,18 @@ export class InboxGroup {
 	}
 
 	/** Bounded, durable worklist. Age triggers inspection, never permission to replay. */
-	reconciliationCandidates(cutoff: string): InboundMessageRow[] {
+	reconciliationCandidates(cutoff: string, cursor: string): InboundMessageRow[] {
 		return this.#db
 			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
 			WHERE state = 'pending' AND turn_state IN ('bound', 'accepted')
 			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
 			AND ${REPLAYABLE_INBOUND}
-			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch))
-			ORDER BY received_at, message_id LIMIT 100`)
-			.all(cutoff, INBOX_RECONCILIATION_PREFIX) as InboundMessageRow[];
+			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch)
+				AND json_extract(value, '$.opRef') = turn_op_ref)
+			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch, turn_op_ref))
+			ORDER BY (received_at, message_id) <= (json_extract(?, '$[0]'), json_extract(?, '$[1]')),
+				received_at, message_id LIMIT 100`)
+			.all(cutoff, INBOX_RECONCILIATION_PREFIX, INBOX_RECONCILIATION_PREFIX, cursor, cursor) as InboundMessageRow[];
 	}
 
 	/**

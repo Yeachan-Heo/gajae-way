@@ -146,6 +146,90 @@ test("#935 proven unsent bound item requeues once across concurrent stores and r
 	expect(db.inbox.reconciliationReceipts()).toHaveLength(1);
 });
 
+for (const delivered of [true, false]) {
+	test(`#951 same-epoch retry can settle but cannot replay again (delivered=${delivered})`, async () => {
+		await seed("bound", false);
+		sweep();
+		db.transaction((tx) => {
+			db.inbox.bindTurn(tx, { messageId: "old", originKey: ORIGIN, epoch: 0, opRef: "retry", sessionId: "session" });
+			if (!delivered) return;
+			db.inbox.markSendAttempted(tx, "retry");
+			db.inbox.turnAccept(tx, "retry");
+			db.inbox.claimTerminal(tx, "retry", 0, "answer");
+			db.outbox.create(tx, { deliveryId: "answer", turnId: "retry", originKey: ORIGIN, payloadJson: "{}" });
+			db.outbox.confirm(tx, "answer");
+		});
+		if (delivered) sealTerminalPlan(db, "retry");
+		db.close();
+		db = await Store.open(join(home, "gateway.db"));
+		sweep();
+		expect(sweep()).toHaveLength(0);
+		expect(db.inbox.turnRow("retry")?.state).toBe(delivered ? "done" : "pending");
+		expect(db.core.metaGet(`fresh_turn_attempt:${ORIGIN}:0:old`)).toBe("1");
+		const receipts = db.inbox.reconciliationReceipts();
+		expect(receipts).toHaveLength(2);
+		expect(receipts.find((item) => item.opRef === "retry")?.outcome).toBe(delivered ? "delivered" : "held");
+		expect(receipts.find((item) => item.opRef === "op-old")?.outcome).toBe("requeued");
+	});
+}
+
+test("#951 batch rotates past 100 owned turns across restart", async () => {
+	await seed("bound", false);
+	db.transaction((tx) => {
+		for (let i = 0; i < 100; i++) {
+			const originKey = `discord/channel/${i}`;
+			const messageId = `live-${i}`;
+			db.inbox.enqueue(tx, {
+				messageId,
+				originKey,
+				originRefJson: "{}",
+				body: "busy",
+				receivedAt: "2026-10-01T00:00:00Z",
+			});
+			db.inbox.bindTurn(tx, { messageId, originKey, epoch: 0, opRef: messageId, sessionId: `session-${i}` });
+		}
+	});
+	const rotate = () =>
+		new OriginSilentAlerter(db, () => undefined, { ownsTurn: (_, op) => op.startsWith("live-") }).sweep(NOW);
+	rotate();
+	expect(receipt()).toBeUndefined();
+	db.close();
+	db = await Store.open(join(home, "gateway.db"));
+	rotate();
+	expect(receipt()).toMatchObject({ opRef: "op-old", outcome: "requeued" });
+});
+
+test("#951 queued startup recovery settles legacy claims without a stale item notice", async () => {
+	await seed("accepted", true, true);
+	db.transaction((tx) => {
+		db.inbox.claimTerminal(tx, "op-old", 0, "answer");
+		db.outbox.create(tx, { deliveryId: "answer", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
+		db.outbox.confirm(tx, "answer");
+	});
+	const port = attachTestBrokerOwnership(db, new ScriptedSessionPort(), join(home, "agent"));
+	port.setSessionState("session", { repo: join(home, "workspace"), live: true });
+	port.seedOperation("op-old", "session", "terminal_ok", "answer");
+	const manager = new PersonaSessionManager({
+		database: db,
+		port,
+		instanceId: "startup",
+		repo: join(home, "workspace"),
+		onTurnStart: () => ({ text: "private task" }),
+	});
+	try {
+		const recovering = manager.recover();
+		const transitions = new OriginSilentAlerter(db, () => OWNER, {
+			ownsTurn: (origin, op) => manager.ownsTurn(origin, op),
+		}).sweep(NOW);
+		await recovering;
+		expect(transitions.some((entry) => entry.payload?.text.startsWith("[inbox unresolved]"))).toBe(false);
+		expect(receipt()).toBeUndefined();
+		expect(db.inbox.turnRow("op-old")?.state).toBe("done");
+	} finally {
+		await manager.stop();
+	}
+});
+
 for (const control of ["setModel", "setServiceTier"] as const) {
 	for (const outcome of ["success", "failure"] as const) {
 		test(`#951 sweep defers live ${control} await on ${outcome} without stranding the actor`, async () => {
