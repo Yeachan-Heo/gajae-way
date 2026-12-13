@@ -11,7 +11,9 @@ The command acquires the `update` lease and returns after a detached supervisor 
 
 Before changing services, the detached supervisor asks a live gateway to hold new persona dispatches and waits up to two minutes for accepted turns to finish and their terminal replies to be confirmed by the adapter. Messages arriving during the drain stay queued. If a blocking turn remains at the deadline, the restart fails closed, the dispatch hold is cancelled, and no service is restarted.
 
-Only detached escalated holds can be exempt. Normally the held operation must not be active and its session host must be proven exited (a successful, non-ambiguous broker inspect names a host pid that `ps` reports gone; a zombie with no live threads counts as gone, while `Zl` is unreadable). After the configured retired-hold age bound, unreadable status can qualify without host exit proof. Neither age nor an inconclusive probe overrides matching `accepted` or `in_flight` evidence. A mismatched operation or a probe still pending at the deadline blocks. Exemptions are rechecked on every drain poll; recovery readopts the durable hold and pending trigger after restart so a late answer can still land.
+Only detached escalated holds can be exempt. Normally the held operation must not be active and its session host must be proven exited (a successful, non-ambiguous broker inspect names a host pid that `ps` reports gone; a zombie with no live threads counts as gone, while `Zl` is unreadable). After the configured retired-hold age bound, unknown or terminal status can qualify without host exit proof.
+
+A matching `accepted` or `in_flight` report keeps the hold blocking until a matching terminal report arrives, even if the hold crosses the age bound and status becomes unreadable. A mismatched operation or a probe still pending at the deadline blocks. Exemptions are rechecked on every drain poll; recovery readopts the durable hold and pending trigger after restart so a late answer can still land.
 
 Use `gajaeway ops holds` or `gajaeway ops holds --json` to inspect escalated holds by origin and operation reference. For ordinary active turns, see the receipt's blocker details.
 
