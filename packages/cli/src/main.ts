@@ -574,7 +574,12 @@ async function readCycle(client: GajaewayClient, params: OpsCycleParams, waitMs:
 	});
 	try {
 		while (cycleExitCode(result)) {
-			await Bun.sleep(Math.min(500, Math.max(0, deadline - performance.now())));
+			// A fractional final sleep can round down and spin requests until expiry.
+			if (deadline - performance.now() <= 500) {
+				await expired;
+				break;
+			}
+			await Bun.sleep(500);
 			if (performance.now() >= deadline) break;
 			const next = await Promise.race([snapshot(), expired]);
 			if (!next || performance.now() >= deadline) break;
