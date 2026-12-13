@@ -923,7 +923,9 @@ export class MonitorPropagator {
 			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
 		if (state === "terminal_ok" && projected !== "completed") {
-			if (requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
+			// An incomplete turn may have performed side effects before the size roll.
+			// Dropping its identity would allow a fresh prompt on the replacement session.
+			if (turn.sizeRolled || requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
 			// Retire a definitively incomplete turn in the event settlement transaction.
 			return { kind: "terminal", raw };
 		}
@@ -1056,7 +1058,7 @@ export class MonitorPropagator {
 			}
 			if (state !== "terminal_ok" || isUnaccountedTerminal(report.status)) continue;
 			if (!completedAuthoringTurn(report.status)) {
-				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
 			const output = await this.#readAuthoringResult(turn, members, report);
