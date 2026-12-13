@@ -9,6 +9,7 @@ import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type { SessionPort } from "../src/orchestrator/session-port";
 import { Store } from "../src/store";
+import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS } from "../src/store/groups/monitors";
 
 async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize", overlap: "queue" | "skip" = "queue") {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-review-"));
@@ -121,29 +122,40 @@ test("a stale escalation read cannot overwrite a concurrent winner or enqueue a 
 	}
 });
 
-test("reconcile retries a failed contract escalation without another fire", async () => {
-	const f = await reviewFixture();
-	const enqueue = spyOn(f.database.outbox, "enqueue");
-	try {
-		for (let i = 0; i < 2; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
-		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
-		enqueue.mockImplementationOnce(() => {
-			throw new Error("outbox unavailable");
-		});
-		const id = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
-		expect(f.database.monitors.eventGet(id)?.stage).toBe("contract_unmet");
-		expect(f.alerts()).toHaveLength(0);
-		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([id]);
-		await f.pipeline.reconcile();
-		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
-		expect(f.alerts()).toHaveLength(1);
-		await f.pipeline.reconcile();
-		expect(f.database.outbox.list({})).toHaveLength(1);
-	} finally {
-		enqueue.mockRestore();
-		await f.close();
-	}
-});
+for (const failure of ["contract", "retry exhaustion"] as const) {
+	test(`reconcile retries a failed ${failure} escalation without another fire`, async () => {
+		const f = await reviewFixture();
+		const enqueue = spyOn(f.database.outbox, "enqueue");
+		try {
+			for (let i = 0; i < 2; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+			enqueue.mockImplementationOnce(() => {
+				throw new Error("outbox unavailable");
+			});
+			f.control.failBind = failure === "retry exhaustion";
+			const id = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+			if (failure === "retry exhaustion") {
+				expect(f.database.monitors.eventGet(id)?.stage).toBe("failed");
+				f.database.transaction((tx) => {
+					while (f.database.monitors.eventDispatchAttempts(id) < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS)
+						f.database.monitors.eventIncrementAttempts(tx, id);
+				});
+				await f.pipeline.reconcile();
+				expect(f.database.monitors.eventGet(id)?.stage).toBe("failed_no_retry");
+			} else expect(f.database.monitors.eventGet(id)?.stage).toBe("contract_unmet");
+			expect(f.alerts()).toHaveLength(0);
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([id]);
+			await f.pipeline.reconcile();
+			expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+			expect(f.alerts()).toHaveLength(1);
+			await f.pipeline.reconcile();
+			expect(f.database.outbox.list({})).toHaveLength(1);
+		} finally {
+			enqueue.mockRestore();
+			await f.close();
+		}
+	});
+}
 
 test("delayed delivery acknowledgment escalates the already-thresholded newer streak", async () => {
 	const f = await reviewFixture();

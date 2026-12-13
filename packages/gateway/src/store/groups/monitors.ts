@@ -682,6 +682,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return row?.lease_id === leaseId && Date.parse(row.expires_at) > now;
 	}
 
+	eventExhaustRetries(tx: WriteTx, eventId: string): void {
+		this.eventUpdate(tx, eventId, "failed_no_retry");
+		// Terminal events leave eventsOpen(), so commit the escalation check with the transition.
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+	}
+
 	eventUpdate(tx: WriteTx, eventId: string, stage: MonitorEventStage, batchId: string | null = null): void {
 		if (!MONITOR_EVENT_STAGES.includes(stage)) throw new Error(`unknown monitor event stage: ${stage}`);
 		this.#core.assertNotQuarantined("monitor", eventId);

@@ -871,13 +871,13 @@ export class MonitorPropagator {
 								this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
 							)
 								return undefined;
-							this.#database.monitors.eventUpdate(tx, row.event_id, "failed_no_retry", null);
+							this.#database.monitors.eventExhaustRetries(tx, row.event_id);
 							this.#forgetAuthoringTurn(tx, [row.event_id], expectedRaw);
 							return current;
 						});
 						if (failedRow) {
 							this.#emitStage(failedRow, "failed_no_retry");
-							this.#trackTerminalFailure(failedRow);
+							this.deliveryExpired([failedRow.event_id]);
 						}
 						continue;
 					}
