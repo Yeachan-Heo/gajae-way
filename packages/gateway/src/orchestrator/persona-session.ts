@@ -774,13 +774,15 @@ export interface PersonaTurnLifecycle {
 	readonly systemPreamble?: string;
 	/** One-shot trusted context for this send only (the per-epoch session bootstrap). */
 	readonly sessionBootstrap?: string;
+	/** A changed AGENTS.md rides this send independently of the epoch bootstrap. */
+	readonly agentsMdSection?: string;
 	/**
 	 * Rebuilds the per-epoch session bootstrap for a send whose session just lost
 	 * history (a compaction, or a context reading lower than at the previous
 	 * send). The one-shot copy rode the epoch's first send and a summary need not
 	 * keep it, so the origin's channel record and rules index would be gone for
 	 * the rest of the epoch. Absent, failing or resolving to nothing, the send
-	 * carries the persona preamble alone.
+	 * retains its other trusted context.
 	 */
 	readonly rebuildSessionBootstrap?: () => Promise<string | undefined>;
 	/** The selection applied by `model.set` before this session's first send. */
@@ -3474,6 +3476,7 @@ class OriginActor {
 			epoch,
 			lifecycle,
 		);
+		const systemPreamble = [preamble.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n");
 		try {
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
@@ -3483,7 +3486,7 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
-				...(preamble.text ? { systemPreamble: preamble.text } : {}),
+				...(systemPreamble ? { systemPreamble } : {}),
 				...(lifecycle.sendModelFallback ? { model: lifecycle.sendModelFallback } : {}),
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
@@ -5372,25 +5375,30 @@ class OriginActor {
 		epoch: number,
 		lifecycle: PersonaTurnLifecycle,
 		context: PreparedContext,
-	): { readonly text?: string; readonly next?: PersonaPreambleState; readonly reason?: string } {
+	): { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string } {
 		const persona = lifecycle.systemPreamble;
 		if (!persona) return lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {};
 		const signature = createHash("sha256").update(persona).digest("hex");
 		const contextPercent = context.usage?.percent;
 		const previous = this.#personaPreamble.get(sessionId);
+		// A restart loses the local baseline, not the persisted bootstrap completion.
+		// A persona change can also coincide with evidence of history loss.
+		const contextLoss = context.compacted
+			? "compacted"
+			: previous && contextPercent !== undefined && contextPercent < previous.contextPercent
+				? "context_shrank"
+				: undefined;
 		const reason = !previous
 			? "first"
 			: previous.signature !== signature
 				? "changed"
-				: context.compacted
-					? "compacted"
+				: contextLoss
+					? contextLoss
 					: contextPercent === undefined
 						? "usage_unknown"
-						: contextPercent < previous.contextPercent
-							? "context_shrank"
-							: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
-								? "refresh"
-								: undefined;
+						: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
+							? "refresh"
+							: undefined;
 		if (reason === undefined && previous && contextPercent !== undefined)
 			return {
 				...(lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {}),
@@ -5402,29 +5410,23 @@ class OriginActor {
 		return {
 			text: lifecycle.sessionBootstrap ? `${persona}\n\n${lifecycle.sessionBootstrap}` : persona,
 			next: { signature, contextPercent: contextPercent ?? 0, sendsSince: 0 },
-			reason,
+			contextLoss,
 		};
 	}
 
-	/**
-	 * Puts the session bootstrap back next to a persona preamble that is resent
-	 * because the context lost history. Only those two reasons qualify: a first
-	 * send already carries the epoch's own bootstrap, and a changed persona or
-	 * the periodic refresh says nothing about what the context still holds.
-	 */
 	async #withRebuiltBootstrap(
-		preamble: { readonly text?: string; readonly next?: PersonaPreambleState; readonly reason?: string },
+		preamble: { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string },
 		sessionId: string,
 		epoch: number,
 		lifecycle: PersonaTurnLifecycle,
 	): Promise<{ readonly text?: string; readonly next?: PersonaPreambleState }> {
-		if (preamble.reason !== "compacted" && preamble.reason !== "context_shrank") return preamble;
+		if (!preamble.contextLoss) return preamble;
 		if (!preamble.text || lifecycle.sessionBootstrap || !lifecycle.rebuildSessionBootstrap) return preamble;
 		try {
 			const bootstrap = await lifecycle.rebuildSessionBootstrap();
 			if (!bootstrap) return preamble;
 			this.#manager.log(
-				`persona_bootstrap_resent origin=${this.originKey} epoch=${epoch} session=${sessionId} reason=${preamble.reason} bytes=${Buffer.byteLength(bootstrap, "utf8")}`,
+				`persona_bootstrap_resent origin=${this.originKey} epoch=${epoch} session=${sessionId} reason=${preamble.contextLoss} bytes=${Buffer.byteLength(bootstrap, "utf8")}`,
 			);
 			return { ...preamble, text: `${preamble.text}\n\n${bootstrap}` };
 		} catch (error) {

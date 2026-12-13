@@ -5730,6 +5730,7 @@ async function preambleHarness(
 	lifecycle: {
 		persona: () => string;
 		bootstrap?: () => string | undefined;
+		agentsMdSection?: () => string | undefined;
 		rebuild?: () => Promise<string | undefined>;
 	},
 	log?: (line: string) => void,
@@ -5747,10 +5748,12 @@ async function preambleHarness(
 		...timers,
 		onTurnStart: ({ trigger }) => {
 			const bootstrap = lifecycle.bootstrap?.();
+			const agentsMdSection = lifecycle.agentsMdSection?.();
 			return {
 				text: trigger.body,
 				systemPreamble: lifecycle.persona(),
 				...(bootstrap ? { sessionBootstrap: bootstrap } : {}),
+				...(agentsMdSection ? { agentsMdSection } : {}),
 				...(lifecycle.rebuild ? { rebuildSessionBootstrap: lifecycle.rebuild } : {}),
 			};
 		},
@@ -5945,6 +5948,60 @@ test("a send after a compaction or a context drop carries the session bootstrap 
 	expect(
 		logs.filter((line) => line.startsWith("persona_bootstrap_resent ")).map((line) => line.match(/reason=\w+/)?.[0]),
 	).toEqual(["reason=compacted", "reason=context_shrank"]);
+});
+
+test("the first turn after restart rebuilds the bootstrap when it immediately compacts", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	// A new actor has no preamble history or one-time bootstrap after restart.
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "bootstrap after restart";
+		},
+	});
+	port.percent = COMPACTION_PERCENT;
+
+	expect(await sendTurn(port, "first after restart")).toBe(`${PERSONA}\n\nbootstrap after restart`);
+	expect(port.compactedAfterSends).toEqual([0]);
+	expect(port.compactedOnRelay).toEqual([true]);
+	expect(rebuilt).toBe(1);
+
+	port.percent = 3;
+	expect(await sendTurn(port, "growing after restart")).toBeUndefined();
+	expect(port.compactedAfterSends).toEqual([0]);
+	expect(rebuilt).toBe(1);
+});
+
+test("a changed persona and AGENTS.md update do not mask a context drop or replace the rebuilt bootstrap", async () => {
+	const port = new ContextUsagePort();
+	let persona = PERSONA;
+	let agentsMdSection: string | undefined;
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => persona,
+		agentsMdSection: () => agentsMdSection,
+		rebuild: async () => {
+			rebuilt++;
+			return "bootstrap again";
+		},
+	});
+	port.percent = COMPACTION_PERCENT - 1;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	expect(rebuilt).toBe(0);
+
+	persona = `${PERSONA}\nnew rule`;
+	agentsMdSection = "## AGENTS.md\nupdated workspace instructions";
+	port.percent = COMPACTION_PERCENT - 5;
+	expect(await sendTurn(port, "changed and shrank")).toBe(`${persona}\n\nbootstrap again\n\n${agentsMdSection}`);
+	expect(rebuilt).toBe(1);
+	expect(port.compactedAfterSends).toEqual([]);
+
+	agentsMdSection = undefined;
+	port.percent = COMPACTION_PERCENT - 4;
+	expect(await sendTurn(port, "growing with updated persona")).toBeUndefined();
+	expect(rebuilt).toBe(1);
 });
 
 test("a bootstrap that cannot be rebuilt leaves the compacted send with the persona alone", async () => {
