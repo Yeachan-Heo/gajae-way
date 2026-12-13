@@ -768,6 +768,9 @@ function parseSqliteConfig(value: unknown): { readonly journalMode?: SqliteJourn
 
 export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const input = requireObject(value, "config");
+	if (Object.hasOwn(input, "interimSpeech")) {
+		throw new ConfigError("config_invalid", "interimSpeech was removed; delete it from the configuration");
+	}
 	if (input.schemaVersion !== CONFIG_SCHEMA_VERSION) {
 		throw new ConfigError("config_invalid", `schemaVersion must be ${CONFIG_SCHEMA_VERSION}`);
 	}

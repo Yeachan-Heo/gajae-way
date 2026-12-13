@@ -3163,7 +3163,12 @@ async function sendChat(
 							`${origin.platform} ${origin.kind} ${origin.conversationId}`,
 						sender: watchSender ?? "unknown sender",
 					}),
-					engagementJson: JSON.stringify({ mentioned: false, group: watcherOrigin.kind !== "dm", handoff: provenance }),
+					engagementJson: JSON.stringify({
+						mentioned: false,
+						group: watcherOrigin.kind !== "dm",
+						handoff: provenance,
+						internalWatchWake: true,
+					}),
 					receivedAt: matchedAt,
 				});
 				if (!wakeAccepted) throw new Error(`watch wake ${wakeId} already exists before watch ${watch.watch_id} fired`);
@@ -4331,6 +4336,7 @@ async function createInboundTurnLifecycle(
 						await deliverAssistantText(frame.assistantText, "interim");
 					} finally {
 						// Reactions, held posts and duplicate frames aren't replies.
+						// Explicit SILENT answers are consumed by the gate without admission.
 						if (deliveredParts.length === before) interimSpeech.restoreAdmission();
 					}
 				} else {

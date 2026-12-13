@@ -208,7 +208,9 @@ test("a timed-out launchd command retains the drain until explicit operator reco
 			...host.options,
 			id: "launchd-command-timeout",
 			runner: undefined,
-			commandTimeoutMs: 20,
+			// Allow a loaded macOS runner to start sh and write child.pid before
+			// timing out the fake launchctl's 30-second sleep.
+			commandTimeoutMs: 500,
 			prepareRestartDrain: async () => ({
 				superseded: new AbortController().signal,
 				assertActive: async () => {},

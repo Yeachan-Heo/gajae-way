@@ -3327,7 +3327,7 @@ function stalledExitProofKey(opRef: string): string {
 }
 
 /** Crash after positive exit, but before the failure receipt/completion transaction. */
-async function durableExitFixture(outcome: "terminated" | "already_gone" | "async") {
+async function durableExitFixture(outcome: "terminated" | "already_gone" | "async", answer?: string) {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const clock = { now: 10_000 };
 	const timers = new Map<object, { work: () => void; delay: number }>();
@@ -3357,6 +3357,11 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 	enqueue("durable-exit-original", "execute exactly once");
 	await manager!.notifyInbound(KEY);
 	const first = port.sends[0]!;
+	if (answer) {
+		port.appendAssistant(first.sessionId, answer, Date.now(), "stop");
+		port.emitAssistant(first.sessionId, answer, "held-answer", first.opRef);
+		await manager!.tick(KEY);
+	}
 	port.setActivity(first.sessionId, "tool", clock.now);
 	port.emitStall(first.sessionId);
 	await manager!.reconcile(KEY);
@@ -3390,6 +3395,7 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 	const proof = database!.core.metaGet(proofKey);
 	expect(proof, "confirmed exit must be durable before onFailure can throw").toBeDefined();
 	const failures: string[] = [];
+	const recovered: string[] = [];
 	const terminal: string[] = [];
 	const status = port.status.bind(port);
 	async function reopen(observation: "unknown" | "unavailable" | "terminal" = "unknown") {
@@ -3412,7 +3418,8 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 			...timing,
 			onTurnStart: ({ trigger }) => ({
 				text: trigger.body,
-				onFailure: ({ error }) => {
+				onFailure: ({ error, recoveredText, forceFailureNotice }) => {
+					if (recoveredText && !forceFailureNotice) recovered.push(recoveredText);
 					failures.push(error.message);
 				},
 				onTerminal: ({ text }) => {
@@ -3426,12 +3433,23 @@ async function durableExitFixture(outcome: "terminated" | "already_gone" | "asyn
 		first,
 		proofKey,
 		proof: proof!,
+		recovered,
 		failures,
 		terminal,
 		reopen,
 		terminationAttempts: () => terminationAttempts,
 	};
 }
+
+test("confirmed exit restores a stop-concluded answer once after Store reopen", async () => {
+	const f = await durableExitFixture("async", "The replicas are ready.");
+	await f.reopen("unknown");
+	await manager!.recover();
+	await manager!.tick(KEY);
+	await manager!.recover();
+	expect(f.recovered).toEqual(["The replicas are ready."]);
+	expect(f.port.sends).toHaveLength(1);
+});
 
 for (const outcome of ["terminated", "already_gone", "async"] as const)
 	for (const observation of ["unknown", "unavailable"] as const)

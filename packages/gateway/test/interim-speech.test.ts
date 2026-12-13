@@ -18,6 +18,34 @@ test("empty text is never delivered", () => {
 	expect(gate.admit("   ")).toEqual({ deliver: false, reason: "empty" });
 });
 
+test("an explicit silent answer consumes only one of multiple pending steers", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	gate.notifySteered();
+	expect(gate.admit("[SILENT]")).toEqual({ deliver: false, reason: "silent" });
+	expect(gate.admit("second response")).toEqual({ deliver: true });
+	expect(gate.admit("working")).toEqual({ deliver: false, reason: "narration" });
+});
+
+test("restoring a non-reply preserves all pending steer credits", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	gate.notifySteered();
+	expect(gate.admit("[REACT:eyes]")).toEqual({ deliver: true });
+	gate.restoreAdmission();
+	expect(gate.admit("first response")).toEqual({ deliver: true });
+	expect(gate.admit("second response")).toEqual({ deliver: true });
+	expect(gate.admit("working")).toEqual({ deliver: false, reason: "narration" });
+});
+
+test("blank text preserves a pending reply and quoted silence is ordinary speech", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	expect(gate.admit("   ")).toEqual({ deliver: false, reason: "empty" });
+	expect(gate.admit("`[SILENT]` is a control token.")).toEqual({ deliver: true });
+	expect(gate.admit("[SILENT]")).toEqual({ deliver: false, reason: "narration" });
+});
+
 test("without a steer, mid-work assistant text is suppressed as narration", () => {
 	const gate = new InterimSpeechGate();
 	expect(gate.admit("Now edit write.ts.")).toEqual({ deliver: false, reason: "narration" });

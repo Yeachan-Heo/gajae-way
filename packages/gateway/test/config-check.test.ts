@@ -172,6 +172,21 @@ test("a removed per-channel settle window is rejected with a migration hint", as
 	expect(result.code).toBe("config_invalid");
 });
 
+test("any present interimSpeech is rejected with a removal diagnostic", async () => {
+	const message = "interimSpeech was removed; delete it from the configuration";
+	for (const interimSpeech of [{ maxPerTurn: 0 }, { maxPerTurn: 1 }, {}, null, false, 0, "", [], undefined]) {
+		const body = { schemaVersion: CONFIG_SCHEMA_VERSION, interimSpeech };
+		expect(() => parseConfigFile(body)).toThrow(message);
+		if (interimSpeech === undefined) continue;
+		const result = await checkConfigFile(await configFile(JSON.stringify(body)));
+		expect(result.ok).toBe(false);
+		if (result.ok) continue;
+		expect(result.code).toBe("config_invalid");
+		expect(result.message).toBe(message);
+	}
+	expect(() => parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION })).not.toThrow();
+});
+
 test("runtime PATH settings are validated and classified as restart-required", () => {
 	const config = parseConfigFile({
 		schemaVersion: CONFIG_SCHEMA_VERSION,

@@ -525,6 +525,40 @@ function stalledExitOwner(store: Store, owner: StalledExitOwner) {
 	}
 }
 
+function stalledAnswerKey(opRef: string): string {
+	return `${stalledExitProofKey(opRef)}:answer`;
+}
+
+type ExitOwner = NonNullable<ReturnType<typeof stalledExitOwner>>;
+
+function matchesExitOwner(row: ExitOwner, current: ExitOwner): boolean {
+	return (
+		row.opRef === current.opRef &&
+		row.originKey === current.originKey &&
+		row.sessionId === current.sessionId &&
+		row.epoch === current.epoch &&
+		row.repo === current.repo &&
+		row.authority?.identity === current.authority.identity &&
+		row.authority?.canonicalAgentDir === current.authority.canonicalAgentDir
+	);
+}
+
+// Transcript evidence cannot authorize closure. Only read it after independently
+// confirming producer exit for the same operation and broker.
+function stalledAnswer(store: Store, owner: StalledExitOwner): string | undefined {
+	const current = stalledExitOwner(store, owner);
+	const raw = store.core.metaGet(stalledAnswerKey(owner.opRef));
+	if (!current || !raw) return undefined;
+	try {
+		const row = JSON.parse(raw);
+		if (row?.stopReason === "stop" && typeof row.text === "string" && row.text.trim() && matchesExitOwner(row, current))
+			return row.text;
+	} catch {
+		// Unreadable evidence keeps the failure notice.
+	}
+	return undefined;
+}
+
 function confirmedStalledExit(store: Store, owner: StalledExitOwner): boolean {
 	const current = stalledExitOwner(store, owner);
 	const raw = store.core.metaGet(stalledExitProofKey(owner.opRef));
@@ -535,13 +569,7 @@ function confirmedStalledExit(store: Store, owner: StalledExitOwner): boolean {
 			proof !== null &&
 			proof.version === 1 &&
 			(proof.outcome === "terminated" || proof.outcome === "already_gone") &&
-			proof.opRef === current.opRef &&
-			proof.originKey === current.originKey &&
-			proof.sessionId === current.sessionId &&
-			proof.epoch === current.epoch &&
-			proof.repo === current.repo &&
-			proof.authority?.identity === current.authority.identity &&
-			proof.authority?.canonicalAgentDir === current.authority.canonicalAgentDir
+			matchesExitOwner(proof, current)
 		);
 	} catch {
 		return false;
@@ -599,6 +627,7 @@ function completeInboundTurn(
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	if (changed === 1) store.core.metaDelete(stalledAnswerKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
 	// Clean up relay unavailability tracker when turn completes (#766)
 	if (changed === 1) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
@@ -632,6 +661,7 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
 	return attempt;
 }
 
@@ -1685,9 +1715,11 @@ type BoundTurn = PersonaTurnIdentity & {
 	/**
 	 * Exact texts of human messages steered into this turn (#914). Only a user
 	 * row echoing one of them arms mid-work delivery; tool results, the turn's
-	 * own prompt and lane reports never do.
+	 * own prompt, watch wakes and lane reports never do. Keyed by clientRef to
+	 * preserve identical occurrences without rearming a consumed transport replay.
+	 * Undefined values retain the identity of already-consumed occurrences.
 	 */
-	humanSteerTexts: Set<string>;
+	humanSteerTexts: Map<string, string | undefined>;
 	retired: boolean;
 	detached: boolean;
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
@@ -1729,12 +1761,6 @@ type BoundTurn = PersonaTurnIdentity & {
 	stallHostTerminated?: boolean;
 	/** SIGTERM was accepted, but the host process has not yet been confirmed exited. */
 	stallHostTerminating?: boolean;
-	/**
-	 * The transcript showed, before the stall cutoff stopped the host, that the
-	 * reply the owned relay delivered ended with stopReason "stop" (#768). A
-	 * stopped host answers no transcript read, so closure cannot probe it later.
-	 */
-	stallReplyConcluded?: boolean;
 	/** Original authority captured before signalling; never refreshed into a new broker's proof. */
 	stallExitOwner?: NonNullable<ReturnType<typeof stalledExitOwner>>;
 	/** A stalled retired hold already attempted its one allowed host termination. */
@@ -2831,7 +2857,7 @@ class OriginActor {
 			turn,
 			...(tail ? { tail } : {}),
 			lifecycle,
-			humanSteerTexts: new Set(),
+			humanSteerTexts: new Map(),
 			retired,
 			detached,
 			tailTerminalObserved: false,
@@ -3316,7 +3342,7 @@ class OriginActor {
 			turn,
 			tail,
 			lifecycle,
-			humanSteerTexts: new Set(),
+			humanSteerTexts: new Map(),
 			retired: false,
 			detached: false,
 			tailTerminalObserved: false,
@@ -3976,8 +4002,12 @@ class OriginActor {
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
 			let failure: unknown;
 			// Registered before transport: the echo may arrive before the acceptance receipt.
-			const humanSteerText = row.source === "lane_report" ? undefined : steer.text.trim();
-			if (humanSteerText) current.humanSteerTexts.add(humanSteerText);
+			const internalWatchWake = row.engagement_json
+				? (JSON.parse(row.engagement_json) as { internalWatchWake?: boolean }).internalWatchWake === true
+				: false;
+			const humanSteerText = row.source === "lane_report" || internalWatchWake ? undefined : steer.text.trim();
+			if (humanSteerText && !current.humanSteerTexts.has(clientRef))
+				current.humanSteerTexts.set(clientRef, humanSteerText);
 			// The transport can fail AFTER the request landed (CLI killed mid-print,
 			// socket reset). The clientRef is durable on the gjc side, so replaying
 			// it returns the recorded outcome instead of delivering twice. Only an
@@ -4013,7 +4043,7 @@ class OriginActor {
 				return false;
 			}
 			if (outcome === "refused") {
-				if (humanSteerText) current.humanSteerTexts.delete(humanSteerText);
+				if (humanSteerText) current.humanSteerTexts.delete(clientRef);
 				// Keep the row pending for the next turn in this session. Do not
 				// repeatedly offer a refused row on each running-turn tick.
 				this.#deferredSteerOpRef = current.turn.opRef;
@@ -4467,7 +4497,8 @@ class OriginActor {
 	 */
 	async #recoverFailedTurnAnswer(bound: BoundTurn): Promise<string | undefined> {
 		const port = this.#manager.port;
-		if (bound.lastAssistantHeld) return bound.lastAssistantText;
+		if (bound.lastAssistantHeld)
+			return (await this.#lastAssistantIsAnswering(bound)) ? bound.lastAssistantText : undefined;
 		if (bound.replyVisible || bound.lastAssistantText !== undefined) return undefined;
 		if (!port.fetchAssistantSince || bound.dispatchedAtMs === undefined) return undefined;
 		try {
@@ -4572,8 +4603,7 @@ class OriginActor {
 			return false;
 		}
 		// Read the stopReason proof while the host can still serve the transcript.
-		bound.stallReplyConcluded =
-			bound.lastAssistantText !== undefined && (await this.#lastAssistantIsAnswering(bound)) === true;
+		const concluded = bound.lastAssistantText !== undefined && (await this.#lastAssistantIsAnswering(bound)) === true;
 		if (!canTerminate()) {
 			this.#clearStallReconciliation(bound);
 			return false;
@@ -4596,6 +4626,13 @@ class OriginActor {
 			repo: this.#manager.repo,
 		});
 		if (!exitOwner) return false;
+		const answerKey = stalledAnswerKey(bound.turn.opRef);
+		if (concluded)
+			this.#manager.database.core.metaSet(
+				answerKey,
+				JSON.stringify({ ...exitOwner, stopReason: "stop", text: bound.lastAssistantText }),
+			);
+		else this.#manager.database.core.metaDelete(answerKey);
 		let result: TerminateHostOutcome;
 		try {
 			result = await port.terminateHost({
@@ -4789,7 +4826,15 @@ class OriginActor {
 		// human message this turn injected is one (consumed once).
 		if (frame.steerEcho) {
 			const echoed = messageText(frame.payload.content)?.trim();
-			const human = echoed !== undefined && bound.humanSteerTexts.delete(echoed);
+			let human = false;
+			if (echoed !== undefined) {
+				for (const [clientRef, text] of bound.humanSteerTexts) {
+					if (text !== echoed) continue;
+					bound.humanSteerTexts.set(clientRef, undefined);
+					human = true;
+					break;
+				}
+			}
 			if (!human) frame = { ...frame, steerEcho: false };
 		}
 		if ((bound.retired || retired) && !bound.answerWanted) {
@@ -5692,7 +5737,8 @@ class OriginActor {
 				// terminal slot (mid-work text no longer reached chat on its own, #914)
 				// and no notice follows. An unreadable or non-"stop" transcript keeps
 				// the notice (fail safe).
-				const forceFailureNotice = bound.stallReplyConcluded !== true;
+				const recoveredText = stalledAnswer(database, owner);
+				const forceFailureNotice = !recoveredText;
 				if (!forceFailureNotice)
 					this.#manager.log(
 						`stall_turn_answered_properly origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} last_stop_reason=stop`,
@@ -5700,7 +5746,7 @@ class OriginActor {
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: new GjcRuntimeError(`session_unavailable: ${message}`, { code: "session_unavailable", message }),
-					...(!forceFailureNotice && bound.lastAssistantText ? { recoveredText: bound.lastAssistantText } : {}),
+					...(recoveredText ? { recoveredText } : {}),
 					forceFailureNotice,
 				});
 			} catch (error) {

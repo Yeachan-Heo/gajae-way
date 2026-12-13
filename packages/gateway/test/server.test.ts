@@ -19,7 +19,7 @@ import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
-import { STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
+import { PersonaSessionManager, STALLED_TURN_TERMINAL_TIMEOUT_MS } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
@@ -29,6 +29,7 @@ import {
 	ScriptedSessionPort,
 	sessionPortFromResponder,
 	sessionPortFromScript,
+	steerRefused,
 } from "./session-port.fake";
 
 let directory = "";
@@ -1572,6 +1573,145 @@ test("a mention-less /new at the channel root remains refused", async () => {
 	client.close();
 });
 
+for (const refuseSecond of [false, true]) {
+	test(`identical loopback steer occurrences retain their own echo credit (refused second: ${refuseSecond})`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-repeat-steer-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		const port = new ScriptedSessionPort();
+		// Delay host echoes until both identical occurrences have been submitted.
+		port.steer = async (input) => {
+			port.steers.push(input);
+			if (refuseSecond && port.steers.length === 2) throw steerRefused();
+		};
+		attachTestBrokerOwnership(database, port, join(directory, "agent"));
+		const echoes: boolean[] = [];
+		const manager = new PersonaSessionManager({
+			database,
+			port,
+			instanceId: "repeat-steer",
+			repo: join(directory, "workspace"),
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onFrame: ({ frame }) => {
+					if (frame.payload.role === "user") echoes.push(frame.steerEcho);
+				},
+			}),
+		});
+		const origin = { platform: "loopback", kind: "loopback", conversationId: "repeat" } as const;
+		const key = originKey(origin);
+		const enqueue = async (messageId: string, body: string) => {
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId,
+					originKey: key,
+					originRefJson: JSON.stringify(origin),
+					body,
+				}),
+			);
+			await manager.notifyInbound(key);
+		};
+		try {
+			await enqueue("trigger", "start");
+			await enqueue("first", "same correction");
+			await enqueue("second", "same correction");
+			expect(port.steers).toHaveLength(2);
+			expect(port.steers[0]!.text).toBe(port.steers[1]!.text);
+			const send = port.sends[0]!;
+			for (let index = 0; index < 3; index++) port.emitSteerEcho(send.sessionId, port.steers[0]!.text, `echo-${index}`);
+			for (let attempt = 0; attempt < 200 && echoes.length < 3; attempt++) await Bun.sleep(5);
+			expect(echoes).toEqual(refuseSecond ? [true, false, false] : [true, true, false]);
+		} finally {
+			await manager.stop();
+			database.close();
+		}
+	});
+}
+
+test("a watch wake steered into a running turn never arms a human reply", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-running-watch-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const watcher = { platform: "discord", kind: "dm", conversationId: "watcher", peerId: "p1" } as const;
+	const watched = { ...watcher, conversationId: "watched" };
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "watcher-start",
+			verb: "chat.send",
+			params: {
+				origin: watcher,
+				text: "Keep working",
+				messageId: "watcher-start",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "watcher-start");
+		for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+		expect(sessionPort.sends).toHaveLength(1);
+		const send = sessionPort.sends[0]!;
+		database.transaction((tx) =>
+			database.inbox.registerWatch(tx, {
+				watchId: "running-watch",
+				watcherOriginKey: originKey(watcher),
+				watcherOriginRefJson: JSON.stringify(watcher),
+				watchedOriginKey: originKey(watched),
+				watchedOriginRefJson: JSON.stringify(watched),
+				handoffChainJson: JSON.stringify([originKey(watcher)]),
+				reason: "Wait for new input",
+				registeredAt: new Date().toISOString(),
+				expiresAt: new Date(Date.now() + 60_000).toISOString(),
+			}),
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "watched-input",
+			verb: "chat.send",
+			params: {
+				origin: watched,
+				text: "New information",
+				messageId: "watched-input",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "watched-input");
+		for (let attempt = 0; attempt < 200 && sessionPort.steers.length === 0; attempt++) await Bun.sleep(5);
+		expect(sessionPort.steers).toHaveLength(1);
+		expect(sessionPort.steers[0]!.sessionId).toBe(send.sessionId);
+		const answer = "The watched conversation has new input, but my work is not finished.";
+		const messages = () => client.frames.filter((frame) => frame.event === "chat.message" && !frame.payload.reaction);
+		sessionPort.emitAssistant(send.sessionId, answer, "watch-answer", send.opRef);
+		await Bun.sleep(100);
+		expect(messages()).toEqual([]);
+		sessionPort.complete(send.opRef, answer);
+		await waitForCompletedSend(database, sessionPort, 0);
+		for (let attempt = 0; attempt < 200 && messages().length === 0; attempt++) await Bun.sleep(5);
+		expect(messages().map((frame) => frame.payload.text)).toEqual([answer]);
+	} finally {
+		for (const send of sessionPort.sends)
+			if (database.inbox.turnRow(send.opRef)?.turn_state !== "done") sessionPort.complete(send.opRef, "[SILENT]");
+		for (let index = 0; index < sessionPort.sends.length; index++)
+			await waitForCompletedSend(database, sessionPort, index);
+		client.close();
+	}
+});
+
 test("a failed platform turn still delivers a visible ledgered failure notice", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
 	const config: GatewayConfig = {
@@ -1616,8 +1756,12 @@ test("a failed platform turn still delivers a visible ledgered failure notice", 
 	client.close();
 });
 
-for (const scenario of ["failed after withheld answer", "concluded stall after reaction"] as const) {
-	test(`an unsteered turn ${scenario} delivers its terminal answer exactly once`, async () => {
+for (const scenario of [
+	"failed after withheld answer",
+	"concluded stall after reaction",
+	"failed after narration",
+] as const) {
+	test(`an unsteered turn ${scenario} delivers its terminal outcome exactly once`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-held-answer-"));
 		const config: GatewayConfig = {
 			schemaVersion: 1,
@@ -1645,7 +1789,10 @@ for (const scenario of ["failed after withheld answer", "concluded stall after r
 		const client = await connect(config.socketPath);
 		const origin = { platform: "discord", kind: "dm", conversationId: "held-answer", peerId: "p1" } as const;
 		const messageId = "held-answer-trigger";
-		const answer = "The deployment completed successfully; all three replicas are healthy.";
+		const narration = scenario === "failed after narration";
+		const answer = narration
+			? "Let me check the deployment."
+			: "The deployment completed successfully; all three replicas are healthy.";
 		const messages = () => client.frames.filter((frame) => frame.event === "chat.message" && !frame.payload.reaction);
 		try {
 			client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
@@ -1668,13 +1815,13 @@ for (const scenario of ["failed after withheld answer", "concluded stall after r
 			const send = sessionPort.sends[0]!;
 			if (scenario === "concluded stall after reaction")
 				sessionPort.emitAssistant(send.sessionId, "[REACT:eyes]", "reaction-frame", send.opRef);
-			sessionPort.appendAssistant(send.sessionId, answer, clock.now, "stop");
+			sessionPort.appendAssistant(send.sessionId, answer, clock.now, narration ? "toolUse" : "stop");
 			sessionPort.emitAssistant(send.sessionId, answer, "answer-frame", send.opRef);
 			await Bun.sleep(50);
 			expect(messages()).toEqual([]);
 			expect(sessionPort.steers).toHaveLength(0);
 
-			if (scenario === "failed after withheld answer") {
+			if (scenario !== "concluded stall after reaction") {
 				sessionPort.fail(send.opRef, "runtime failed after writing the answer");
 			} else {
 				sessionPort.setActivity(send.sessionId, "tool", clock.now);
@@ -1689,6 +1836,11 @@ for (const scenario of ["failed after withheld answer", "concluded stall after r
 			await waitForCompletedSend(database, sessionPort, 0);
 			for (let attempt = 0; attempt < 400 && messages().length === 0; attempt++) await Bun.sleep(5);
 			expect(messages()).toHaveLength(1);
+			if (narration) {
+				expect(messages()[0].payload.text).not.toContain(answer);
+				expect(messages()[0].payload.text).toMatch(/fail|error|runtime/i);
+				return;
+			}
 			expect(messages()[0].payload).toMatchObject({
 				text: answer,
 				deliveryId: deterministicTerminalDeliveryId(originKey(origin), messageId, 0),

@@ -29,7 +29,7 @@ async function withRunningTurn(
 		tool(): Promise<TailFrame>;
 		steer(): Promise<void>;
 		/** The host's user-row echo of the steer exactly as the gateway injected it. */
-		echoSteer(id?: string): Promise<TailFrame>;
+		echoSteer(id?: string, index?: number): Promise<TailFrame>;
 		finish(text: string): Promise<void>;
 		messages(): string[];
 		notifications(): number;
@@ -122,19 +122,23 @@ async function withRunningTurn(
 			tool: () =>
 				emit("tool_execution_start", { toolName: "read", toolCallId: "read-write-ts", args: { path: "write.ts" } }),
 			steer: async () => {
-				sendChat("human-steer", "Explain the fix before continuing.");
-				await eventually(() => port.steers.length === 1, "mid-turn message was not injected as a steer");
+				const count = port.steers.length;
+				const messageId = `human-steer-${count}`;
+				sendChat(messageId, `Explain the fix before continuing (${count}).`);
+				await eventually(() => port.steers.length === count + 1, "mid-turn message was not injected as a steer");
 				await eventually(
 					() =>
 						database.inbox
 							.turnRows(send.opRef)
-							.some((row) => row.message_id === "human-steer" && row.turn_state === "done"),
+							.some((row) => row.message_id === messageId && row.turn_state === "done"),
 					"steer acceptance was not persisted",
 				);
 				expect(port.sends).toHaveLength(1);
 			},
-			echoSteer: (id = "steer-echo") =>
-				emit("message_end", { message: { role: "user", id, content: [{ type: "text", text: port.steers[0]!.text }] } }),
+			echoSteer: (id = "steer-echo", index = 0) =>
+				emit("message_end", {
+					message: { role: "user", id, content: [{ type: "text", text: port.steers[index]!.text }] },
+				}),
 			finish: async (text) => {
 				// The terminal answer is the turn's last assistant message on the real tail.
 				await emit("message_end", {
@@ -198,6 +202,53 @@ test("real tail: reaction-only speech leaves the steer reply available", async (
 		await eventually(() => h.messages().includes("The fix preserves ordering."), "steer answer was not delivered");
 		await h.finish("Finished.");
 		expect(h.messages()).toEqual(["The fix preserves ordering.", "Finished."]);
+	});
+});
+
+test("real tail: multiple steers retain replies across directive-only and reaction-only output", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.steer();
+		await h.echoSteer("second-steer-echo", 1);
+		expect(h.notifications()).toBe(2);
+		await h.message("assistant", "directive", "[HANDOFF:missing-target]\nInternal routing note.");
+		await h.message("assistant", "reaction", "[REACT:eyes]");
+		await h.message("assistant", "first-answer", "The first fix preserves ordering.");
+		await h.message("assistant", "second-answer", "The second fix preserves retries.");
+		await h.message("assistant", "narration", "Now edit write.ts.");
+		expect(h.decisions()).toEqual([
+			{ deliver: true },
+			{ deliver: true },
+			{ deliver: true },
+			{ deliver: true },
+			{ deliver: false, reason: "narration" },
+		]);
+		await h.finish("Finished.");
+		expect(h.messages()).toEqual([
+			"The first fix preserves ordering.",
+			"The second fix preserves retries.",
+			"Finished.",
+		]);
+	});
+});
+
+test("real tail: explicit SILENT consumes one steer reply rather than unlocking narration", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.steer();
+		await h.echoSteer("second-steer-echo", 1);
+		await h.message("assistant", "silent-answer", "[SILENT]");
+		await h.message("assistant", "second-answer", "The second fix preserves retries.");
+		await h.message("assistant", "narration", "Now edit write.ts.");
+		expect(h.decisions()).toEqual([
+			{ deliver: false, reason: "silent" },
+			{ deliver: true },
+			{ deliver: false, reason: "narration" },
+		]);
+		await h.finish("Finished.");
+		expect(h.messages()).toEqual(["The second fix preserves retries.", "Finished."]);
 	});
 });
 
