@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -63,7 +63,13 @@ describe("change-driven webhook producer", () => {
 		const { producer, sent, send } = setup();
 		const first = await producer.run(async () => proof(), send);
 		producer.confirmProcessed(eventId(first), "receipt:1");
-		await producer.run(async () => ({ ...proof(), [key]: true }), send);
+		const check = async () => ({ ...proof(), [key]: true });
+		const followUp = await producer.run(check, send);
+		expect(followUp.outcome).toBe("accepted");
+		for (const repeat of [check, async () => proof()]) {
+			expect(await producer.run(repeat, send)).toMatchObject({ outcome: "pending", id: eventId(followUp) });
+		}
+		expect(() => producer.confirmNotAdmitted(eventId(followUp), "invalid")).toThrow("uncertain");
 		expect(sent).toHaveLength(2);
 	});
 	test.each([
@@ -92,6 +98,28 @@ describe("change-driven webhook producer", () => {
 		expect(sent).toHaveLength(3);
 		expect(JSON.stringify(producer.observations())).not.toContain("secret");
 	});
+	test("malformed unknown reason is safe for SQLite and webhook evaluation", async () => {
+		const { producer, sent, send } = setup();
+		const malformed = { kind: "unknown", reason: { code: "timeout" } };
+		await producer.run(async () => malformed as unknown as ChangeObservation, send);
+		expect(producer.observations()[0]?.reason).toBe("invalid-proof");
+		expect(sent[0]).toMatchObject({ reason: "invalid-proof" });
+	});
+	test("webhook rejects insecure destinations before fetch", async () => {
+		const request = spyOn(globalThis, "fetch").mockResolvedValue(new Response(null, { status: 202 }));
+		try {
+			for (const url of ["http://example.org", "http://127.0.0.1.example.org", "ftp://localhost"]) {
+				await expect(submitWebhook(url, "test", {})).rejects.toThrow("HTTPS");
+			}
+			expect(request).not.toHaveBeenCalled();
+			for (const url of ["https://example.org", "http://localhost", "http://[::1]"]) {
+				await submitWebhook(url, "test", {});
+			}
+			expect(request).toHaveBeenCalledTimes(3);
+		} finally {
+			request.mockRestore();
+		}
+	});
 	test("a verified receipt racing the HTTP response remains processed", async () => {
 		const { producer, send } = setup();
 		await producer.run(
@@ -118,8 +146,17 @@ describe("change-driven webhook producer", () => {
 		expect(reopened.checkpoint()).toBeNull();
 		expect(reopened.outbox()[0]?.state).toBe("uncertain");
 		expect(sent).toHaveLength(0);
-		await reopened.run(async () => proof(), send);
+		expect(await reopened.run(async () => proof(), send)).toMatchObject({ outcome: "pending", id: eventId(result) });
+		expect(sent).toHaveLength(0);
+		expect(reopened.outbox()).toHaveLength(1);
+		expect(() => reopened.confirmNotAdmitted(eventId(result), " ")).toThrow("evidence");
+		reopened.confirmNotAdmitted(eventId(result), "audit:rejected");
+		expect(reopened.checkpoint()).toBeNull();
+		expect(() => reopened.confirmProcessed(eventId(result), "conflict")).toThrow("conflict");
+		const retry = await reopened.run(async () => proof(), send);
 		expect(sent).toHaveLength(1);
+		reopened.confirmProcessed(eventId(retry), "receipt:retry");
+		expect((await reopened.run(async () => proof(), send)).outcome).toBe("unchanged");
 	});
 	test("out-of-order completion cannot roll checkpoint backward; unresolved backlog prevents skip", async () => {
 		const { producer, sent, send } = setup();
@@ -186,6 +223,15 @@ describe("change-driven webhook producer", () => {
 			expect(reopened.outbox().at(-1)?.state).toBe("uncertain");
 			expect(reopened.observations().at(-1)?.outcome).toBe("uncertain");
 			expect(reopened.observations().at(-1)?.proof_ref).toBe("source:r2");
+			expect(
+				await reopened.run(
+					async () => proof("r2"),
+					async () => {},
+				),
+			).toMatchObject({
+				outcome: "pending",
+				id: eventId(b),
+			});
 			expect(() => reopened.confirmProcessed(eventId(a), "conflicting")).toThrow("conflict");
 		} finally {
 			db.close();

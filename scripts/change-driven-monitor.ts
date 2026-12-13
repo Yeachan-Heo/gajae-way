@@ -96,6 +96,16 @@ export class ChangeDrivenMonitor {
 		return this.db.query<OutboxRow>("SELECT * FROM producer_outbox ORDER BY sequence").all();
 	}
 
+	/** Only verified non-admission releases an uncertain event for fresh evaluation. */
+	confirmNotAdmitted(id: string, evidenceReference: string): void {
+		if (!evidenceReference.trim()) throw new Error("verified non-admission evidence is required");
+		const updated = this.db
+			.query(`UPDATE producer_outbox SET state = 'not-admitted', receipt = ?
+				WHERE id = ? AND state = 'uncertain' RETURNING id`)
+			.get(evidenceReference, id);
+		if (!updated) throw new Error("expected an uncertain producer event");
+	}
+
 	/** Receipt must prove the authorized action completed, not just HTTP 202 or a turn starting. */
 	confirmProcessed(id: string, receipt: string): void {
 		if (!receipt.trim()) throw new Error("a verified processing receipt is required");
@@ -103,6 +113,7 @@ export class ChangeDrivenMonitor {
 			.transaction(() => {
 				const item = this.db.query<OutboxRow>("SELECT * FROM producer_outbox WHERE id = ?").get(id);
 				if (!item) throw new Error("unknown producer event");
+				if (item.state === "not-admitted") throw new Error("non-admission evidence conflict");
 				if (item.state === "processed") {
 					if (item.receipt !== receipt) throw new Error("processing receipt conflict");
 					return;
@@ -142,28 +153,28 @@ export class ChangeDrivenMonitor {
 			trusted.dueFollowUp === false &&
 			trusted.timeDependent === false &&
 			trusted.coverageGap === false;
-		const reason = trusted ? null : observation?.kind === "unknown" ? observation.reason : "invalid-proof";
+		const reason = trusted
+			? null
+			: observation?.kind === "unknown" && typeof observation.reason === "string"
+				? observation.reason
+				: "invalid-proof";
 		const decision = this.db
 			.transaction(() => {
 				const checkpoint = this.checkpoint();
 				const unresolved = this.db
-					.query<{ count: number }>("SELECT count(*) AS count FROM producer_outbox WHERE state != 'processed'")
-					.get()?.count;
-				const pending =
-					eligible && revision !== checkpoint
-						? this.db
-								.query<OutboxRow>("SELECT * FROM producer_outbox WHERE revision = ? AND state = 'accepted' LIMIT 1")
-								.get(revision)
-						: null;
+					.query<{ pending_id: string | null }>(`SELECT max(CASE WHEN revision = ? THEN id END) AS pending_id
+						FROM producer_outbox WHERE state NOT IN ('processed', 'not-admitted') HAVING count(*) > 0`)
+					.get(revision);
+				const pending = unresolved?.pending_id;
 				const outcome =
-					eligible && unresolved === 0 && revision === checkpoint ? "unchanged" : pending ? "pending" : "sending";
+					eligible && !unresolved && revision === checkpoint ? "unchanged" : pending ? "pending" : "sending";
 				const row = this.db
 					.query(`INSERT INTO producer_observations
 				(observed_at, outcome, proof_ref, revision, checkpoint, reason) VALUES (?, ?, ?, ?, ?, ?)`)
 					.run(new Date().toISOString(), outcome, proofRef, revision, checkpoint, reason);
 				const sequence = Number(row.lastInsertRowid);
 				if (outcome === "unchanged") return { outcome, sequence } as const;
-				if (pending) return { outcome: "pending", sequence, id: pending.id } as const;
+				if (pending) return { outcome: "pending", sequence, id: pending } as const;
 				const id = randomUUID();
 				this.db
 					.query("INSERT INTO producer_outbox VALUES (?, ?, ?, ?, 'sending', NULL)")
@@ -194,7 +205,11 @@ export class ChangeDrivenMonitor {
 
 /** No retries: a transport failure can occur after admission. Never log credentials or response bodies. */
 export async function submitWebhook(url: string, token: string, payload: unknown): Promise<void> {
-	const response = await fetch(url, {
+	const destination = new URL(url);
+	const localHttp =
+		destination.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(destination.hostname);
+	if (destination.protocol !== "https:" && !localHttp) throw new Error("webhook requires HTTPS outside loopback");
+	const response = await fetch(destination, {
 		method: "POST",
 		headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
 		body: JSON.stringify(payload),
