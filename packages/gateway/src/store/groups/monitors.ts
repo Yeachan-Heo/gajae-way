@@ -784,17 +784,18 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 
 	/**
 	 * Reopen a given-up event for late-result recovery: back to `failed` with its
-	 * exhausted reclaim budget kept, so reconcile can only resume the saved turn,
-	 * never send a fresh prompt.
+	 * reclaim budget exhausted, including events given up early at a scheduled
+	 * slot's expiry, so reconcile can only resume the saved turn, never send a
+	 * fresh prompt. Preserve any attempt count already above the limit.
 	 */
 	eventReopenGivenUp(tx: WriteTx, eventId: string, now = Date.now()): boolean {
 		const nowIso = new Date(now).toISOString();
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+					"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = MAX(dispatch_attempts, ?), updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
 				)
-				.run(tx, nowIso, eventId, nowIso).changes > 0
+				.run(tx, MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS, nowIso, eventId, nowIso).changes > 0
 		);
 	}
 
@@ -894,6 +895,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 * that operation, even when the cursor has passed it. Ordered and limited by
 	 * `event_id` so the caller can advance a durable cursor one operation at a time;
 	 * `fired_at` ordering is not cursor-comparable when timestamps tie.
+	 * No attempt-count floor: scheduled events may give up before exhausting their
+	 * reclaim budget and must remain eligible for saved-turn late-result recovery.
 	 */
 	eventsGivenUp(code: string, afterEventId: string): MonitorEventDbRow[] {
 		return this.#db
@@ -1163,6 +1166,14 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		const row = this.#db
 			.prepare("SELECT COUNT(*) AS n FROM monitor_slots WHERE monitor_id = ? AND slot_at = ?")
 			.get(monitorId, slotAt) as { n: number } | null;
+		return (row?.n ?? 0) > 0;
+	}
+
+	/** Whether this exact scheduled slot was claimed for the event. */
+	slotOwnsEvent(monitorId: string, slotAt: string, eventId: string): boolean {
+		const row = this.#db
+			.prepare("SELECT COUNT(*) AS n FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
+			.get(monitorId, slotAt, eventId) as { n: number } | null;
 		return (row?.n ?? 0) > 0;
 	}
 
