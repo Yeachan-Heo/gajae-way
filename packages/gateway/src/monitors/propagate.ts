@@ -97,7 +97,7 @@ export const MONITOR_AUTHORING_HEADER =
 	"Monitor events fired. Do the work they call for now, using your tools, before you reply.";
 /** The report rule that precedes the JSON response contract. */
 export const MONITOR_AUTHORING_REPORT_RULE =
-	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered.";
+	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events. Summarize long results and link to details.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -193,6 +193,15 @@ interface LiveClaim {
 	readonly attempt: number;
 	readonly phase: () => string;
 	readonly sessionId: () => string | undefined;
+}
+
+function canForgetUnavailableResult(turn: AuthoringTurnPointer, output: WorkerOutputResult): boolean {
+	// A capped turn.result proves neither loss nor permission to repeat completed work.
+	return (
+		output.status === "unavailable" &&
+		output.code !== "incomplete_body" &&
+		(!turn.sizeRolled || output.definitiveLoss === true)
+	);
 }
 
 interface AuthoringTurnPointer {
@@ -987,8 +996,7 @@ export class MonitorPropagator {
 		// read is an unresolved hold (age-bounded); a definitively unreadable one is
 		// terminal: retrying could only resend the prompt.
 		const output = await this.#readAuthoringResult(turn, related, report);
-		if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss))
-			return { kind: "terminal", raw };
+		if (canForgetUnavailableResult(turn, output)) return { kind: "terminal", raw };
 		if (output.status !== "proven") return { kind: "hold", reason: "unresolved" };
 		return { kind: "resume", turn };
 	}
@@ -1083,7 +1091,7 @@ export class MonitorPropagator {
 			}
 			if (state !== "terminal_ok" || !completedAuthoringTurn(report.status)) continue;
 			const output = await this.#readAuthoringResult(turn, members, report);
-			if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss)) {
+			if (canForgetUnavailableResult(turn, output)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
@@ -2111,15 +2119,14 @@ export class MonitorPropagator {
 			// (`SessionRequestInput.fetchWorkerOutput`); a proven read is the
 			// invocation-owned answer. Unproven or missing, the read is retried
 			// over the CLI recovery transport after the request closed the relay.
-			const output =
-				requestResult.workerOutput ??
-				(await this.#sessionPort.fetchWorkerOutput({
-					sessionId: turn.sessionId,
-					repo: this.#repo,
-					opRef: turn.opRef,
-					notBeforeMs,
-					terminalIdentity: requestResult.status.status,
-				}));
+			if (requestResult.workerOutput?.status === "proven") return requestResult.workerOutput.text;
+			const output = await this.#sessionPort.fetchWorkerOutput({
+				sessionId: turn.sessionId,
+				repo: this.#repo,
+				opRef: turn.opRef,
+				notBeforeMs,
+				terminalIdentity: requestResult.status.status,
+			});
 			if (output.status === "proven") return output.text;
 			// Unavailable/absent is never a verdict about the answer: the session's
 			// last message can be a later turn's text (a late `[SILENT]`, a prior
@@ -2179,7 +2186,7 @@ export class MonitorPropagator {
 		if (!completedAuthoringTurn(report.status)) throw new AuthoringResultUnavailableError("output_pending");
 		const output = await this.#readAuthoringResult(turn, rows, report);
 		if (output.status === "proven") return output.text;
-		if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss))
+		if (canForgetUnavailableResult(turn, output))
 			this.#database.transaction((tx) =>
 				this.#forgetAuthoringTurn(
 					tx,

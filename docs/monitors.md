@@ -99,6 +99,8 @@ The admission log occurs before propagation. Systematic state is held in the gat
 
 The stale-event reaper only handles events still owing an authoring turn: `admitted`, `batched`, `dispatched`, or `failed`, with no authored output, live lease, or saved authoring-turn pointer. It marks eligible events older than 24 hours (measured from `updated_at`) `failed_no_retry`. Authored events awaiting memory or delivery, including delivery-pending events, are not reaped. Since age is based on `updated_at`, a retry resets the stale-age window; `firedAt` remains the original event/fire time.
 
+Keep the entire JSON report for a batch under 16 KiB of UTF-8, including event IDs and JSON syntax. Summarize long results and link to details. The gateway reads the authoring operation's result, not the session's latest message. If the broker truncates the result, the gateway retains the operation for recovery rather than repeating completed work. A permanently truncated result cannot be delivered through that query.
+
 ## Session context: native compaction and the safety net
 
 Monitor authoring shares one persistent broker-hosted `gjc` session per event-type origin, so a monitor session accumulates context fast: a 10-minute monitor authors about 144 turns a day.

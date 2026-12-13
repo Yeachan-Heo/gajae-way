@@ -124,10 +124,14 @@ function hostTurnHandlers(
  * selects the response, an async-result wake-up appends `[SILENT]`, which
  * becomes the session's LAST assistant message. `requestResult.assistant`
  * (session.last_assistant) then reads the marker and would author `[SILENT]`;
- * the turn-scoped transcript read must return the real answer instead, so the
+ * the operation-scoped result read must return the real answer instead, so the
  * event is authored with it and its monitor report is enqueued.
  */
-test("a late [SILENT] after the authoring answer never replaces the monitor response (request path)", async () => {
+test.each([
+	"present",
+	"missing",
+	"absent",
+])("a late [SILENT] never replaces the monitor response (relay receipt: %s)", async (receiptState) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-late-silent-request-"));
 	let pipeline: MonitorPropagator | undefined;
 	try {
@@ -137,6 +141,8 @@ test("a late [SILENT] after the authoring answer never replaces the monitor resp
 		// after the authoring answer, exactly as in the production race.
 		const transcript: Array<{ ts: string; body: string }> = [];
 		let silentRowAppended = false;
+		const recoveryReads: string[] = [];
+		let statusRead = false;
 		const { database, sessionPort, repo } = await brokerPortHarness(
 			directory,
 			(request) => {
@@ -149,6 +155,27 @@ test("a late [SILENT] after the authoring answer never replaces the monitor resp
 				});
 				if (request.operation === "session.last_assistant")
 					return { ok: true, page: { items: [transcript.at(-1)?.body ?? ""], complete: true } };
+				if (request.operation === "turn.result" && !statusRead) {
+					// Establish a successful terminal status before the separate output query.
+					statusRead = true;
+					return turn(request);
+				}
+				if (request.operation === "turn.result" && receiptState !== "present") {
+					// Only the post-close CLI read can prove this operation's answer.
+					const clientRef = String(request.input.clientRef);
+					return {
+						ok: true,
+						result: {
+							kind: "prompt",
+							clientRef,
+							status: "terminal_ok",
+							receiptState,
+							startedAt: started.get(clientRef),
+							terminalAt: Date.now(),
+							outcome: { reason: "end_turn", provenance: "agent" },
+						},
+					};
+				}
 				return turn(request);
 			},
 			(args) => {
@@ -166,6 +193,7 @@ test("a late [SILENT] after the authoring answer never replaces the monitor resp
 					}
 					const clientRef = input?.clientRef;
 					if (!clientRef) return undefined;
+					recoveryReads.push(clientRef);
 					const answer = outputs.get(clientRef);
 					const startTime = started.get(clientRef);
 					if (answer === undefined || startTime === undefined) return undefined;
@@ -232,6 +260,8 @@ test("a late [SILENT] after the authoring answer never replaces the monitor resp
 
 		// The late silent row landed before the response was selected.
 		expect(silentRowAppended).toBe(true);
+		expect(outputs.size).toBe(1);
+		expect(recoveryReads).toEqual(receiptState === "present" ? [] : [...outputs.keys()]);
 		// The event is authored with the REAL monitor answer — never the marker.
 		expect(database.monitors.authoredOutput(eventId)).toBe(realAnswer);
 		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");

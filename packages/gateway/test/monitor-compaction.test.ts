@@ -2202,11 +2202,13 @@ for (const evidence of [
 	"missing turnId",
 	"malformed evidence",
 	"incomplete body",
+	"incomplete body without roll",
 	"unsupported query",
 	"foreign session",
 ] as const) {
 	for (const restart of [false, true]) {
-		test(`size-tagged ${evidence} holds through ordinary retry, exhaustion and #702 recovery${restart ? " across restart" : " in memory"}`, async () => {
+		const rolled = evidence !== "incomplete body without roll";
+		test(`${rolled ? "size-tagged" : "ordinary"} ${evidence} holds through ordinary retry, exhaustion and #702 recovery${restart ? " across restart" : " in memory"}`, async () => {
 			const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-tagged-output-evidence-"));
 			let active: MonitorPropagator | undefined;
 			let database: Store | undefined;
@@ -2238,12 +2240,14 @@ for (const evidence of [
 				const key = `monitor_authoring_turn:${event}`;
 				const saved = JSON.parse(database.core.metaGet(key)!) as { sessionId: string; opRef: string };
 				expect(pipeline.settle(event).done).toBe(true);
-				tokens = 12_000;
-				await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
-				tokens = undefined;
-				await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
+				if (rolled) {
+					tokens = 12_000;
+					await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
+					tokens = undefined;
+					await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
+				}
 				const tagged = database.core.metaGet(key);
-				expect(JSON.parse(tagged!)).toMatchObject({ sizeRolled: true });
+				expect(Boolean(JSON.parse(tagged!).sizeRolled)).toBe(rolled);
 				const result: Record<string, unknown> = {
 					kind: "prompt",
 					clientRef: saved.opRef,
@@ -2258,7 +2262,7 @@ for (const evidence of [
 					if (evidence === `missing ${field}`) delete result[field];
 				}
 				if (evidence === "malformed evidence") result.terminalAt = "not-a-timestamp";
-				if (evidence === "incomplete body") result.content = { truncated: true };
+				if (evidence.startsWith("incomplete body")) result.content = { truncated: true };
 				sessionPort.setWorkerOutputFixture(saved.opRef, {
 					exitCode: 0,
 					stdout: JSON.stringify(
@@ -2278,7 +2282,7 @@ for (const evidence of [
 						? "identity_mismatch"
 						: evidence === "malformed evidence"
 							? "invalid_evidence"
-							: evidence === "incomplete body"
+							: evidence.startsWith("incomplete body")
 								? "incomplete_body"
 								: "output_unavailable";
 				expect(
@@ -2331,7 +2335,7 @@ for (const evidence of [
 					expect(requests).not.toHaveBeenCalled();
 					expect(sessionPort.sendAttempts).toHaveLength(sends);
 					expect(sessionPort.sendAttempts.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
-					expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(1);
+					expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(rolled ? 1 : 0);
 				} finally {
 					requests.mockRestore();
 				}
