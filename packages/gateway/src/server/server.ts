@@ -4609,6 +4609,23 @@ async function createInboundTurnLifecycle(
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
 		...(sessionBootstrap ? { sessionBootstrap } : {}),
+		// The epoch's bootstrap went in once. If the session compacts before this
+		// send, the actor asks for it again so the summary is not all that is left
+		// of the origin's channel record and rules index.
+		...(bootstrap
+			? {}
+			: {
+					rebuildSessionBootstrap: async () =>
+						(
+							await buildSessionBootstrap({
+								home: runtime.config.home,
+								origin,
+								epoch: input.epoch,
+								engagement,
+								config: runtime.config,
+							})
+						).text,
+				}),
 		...(effectiveModel ? { effectiveModel } : {}),
 		...(runtime.config.serviceTier ? { effectiveServiceTier: runtime.config.serviceTier } : {}),
 		contextMessageIds: new Set(contextMessageIds),
