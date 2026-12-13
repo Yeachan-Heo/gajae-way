@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { PassThrough } from "node:stream";
+import { createInterface } from "node:readline";
+import { PassThrough, Readable } from "node:stream";
 import { ANSIRenderer, KeyboardInput, redact, type TerminalInput, terminalDimensions } from "../src/tui-core";
 
 function fixture() {
@@ -34,6 +35,49 @@ describe("ANSI renderer", () => {
 });
 
 describe("keyboard", () => {
+	test("default stdin supports sequential readers in a Bun subprocess", async () => {
+		const child = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`
+				import { KeyboardInput } from ${JSON.stringify(new URL("../src/tui-core.ts", import.meta.url).pathname)};
+				for (let i = 0; i < 2; i++) {
+					const keyboard = new KeyboardInput();
+					let key;
+					try {
+						console.log("ready");
+						key = (await keyboard.readKey()).key;
+					} finally {
+						keyboard.close();
+					}
+					console.log(key);
+				}
+				`,
+			],
+			{ stdin: "pipe", stdout: "pipe", stderr: "pipe" },
+		);
+		const timeout = setTimeout(() => child.kill("SIGKILL"), 3_000);
+		const stderr = new Response(child.stderr).text();
+		const lines = createInterface({ input: Readable.from(child.stdout), crlfDelay: Infinity });
+		const iterator = lines[Symbol.asyncIterator]();
+		try {
+			for (const key of ["a", "b"]) {
+				expect(await iterator.next()).toMatchObject({ value: "ready", done: false });
+				child.stdin.write(key);
+				await child.stdin.flush();
+				expect(await iterator.next()).toMatchObject({ value: key, done: false });
+			}
+			child.stdin.end();
+			expect(await child.exited).toBe(0);
+			expect(await stderr).toBe("");
+		} finally {
+			clearTimeout(timeout);
+			child.kill("SIGKILL");
+			await child.exited;
+			lines.close();
+		}
+	}, 5_000);
 	test("decodes arrows, modifiers, Unicode and queued input", async () => {
 		const f = fixture();
 		try {

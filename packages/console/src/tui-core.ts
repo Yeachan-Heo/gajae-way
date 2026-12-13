@@ -1,5 +1,5 @@
 import { emitKeypressEvents, type Key } from "node:readline";
-import { Readable } from "node:stream";
+import type { Readable } from "node:stream";
 
 export type Color = "black" | "red" | "green" | "yellow" | "blue" | "magenta" | "cyan" | "white" | "reset";
 export const BLACK: Color = "black";
@@ -88,9 +88,6 @@ export class ANSIRenderer {
 
 /** Raw-mode lifetime is owned by this reader; callers must close it in finally. */
 export class KeyboardInput {
-	private readonly input: TerminalInput;
-	private readonly raw: TerminalInput;
-	private readonly ownsInput: boolean;
 	private readonly wasRaw: boolean;
 	private readonly wasPaused: boolean;
 	private readonly queue: KeyPressEvent[] = [];
@@ -101,22 +98,15 @@ export class KeyboardInput {
 	private failure: Error | undefined;
 
 	constructor(
-		input?: TerminalInput,
+		private readonly input: TerminalInput = process.stdin,
 		private readonly output: TerminalOutput = Bun.stdout.writer(),
 	) {
-		this.raw = input ?? process.stdin;
-		if (this.raw.isTTY && activeTTYReaders.has(this.raw)) throw new Error("A keyboard reader already owns this TTY");
-		this.ownsInput = input === undefined;
-		this.input =
-			input ??
-			(Readable.fromWeb(
-				Bun.stdin.stream() as unknown as import("node:stream/web").ReadableStream<Uint8Array>,
-			) as TerminalInput); // Bun stream -> Web Streams API -> Node Readable
-		this.wasRaw = this.raw.isRaw ?? false;
+		if (input.isTTY && activeTTYReaders.has(input)) throw new Error("A keyboard reader already owns this TTY");
+		this.wasRaw = input.isRaw ?? false;
 		this.wasPaused = this.input.isPaused();
-		if (this.raw.isTTY) {
-			if (!this.raw.setRawMode) throw new Error("Terminal does not support raw mode");
-			this.raw.setRawMode(true);
+		if (input.isTTY) {
+			if (!input.setRawMode) throw new Error("Terminal does not support raw mode");
+			input.setRawMode(true);
 		}
 		emitKeypressEvents(this.input);
 		this.input.on("keypress", this.onKey);
@@ -124,7 +114,7 @@ export class KeyboardInput {
 		this.input.on("close", this.onEnd);
 		this.input.on("error", this.onError);
 		this.input.resume();
-		if (this.raw.isTTY) activeTTYReaders.add(this.raw);
+		if (input.isTTY) activeTTYReaders.add(input);
 	}
 
 	private readonly onKey = (text: string | undefined, key: Key): void => {
@@ -158,7 +148,7 @@ export class KeyboardInput {
 		for (const waiter of this.pending.splice(0)) waiter.reject(error);
 	}
 	private restoreRaw(): void {
-		if (this.raw.isTTY && this.raw.isRaw !== this.wasRaw) this.raw.setRawMode?.(this.wasRaw);
+		if (this.input.isTTY && this.input.isRaw !== this.wasRaw) this.input.setRawMode?.(this.wasRaw);
 	}
 	private nextKey(): Promise<KeyPressEvent> {
 		if (this.closed) return Promise.reject(new Error("Keyboard input is closed"));
@@ -216,11 +206,10 @@ export class KeyboardInput {
 		this.input.off("error", this.onError);
 		this.restoreRaw();
 		this.input.pause();
-		if (this.ownsInput) this.input.destroy();
 		if (!this.wasPaused && this.input.listenerCount("data") > 1) this.input.resume();
 		this.queue.length = 0;
 		this.rejectPending(new Error("Keyboard input is closed"));
-		activeTTYReaders.delete(this.raw);
+		activeTTYReaders.delete(this.input);
 	}
 }
 
