@@ -45,6 +45,23 @@ for (const mode of ["permissive", "restricted"] as const) {
 		])
 			expect(guard.checkCommand(command), command).toEqual({ allowed: true });
 	});
+	test(`wrapped gjc uses the direct spawn rules in ${mode} mode`, () => {
+		const guard = new ActionGuard({ mode });
+		for (const prefix of [
+			["/srv/monitor-scripts/nohup"],
+			["setsid", "--"],
+			["screen", "-S", "check"],
+			["tmux", "new-window"],
+		]) {
+			const cmd = [...prefix, "/usr/local/bin/gjc"];
+			for (const args of [["state"], ["accounts"], ["--version"], ["sdk", "session", "list"]])
+				expect(guard.checkCommand([...cmd, ...args])).toEqual({ allowed: true });
+			for (const args of [[], ["-p"], ["sdk", "session", "create"]])
+				expect(guard.checkCommand([...cmd, ...args])).toMatchObject({ floor: "gjc-direct-spawn" });
+		}
+		expect(guard.checkCommand('tmux new-session "gjc state"')).toEqual({ allowed: true });
+		expect(guard.checkCommand('tmux new-session "gjc state; gjc -p"')).toMatchObject({ floor: "gjc-direct-spawn" });
+	});
 }
 
 test("gjc direct spawn floor is detected in both modes", () => {

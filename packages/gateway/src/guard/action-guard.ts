@@ -99,12 +99,7 @@ function launchesGjc(argv: readonly string[]): boolean {
 	while (/^[A-Za-z_]\w*=/.test(argv[i] ?? "")) i++;
 	if (argv[i] === "exec") i++;
 	const executable = basename(argv[i++] ?? "");
-	if (executable === "gjc") {
-		const arg = argv[i];
-		if (arg === "sdk") return argv[i + 1] === "session" && argv[i + 2] === "create";
-		if (arg?.startsWith("-")) return arg === "-p" || arg === "--print";
-		return !arg || !nonSpawning.has(arg);
-	}
+	if (executable === "gjc") return spawnsSession(argv, i);
 
 	// Only inspect the wrapped command, not arbitrary arguments or later commands.
 	if (executable === "tmux") {
@@ -119,5 +114,13 @@ function launchesGjc(argv: readonly string[]): boolean {
 	}
 	const target = argv[i] ?? "";
 	// tmux also accepts a whole shell command in one argument.
-	return basename(executable === "tmux" ? (target.trim().split(/\s+/, 1)[0] ?? "") : target) === "gjc";
+	if (executable === "tmux" && /\s/.test(target)) return spawnsGjcDirectly(target);
+	return basename(target) === "gjc" && spawnsSession(argv, i + 1);
+}
+
+function spawnsSession(argv: readonly string[], i: number): boolean {
+	const arg = argv[i];
+	if (arg === "sdk") return argv[i + 1] === "session" && argv[i + 2] === "create";
+	if (arg?.startsWith("-")) return arg === "-p" || arg === "--print";
+	return !arg || !nonSpawning.has(arg);
 }
