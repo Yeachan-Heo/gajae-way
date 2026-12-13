@@ -343,6 +343,45 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 	client.close();
 });
 
+test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
+	const key = originKey(origin);
+	const engagement = { mentioned: true, group: false, authorId: "owner" };
+	const image = await makePromptImage();
+	const send = async (id: string, messageId: string, images?: PromptImage[], recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, images, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", "100")).toMatchObject({ result: { engaged: true } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("100", key);
+	expect(original).toMatchObject({ state: "done", images_json: null });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry - 1));
+	expect(database.inbox.messageExists("100")).toBe(true);
+	expect(await send("conflict", "100", [image])).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("backfill", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(await send("recovery", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(await send("unseen", "101", [image], true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
 test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer();
 	const image = await makePromptImage();

@@ -2712,6 +2712,7 @@ async function sendChat(
 				text?: unknown;
 				images?: unknown;
 				messageId?: unknown;
+				recovery?: unknown;
 				receivedAt?: unknown;
 				voice?: unknown;
 				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown; replyTo?: { messageId?: unknown } };
@@ -3028,6 +3029,23 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
+	if (origin.platform === "discord" && inboundMessageId) {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(inboundMessageId);
+		if (sweptOrigin !== undefined && sweptOrigin !== key)
+			throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+		if (
+			sweptOrigin === key ||
+			(params.recovery === true && options.database.inbox.discordCompleted(key, inboundMessageId))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -3135,6 +3153,9 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// A sweep can run while the speech gate is awaited.
+			if (origin.platform === "discord" && options.database.inbox.discordSweptOrigin(messageId) === key)
+				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,

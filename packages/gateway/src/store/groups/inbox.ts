@@ -134,9 +134,25 @@ const INBOUND_COLUMNS =
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
 	readonly #db: GroupDb;
+	readonly #core: StoreCore;
 
 	constructor(core: StoreCore) {
+		this.#core = core;
 		this.#db = core.groupDb("inbox");
+	}
+
+	discordSweptOrigin(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-swept:${messageId}`);
+	}
+
+	discordCompleted(originKey: string, messageId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM inbound_messages WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'",
+				)
+				.get(messageId, originKey) !== null
+		);
 	}
 
 	originTriggeredTurn(originKey: string): boolean {
@@ -1347,11 +1363,21 @@ export class InboxGroup {
 	}
 
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
-		return this.#db
+		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?)`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source`,
 			)
-			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
+			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
+			message_id: string;
+			origin_key: string;
+			source: string;
+		}[];
+		// Recovery can lag indefinitely. Commit identity evidence with the deletion, never the payload.
+		for (const row of deleted) {
+			if (row.source === "platform" && row.origin_key.startsWith("discord/"))
+				this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
+		}
+		return deleted.length;
 	}
 
 	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string): void {
