@@ -8,10 +8,13 @@ import type { StoreCore } from "./core";
 export type { CoverageClaim, CoverageInterval, CoverageState };
 export const coverageEnabledKey = (id: string) => `monitor_continuous_coverage:${id}`;
 const stateKey = (id: string) => `monitor_coverage:${id}`;
+export class InvalidCoverageBoundsError extends Error {
+	readonly name = "InvalidCoverageBoundsError";
+}
 export function coverageInterval(value: unknown): CoverageInterval {
 	const range = value as Partial<CoverageInterval> | null;
 	if (!range || typeof range.from !== "string" || typeof range.to !== "string")
-		throw new Error("coverage requires canonical UTC interval bounds");
+		throw new InvalidCoverageBoundsError("coverage requires canonical UTC interval bounds");
 	for (const bound of [range?.from, range?.to]) {
 		if (
 			typeof bound !== "string" ||
@@ -19,9 +22,9 @@ export function coverageInterval(value: unknown): CoverageInterval {
 			!Number.isFinite(Date.parse(bound)) ||
 			new Date(bound).toISOString() !== bound
 		)
-			throw new Error("coverage requires canonical UTC interval bounds");
+			throw new InvalidCoverageBoundsError("coverage requires canonical UTC interval bounds");
 	}
-	if (range.from >= range.to) throw new Error("coverage interval must be increasing");
+	if (range.from >= range.to) throw new InvalidCoverageBoundsError("coverage interval must be increasing");
 	return { from: range.from, to: range.to };
 }
 export function readCoverage(core: StoreCore, id: string): CoverageState {

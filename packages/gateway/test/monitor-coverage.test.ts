@@ -7,7 +7,7 @@ import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { coveragePage } from "../src/store/monitor-coverage";
+import { coverageEnabledKey, coveragePage } from "../src/store/monitor-coverage";
 import { sessionPortFromScript } from "./session-port.fake";
 
 const homes: string[] = [];
@@ -46,6 +46,7 @@ async function fixture(continuousCoverage = true, enabled = true) {
 		from: number,
 		to: number,
 		stage: "failed" | "failed_no_retry" | "authored_no_delivery",
+		note = "Checked the interval; no changes.",
 	) => {
 		store.transaction((tx) => {
 			store.monitors.eventCreate(tx, {
@@ -55,6 +56,7 @@ async function fixture(continuousCoverage = true, enabled = true) {
 				payloadJson: JSON.stringify({ coverage: { from: at(from), to: at(to) } }),
 				firedAt: at(to),
 			});
+			if (stage === "authored_no_delivery") store.monitors.authoredOutputCreate(tx, id, note);
 			store.monitors.eventUpdate(tx, id, stage);
 		});
 	};
@@ -183,7 +185,10 @@ test("removal requires discharge of pending and failed intervals", async () => {
 test("skipped intervals remain owed after predecessor succeeds", async () => {
 	const f = await pendingFixture();
 	expect(f.admit(2)).toBe("1");
-	f.store.transaction((tx) => f.store.monitors.eventUpdate(tx, "1", "authored_no_delivery"));
+	f.store.transaction((tx) => {
+		f.store.monitors.authoredOutputCreate(tx, "1", "Checked interval");
+		f.store.monitors.eventUpdate(tx, "1", "authored_no_delivery");
+	});
 	f.reconcile();
 	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(2), to: at(3) }]);
 	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, f.id, "2"))).toBe(true);
@@ -220,6 +225,32 @@ test("partial coverage splits, elapsed time cannot close a gap, restart preserve
 	reopened.transaction((tx) => reopened.monitors.reconcileCoverage(tx, f.monitor.monitorId));
 	expect(reopened.monitors.coverage(f.monitor.monitorId).gaps).toEqual(before);
 	expect(reopened.monitors.coverage(f.monitor.monitorId).gaps[0]?.claims).toHaveLength(1);
+});
+
+test("SILENT cannot close a failed interval or suppress escalation", async () => {
+	const f = await fixture();
+	const id = f.monitor.monitorId;
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.event("silent", 1, 3, "authored_no_delivery", "[SILENT]");
+	f.reconcile();
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+	expect(f.store.monitors.coverage(id).claims).toHaveLength(0);
+	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, id, "failed"))).toBe(true);
+	expect(() => new MonitorRegistry(f.store).remove(id)).toThrow("coverage");
+	f.event("verified", 1, 3, "authored_no_delivery");
+	f.reconcile();
+	expect(new MonitorRegistry(f.store).remove(id)).toBe(true);
+});
+
+test("coverage flags exist only for opted-in live monitors", async () => {
+	for (const enabled of [false, true]) {
+		const f = await fixture(enabled);
+		const id = f.monitor.monitorId;
+		const key = coverageEnabledKey(id);
+		expect(f.store.core.metaGet(key)).toBe(enabled ? "true" : undefined);
+		expect(new MonitorRegistry(f.store).remove(id)).toBe(true);
+		expect(f.store.core.metaGet(key)).toBeUndefined();
+	}
 });
 
 test("quiet success, disabled and non-continuous monitors create no gaps", async () => {

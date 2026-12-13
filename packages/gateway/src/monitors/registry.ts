@@ -69,7 +69,7 @@ export class MonitorRegistry {
 			createdAt: new Date().toISOString(),
 		};
 		this.#database.transaction((tx) => {
-			this.#database.core.metaSet(coverageEnabledKey(record.monitorId), String(record.continuousCoverage === true));
+			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
 				name: record.name,
@@ -225,7 +225,9 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
 			if (!persisted) return undefined;
-			this.#database.core.metaSet(coverageEnabledKey(current.monitorId), String(updated.continuousCoverage === true));
+			const coverageKey = coverageEnabledKey(current.monitorId);
+			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
+			else this.#database.core.metaDelete(coverageKey);
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
 			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
 			else this.#database.core.metaDelete(reportToKey);
@@ -259,6 +261,7 @@ export class MonitorRegistry {
 				}
 			}
 			if (!deleted) return false;
+			this.#database.core.metaDelete(coverageEnabledKey(monitorId));
 			for (const event of this.#database.monitors.eventsAwaitingDispatch(monitorId)) {
 				this.#database.monitors.eventTerminalFail(
 					tx,

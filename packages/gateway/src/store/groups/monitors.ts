@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import {
+	isSilentOutput,
 	type MonitorEventRecovery,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
@@ -225,6 +226,14 @@ export class MonitorsGroup {
 				return false;
 			}
 			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
+			if (event.stage === "authored_no_delivery") {
+				// Both silence and a completed poll without a delivery target settle here.
+				const note = this.authoredOutput(entry.eventId);
+				if (!note?.trim() || isSilentOutput(note)) {
+					this.#openCoverageGap(state, entry, "unverified_output");
+					return false;
+				}
+			}
 			applyCoverage(state, {
 				...entry.interval,
 				claimId: `event:${entry.eventId}`,
@@ -243,7 +252,8 @@ export class MonitorsGroup {
 		if (!gap || gap.escalated || !gap.remaining.length) return false;
 		// Only a live, replayable event can still recover after quarantine or retention.
 		const event = this.eventGet(eventId);
-		if (event && !["failed_no_retry", "skipped", "contract_unmet"].includes(event.stage)) return false;
+		if (event && !["failed_no_retry", "skipped", "contract_unmet", "authored_no_delivery"].includes(event.stage))
+			return false;
 		gap.escalated = true;
 		saveCoverage(this.#core, monitorId, state);
 		return true;
