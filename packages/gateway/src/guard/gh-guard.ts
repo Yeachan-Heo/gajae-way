@@ -1,5 +1,5 @@
-import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, join, resolve } from "node:path";
 
 const tokenVariables = ["GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN"];
@@ -116,14 +116,20 @@ export function installLaneGuard(home: string, laneId: string): { env: Record<st
 		.join(delimiter);
 	const bin = join(config, "bin");
 	privateDirectory(bin);
-	const markerTemporary = join(bin, `.marker-${randomUUID()}`);
-	writeFileSync(markerTemporary, marker, { mode: 0o600, flag: "wx" });
-	renameSync(markerTemporary, join(bin, ".lane-guard"));
-	for (const command of ["gh", "git"] as const) {
-		const script = `#!/bin/sh\n${marker}deny() { printf '%s\\n' '${command}: lane policy forbids merge or protected/ambiguous push operations' >&2; exit 1; }\n${command === "gh" ? ghPolicy : gitPolicy}\nPATH=${quote(originalPath)}\nexport PATH\nGH_CONFIG_DIR=${quote(config)}\nexport GH_CONFIG_DIR\nunset ${tokenVariables.join(" ")}\nexec ${command} "$@"\n`;
-		const temporary = join(bin, `.${command}-${randomUUID()}`);
-		writeFileSync(temporary, script, { mode: 0o700, flag: "wx" });
-		renameSync(temporary, join(bin, command));
+	// Stage privately on the same filesystem so each rename publishes a complete file.
+	const staging = mkdtempSync(join(bin, ".install-"));
+	try {
+		const markerTemporary = join(staging, ".lane-guard");
+		writeFileSync(markerTemporary, marker, { mode: 0o600 });
+		renameSync(markerTemporary, join(bin, ".lane-guard"));
+		for (const command of ["gh", "git"] as const) {
+			const script = `#!/bin/sh\n${marker}deny() { printf '%s\\n' '${command}: lane policy forbids merge or protected/ambiguous push operations' >&2; exit 1; }\n${command === "gh" ? ghPolicy : gitPolicy}\nPATH=${quote(originalPath)}\nexport PATH\nGH_CONFIG_DIR=${quote(config)}\nexport GH_CONFIG_DIR\nunset ${tokenVariables.join(" ")}\nexec ${command} "$@"\n`;
+			const temporary = join(staging, command);
+			writeFileSync(temporary, script, { mode: 0o700 });
+			renameSync(temporary, join(bin, command));
+		}
+	} finally {
+		rmSync(staging, { recursive: true, force: true });
 	}
 	return {
 		env: { PATH: `${bin}${delimiter}${originalPath}`, GH_CONFIG_DIR: config },
