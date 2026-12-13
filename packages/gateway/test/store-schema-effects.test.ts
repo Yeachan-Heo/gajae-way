@@ -12,8 +12,8 @@ type SchemaState = { readonly name: string; readonly open: (path: string) => Pro
 // L4h will append its post-migration-35 state here after the host cutover makes that schema real.
 const schemaStates: readonly SchemaState[] = [{ name: "fully migrated schema", open: (path) => Store.open(path) }];
 
-test("upgrading a lane-disposition v44 store preserves monitors and installs fact tracking", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v44-"));
+test("upgrading a v45 store preserves context floors and monitors and installs fact tracking", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v45-"));
 	const path = join(directory, "gateway.db");
 	let store = await Store.open(path);
 	try {
@@ -29,7 +29,8 @@ test("upgrading a lane-disposition v44 store preserves monitors and installs fac
 				DROP TABLE monitor_fact_reservations;
 				DROP TABLE monitor_delivered_facts;
 				ALTER TABLE monitors DROP COLUMN change_only_policy;
-				DELETE FROM schema_migrations WHERE version >= 45;
+				DELETE FROM schema_migrations WHERE version >= 46;
+				UPDATE sqlite_sequence SET seq = 9876 WHERE name = 'conversation_context';
 			`);
 		} finally {
 			raw.close();
@@ -38,6 +39,9 @@ test("upgrading a lane-disposition v44 store preserves monitors and installs fac
 		expect(new MonitorRegistry(store).get(monitorId)).toMatchObject({ name: "existing", changeOnlyPolicy: false });
 		const upgraded = new Database(path, { readonly: true });
 		try {
+			expect(upgraded.query("SELECT seq FROM sqlite_sequence WHERE name = 'conversation_context'").get()).toEqual({
+				seq: 9876,
+			});
 			expect(upgraded.query("SELECT * FROM monitor_fact_reservations").all()).toEqual([]);
 			expect(upgraded.query("SELECT * FROM monitor_delivered_facts").all()).toEqual([]);
 			expect(upgraded.query("SELECT sql FROM sqlite_master WHERE name = 'lane_jobs'").get()).toMatchObject({

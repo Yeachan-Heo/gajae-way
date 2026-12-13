@@ -99,8 +99,9 @@ async function setupTestGateway() {
 		verb,
 		params,
 	});
+	const reply = (id: string) => waitFor(() => frames.find((entry) => entry.id === id), `response ${id}`);
 	const response = async (id: string) => {
-		const frame = await waitFor(() => frames.find((entry) => entry.id === id), `response ${id}`);
+		const frame = await reply(id);
 		expect(frame.type).toBe("response");
 		return frame.result as Record<string, unknown>;
 	};
@@ -136,8 +137,30 @@ async function setupTestGateway() {
 	const confirm = async (deliveryId: string) => {
 		expect(await call("delivery.confirm", { deliveryId })).toEqual({ settled: true });
 	};
-	return { db, monitor, config, call, submit, deliveries, confirm };
+	const invalid = async (verb: string, params: unknown) => {
+		const frame = request(verb, params);
+		connected.write(`${JSON.stringify(frame)}\n`);
+		expect(await reply(frame.id)).toMatchObject({
+			type: "error",
+			error: { code: "invalid_params", message: "monitor changeOnlyPolicy must be a boolean" },
+		});
+	};
+	return { db, monitor, config, call, invalid, submit, deliveries, confirm };
 }
+
+test("monitor.add and monitor.update reject non-boolean policies without changing stored monitors", async () => {
+	const ctx = await setupTestGateway();
+	const registry = new MonitorRegistry(ctx.db);
+	const before = registry.list();
+	await ctx.invalid("monitor.add", {
+		name: "invalid-policy",
+		trigger: { kind: "webhook", route: "" },
+		eventTypes: ["status.changed"],
+		changeOnlyPolicy: "false",
+	});
+	await ctx.invalid("monitor.update", { monitorId: ctx.monitor.monitorId, changeOnlyPolicy: null });
+	expect(registry.list()).toEqual(before);
+});
 
 test("authored key/revision delivers once while both poll observations remain recorded", async () => {
 	const ctx = await setupTestGateway();
