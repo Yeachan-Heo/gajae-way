@@ -3002,20 +3002,15 @@ export class MonitorPropagator {
 				)
 					this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
-				// Match live dispatch: the inbox owns an admitted report. No
-				// outbox acknowledgement will arrive, and leaving the event open
-				// would replay the report once completed inbox history expires.
-				if (reportable && !target) {
+				let batchId = current.batch_id;
+				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				// Match live dispatch even without a report. A removed target
+				// must not supersede an already queued delivery.
+				if (monitor && !target && needsDelivery) {
 					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 					return false;
 				}
-				let batchId = current.batch_id;
-				if (
-					monitor &&
-					target &&
-					(!batchId || !this.#database.outbox.hasForTurn(batchId)) &&
-					this.#isReportableResult(monitor, eventRow, storedOutput)
-				) {
+				if (monitor && target && needsDelivery && this.#isReportableResult(monitor, eventRow, storedOutput)) {
 					// Give each repaired event its own turn so an acknowledgement
 					// cannot settle siblings still missing their delivery.
 					batchId = crypto.randomUUID();

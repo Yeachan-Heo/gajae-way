@@ -2415,15 +2415,19 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		});
 	}
 
-	test("an authored output that lands during the status read is not overwritten", async () => {
-		const { db, eventId, propagator, advance } = await heldSkipMonitor("unknown");
+	test("a late answer without a delivery target is preserved and releases overlap skip", async () => {
+		const { db, eventId, propagator, advance, fire } = await heldSkipMonitor("unknown");
 		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
 		const reconciling = propagator.reconcile();
 		createOutput(db, eventId, "late response");
 		updateEvent(db, eventId, "authored");
 		await reconciling;
-		expect(stage(db, eventId)).toBe("authored");
+		expect(db.monitors.authoredOutput(eventId)).toBe("late response");
+		expect(db.memory.coversEvent(eventId)).toBe(true);
+		expect(db.outbox.rows()).toHaveLength(0);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.monitors.failure(eventId)).toBeUndefined();
+		expect(stage(db, fire())).toBe("admitted");
 	});
 	for (const status of ["accepted", "in_flight"] as const) {
 		test(`status ${status}: a turn reported running is never aged out and keeps overlap protection`, async () => {
