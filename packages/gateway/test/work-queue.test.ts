@@ -32,7 +32,17 @@ async function fixture(maxLanes = 20) {
 	const port = new ScriptedSessionPort({
 		onBind: (input) => {
 			const sessionId = db.bindings.getSessionRecord(input.originKey)?.sessionId || crypto.randomUUID();
-			db.transaction((tx) => db.bindings.bind(tx, input.originKey, sessionId));
+			db.transaction((tx) => {
+				const authority = db.bindings.authority;
+				if (!authority) return db.bindings.bind(tx, input.originKey, sessionId);
+				db.bindings.recordOwnedBinding(tx, {
+					authority,
+					sessionId,
+					originKey: input.originKey,
+					epoch: db.bindings.getSessionRecord(input.originKey)?.epoch ?? 0,
+					repo: directory,
+				});
+			});
 			return sessionId;
 		},
 	});
@@ -315,6 +325,44 @@ test("queue admission failure leaves entry queued with an error and retries on r
 	await until(() => f.entries()[0]?.state === "started");
 	expect(f.entries()[0]?.last_error).toBeNull();
 	expect(f.port.sends).toHaveLength(2);
+});
+
+test("authority cutover quarantines pending queue entries across startup until explicitly resubmitted", async () => {
+	const f = await fixture();
+	const id = f.seed("old");
+	expect(f.db.inspectBrokerAuthority().openWork).toBe(1);
+	expect(f.db.core.collectOpenWork("replayable").work.queued).toMatchObject([{ id, name: "old" }]);
+	const cutover = {
+		expectedAuthority: null,
+		targetAuthority: { canonicalAgentDir: "/tmp/new-agent", identity: "new-broker" },
+		evidence: "verified backup",
+	};
+	expect(() => f.db.transaction((tx) => f.db.bindings.cutoverBrokerAuthority(tx, cutover))).toThrow("old_work_open");
+	const cutoverId = f.db.transaction((tx) =>
+		f.db.bindings.cutoverBrokerAuthority(tx, { ...cutover, disposition: "quarantine" }),
+	);
+	await f.restart();
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.port.sends).toHaveLength(0);
+	expect(f.db.inspectBrokerAuthority().openWork).toBe(0);
+	expect(f.db.core.collectOpenWork("replayable").work.queued).toEqual([]);
+	expect(f.db.core.collectOpenWork("quarantined").work.queued).toMatchObject([{ id, cutoverId }]);
+	expect(await f.manager.queueRemove(originKey(origin), "old")).toEqual({ removed: true });
+	f.seed("reviewed");
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.port.sends.map((send) => send.text)).toEqual(["task reviewed"]);
+});
+
+test("removing a failed FIFO head wakes only its origin without another trigger", async () => {
+	const f = await fixture();
+	f.seed("invalid/name");
+	f.seed("eligible");
+	f.seed("unrelated", otherOrigin);
+	await f.manager.queueSetLimit(originKey(origin), 1);
+	expect(f.entries()[0]?.last_error).toBeTruthy();
+	expect(await f.manager.queueRemove(originKey(origin), "invalid/name")).toEqual({ removed: true });
+	await until(() => f.entries()[1]?.state === "started");
+	expect(f.port.sends.map((send) => send.text)).toEqual(["task eligible"]);
 });
 
 test("startup recovery starts persisted queued entries up to the conversation limit", async () => {

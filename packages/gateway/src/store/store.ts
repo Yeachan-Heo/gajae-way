@@ -115,7 +115,8 @@ export class Store {
 				if (job.jobId !== row.job_id) throw new WorkAttemptStateError();
 				if (
 					!this.bindings.isQuarantined("work", job.jobId) &&
-					(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+					(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+						!["done", "aborted", "disposed"].includes(job.state))
 				)
 					openWork++;
 			}
@@ -125,6 +126,7 @@ export class Store {
 				if (runtime?.settledAt === null) openWork++;
 			}
 			openWork += this.work.laneReportOpenCount();
+			openWork += this.workQueue.openCount();
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}

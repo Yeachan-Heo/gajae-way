@@ -28,6 +28,7 @@ export interface CensusReport {
 				readonly laneJobs: number;
 				readonly attempts: number;
 				readonly laneReports: number;
+				readonly queued: number;
 				readonly invalid: number;
 				readonly monitors: number;
 			}
@@ -40,10 +41,18 @@ export interface CensusReport {
 function addCutoverCount(
 	counts: Map<
 		string,
-		{ inbound: number; laneJobs: number; attempts: number; laneReports: number; invalid: number; monitors: number }
+		{
+			inbound: number;
+			laneJobs: number;
+			attempts: number;
+			laneReports: number;
+			queued: number;
+			invalid: number;
+			monitors: number;
+		}
 	>,
 	cutoverId: string | undefined,
-	key: "inbound" | "laneJobs" | "attempts" | "laneReports" | "invalid" | "monitors",
+	key: "inbound" | "laneJobs" | "attempts" | "laneReports" | "queued" | "invalid" | "monitors",
 ): void {
 	if (!cutoverId) return;
 	const count = counts.get(cutoverId) ?? {
@@ -51,6 +60,7 @@ function addCutoverCount(
 		laneJobs: 0,
 		attempts: 0,
 		laneReports: 0,
+		queued: 0,
 		invalid: 0,
 		monitors: 0,
 	};
@@ -78,6 +88,7 @@ function authoritySummary(database: Store): CensusAuthorityCounts {
 				replayable.work.laneJobs.length +
 				replayable.work.attempts.length +
 				replayable.work.laneReports.length +
+				replayable.work.queued.length +
 				replayable.work.invalid.length,
 			openMonitors: replayable.monitors.length,
 			inspectionError: diagnostic(error),
@@ -98,6 +109,7 @@ export async function runCensus(config: GatewayConfig): Promise<CensusReport> {
 					laneJobs: number;
 					attempts: number;
 					laneReports: number;
+					queued: number;
 					invalid: number;
 					monitors: number;
 				}
@@ -106,6 +118,7 @@ export async function runCensus(config: GatewayConfig): Promise<CensusReport> {
 			for (const row of work.work.laneJobs) addCutoverCount(quarantineCounts, row.cutoverId, "laneJobs");
 			for (const row of work.work.attempts) addCutoverCount(quarantineCounts, row.cutoverId, "attempts");
 			for (const row of work.work.laneReports) addCutoverCount(quarantineCounts, row.cutoverId, "laneReports");
+			for (const row of work.work.queued) addCutoverCount(quarantineCounts, row.cutoverId, "queued");
 			for (const row of work.work.invalid) addCutoverCount(quarantineCounts, row.cutoverId, "invalid");
 			for (const row of work.monitors) addCutoverCount(quarantineCounts, row.cutoverId, "monitors");
 			const leaseOwners = Object.fromEntries(

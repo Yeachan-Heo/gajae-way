@@ -17,6 +17,10 @@ export interface WorkQueueRow {
 	readonly last_error: string | null;
 }
 
+const runnable = `state = 'queued' AND NOT EXISTS (
+	SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id
+)`;
+
 export class WorkQueueGroup {
 	readonly #db: GroupDb;
 
@@ -68,17 +72,19 @@ export class WorkQueueGroup {
 
 	getQueued(originKey: string): WorkQueueRow[] {
 		return this.#db
-			.prepare(
-				"SELECT * FROM work_queue WHERE conversation_origin_key = ? AND state = 'queued' ORDER BY created_at, rowid",
-			)
+			.prepare(`SELECT * FROM work_queue WHERE conversation_origin_key = ? AND ${runnable} ORDER BY created_at, rowid`)
 			.all(originKey) as WorkQueueRow[];
+	}
+
+	openCount(): number {
+		return (this.#db.prepare(`SELECT COUNT(*) AS n FROM work_queue WHERE ${runnable}`).get() as { n: number }).n;
 	}
 
 	listQueuedOrigins(): string[] {
 		return (
 			this.#db
 				.prepare(
-					"SELECT conversation_origin_key FROM work_queue WHERE state = 'queued' GROUP BY conversation_origin_key ORDER BY MIN(created_at), conversation_origin_key",
+					`SELECT conversation_origin_key FROM work_queue WHERE ${runnable} GROUP BY conversation_origin_key ORDER BY MIN(created_at), conversation_origin_key`,
 				)
 				.all() as Array<{ conversation_origin_key: string }>
 		).map((row) => row.conversation_origin_key);
@@ -99,7 +105,7 @@ export class WorkQueueGroup {
 	getByName(tx: WriteTx, originKey: string, name: string): WorkQueueRow | undefined {
 		return (
 			(this.#db
-				.prepare("SELECT * FROM work_queue WHERE conversation_origin_key = ? AND name = ? AND state = 'queued'")
+				.prepare(`SELECT * FROM work_queue WHERE conversation_origin_key = ? AND name = ? AND ${runnable}`)
 				.getWithWrite(tx, originKey, name) as WorkQueueRow | null) ?? undefined
 		);
 	}

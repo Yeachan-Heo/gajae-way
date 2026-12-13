@@ -342,6 +342,12 @@ export class StoreCore {
 				`SELECT message_id, origin_key, origin_ref_json, body, source, state, turn_role, turn_state, turn_op_ref, bound_session_id, received_at, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = inbound_messages.message_id) AS cutover_id FROM inbound_messages WHERE (state <> 'done' OR turn_state IN ('bound','accepted')) AND ${quarantine("inbound", "inbound_messages", "message_id")} ORDER BY received_at, message_id`,
 			),
 			...work,
+			queued: read<OpenWorkRows["queued"][number]>(
+				`SELECT w.id, w.name, w.conversation_origin_key, w.text, q.cutover_id
+				FROM work_queue w LEFT JOIN broker_quarantine q ON q.kind = 'work' AND q.subject_id = 'queue:' || w.id
+				WHERE w.state = 'queued' AND ${scope === "all" ? "1 = 1" : scope === "quarantined" ? "q.cutover_id IS NOT NULL" : "q.cutover_id IS NULL"}
+				ORDER BY w.created_at, w.rowid`,
+			),
 			monitors: read<OpenWorkRows["monitors"][number]>(
 				`SELECT monitor_events.event_id, monitor_events.monitor_id, monitors.name AS monitor_name, monitor_events.event_type, monitor_events.stage, monitor_events.batch_id, monitor_events.fired_at, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = monitor_events.event_id) AS cutover_id FROM monitor_events LEFT JOIN monitors ON monitors.monitor_id = monitor_events.monitor_id WHERE monitor_events.stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet') AND ${quarantine("monitor", "monitor_events", "event_id")} ORDER BY monitor_events.fired_at, monitor_events.event_id`,
 			),

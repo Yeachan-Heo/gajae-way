@@ -7,7 +7,7 @@ import { LOOPBACK_ORIGIN, originKey } from "@gajae-gateway/protocol";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { type DatabaseStartupError, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
-test("schema 45 preserves schema 44 queue history and permits inactive name reuse", async () => {
+test("schema 46 preserves schema 45 queue history and permits inactive name reuse", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-queue-migration-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -23,7 +23,7 @@ test("schema 45 preserves schema 44 queue history and permits inactive name reus
 				lane_attempt_name TEXT, created_at TEXT NOT NULL, last_error TEXT,
 				UNIQUE(conversation_origin_key, name)
 			);
-			DELETE FROM schema_migrations WHERE version = 45;
+			DELETE FROM schema_migrations WHERE version = 46;
 			INSERT INTO work_queue VALUES ('history', 'discord/channel/queue', 'reuse', 'task', '/tmp', NULL, NULL, NULL, NULL, 'removed', NULL, '2026-01-01', 'retained');
 		`);
 		old.close();
