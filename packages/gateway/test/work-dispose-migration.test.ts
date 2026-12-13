@@ -7,6 +7,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
 		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
+		CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
+		CREATE TABLE conversation_context_state (origin_key TEXT PRIMARY KEY, floor_row_id INTEGER NOT NULL DEFAULT 0);
+		INSERT INTO conversation_context_state VALUES ('empty', 120);
 		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);`);
 		const states = ["running", "attempt_ended", "awaiting_operator", "awaiting_checks", "stalled", "done", "aborted"];
@@ -34,6 +37,11 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		});
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
+		// With all context pruned, v45 must still advance past the floor independently of the journal.
+		db.exec(
+			"INSERT INTO conversation_context (message_id, origin_key, body, received_at) VALUES ('new', 'empty', 'hello', 'now')",
+		);
+		expect(db.query("SELECT context_row_id FROM conversation_context").get()).toEqual({ context_row_id: 121 });
 		db.exec("UPDATE lane_jobs SET state = 'disposed' WHERE job_id = 'job-0'");
 		db.exec(
 			"INSERT INTO work_journal (entity,entity_key,event_type,row_json,recorded_at) VALUES ('lane_job','job-0','lane_job_disposed','{}','disposed')",
