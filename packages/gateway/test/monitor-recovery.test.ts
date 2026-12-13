@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -2300,10 +2301,12 @@ describe("monitor overlap policy (issue #83)", () => {
 });
 
 describe("#702: an exhausted event held on an unresolvable authoring turn", () => {
-	test("#910: hourly pending retries stop at the next slot but a late result is still harvested", async () => {
+	async function hourlyPendingTurn() {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
+		const sessionPort = fakeSessionPort(async () => "[]");
+		attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
 		const registry = new MonitorRegistry(db);
 		const { monitorId } = registry.add({
 			name: "hourly",
@@ -2328,8 +2331,8 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		});
 		const pointer = JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] });
 		db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
-		const sessionPort = fakeSessionPort(async () => "[]");
 		sessionPort.seedOperation(opRef, "s1", "in_flight");
+		let clock = slot.getTime() + 3_600_000;
 		const propagator = new MonitorPropagator({
 			database: db,
 			registry,
@@ -2337,9 +2340,27 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(db),
 			emit: () => {},
-			now: () => slot.getTime() + 3_600_000,
+			now: () => clock,
 		});
 		propagators.push(propagator);
+		return {
+			db,
+			monitorId,
+			eventId,
+			opRef,
+			slot,
+			pointer,
+			sessionPort,
+			propagator,
+			advance: (ms: number) => {
+				clock += ms;
+			},
+			now: () => clock,
+		};
+	}
+
+	test("#910: hourly pending retries stop at the next slot but a late result is still harvested", async () => {
+		const { db, eventId, opRef, pointer, sessionPort, propagator } = await hourlyPendingTurn();
 		await propagator.reconcile();
 		expect(stage(db, eventId)).toBe("failed");
 		const status = sessionPort.status.bind(sessionPort);
@@ -2355,6 +2376,96 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(db.monitors.authoredOutput(eventId)).toBe("late result");
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
+
+	test("operator reset preserves multiple overdue cron retry attempts and their backoff", async () => {
+		const { db, eventId, opRef, pointer, sessionPort, propagator, advance, now } = await hourlyPendingTurn();
+		sessionPort.status = async () => ({ operationRef: opRef, status: { status: "unknown" }, summaryCompleted: false });
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed_no_retry");
+		const firedAt = db.monitors.eventGet(eventId)?.fired_at;
+		expect(db.transaction((tx) => db.monitors.eventOperatorRetry(tx, eventId, now()))).toEqual({
+			retried: true,
+			previousStage: "failed_no_retry",
+		});
+		for (let attempt = 1; attempt <= 3; attempt++) {
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(attempt);
+			expect(db.monitors.eventGet(eventId)?.fired_at).toBe(firedAt);
+			expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+			// Store timestamps use wall time; align the completed attempt with the injected clock.
+			const raw = new Database(join(home, "gateway.db"));
+			try {
+				raw
+					.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+					.run(new Date(now()).toISOString(), eventId);
+			} finally {
+				raw.close();
+			}
+			await propagator.reconcile();
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(attempt);
+			advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempt] ?? 0) + 60_000);
+		}
+		expect(sessionPort.sendAttempts).toHaveLength(0);
+	});
+
+	for (const ambiguous of [false, true]) {
+		test(
+			ambiguous
+				? "unlinked cron slot does not expire ambiguous payload.at claimants"
+				: "unlinked cron slot expires by payload.at rather than fired_at and harvests a late result",
+			async () => {
+				const { db, monitorId, eventId, opRef, slot, pointer, sessionPort, propagator, now } =
+					await hourlyPendingTurn();
+				// A replay dispatched at the following slot: computing the deadline
+				// from fired_at would incorrectly give this event another hour.
+				const raw = new Database(join(home, "gateway.db"));
+				const firedAt = new Date(now()).toISOString();
+				const payloadJson = JSON.stringify({ at: slot.toISOString() });
+				try {
+					raw
+						.query("UPDATE monitor_slots SET event_id = NULL WHERE monitor_id = ? AND slot_at = ?")
+						.run(monitorId, slot.toISOString());
+					raw
+						.query("UPDATE monitor_events SET payload_json = ?, fired_at = ?, updated_at = ? WHERE event_id = ?")
+						.run(payloadJson, firedAt, firedAt, eventId);
+				} finally {
+					raw.close();
+				}
+				if (ambiguous) {
+					const other = crypto.randomUUID();
+					createEvent(db, { eventId: other, monitorId, eventType: "hourly.tick", payloadJson, firedAt });
+					updateEvent(db, other, "authored_no_delivery");
+				}
+				const status = sessionPort.status.bind(sessionPort);
+				sessionPort.status = async () => ({
+					operationRef: opRef,
+					status: { status: "unknown" },
+					summaryCompleted: false,
+				});
+				await propagator.reconcile();
+				expect(stage(db, eventId)).toBe(ambiguous ? "failed" : "failed_no_retry");
+				expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(1);
+				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+				if (!ambiguous) {
+					expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_unresolved");
+					sessionPort.status = status;
+					sessionPort.seedOperation(
+						opRef,
+						"s1",
+						"terminal_ok",
+						JSON.stringify([{ eventId, note: "legacy late result" }]),
+					);
+					await propagator.reconcile();
+					expect(stage(db, eventId)).toBe("authored_no_delivery");
+					expect(db.monitors.authoredOutput(eventId)).toBe("legacy late result");
+					expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+				}
+				expect(sessionPort.sendAttempts).toHaveLength(0);
+			},
+		);
+	}
 
 	async function heldSkipMonitor(status: "unknown" | "throws" | "accepted" | "in_flight", batchSize = 1) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-702-"));

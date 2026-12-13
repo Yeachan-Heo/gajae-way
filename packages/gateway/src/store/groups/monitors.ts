@@ -779,6 +779,9 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 			return { retried: false, reason: "dispatch_in_flight" };
 		}
+		// Attempts increment again on dispatch; the reset budget belongs to the
+		// operator, not the original slot, even across a gateway restart.
+		this.#core.metaSet(`monitor_operator_retry:${eventId}`, nowIso);
 		return { retried: true, previousStage: row.stage };
 	}
 
@@ -1169,12 +1172,23 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		return (row?.n ?? 0) > 0;
 	}
 
-	/** Whether this exact scheduled slot was claimed for the event. */
-	slotOwnsEvent(monitorId: string, slotAt: string, eventId: string): boolean {
-		const row = this.#db
-			.prepare("SELECT COUNT(*) AS n FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
-			.get(monitorId, slotAt, eventId) as { n: number } | null;
-		return (row?.n ?? 0) > 0;
+	/** Resolve the slot governing this retry, never an operator-granted budget. */
+	scheduledRetrySlot(event: MonitorEventDbRow): string | undefined {
+		if (this.#core.metaGet(`monitor_operator_retry:${event.event_id}`) !== undefined) return;
+		// A linked claim is authoritative. For null claims fired_at is dispatch
+		// time; only the unique, exact cron payload identifies the scheduled instant.
+		const slot = this.#db
+			.prepare(
+				`SELECT s.slot_at FROM monitor_events e JOIN monitor_slots s ON s.monitor_id = e.monitor_id
+				WHERE e.event_id = ? AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND ((s.event_id = e.event_id AND s.slot_at = e.fired_at)
+					OR (s.event_id IS NULL AND s.slot_at <= e.fired_at AND e.payload_json = json_object('at', s.slot_at)
+						AND NOT EXISTS (SELECT 1 FROM monitor_events other WHERE other.monitor_id = e.monitor_id
+							AND other.payload_json = e.payload_json AND other.event_id <> e.event_id)))
+				ORDER BY s.event_id IS NULL LIMIT 1`,
+			)
+			.get(event.event_id) as { slot_at: string } | null;
+		return slot?.slot_at;
 	}
 
 	slotCursor(monitorId: string): string | undefined {
@@ -1200,6 +1214,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
+			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 		}
 		const slots = this.#db
 			.prepare(
