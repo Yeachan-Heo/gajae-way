@@ -3639,10 +3639,14 @@ async function createInboundTurnLifecycle(
 	// even when its text happens to equal the fallback notice.
 	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
 	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
+	// A base sweep may already have erased the payload. Never submit new
+	// content under that consumed id: adapters may still remember it.
+	const missingClaim = !firstTerminalRow && terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId);
 	let terminalPartOffset =
-		terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
-		firstTerminalRow !== undefined &&
-		(JSON.parse(firstTerminalRow.payloadJson) as { text?: unknown }).text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE
+		missingClaim ||
+		(terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
+			firstTerminalRow !== undefined &&
+			(JSON.parse(firstTerminalRow.payloadJson) as { text?: unknown }).text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)
 			? 1
 			: 0;
 	/**
@@ -3691,7 +3695,7 @@ async function createInboundTurnLifecycle(
 	 * so a replayed or reconciled answer can never post it twice.
 	 */
 	const deliverTerminalLine = (text: string, partIndex = 0) => {
-		if (partIndex === 0 && text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) terminalPartOffset = 0;
+		if (!missingClaim && partIndex === 0 && text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) terminalPartOffset = 0;
 		partIndex += terminalPartOffset;
 		const deliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, partIndex);
 		if (
@@ -4151,7 +4155,12 @@ async function createInboundTurnLifecycle(
 			local.map((step) => step.body),
 			voiceTurn,
 		);
-		if (source === "terminal" && !planned[0]?.post && planned[0]?.body === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)
+		if (
+			!missingClaim &&
+			source === "terminal" &&
+			!planned[0]?.post &&
+			planned[0]?.body === TERMINAL_TEXT_UNRECOVERABLE_NOTICE
+		)
 			terminalPartOffset = 0;
 		for (let index = 0; index < planned.length; index++) {
 			const terminalIndex = index + terminalPartOffset;

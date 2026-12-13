@@ -53,6 +53,7 @@ import {
 } from "./session-port";
 import {
 	deterministicInterimDeliveryId,
+	deterministicTerminalDeliveryId,
 	isRelayTransportFailure,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
 	TailCapacityError,
@@ -511,6 +512,7 @@ interface TerminalTextLateWatch {
 	readonly nextProbeAt: number;
 	/** The pending notice was accepted by the delivery hook. */
 	readonly noticed: boolean;
+	readonly legacyNotice?: boolean;
 }
 
 function parseTerminalTextLateWatch(value: string | undefined): TerminalTextLateWatch | undefined {
@@ -521,7 +523,13 @@ function parseTerminalTextLateWatch(value: string | undefined): TerminalTextLate
 		if (!Number.isSafeInteger(watch.probes) || (watch.probes ?? -1) < 0) return undefined;
 		if (typeof watch.nextProbeAt !== "number" || !Number.isFinite(watch.nextProbeAt)) return undefined;
 		if (typeof watch.noticed !== "boolean") return undefined;
-		return { since: watch.since, probes: watch.probes!, nextProbeAt: watch.nextProbeAt, noticed: watch.noticed };
+		return {
+			since: watch.since,
+			probes: watch.probes!,
+			nextProbeAt: watch.nextProbeAt,
+			noticed: watch.noticed,
+			legacyNotice: watch.legacyNotice === true,
+		};
 	} catch {
 		return undefined;
 	}
@@ -1429,6 +1437,37 @@ export class PersonaSessionManager {
 		);
 	}
 
+	#checkedLegacyNotices = false;
+
+	// Scan once on startup, anchoring the deadline to the original notice, not
+	// the restart. The probe still requires the exact bound op's terminal proof.
+	#adoptRecentNotices(): void {
+		const now = this.now();
+		const candidates = this.#database.inbox.recentTerminalNotices(
+			new Date(now - TERMINAL_TEXT_LATE_DEADLINE_MS).toISOString(),
+			new Date(now).toISOString(),
+			TERMINAL_TEXT_UNRECOVERABLE_NOTICE,
+		);
+		for (const row of candidates) {
+			const key = terminalTextLateKey(row.origin_key, row.turn_op_ref);
+			if (
+				!this.canDeliverLate(row.origin_key) ||
+				this.#database.core.metaGet(key) !== undefined ||
+				row.delivery_id !== deterministicTerminalDeliveryId(row.origin_key, row.message_id, 0)
+			)
+				continue;
+			const watch: TerminalTextLateWatch = {
+				since: Date.parse(row.created_at),
+				probes: 0,
+				nextProbeAt: 0,
+				noticed: true,
+				legacyNotice: true,
+			};
+			this.#database.core.metaSet(key, JSON.stringify(watch));
+		}
+		this.#checkedLegacyNotices = true;
+	}
+
 	/**
 	 * Recovers nonterminal turns, pending inputs, terminal turns' unresolved held
 	 * steers and undelivered escalation notices after restart. A notice intent is
@@ -1437,6 +1476,7 @@ export class PersonaSessionManager {
 	 */
 	recover(): Promise<void> {
 		if (this.#stopped) return Promise.resolve();
+		if (!this.#checkedLegacyNotices) this.#adoptRecentNotices();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
@@ -2731,6 +2771,10 @@ class OriginActor {
 		}
 		const now = this.#manager.now();
 		const expired = now - current.since >= TERMINAL_TEXT_LATE_DEADLINE_MS;
+		if (expired && current.legacyNotice) {
+			database.core.metaDelete(key);
+			return;
+		}
 		if (!expired && now < current.nextProbeAt) return;
 		const turn: InboundTurn = {
 			originKey: this.originKey,
@@ -2742,6 +2786,11 @@ class OriginActor {
 		};
 		const found = await this.#readLateTerminalText(turn, sessionId);
 		if (this.#stopped || this.#manager.stopped) return;
+		if (current.legacyNotice && (found === "lost" || found?.text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)) {
+			// A real answer identical to the notice is already in slot zero.
+			database.core.metaDelete(key);
+			return;
+		}
 		if (found && found !== "lost") {
 			const lifecycle = await this.#manager.startTurn({
 				originKey: this.originKey,

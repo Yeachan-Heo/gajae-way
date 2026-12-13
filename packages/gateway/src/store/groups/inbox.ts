@@ -879,6 +879,28 @@ export class InboxGroup {
 		}>;
 	}
 
+	/** Base settled pending results with a single terminal claim and no watch. */
+	recentTerminalNotices(since: string, through: string, text: string) {
+		return this.#db
+			.prepare(`
+			SELECT i.origin_key, i.message_id, i.turn_op_ref, d.delivery_id, d.created_at
+			FROM deliveries d JOIN inbound_messages i ON i.origin_key = d.origin_key
+				AND i.terminal_delivery_id = json_object('0', d.delivery_id)
+			WHERE d.created_at > ? AND d.created_at <= ?
+				AND CASE WHEN json_valid(d.payload_json) THEN json_extract(d.payload_json, '$.text') END = ?
+				AND i.turn_role = 'trigger' AND i.turn_state = 'done' AND i.state = 'done'
+				AND i.turn_op_ref IS NOT NULL AND i.bound_session_id IS NOT NULL AND i.turn_epoch IS NOT NULL
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+		`)
+			.all(since, through, text) as Array<{
+			origin_key: string;
+			message_id: string;
+			turn_op_ref: string;
+			delivery_id: string;
+			created_at: string;
+		}>;
+	}
+
 	nonterminalOrigins(): readonly string[] {
 		return this.#db
 			.prepare(

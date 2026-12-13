@@ -40,6 +40,9 @@ async function until(check: () => boolean, message: string, timeoutMs = 15_000):
 test.each([
 	"empty",
 	"notice",
+	"completed",
+	"pruned",
+	"old",
 	"matching answer",
 ])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
 	const legacyNotice = slot !== "empty";
@@ -112,7 +115,19 @@ test.each([
 					replyToMessageId: triggerId,
 				}),
 			});
+			db.outbox.confirm(tx, legacyId);
+			if (slot === "completed" || slot === "old") db.inbox.turnComplete(tx, opRef);
 		});
+		if (slot === "notice") {
+			db.transaction((tx) => db.outbox.prune(tx, 7 * 86400000, Date.now() + 8 * 86400000));
+			expect(db.outbox.get(legacyId)?.state).toBe("confirmed");
+		}
+		if (slot === "pruned") {
+			// A base-version sweep already removed the confirmed payload.
+			const raw = new Database(config.dbPath);
+			raw.query("DELETE FROM deliveries WHERE delivery_id = ?").run(legacyId);
+			raw.close();
+		}
 	}
 
 	const start = async (database: Store) => {
@@ -139,7 +154,26 @@ test.each([
 	const lateKey = `terminal-text-late:${originKey}#${opRef}`;
 
 	// Recovery finds the op terminal with its output pending and holds it inside the window.
+	if (slot === "old") offsetMs = 31 * MINUTE;
 	await start(db);
+	if (slot === "old") {
+		expect(db.core.metaGet(lateKey)).toBeUndefined();
+		return;
+	}
+	if (slot === "completed") {
+		await until(() => db.core.metaGet(lateKey) !== undefined, "completed base trigger was skipped", 3000);
+		expect(rows()).toHaveLength(1);
+		port.pending.delete(opRef);
+		offsetMs += 3 * MINUTE;
+		await restart();
+		await until(() => db.core.metaGet(lateKey) === undefined, "adopted watch was not cleared");
+		expect(db.outbox.get(legacyId)?.state).toBe("confirmed");
+		expect(rows()).toContainEqual({
+			deliveryId: deterministicTerminalDeliveryId(originKey, triggerId, 1),
+			payload: expect.objectContaining({ text: answer, replyToMessageId: triggerId }),
+		});
+		return;
+	}
 	await until(() => db.core.metaGet(`terminal_text_miss:${opRef}`) !== undefined, "first miss was not recorded");
 	expect(db.inbox.turnRow(opRef)?.turn_state).toBe("accepted");
 	// Past the window: the trigger settles with the pending notice in its thread, no answer yet.
@@ -161,7 +195,12 @@ test.each([
 	port.pending.delete(opRef);
 	offsetMs += 2 * MINUTE;
 	await restart();
-	const answerId = deterministicTerminalDeliveryId(originKey, triggerId, slot === "notice" ? 1 : 0);
+	const answerId = deterministicTerminalDeliveryId(
+		originKey,
+		triggerId,
+		slot === "notice" || slot === "pruned" ? 1 : 0,
+	);
+	if (slot === "pruned") expect(db.outbox.get(legacyId)).toBeUndefined();
 	await until(() => rows().some((row) => row.deliveryId === answerId), "late answer was not posted");
 	await until(() => db.core.metaGet(lateKey) === undefined, "late watch was not cleared");
 	expect(rows().find((row) => row.deliveryId === answerId)?.payload).toMatchObject({
@@ -174,6 +213,10 @@ test.each([
 		lateKey,
 		JSON.stringify({ since: personaNow() - 4 * MINUTE, probes: 1, nextProbeAt: 0, noticed: true }),
 	);
+	const prune = () => db.transaction((tx) => db.outbox.prune(tx, 7 * 86400000, Date.now() + 8 * 86400000));
+	db.transaction((tx) => db.outbox.confirm(tx, answerId));
+	prune();
+	expect(db.outbox.get(answerId)?.state).toBe("confirmed");
 	await restart();
 	await until(() => db.core.metaGet(lateKey) === undefined, "replayed late watch was not cleared");
 	const delivered = rows();
@@ -181,6 +224,8 @@ test.each([
 	expect(delivered.filter((row) => row.deliveryId === pendingNoticeId)).toHaveLength(1);
 	expect(delivered).toHaveLength(slot === "notice" ? 3 : 2);
 	expect(port.sendAttempts.filter((send) => send.opRef === opRef)).toHaveLength(1);
+	prune();
+	expect(db.outbox.get(answerId)).toBeUndefined();
 }, 60_000);
 
 test("the documented rollback gate detects late watches even after their triggers settle", async () => {
