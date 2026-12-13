@@ -476,8 +476,7 @@ test("a stale dispatch with rejected persistence recovers the stored answer ([SI
 		expect(database.inbox.pendingByOrigin().find((row) => row.origin_key === originKey(target))?.n).toBe(1);
 		// The owner was woken for the stored answer (reconcile's recovered guard
 		// must not duplicate the dispatch's own recovery wake).
-		expect(state.notifications.length).toBeGreaterThanOrEqual(1);
-		expect(new Set(state.notifications)).toEqual(new Set([originKey(target)]));
+		expect(state.notifications).toEqual([originKey(target)]);
 		// Final stage is `authored` (spoken stored answer, report pending) and
 		// this attempt's lease is released.
 		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
@@ -516,8 +515,7 @@ test("a stale dispatch with rejected persistence recovers the stored answer (dif
 		expect(database.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
 		// The owner was woken for the stored answer (reconcile's recovered guard
 		// must not duplicate the dispatch's own recovery wake).
-		expect(state.notifications.length).toBeGreaterThanOrEqual(1);
-		expect(new Set(state.notifications)).toEqual(new Set([originKey(target)]));
+		expect(state.notifications).toEqual([originKey(target)]);
 	} finally {
 		await closeRaceState({ database, directory });
 	}

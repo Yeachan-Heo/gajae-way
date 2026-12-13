@@ -1855,6 +1855,7 @@ export class MonitorPropagator {
 						if (!row) continue;
 						const intentId = `monitor-event-intent:${entry.eventId}`;
 						const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
+						let reportInserted = false;
 						const authoredOk = this.#database.transaction((tx) => {
 							const authored = this.#database.monitors.authorFenced(
 								tx,
@@ -1875,7 +1876,7 @@ export class MonitorPropagator {
 										replyText: entry.note,
 									}),
 								});
-							if (reportable) this.#enqueueMonitorReport(tx, monitor, row, entry.note as string);
+							if (reportable) reportInserted = this.#enqueueMonitorReport(tx, monitor, row, entry.note as string);
 							return true;
 						});
 						if (!authoredOk) {
@@ -1894,7 +1895,7 @@ export class MonitorPropagator {
 						// Wake the closure queue so the atomically admitted intent is
 						// processed in the same run (no restart needed).
 						this.#memory.enqueueExistingId(intentId);
-						if (reportable && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+						if (reportInserted && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
 						this.#emit({
 							eventId: entry.eventId,
 							monitorId: monitor.monitorId,
@@ -2946,6 +2947,7 @@ export class MonitorPropagator {
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
 		const intentId = `monitor-event-intent:${eventId}`;
 		let recovered: ChatMessagePayload | undefined;
+		let reportInserted = false;
 		const result = this.#database.transaction((tx) => {
 			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, noDelivery);
 			if (updated) {
@@ -2962,7 +2964,7 @@ export class MonitorPropagator {
 							replyText: note,
 						}),
 					});
-				if (reportable && monitor) this.#enqueueMonitorReport(tx, monitor, eventRow, note);
+				if (reportable && monitor) reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, note);
 			} else {
 				// Row update failed (authorFenced returned false): persisted output
 				// already exists and is immutable (snowykr on #842). The STORED
@@ -2995,12 +2997,8 @@ export class MonitorPropagator {
 					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 					return false;
 				}
-				if (
-					reportable &&
-					monitor &&
-					!this.#database.inbox.messageExists(`${MONITOR_REPORT_MESSAGE_ID_PREFIX}${eventId}`)
-				)
-					this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
+				if (monitor?.reportTo && this.#isReportableResult(monitor, eventRow, storedOutput))
+					reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
@@ -3036,17 +3034,9 @@ export class MonitorPropagator {
 			this.#deliver?.(recovered);
 		}
 		if (this.#database.memory.get(intentId)) this.#memory.enqueueExistingId(intentId);
-		// A refused row update re-enqueued its STORED answer above; wake its
-		// reportTo conversation so the recovered note is actually delivered.
-		if (
-			!result &&
-			reportable &&
-			monitor?.reportTo &&
-			this.#database.inbox.messageExists(`${MONITOR_REPORT_MESSAGE_ID_PREFIX}${eventId}`)
-		)
-			this.#notifyMonitorReport(monitor.reportTo);
-		// Only notify if the row was successfully updated and is reportable.
-		if (result && reportable && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+		// A pending channel delivery can keep the event open across many sweeps.
+		// Only the transaction that admitted the report should wake its recipient.
+		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
 		// Only emit stage if the row was actually updated.
 		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
 	}
@@ -3121,10 +3111,10 @@ export class MonitorPropagator {
 		monitor: MonitorRecord,
 		event: { readonly event_id: string; readonly event_type: string },
 		note: string,
-	): void {
+	): boolean {
 		const target = monitor.reportTo;
-		if (!target) return;
-		this.#database.inbox.enqueue(tx, {
+		if (!target) return false;
+		return this.#database.inbox.enqueue(tx, {
 			messageId: `${MONITOR_REPORT_MESSAGE_ID_PREFIX}${event.event_id}`,
 			originKey: originKey(target),
 			originRefJson: JSON.stringify(target),
