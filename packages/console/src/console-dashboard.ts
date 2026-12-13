@@ -5,7 +5,7 @@ import { stripVTControlCharacters } from "node:util";
 import type { GatewayStatusResult, SessionListResult, WorkJobsResult } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import { formatDuration, originId } from "../../admin/src/format";
-import { parseUpdateArgs, runUpdate, type UpdateResult } from "../../cli/src/update";
+import { CORE_BINARIES, parseUpdateArgs, resolveBinDir, runUpdate, type UpdateResult } from "../../cli/src/update";
 import metadata from "../../gateway/package.json";
 import { clip, Table } from "./tui-components";
 import { ANSIRenderer, type Color, KeyboardInput, redact, terminalDimensions } from "./tui-core";
@@ -27,6 +27,13 @@ export interface ConsoleOptions {
 }
 const PANELS: ConsolePanel[] = ["status", "sessions", "lanes", "updates", "logs"];
 const UNAVAILABLE = "Unavailable (not exposed by gateway)";
+
+// The console runs under Bun. Resolve the CLI symlink, not the runtime or a package shim.
+async function installedBinDir(): Promise<string | undefined> {
+	const cli = Bun.which("gajaeway", { PATH: process.env.PATH ?? "" });
+	const dir = cli && (await resolveBinDir(undefined, cli));
+	return dir && CORE_BINARIES.every((name) => Bun.which(join(dir, name))) ? dir : undefined;
+}
 
 /** Bounded reads avoid loading a potentially multi-gigabyte daemon log. */
 async function tailLog(path: string): Promise<string[]> {
@@ -102,6 +109,7 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 	let notice = "";
 	let rss = UNAVAILABLE;
 	let update: UpdateResult | undefined;
+	let binDir: string | undefined;
 	let checkedAt: string | undefined;
 	let updateError = "";
 	let confirming = false;
@@ -285,8 +293,10 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 		notice = "Checking updates…";
 		draw();
 		try {
-			update = await runUpdate({ args: parseUpdateArgs(["--check"]), home, gatewaySocketPath: socket });
-			updateError = "";
+			binDir = await installedBinDir();
+			const args = parseUpdateArgs(binDir ? ["--check", "--bin-dir", binDir] : ["--check"]);
+			update = await runUpdate({ args, home, gatewaySocketPath: socket });
+			updateError = !binDir && !update.upToDate ? "Cannot apply: put the gajaeway binary installation on PATH." : "";
 		} catch {
 			update = undefined;
 			updateError = "Update check unavailable";
@@ -346,12 +356,12 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 			if (key === "q" || (event.isCtrl && key === "c")) break;
 			if (confirming) {
 				if (key === "escape") confirming = false;
-				else if (key === "enter") {
+				else if (key === "enter" && binDir) {
 					confirming = false;
 					notice = "Applying update…";
 					draw();
 					try {
-						update = await runUpdate({ args: parseUpdateArgs([]), home, gatewaySocketPath: socket });
+						update = await runUpdate({ args: parseUpdateArgs(["--bin-dir", binDir]), home, gatewaySocketPath: socket });
 						notice = update.upToDate ? "Already up to date" : "Update applied";
 					} catch {
 						notice = "Update failed; inspect the installation before retrying.";
@@ -384,9 +394,9 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 			} else if (key === "u" || key === "a") {
 				panel = 3;
 				if (!update) await checkUpdate();
-				if (update && !update.upToDate) confirming = true;
+				if (binDir && update && !update.upToDate) confirming = true;
 			} else if (PANELS[panel] === "sessions") {
-				if (key === "down") selected = Math.min(sessions.length - 1, selected + 1);
+				if (key === "down" && sessions.length) selected = Math.min(sessions.length - 1, selected + 1);
 				if (key === "up") selected = Math.max(0, selected - 1);
 				if (key === "i" || key === "enter") inspecting = !inspecting;
 			} else if (PANELS[panel] === "logs") {

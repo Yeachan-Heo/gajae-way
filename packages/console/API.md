@@ -1,4 +1,4 @@
-# Console public API
+# Console workspace API
 
 `@gajae-gateway/console` is a Bun-native terminal UI package. Import the API from the package root. Rendering uses ANSI escape sequences; interactive keyboard input requires a TTY. Applications own component layout and dispatch keys to components.
 
@@ -70,7 +70,7 @@ try {
 | `readSecretLine(prompt?: string): Promise<string>` | Read a line without echoing characters or masks. |
 | `close(): void` | Idempotently detach listeners, restore prior raw-mode state, discard queued keys, and reject pending reads. |
 
-End-of-input, stream failure, and reads after close reject. Line reads reject on Ctrl+C/Ctrl+D. Do not overlap line reads with other reads. Always close the reader in `finally`; it owns terminal raw-mode lifetime.
+End-of-input, stream failure, and reads after close reject. Line reads reject on Ctrl+C/Ctrl+D. Do not overlap line reads with other reads. A second reader on the same TTY stream throws until the first closes. Always close the reader in `finally`; it owns terminal raw-mode lifetime.
 
 ```ts
 import { KeyboardInput } from "@gajae-gateway/console";
@@ -291,7 +291,7 @@ Status, sessions, and lanes use `gateway.status`, `session.list`, and `work.jobs
 | Up / Down | Select a session or scroll log lines. |
 | `i` / Enter in Sessions | Toggle selected-session inspection. |
 | `r` | Refresh; also check updates when in Updates. |
-| `u` / `a` | Open Updates, check if needed, and request confirmation when an update is available. |
+| `u` / `a` | Open Updates and check if needed. Applying an available update requires `gajaeway` on PATH with `gajaeway-gateway` beside the resolved executable. |
 | Enter / Escape during confirmation | Apply update / cancel. Applying can modify the installation. |
 | `d` | Request diagnostics through `ops.cycle`. |
 | `g` | Report cleanup unavailable; no garbage-collection RPC is implemented. |
@@ -355,13 +355,13 @@ const consoleCode = await dispatchConsoleCommand(["--panel", "logs"], {
 ```
 
 ```sh
-gajaeway setup
-gajaeway setup --adapters discord --owner 123456789 --discord-app-id 987654321
-gajaeway setup --from-env --adapters telegram
-gajaeway setup --status
-gajaeway --socket /tmp/gajaeway-demo/gateway.sock console --panel sessions
-gajaeway-console --help
-gajaeway-console console --panel logs
+bun packages/console/src/main.ts setup
+bun packages/console/src/main.ts setup --adapters discord --owner 123456789 --discord-app-id 987654321
+bun packages/console/src/main.ts setup --from-env --adapters telegram
+bun packages/console/src/main.ts setup --status
+GAJAEWAY_SOCKET_PATH=/tmp/gajaeway-demo/gateway.sock bun packages/console/src/main.ts console --panel sessions
+bun packages/console/src/main.ts --help
+bun packages/console/src/main.ts console --panel logs
 ```
 
 For isolated verification, use a temporary home, a test-only socket, injected input/output, and mocked credential validation. Do not use production credentials or invoke update confirmation against an installed production binary.

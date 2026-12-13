@@ -89,6 +89,46 @@ describe("keyboard", () => {
 		await expect(pending).rejects.toThrow("closed");
 		expect(states).toEqual([true, false]);
 	});
+	for (const wasRaw of [false, true]) {
+		test(`TTY ownership rejects overlapping readers and restores initial raw=${wasRaw} for sequential readers`, async () => {
+			const input: TerminalInput & PassThrough = new PassThrough();
+			input.isTTY = true;
+			input.isRaw = wasRaw;
+			input.pause();
+			const states: boolean[] = [];
+			input.setRawMode = (enabled) => {
+				input.isRaw = enabled;
+				states.push(enabled);
+			};
+			const output = { write() {} };
+			const first = new KeyboardInput(input, output);
+			try {
+				const listeners = input.listenerCount("keypress");
+				expect(() => new KeyboardInput(input, output)).toThrow("already owns this TTY");
+				expect(input.listenerCount("keypress")).toBe(listeners);
+				expect(states).toEqual([true]);
+				input.write("a");
+				expect((await first.readKey()).key).toBe("a");
+			} finally {
+				first.close();
+			}
+			expect(input.isRaw).toBe(wasRaw);
+			expect(input.isPaused()).toBe(true);
+			const second = new KeyboardInput(input, output);
+			try {
+				first.close();
+				expect(() => new KeyboardInput(input, output)).toThrow("already owns this TTY");
+				input.write("b");
+				expect((await second.readKey()).key).toBe("b");
+			} finally {
+				second.close();
+			}
+			expect(input.isRaw).toBe(wasRaw);
+			expect(input.isPaused()).toBe(true);
+			expect(input.listenerCount("keypress")).toBe(0);
+			expect(states).toEqual(wasRaw ? [true, true] : [true, false, true, false]);
+		});
+	}
 	test("EOF rejects pending reads", async () => {
 		const f = fixture();
 		try {

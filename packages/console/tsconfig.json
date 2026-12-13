@@ -3,7 +3,7 @@
 	"compilerOptions": {
 		"module": "ESNext",
 		"noEmit": false,
-		"rootDir": "src",
+		"rootDir": "..",
 		"outDir": "dist"
 	},
 	"include": ["src"]

@@ -1,7 +1,7 @@
 {
 	"name": "@gajae-gateway/console",
 	"version": "0.1.0",
-	"private": false,
+	"private": true,
 	"type": "module",
 	"description": "Bun-native TUI library for gajaeway setup and console commands.",
 	"license": "AGPL-3.0-only",
@@ -30,9 +30,6 @@
 	"scripts": {
 		"build": "bun build src/index.ts src/main.ts --outdir dist --target bun --format esm && tsc -p tsconfig.build.json",
 		"prepack": "bun run build"
-	},
-	"publishConfig": {
-		"access": "public"
 	},
 	"peerDependencies": {
 		"@gajae-gateway/sdk": "^0.4.0",

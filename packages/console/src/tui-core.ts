@@ -40,6 +40,8 @@ export interface TerminalOutput {
 }
 export type TerminalInput = Readable & { isTTY?: boolean; isRaw?: boolean; setRawMode?(enabled: boolean): unknown };
 
+const activeTTYReaders = new WeakSet<TerminalInput>();
+
 function outputText(output: TerminalOutput, text: string): void {
 	output.write(text);
 	output.flush?.();
@@ -102,13 +104,14 @@ export class KeyboardInput {
 		input?: TerminalInput,
 		private readonly output: TerminalOutput = Bun.stdout.writer(),
 	) {
+		this.raw = input ?? process.stdin;
+		if (this.raw.isTTY && activeTTYReaders.has(this.raw)) throw new Error("A keyboard reader already owns this TTY");
 		this.ownsInput = input === undefined;
 		this.input =
 			input ??
 			(Readable.fromWeb(
 				Bun.stdin.stream() as unknown as import("node:stream/web").ReadableStream<Uint8Array>,
 			) as TerminalInput); // Bun stream -> Web Streams API -> Node Readable
-		this.raw = input ?? process.stdin;
 		this.wasRaw = this.raw.isRaw ?? false;
 		this.wasPaused = this.input.isPaused();
 		if (this.raw.isTTY) {
@@ -121,6 +124,7 @@ export class KeyboardInput {
 		this.input.on("close", this.onEnd);
 		this.input.on("error", this.onError);
 		this.input.resume();
+		if (this.raw.isTTY) activeTTYReaders.add(this.raw);
 	}
 
 	private readonly onKey = (text: string | undefined, key: Key): void => {
@@ -216,6 +220,7 @@ export class KeyboardInput {
 		if (!this.wasPaused && this.input.listenerCount("data") > 1) this.input.resume();
 		this.queue.length = 0;
 		this.rejectPending(new Error("Keyboard input is closed"));
+		activeTTYReaders.delete(this.raw);
 	}
 }
 

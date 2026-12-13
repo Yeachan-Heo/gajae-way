@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GajaewayClient } from "@gajae-gateway/sdk";
@@ -314,6 +314,48 @@ describe("console dashboard", () => {
 		f.client.data["session.list"] = { sessions: [] };
 		await f.run(["2", "q"]);
 		expect(f.renderer.current.toLowerCase()).toMatch(/no (active )?sessions/);
+	});
+
+	test("empty navigation keeps the first arriving session selected", async () => {
+		const f = await fixture();
+		f.client.data["session.list"] = { sessions: [] };
+		await f.run([
+			"2",
+			"down",
+			() => {
+				f.client.data = responses();
+			},
+			"r",
+			"q",
+		]);
+		expect(f.renderer.output).toContain("> discord");
+	});
+
+	test.each([true, false])("only confirms a complete binary installation: %s", async (complete) => {
+		const f = await fixture();
+		await copyFile("/bin/sh", join(f.home, "gajaeway"));
+		if (complete) await copyFile("/bin/sh", join(f.home, "gajaeway-gateway"));
+		const original = process.env.PATH;
+		const updater = spyOn(updates, "runUpdate").mockResolvedValue({
+			current: "1.0.0",
+			latest: "1.1.0",
+			tag: "v1.1.0",
+			repo: "test/repo",
+			checkedOnly: true,
+			upToDate: false,
+			installed: [],
+		});
+		try {
+			process.env.PATH = f.home;
+			await f.run(["4", "a", "enter", "q"]);
+			expect(updater.mock.calls.map(([options]) => options.args.check)).toEqual(complete ? [true, false] : [true]);
+			const expected = complete ? await realpath(f.home) : undefined;
+			for (const [options] of updater.mock.calls) expect(options.args.binDir).toBe(expected);
+			expect(f.renderer.output).toContain(complete ? "Apply update and restart" : "Cannot apply");
+		} finally {
+			process.env.PATH = original;
+			updater.mockRestore();
+		}
 	});
 
 	test("no update available prevents update application", async () => {

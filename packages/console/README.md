@@ -1,5 +1,7 @@
 # @gajae-gateway/console
 
+Private workspace package, not distributed through npm or tagged releases. From the repository root, run `bun run --cwd packages/console build` before importing it. Launch with `bun packages/console/dist/main.js --help`.
+
 A lightweight, Bun-native terminal UI library for building gajaeway setup and console commands. It provides ANSI rendering, keyboard input handling, and basic interactive components without external TUI or CLI dependencies.
 
 ## Main exports
