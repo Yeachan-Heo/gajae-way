@@ -205,6 +205,7 @@ interface AuthoringTurnPointer {
 	readonly sessionId: string;
 	readonly opRef: string;
 	readonly eventIds: readonly string[];
+	readonly manualCron?: boolean;
 	readonly sizeRolled?: boolean;
 }
 
@@ -631,7 +632,8 @@ export class MonitorPropagator {
 			return eventId;
 		}
 		this.#emit({ eventId, monitorId, eventType, firedAt: slotAt.toISOString(), stage: "admitted" });
-		const key = `${monitorId}\u0000${eventType}`;
+		// Manual monitor.test submissions must never inherit a slot deadline.
+		const key = `slot:${monitorId}\u0000${eventType}`;
 		if (monitor.burstPolicy === "serialize") {
 			void this.#dispatch([eventId]);
 			return eventId;
@@ -1354,28 +1356,18 @@ export class MonitorPropagator {
 				readinessFailure = undefined;
 			};
 			try {
-				const slot =
-					monitor.trigger.kind === "cron" && claimed.find((row) => this.#database.monitors.isScheduledSlot(row));
-				const period = slot ? cronPeriodMs(monitor, slot.fired_at) : undefined;
-				if (period && period <= 2_147_483_647) {
-					periodAlarm = setTimeout(() => {
-						console.warn(
-							`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
-						);
-					}, period);
-					periodAlarm.unref();
-				}
 				// Recheck after waiting for the origin, not just at admission. Only
-				// untouched scheduled slots can yield to a newer queued batch.
+				// the durable turn pointer proves possible submission: reconcile
+				// increments dispatch_attempts even before the first prompt.
 				if (
-					period &&
+					monitor.trigger.kind === "cron" &&
 					!resumeTurn &&
-					!replayedBatch &&
 					monitor.burstPolicy === "coalesce" &&
 					monitor.overlap === "queue"
 				) {
 					for (const row of [...claimed]) {
-						const rowPeriod = row === slot ? period : cronPeriodMs(monitor, row.fired_at);
+						if (!this.#database.monitors.isScheduledSlot(row)) continue;
+						const rowPeriod = cronPeriodMs(monitor, row.fired_at);
 						if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
 						const successor = this.#database.transaction((tx) =>
 							this.#database.monitors.eventSkipForNewerSlot(tx, row.event_id, leaseId, batchId, now()),
@@ -1385,6 +1377,21 @@ export class MonitorPropagator {
 						this.#emitStage(row, "skipped");
 					}
 					if (!claimed.length) return;
+				}
+				// A catch-up batch covers the window through its newest surviving slot.
+				const slot =
+					monitor.trigger.kind === "cron" && claimed.every((row) => this.#database.monitors.isScheduledSlot(row))
+						? claimed.reduce((latest, row) => (row.fired_at > latest.fired_at ? row : latest))
+						: undefined;
+				const period = slot && cronPeriodMs(monitor, slot.fired_at);
+				const deadline = slot && period ? Date.parse(slot.fired_at) + period : undefined;
+				if (period && period <= 2_147_483_647) {
+					periodAlarm = setTimeout(() => {
+						console.warn(
+							`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
+						);
+					}, period);
+					periodAlarm.unref();
 				}
 				if (!resumeTurn) {
 					const liveSessionId = this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId;
@@ -1671,6 +1678,10 @@ export class MonitorPropagator {
 					sessionId,
 					opRef,
 					eventIds: authoringEventIds,
+					...(monitor.trigger.kind === "cron" &&
+					(reusedOpRef === undefined ? !slot : (resumeTurn ?? savedTurn)?.manualCron)
+						? { manualCron: true }
+						: {}),
 					...(resumeTurn?.sizeRolled || (reusedOpRef !== undefined && savedTurn?.sizeRolled)
 						? { sizeRolled: true }
 						: {}),
@@ -1701,7 +1712,11 @@ export class MonitorPropagator {
 					originKey: sessionOriginKey,
 					text: prompt,
 					opRef,
-					...(period ? { maxWaitMs: period } : {}),
+					...(deadline !== undefined
+						? { maxWaitMs: Math.max(0, deadline - now()) }
+						: monitor.trigger.kind === "cron" && !turn.manualCron && (resumeTurn || replayedBatch)
+							? { maxWaitMs: 0 } // Legacy saved turns may have lost their slot to retention. Probe only.
+							: {}),
 					...(reusedOpRef === undefined && this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined
 						? { sampleContext: true }
 						: {}),
@@ -3317,6 +3332,7 @@ function parseAuthoringTurnPointer(raw: string): AuthoringTurnPointer | undefine
 		sessionId: record.sessionId,
 		opRef: record.opRef,
 		eventIds,
+		...(record.manualCron === true ? { manualCron: true } : {}),
 		...(record.sizeRolled === true ? { sizeRolled: true } : {}),
 	};
 }

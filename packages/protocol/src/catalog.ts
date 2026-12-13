@@ -703,7 +703,7 @@ export interface MonitorEventRecord {
 	readonly eventType: string;
 	readonly firedAt: string;
 	readonly stage: string;
-	/** For a `skipped` event: the in-flight predecessor that held the monitor's slot (issue #83). */
+	/** For a `skipped` event: the event ID of the in-flight predecessor blocking overlap or the newer scheduled successor covering this slot. */
 	readonly skippedBy?: string;
 	/** Historical authority hold; stage remains the recorded historical stage. */
 	readonly quarantined?: boolean;

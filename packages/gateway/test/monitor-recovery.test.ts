@@ -2645,6 +2645,12 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			);
 		}
 
+		const request = sessionPort.request.bind(sessionPort);
+		let requests = 0;
+		sessionPort.request = (input) => {
+			requests++;
+			return request(input);
+		};
 		const originalStatus = sessionPort.status.bind(sessionPort);
 		const statusCalls: Array<{ sessionId: string; opRef: string }> = [];
 		sessionPort.status = async (input) => {
@@ -2680,6 +2686,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			priorOpRef,
 			priorSessionId,
 			statusCalls,
+			requests,
 			sessionPort,
 			prompts: () => prompts,
 			pointerAtPrompt: () => pointerAtPrompt,
@@ -2689,6 +2696,13 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 	function expectOldPointerStatus(result: Awaited<ReturnType<typeof dispatchWithPriorPointer>>): void {
 		expect(result.statusCalls).toContainEqual({ sessionId: result.priorSessionId, opRef: result.priorOpRef });
 	}
+
+	test("a saved cron turn without a retained slot is probed without restarting a wait", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight" });
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);
+	});
 
 	test("dispatch does not author fresh when existing pointer status is unknown", async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-unknown-dispatch-"));

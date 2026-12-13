@@ -574,12 +574,13 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 					JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
 					JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
 					WHERE current.event_id = ? AND newer_slot.slot_at > current_slot.slot_at
-					AND newer.stage IN ('admitted','batched') AND newer.dispatch_attempts = 0
+					AND newer.stage IN ('admitted','batched')
+					AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
 					AND newer.batch_id IS NOT ?
 					ORDER BY newer_slot.slot_at DESC, newer.rowid DESC LIMIT 1
 				)
 				UPDATE monitor_events SET stage = 'skipped', skipped_by = (SELECT event_id FROM successor), updated_at = ?
-				WHERE event_id = ? AND stage = 'batched' AND batch_id = ? AND dispatch_attempts = 0
+				WHERE event_id = ? AND stage = 'batched' AND batch_id = ?
 				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
 				AND EXISTS (SELECT 1 FROM successor)
 				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
@@ -1253,7 +1254,11 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		}
 		const slots = this.#db
 			.prepare(
-				"DELETE FROM monitor_slots WHERE rowid IN (SELECT t.rowid FROM monitor_slots t WHERE t.slot_at < ? AND t.slot_at < (SELECT MAX(m.slot_at) FROM monitor_slots m WHERE m.monitor_id = t.monitor_id) LIMIT ?)",
+				`DELETE FROM monitor_slots WHERE rowid IN (
+					SELECT t.rowid FROM monitor_slots t WHERE t.slot_at < ?
+					AND t.slot_at < (SELECT MAX(m.slot_at) FROM monitor_slots m WHERE m.monitor_id = t.monitor_id)
+					AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event_id = t.event_id)
+					LIMIT ?)`,
 			)
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 		return { events: events.length, slots };

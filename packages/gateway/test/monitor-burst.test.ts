@@ -19,7 +19,7 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 	});
 	const hour = 3_600_000;
 	let now = Math.ceil(Date.now() / hour) * hour + 900_000;
-	const dispatchTime = now + 2 * hour;
+	const dispatchTime = now + 3 * hour - 30_000;
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	const prompts: string[] = [];
@@ -61,11 +61,16 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 		await Bun.sleep(300);
 		now += hour;
 		const newest = fire();
+		const manual = pipeline.submit(monitor.monitorId, "changed", {});
 		await Bun.sleep(300);
+		const swept = database.transaction((tx) =>
+			database.monitors.sweep(tx, { historyCutoff: new Date(now).toISOString(), batch: 10 }),
+		);
 		release.resolve();
 		await pipeline.drain();
-		expect(prompts).toHaveLength(2);
-		expect(budgets).toEqual([hour, hour]);
+		expect(budgets).toEqual([0, 30_000, undefined]);
+		expect(swept.slots).toBe(0);
+		expect(prompts[2]).toContain(manual);
 		expect(prompts[1]).toContain(newest);
 		expect(prompts[1]).toContain(new Date(now - hour).toISOString());
 		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "skipped", skipped_by: newest });
@@ -73,6 +78,86 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 		release.resolve();
 		await pipeline.drain();
 		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("restart skips a never-prompted stale batched slot in favor of the newest queued slot", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
+	const databasePath = join(directory, "gateway.db");
+	let database: Store | undefined;
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(databasePath);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "hourly-restart",
+			trigger: { kind: "cron", schedule: "15 * * * *", timezone: "UTC" },
+			eventTypes: ["changed"],
+			burstPolicy: "coalesce",
+			overlap: "queue",
+		});
+		const hour = 3_600_000;
+		const staleAt = Math.ceil(Date.now() / hour) * hour + 900_000;
+		const now = staleAt + hour;
+		const stale = crypto.randomUUID();
+		const newest = crypto.randomUUID();
+		const store = database;
+		store.transaction((tx) => {
+			for (const [eventId, slotAt] of [
+				[stale, staleAt],
+				[newest, now],
+			] as const) {
+				expect(
+					store.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt: new Date(slotAt).toISOString(),
+						eventId,
+						eventType: "changed",
+						payloadJson: "{}",
+						overlap: "queue",
+					}),
+				).toMatchObject({ admitted: true, skippedBy: undefined });
+			}
+			// Model interruption after batching but before acquiring the origin and submitting a prompt.
+			store.monitors.eventUpdate(tx, stale, "batched", "interrupted-batch");
+			expect(store.monitors.eventAcquireLease(tx, stale, "previous-process", "expired-lease", 60_000, staleAt)).toBe(
+				true,
+			);
+		});
+		database.close();
+		database = undefined;
+		database = await Store.open(databasePath);
+		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "batched", dispatch_attempts: 0 });
+		expect(database.monitors.eventLiveLeaseOwner(stale, now)).toBeUndefined();
+		expect(database.core.metaGet(`monitor_authoring_turn:${stale}`)).toBeUndefined();
+		expect(database.monitors.eventGet(newest)).toMatchObject({ stage: "admitted", dispatch_attempts: 0 });
+		const submitted: string[][] = [];
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId: "event-session" }),
+			respond: async (_, text) => {
+				const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+				submitted.push(events.map(({ eventId }) => eventId));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" })));
+			},
+		});
+		pipeline = new MonitorPropagator({
+			database,
+			registry: new MonitorRegistry(database),
+			sessionPort,
+			now: () => now,
+			memory: { enqueueExistingId() {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "skipped", skipped_by: newest });
+		expect(submitted).toEqual([[newest]]);
+		expect(database.monitors.eventGet(newest)).toMatchObject({ stage: "authored_no_delivery" });
+	} finally {
+		await pipeline?.drain();
+		database?.close();
 		await rm(directory, { recursive: true, force: true });
 	}
 });
