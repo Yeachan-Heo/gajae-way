@@ -65,6 +65,57 @@ test("changing legacy channelTarget updates effective publication and explicit n
 		expect(registry.get(monitorId)).toMatchObject({ channelTarget: null, publication: { kind: "none" } });
 	}));
 
+test("migrated legacy routing supports target changes, unrelated updates, clearing, and explicit publication", () =>
+	fixture(async (registry, reopen) => {
+		const targetA = { ...target, mentionUserIds: ["123456789012345678"] };
+		const targetB = {
+			origin: { ...target.origin, conversationId: "other" },
+			mentionUserIds: ["234567890123456789", "345678901234567890"],
+		};
+		const { monitorId } = registry.add({ ...spec, channelTarget: targetA });
+		const migrated = await reopen();
+		expect(migrated.get(monitorId)).toMatchObject({
+			channelTarget: targetA,
+			publication: { kind: "target", target: targetA },
+		});
+
+		migrated.update({ monitorId, channelTarget: targetB });
+		expect(migrated.get(monitorId)).toMatchObject({
+			channelTarget: targetB,
+			publication: { kind: "target", target: targetB },
+		});
+		migrated.update({ monitorId, name: "renamed" });
+		expect(migrated.get(monitorId)).toMatchObject({
+			name: "renamed",
+			channelTarget: targetB,
+			publication: { kind: "target", target: targetB },
+		});
+
+		migrated.update({ monitorId, channelTarget: null });
+		expect(migrated.get(monitorId)).toMatchObject({ channelTarget: null, publication: { kind: "owner" } });
+		migrated.update({ monitorId, channelTarget: targetB });
+		migrated.update({ monitorId, publication: { kind: "none" } });
+		expect(migrated.get(monitorId)).toMatchObject({ channelTarget: null, publication: { kind: "none" } });
+		migrated.update({ monitorId, publication: { kind: "target", target: targetA } });
+		expect(migrated.get(monitorId)).toMatchObject({
+			channelTarget: null,
+			publication: { kind: "target", target: targetA },
+		});
+		migrated.update({ monitorId, enabled: false });
+		expect(migrated.get(monitorId)).toMatchObject({
+			enabled: false,
+			channelTarget: null,
+			publication: { kind: "target", target: targetA },
+		});
+		migrated.update({ monitorId, publication: { kind: "target", target: targetB } });
+		expect(migrated.get(monitorId)).toMatchObject({
+			channelTarget: null,
+			publication: { kind: "target", target: targetB },
+		});
+		migrated.update({ monitorId, publication: { kind: "owner" } });
+		expect(migrated.get(monitorId)).toMatchObject({ channelTarget: null, publication: { kind: "owner" } });
+	}));
+
 for (const [label, configuration] of Object.entries({
 	null: { publication: null },
 	string: { publication: "none" },
