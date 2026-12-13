@@ -35,7 +35,7 @@ import {
 	type BrokerOperationRecord,
 	isBrokerPromptBusyRefusal,
 } from "../store/groups/bindings";
-import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable } from "./broker";
+import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "./broker";
 import {
 	type FailedTransportCause,
 	type FailedTurnEvidence,
@@ -818,11 +818,7 @@ export class BrokerSessionPort implements SessionPort {
 				// An unavailable broker cannot vouch for the persisted session; reusing
 				// it would only move the failure to the first send, where it is no
 				// longer retryable. Surface it so the caller can wait for readiness.
-				if (
-					error instanceof BrokerAuthorityError ||
-					error instanceof GjcCommandQueueTimeoutError ||
-					isBrokerUnavailable(error)
-				)
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
 					throw error;
 				// Any other inspect failure (unparsable output, process timeout) keeps the binding.
 				indexed = true;
@@ -1111,11 +1107,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
-				if (
-					error instanceof BrokerAuthorityError ||
-					error instanceof GjcCommandQueueTimeoutError ||
-					isBrokerUnavailable(error)
-				)
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
 					throw error;
 				const code = sdkErrorCode(error);
 				if (!isSessionGoneCode(code)) return;

@@ -4,7 +4,7 @@ import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
-import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
+import { GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "../src/orchestrator/broker";
 import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
@@ -452,7 +452,10 @@ test("a local CLI queue timeout keeps its type through the session port sanitize
 });
 
 for (const persisted of [false, true]) {
-	test(`a ${persisted ? "persisted" : "fresh"} bind propagates an inspect CLI queue timeout with its metadata (#749)`, async () => {
+	test.each([
+		"typed",
+		"sanitized",
+	])(`a ${persisted ? "persisted" : "fresh"} bind propagates a %s inspect CLI queue timeout (#749)`, async (kind) => {
 		const timeout = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.inspect", 30001);
 		let failInspect = !persisted;
 		let createCalls = 0;
@@ -464,7 +467,7 @@ for (const persisted of [false, true]) {
 			}
 			if (args.includes("inspect")) {
 				inspectCalls++;
-				if (failInspect) throw timeout;
+				if (failInspect) throw kind === "typed" ? timeout : new Error(timeout.message);
 				return {
 					exitCode: 0,
 					stdout: JSON.stringify({ ok: true, result: { session: { sessionId: args.at(-1), live: true } } }),
@@ -480,15 +483,19 @@ for (const persisted of [false, true]) {
 			failInspect = true;
 		}
 		const failure = await port.bind(input).catch((error: unknown) => error);
-		expect(failure).toBe(timeout);
-		expect(failure).toMatchObject({
-			timeoutMs: 30000,
-			queueLength: 4,
-			poolOccupancy: 16,
-			poolSize: 16,
-			operation: "session.inspect",
-			queueWaitMs: 30001,
-		});
+		expect(isCliQueueTimeout(failure)).toBe(true);
+		expect(isBrokerUnavailable(failure)).toBe(false);
+		if (kind === "typed") {
+			expect(failure).toBe(timeout);
+			expect(failure).toMatchObject({
+				timeoutMs: 30000,
+				queueLength: 4,
+				poolOccupancy: 16,
+				poolSize: 16,
+				operation: "session.inspect",
+				queueWaitMs: 30001,
+			});
+		}
 		expect(createCalls).toBe(1);
 		expect(inspectCalls).toBe(persisted ? 2 : 1);
 		expect(database.bindings.getSessionRecord(input.originKey)).toMatchObject({
