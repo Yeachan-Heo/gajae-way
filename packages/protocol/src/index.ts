@@ -64,8 +64,6 @@ export {
 	type OpsCycleResult,
 	type OpsDeliveriesParams,
 	type OpsDeliveriesResult,
-	type OpsHoldsAbandonParams,
-	type OpsHoldsAbandonResult,
 	type OpsHoldsResult,
 	type OpsRedeliverParams,
 	type OpsSloParams,

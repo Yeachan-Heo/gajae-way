@@ -1476,20 +1476,6 @@ export class PersonaSessionManager {
 		return reports;
 	}
 
-	/**
-	 * Operator abandonment (#859): clears the durable hold markers of one
-	 * pending trigger so neither recovery nor the drain keeps it. A settled or
-	 * unknown opRef is refused; only the named hold is touched.
-	 */
-	async abandonHold(opRef: string): Promise<{ readonly cleared: boolean; readonly reason?: string }> {
-		for (const actor of this.#actors.values()) {
-			const outcome = await actor.enqueue(async () => await actor.abandonHold(opRef));
-			if (outcome === undefined) continue;
-			if (outcome.cleared || outcome.reason !== "unknown_op_ref") return outcome;
-		}
-		return { cleared: false, reason: "unknown_op_ref" };
-	}
-
 	/** Blocking holds recorded by the last timed-out drainForRestart (#859). */
 	#lastDrainBlockers: GatewayHoldReport[] = [];
 
@@ -1765,7 +1751,7 @@ type BoundTurn = PersonaTurnIdentity & {
 	answerWanted: boolean;
 	/** Only blocked restart probes are shared across the drain loop's short polling interval. */
 	restartDrainVerdict?: { checkedAtMs: number; blocked: true };
-	activeAfterHoldBound?: boolean;
+	activeUntilTerminal?: boolean;
 	/**
 	 * The relay that owned this turn is gone (died mid-turn, or the turn was
 	 * adopted after a restart): its content will never arrive on a stream, so
@@ -2044,21 +2030,11 @@ class OriginActor {
 		if (firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs) {
 			const report = await beforeDeadline(this.#statusForRecovery(bound.sessionId, opRef), deadlineMs);
 			if (!report || this.#stopped || this.#manager.stopped || report.operationRef !== opRef) return true;
-			// Unreadable status cannot undo positive post-bound evidence.
-			switch (report.status.status) {
-				case "accepted":
-				case "in_flight":
-					bound.activeAfterHoldBound = true;
-					return true;
-				case "terminal_ok":
-				case "failed":
-					bound.activeAfterHoldBound = false;
-					return false;
-				case "unknown":
-					return bound.activeAfterHoldBound === true;
-				default:
-					return true;
-			}
+			this.#recordActivity(bound, report);
+			return (
+				bound.activeUntilTerminal === true ||
+				(report.status.status !== "unknown" && !isTerminalStatus(report.status.status))
+			);
 		}
 		const verdict = bound.restartDrainVerdict;
 		if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
@@ -2101,36 +2077,12 @@ class OriginActor {
 		return reports;
 	}
 
-	/**
-	 * Operator abandonment (#859): clears the durable hold markers of one
-	 * pending trigger so neither recovery nor the drain keeps it. Settled or
-	 * unknown opRefs are refused; only the named hold's fence is lifted - its
-	 * answer path is closed by the operator's explicit instruction, never by a
-	 * fallback.
-	 */
-	async abandonHold(opRef: string): Promise<{ readonly cleared: boolean; readonly reason?: string }> {
-		const database = this.#manager.database;
-		const trigger = database.inbox.turnRow(opRef);
-		if (!trigger || trigger.origin_key !== this.originKey || !openHoldTrigger(trigger))
-			return { cleared: false, reason: "unknown_op_ref" };
-		if (database.core.metaGet(escalatedHoldKey(opRef)) === undefined)
-			return { cleared: false, reason: "not_escalated" };
-		if (this.#current?.turn.opRef === opRef) return { cleared: false, reason: "current_turn" };
-		this.#manager.database.transaction((tx) => {
-			completeInboundTurn(this.#manager.database, tx, opRef, "retired");
-		});
-		for (const [key, bound] of [...this.#retired]) {
-			if (bound.turn.opRef !== opRef) continue;
-			await bound.tail?.close().catch(() => {});
-			this.#retired.delete(key);
-			this.#clearRetiredReattach(bound);
-			await this.#notifyReleased(bound);
-		}
-		this.#manager.log(
-			`retired_hold_abandoned origin=${this.originKey} opRef=${opRef} session=${trigger.bound_session_id ?? "none"} source=operator`,
-			"warn",
-		);
-		return { cleared: true };
+	/** Age and inconclusive reads cannot erase evidence of a running producer. */
+	#recordActivity(bound: BoundTurn, report: StatusReport): void {
+		if (report.operationRef !== bound.turn.opRef) return;
+		const status = report.status.status;
+		if (status === "accepted" || status === "in_flight") bound.activeUntilTerminal = true;
+		else if (isTerminalStatus(status)) bound.activeUntilTerminal = false;
 	}
 
 	/** True unless the held operation is reported settled and its host process is proven exited. */
@@ -2138,14 +2090,10 @@ class OriginActor {
 		try {
 			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
 			if (this.#stopped || this.#manager.stopped) return true;
+			this.#recordActivity(bound, report);
 			const port = this.#manager.port;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
-			if (
-				report.operationRef !== bound.turn.opRef ||
-				report.status.status === "accepted" ||
-				report.status.status === "in_flight" ||
-				port.hostExited === undefined
-			)
+			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal || port.hostExited === undefined)
 				return true;
 			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) !== true;
 		} catch {
@@ -2869,6 +2817,7 @@ class OriginActor {
 				if (turn.state === "bound")
 					this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, turn.opRef));
 				const bound = await this.#adoptRecoveredTurn(turn, sessionId, retired, knownTerminal);
+				this.#recordActivity(bound, status);
 				await this.#reconcileBound(bound);
 				if (!bound.retired && this.#current === bound) await this.#steerPending();
 				return;
@@ -5149,6 +5098,7 @@ class OriginActor {
 		let report: StatusReport;
 		try {
 			report = knownReport ?? (await this.#statusOf(bound));
+			this.#recordActivity(bound, report);
 		} catch (error) {
 			if (this.#stopped || this.#manager.stopped) return;
 			// Endpoint/registry loss cannot prove producer exit. Only the separately

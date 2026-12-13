@@ -14,7 +14,6 @@ import {
 	encodeFrame,
 	type Frame,
 	FrameDecoder,
-	type GatewayHoldReport,
 	type HelloPayload,
 	isChatPlatform,
 	isPlatformMessageId,
@@ -2191,36 +2190,8 @@ async function handleRequest(
 			});
 			return;
 		case "ops.holds": {
-			// Owner-gated like every ops verb: a hold list names origins and opRefs.
 			const holds = await runtime.personaSessions.listHolds();
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { holds } });
-			return;
-		}
-		case "ops.holds.abandon": {
-			// Explicit operator instruction (#859): the bounded drain and the cancel
-			// status are the primary path; this settles exactly one named stale
-			// hold whose fence outlived every bound, never a batch operation.
-			const params = (request.params ?? {}) as { opRef?: unknown; confirm?: unknown };
-			if (typeof params.opRef !== "string" || params.opRef.length === 0 || params.opRef.length > 256)
-				throw new ProtocolError("invalid_params", "opRef must be a non-empty string");
-			if (params.confirm !== true)
-				throw new ProtocolError(
-					"invalid_params",
-					"abandoning a hold discards its pending answer fence; rerun with --confirm",
-				);
-			const outcome = await runtime.personaSessions.abandonHold(params.opRef);
-			if (!outcome.cleared)
-				throw new ProtocolError(
-					"verb_failed",
-					`hold ${params.opRef} was not abandoned: ${outcome.reason ?? "unknown"}`,
-				);
-			const holds: GatewayHoldReport[] = [];
-			connection.write({
-				v: PROFILE_VERSION,
-				type: "response",
-				id: request.id,
-				result: { cleared: true, opRef: params.opRef, holds },
-			});
 			return;
 		}
 		case "session.list": {

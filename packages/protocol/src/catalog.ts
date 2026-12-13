@@ -1325,19 +1325,6 @@ export interface OpsHoldsResult {
 	readonly holds: readonly GatewayHoldReport[];
 }
 
-export interface OpsHoldsAbandonParams {
-	/** The op-ref of the hold to abandon; only one hold is touched. */
-	readonly opRef: string;
-	/** Must be true: abandonment discards the hold's pending-answer fence. */
-	readonly confirm: true;
-}
-
-export interface OpsHoldsAbandonResult {
-	readonly cleared: true;
-	readonly opRef: string;
-	readonly holds: readonly GatewayHoldReport[];
-}
-
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1527,7 +1514,6 @@ export interface VerbCatalogV01 {
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
 	"ops.holds": { params: undefined; result: OpsHoldsResult };
-	"ops.holds.abandon": { params: OpsHoldsAbandonParams; result: OpsHoldsAbandonResult };
 
 	"ops.cycle": { params: OpsCycleParams | undefined; result: OpsCycleResult };
 }
@@ -1585,7 +1571,6 @@ export const VERBS_V01 = [
 	"ops.slo",
 	"ops.cycle",
 	"ops.holds",
-	"ops.holds.abandon",
 ] as const;
 export const EVENTS_V01 = [
 	"chat.message",

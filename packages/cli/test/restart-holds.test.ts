@@ -141,7 +141,7 @@ describe("restart drain blocking-origin detail (#859)", () => {
 	});
 });
 
-describe("operator hold commands (#859)", () => {
+describe("read-only hold commands (#859)", () => {
 	test("ops holds lists durable escalated holds naming origins and opRefs", async () => {
 		const holds = [
 			{
@@ -219,13 +219,13 @@ describe("operator hold commands (#859)", () => {
 		}
 	});
 
-	test("ops holds abandon clears the hold only with --confirm", async () => {
+	test("ops holds abandon is rejected even with --confirm before connecting", async () => {
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const lines: string[] = [];
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
-			return { cleared: true, originKey: "loopback/loopback/discord-thread" } as T;
+			return {} as T;
 		};
 		client.close = async () => {};
 		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
@@ -233,8 +233,10 @@ describe("operator hold commands (#859)", () => {
 		const previousExit = process.exitCode;
 		try {
 			await main(["--socket", "/test/holds.sock", "ops", "holds", "abandon", "turn-9", "--confirm"]);
-			expect(requests).toEqual([{ verb: "ops.holds.abandon", params: { opRef: "turn-9", confirm: true } }]);
-			expect(lines.join("\n")).toContain("turn-9");
+			expect(process.exitCode).toBe(2);
+			expect(connect).not.toHaveBeenCalled();
+			expect(requests).toEqual([]);
+			expect(lines).toEqual([]);
 		} finally {
 			connect.mockRestore();
 			log.mockRestore();
@@ -255,6 +257,7 @@ describe("operator hold commands (#859)", () => {
 		try {
 			await main(["--socket", "/test/holds.sock", "ops", "holds", "abandon", "turn-9"]);
 			expect(process.exitCode).toBe(2);
+			expect(connect).not.toHaveBeenCalled();
 			expect(requests).toEqual([]);
 		} finally {
 			connect.mockRestore();
