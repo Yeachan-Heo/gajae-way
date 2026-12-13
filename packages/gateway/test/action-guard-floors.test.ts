@@ -19,6 +19,32 @@ for (const mode of ["permissive", "restricted"] as const) {
 		expect(guard.checkCommand("rm -rf /tmp/other")).toMatchObject({ refused: true, floor: "path-scope" });
 		expect(guard.checkCommand("rm -rf /home/owner/work")).toEqual({ allowed: true });
 	});
+	test(`gjc spawn floor checks chained commands and executable paths in ${mode} mode`, () => {
+		const guard = new ActionGuard({ mode, home: "/home/owner", gajaewayHome: "/home/owner/.gajaeway" });
+		for (const command of [
+			"gjc state; gjc -p",
+			"gjc state && gjc -p",
+			"/usr/local/bin/gjc",
+			"/usr/local/bin/gjc -p",
+			"/usr/local/bin/gjc --print",
+			"/usr/bin/nohup /usr/local/bin/gjc -p",
+		])
+			expect(guard.checkCommand(command), command).toMatchObject({ refused: true, floor: "gjc-direct-spawn" });
+	});
+	test(`gjc spawn floor preserves arguments and legitimate chains in ${mode} mode`, () => {
+		const guard = new ActionGuard({ mode, home: "/home/owner", gajaewayHome: "/home/owner/.gajaeway" });
+		for (const command of [
+			"gjc state",
+			"/srv/monitor-scripts/screen-check gjc state",
+			"nohup echo gjc",
+			"gajaeway work.start task 'nohup gjc -p'",
+			'gajaeway work.start task "gjc state; gjc -p"',
+			"gjc state; gjc accounts",
+			"gjc state && gjc --version",
+			"gajaeway work.start task 'gjc -p' && gjc state",
+		])
+			expect(guard.checkCommand(command), command).toEqual({ allowed: true });
+	});
 }
 
 test("gjc direct spawn floor is detected in both modes", () => {

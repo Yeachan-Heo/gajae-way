@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { resolve, sep } from "node:path";
+import { basename, resolve, sep } from "node:path";
 
 export type ActionGuardMode = "permissive" | "restricted";
 export type ActionGuardResult =
@@ -29,12 +29,13 @@ export class ActionGuard {
 		this.#gajaewayHome = resolve(options.gajaewayHome ?? process.env.GAJAEWAY_HOME ?? `${this.#home}/.gajaeway`);
 	}
 
-	checkCommand(command: string): ActionGuardResult {
+	checkCommand(input: string | readonly string[]): ActionGuardResult {
+		const command = typeof input === "string" ? input : input.join(" ");
 		if (isUnrecoverable(command))
 			return { refused: true, floor: "unrecoverable", reason: "unrecoverable command floor" };
 		if (violatesPathScope(command, this.#home, this.#gajaewayHome))
 			return { refused: true, floor: "path-scope", reason: "recursive deletion path is outside permitted scope" };
-		if (spawnsGjcDirectly(command))
+		if (typeof input === "string" ? spawnsGjcDirectly(input) : launchesGjc(input))
 			return {
 				refused: true,
 				floor: "gjc-direct-spawn",
@@ -76,79 +77,47 @@ function within(path: string, parent: string): boolean {
 	return path === parent || path.startsWith(`${parent}${sep}`);
 }
 
-/**
- * Detects patterns that attempt to spawn gjc sessions directly from a turn.
- * Blocked patterns: bare gjc, gjc -p/--print, gjc <prompt>, gjc sdk session create, tmux/nohup/setsid/screen gjc.
- * Does NOT block: gjc state, gjc accounts, gjc --version, gjc help, or other non-spawn subcommands.
- * Does NOT block: gajaeway work.start with gjc commands, legitimate gjc wrapper invocations.
- * Known bypass: complex shell syntax like printf/echo/eval, $(subshell gjc),
- * or deliberate obfuscation that doesn't literally contain 'gjc' boundaries.
- */
+// Recognize simple shell lists, keeping quoted arguments (including work payloads)
+// intact. This is not a shell interpreter: no expansions, substitutions or eval.
 function spawnsGjcDirectly(command: string): boolean {
-	// Strategy: Only block gjc invocations that spawn new sessions.
-	// Subcommands like 'state', 'accounts', 'help', etc. do not spawn sessions and are allowed.
-
-	const removeLegitimateArgs = (cmd: string): string => {
-		// Remove quoted arguments to gajaeway/work.* commands to avoid false positives
-		// e.g., 'gajaeway work.start "task" "gjc -p"' should not be blocked
-		return cmd.replace(/(?:gajaeway|work\.\w+)\s+[^;&|]*['"]([^'"]*)['"][^;&|]*/g, (match, _inside) => {
-			return match.replace(/['"][^'"]*['"]/g, "'_'");
-		});
-	};
-
-	const cleaned = removeLegitimateArgs(command);
-
-	// Block execution wrappers: tmux, nohup, setsid, screen
-	if (/\btmux\s+(?:new-session|new-window|send-keys)[\s\S]*?\bgjc\b/.test(command)) return true;
-	if (/\b(?:nohup|setsid|screen)\b[\s\S]*?\bgjc\b/.test(command)) return true;
-
-	// Block explicit spawn subcommand
-	if (/\bgjc\s+sdk\s+session\s+create\b/.test(cleaned)) return true;
-
-	// Check for bare gjc (no arguments) or gjc with only separators/redirects after it
-	if (/(?:^|[;&|]\s*|\bexec\s+)\bgjc(?:\s*(?:[;&|]|$))/.test(cleaned)) return true;
-
-	// Check for gjc with arguments
-	const gjcWithArgsMatch = /(?:^|[;&|]\s*|\bexec\s+)\bgjc\s+([^\s;&|]+)/.exec(cleaned);
-	if (gjcWithArgsMatch) {
-		const firstArg = gjcWithArgsMatch[1];
-
-		// Block print flags (-p, --print)
-		if (firstArg === "-p" || firstArg === "--print") return true;
-
-		// Known non-spawning subcommands and flags
-		// These are gjc commands that don't launch sessions, so they should be allowed
-		const nonSpawningPatterns = new Set([
-			// Informational subcommands
-			"state",
-			"--version",
-			"-v",
-			"version",
-			"help",
-			"-h",
-			"--help",
-			// Configuration/account subcommands
-			"accounts",
-			"setup",
-			"skill",
-			"move",
-			// SDK subcommands (sdk itself doesn't spawn; specific ones like 'sdk session create' are blocked separately)
-			"sdk",
-		]);
-
-		// If first arg is a flag starting with -, allow it (these are options to gjc itself, not prompts)
-		if (firstArg.startsWith("-") && !nonSpawningPatterns.has(firstArg)) {
-			// Unknown flag - but don't block flags, as they might be valid gjc options
-			return false;
+	const argv: string[] = [];
+	for (const [token] of command.matchAll(/'[^']*'|"(?:\\.|[^"\\])*"|[;&|\n]|[^\s;&|'"]+/g)) {
+		if (/^[;&|\n]$/.test(token)) {
+			if (launchesGjc(argv)) return true;
+			argv.length = 0;
+		} else {
+			argv.push(token.startsWith("'") || token.startsWith('"') ? token.slice(1, -1) : token);
 		}
+	}
+	return launchesGjc(argv);
+}
 
-		// If it's a known non-spawning subcommand, it's safe
-		if (nonSpawningPatterns.has(firstArg)) return false;
+const nonSpawning = new Set(["state", "version", "help", "accounts", "setup", "skill", "move"]);
 
-		// Otherwise, treat as a positional prompt argument and block it
-		// (e.g., 'gjc "write a function"')
-		return true;
+function launchesGjc(argv: readonly string[]): boolean {
+	let i = 0;
+	while (/^[A-Za-z_]\w*=/.test(argv[i] ?? "")) i++;
+	if (argv[i] === "exec") i++;
+	const executable = basename(argv[i++] ?? "");
+	if (executable === "gjc") {
+		const arg = argv[i];
+		if (arg === "sdk") return argv[i + 1] === "session" && argv[i + 2] === "create";
+		if (arg?.startsWith("-")) return arg === "-p" || arg === "--print";
+		return !arg || !nonSpawning.has(arg);
 	}
 
-	return false;
+	// Only inspect the wrapped command, not arbitrary arguments or later commands.
+	if (executable === "tmux") {
+		if (!["new-session", "new-window", "send-keys"].includes(argv[i++] ?? "")) return false;
+	} else if (executable !== "screen" && executable !== "nohup" && executable !== "setsid") return false;
+
+	while (argv[i]?.startsWith("-")) {
+		const option = argv[i++] ?? "";
+		if (option === "--") break;
+		if (executable === "tmux" && /^-[centsxy]$/.test(option)) i++;
+		if (executable === "screen" && /^-[cSt]$/.test(option)) i++;
+	}
+	const target = argv[i] ?? "";
+	// tmux also accepts a whole shell command in one argument.
+	return basename(executable === "tmux" ? (target.trim().split(/\s+/, 1)[0] ?? "") : target) === "gjc";
 }

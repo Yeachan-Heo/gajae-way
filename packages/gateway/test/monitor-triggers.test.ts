@@ -240,6 +240,14 @@ test("watcher and script honor allowlists and ActionGuard", async () => {
 		stopScript();
 		expect(output[0]).toContain("payload");
 		await expect(startScript([script, "rm -rf /"], 1, root, () => {})).rejects.toThrow();
+		const gjc = join(root, "gjc");
+		await writeFile(gjc, "#!/bin/sh\nexit 0\n");
+		await chmod(gjc, 0o755);
+		const alias = join(root, "alias");
+		await symlink(gjc, alias);
+		for (const path of [gjc, alias]) {
+			await expect(startScript([path, "-p"], 100_000, root, () => {})).rejects.toThrow("gjc sessions");
+		}
 	} finally {
 		await rm(root, { recursive: true, force: true });
 		await rm(outside, { recursive: true, force: true });
