@@ -2145,7 +2145,10 @@ export class BrokerSessionPort implements SessionPort {
 		let latestSpoken: Row | undefined;
 		const seenCursors = new Set<string>();
 		for (let pages = 1; pages <= 1_000; pages++) {
-			const result = await sdk("query", "transcript.list", {}, { timeoutMs: 15_000, ...(cursor ? { cursor } : {}) });
+			const readPage = () => sdk("query", "transcript.list", {}, { timeoutMs: 15_000, ...(cursor ? { cursor } : {}) });
+			// Continuations can take many reads. Keep the accumulator in this mailbox
+			// but let other origins start and compete for the slot between pages.
+			const result = cursor ? await sweepHandOn(readPage) : await readPage();
 			const envelope = JSON.parse(result.stdout) as { ok?: unknown };
 			// A refusal is the host's answer: surface its code, not a missing page.
 			if (envelope.ok === false) parseEnvelope(result, "transcript.list");

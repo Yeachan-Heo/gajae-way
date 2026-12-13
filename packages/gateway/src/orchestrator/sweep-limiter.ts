@@ -53,8 +53,8 @@ class Slot {
 		this.#available = capacity;
 	}
 
-	get priorityWaiting(): boolean {
-		return this.#priority.length > 0;
+	get waiting(): boolean {
+		return this.#priority.length > 0 || this.#waiting.length > 0;
 	}
 
 	tryAcquire(): boolean {
@@ -103,9 +103,9 @@ class Slot {
  * call. A persona sweep unit occupies an origin mailbox a user message may be
  * waiting on, so its reads are served ahead of those, one at a time, and while
  * it holds its turn it keeps the slot between its reads rather than queueing
- * behind other sweeps (it gives the slot up at a read boundary when another
- * unit's read is waiting). A unit that hands its turn on (a control operation
- * or host termination) gives the slot up too and continues with per-read
+ * behind other sweeps unless either class has a waiter at a read boundary.
+ * A unit that hands its turn on (control, host termination or transcript
+ * pagination) gives the slot up too and continues with per-read
  * acquisition, so nothing that holds the slot ever waits for a turn: there is
  * no cycle to deadlock on. Control operations (send, bind, resume, relay
  * attach) leave the sweep scope and run as ordinary interactive work.
@@ -126,8 +126,7 @@ export class SweepLimiter {
 		// A read a finished unit left behind (a fire-and-forget promise) is an ordinary sweep read.
 		if (turn && !turn.finished)
 			return await turn.serialRead(async () => {
-				// Another unit's read is waiting (e.g. a unit that handed its turn on): let it in.
-				if (turn.readSlotHeld && this.#reads.priorityWaiting) turn.dropReadSlot();
+				if (turn.readSlotHeld && this.#reads.waiting) turn.dropReadSlot();
 				if (turn.readSlotHeld) return await work();
 				await this.#reads.acquire("priority");
 				// Only a unit that holds its turn keeps the slot between reads.

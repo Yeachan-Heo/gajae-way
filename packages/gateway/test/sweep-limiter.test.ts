@@ -206,7 +206,7 @@ test("a control operation inside a sweep never waits for the sweep read slot", a
 	expect((await reading).live).toBe(true);
 });
 
-test("a persona unit keeps the read slot across its reads; other sweeps read between units", async () => {
+test("a persona unit yields to an ordinary sweep waiter at the next read boundary", async () => {
 	const limiter = new SweepLimiter();
 	const turns = new SweepTurns();
 	const order: string[] = [];
@@ -227,7 +227,32 @@ test("a persona unit keeps the read slot across its reads; other sweeps read bet
 	await unit;
 	turn.release();
 	await other;
-	expect(order).toEqual(["unit-1", "unit-2", "unit-3", "lane"]);
+	expect(order).toEqual(["unit-1", "lane", "unit-2", "unit-3"]);
+});
+
+test("transcript continuation hands off the persona turn without losing the earlier spoken answer", async () => {
+	const limiter = new SweepLimiter();
+	const turns = new SweepTurns();
+	const turn = await turns.take();
+	const held: boolean[] = [];
+	const { port, repo, sessionIds } = await ownedPort(async (args, options) => {
+		expect(options?.priority).toBe("background");
+		held.push(turn.held);
+		const next = args.includes("next-page");
+		const page = {
+			items: [{ role: "assistant", ts: new Date().toISOString(), body: next ? "[SILENT]" : "answer" }],
+			complete: next,
+			continuationCursor: "next-page",
+		};
+		return { exitCode: 0, stdout: JSON.stringify({ page }), stderr: "" };
+	});
+	const result = await limiter.runTurn(turn, () =>
+		port.fetchAssistantSince({ sessionId: sessionIds[0]!, repo, notBeforeMs: 0, preferSpoken: true }),
+	);
+	expect(held).toEqual([true, false]);
+	expect(turns.tryTake()).toBeDefined();
+	expect(result).toMatchObject({ text: "answer", pages: 2 });
+	turn.release();
 });
 
 test("a unit gives the read slot up with its turn and a finished unit leaks no slot", async () => {
