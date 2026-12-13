@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server, Socket } from "node:net";
+import { mkdtemp, rm, watch } from "node:fs/promises";
+import { createServer, type Server } from "node:net";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,15 +9,8 @@ import { encodeFrame, PROFILE_VERSION } from "@gajae-gateway/protocol";
 
 import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
-function handleGatewaySocketError(socket: Socket, error: NodeJS.ErrnoException): void {
-	// The child can exit after sending its hello but before reading our reply.
-	if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
-	socket.destroy();
-}
-
 async function startGateway(path: string): Promise<Server> {
 	const server = createServer((socket) => {
-		socket.on("error", (error) => handleGatewaySocketError(socket, error));
 		let negotiated = false;
 		socket.on("data", () => {
 			if (negotiated) return;
@@ -26,7 +19,7 @@ async function startGateway(path: string): Promise<Server> {
 				encodeFrame({
 					v: PROFILE_VERSION,
 					type: "negotiated",
-					payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
+					payload: { profileVersion: PROFILE_VERSION, capabilities: ["chat.images"] },
 				}),
 			);
 		});
@@ -41,27 +34,6 @@ async function startGateway(path: string): Promise<Server> {
 async function closeGateway(server: Server): Promise<void> {
 	await new Promise<void>((resolve) => server.close(() => resolve()));
 }
-
-describe("gateway fixture peer disconnects", () => {
-	for (const code of ["EPIPE", "ECONNRESET"]) {
-		test(`${code} during the negotiated reply closes the fixture socket`, () => {
-			const socket = new Socket();
-			handleGatewaySocketError(socket, Object.assign(new Error("peer disconnected"), { code }));
-			expect(socket.destroyed).toBe(true);
-		});
-	}
-
-	test("unrelated socket errors are not swallowed", () => {
-		const socket = new Socket();
-		const error = Object.assign(new Error("unexpected fixture failure"), { code: "EIO" });
-		try {
-			expect(() => handleGatewaySocketError(socket, error)).toThrow(error);
-			expect(socket.destroyed).toBe(false);
-		} finally {
-			socket.destroy();
-		}
-	});
-});
 
 describe("argv is resolved before any connection work", () => {
 	test("no arguments still runs the adapter", () => {
@@ -127,13 +99,22 @@ describe("the binary answers --help without booting an adapter", () => {
 });
 
 describe("startup failures terminate even with live recovery timers", () => {
+	async function waitForGateway(logPath: string): Promise<string> {
+		// Login precedes hello. Only the child's connected log confirms it read our reply.
+		const log = Bun.file(logPath);
+		for await (const _event of watch(logPath, { signal: AbortSignal.timeout(3000) })) {
+			const text = await log.text();
+			if (text.includes("Discord adapter connected to gateway.")) return text;
+		}
+		throw new Error("Discord startup log closed before gateway negotiation");
+	}
+
 	async function runLoginFixture(fail: boolean): Promise<{ code: number; stderr: string; timedOut: boolean }> {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-login-"));
 		const main = join(import.meta.dir, "../src/main.ts");
 		const gatewaySocket = join(home, "gateway.sock");
 		let gateway: Server | undefined;
 		let killChild: (() => void) | undefined;
-		let childExited: Promise<number> | undefined;
 		try {
 			gateway = await startGateway(gatewaySocket);
 			await Bun.write(join(home, "token"), "fixture-not-a-real-token");
@@ -152,13 +133,15 @@ Client.prototype.login = async function () {
 	${fail ? 'throw new Error("getaddrinfo ENOTFOUND discord.com (fixture)");' : 'console.log("fixture login succeeded"); return "fixture";'}
 };`,
 			);
+			const logPath = join(home, "adapter-discord.log");
+			await Bun.write(logPath, "");
+			const connected = fail ? undefined : waitForGateway(logPath);
 			const child = Bun.spawn([process.execPath, "--preload", preload, main], {
 				stdout: "pipe",
 				stderr: "pipe",
 				env: { PATH: process.env.PATH, HOME: home, GAJAEWAY_HOME: home },
 			});
 			killChild = () => child.kill();
-			childExited = child.exited;
 			const stderr = new Response(child.stderr).text();
 			const stdout = new Response(child.stdout).text();
 			let timedOut = false;
@@ -168,16 +151,7 @@ Client.prototype.login = async function () {
 				if (timedOut) child.kill();
 			} else {
 				// Successful startup must stay resident, then release its lock on SIGTERM.
-				let loginObserved = false;
-				for (let attempt = 0; attempt < 100; attempt++) {
-					const log = Bun.file(join(home, "adapter-discord.log"));
-					if ((await log.exists()) && (await log.text()).includes("fixture login succeeded")) {
-						loginObserved = true;
-						break;
-					}
-					await Bun.sleep(20);
-				}
-				expect(loginObserved).toBe(true);
+				expect(await connected).toContain("fixture login succeeded");
 				expect(child.exitCode).toBeNull();
 				child.kill("SIGTERM");
 			}
@@ -189,7 +163,6 @@ Client.prototype.login = async function () {
 			return { code, stderr: errorText, timedOut };
 		} finally {
 			killChild?.();
-			await childExited;
 			if (gateway) await closeGateway(gateway);
 			await rm(home, { recursive: true, force: true });
 		}

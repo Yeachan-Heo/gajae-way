@@ -761,7 +761,12 @@ test("failure classification never guesses in favour of discarding", () => {
 		"terminal-message",
 	);
 	expect(classifyRecoveryFailure(new Error("chat.send: message too long for this platform"))).toBe("terminal-message");
-	expect(classifyRecoveryFailure(Object.assign(new Error("reset"), { code: "ECONNRESET" }))).toBe("retryable");
+	for (const code of ["EPIPE", "ECONNRESET"]) {
+		expect(classifyRecoveryFailure(Object.assign(new Error("peer disconnected"), { code }))).toBe("retryable");
+	}
+	expect(classifyRecoveryFailure(Object.assign(new Error("unexpected I/O failure"), { code: "EIO" }))).toBe(
+		"write-path-unknown",
+	);
 	expect(classifyRecoveryFailure(new Error("request timed out after 5000ms"))).toBe("retryable");
 	expect(classifyRecoveryFailure(new Error("SQLITE_BUSY: database is locked"))).toBe("retryable");
 	expect(classifyRecoveryFailure(Object.assign(new Error("boom"), { code: "verb_failed" }))).toBe("write-path-unknown");
