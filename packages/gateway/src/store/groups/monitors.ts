@@ -699,17 +699,28 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	}
 
 	eventSettle(tx: WriteTx, eventId: string, stage: "delivered" | "authored"): boolean {
-		if (this.#db.prepare("SELECT 1 FROM broker_quarantine WHERE kind = 'monitor' AND subject_id = ?").get(eventId))
-			return false;
-		const row = this.#db.prepare("SELECT stage FROM monitor_events WHERE event_id = ?").get(eventId) as {
-			stage: string;
-		} | null;
+		const row = this.#db
+			.prepare(
+				`SELECT stage, monitor_id, session_origin_key, escalation_epoch FROM monitor_events WHERE event_id = ? AND ${REPLAYABLE_MONITOR}`,
+			)
+			.get(eventId) as Pick<
+			MonitorEventDbRow,
+			"stage" | "monitor_id" | "session_origin_key" | "escalation_epoch"
+		> | null;
 		if (!row) return false;
 		if (
 			stage === "delivered" &&
 			(row.stage === "authored" || (row.stage === "failed_no_retry" && this.authoredOutput(eventId) !== undefined))
 		) {
 			this.eventUpdate(tx, eventId, "delivered");
+			// Commit recovery with confirmation, even if the post-commit callback never runs.
+			// A late acknowledgment must not clear a newer streak's marker.
+			if (row.session_origin_key) {
+				const key = this.escalationKey(row.session_origin_key, row.monitor_id, row.escalation_epoch);
+				const marker = this.#core.metaGet(key);
+				if (marker && this.escalationRecovered(marker, row.monitor_id, row.session_origin_key, row.escalation_epoch))
+					this.#core.metaDelete(key);
+			}
 			return true;
 		}
 		if (stage === "authored" && row.stage === "authored") return false;
@@ -916,6 +927,21 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.get(monitorId, sessionOriginKey, epoch, eventId, eventId, eventId),
 		);
+	}
+
+	escalationKey(sessionOriginKey: string, monitorId: string, epoch: number): string {
+		return `monitor_escalation:${sessionOriginKey}:${monitorId}:epoch=${epoch}`;
+	}
+
+	escalationRecovered(marker: string, monitorId: string, origin: string, epoch: number): boolean {
+		let eventId: unknown;
+		try {
+			eventId = JSON.parse(marker)?.eventId;
+		} catch {
+			// A malformed marker remains conservative: do not duplicate an alert.
+			return false;
+		}
+		return typeof eventId === "string" && this.successAfterEventInEpoch(monitorId, origin, eventId, epoch);
 	}
 
 	eventGet(eventId: string, includeQuarantined = false): MonitorEventDbRow | undefined {

@@ -91,6 +91,36 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 	};
 }
 
+test("a stale escalation read cannot overwrite a concurrent winner or enqueue a duplicate", async () => {
+	const f = await reviewFixture();
+	const get = f.database.core.metaGet.bind(f.database.core);
+	const read = spyOn(f.database.core, "metaGet");
+	try {
+		const id = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		const origin = f.database.monitors.eventGet(id)?.session_origin_key;
+		const key = `monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`;
+		await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		const winner = JSON.stringify({ eventId: id });
+		let raced = false;
+		read.mockImplementation((name) => {
+			const value = get(name);
+			if (name === key && !raced) {
+				raced = true;
+				f.database.core.metaSet(key, winner);
+			}
+			return value;
+		});
+		await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		expect(raced).toBe(true);
+		expect(get(key)).toBe(winner);
+		expect(f.alerts()).toHaveLength(0);
+		expect(f.database.outbox.list({})).toHaveLength(0);
+	} finally {
+		read.mockRestore();
+		await f.close();
+	}
+});
+
 test("delayed delivery acknowledgment escalates the already-thresholded newer streak", async () => {
 	const f = await reviewFixture();
 	try {
@@ -104,10 +134,14 @@ test("delayed delivery acknowledgment escalates the already-thresholded newer st
 		f.control.response = "failure";
 		for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
 		expect(f.alerts()).toHaveLength(1);
+		const origin = f.database.monitors.eventGet(recovered)?.session_origin_key;
+		const key = `monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`;
+		expect(f.database.core.metaGet(key)).toBeDefined();
 		f.database.transaction((tx) => {
 			f.database.outbox.confirm(tx, delivery.deliveryId!);
 			f.database.monitors.settleForTurn(tx, delivery.turnId, "delivered");
 		});
+		expect(f.database.core.metaGet(key)).toBeUndefined();
 		f.pipeline.deliveryConfirmed(delivery.turnId);
 		expect(f.alerts()).toHaveLength(2);
 		f.pipeline.deliveryConfirmed(delivery.turnId);

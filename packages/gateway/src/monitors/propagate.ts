@@ -1482,12 +1482,10 @@ export class MonitorPropagator {
 								...(effectiveModel ? { model: effectiveModel } : {}),
 							});
 							// Bind succeeded: reset timeout counter for this epoch and persist (issue #780, P2 #2)
-							const safety = this.#safety.get(sessionOriginKey);
-							if (safety) {
-								safety.bindTimeoutFailures = 0;
-								safety.bindTimeoutEpoch = undefined;
-								this.#persistBindTimeoutCounter(sessionOriginKey, 0, boundEpoch);
-							}
+							const safety = this.#safetyState(sessionOriginKey);
+							safety.bindTimeoutFailures = 0;
+							safety.bindTimeoutEpoch = undefined;
+							this.#persistBindTimeoutCounter(sessionOriginKey, 0, boundEpoch);
 						} catch (bindError) {
 							if (rebindAttempts === 0) firstBindFailed = true;
 							lastBindError = bindError;
@@ -2642,20 +2640,10 @@ export class MonitorPropagator {
 		);
 
 		if (consecutiveCount < MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD || !latestFailureEventId) return true;
-		const escalationKey = monitorEscalationKey(sessionOriginKey, monitorId, epoch);
+		const escalationKey = this.#database.monitors.escalationKey(sessionOriginKey, monitorId, epoch);
 		const prior = this.#database.core.metaGet(escalationKey);
 		if (prior !== undefined) {
-			let priorEventId: string | undefined;
-			try {
-				const parsed = JSON.parse(prior) as { eventId?: unknown };
-				if (typeof parsed.eventId === "string") priorEventId = parsed.eventId;
-			} catch {
-				// A malformed marker remains conservative: do not duplicate an alert.
-			}
-			if (
-				!priorEventId ||
-				!this.#database.monitors.successAfterEventInEpoch(monitorId, sessionOriginKey, priorEventId, epoch)
-			) {
+			if (!this.#database.monitors.escalationRecovered(prior, monitorId, sessionOriginKey, epoch)) {
 				state.escalatedForCurrentStreak = true;
 				return true;
 			}
@@ -2665,9 +2653,7 @@ export class MonitorPropagator {
 		console.error(
 			`monitor escalation triggered for ${sessionOriginKey} (monitor ${monitorId}): consecutive_failures=${consecutiveCount}`,
 		);
-		if (
-			!this.#emitMonitorEscalation(sessionOriginKey, monitorId, consecutiveCount, escalationKey, latestFailureEventId)
-		)
+		if (!this.#emitMonitorEscalation(prior, monitorId, consecutiveCount, escalationKey, latestFailureEventId))
 			return false;
 		state.escalatedForCurrentStreak = true;
 		return true;
@@ -2679,7 +2665,7 @@ export class MonitorPropagator {
 	 * Returns true if escalation was durably persisted, false otherwise.
 	 */
 	#emitMonitorEscalation(
-		_sessionOriginKey: string,
+		expectedMarker: string | undefined,
 		monitorId: string,
 		failureCount: number,
 		escalationKey: string,
@@ -2708,6 +2694,8 @@ export class MonitorPropagator {
 		// the durable outbox will still have the message for retry, guaranteeing one-per-streak delivery.
 		try {
 			const admitted = this.#database.transaction((tx) => {
+				// Another reconciler may have claimed or reset this streak since the history read.
+				if (this.#database.core.metaGet(escalationKey) !== expectedMarker) return false;
 				const enqueued = this.#database.outbox.enqueue(
 					tx,
 					{
@@ -2771,7 +2759,7 @@ export class MonitorPropagator {
 				`monitor failure streak cleared for ${sessionOriginKey} (monitor ${monitorId}): previous failures now recovered`,
 			);
 			// Clear durable escalation flag when streak is cleared
-			const escalationKey = monitorEscalationKey(sessionOriginKey, monitorId, epoch);
+			const escalationKey = this.#database.monitors.escalationKey(sessionOriginKey, monitorId, epoch);
 			this.#database.core.metaDelete(escalationKey);
 			state.escalatedForCurrentStreak = false;
 		}
@@ -3762,11 +3750,6 @@ function monitorRollHandoffKey(sessionOriginKey: string): string {
 
 function monitorContextBudgetArmKey(sessionOriginKey: string): string {
 	return `monitor_context_budget_arm:${sessionOriginKey}`;
-}
-
-function monitorEscalationKey(sessionOriginKey: string, monitorId: string, epoch: number): string {
-	// Issue #780 P2 #2: Scope escalation marker to session epoch so streaks don't cross epoch boundaries
-	return `monitor_escalation:${sessionOriginKey}:${monitorId}:epoch=${epoch}`;
 }
 
 interface RetiredSession {

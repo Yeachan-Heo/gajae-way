@@ -879,6 +879,62 @@ test("a restart mid-streak does not send a second escalation (issue #780)", asyn
 	}
 });
 
+test("a successful first bind clears a persisted timeout count in a fresh propagator (issue #780)", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-bind-timeout-reset-"));
+	try {
+		const database = await Store.open(join(home, "gateway.db"));
+		try {
+			const registry = new MonitorRegistry(database);
+			const monitor = registry.add({
+				name: "bind-timeout-reset-test",
+				trigger: { kind: "cron", schedule: "* * * * *" },
+				eventTypes: ["test.bind_timeout_reset"],
+				burstPolicy: "serialize",
+			});
+			const origin = `monitor/eventtype/test.bind_timeout_reset/parent=${monitor.monitorId}`;
+			const counterKey = `monitor_bind_timeout:${origin}`;
+			database.core.metaSet(counterKey, JSON.stringify({ count: 2, epoch: 0, timestamp: Date.now() }));
+			const boundEpochs: number[] = [];
+			const port = sessionPortFromScript({
+				bind: (_originKey, epoch) => {
+					boundEpochs.push(epoch);
+					return `session-${epoch}`;
+				},
+				respond: async (_sessionId, text) => {
+					const jsonMatch = text.match(/\[.*\]$/s);
+					if (!jsonMatch) throw new Error("No event array in prompt");
+					const events = JSON.parse(jsonMatch[0]) as Array<{ eventId: string }>;
+					return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "bound successfully" })));
+				},
+			});
+			const pipeline = new MonitorPropagator({
+				database,
+				registry,
+				sessionPort: port,
+				memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+				delivery: new DeliveryService(database),
+				emit: () => {},
+				repo: join(home, "workspace"),
+				model: undefined,
+				serviceTier: undefined,
+			});
+
+			const eventId = await pipeline.submitAwaitable(monitor.monitorId, "test.bind_timeout_reset", {});
+			await pipeline.drain();
+
+			expect(boundEpochs).toEqual([0]);
+			expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+			const persistedCounter = database.core.metaGet(counterKey);
+			expect(persistedCounter).toBeDefined();
+			expect(JSON.parse(persistedCounter ?? "null")).toMatchObject({ count: 0, epoch: 0 });
+		} finally {
+			database.close();
+		}
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("a successful dispatch after a failure streak records zero readiness failures for streak-cleared (issue #780)", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-streak-cleared-readiness-"));
 	try {
