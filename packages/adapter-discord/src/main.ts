@@ -1769,10 +1769,15 @@ export async function handleSlashCommand(
 			} else if (subcommand === "clear") text = "/model clear";
 		}
 		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-		deferredContent =
-			command === "model"
-				? "The gateway did not confirm this command. Check `/model show` before retrying."
-				: "The gateway did not confirm the reset. It may already have applied; retrying could reset the session again.";
+		if (command === "model") {
+			deferredContent =
+				text === "/model"
+					? "The gateway did not confirm the model lookup. Try `/model show` again shortly."
+					: "The gateway did not confirm this command. Check `/model show` before retrying.";
+		} else {
+			deferredContent =
+				"The gateway did not confirm the reset. It may already have applied; retrying could reset the session again.";
+		}
 		const origin = discordMessageOrigin({ author: { id: interaction.user.id }, channel: interaction.channel });
 		const interactionServerTag = resolveServerTag(interaction.user);
 		const result = await gateway.requestInbound(`slash-${interaction.id}`, origin, text, {

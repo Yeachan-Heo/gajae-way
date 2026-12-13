@@ -1767,7 +1767,7 @@ test("/model acknowledges within Discord's deadline: the reply is deferred befor
 
 test("a non-owner /model set gets an ephemeral owner-only refusal, and a failed round trip never leaves the ack hanging (#796)", async () => {
 	const edits: string[] = [];
-	const interaction = (gateway: unknown, id: string) =>
+	const interaction = (gateway: unknown, id: string, subcommand = "set") =>
 		handleSlashCommand(
 			{
 				isChatInputCommand: () => true,
@@ -1775,7 +1775,7 @@ test("a non-owner /model set gets an ephemeral owner-only refusal, and a failed 
 				id,
 				user: { id: "member-1", username: "mallory" },
 				channel: { id: "channel-9", type: 0 },
-				options: { getSubcommand: () => "set", getString: () => "frontier-heavy" },
+				options: { getSubcommand: () => subcommand, getString: () => "frontier-heavy" },
 				reply: async () => {
 					throw new Error("a deferred interaction must be edited, not replied to");
 				},
@@ -1799,11 +1799,13 @@ test("a non-owner /model set gets an ephemeral owner-only refusal, and a failed 
 	);
 	await interaction({ gatewayAvailable: () => true, requestInbound: async () => undefined }, "itx-timeout");
 	await interaction({ gatewayAvailable: () => true, requestInbound: async () => null }, "itx-disconnected");
+	await interaction({ gatewayAvailable: () => true, requestInbound: async () => undefined }, "itx-read", "show");
 	expect(edits).toEqual([
 		"not authorized: /model is owner-only",
 		"The gateway did not confirm this command. Check `/model show` before retrying.",
 		"The gateway did not confirm this command. Check `/model show` before retrying.",
 		"gateway not ready; command not sent, try again shortly",
+		"The gateway did not confirm the model lookup. Try `/model show` again shortly.",
 	]);
 });
 
