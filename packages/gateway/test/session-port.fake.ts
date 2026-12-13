@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	type BrokerSession,
 	type CliResult,
@@ -1341,4 +1342,26 @@ export class ScriptedRelayStream implements SessionRelayStream {
 		if (waiter) waiter(null);
 		else this.#queue.push(null);
 	}
+}
+
+/** The endpoint authority a fake broker indexes for `sessionId`, shaped like a gjc `session.list` row's. */
+export function fakeCloseAuthority(sessionId: string): { endpointGeneration: number; endpointIncarnation: string } {
+	return { endpointGeneration: 1, endpointIncarnation: createHash("sha256").update(sessionId).digest("hex") };
+}
+
+/**
+ * Answers the port's close-authority lookup (`raw global --op session.list` with
+ * `resolveSessionId`) for a fake CLI, or returns undefined for any other command.
+ */
+export function answerCloseAuthorityLookup(args: readonly string[]): CliResult | undefined {
+	if (!args.includes("session.list")) return undefined;
+	const { resolveSessionId } = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as {
+		resolveSessionId?: string;
+	};
+	const sessions = resolveSessionId ? [{ sessionId: resolveSessionId, ...fakeCloseAuthority(resolveSessionId) }] : [];
+	return {
+		exitCode: 0,
+		stdout: JSON.stringify({ type: "broker_response", ok: true, result: { sessions } }),
+		stderr: "",
+	};
 }

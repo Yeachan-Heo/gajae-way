@@ -29,8 +29,10 @@ import {
 } from "../src/orchestrator/tail-runner";
 import { BrokerAuthorityError, Store } from "../src/store";
 import {
+	answerCloseAuthorityLookup,
 	attachTestBrokerOwnership,
 	createOwnedSessionFixture,
+	fakeCloseAuthority,
 	initializeTestBrokerAuthority,
 	noRelay,
 	ScriptedSessionPort,
@@ -915,6 +917,8 @@ test("structured nonzero session failures survive normalization at the global li
 		authority,
 		database,
 		cli: async (args) => {
+			const listed = answerCloseAuthorityLookup(args);
+			if (listed) return listed;
 			calls.push([...args]);
 			return { exitCode: 1, stdout: JSON.stringify(publicFailure), stderr: "" };
 		},
@@ -1475,6 +1479,8 @@ test("close uses the global lifecycle route: the per-session control route prohi
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
 	const calls: string[][] = [];
 	const run: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		calls.push([...args]);
 		if (args.includes("session.close") && args.includes("control"))
 			return {
@@ -1510,7 +1516,10 @@ test("close uses the global lifecycle route: the per-session control route prohi
 	expect(args.slice(0, 4)).toEqual(["sdk", "session", "raw", "global"]);
 	expect(args).toContain("session.close");
 	expect(args[args.indexOf("--idempotency-key") + 1]).toMatch(/^gw-close-[0-9a-f-]{36}$/);
-	expect(JSON.parse(args[args.indexOf("--json-input") + 1]!)).toEqual({ sessionId: "sdk-1" });
+	expect(JSON.parse(args[args.indexOf("--json-input") + 1]!)).toEqual({
+		sessionId: "sdk-1",
+		...fakeCloseAuthority("sdk-1"),
+	});
 });
 
 test("foreign live and saved sessions and wrong-repo owned UUIDs never reach any SDK surface", async () => {
