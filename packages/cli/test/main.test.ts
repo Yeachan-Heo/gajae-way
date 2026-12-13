@@ -1130,6 +1130,7 @@ describe("cycle rendering", () => {
 			}),
 		);
 		expect(lines).toContain("gates: origin_silent");
+		expect(cycleExitCode(cycleResult({ gates: ["origin_silent"] }))).toBe(1);
 		expect(lines).toContain(
 			"origin silent: discord/channel/1508659103637966858 unanswered=18 oldest=41m reason=operation_state_unknown op=gw-p-held",
 		);
@@ -1170,6 +1171,14 @@ describe("cycle rendering", () => {
 		expect(lines.join("\n")).toContain(
 			"owner=unconfigured semanticCompletion=unverified next=Inspect original operation; do not replay.",
 		);
+	});
+
+	test("cycle renderer explicitly rejects gateways without inbox reconciliation diagnostics", () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		expect(() => renderCycle(olderGatewayResult as OpsCycleResult)).toThrow(
+			"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+		);
+		expect(() => renderCycle(cycleResult())).not.toThrow();
 	});
 
 	test("cycle renderer explicitly rejects gateways without monitor failure diagnostics", () => {

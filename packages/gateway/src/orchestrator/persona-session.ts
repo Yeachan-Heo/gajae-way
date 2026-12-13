@@ -322,6 +322,12 @@ function openHoldTrigger(trigger: InboundMessageRow): boolean {
  * Returns how many links were added. Already pruned rows are not inferred.
  */
 export function linkOpenEscalatedHoldNotices(store: Store): number {
+	const links = escalationNoticeDeliveryKey("");
+	for (const key of store.core.metaKeysInRange(links, `${links}\uffff`)) {
+		const opRef = store.core.metaGet(key);
+		const trigger = opRef ? store.inbox.turnRow(opRef) : undefined;
+		if (!trigger || !openHoldTrigger(trigger)) store.core.metaDelete(key);
+	}
 	const prefix = escalatedHoldKey("");
 	let linked = 0;
 	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -586,8 +592,23 @@ function ownedTurnPrompt(store: Store, opRef: string) {
 	}
 }
 
+function terminalPlanKey(opRef: string): string {
+	return `terminal-plan-complete:${opRef}`;
+}
+
+/** Seal the exact claim map only after the entire terminal callback returned. */
+export function sealTerminalPlan(store: Store, opRef: string): void {
+	const trigger = store.inbox.turnRow(opRef);
+	if (trigger?.state === "pending" && trigger.terminal_delivery_id)
+		store.core.metaSet(terminalPlanKey(opRef), trigger.terminal_delivery_id);
+}
+
+export function terminalPlanMatches(store: Store, opRef: string, claims: string): boolean {
+	return store.core.metaGet(terminalPlanKey(opRef)) === claims;
+}
+
 /** Release refusal evidence only after this captured owner completes durably. */
-function completeInboundTurn(
+export function completeInboundTurn(
 	store: Store,
 	tx: WriteTx,
 	opRef: string,
@@ -597,6 +618,7 @@ function completeInboundTurn(
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
 	const trigger = store.inbox.turnRow(opRef);
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
+	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
@@ -5180,7 +5202,13 @@ class OriginActor {
 					// trigger with one notice instead of holding the turn forever.
 					text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
 				}
-				await bound.lifecycle.onTerminal?.({ ...bound, text, status: report });
+				if (bound.lifecycle.onTerminal) {
+					// A recovered callback may still be awaiting files or handoffs. Never
+					// let the sweep use an earlier attempt's seal during that interval.
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			} else if (!bound.retired || bound.answerWanted) {
 				if (bound.agentErrorRetryScheduled) return;
 				const openTool = bound.openTool && {
@@ -5286,7 +5314,11 @@ class OriginActor {
 		// failure diagnostic may have been delivered under another turn identity;
 		// only this row's claim satisfies the trigger's answer slot.
 		await this.#notifySettled(bound);
-		if (completed === 0) return;
+		if (completed === 0) {
+			// Another store may have reconciled a sealed plan during recovery.
+			if (this.#manager.database.inbox.turnRow(bound.turn.opRef)?.state === "done") await this.#forgetClosed(bound);
+			return;
+		}
 		// A steer issued into this turn whose answer tore: try the clientRef one
 		// more time now that the turn is over (the runtime still holds the
 		// recorded outcome). What stays unresolved is held on this op-ref for

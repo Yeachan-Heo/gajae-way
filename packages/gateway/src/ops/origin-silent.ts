@@ -9,7 +9,7 @@ import {
 } from "@gajae-gateway/protocol";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { threadMuteKey } from "../engagement/policy";
-import { retryInboundTurn } from "../orchestrator/persona-session";
+import { completeInboundTurn, retryInboundTurn, terminalPlanMatches } from "../orchestrator/persona-session";
 import { sanitizeDiagnostic } from "../orchestrator/rebind";
 import type { Store } from "../store";
 import { type InboxReconciliationReceipt, inboxReconciliationKey, terminalDeliveryIds } from "../store/groups/inbox";
@@ -207,7 +207,9 @@ export class OriginSilentAlerter {
 						typeof claims === "object" &&
 						claims !== null &&
 						!Array.isArray(claims) &&
-						Object.keys(claims).length === ids.length;
+						Object.keys(claims).length === ids.length &&
+						ids.every((_, index) => Object.hasOwn(claims, index)) &&
+						new Set(ids).size === ids.length;
 				} catch {
 					// Retain corrupt accounting as an intervention, never permission to replay.
 				}
@@ -215,6 +217,8 @@ export class OriginSilentAlerter {
 					row.turn_role === "trigger" &&
 					completeClaims &&
 					ids.length > 0 &&
+					row.terminal_delivery_id !== null &&
+					terminalPlanMatches(database, row.turn_op_ref, row.terminal_delivery_id) &&
 					ids.every((id) => {
 						const delivery = database.outbox.get(id);
 						return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
@@ -223,7 +227,7 @@ export class OriginSilentAlerter {
 				let outcome: InboxReconciliationReceipt["outcome"] = "held";
 				let reason = muted ? "thread_muted" : sameOwner ? "admission_unknown" : "ownership_changed";
 				if (delivered) {
-					database.inbox.turnComplete(tx, row.turn_op_ref);
+					completeInboundTurn(database, tx, row.turn_op_ref);
 					outcome = "delivered";
 					reason = "exact_terminal_deliveries_confirmed";
 				} else if (

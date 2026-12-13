@@ -4,6 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { OriginSilentAlerter } from "../src/ops/origin-silent";
+import {
+	deterministicBindHoldDeliveryId,
+	linkOpenEscalatedHoldNotices,
+	sealTerminalPlan,
+	UNRESOLVED_HOLD_ESCALATED,
+} from "../src/orchestrator/persona-session";
 import { Store } from "../src/store";
 import { createOwnedSessionFixture, initializeTestBrokerAuthority } from "./session-port.fake";
 
@@ -62,15 +68,43 @@ test("#935 journal evidence overrides a missing send stamp", async () => {
 	expect(db.inbox.pendingOldest(ORIGIN)).toBeUndefined();
 });
 
+const link = `escalation-notice-delivery:${deterministicBindHoldDeliveryId(ORIGIN, "old", UNRESOLVED_HOLD_ESCALATED)}`;
+
+test("#935 confirmed interim prefix cannot settle a still-running or interrupted callback", async () => {
+	await seed("accepted");
+	db.transaction((tx) => {
+		db.inbox.claimTerminal(tx, "op-old", 0, "interim");
+		db.outbox.create(tx, { deliveryId: "interim", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
+		db.outbox.confirm(tx, "interim");
+	});
+	sweep();
+	expect(db.inbox.turnRow("op-old")?.state).toBe("pending");
+	expect(receipt()?.outcome).toBe("held");
+	expect(db.transaction((tx) => db.inbox.turnComplete(tx, "op-old"))).toBe(1);
+});
+
+test("#935 boot repair releases stale notice links for completed triggers", async () => {
+	await seed("accepted");
+	db.core.metaSet(link, "op-old");
+	linkOpenEscalatedHoldNotices(db);
+	expect(db.core.metaGet(link)).toBe("op-old");
+	db.transaction((tx) => db.inbox.turnComplete(tx, "op-old"));
+	linkOpenEscalatedHoldNotices(db);
+	expect(db.core.metaGet(link)).toBeUndefined();
+});
+
 test("#935 exact confirmed terminal delivery reconciles accepted item without replay", async () => {
 	await seed("accepted");
+	db.core.metaSet(link, "op-old");
 	db.transaction((tx) => {
 		db.inbox.claimTerminal(tx, "op-old", 0, "answer");
 		db.outbox.create(tx, { deliveryId: "answer", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
 		db.outbox.confirm(tx, "answer");
 	});
+	sealTerminalPlan(db, "op-old");
 	sweep();
 	expect(db.inbox.turnRow("op-old")?.state).toBe("done");
+	expect(db.core.metaGet(link)).toBeUndefined();
 	expect(receipt()).toMatchObject({
 		outcome: "delivered",
 		messageId: "old",
@@ -112,6 +146,9 @@ test("#935 unknown admission remains held privately despite unrelated later repl
 	expect(JSON.stringify(notices)).not.toContain("private task");
 	expect(db.inbox.turnRow("op-old")?.turn_state).toBe("accepted");
 	expect(receipt()).toMatchObject({ outcome: "held", reason: "admission_unknown", nextCheckAt: null });
+	const cycle = new RuntimeCycleProjector(db, { queueDepth: 0 }).project(new Date(NOW));
+	expect(cycle.silentOrigins.map((item) => item.originKey)).toContain(ORIGIN);
+	expect(cycle.gates).toContain("origin_silent");
 	db.close();
 	db = await Store.open(join(home, "gateway.db"));
 	expect(sweep()).toHaveLength(0);
@@ -135,6 +172,7 @@ test("#935 partial delivery proof and unavailable owner retain actionable item",
 		db.outbox.create(tx, { deliveryId: "answer", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
 		db.outbox.confirm(tx, "answer");
 	});
+	sealTerminalPlan(db, "op-old");
 	new OriginSilentAlerter(db, () => undefined).sweep(NOW);
 	expect(receipt()).toMatchObject({
 		outcome: "held",
@@ -198,6 +236,7 @@ for (const mode of ["cross-origin", "inflight"] as const) {
 			if (mode === "cross-origin") db.outbox.confirm(tx, "wrong");
 			else db.outbox.markInflight(tx, "wrong");
 		});
+		sealTerminalPlan(db, "op-old");
 		sweep();
 		expect(receipt()?.outcome).toBe("held");
 		expect(db.inbox.turnRow("op-old")?.state).toBe("pending");

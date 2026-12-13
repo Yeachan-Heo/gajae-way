@@ -365,6 +365,8 @@ const OPS_CYCLE_PAGING_UNSUPPORTED =
 	"ops.cycle paging is unsupported by the running gateway; restart the gateway after updating it";
 const OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED =
 	"ops.cycle monitor failure diagnostics are unsupported by the running gateway; restart the gateway after updating it";
+const OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED =
+	"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it";
 
 function hasCyclePagingMetadata(cycle: OpsCycleResult): boolean {
 	return (
@@ -382,6 +384,7 @@ function requireCycleMonitorFailureDiagnostics(cycle: OpsCycleResult): void {
 export function renderCycle(cycle: OpsCycleResult): string[] {
 	if (!hasCyclePagingMetadata(cycle)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 	requireCycleMonitorFailureDiagnostics(cycle);
+	if (!Array.isArray(cycle.inboxReconciliations)) throw new Error(OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED);
 	const lines: string[] = [];
 	lines.push(`phase: ${cycle.phase}`);
 	if (cycle.gates.length > 0) lines.push(`gates: ${cycle.gates.join(", ")}`);
