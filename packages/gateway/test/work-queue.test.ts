@@ -477,9 +477,11 @@ test("authority cutover quarantines pending queue entries across startup until e
 	expect(f.db.core.collectOpenWork("replayable").work.queued).toEqual([]);
 	expect(f.db.core.collectOpenWork("quarantined").work.queued).toMatchObject([{ id, cutoverId }]);
 	expect(await f.manager.queueRemove(originKey(origin), "old")).toEqual({ removed: true });
-	f.seed("reviewed");
-	await f.manager.queueSetLimit(originKey(origin), 1);
+	const reviewed = await f.manager.queueAdd({ name: "old", text: "task reviewed", cwd: f.directory });
+	if (!reviewed.queued) throw new Error(reviewed.reason);
+	expect(reviewed.id).not.toBe(id);
 	expect(f.port.sends.map((send) => send.text)).toEqual(["task reviewed"]);
+	expect(f.port.sends[0]?.opRef).toBe(`gw-work-queue-${reviewed.id}`);
 });
 
 test("removing a failed FIFO head wakes only its origin without another trigger", async () => {
