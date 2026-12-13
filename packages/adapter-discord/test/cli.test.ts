@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, Socket } from "node:net";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,11 @@ import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
 async function startGateway(path: string): Promise<Server> {
 	const server = createServer((socket) => {
+		// Login failure or SIGTERM can close the child end before our negotiation reply lands.
+		socket.on("error", (error: NodeJS.ErrnoException) => {
+			if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
+			socket.destroy();
+		});
 		let negotiated = false;
 		socket.on("data", () => {
 			if (negotiated) return;
@@ -99,6 +104,20 @@ describe("the binary answers --help without booting an adapter", () => {
 });
 
 describe("startup failures terminate even with live recovery timers", () => {
+	test("gateway tolerates a child disconnect during negotiation", async () => {
+		const home = await mkdtemp(join(tmpdir(), "discord-peer-"));
+		const gateway = await startGateway(join(home, "gateway.sock"));
+		try {
+			const peer = new Socket();
+			gateway.emit("connection", peer);
+			peer.emit("error", Object.assign(new Error("write EPIPE"), { code: "EPIPE" }));
+			expect(peer.destroyed).toBe(true);
+		} finally {
+			await closeGateway(gateway);
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	async function runLoginFixture(fail: boolean): Promise<{ code: number; stderr: string; timedOut: boolean }> {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-login-"));
 		const main = join(import.meta.dir, "../src/main.ts");
