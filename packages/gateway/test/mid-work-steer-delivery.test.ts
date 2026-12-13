@@ -252,6 +252,17 @@ test("real tail: explicit SILENT consumes one steer reply rather than unlocking 
 	});
 });
 
+test("real tail: a closing silence marker after prose declines the steer", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.message("assistant", "decline", "Nothing to add.\n\n[SILENT]");
+		await h.message("assistant", "narration", "Now edit write.ts.");
+		await h.finish("Finished.");
+		expect(h.messages()).toEqual(["Finished."]);
+	});
+});
+
 test("real tail: one steer delivers only one answer, not subsequent narration", async () => {
 	await withRunningTurn(async (h) => {
 		await h.steer();

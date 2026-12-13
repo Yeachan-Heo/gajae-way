@@ -4336,8 +4336,9 @@ async function createInboundTurnLifecycle(
 						await deliverAssistantText(frame.assistantText, "interim");
 					} finally {
 						// Reactions, held posts and duplicate frames aren't replies.
-						// Explicit SILENT answers are consumed by the gate without admission.
-						if (deliveredParts.length === before) interimSpeech.restoreAdmission();
+						// A closing SILENT marker after prose also declines the steer.
+						if (deliveredParts.length === before && !isSilentOutput(frame.assistantText))
+							interimSpeech.restoreAdmission();
 					}
 				} else {
 					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
