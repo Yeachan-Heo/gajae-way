@@ -64,7 +64,7 @@ test("reportTo persists and updates, and rejects monitor execution origins", asy
 
 		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(target);
 		expect(registry.update({ monitorId: monitor.monitorId, reportTo: null })?.reportTo).toBeNull();
-		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
+		expect(registry.get(monitor.monitorId)?.reportTo).toBeNull();
 		expect(registry.update({ monitorId: monitor.monitorId, reportTo: target })?.reportTo).toEqual(target);
 		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(target);
 		expect(() =>
@@ -496,6 +496,12 @@ test("reportTo explicit null overrides channelTarget default", async () => {
 			reportTo: null,
 		});
 		expect(monitor.reportTo).toBeNull();
+		const monitorId = monitor.monitorId;
+		expect(registry.update({ monitorId, channelTarget })?.reportTo).toBeNull();
+		registry.update({ monitorId, reportTo: target });
+		registry.update({ monitorId, reportTo: null });
+		registry.update({ monitorId, channelTarget: null });
+		expect(registry.update({ monitorId, channelTarget })?.reportTo).toBeNull();
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
@@ -519,6 +525,9 @@ test("reportTo update defaults when channelTarget is updated without explicit re
 			channelTarget: { origin: newTarget },
 		});
 		expect(updated?.reportTo).toEqual(newTarget);
+		expect(registry.update({ monitorId: monitor.monitorId, channelTarget: { origin: target } })?.reportTo).toEqual(
+			target,
+		);
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
@@ -534,6 +543,7 @@ test("explicit reportTo is preserved on channelTarget update", async () => {
 			name: "explicit-report",
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["explicit.report"],
+			channelTarget: { origin: differentTarget },
 			reportTo: differentTarget,
 		});
 		expect(monitor.reportTo).toEqual(differentTarget);
@@ -545,6 +555,8 @@ test("explicit reportTo is preserved on channelTarget update", async () => {
 		});
 		// Should keep the explicitly set reportTo, not default to the new channel
 		expect(updated?.reportTo).toEqual(differentTarget);
+		registry.update({ monitorId: monitor.monitorId, reportTo: newChannelTarget });
+		expect(registry.update({ monitorId: monitor.monitorId, channelTarget: null })?.reportTo).toEqual(newChannelTarget);
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });

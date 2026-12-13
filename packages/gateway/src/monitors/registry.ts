@@ -16,6 +16,8 @@ import { validateProcedureFiles } from "./procedure";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
+// Store the binding, not the resolved origin. JSON null is an explicit opt-out.
+const FOLLOW_CHANNEL = JSON.stringify("channelTarget");
 
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
@@ -82,8 +84,10 @@ export class MonitorRegistry {
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
-			if (record.reportTo)
-				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
+			this.#database.core.metaSet(
+				monitorReportToMetaKey(record.monitorId),
+				spec.reportTo === undefined ? FOLLOW_CHANNEL : JSON.stringify(spec.reportTo),
+			);
 		});
 		return record;
 	}
@@ -143,24 +147,17 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
+			const reportToKey = monitorReportToMetaKey(current.monitorId);
 			let reportTo = current.reportTo;
-			if (Object.hasOwn(patch, "reportTo")) {
-				reportTo = patch.reportTo === undefined ? undefined : patch.reportTo;
+			let binding: string | undefined;
+			if (patch.reportTo !== undefined) {
+				reportTo = patch.reportTo;
+				binding = JSON.stringify(reportTo);
 			} else if (Object.hasOwn(patch, "channelTarget")) {
-				// When channelTarget changes without an explicit reportTo update:
-				// If current reportTo matches the current channelTarget origin (suggesting it was defaulted),
-				// update it to match the new channelTarget origin
-				const currentChannelOriginKey = JSON.stringify(current.channelTarget?.origin);
-				const currentReportToKey = JSON.stringify(current.reportTo);
-				const wasDefaulted = current.reportTo !== undefined && currentChannelOriginKey === currentReportToKey;
-
-				const newTarget = patch.channelTarget as MonitorChannelTarget | null | undefined;
-				if (wasDefaulted || current.reportTo === undefined) {
-					if (newTarget?.origin) {
-						reportTo = newTarget.origin;
-					} else {
-						reportTo = undefined;
-					}
+				const stored = this.#database.core.metaGet(reportToKey);
+				if (stored === undefined || stored === FOLLOW_CHANNEL) {
+					reportTo = patch.channelTarget?.origin;
+					binding = FOLLOW_CHANNEL;
 				}
 			}
 			const updated: MonitorRecord = {
@@ -189,9 +186,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
 			if (!persisted) return undefined;
-			const reportToKey = monitorReportToMetaKey(current.monitorId);
-			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
-			else this.#database.core.metaDelete(reportToKey);
+			if (binding !== undefined) this.#database.core.metaSet(reportToKey, binding);
 			return updated;
 		});
 	}
@@ -268,6 +263,9 @@ export class MonitorRegistry {
 
 function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
+	const channelTarget: MonitorChannelTarget | null = row.channel_target_json
+		? JSON.parse(row.channel_target_json)
+		: null;
 	const record: MonitorRecord = {
 		monitorId: row.monitor_id,
 		name: row.name,
@@ -276,14 +274,15 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		eventTypes: JSON.parse(row.event_types_json),
 		burstPolicy: row.burst_policy as MonitorRecord["burstPolicy"],
 		overlap: row.overlap as MonitorRecord["overlap"],
-		channelTarget: row.channel_target_json ? JSON.parse(row.channel_target_json) : null,
+		channelTarget,
 		enabled: Boolean(row.enabled),
 		instruction: row.instruction ?? undefined,
 		model: row.model_json ? JSON.parse(row.model_json) : undefined,
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
-		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
+		reportTo:
+			reportToJson === FOLLOW_CHANNEL ? channelTarget?.origin : reportToJson ? JSON.parse(reportToJson) : undefined,
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
