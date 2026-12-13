@@ -271,7 +271,7 @@ Removal is blocked until pending work succeeds or its gaps are resolved with
 evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
 as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
-Pages are live, not snapshots. Schema 45 fences older binaries that cannot track
+Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions; rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,

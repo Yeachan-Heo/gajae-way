@@ -6,20 +6,20 @@ import { join } from "node:path";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
-test("coverage storage fences schema-44 binaries on fresh databases and upgrades", async () => {
+test("coverage storage fences schema-45 binaries on fresh databases and upgrades", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-coverage-schema-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const fresh = await Store.open(path);
 		try {
-			expect(fresh.schemaVersion).toBe(45);
+			expect(fresh.schemaVersion).toBe(46);
 		} finally {
 			fresh.close();
 		}
 
 		const legacy = new Database(path);
 		try {
-			legacy.exec("DELETE FROM schema_migrations WHERE version > 44");
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 45");
 			legacy.query("INSERT INTO meta (key, value) VALUES (?, ?)").run("monitor_continuous_coverage:existing", "true");
 		} finally {
 			legacy.close();
@@ -28,7 +28,7 @@ test("coverage storage fences schema-44 binaries on fresh databases and upgrades
 		for (let reopen = 0; reopen < 2; reopen++) {
 			const upgraded = await Store.open(path);
 			try {
-				expect(upgraded.schemaVersion).toBe(45);
+				expect(upgraded.schemaVersion).toBe(46);
 				expect(upgraded.core.metaGet("monitor_continuous_coverage:existing")).toBe("true");
 			} finally {
 				upgraded.close();
@@ -38,8 +38,8 @@ test("coverage storage fences schema-44 binaries on fresh databases and upgrades
 		const persisted = new Database(path, { readonly: true });
 		try {
 			// Old binaries read this same maximum before allowing any migrations or work.
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 45 });
-			expect(persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 45").get()).toEqual({
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 46 });
+			expect(persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 46").get()).toEqual({
 				count: 1,
 			});
 		} finally {
