@@ -4291,7 +4291,7 @@ class OriginActor {
 		if (!origin) throw new Error("agent run notice has no bound origin");
 		const messageId = `agent-run/${observer.sessionId}/${observer.batchId}`;
 		const localizedNotice = this.#manager.localizationResolver.render(
-			"gateway.notice.agent_run",
+			"notice.agent_run",
 			undefined,
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
