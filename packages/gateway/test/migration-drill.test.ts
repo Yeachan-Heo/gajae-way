@@ -575,16 +575,16 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("migrations 45 and 46 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 46 and 47 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const initial = await Store.open(path);
 		initial.close();
-		// Start at dev's work-journal migration (44), without the monitor additions.
+		// Start at dev's context-row migration (45), without the monitor additions.
 		const torn = new Database(path);
 		torn.exec(
-			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 45;",
+			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 46;",
 		);
 		torn.close();
 
@@ -602,7 +602,7 @@ test("migrations 45 and 46 are idempotent when a partially upgraded database alr
 			)
 			.all();
 		// Force a replay with both columns and indexes already present.
-		raw.exec("DELETE FROM schema_migrations WHERE version >= 45");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 46");
 		raw.close();
 		expect(monitorEventColumns).toContain("session_origin_key");
 		expect(monitorEventColumns).toContain("escalation_epoch");
@@ -614,11 +614,11 @@ test("migrations 45 and 46 are idempotent when a partially upgraded database alr
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (45, 46) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 45 }, { version: 46 }]);
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

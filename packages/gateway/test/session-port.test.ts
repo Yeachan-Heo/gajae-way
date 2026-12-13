@@ -245,6 +245,89 @@ test("binding a fresh epoch replays and retires an orphaned pending create", asy
 	expect(database.bindings.getSessionRecord(originKey)).toMatchObject({ sessionId: freshSessionId, epoch: 1 });
 });
 
+for (const scenario of [
+	{ name: "poisoned public key", code: "operation_failed", referencesKey: true, release: true },
+	{ name: "poisoned internal key", code: "terminal_uncertain", release: true },
+	{ name: "rejected model", code: "operation_failed", message: 'Model "missing/provider" not found', release: true },
+	{ name: "ambiguous failure", code: "operation_failed", release: false },
+	{ name: "different key", code: "operation_failed", referencesKey: false, release: false },
+	{ name: "legacy history", code: "operation_failed", referencesKey: true, legacy: true, release: false },
+	{ name: "replayed permanent refusal", code: "usage", certainty: "not-applied", release: false },
+] as const) {
+	test(`retired create replay preserves intent safety for ${scenario.name}`, async () => {
+		const originKey = `discord/dm/retired-${scenario.name}`;
+		const scope = JSON.stringify([originKey, 0]);
+		const operationRef = "gw-retired-replay-safety";
+		const createKeys: string[] = [];
+		const closedSessionIds: string[] = [];
+		const { port, repo, database, authority } = await brokerPortFixture(async (args) => {
+			if (args.includes("session.create")) {
+				const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
+				createKeys.push(key);
+				if (key !== operationRef) return createSuccess("fresh-replay-safety-session");
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: false,
+						error: {
+							code: scenario.code,
+							message: "message" in scenario ? scenario.message : "create rejected",
+							outcomeCertainty: "certainty" in scenario ? scenario.certainty : "unknown",
+							retryability: "no",
+							references:
+								"referencesKey" in scenario
+									? [{ kind: "idempotencyKey", value: scenario.referencesKey ? operationRef : "another-key" }]
+									: [],
+						},
+						diagnostics: "legacy" in scenario ? [{ code: "lifecycle_legacy_history_ambiguous" }] : [],
+					}),
+					stderr: "",
+				};
+			}
+			if (args.includes("inspect"))
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: true,
+						result: { session: { live: true, deleted: false, locator: { cwd: repo } } },
+					}),
+					stderr: "",
+				};
+			if (args.includes("session.close")) {
+				closedSessionIds.push(JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}").sessionId);
+				return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+			}
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		});
+		database.transaction((tx) => {
+			database.bindings.beginBrokerOperation(tx, authority, {
+				operation: "session.create",
+				scope,
+				operationRef,
+				requestJson: JSON.stringify({ cwd: repo }),
+			});
+			database.bindings.rotateEpoch(tx, originKey);
+		});
+
+		await expect(port.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+			sessionId: "fresh-replay-safety-session",
+			epoch: 1,
+		});
+		// Reconciliation runs in the bind finalizer; let its asynchronous replay settle.
+		for (let attempt = 0; attempt < 100 && !createKeys.includes(operationRef); attempt++) await Bun.sleep(10);
+		await Bun.sleep(10);
+		expect(createKeys.filter((key) => key === operationRef)).toHaveLength(1);
+		const pending = database.bindings.brokerOperation(authority, "session.create", scope);
+		if (scenario.release) expect(pending).toBeUndefined();
+		else expect(pending).toMatchObject({ operationRef, state: "pending" });
+		expect(closedSessionIds).toEqual([]);
+		expect(database.bindings.getSessionRecord(originKey)).toMatchObject({
+			sessionId: "fresh-replay-safety-session",
+			epoch: 1,
+		});
+	});
+}
+
 function createFailure(code: string, message: string) {
 	return {
 		exitCode: 0,

@@ -760,6 +760,9 @@ export class BrokerSessionPort implements SessionPort {
 				try {
 					created = await this.#createSession(pendingCreate.operationRef, pendingCreate.requestJson);
 				} catch (error) {
+					// This is a resumed intent: a replay's permanent refusal cannot
+					// settle an earlier ambiguous attempt. Only rejected models and
+					// poisoned keys retire it; legacy-history fences remain pending.
 					if (
 						unknownModelCreateError(error) !== undefined ||
 						poisonedCreateKeyCode(error, pendingCreate.operationRef) !== undefined
