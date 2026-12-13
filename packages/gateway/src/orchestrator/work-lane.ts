@@ -292,6 +292,7 @@ interface StartContext {
 	readonly runCall?: RunCall;
 	readonly opRef?: string;
 	readonly wakeReportId?: string;
+	readonly completionResteerFrom?: string;
 	/** Only the check-polling path may add an attempt while the lane is parked. */
 	readonly checksRetry?: boolean;
 }
@@ -607,6 +608,9 @@ export class WorkLaneManager {
 			return true;
 		}
 		if (attempt.endedAt !== undefined) return false;
+		// Only the observer can apply the async verdict. Leave the binding intact
+		// for settlement or recovery rather than reporting an unchecked end_turn.
+		if (this.#requiresCompletionCheck(runtime)) return false;
 
 		const recordedTerminal = runtime.terminal;
 		const terminal: WorkAttemptTerminalEvidence = recordedTerminal ?? {
@@ -1195,6 +1199,15 @@ export class WorkLaneManager {
 				},
 			);
 		}
+		const owed = job?.completionCheck?.pendingResteer;
+		if (job && owed && owed.opRef !== context.completionResteerFrom)
+			return {
+				started: false,
+				held: true,
+				jobId,
+				state: job.state,
+				reason: "a completion re-steer is pending; wait for recovery",
+			};
 		if (job?.state === "awaiting_checks" && !context.checksRetry)
 			return {
 				started: false,
@@ -2436,15 +2449,17 @@ export class WorkLaneManager {
 	 * It runs outside the lane lock like the repository probe, so the settlement
 	 * that consumes it re-proves the attempt is still this observer's to settle.
 	 */
+	#requiresCompletionCheck(runtime: WorkAttemptRuntime): boolean {
+		return (
+			!!this.#options.completionCheck &&
+			runtime.mode === "start" &&
+			runtime.wakeReportId === null &&
+			runtime.terminal?.reasonCode === "end_turn"
+		);
+	}
 	async #completionCheck(observer: Observer, runtime: WorkAttemptRuntime): Promise<CompletionVerdict | undefined> {
 		const gate = this.#options.completionCheck;
-		if (
-			!gate ||
-			runtime.mode !== "start" ||
-			runtime.wakeReportId !== null ||
-			runtime.terminal?.reasonCode !== "end_turn"
-		)
-			return undefined;
+		if (!gate || !this.#requiresCompletionCheck(runtime)) return undefined;
 		// Never spawn for an attempt this observer can no longer settle.
 		if (!this.#writeCurrent(observer) || this.#db.work.workAttemptGet(runtime.opRef)?.settledAt !== null)
 			return undefined;
@@ -2517,6 +2532,8 @@ export class WorkLaneManager {
 		try {
 			const outcome = await this.#startLocked({ name, text, cwd: job.lane.worktreePath, resume: false }, "start", {
 				parent: from.parent,
+				authorizationOwner: runtimeAuthorizationOwner(from),
+				completionResteerFrom: from.opRef,
 			});
 			if (outcome.started) {
 				console.error(`completion_check_resteered name=${name} from=${from.opRef} opRef=${outcome.opRef}`);
@@ -3336,6 +3353,8 @@ export class WorkLaneManager {
 	}
 
 	async #wakeLaneReport(row: LaneReportRow, job: LaneJobRecord): Promise<void> {
+		// Leave the report queued until recovery durably reports a failed start.
+		if (job.completionCheck?.pendingResteer) return;
 		let claimed = row;
 		let opRef = row.claim_ref;
 		if (row.state === "pending") {

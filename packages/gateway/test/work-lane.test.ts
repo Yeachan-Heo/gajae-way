@@ -9304,6 +9304,66 @@ test("completion check: a failure re-steers the same session and the next pass a
 	expect(f.port.sends).toHaveLength(2);
 });
 
+test("#803 completion re-steer preserves the original authorization owner across owner reload", async () => {
+	const check = scriptedCompletionCheck([unmet("C2 unmet"), { kind: "passed" }]);
+	const f = await fixture(check.options);
+	const first = await started(f, "a", origin);
+	const owner = { kind: "persona", originKey: originKey(origin) } as const;
+	expect(f.db.work.workAttemptGet(first.opRef)?.authorizationOwner).toEqual(owner);
+	f.setOwnerTarget({ ...origin, conversationId: "different-owner" });
+	f.port.complete(first.opRef, "claimed done");
+
+	const resteer = await sent(f, 1);
+	expect((await settled(f, first.opRef)).decision).toBe("resteered");
+	expect(f.db.work.workAttemptGet(resteer.opRef)).toMatchObject({
+		authorizationOwner: owner,
+		parent: { kind: "persona", originKey: originKey(origin) },
+	});
+	expect(laneReports(f)).toEqual([]);
+	f.port.complete(resteer.opRef, "conditions met");
+	expect((await settled(f, resteer.opRef)).authorizationOwner).toEqual(owner);
+	expect(f.notices).toHaveLength(1);
+	expect(f.notices[0]?.origin).toEqual(origin);
+});
+
+test("#803 force retirement leaves end_turn open while its completion check is pending", async () => {
+	const verdict = deferred<CompletionCheckOutcome>();
+	const calls: CompletionCheckInput[] = [];
+	const f = await fixture({
+		completionCheck: {
+			client: {
+				check(input) {
+					calls.push(input);
+					return verdict.promise;
+				},
+			},
+			maxResteers: 2,
+			trustedWorktrees: [],
+		},
+	});
+	const first = await started(f, "a", origin);
+	f.port.complete(first.opRef, "done");
+	await until(() => calls.length === 1);
+	f.port.setSessionState(first.sessionId, { live: false });
+	try {
+		expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: false });
+		expect(f.db.work.workAttemptGet(first.opRef)).toMatchObject({
+			terminal: { kind: "broker", reasonCode: "end_turn" },
+			settledAt: null,
+		});
+		expect(f.job().attempts[0]?.endedAt).toBeUndefined();
+		expect(f.db.bindings.getSessionRecord(workSessionKey("a"))?.sessionId).toBe(first.sessionId);
+		expect(laneReports(f)).toEqual([]);
+		expect(f.db.outbox.rows()).toHaveLength(0);
+	} finally {
+		verdict.resolve({ kind: "passed" });
+	}
+	expect((await settled(f, first.opRef)).decision).toBe("fallback");
+	expect(laneReports(f)).toEqual(["[lane a] completed: done"]);
+	expect(calls).toHaveLength(1);
+	expect(f.port.sends).toHaveLength(1);
+});
+
 test("completion check: a spent re-steer budget settles with completion_check_exhausted and opens no attempt", async () => {
 	const check = scriptedCompletionCheck([unmet("C3 unmet: no PR")], 1);
 	const f = await fixture(check.options);
@@ -9538,6 +9598,64 @@ test("completion check: a re-steer that cannot open keeps a durable marker and r
 	// The lane stays continuable for an operator.
 	const resumed = await f.manager.start({ name: "a", text: "continue", cwd: f.directory });
 	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+});
+
+test("#803 child report wake waits for recovery to report a failed completion re-steer", async () => {
+	const check = scriptedCompletionCheck([unmet("C2 unmet"), { kind: "passed" }]);
+	const f = await fixture({ ...check.options, allowNested: () => true });
+	const parent = await started(f, "parent", origin);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const gate = gateBind(f);
+	f.port.complete(parent.opRef, "claimed done");
+	await until(gate.entered);
+	gate.fail(new Error("session host refused"));
+	await f.port.runExclusive(workSessionKey("parent"), async () => {});
+	expect((await settled(f, parent.opRef)).decision).toBe("resteered");
+	expect(f.job("parent").completionCheck?.pendingResteer).toMatchObject({ opRef: parent.opRef });
+
+	// Observe a completed drain, not merely the report's admission before the wake runs.
+	const drain = deferred<void>();
+	const runExclusive = f.port.runExclusive.bind(f.port);
+	f.port.runExclusive = async (key, work) => {
+		const result = await runExclusive(key, work);
+		if (key === workSessionKey("parent") && f.db.work.workAttemptGet(child.opRef)?.settledAt) drain.resolve();
+		return result;
+	};
+	f.port.complete(child.opRef, "child result");
+	expect((await settled(f, child.opRef)).decision).toBe("reported");
+	await drain.promise;
+	const report = f.db.work.laneReportsByParent("parent")[0]!;
+	expect(report).toMatchObject({ state: "pending", claim_ref: null, consumed_op_ref: null });
+	expect(f.job("parent").completionCheck?.pendingResteer).toMatchObject({ opRef: parent.opRef });
+	expect(f.job("parent").attempts).toHaveLength(1);
+	expect(f.port.sends).toHaveLength(2);
+	expect(laneReports(f)).toEqual([]);
+
+	// Admission of the abandonment report must precede the newly allowed wake send.
+	const send = f.port.send.bind(f.port);
+	f.port.send = async (input) => {
+		if (input.sessionId === parent.sessionId) {
+			expect(f.job("parent").completionCheck?.pendingResteer).toBeUndefined();
+			expect(f.db.outbox.rows()).toHaveLength(1);
+		}
+		return send(input);
+	};
+	await f.manager.recover();
+	await until(() => f.db.work.laneReportGet(report.report_id)?.state === "consumed");
+	expect(laneReports(f)).toEqual(["[lane parent] attempt_ended: completion_check resteer_failed retries=1"]);
+	expect(f.job("parent").completionCheck).toBeUndefined();
+	expect(f.job("parent").attempts).toHaveLength(2);
+	expect(f.port.sends).toHaveLength(3);
+	expect(f.port.sends[2]?.text).toContain("Report from child work lane child; not from a human.");
+	await f.manager.recover();
+	expect(f.notices).toHaveLength(1);
+	expect(f.port.sends).toHaveLength(3);
 });
 
 test("completion check: a gateway stop aborts the running check and the next process checks again", async () => {
