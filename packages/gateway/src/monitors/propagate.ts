@@ -818,7 +818,7 @@ export class MonitorPropagator {
 								});
 								if (settled) {
 									this.#emitStage(settled, "failed_no_retry");
-									this.#trackTerminalFailure(settled);
+									this.deliveryExpired([settled.event_id]);
 								}
 							}
 							continue;
@@ -854,7 +854,7 @@ export class MonitorPropagator {
 							});
 							if (failedRow) {
 								this.#emitStage(failedRow, "failed_no_retry");
-								this.#trackTerminalFailure(failedRow);
+								this.deliveryExpired([failedRow.event_id]);
 							}
 							continue;
 						}
@@ -909,7 +909,7 @@ export class MonitorPropagator {
 		const row = this.#database.monitors.eventGet(eventId);
 		if (row) {
 			this.#emitStage(row, "failed_no_retry");
-			this.#trackTerminalFailure(row);
+			this.deliveryExpired([eventId]);
 		}
 		return { eventId, done: true, previousStage: result.previousStage };
 	}
@@ -949,7 +949,7 @@ export class MonitorPropagator {
 		const rows = this.#database.transaction((tx) => this.#database.monitors.eventReapStale(tx, cutoff, now));
 		for (const row of rows) {
 			this.#emitStage(row, "failed_no_retry");
-			this.#trackTerminalFailure(row);
+			this.deliveryExpired([row.event_id]);
 		}
 		return rows.length;
 	}

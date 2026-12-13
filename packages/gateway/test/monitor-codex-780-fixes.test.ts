@@ -9,7 +9,7 @@ import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import type { SessionPort } from "../src/orchestrator/session-port";
 import { Store } from "../src/store";
-import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS } from "../src/store/groups/monitors";
+import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS, MONITOR_EVENT_MAX_OPEN_AGE_MS } from "../src/store/groups/monitors";
 
 async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize", overlap: "queue" | "skip" = "queue") {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-review-"));
@@ -55,24 +55,28 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 			}) as never,
 		runExclusive: async (_, fn) => fn(),
 	};
-	const pipeline = new MonitorPropagator({
-		database,
-		registry,
-		sessionPort: sessionPort as SessionPort,
-		memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
-		delivery: new DeliveryService(database),
-		emit: () => {},
-		repo: join(home, "workspace"),
-		model: undefined,
-		serviceTier: undefined,
-		ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "test-owner" } },
-		deliver: (payload) => delivered.push(payload),
-	});
+	const createPipeline = (now?: () => number) =>
+		new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPort as SessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			repo: join(home, "workspace"),
+			model: undefined,
+			serviceTier: undefined,
+			ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "test-owner" } },
+			deliver: (payload) => delivered.push(payload),
+			now,
+		});
+	const pipeline = createPipeline();
 	return {
 		database,
 		registry,
 		monitor,
 		pipeline,
+		createPipeline,
 		control,
 		delivered,
 		boundOrigins,
@@ -156,6 +160,58 @@ for (const failure of ["contract", "retry exhaustion"] as const) {
 		}
 	});
 }
+
+test("fresh pipeline reconciles stale reaping escalations after an outbox outage exactly once", async () => {
+	const f = await reviewFixture();
+	const enqueue = spyOn(f.database.outbox, "enqueue");
+	const pipelines: MonitorPropagator[] = [];
+	try {
+		const events = ["stale-review-0", "stale-review-1", "stale-review-2"];
+		const origin = `monitor/eventtype/test.review/parent=${f.monitor.monitorId}`;
+		f.database.transaction((tx) => {
+			for (const eventId of events) {
+				f.database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: f.monitor.monitorId,
+					eventType: "test.review",
+					sessionOriginKey: origin,
+					payloadJson: "{}",
+					firedAt: new Date().toISOString(),
+				});
+			}
+		});
+		const now = Date.now() + MONITOR_EVENT_MAX_OPEN_AGE_MS + 1_000;
+		const reaper = f.createPipeline(() => now);
+		pipelines.push(reaper);
+		enqueue.mockImplementation(() => {
+			throw new Error("outbox unavailable during stale reaping");
+		});
+		expect(reaper.reapStale()).toBe(3);
+		for (const id of events) {
+			expect(f.database.monitors.eventGet(id)?.stage).toBe("failed_no_retry");
+			expect(f.database.monitors.failure(id)?.code).toBe("stale_open_event");
+		}
+		expect(f.alerts()).toHaveLength(0);
+		expect(f.database.outbox.list({})).toHaveLength(0);
+		expect(f.database.monitors.pendingExpiredEscalations().sort()).toEqual(events);
+		await reaper.drain();
+		enqueue.mockRestore();
+		const recovered = f.createPipeline(() => now);
+		pipelines.push(recovered);
+		await recovered.reconcile();
+		expect(f.alerts()).toHaveLength(1);
+		expect(f.database.outbox.list({})).toHaveLength(1);
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+		await recovered.reconcile();
+		expect(f.alerts()).toHaveLength(1);
+		expect(f.database.outbox.list({})).toHaveLength(1);
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+	} finally {
+		enqueue.mockRestore();
+		for (const pipeline of pipelines) await pipeline.drain();
+		await f.close();
+	}
+});
 
 for (const callbackFailure of [false, true]) {
 	test(`delayed delivery acknowledgment escalates the already-thresholded newer streak${callbackFailure ? " after callback outbox failure and reconcile" : " immediately"}`, async () => {

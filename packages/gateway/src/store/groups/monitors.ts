@@ -671,6 +671,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(tx, new Date().toISOString(), eventId).changes;
 		if (changes === 0) return false;
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.failureRecord(tx, eventId, code, detail);
 		return true;
 	}
@@ -771,6 +772,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.run(tx, nowIso, row.event_id, cutoff, nowIso).changes;
 			if (changed === 0) continue;
+			this.#core.metaSet(`monitor_escalation_pending:${row.event_id}`, "1");
 			this.failureRecord(
 				tx,
 				row.event_id,
@@ -801,6 +803,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(tx, nowIso, eventId, nowIso).changes;
 		if (changed === 0) return { settled: false, reason: "dispatch_in_flight" };
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.failureRecord(tx, eventId, "operator_settled", `settled by operator from ${row.stage}`);
 		return { settled: true, previousStage: row.stage };
 	}
