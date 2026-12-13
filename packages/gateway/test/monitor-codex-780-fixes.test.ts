@@ -121,6 +121,30 @@ test("a stale escalation read cannot overwrite a concurrent winner or enqueue a 
 	}
 });
 
+test("reconcile retries a failed contract escalation without another fire", async () => {
+	const f = await reviewFixture();
+	const enqueue = spyOn(f.database.outbox, "enqueue");
+	try {
+		for (let i = 0; i < 2; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+		enqueue.mockImplementationOnce(() => {
+			throw new Error("outbox unavailable");
+		});
+		const id = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		expect(f.database.monitors.eventGet(id)?.stage).toBe("contract_unmet");
+		expect(f.alerts()).toHaveLength(0);
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([id]);
+		await f.pipeline.reconcile();
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+		expect(f.alerts()).toHaveLength(1);
+		await f.pipeline.reconcile();
+		expect(f.database.outbox.list({})).toHaveLength(1);
+	} finally {
+		enqueue.mockRestore();
+		await f.close();
+	}
+});
+
 test("delayed delivery acknowledgment escalates the already-thresholded newer streak", async () => {
 	const f = await reviewFixture();
 	try {

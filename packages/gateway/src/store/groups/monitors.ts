@@ -659,6 +659,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			)
 			.run(tx, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes;
 		if (changes === 0) return false;
+		this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.failureRecord(tx, eventId, code, detail);
 		return true;
 	}

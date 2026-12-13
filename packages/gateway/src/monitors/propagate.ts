@@ -2101,7 +2101,7 @@ export class MonitorPropagator {
 					if (updated) noDeliveryRecorded = true;
 				}
 				const validDeliveryEntries: typeof nonSilentEntries = [];
-				const contractFailures = new Map<number, MonitorEventDbRow>();
+				const contractFailures = new Map<number, [MonitorEventDbRow, ...MonitorEventDbRow[]]>();
 				for (const entry of nonSilentEntries) {
 					const eventRow = fenced.find((row) => row.event_id === entry.eventId);
 					const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
@@ -2127,7 +2127,9 @@ export class MonitorPropagator {
 						};
 						if (eventRow) {
 							this.#emitStage(eventRow, "contract_unmet");
-							contractFailures.set(eventRow.escalation_epoch, eventRow);
+							const group = contractFailures.get(eventRow.escalation_epoch);
+							if (group) group.push(eventRow);
+							else contractFailures.set(eventRow.escalation_epoch, [eventRow]);
 						}
 					}
 				}
@@ -2179,7 +2181,10 @@ export class MonitorPropagator {
 					this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
 				}
 				if (contractFailures.size > 0) {
-					for (const row of contractFailures.values()) this.#trackTerminalFailure(row);
+					for (const rows of contractFailures.values()) {
+						if (!this.#trackTerminalFailure(rows[0])) continue;
+						for (const row of rows) this.#database.monitors.clearExpiredEscalation(row.event_id);
+					}
 				} else if (validDeliveryEntries.length === 0) {
 					// Dispatch succeeded with no failures and no contract_unmet: clear the failed event streak (issue #780)
 					this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
@@ -2477,10 +2482,11 @@ export class MonitorPropagator {
 		for (const eventId of eventIds) {
 			try {
 				const row = this.#database.monitors.eventGet(eventId);
-				if (row?.stage === "failed_no_retry" && !this.#trackTerminalFailure(row)) continue;
+				if ((row?.stage === "failed_no_retry" || row?.stage === "contract_unmet") && !this.#trackTerminalFailure(row))
+					continue;
 				this.#database.monitors.clearExpiredEscalation(eventId);
 			} catch {
-				console.error(`monitor escalation check failed for expired event ${eventId}`);
+				console.error(`monitor escalation check failed for terminal event ${eventId}`);
 			}
 		}
 	}
