@@ -82,7 +82,10 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 	}
 });
 
-test("restart skips a never-prompted stale batched slot in favor of the newest queued slot", async () => {
+test.each([
+	["skips a never-prompted stale slot for a newer queued slot", false],
+	["recovers both never-prompted slots from one catch-up batch", true],
+] as const)("restart %s", async (_, sameBatch) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
 	const databasePath = join(directory, "gateway.db");
 	let database: Store | undefined;
@@ -121,6 +124,7 @@ test("restart skips a never-prompted stale batched slot in favor of the newest q
 			}
 			// Model interruption after batching but before acquiring the origin and submitting a prompt.
 			store.monitors.eventUpdate(tx, stale, "batched", "interrupted-batch");
+			if (sameBatch) store.monitors.eventUpdate(tx, newest, "batched", "interrupted-batch");
 			expect(store.monitors.eventAcquireLease(tx, stale, "previous-process", "expired-lease", 60_000, staleAt)).toBe(
 				true,
 			);
@@ -131,7 +135,10 @@ test("restart skips a never-prompted stale batched slot in favor of the newest q
 		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "batched", dispatch_attempts: 0 });
 		expect(database.monitors.eventLiveLeaseOwner(stale, now)).toBeUndefined();
 		expect(database.core.metaGet(`monitor_authoring_turn:${stale}`)).toBeUndefined();
-		expect(database.monitors.eventGet(newest)).toMatchObject({ stage: "admitted", dispatch_attempts: 0 });
+		expect(database.monitors.eventGet(newest)).toMatchObject({
+			stage: sameBatch ? "batched" : "admitted",
+			dispatch_attempts: 0,
+		});
 		const submitted: string[][] = [];
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "event-session" }),
@@ -152,8 +159,10 @@ test("restart skips a never-prompted stale batched slot in favor of the newest q
 		});
 		await pipeline.reconcile();
 		await pipeline.drain();
-		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "skipped", skipped_by: newest });
-		expect(submitted).toEqual([[newest]]);
+		expect(database.monitors.eventGet(stale)).toMatchObject(
+			sameBatch ? { stage: "authored_no_delivery" } : { stage: "skipped", skipped_by: newest },
+		);
+		expect(submitted).toEqual(sameBatch ? [[newest, stale]] : [[newest]]);
 		expect(database.monitors.eventGet(newest)).toMatchObject({ stage: "authored_no_delivery" });
 	} finally {
 		await pipeline?.drain();

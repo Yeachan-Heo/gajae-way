@@ -1097,18 +1097,23 @@ export class MonitorPropagator {
 	}
 
 	/**
-	 * The other events of `row`'s saved authoring turn when the whole batch can be
-	 * dispatched again together, so a reused op-ref still matches its batch. A
-	 * lone event of a coalesced batch would otherwise forget the shared pointer
-	 * and author afresh.
+	 * Recover a saved turn together so its op-ref still matches its batch.
+	 * Before the first pointer is saved, restore catch-up siblings together
+	 * so a fresh dispatch batch ID doesn't make them supersede one another.
 	 */
 	#savedBatch(row: MonitorEventDbRow, skip: ReadonlySet<string>): string[] | undefined {
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 		const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
-		if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
-		const rows = this.#database.monitors.eventsByIds([...turn.eventIds]);
+		let rows: MonitorEventDbRow[];
+		if (raw === undefined && row.stage === "batched" && row.batch_id && this.#database.monitors.isScheduledSlot(row)) {
+			rows = this.#database.monitors.eventsByBatch(row.batch_id).filter((member) => member.stage === "batched");
+			if (rows.length < 2 || !rows.some((member) => member.event_id === row.event_id)) return undefined;
+		} else {
+			if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
+			rows = this.#database.monitors.eventsByIds([...turn.eventIds]);
+			if (rows.length !== turn.eventIds.length) return undefined;
+		}
 		if (
-			rows.length !== turn.eventIds.length ||
 			!rows.every(
 				(member) =>
 					!skip.has(member.event_id) &&
