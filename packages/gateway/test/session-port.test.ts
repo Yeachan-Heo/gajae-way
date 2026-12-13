@@ -154,6 +154,53 @@ test("pending session.create observation is scoped to its origin and epoch", asy
 	expect(readinessBudgetPort.pendingSessionCreateExceededReadiness({ originKey, epoch: 7 })).toBe(false);
 });
 
+test("pending session.create observation excludes retained intents from a previous authority", async () => {
+	const { port, repo, database, authority } = await brokerPortFixture(async () => {
+		throw new Error("the journal query must not invoke the broker CLI");
+	});
+	const originKey = "discord/dm/pending-create-authority";
+	const scope = JSON.stringify([originKey, 7]);
+	database.transaction((tx) =>
+		database.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-old-authority-create",
+			requestJson: JSON.stringify({ cwd: repo }),
+		}),
+	);
+	expect(port.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(true);
+	const targetAuthority = { ...authority, identity: "replacement-authority" };
+	database.transaction((tx) =>
+		database.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: authority,
+			targetAuthority,
+			evidence: "pending create observation regression",
+		}),
+	);
+	const activePort = new BrokerSessionPort({
+		database,
+		authority: targetAuthority,
+		cli: async () => {
+			throw new Error("the journal query must not invoke the broker CLI");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({ state: "pending" });
+	expect(database.bindings.hasPendingSessionCreate(scope)).toBe(false);
+	expect(activePort.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(false);
+	expect(() => port.hasPendingSessionCreate({ originKey, epoch: 7 })).toThrow(BrokerAuthorityError);
+	database.transaction((tx) =>
+		database.bindings.beginBrokerOperation(tx, targetAuthority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-active-authority-create",
+			requestJson: JSON.stringify({ cwd: repo }),
+		}),
+	);
+	expect(database.bindings.hasPendingSessionCreate(scope)).toBe(true);
+	expect(activePort.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(true);
+});
+
 test("retired-create reconciliation queries pending scopes instead of scanning every prior epoch", async () => {
 	const originKey = "discord/dm/bounded-retired-create-reconciliation";
 	const epoch = 1_000;

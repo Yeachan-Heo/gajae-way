@@ -1057,7 +1057,7 @@ export class BindingsGroup {
 	}
 
 	/**
-	 * Check if there is any pending session.create operation for the given scope.
+	 * Check if the active authority has a pending session.create operation for the given scope.
 	 * Issue #780, P2 #1: used to distinguish a pending create from a missing
 	 * binding so recovery can retain its journal scope until the retired create
 	 * is replayed and any unbound session is closed.
@@ -1066,7 +1066,7 @@ export class BindingsGroup {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM broker_operations WHERE operation = 'session.create' AND scope = ? AND state = 'pending' LIMIT 1",
+					"SELECT 1 FROM broker_operations WHERE authority_key = (SELECT authority_key FROM broker_authority WHERE singleton = 1) AND operation = 'session.create' AND scope = ? AND state = 'pending' LIMIT 1",
 				)
 				.get(scope) !== null
 		);
