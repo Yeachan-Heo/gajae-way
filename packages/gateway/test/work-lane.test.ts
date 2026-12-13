@@ -6994,6 +6994,10 @@ test("#481 a temporary initial PR lookup failure stays durable until the PR is d
 	await until(() => f.job().state === "awaiting_checks");
 	const since = f.job().awaitingChecks?.since;
 	expect(f.job().awaitingChecks).toMatchObject({ prNumber: null, headSha: head, retries: 0 });
+	// A closed PR at the admission head must not terminate discovery after a lookup outage.
+	checks.set({ prNumber: 496, headSha: f.job().baselineSha, status: "green", failingChecks: [], prState: "closed" });
+	await pollTimes(f, 2);
+	expect(f.job().awaitingChecks).toMatchObject({ prNumber: null, headSha: head, since });
 	checks.set({ prNumber: 497, status: "pending", failingChecks: [] });
 	await pollUntil(f, () => f.job().awaitingChecks?.prNumber === 497);
 	expect(f.job().state).toBe("awaiting_checks");
