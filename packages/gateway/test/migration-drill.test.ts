@@ -26,13 +26,13 @@ function dropBrokerAuthoritySchema(database: Database): void {
 		database.exec(`DROP TABLE ${table}`);
 }
 
-test("migration 45 creates origin-scoped aliases on v44 and preserves them on replay", async () => {
+test("migration 46 creates origin-scoped aliases on v45 and preserves them on replay", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-alias-migration-"));
 	const path = join(directory, "gateway.db");
 	try {
 		(await Store.open(path)).close();
 		const legacy = new Database(path);
-		legacy.exec("DROP TABLE message_id_aliases; DELETE FROM schema_migrations WHERE version >= 45");
+		legacy.exec("DROP TABLE message_id_aliases; DELETE FROM schema_migrations WHERE version >= 46");
 		legacy.close();
 		const upgraded = await Store.open(path);
 		try {
@@ -44,7 +44,7 @@ test("migration 45 creates origin-scoped aliases on v44 and preserves them on re
 			upgraded.close();
 		}
 		const partial = new Database(path);
-		partial.exec("DELETE FROM schema_migrations WHERE version >= 45");
+		partial.exec("DELETE FROM schema_migrations WHERE version >= 46");
 		partial.close();
 		const reopened = await Store.open(path);
 		try {
