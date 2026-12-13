@@ -32,7 +32,7 @@ function size(value: number, name: string): number {
 	return value;
 }
 
-function clip(value: string, width: number): string {
+export function clip(value: string, width: number): string {
 	let result = "";
 	let used = 0;
 	for (const character of value) {

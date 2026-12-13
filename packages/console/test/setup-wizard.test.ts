@@ -132,6 +132,18 @@ function envOptions(home: string, env: NodeJS.ProcessEnv = fullEnv) {
 }
 
 describe("setup wizard", () => {
+	test("declining an update preserves existing configuration", async () => {
+		await withHome(async (home) => {
+			const path = join(home, "config.json");
+			await Bun.write(path, "{}");
+			const input = new MockKeyboardInput(["down", "enter"]);
+			const renderer = new MockRenderer();
+			await expect(runSetupWizard({ home, input, renderer })).rejects.toThrow("setup cancelled");
+			expect(renderer.output).not.toContain("Start fresh");
+			expect(await readFile(path, "utf8")).toBe("{}");
+		});
+	});
+
 	test("Escape cancels selection without writing and restores terminal state", async () => {
 		await withHome(async (home) => {
 			const input = new MockKeyboardInput(["escape"]);

@@ -7,7 +7,7 @@ import { GajaewayClient } from "@gajae-gateway/sdk";
 import { formatDuration, originId } from "../../admin/src/format";
 import { parseUpdateArgs, runUpdate, type UpdateResult } from "../../cli/src/update";
 import metadata from "../../gateway/package.json";
-import { Table } from "./tui-components";
+import { clip, Table } from "./tui-components";
 import { ANSIRenderer, type Color, KeyboardInput, redact, terminalDimensions } from "./tui-core";
 
 export type ConsolePanel = "status" | "sessions" | "lanes" | "updates" | "logs";
@@ -109,11 +109,20 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 	let timer: ReturnType<typeof setInterval> | undefined;
 	const subscriptions: (() => void)[] = [];
 	const errors = new Map<string, string>();
-	const line = (text: unknown, color: Color = "white") => renderer.write(`${safe(text)}\n`, color);
+	let logRows = 20;
 	const uptime = () => (status ? formatDuration(Date.now() - Date.parse(status.startedAt)) : "—");
 	const draw = () => {
 		if (stopped) return;
 		renderer.clear();
+		const { width, height } = terminalDimensions();
+		const footer = Math.max(1, height - Number(confirming) - Number(Boolean(notice)));
+		let row = 1;
+		let limit = footer;
+		const line = (text: unknown, color: Color = "white") => {
+			if (row >= limit) return;
+			renderer.moveCursor(row++, 1);
+			renderer.write(clip(safe(text), width), color);
+		};
 		line(`Gajaeway Console  v${metadata.version}  ${new Date().toLocaleTimeString()}`, "cyan");
 		line(
 			`Daemon: ${connected ? (status?.readiness?.ready === false ? "degraded" : status ? "connected" : "unavailable") : "disconnected"} | Uptime: ${uptime()} | RSS: ${rss}`,
@@ -148,7 +157,9 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 		} else if (current === "sessions") {
 			line(`Sessions: ${sessions.length} total`);
 			if (!sessions.length) line("No sessions active.");
-			const visible = sessions.slice(Math.max(0, selected - 12), Math.max(0, selected - 12) + 13);
+			const count = Math.max(0, Math.min(13, footer - row - 2 - Number(inspecting)));
+			const first = Math.max(0, selected - count + 1);
+			const visible = sessions.slice(first, first + count);
 			const rows = visible.map((session) =>
 				[
 					session === sessions[selected] ? `> ${originId(session.origin)}` : originId(session.origin),
@@ -158,11 +169,12 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 					"bound",
 				].map(safe),
 			);
-			new Table({
-				columns: ["Origin", "User", "Started", "Model", "Status"].map((header) => ({ header })),
-				rows,
-			}).render(renderer as ANSIRenderer, { row: 6, col: 1 }, terminalDimensions().width);
-			renderer.moveCursor(20, 1);
+			if (row < footer)
+				new Table({
+					columns: ["Origin", "User", "Started", "Model", "Status"].map((header) => ({ header })),
+					rows,
+				}).render(renderer as ANSIRenderer, { row, col: 1 }, width);
+			row += rows.length + 1;
 			const inspected = sessions[selected];
 			if (inspecting && inspected)
 				line(
@@ -198,11 +210,15 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 			);
 		} else {
 			line(`Logs: ${autoScroll ? "live / auto-scroll" : "paused"} | up/down: scroll | space: resume`);
+			logRows = Math.min(20, footer - row);
+			const last = Math.max(0, logs.length - logRows);
+			logOffset = autoScroll ? last : Math.min(last, logOffset);
 			if (!logs.length) line("No gateway logs available.");
 			if (!logsSafe) line("Logs hidden: credential redaction sources could not be loaded.", "yellow");
-			else for (const entry of logs.slice(logOffset, logOffset + 20)) line(entry);
+			else for (const entry of logs.slice(logOffset, logOffset + logRows)) line(entry);
 		}
-		renderer.moveCursor(Math.max(26, Math.min(terminalDimensions().height - 2, 30)), 1);
+		row = footer;
+		limit = height + 1;
 		if (confirming) line("Apply update and restart services? Enter confirms; Escape cancels.", "yellow");
 		if (notice) line(notice, "yellow");
 		line("[q]uit | [r]efresh | [1-5]navigate | [u]pdate | [g]c | [d]octor", "cyan");
@@ -241,8 +257,6 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 				tailLog(join(home, "gateway.log")).then(
 					(value) => {
 						logs = value;
-						if (autoScroll) logOffset = Math.max(0, logs.length - 20);
-						else logOffset = Math.min(logOffset, Math.max(0, logs.length - 20));
 					},
 					() => {
 						logs = [];
@@ -284,7 +298,7 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 	try {
 		renderer.hideCursor();
 		renderer.clear();
-		line("Gajaeway Console — Connecting to gateway…", "cyan");
+		renderer.write(clip("Gajaeway Console — Connecting to gateway…", terminalDimensions().width), "cyan");
 		try {
 			client =
 				options.client ??
@@ -378,11 +392,10 @@ export async function runConsole(options: ConsoleOptions = {}): Promise<void> {
 			} else if (PANELS[panel] === "logs") {
 				if (key === "up" || key === "down") {
 					autoScroll = false;
-					logOffset = Math.max(0, Math.min(Math.max(0, logs.length - 20), logOffset + (key === "up" ? -1 : 1)));
+					logOffset = Math.max(0, Math.min(logs.length - logRows, logOffset + (key === "up" ? -1 : 1)));
 				}
 				if (key === " " || key === "space") {
 					autoScroll = true;
-					logOffset = Math.max(0, logs.length - 20);
 				}
 			}
 			if (panel !== previousPanel && panel === 3 && !checkedAt) await checkUpdate();

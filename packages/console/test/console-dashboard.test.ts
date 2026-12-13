@@ -93,7 +93,10 @@ class MockRenderer {
 		this.current = "";
 	}
 	clearLine(): void {}
-	moveCursor(): void {}
+	rows: number[] = [];
+	moveCursor(row: number): void {
+		this.rows.push(row);
+	}
 	write(text: string): void {
 		this.current += text;
 	}
@@ -341,6 +344,27 @@ describe("console dashboard", () => {
 		expect(f.renderer.output.toLowerCase()).toMatch(/unavailable|failed|error/);
 		expect(f.client.closed).toBe(true);
 	});
+
+	for (const height of [8, 24]) {
+		test(`logs reserve the footer without scrolling on ${height} rows`, async () => {
+			const f = await fixture();
+			await writeFile(join(f.home, "gateway.log"), Array.from({ length: 40 }, (_, n) => `entry-${n}`).join("\n"));
+			const previous = Object.getOwnPropertyDescriptor(process.stdout, "rows");
+			Object.defineProperty(process.stdout, "rows", { configurable: true, value: height });
+			try {
+				await f.run(["5", "q"]);
+				expect(Math.max(...f.renderer.rows)).toBe(height);
+				expect(f.renderer.rows.at(-1)).toBe(height);
+				expect(f.renderer.current).not.toContain("\n");
+				expect(f.renderer.current).toContain("[q]uit");
+				expect(f.renderer.current).toContain("entry-39");
+				expect(f.renderer.current.match(/entry-\d+/g)).toHaveLength(height - 5);
+			} finally {
+				if (previous) Object.defineProperty(process.stdout, "rows", previous);
+				else Reflect.deleteProperty(process.stdout, "rows");
+			}
+		});
+	}
 
 	test("large logs use a bounded window and allow backward scrolling", async () => {
 		const f = await fixture();

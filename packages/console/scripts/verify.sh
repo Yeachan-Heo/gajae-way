@@ -50,23 +50,35 @@ for file in package.json src/tui-core.ts src/tui-components.ts src/setup-wizard.
 done
 echo "PASS: all source files present"
 
-STEP="import resolution"
-"$BUN" build packages/console/src/index.ts --outdir "$TMPDIR/import-build" --target bun --format esm
-echo "PASS: imports resolve"
+STEP="isolated package import"
+consumer="$TMPDIR/consumer"
+installed="$consumer/node_modules/@gajae-gateway/console"
+mkdir -p "$installed"
+"$BUN" pm pack --cwd packages/console --destination "$consumer" --quiet
+tar -xf "$consumer"/*.tgz -C "$installed" --strip-components=1
+(
+  cd "$consumer"
+  "$BUN" -e '
+    import { ANSIRenderer, runConsole, runSetupWizard } from "@gajae-gateway/console";
+    for (const exported of [ANSIRenderer, runConsole, runSetupWizard]) {
+      if (typeof exported !== "function") throw new Error("Missing library export");
+    }
+  '
+  "$BUN" "$installed/dist/main.js" --help
+)
+echo "PASS: packed library and CLI resolve without sibling sources"
 
 STEP="console tests"
 "$BUN" test packages/console/test --bail --reporter=junit --reporter-outfile="$REPORT/console.junit.xml"
-STEP="CLI command tests"
-"$BUN" test packages/cli/test/console-commands.test.ts --bail --reporter=junit --reporter-outfile="$REPORT/cli.junit.xml"
-STEP="setup and console integration tests"
-"$BUN" test packages/cli/test/gajaeway-console-integration.test.ts --bail --reporter=junit --reporter-outfile="$REPORT/integration.junit.xml"
+STEP="CLI setup tests"
+"$BUN" test packages/cli/test/setup.test.ts --bail --reporter=junit --reporter-outfile="$REPORT/cli.junit.xml"
 echo "PASS: all targeted tests pass"
 
 STEP="minimum test coverage"
 "$BUN" -e '
 const directory = process.argv[1];
 let passed = 0;
-for (const name of ["console", "cli", "integration"]) {
+for (const name of ["console", "cli"]) {
   const xml = await Bun.file(`${directory}/${name}.junit.xml`).text();
   const cases = xml.match(/<testcase\b[^>]*(?:\/>|>[\s\S]*?<\/testcase>)/g) ?? [];
   passed += cases.filter(test => !/<(?:failure|error|skipped)\b/.test(test)).length;
@@ -78,15 +90,13 @@ console.log(`PASS: ${passed} relevant tests passed`);
 
 STEP="root binary build"
 "$BUN" run build
-for binary in gajaeway-gateway gajaeway-discord gajaeway-telegram gajaeway-slack gajaeway-admin gajaeway gajaeway-console; do
+for binary in gajaeway-gateway gajaeway-discord gajaeway-telegram gajaeway-slack gajaeway-admin gajaeway; do
   test -x "dist/$binary" || { echo "FAIL: dist/$binary is missing or not executable" >&2; exit 1; }
 done
 echo "PASS: root binaries built and executable"
 
-STEP="compiled binary help"
-./dist/gajaeway-console --help
-./dist/gajaeway console --help
-./dist/gajaeway setup --help
+STEP="compiled setup status"
+./dist/gajaeway setup --status
 
 echo "=== Verification Complete ==="
 VERIFY

@@ -141,17 +141,15 @@ export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<
 		}
 		clearInterval(spinner);
 		spinner = undefined;
-		let fresh = false;
-		if (existing && !fromEnv)
-			fresh =
-				(await choose(
-					"Existing configuration",
-					"Update existing or start fresh? Fresh replaces adapter configuration after confirmation.",
-					[
-						{ label: "Update existing", value: "update" },
-						{ label: "Start fresh", value: "fresh" },
-					],
-				)) === "fresh";
+		if (
+			existing &&
+			!fromEnv &&
+			(await choose("Existing configuration", "Update the existing configuration?", [
+				{ label: "Update existing", value: "update" },
+				{ label: "Cancel", value: "cancel" },
+			])) === "cancel"
+		)
+			throw new SetupError("setup cancelled; configuration was not written");
 		let adapters: readonly SetupPlatform[] = options.parsed?.adapters ?? [];
 		if (!fromEnv && !options.parsed?.adapters) {
 			const selection = new SelectInput<SetupPlatform>({
@@ -246,7 +244,7 @@ export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<
 				.flatMap((name) => (name === "slack" ? [SECRET_FILES.slackBot, SECRET_FILES.slackApp] : [SECRET_FILES[name]]))
 				.map((name) => `secrets/${name}`),
 		];
-		const summary = `${fresh ? "Replace" : "Update"} configuration in ${home}\n${paths.join("\n")}\nOwners: ${owners.length ? owners.join(", ") : "none — DMs will be declined"}\nSecrets are stored privately (0600); their values are never shown.`;
+		const summary = `Update configuration in ${home}\n${paths.join("\n")}\nOwners: ${owners.length ? owners.join(", ") : "none — DMs will be declined"}\nSecrets are stored privately (0600); their values are never shown.`;
 		if (
 			!fromEnv &&
 			(await choose("Summary", summary, [
@@ -256,7 +254,7 @@ export async function runSetupWizard(options: SetupWizardOptions = {}): Promise<
 		)
 			throw new SetupError("setup cancelled; configuration was not written");
 		screen("Write configuration", summary);
-		const applied = await applySetup({ home, tokens, owners, fresh });
+		const applied = await applySetup({ home, tokens, owners });
 		for (const path of applied.written) write(`Wrote ${path}\n`, "green");
 		if (applied.owners.length === 0)
 			write("Warning: no owner IDs configured. Rerun setup with --owner ID to allow DMs.\n", "yellow");

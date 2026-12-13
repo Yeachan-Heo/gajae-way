@@ -103,7 +103,11 @@ export class KeyboardInput {
 		private readonly output: TerminalOutput = Bun.stdout.writer(),
 	) {
 		this.ownsInput = input === undefined;
-		this.input = input ?? (Readable.fromWeb(Bun.stdin.stream() as unknown as import("node:stream/web").ReadableStream<Uint8Array>) as TerminalInput);		// Bun stream -> Web Streams API -> Node Readable
+		this.input =
+			input ??
+			(Readable.fromWeb(
+				Bun.stdin.stream() as unknown as import("node:stream/web").ReadableStream<Uint8Array>,
+			) as TerminalInput); // Bun stream -> Web Streams API -> Node Readable
 		this.raw = input ?? process.stdin;
 		this.wasRaw = this.raw.isRaw ?? false;
 		this.wasPaused = this.input.isPaused();
