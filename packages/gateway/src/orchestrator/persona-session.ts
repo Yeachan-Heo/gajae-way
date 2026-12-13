@@ -2028,9 +2028,8 @@ class OriginActor {
 		const opRef = bound.turn.opRef;
 		const firstSeen = parseRetiredHoldFirstSeen(this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
 		if (firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs) {
-			const report = await beforeDeadline(this.#statusForRecovery(bound.sessionId, opRef), deadlineMs);
+			const report = await beforeDeadline(this.#restartDrainStatus(bound), deadlineMs);
 			if (!report || this.#stopped || this.#manager.stopped || report.operationRef !== opRef) return true;
-			this.#recordActivity(bound, report);
 			return (
 				bound.activeUntilTerminal === true ||
 				(report.status.status !== "unknown" && !isTerminalStatus(report.status.status))
@@ -2085,12 +2084,18 @@ class OriginActor {
 		else if (isTerminalStatus(status)) bound.activeUntilTerminal = false;
 	}
 
+	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
+	async #restartDrainStatus(bound: BoundTurn): Promise<StatusReport> {
+		const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
+		if (!this.#stopped && !this.#manager.stopped) this.#recordActivity(bound, report);
+		return report;
+	}
+
 	/** True unless the held operation is reported settled and its host process is proven exited. */
 	async #restartDrainProbe(bound: BoundTurn): Promise<boolean> {
 		try {
-			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
+			const report = await this.#restartDrainStatus(bound);
 			if (this.#stopped || this.#manager.stopped) return true;
-			this.#recordActivity(bound, report);
 			const port = this.#manager.port;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
 			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal || port.hostExited === undefined)

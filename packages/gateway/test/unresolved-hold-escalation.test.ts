@@ -2316,6 +2316,44 @@ for (const evidence of ["accepted", "mismatch", "pending"] as const) {
 	});
 }
 
+test("late active evidence on an aged hold blocks an unreadable drain retry (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("aged-late-active-probe", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		await clock.advance(121 * MINUTE);
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let probes = 0;
+		let completed = false;
+		f.port.status = async () => {
+			probes++;
+			if (probes > 1) throw endpointStale();
+			await promise;
+			completed = true;
+			return { operationRef: f.heldOpRef, status: { status: "in_flight" }, summaryCompleted: false };
+		};
+		await expect(f.manager.drainForRestart("late-active-first", 35)).resolves.toBe("timed_out");
+		expect(probes).toBe(1);
+		expect(completed).toBe(false);
+		resolve();
+		await until(() => completed);
+		await expect(f.manager.cancelRestartDrain("late-active-first")).resolves.toBe(true);
+		await expect(f.manager.drainForRestart("late-active-retry", 35)).resolves.toBe("timed_out");
+		expect(probes).toBeGreaterThan(1);
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("ordinary active recovery stamps legacy escalated holds (#860)", async () => {
 	const f = await heldOrigin("legacy-active", { heldForMs: 11 * MINUTE, live: true, newerMessage: false });
 	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
