@@ -267,9 +267,8 @@ test.each([
 
 		// The stored output is unchanged: immutable across the regression.
 		expect(database.monitors.authoredOutput(eventId)).toBe(realAnswer);
-		// The row recovered to `authored` (spoken stored answer → delivery
-		// pending), never stuck at `failed` and never re-dispatched.
-		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
+		// The inbox owns the report; there is no channel delivery to await.
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
 		// No failure evidence was added by the reclaim: recovery, not a failure.
 		expect(database.monitors.failure(eventId)?.code).toBe(stage === "failed" ? "post_auth_failure" : undefined);
 		// Only the failed fixture's original authoring prompt was ever sent.

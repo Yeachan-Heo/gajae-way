@@ -742,7 +742,7 @@ export class MonitorPropagator {
 				// path, so a stage regression (authored -> failed via eventFencedFail,
 				// then a reclaim) cannot strand the note at `failed` while a fresh
 				// dispatch answers [SILENT] over it. #author repairs the stage to
-				// `authored` (or `authored_no_delivery` for a silent stored note),
+				// `authored` (or `authored_no_delivery` when no outbox delivery is due),
 				// restores the memory intent from the STORED answer, and re-enqueues
 				// it for delivery — no fresh authoring turn is sent. Lease-guarded: a
 				// row whose dispatch lease another attempt holds is left alone, so a
@@ -1884,8 +1884,7 @@ export class MonitorPropagator {
 							// regressed before this reclaim). Nothing of this fresh response is
 							// delivered or reported. Under the lease this attempt still holds,
 							// route the row through #author stored-answer recovery: it repairs
-							// the stage to authored (authored_no_delivery for a silent stored
-							// note), restores the memory intent from the STORED answer, and
+							// the stage, restores the memory intent from the STORED answer, and
 							// re-enqueues it via the deterministic monitor-report:<eventId> id.
 							const storedNote = this.#database.monitors.authoredOutput(entry.eventId);
 							if (storedNote !== undefined) this.#author(entry.eventId, storedNote, isSilentOutput(storedNote), row);
@@ -2972,8 +2971,7 @@ export class MonitorPropagator {
 				// for its reportTo delivery (the report message id is deterministic,
 				// so a duplicate enqueue is a no-op), and repair the stage
 				// regression: a failed/dispatched row that already holds output
-				// returns to `authored` (or `authored_no_delivery` when the stored
-				// note is a silence token).
+				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
 				if (!storedOutput) return false;
 				const silentStored = isSilentOutput(storedOutput);
@@ -3004,6 +3002,13 @@ export class MonitorPropagator {
 				)
 					this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
+				// Match live dispatch: the inbox owns an admitted report. No
+				// outbox acknowledgement will arrive, and leaving the event open
+				// would replay the report once completed inbox history expires.
+				if (reportable && !target) {
+					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
+					return false;
+				}
 				let batchId = current.batch_id;
 				if (
 					monitor &&

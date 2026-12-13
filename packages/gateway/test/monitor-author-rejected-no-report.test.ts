@@ -89,9 +89,6 @@ test("reconcile reports only the original authored answer, never a late non-sile
 		// Repair the missing report from persisted output, not a new answer.
 		await propagator.reconcile();
 
-		// Verify the event is still authored
-		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored");
-
 		// Exactly one report carries the original note.
 		const finalReports = database.inbox.pendingByOrigin();
 		const finalReportCount = finalReports.find((r) => r.origin_key === originKey(target))?.n ?? 0;
@@ -100,6 +97,22 @@ test("reconcile reports only the original authored answer, never a late non-sile
 		expect(report?.body.endsWith("original answer")).toBe(true);
 		expect(report?.body).not.toContain("different late answer");
 		expect(notifications).toEqual([originKey(target)]);
+
+		// Completed inbox history is finite. Once swept, the saved answer
+		// must not be mistaken for a report that was never admitted.
+		const messageId = `monitor-report:${eventId}`;
+		database.transaction((tx) => {
+			const opRef = crypto.randomUUID();
+			database.inbox.bindTurn(tx, { messageId, originKey: originKey(target), epoch: 1, opRef, sessionId: "report" });
+			database.inbox.turnAccept(tx, opRef);
+			database.inbox.turnComplete(tx, opRef);
+			database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 });
+		});
+		expect(database.inbox.messageExists(messageId)).toBe(false);
+		await propagator.reconcile();
+		expect(database.inbox.messageExists(messageId)).toBe(false);
+		expect(notifications).toEqual([originKey(target)]);
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
 	} finally {
 		await propagator?.drain();
 		database.close();
