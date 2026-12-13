@@ -1661,19 +1661,21 @@ export class PersonaSessionManager {
 	renderLocalizedNotice(
 		messageId: string,
 		vars?: Record<string, string>,
-		trigger?: InboundMessageRow | Pick<InboundMessageRow, "body">,
+		trigger?: InboundMessageRow,
+		originKey = trigger?.origin_key,
 	): string {
 		try {
-			let lastHumanMessage: string | undefined;
-
-			if (trigger && "body" in trigger) {
-				// Use the trigger message itself as the language detection source
-				lastHumanMessage = trigger.body;
-			}
+			// A report or bot prompt can be in a different language from the conversation.
+			const humanTrigger =
+				trigger?.source === "platform" &&
+				(!trigger.engagement_json || !JSON.parse(trigger.engagement_json)?.authorIsBot);
+			const lastHumanMessage = humanTrigger
+				? trigger.body
+				: originKey && this.database.inbox.latestHumanBody(originKey);
 			return this.#localizationResolver.render(messageId, vars, lastHumanMessage);
 		} catch (error) {
 			this.#log(`localized_notice_render_failed messageId=${messageId} detail=${safeDiagnostic(error)}`, "error");
-			// Fall back to English in case of any error
+			// Fall back to the live configured locale.
 			return this.#localizationResolver.render(messageId, vars);
 		}
 	}
@@ -5252,7 +5254,8 @@ class OriginActor {
 					text = this.#manager.renderLocalizedNotice(
 						"turn.completed.text_unrecoverable",
 						undefined,
-						triggerRow || undefined,
+						triggerRow ?? undefined,
+						this.originKey,
 					);
 				}
 				await bound.lifecycle.onTerminal?.({ ...bound, text, status: report });

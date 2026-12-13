@@ -2826,7 +2826,7 @@ class WedgedSessionPort extends ScriptedSessionPort {
 	}
 }
 
-async function wedgedHarness(port: WedgedSessionPort) {
+async function wedgedHarness(port: WedgedSessionPort, source: "platform" | "lane_report" = "platform") {
 	const clock = { offsetMs: 0 };
 	const logs: string[] = [];
 	const terminal: string[] = [];
@@ -2841,7 +2841,7 @@ async function wedgedHarness(port: WedgedSessionPort) {
 		(line) => logs.push(line),
 		{ now: () => Date.now() + clock.offsetMs },
 	);
-	enqueue("m-1", "question");
+	enqueue("m-1", "question", source);
 	await manager?.notifyInbound(KEY);
 	await eventually(() => port.sends.length === 1, "turn did not start");
 	const first = port.sends[0]!;
@@ -3046,8 +3046,8 @@ test("in_flight status is not overridden by old idle registry or transcript text
 	expect(port.sends).toHaveLength(1);
 });
 
-async function caseB(port: WedgedSessionPort) {
-	const fixture = await wedgedHarness(port);
+async function caseB(port: WedgedSessionPort, source: "platform" | "lane_report" = "platform") {
+	const fixture = await wedgedHarness(port, source);
 	const { first, logs } = fixture;
 	port.pending.add(first.opRef);
 	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
@@ -3059,6 +3059,16 @@ async function caseB(port: WedgedSessionPort) {
 	);
 	return fixture;
 }
+
+test("terminal recovery ignores lane report language and uses the live locale without human history", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, terminal } = await caseB(port, "lane_report");
+	manager?.setDefaultLocale("ko");
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager?.tick(KEY);
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("[턴 완료됨]");
+});
 
 test("case B: terminal_ok with pending output uses a late exact output inside the recovery window", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
