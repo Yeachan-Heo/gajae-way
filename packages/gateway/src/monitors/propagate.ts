@@ -79,6 +79,8 @@ import type { MonitorRegistry } from "./registry";
 
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
 const DIGEST_NOTE_SCAN_FACTOR = 4;
+const ECHO_FAILURE_CODE = "authored_echo_suspected";
+const ECHO_FAILURE_DETAIL = "delivery suppressed: note echoes the monitor contract without new evidence";
 
 export const MONITOR_REPORT_MESSAGE_ID_PREFIX = "monitor-report:";
 
@@ -1978,14 +1980,14 @@ export class MonitorPropagator {
 							entry.eventId,
 							leaseId,
 							batchId,
-							"authored_echo_suspected",
-							"delivery suppressed: note echoes the monitor contract without new evidence",
+							ECHO_FAILURE_CODE,
+							ECHO_FAILURE_DETAIL,
 							this.#now(),
 						),
 					);
 					if (updated) {
 						readinessFailure ??= {
-							code: "authored_echo_suspected",
+							code: ECHO_FAILURE_CODE,
 							detail: "monitor authoring result echoed its contract",
 						};
 						if (eventRow) this.#emitStage(eventRow, "contract_unmet");
@@ -2947,6 +2949,7 @@ export class MonitorPropagator {
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
 		const intentId = `monitor-event-intent:${eventId}`;
 		let recovered: ChatMessagePayload | undefined;
+		let echoSettled = false;
 		let reportInserted = false;
 		const result = this.#database.transaction((tx) => {
 			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, noDelivery);
@@ -2997,18 +3000,28 @@ export class MonitorPropagator {
 					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 					return false;
 				}
-				if (monitor?.reportTo && this.#isReportableResult(monitor, eventRow, storedOutput))
-					reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				// A crash can leave an answer persisted before live echo classification.
+				// Don't reclassify a delivery already admitted under an earlier contract.
+				if (monitor && target && this.#isContractEcho(monitor, eventRow, storedOutput)) {
+					if (needsDelivery) {
+						this.#database.monitors.eventUpdate(tx, eventId, "contract_unmet");
+						this.#database.monitors.failureRecord(tx, eventId, ECHO_FAILURE_CODE, ECHO_FAILURE_DETAIL);
+						echoSettled = true;
+						return false;
+					}
+				} else if (monitor?.reportTo) {
+					reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
+				}
 				// Match live dispatch even without a report. A removed target
 				// must not supersede an already queued delivery.
 				if (monitor && !target && needsDelivery) {
 					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
 					return false;
 				}
-				if (monitor && target && needsDelivery && this.#isReportableResult(monitor, eventRow, storedOutput)) {
+				if (monitor && target && needsDelivery) {
 					// Give each repaired event its own turn so an acknowledgement
 					// cannot settle siblings still missing their delivery.
 					batchId = crypto.randomUUID();
@@ -3037,7 +3050,7 @@ export class MonitorPropagator {
 		// A pending channel delivery can keep the event open across many sweeps.
 		// Only the transaction that admitted the report should wake its recipient.
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
-		// Only emit stage if the row was actually updated.
+		if (echoSettled) this.#emitStage(eventRow, "contract_unmet");
 		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
 	}
 	/**

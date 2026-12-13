@@ -137,6 +137,99 @@ for (const recipient of ["channel", "owner"] as const) {
 	}
 }
 
+test.each([
+	"failed",
+	"dispatched",
+] as const)("reconcile suppresses a %s saved instruction echo with missing outbox and retains memory", async (stage) => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stored-echo-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const instruction = "Inspect deploys and report only verified changes.";
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "stored-echo-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.changed"],
+			burstPolicy: "serialize",
+			instruction,
+			channelTarget: { origin: target },
+		});
+		const eventId = crypto.randomUUID();
+		const leaseId = crypto.randomUUID();
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "deploy.changed",
+				payloadJson: JSON.stringify({ run: 1 }),
+				firedAt: new Date().toISOString(),
+			});
+			database.monitors.eventUpdate(tx, eventId, "dispatched");
+			database.monitors.authoredOutputCreate(tx, eventId, instruction);
+			if (stage === "failed") {
+				database.monitors.eventAcquireLease(tx, eventId, "failed-owner", leaseId, 60_000);
+				expect(
+					database.monitors.eventFencedFail(
+						tx,
+						eventId,
+						leaseId,
+						`batch-${crypto.randomUUID()}`,
+						"post_auth_failure",
+						"delivery handoff failed after authoring",
+						Date.now(),
+						false,
+					),
+				).toBe(true);
+				database.monitors.eventReleaseLease(tx, eventId, leaseId);
+			}
+		});
+		const delivered: ChatMessagePayload[] = [];
+		let prompts = 0;
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					prompts++;
+					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+				},
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => {
+				delivered.push(payload);
+			},
+		});
+		expect(database.monitors.eventGet(eventId)?.stage).toBe(stage);
+		expect(database.outbox.rows()).toHaveLength(0);
+
+		for (let attempt = 0; attempt < 3; attempt++) {
+			await pipeline.reconcile();
+			expect(database.monitors.eventGet(eventId)?.stage).toBe("contract_unmet");
+			expect(database.monitors.failure(eventId)?.code).toBe("authored_echo_suspected");
+			expect(delivered).toHaveLength(0);
+			expect(database.outbox.rows()).toHaveLength(0);
+			expect(prompts).toBe(0);
+			expect(database.monitors.authoredOutput(eventId)).toBe(instruction);
+			expect(database.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+			expect(database.memory.rows()).toHaveLength(1);
+			expect(database.memory.coversEvent(eventId)).toBe(true);
+			expect(JSON.parse(database.memory.get(`monitor-event-intent:${eventId}`)?.payload_json ?? "null")).toMatchObject({
+				identity: `monitor-event:${eventId}`,
+				replyText: instruction,
+			});
+		}
+	} finally {
+		pipeline?.dispose();
+		await pipeline?.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 function eventsFromPrompt(text: string): Array<{ eventId: string }> {
 	const match = text.match(/\[.*\]$/s);
 	if (!match) throw new Error("prompt has no event array");
