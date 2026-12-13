@@ -1374,7 +1374,7 @@ export class PersonaSessionManager {
 			this.#lastDrainBlockers
 				.map(
 					(hold) =>
-						`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=stale_escalated_retired_hold heldMs=${hold.heldSinceMs ?? "unknown"} parked=${hold.parked}`,
+						`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldSinceMs ?? "unknown"} parked=${hold.parked}`,
 				)
 				.join("; ") || "unsettled_turns"
 		);
@@ -1405,8 +1405,9 @@ export class PersonaSessionManager {
 		for (;;) {
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
 			const actors = [...this.#actors.values()];
+			const snapshots: { blocker?: GatewayHoldReport }[] = actors.map(() => ({}));
 			const checks = Promise.all(
-				actors.map((actor) => actor.enqueue(async () => await actor.hasUnsettledTurns(deadline))),
+				actors.map((actor, index) => actor.enqueue(() => actor.hasUnsettledTurns(deadline, snapshots[index]!))),
 			);
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const timedOut = Symbol("restart drain timed out");
@@ -1423,25 +1424,12 @@ export class PersonaSessionManager {
 				if (timer !== undefined) clearTimeout(timer);
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			if (unsettled === timedOut) {
-				this.#log(`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs}`, "warn");
-				return "timed_out";
-			}
-			if (!unsettled.some(Boolean)) {
+			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
 				this.#log(`persona_restart_drain_ready id=${restartId}`);
 				return "drained";
 			}
-			if (Date.now() >= deadline) {
-				// Record what refused the drain from the probes already taken: the
-				// report pass reuses cached verdicts and never spawns new host probes.
-				this.#lastDrainBlockers = [];
-				const detail: GatewayHoldReport[] = [];
-				await Promise.all(
-					[...this.#actors.values()].map((actor) =>
-						actor.enqueue(async () => await actor.reportCachedBlockers(detail)),
-					),
-				);
-				this.#lastDrainBlockers = detail;
+			if (unsettled === timedOut || Date.now() >= deadline) {
+				this.#lastDrainBlockers = snapshots.flatMap(({ blocker }) => (blocker ? [blocker] : []));
 				this.#log(
 					`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs} blockers=${this.#describeBlockers()}`,
 					"warn",
@@ -1653,6 +1641,7 @@ type BoundTurn = PersonaTurnIdentity & {
 	answerWanted: boolean;
 	/** Only blocked restart probes are shared across the drain loop's short polling interval. */
 	restartDrainVerdict?: { checkedAtMs: number; blocked: true };
+	activeAfterHoldBound?: boolean;
 	/**
 	 * The relay that owned this turn is gone (died mid-turn, or the turn was
 	 * adopted after a restart): its content will never arrive on a stream, so
@@ -1892,143 +1881,70 @@ class OriginActor {
 		return this.#state;
 	}
 
-	/**
-	 * Restart-drain check. `deadlineMs` (epoch ms) is the drain's own deadline: a
-	 * host probe still running then counts as blocked and releases this actor's
-	 * queue, so a hung status read or inspect cannot hold up the origin after
-	 * the drain has given up. With `report`, the same scan records why each
-	 * blocking bound refuses the drain, for the cancel status (#859).
-	 */
-	async hasUnsettledTurns(
-		deadlineMs = Number.POSITIVE_INFINITY,
-		report?: { blockers: GatewayHoldReport[] },
-	): Promise<boolean> {
+	/** Record the candidate before awaiting its probe: the manager deadline
+	 * can win the race while the actor queue is still occupied. */
+	async hasUnsettledTurns(deadlineMs: number, snapshot: { blocker?: GatewayHoldReport }): Promise<boolean> {
 		if (this.#state !== "idle" || this.#current !== undefined) {
-			if (report)
-				report.blockers.push({
-					originKey: this.originKey,
-					opRef: this.#current?.turn.opRef ?? "current",
-					sessionId: this.#current?.sessionId ?? null,
-					triggerState: "other",
-					turnState: "running",
-					escalated: false,
-					parked: false,
-					noticeConfirmed: false,
-					wouldBlockDrain: true,
-				});
+			snapshot.blocker = this.#blocker(this.#current);
 			return true;
 		}
 		for (const bound of this.#retired.values()) {
-			const escalated = this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined;
-			if (bound.answerWanted !== true || bound.detached !== true || !escalated) {
-				bound.restartDrainVerdict = undefined;
-				if (report) await this.#reportHold(bound, report.blockers, escalated);
-				return true;
-			}
-			// A stale escalated hold (#859) stops refusing the drain once its
-			// operator bound has elapsed: it is unprovable exactly because its
-			// status can never be read again, and recovery re-adopts it from the
-			// durable markers and the pending trigger after the restart, so no
-			// producer or late answer path is lost by restarting now. Only holds
-			// first seen long ago are exempt; a fresh hold is never skipped.
-			const heldSinceMs = parseRetiredHoldFirstSeen(
-				this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(bound.turn.opRef)),
-			);
-			if (heldSinceMs !== undefined && this.#manager.now() - heldSinceMs >= this.#manager.retiredHoldAbandonMs) {
-				// A stale escalated hold stops refusing the drain once its operator bound has elapsed,
-				// but only after checking the current operation status: exempt only when the latest probe
-				// still shows the hold unreadable. If the host revived or status became readable as
-				// accepted/in_flight, the aged hold must still block the drain.
-				try {
-					const statusReport = await beforeDeadline(
-						this.#statusForRecovery(bound.sessionId, bound.turn.opRef),
-						deadlineMs,
-					);
-					if (statusReport === undefined) return true;
-					if (this.#stopped || this.#manager.stopped) return true;
-					// If status is readable and shows accepted/in_flight, don't exempt
-					if (
-						statusReport.operationRef === bound.turn.opRef &&
-						(statusReport.status.status === "accepted" || statusReport.status.status === "in_flight")
-					) {
-						bound.restartDrainVerdict = { checkedAtMs: this.#manager.now(), blocked: true };
-						if (report) await this.#reportHold(bound, report.blockers, escalated);
-						return true;
-					}
-					// Status is unreadable or settled - safe to exempt
-					bound.restartDrainVerdict = undefined;
-					continue;
-				} catch {
-					// Status is unreadable (endpoint_stale, etc.) - safe to exempt aged hold
-					bound.restartDrainVerdict = undefined;
-					continue;
-				}
-			}
-			// Only a blocked verdict is cached. An exemption is re-proven on every
-			// drain poll, because it lets the restart go ahead while this turn's
-			// producer would be lost if the host were in fact still running.
-			const verdict = bound.restartDrainVerdict;
-			if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) {
-				if (report) await this.#reportHold(bound, report.blockers, escalated);
-				return true;
-			}
-			const blocked = await beforeDeadline(this.#restartDrainProbe(bound), deadlineMs);
-			if (blocked === undefined) return true;
-			if (this.#stopped || this.#manager.stopped) return true;
-			bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
-			if (blocked) {
-				if (report) await this.#reportHold(bound, report.blockers, escalated);
-				return true;
-			}
+			snapshot.blocker = this.#blocker(bound);
+			if (!snapshot.blocker.escalated || (await this.#blocksDrain(bound, deadlineMs))) return true;
+			snapshot.blocker = undefined;
 		}
 		return false;
 	}
 
-	/**
-	 * Whether an escalated hold that exceeded its operator bound should still block based on cached drain verdict.
-	 * Returns true if the hold should block, false if it's safe to exempt (#859).
-	 * Uses the cached verdict only if it was checked after the hold became aged.
-	 */
-	#shouldAgedHoldBlock(bound: BoundTurn): boolean {
+	#blocker(bound?: BoundTurn): GatewayHoldReport {
+		if (bound && this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined)
+			return this.#holdReport(bound, true);
+		return {
+			originKey: this.originKey,
+			opRef: bound?.turn.opRef ?? "current",
+			sessionId: bound?.sessionId ?? null,
+			triggerState: "other",
+			turnState: bound?.retired ? "retired" : "running",
+			escalated: false,
+			parked: false,
+			noticeConfirmed: false,
+			wouldBlockDrain: true,
+		};
+	}
+
+	/** Only detached escalated holds qualify. Recheck exemptions on every poll. */
+	async #blocksDrain(bound: BoundTurn, deadlineMs: number): Promise<boolean> {
+		if (!bound.retired || !bound.answerWanted || !bound.detached) return true;
+		const opRef = bound.turn.opRef;
+		const firstSeen = parseRetiredHoldFirstSeen(this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		if (firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs) {
+			const report = await beforeDeadline(this.#statusForRecovery(bound.sessionId, opRef), deadlineMs);
+			if (!report || this.#stopped || this.#manager.stopped || report.operationRef !== opRef) return true;
+			// Unreadable status cannot undo positive post-bound evidence.
+			switch (report.status.status) {
+				case "accepted":
+				case "in_flight":
+					bound.activeAfterHoldBound = true;
+					return true;
+				case "terminal_ok":
+				case "failed":
+					bound.activeAfterHoldBound = false;
+					return false;
+				case "unknown":
+					return bound.activeAfterHoldBound === true;
+				default:
+					return true;
+			}
+		}
 		const verdict = bound.restartDrainVerdict;
-		const heldSinceMs = parseRetiredHoldFirstSeen(
-			this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(bound.turn.opRef)),
-		);
-		const now = this.#manager.now();
-		// If the hold is aged (past the abandon threshold)
-		if (heldSinceMs !== undefined && now - heldSinceMs >= this.#manager.retiredHoldAbandonMs) {
-			// Only trust a verdict that was checked AFTER the hold became aged
-			if (verdict && verdict.blocked && verdict.checkedAtMs >= heldSinceMs + this.#manager.retiredHoldAbandonMs) {
-				return true; // Recent verdict after age threshold says it blocks
-			}
-			return false; // No fresh verdict after age threshold, safe to exempt
-		}
-		// Hold is not aged yet; trust any recent verdict that says it blocks
-		if (verdict && verdict.blocked) return true;
-		return false;
+		if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
+		const blocked = await beforeDeadline(this.#restartDrainProbe(bound), deadlineMs);
+		if (blocked === undefined || this.#stopped || this.#manager.stopped) return true;
+		bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
+		return blocked;
 	}
 
-	/** Explains one drain-blocking bound for `restart-stack --status` (#859). */
-	async #reportHold(bound: BoundTurn, into: GatewayHoldReport[], escalated: boolean): Promise<void> {
-		if (!escalated) {
-			into.push({
-				originKey: this.originKey,
-				opRef: bound.turn.opRef,
-				sessionId: bound.sessionId,
-				triggerState: "other",
-				turnState: "retired",
-				escalated: false,
-				parked: false,
-				noticeConfirmed: false,
-				wouldBlockDrain: true,
-			});
-			return;
-		}
-		into.push(await this.#holdReport(bound));
-	}
-
-	/** The durable facts of one escalated retired hold, for `ops holds` (#859). */
-	async #holdReport(bound: BoundTurn): Promise<GatewayHoldReport> {
+	#holdReport(bound: BoundTurn, wouldBlockDrain: boolean): GatewayHoldReport {
 		const database = this.#manager.database;
 		const opRef = bound.turn.opRef;
 		const trigger = database.inbox.turnRow(opRef);
@@ -2036,8 +1952,8 @@ class OriginActor {
 		const heldSinceMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
 		const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(opRef)));
 		const parked = parseParkedMark(database.core.metaGet(retiredHoldParkedKey(opRef))) !== undefined;
-		const bounded = heldSinceMs !== undefined && now - heldSinceMs >= this.#manager.retiredHoldAbandonMs;
-		const fresh = {
+		return {
+			wouldBlockDrain,
 			originKey: this.originKey,
 			opRef,
 			sessionId: bound.sessionId,
@@ -2049,106 +1965,16 @@ class OriginActor {
 			...(deadMark === undefined ? {} : { deadSinceMs: now - deadMark.at }),
 			noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(opRef)) !== undefined,
 		};
-		// Mirror the drain's skip rule: a bound-elapsed hold would be exempted, unless a
-		// recent drain verdict shows the status is accepted/in_flight (the hold still blocks).
-		if (bounded) {
-			// Use cached drain verdict if available; without it, conservatively report as blocking
-			if (this.#shouldAgedHoldBlock(bound)) return { ...fresh, wouldBlockDrain: true };
-			return { ...fresh, wouldBlockDrain: false };
-		}
-		try {
-			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
-			if (
-				report.operationRef === opRef &&
-				report.status.status !== "accepted" &&
-				report.status.status !== "in_flight"
-			) {
-				const port = this.#manager.port;
-				if (
-					port.hostExited !== undefined &&
-					(await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo }))
-				)
-					return { ...fresh, wouldBlockDrain: false };
-			}
-		} catch {
-			// unreadable evidence: the drain would block on this hold
-		}
-		return { ...fresh, wouldBlockDrain: true };
 	}
 
-	/** Durable escalated holds of this origin; in-memory bounds are authoritative (#859). */
 	async listHolds(): Promise<GatewayHoldReport[]> {
 		const reports: GatewayHoldReport[] = [];
 		for (const bound of [...this.#retired.values(), ...(this.#current ? [this.#current] : [])]) {
 			if (this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) === undefined) continue;
-			reports.push(await this.#holdReport(bound));
+			const blocked = await this.#blocksDrain(bound, Date.now() + STATUS_RECHECK_MIN_MS);
+			reports.push(this.#holdReport(bound, blocked));
 		}
 		return reports;
-	}
-
-	/** Holds that would refuse the drain right now, without probing toward a restart (#859). */
-	async blockingHolds(): Promise<GatewayHoldReport[]> {
-		const blockers: GatewayHoldReport[] = [];
-		await this.hasUnsettledTurns(Number.POSITIVE_INFINITY, { blockers });
-		return blockers;
-	}
-
-	/**
-	 * Blocking holds from the verdicts this drain already collected: a cached
-	 * blocked verdict is reported, anything uncached is reported as an
-	 * unsettled bound without probing again (#859).
-	 */
-	async reportCachedBlockers(into: GatewayHoldReport[]): Promise<void> {
-		if (this.#state !== "idle" || this.#current !== undefined) {
-			into.push({
-				originKey: this.originKey,
-				opRef: this.#current?.turn.opRef ?? "current",
-				sessionId: this.#current?.sessionId ?? null,
-				triggerState: "other",
-				turnState: "running",
-				escalated: false,
-				parked: false,
-				noticeConfirmed: false,
-				wouldBlockDrain: true,
-			});
-			return;
-		}
-		for (const bound of this.#retired.values()) {
-			const escalated = this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined;
-			if (bound.answerWanted !== true || !escalated) {
-				await this.#reportHold(bound, into, escalated);
-				return;
-			}
-			// At this point: escalated && answerWanted, so this is an escalated hold.
-			// Check if it's old enough to exempt from blocking.
-			const heldSinceMs = parseRetiredHoldFirstSeen(
-				this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(bound.turn.opRef)),
-			);
-			if (heldSinceMs !== undefined && this.#manager.now() - heldSinceMs >= this.#manager.retiredHoldAbandonMs) {
-				// Aged hold: use cached drain verdict to determine if it should still block
-				if (!this.#shouldAgedHoldBlock(bound)) continue;
-			}
-			// Report from durable facts only: #holdReport would re-probe the host,
-			// and this path runs after the drain already gave up on probing.
-			// This applies to both detached and reattached escalated holds.
-			const database = this.#manager.database;
-			const trigger = database.inbox.turnRow(bound.turn.opRef);
-			const heldSinceMs2 = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(bound.turn.opRef)));
-			const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(bound.turn.opRef)));
-			into.push({
-				originKey: this.originKey,
-				opRef: bound.turn.opRef,
-				sessionId: bound.sessionId,
-				triggerState: (trigger?.state ?? "other") as GatewayHoldReport["triggerState"],
-				turnState: trigger?.turn_state ?? null,
-				...(heldSinceMs2 === undefined ? {} : { heldSinceMs: this.#manager.now() - heldSinceMs2 }),
-				escalated: true,
-				parked: parseParkedMark(database.core.metaGet(retiredHoldParkedKey(bound.turn.opRef))) !== undefined,
-				...(deadMark === undefined ? {} : { deadSinceMs: this.#manager.now() - deadMark.at }),
-				noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(bound.turn.opRef)) !== undefined,
-				wouldBlockDrain: true,
-			});
-		}
 	}
 
 	/**
@@ -2165,6 +1991,7 @@ class OriginActor {
 			return { cleared: false, reason: "unknown_op_ref" };
 		if (database.core.metaGet(escalatedHoldKey(opRef)) === undefined)
 			return { cleared: false, reason: "not_escalated" };
+		if (this.#current?.turn.opRef === opRef) return { cleared: false, reason: "current_turn" };
 		this.#manager.database.transaction((tx) => {
 			completeInboundTurn(this.#manager.database, tx, opRef, "retired");
 		});
@@ -2175,7 +2002,6 @@ class OriginActor {
 			this.#clearRetiredReattach(bound);
 			await this.#notifyReleased(bound);
 		}
-		if (this.#current?.turn.opRef === opRef) return { cleared: true };
 		this.#manager.log(
 			`retired_hold_abandoned origin=${this.originKey} opRef=${opRef} session=${trigger.bound_session_id ?? "none"} source=operator`,
 			"warn",
@@ -2629,13 +2455,7 @@ class OriginActor {
 	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string): Promise<boolean> {
 		try {
 			// Adopted without a relay: the host is gone. Periodic reconcile reads
-			// its status; a reattach is tried on the bounded retired schedule. The
-			// first-seen stamp is inherited from the escalation, or set once here
-			// for holds that predate it (#859) - never rewritten afterwards.
-			this.#manager.database.transaction(() => {
-				if (this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(turn.opRef)) !== undefined) return;
-				this.#manager.database.core.metaSet(retiredHoldFirstSeenKey(turn.opRef), String(this.#manager.now()));
-			});
+			// its status; a reattach is tried on the bounded retired schedule.
 			const adopted = await this.#adoptRecoveredTurn(turn, sessionId, true, true);
 			// No bounded-cadence rechecks for an escalated hold: the sweep reads it (#715).
 			adopted.tailEvidenceUnavailable = false;
@@ -2940,6 +2760,14 @@ class OriginActor {
 			providerRetryAttempt,
 			...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
 		};
+		// Both ordinary active recovery and detached adoption can restore legacy holds.
+		if (bound.answerWanted) {
+			const key = retiredHoldFirstSeenKey(turn.opRef);
+			this.#manager.database.transaction(() => {
+				const core = this.#manager.database.core;
+				if (core.metaGet(key) === undefined) core.metaSet(key, String(this.#manager.now()));
+			});
+		}
 		tail?.beginTurn(turn.opRef);
 		tail?.setTurnRunning(true);
 		if (retired) {

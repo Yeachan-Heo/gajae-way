@@ -2280,6 +2280,74 @@ test("a timed-out drain names its blocking holds and ops verbs settle one (#859)
 	}
 });
 
+for (const evidence of ["accepted", "mismatch", "pending"] as const) {
+	test(`aged hold fails closed on ${evidence} evidence (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`aged-${evidence}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		staleHold(f);
+		try {
+			await f.manager.recover();
+			await clock.advance(121 * MINUTE);
+			let probes = 0;
+			f.port.status = async () => {
+				probes++;
+				if (evidence === "pending") return new Promise<never>(() => {});
+				if (evidence === "mismatch")
+					return { operationRef: "another", status: { status: "unknown" }, summaryCompleted: false };
+				if (probes > 1) throw endpointStale();
+				return { operationRef: f.heldOpRef, status: { status: "accepted" }, summaryCompleted: false };
+			};
+			await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
+			if (evidence === "pending") expect(probes).toBe(1);
+			if (evidence === "accepted") {
+				expect(probes).toBeGreaterThan(1);
+				expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
+				f.port.status = async () => ({
+					operationRef: f.heldOpRef,
+					status: { status: "terminal_ok" },
+					summaryCompleted: true,
+				});
+				await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("drained");
+			}
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+test("ordinary active recovery stamps legacy escalated holds (#860)", async () => {
+	const f = await heldOrigin("legacy-active", { heldForMs: 11 * MINUTE, live: true, newerMessage: false });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+	try {
+		await f.manager.recover();
+		expect(Number(f.db.core.metaGet(`retired-hold-first-seen:${f.heldOpRef}`))).toBeGreaterThan(0);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("marked current turn cannot be abandoned before retirement (#860)", async () => {
+	const f = await heldOrigin("marked-current", { heldForMs: 11 * MINUTE, live: true, newerMessage: false });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+		expect(await f.manager.abandonHold(f.heldOpRef)).toEqual({ cleared: false, reason: "current_turn" });
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		expect(f.db.inbox.turnRow(f.heldOpRef)?.turn_state).toBe("accepted");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("an aged in_flight hold is reported as blocking in both lastDrainBlockers and ops.holds (#860)", async () => {
 	const clock = new VirtualClock();
 	const f = await heldOrigin("aged-inflight-reporting", {
@@ -2309,6 +2377,7 @@ test("an aged in_flight hold is reported as blocking in both lastDrainBlockers a
 			throw endpointStale();
 		};
 		// Cancel the first drain before trying again.
+		expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
 		await expect(f.manager.cancelRestartDrain("aged-inflight-report-drain")).resolves.toBe(true);
 		// Second drain attempt: status now shows in_flight (host revived).
 		// Drain times out because hold still blocks (cached verdict says blocked).

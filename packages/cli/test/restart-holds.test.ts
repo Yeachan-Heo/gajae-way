@@ -207,9 +207,12 @@ describe("operator hold commands (#859)", () => {
 		client.request = async <T>(): Promise<T> => ({ holds }) as T;
 		client.close = async () => {};
 		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
-		const log = spyOn(console, "log").mockImplementation(() => {});
+		const lines: string[] = [];
+		const log = spyOn(console, "log").mockImplementation((line) => lines.push(String(line)));
 		try {
 			await main(["--socket", "/test/holds.sock", "ops", "holds", "--json"]);
+			expect(lines).toHaveLength(1);
+			expect(JSON.parse(lines[0]!)).toEqual({ holds });
 		} finally {
 			connect.mockRestore();
 			log.mockRestore();

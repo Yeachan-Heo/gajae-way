@@ -1671,17 +1671,17 @@ async function handleRequest(
 				}
 				if (outcome === "timed_out") {
 					// The cancel status must say WHAT refused the drain (#859): the
-					// manager logged the detail, the receipt carries it, and
-					// `ops holds` lists the same holds for the operator.
+					// receipt carries the blocker category; `ops holds` only lists
+					// escalated holds, not ordinary unsettled turns.
 					const blockers = runtime.personaSessions.lastDrainBlockers;
 					const detail =
 						blockers.length > 0
 							? `persona turn delivery was not confirmed before the restart drain deadline; blocking: ${blockers
 									.map(
 										(hold) =>
-											`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=stale_escalated_retired_hold heldMs=${hold.heldSinceMs ?? "unknown"}`,
+											`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldSinceMs ?? "unknown"}`,
 									)
-									.join("; ")} (run: gajaeway ops holds)`
+									.join("; ")}${blockers.some((hold) => hold.escalated) ? " (run: gajaeway ops holds)" : ""}`
 							: "persona turn delivery was not confirmed before the restart drain deadline";
 					throw new ProtocolError("verb_failed", detail);
 				}

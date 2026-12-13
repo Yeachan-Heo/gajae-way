@@ -2220,6 +2220,68 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	client.close();
 });
 
+test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "finished";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "still working",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-timeout",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ordinary-active-turn", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-timeout");
+		const error = client.frames.find((frame) => frame.id === "prepare-timeout")?.error;
+		expect(error?.code).toBe("verb_failed");
+		expect(error?.message).toContain("reason=unsettled_turn");
+		expect(error?.message).not.toContain("stale_escalated_retired_hold");
+		expect(error?.message).not.toContain("gajaeway ops holds");
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
 test("restart prepare fails closed until an unconfirmed terminal reply is delivered", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-delivery-timeout-"));
 	const config: GatewayConfig = {
