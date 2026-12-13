@@ -1740,6 +1740,48 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"superseded",
+				"--evidence",
+				"review",
+				"--key",
+				"decision-1",
+				"--dry-run",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "superseded",
+					evidence: "review",
+					key: "decision-1",
+					dryRun: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work dispose missing reason never connects", async () => {
+		const output = await run(
+			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
+			{},
+		);
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--reason");
+	});
+
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);
@@ -1791,19 +1833,20 @@ describe("work operator commands", () => {
 			});
 			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
 			expect(output.lines).toEqual([`retired: work/task/fix session=session-1 closed=${closed}`]);
+			expect(output.exitCode ?? 0).toBe(0);
 			expect(output.closed).toBe(true);
 		});
 	}
 
-	test("work retire prints refusal without inventing a session", async () => {
-		const output = await run(["retire", "fix"], {
-			retired: false,
-			sessionKey: "work/task/fix",
-			reason: "active attempt",
+	for (const reason of ["no bound lane for that name", "active attempt"]) {
+		test(`work retire exits 1 on refusal: ${reason}`, async () => {
+			const output = await run(["retire", "fix"], { retired: false, sessionKey: "work/task/fix", reason });
+			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+			expect(output.lines).toEqual([`not retired: ${reason}`]);
+			expect(output.closed).toBe(true);
+			expect(output.exitCode).toBe(1);
 		});
-		expect(output.lines).toEqual(["not retired: active attempt"]);
-		expect(output.closed).toBe(true);
-	});
+	}
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {

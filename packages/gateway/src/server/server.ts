@@ -1259,7 +1259,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 	});
-	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
+		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
+	});
 	// The persona sweep and the lane sweep are independent: each skips a tick only
 	// while its own previous run is unsettled, so a slow one never holds the other.
 	const personaReconcile = skipWhileInFlight(
@@ -1967,6 +1969,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.dispose": {
+			const result = await runtime.work.dispose(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -2018,6 +2025,7 @@ async function handleRequest(
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
 						accepted_at: record.createdAt,
+						...(record.disposition ? { disposition: record.disposition } : {}),
 						attempt: attempt
 							? {
 									op_ref: attempt.opRef,
@@ -2340,7 +2348,7 @@ async function handleRequest(
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: { monitors, schedules },
+				result: { monitors, schedules, invalid: runtime.registry.invalid() },
 			});
 			return;
 		}

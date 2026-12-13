@@ -160,15 +160,21 @@ export class OriginSilentAlerter {
 	readonly #owner: () => OriginRef | undefined;
 	readonly #thresholdMs: number;
 	readonly #log: (line: string) => void;
+	readonly #ownsTurn?: (originKey: string, opRef: string) => boolean;
 
 	constructor(
 		database: Store,
 		owner: () => OriginRef | undefined,
-		options: { readonly thresholdMs?: number; readonly log?: (line: string) => void } = {},
+		options: {
+			readonly thresholdMs?: number;
+			readonly log?: (line: string) => void;
+			readonly ownsTurn?: (originKey: string, opRef: string) => boolean;
+		} = {},
 	) {
 		this.#database = database;
 		this.#owner = owner;
 		this.#thresholdMs = options.thresholdMs ?? ORIGIN_SILENT_MS;
+		this.#ownsTurn = options.ownsTurn;
 		this.#log = options.log ?? ((line) => console.warn(line));
 	}
 
@@ -192,8 +198,11 @@ export class OriginSilentAlerter {
 			};
 			const itemNotices = new Set<string>();
 			for (const row of database.inbox.reconciliationCandidates(new Date(nowMs - this.#thresholdMs).toISOString())) {
-				const muted = inMutedThread(database, row);
 				if (row.turn_epoch === null || row.turn_op_ref === null) continue;
+				// The actor may be awaiting a control or terminal callback. Leave no
+				// receipt: a later sweep must still be able to recover an abandoned turn.
+				if (this.#ownsTurn?.(row.origin_key, row.turn_op_ref)) continue;
+				const muted = inMutedThread(database, row);
 				const key = inboxReconciliationKey(row.message_id, row.turn_epoch);
 				const binding = database.bindings.getSessionRecord(row.origin_key);
 				const sendAttempted = database.inbox.sendAttempted(row.turn_op_ref);

@@ -1169,6 +1169,11 @@ export class PersonaSessionManager {
 		return this.#actor(originKey).admissionHold();
 	}
 
+	/** Synchronous sweep fence: live actor work must finish before durable recovery can requeue its turn. */
+	ownsTurn(originKey: string, opRef: string): boolean {
+		return this.#actors.get(originKey)?.ownsTurn(opRef) ?? false;
+	}
+
 	/** Running-server heartbeat for tail-stall detection and bounded status reconciliation. */
 	checkStalls(): void {
 		if (this.#stopped) return;
@@ -1777,6 +1782,7 @@ class OriginActor {
 	readonly #manager: PersonaSessionManager;
 	readonly originKey: string;
 	#queue: Promise<void> = Promise.resolve();
+	#workActive = false;
 	#state: PersonaActorState = "idle";
 	#current: BoundTurn | undefined;
 	/** A rejected steer closes this turn's steer window, not its session. */
@@ -1812,6 +1818,16 @@ class OriginActor {
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
 		this.originKey = originKey;
+	}
+
+	ownsTurn(opRef: string): boolean {
+		if (this.#current?.turn.opRef === opRef) return true;
+		for (const bound of this.#retired.values()) if (bound.turn.opRef === opRef) return true;
+		// Dispatch binds durably before startTurn, attach and context preparation await.
+		// Fence those windows too, before #current exists; do not adopt idle crash leftovers.
+		if (!this.#workActive) return false;
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return row?.origin_key === this.originKey && row.state === "pending" && row.turn_state === "bound";
 	}
 
 	/** Active turns count; idle session IDs count only while the broker can manage them. */
@@ -2015,9 +2031,14 @@ class OriginActor {
 
 	enqueue<T>(work: () => Promise<T>): Promise<T | undefined> {
 		if (this.#stopped || this.#manager.stopped) return Promise.resolve(undefined);
-		const task = this.#queue.then(() => {
+		const task = this.#queue.then(async () => {
 			if (this.#stopped || this.#manager.stopped) return undefined;
-			return work();
+			this.#workActive = true;
+			try {
+				return await work();
+			} finally {
+				this.#workActive = false;
+			}
 		});
 		this.#queue = task.then(
 			() => undefined,

@@ -7,11 +7,17 @@ import { OriginSilentAlerter } from "../src/ops/origin-silent";
 import {
 	deterministicBindHoldDeliveryId,
 	linkOpenEscalatedHoldNotices,
+	PersonaSessionManager,
 	sealTerminalPlan,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../src/orchestrator/persona-session";
 import { Store } from "../src/store";
-import { createOwnedSessionFixture, initializeTestBrokerAuthority } from "./session-port.fake";
+import {
+	attachTestBrokerOwnership,
+	createOwnedSessionFixture,
+	initializeTestBrokerAuthority,
+	ScriptedSessionPort,
+} from "./session-port.fake";
 
 const NOW = Date.parse("2026-12-01T12:00:00Z");
 const ORIGIN = "discord/channel/source";
@@ -102,6 +108,12 @@ test("#935 exact confirmed terminal delivery reconciles accepted item without re
 		db.outbox.confirm(tx, "answer");
 	});
 	sealTerminalPlan(db, "op-old");
+	new OriginSilentAlerter(db, () => OWNER, {
+		ownsTurn: (origin, op) => origin === ORIGIN && op === "op-old",
+	}).sweep(NOW);
+	expect(db.inbox.turnRow("op-old")?.state).toBe("pending");
+	expect(receipt()).toBeUndefined();
+	expect(db.core.metaGet(link)).toBe("op-old");
 	sweep();
 	expect(db.inbox.turnRow("op-old")?.state).toBe("done");
 	expect(db.core.metaGet(link)).toBeUndefined();
@@ -133,6 +145,106 @@ test("#935 proven unsent bound item requeues once across concurrent stores and r
 	expect(db.core.metaGet(`fresh_turn_attempt:${ORIGIN}:0:old`)).toBe("1");
 	expect(db.inbox.reconciliationReceipts()).toHaveLength(1);
 });
+
+for (const control of ["setModel", "setServiceTier"] as const) {
+	for (const outcome of ["success", "failure"] as const) {
+		test(`#951 sweep defers live ${control} await on ${outcome} without stranding the actor`, async () => {
+			home = await mkdtemp(join(tmpdir(), "inbox-reconcile-live-"));
+			db = await Store.open(join(home, "gateway.db"));
+			const port = attachTestBrokerOwnership(db, new ScriptedSessionPort(), join(home, "agent"));
+			let entered!: () => void;
+			const waiting = new Promise<void>((resolve) => {
+				entered = resolve;
+			});
+			let release!: () => void;
+			const paused = new Promise<void>((resolve) => {
+				release = resolve;
+			});
+			let calls = 0;
+			port[control] = async () => {
+				if (++calls === 1) {
+					entered();
+					await paused;
+					if (outcome === "failure") throw new Error("transient control failure");
+				}
+				return { changed: true };
+			};
+			const timers: Array<() => void> = [];
+			const released: string[] = [];
+			const manager = new PersonaSessionManager({
+				database: db,
+				port,
+				instanceId: "reconcile-test",
+				repo: join(home, "workspace"),
+				now: () => NOW,
+				log: () => {},
+				setTimeout: (work) => {
+					timers.push(work);
+					return work;
+				},
+				clearTimeout: () => {},
+				onTurnStart: ({ trigger }) => ({
+					text: trigger.body,
+					...(control === "setModel"
+						? { effectiveModel: "provider/model" }
+						: { effectiveServiceTier: "priority" as const }),
+					onReleased: ({ turn }) => {
+						released.push(turn.opRef);
+					},
+				}),
+			});
+			const alerter = new OriginSilentAlerter(db, () => OWNER, {
+				ownsTurn: (originKey, opRef) => manager.ownsTurn(originKey, opRef),
+			});
+			db.transaction((tx) =>
+				db.inbox.enqueue(tx, {
+					messageId: "old",
+					originKey: ORIGIN,
+					originRefJson: JSON.stringify({ platform: "discord", kind: "channel", conversationId: "source" }),
+					body: "private task",
+					receivedAt: "2026-11-01T00:00:00Z",
+				}),
+			);
+			const dispatch = manager.notifyInbound(ORIGIN);
+			try {
+				await waiting;
+				const turn = db.inbox.nonterminalTurns(ORIGIN)[0]!;
+				expect(db.inbox.sendAttempted(turn.opRef)).toBe(false);
+				expect(manager.ownsTurn(ORIGIN, turn.opRef)).toBe(true);
+				expect(manager.ownsTurn("other-origin", turn.opRef)).toBe(false);
+				expect(manager.ownsTurn(ORIGIN, "other-op")).toBe(false);
+				alerter.sweep(NOW);
+				alerter.sweep(NOW + 1);
+				expect(db.inbox.reconciliationReceipts()).toHaveLength(0);
+				expect(db.inbox.turnRow(turn.opRef)?.turn_state).toBe("bound");
+				expect(port.sendAttempts).toHaveLength(0);
+				release();
+				await dispatch;
+				if (outcome === "failure") {
+					expect(manager.state(ORIGIN)).toBe("idle");
+					expect(manager.ownsTurn(ORIGIN, turn.opRef)).toBe(false);
+					expect(released).toEqual([turn.opRef]);
+					expect(db.inbox.pendingOldest(ORIGIN)?.message_id).toBe("old");
+					expect(db.core.metaGet(`fresh_turn_attempt:${ORIGIN}:0:old`)).toBe("1");
+					expect(timers).toHaveLength(1);
+					timers[0]!();
+					await manager.tick(ORIGIN);
+					expect(calls).toBe(2);
+					expect(port.sends[0]?.opRef).not.toBe(turn.opRef);
+				} else {
+					expect(port.sends[0]?.opRef).toBe(turn.opRef);
+					expect(released).toHaveLength(0);
+				}
+				expect(port.sends).toHaveLength(1);
+				expect(manager.state(ORIGIN)).toBe("turn-running");
+			} finally {
+				release();
+				await dispatch;
+				await manager.stop();
+			}
+		});
+	}
+}
 
 test("#935 unknown admission remains held privately despite unrelated later reply and restart", async () => {
 	await seed("accepted");

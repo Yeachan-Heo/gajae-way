@@ -457,19 +457,18 @@ export class InboxGroup {
 	reconciliationReceipts(): InboxReconciliationReceipt[] {
 		const maxBytes = 64 * 1024;
 		const rows = this.#db
-			.prepare(`WITH candidates AS (
-				SELECT key, value, length(CAST(value AS BLOB)) AS bytes,
-					json_extract(value, '$.outcome') = 'held' AS held,
-					json_extract(value, '$.checkedAt') AS checked_at
-				FROM meta WHERE key >= ? AND key < ?
-				AND length(CAST(value AS BLOB)) <= ?
-				ORDER BY held DESC, checked_at DESC, key LIMIT 100
-			), bounded AS (
+			.prepare(`SELECT value FROM (
 				SELECT *, SUM(bytes + 1) OVER (
 					ORDER BY held DESC, checked_at DESC, key ROWS UNBOUNDED PRECEDING
-				) AS total_bytes FROM candidates
-			)
-			SELECT value FROM bounded WHERE total_bytes + 1 <= ?
+				) AS total_bytes FROM (
+					SELECT key, value, length(CAST(value AS BLOB)) AS bytes,
+						json_extract(value, '$.outcome') = 'held' AS held,
+						json_extract(value, '$.checkedAt') AS checked_at
+					FROM meta WHERE key >= ? AND key < ?
+					AND length(CAST(value AS BLOB)) <= ?
+					ORDER BY held DESC, checked_at DESC, key LIMIT 100
+				)
+			) WHERE total_bytes + 1 <= ?
 			ORDER BY held DESC, checked_at DESC, key`)
 			.all(INBOX_RECONCILIATION_PREFIX, "inbox_reconciliation;", maxBytes - 2, maxBytes) as Array<{
 			value: string;
