@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: macos-14
+          - os: macos-15
             platform: darwin
             arch: arm64
           - os: ubuntu-24.04
@@ -38,6 +38,7 @@ jobs:
         with:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
+      - run: bun test scripts/ci-workflows.test.ts
       - run: bunx biome ci packages/
       - run: bunx tsc --noEmit -p tsconfig.json
       - run: bun test packages/

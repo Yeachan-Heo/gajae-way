@@ -17,8 +17,6 @@ Merges to `dev` require one approving GitHub review from a write-access maintain
 ---
 
 - [ ] Target branch is `dev`
-- [ ] `bun check` passes
+- [ ] `bash scripts/ci-local.sh` passes
 - [ ] Tested locally
-- [ ] Changelog fragment added under `packages/<pkg>/changelog.d/` (if user-facing)
-- [ ] Human approval or the required agent/owner verdict matches the exact PR head, not an earlier commit
-- [ ] Risk classification above matches the actual review path taken
+- [ ] Maintainer approval matches the current PR head

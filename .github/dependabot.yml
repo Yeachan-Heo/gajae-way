@@ -1,7 +1,8 @@
 version: 2
 updates:
-  # GitHub Actions — keep pinned SHAs current
+  # GitHub Actions
   - package-ecosystem: "github-actions"
+    target-branch: "dev"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -13,8 +14,9 @@ updates:
     commit-message:
       prefix: "chore(ci)"
 
-  # Bun (npm-like) — packages/*/package.json + root
-  - package-ecosystem: "npm"
+  # Bun workspaces and bun.lock
+  - package-ecosystem: "bun"
+    target-branch: "dev"
     directory: "/"
     schedule:
       interval: "weekly"
@@ -26,4 +28,5 @@ updates:
       prefix: "chore"
     ignore:
       # Avoid major bumps unless explicitly reviewed
-      - update-types: ["version-update:semver-major"]
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
