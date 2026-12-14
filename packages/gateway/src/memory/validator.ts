@@ -1,7 +1,14 @@
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { corpusEntries, mapListsAxis, safePointer } from "./doctrine";
-import { type AxisRegistry, layoutViolation, loadRegistry, REGISTRY_FILE } from "./registry";
+import {
+	type AxisRegistry,
+	layoutViolation,
+	loadRegistry,
+	NAVIGATION_SOURCE_MAX_BYTES,
+	REGISTRY_FILE,
+	RULES_INDEX_PATH,
+} from "./registry";
 
 export interface MemoryIssue {
 	code:
@@ -12,7 +19,8 @@ export interface MemoryIssue {
 		| "orphan_file"
 		| "out_of_root_link"
 		| "axis_layout_violation"
-		| "map_content_drift";
+		| "map_content_drift"
+		| "navigation_source_too_large";
 	path: string;
 	message: string;
 }
@@ -92,6 +100,18 @@ export async function validateMemory(root: string, registry?: AxisRegistry): Pro
 				code: "map_content_drift",
 				path: "MEMORY.md",
 				message: `map does not include newest ${axis.id} file`,
+			});
+	}
+	// The session bootstrap reads these two files whole or not at all. Over the
+	// ceiling a new session starts without them and only its own bootstrap
+	// diagnostics say so, while every structural check above still passes.
+	for (const path of ["MEMORY.md", RULES_INDEX_PATH]) {
+		const bytes = (await stat(join(root, path)).catch(() => undefined))?.size;
+		if (bytes !== undefined && bytes > NAVIGATION_SOURCE_MAX_BYTES)
+			issues.push({
+				code: "navigation_source_too_large",
+				path,
+				message: `${bytes} bytes exceeds the ${NAVIGATION_SOURCE_MAX_BYTES}-byte session bootstrap ceiling; new sessions start without it`,
 			});
 	}
 	return issues;

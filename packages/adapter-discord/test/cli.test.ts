@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, watch } from "node:fs/promises";
 import { createServer, type Server, Socket } from "node:net";
 
 import { tmpdir } from "node:os";
@@ -23,7 +23,7 @@ function handleGatewayPeer(socket: Socket): void {
 			encodeFrame({
 				v: PROFILE_VERSION,
 				type: "negotiated",
-				payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
+				payload: { profileVersion: PROFILE_VERSION, capabilities: ["chat.images"] },
 			}),
 		);
 	});
@@ -122,6 +122,16 @@ describe("startup failures terminate even with live recovery timers", () => {
 		expect(() => peer.emit("error", error)).toThrow(error);
 	});
 
+	async function waitForGateway(logPath: string): Promise<string> {
+		// Login precedes hello. Only the child's connected log confirms it read our reply.
+		const log = Bun.file(logPath);
+		for await (const _event of watch(logPath, { signal: AbortSignal.timeout(3000) })) {
+			const text = await log.text();
+			if (text.includes("Discord adapter connected to gateway.")) return text;
+		}
+		throw new Error("Discord startup log closed before gateway negotiation");
+	}
+
 	async function runLoginFixture(fail: boolean): Promise<{ code: number; stderr: string; timedOut: boolean }> {
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-login-"));
 		const main = join(import.meta.dir, "../src/main.ts");
@@ -146,6 +156,9 @@ Client.prototype.login = async function () {
 	${fail ? 'throw new Error("getaddrinfo ENOTFOUND discord.com (fixture)");' : 'console.log("fixture login succeeded"); return "fixture";'}
 };`,
 			);
+			const logPath = join(home, "adapter-discord.log");
+			await Bun.write(logPath, "");
+			const connected = fail ? undefined : waitForGateway(logPath);
 			const child = Bun.spawn([process.execPath, "--preload", preload, main], {
 				stdout: "pipe",
 				stderr: "pipe",
@@ -161,16 +174,7 @@ Client.prototype.login = async function () {
 				if (timedOut) child.kill();
 			} else {
 				// Successful startup must stay resident, then release its lock on SIGTERM.
-				let loginObserved = false;
-				for (let attempt = 0; attempt < 100; attempt++) {
-					const log = Bun.file(join(home, "adapter-discord.log"));
-					if ((await log.exists()) && (await log.text()).includes("fixture login succeeded")) {
-						loginObserved = true;
-						break;
-					}
-					await Bun.sleep(20);
-				}
-				expect(loginObserved).toBe(true);
+				expect(await connected).toContain("fixture login succeeded");
 				expect(child.exitCode).toBeNull();
 				child.kill("SIGTERM");
 			}
