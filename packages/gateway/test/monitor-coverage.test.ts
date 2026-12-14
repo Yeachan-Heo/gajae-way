@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
+import { submitCheckpoint } from "../src/monitors/runtime";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { coverageEnabledKey, coveragePage } from "../src/store/monitor-coverage";
@@ -63,6 +64,99 @@ async function fixture(continuousCoverage = true, enabled = true) {
 	const reconcile = () => store.transaction((tx) => store.monitors.reconcileCoverage(tx, monitor.monitorId));
 	const gaps = () => store.monitors.coverage(monitor.monitorId).gaps;
 	return { store, path, monitor, event, reconcile, gaps };
+}
+
+test("native checkpoint validation rejects ambiguous sources and untrusted bounds", () => {
+	const checkpoint = { source: "batch", from: at(1), to: at(2) };
+	const validate = (coverageCheckpoints: (typeof checkpoint)[], continuousCoverage = true) =>
+		validateSpec({
+			name: "poll",
+			eventTypes: ["poll"],
+			continuousCoverage,
+			trigger: { kind: "script", command: ["poll"], intervalMs: 60000, coverageCheckpoints },
+		});
+	expect(() => validate([checkpoint, checkpoint])).toThrow("unique");
+	expect(() => validate([{ ...checkpoint, to: at(1) }])).toThrow("increasing");
+	expect(() => validate([checkpoint], false)).toThrow("continuousCoverage");
+});
+
+for (const trigger of [
+	{ kind: "cron" as const, schedule: "0 * * * *" },
+	{ kind: "script" as const, command: ["poll"], intervalMs: 60000 },
+	{ kind: "watcher" as const, root: "/tmp" },
+]) {
+	test(`${trigger.kind}: persisted checkpoints survive restart, deduplicate and backfill only explicit ranges`, async () => {
+		const f = await fixture();
+		const source = (n: number) => (trigger.kind === "cron" ? at(n) : `/tmp/batch-${n}`);
+		const coverageCheckpoints = [
+			[1, 5],
+			[7, 8],
+			[2, 4],
+			[1, 5],
+		].map(([from, to], i) => ({ source: source(i + 10), from: at(Number(from)), to: at(Number(to)) }));
+		const monitor = new MonitorRegistry(f.store).add({
+			name: "native",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			burstPolicy: "coalesce",
+			trigger: { ...trigger, coverageCheckpoints },
+		});
+		const id = monitor.monitorId;
+		f.store.transaction((tx) => f.store.monitors.setCreatedAt(tx, id, at(0)));
+		let admissions = 0;
+		const fire = (database: Store, n: number) => {
+			const registry = new MonitorRegistry(database);
+			const propagator = new MonitorPropagator({
+				database,
+				registry,
+				sessionPort: sessionPortFromScript({
+					respond: async () => {
+						throw new Error("unexpected dispatch");
+					},
+				}),
+				memory: {} as never,
+				delivery: new DeliveryService(database),
+				emit: (event) => {
+					if (event.stage === "admitted") admissions++;
+				},
+			});
+			try {
+				return submitCheckpoint(registry, propagator, monitor, source(n));
+			} finally {
+				propagator.dispose();
+			}
+		};
+		const settle = (database: Store, n: number, failed = false) => {
+			const eventId = fire(database, n);
+			if (!eventId) throw new Error("missing admission");
+			database.transaction((tx) => {
+				if (!failed) database.monitors.authoredOutputCreate(tx, eventId, "Verified bounded read.");
+				database.monitors.eventUpdate(tx, eventId, failed ? "failed_no_retry" : "authored_no_delivery");
+				database.monitors.reconcileCoverage(tx, id);
+			});
+		};
+		settle(f.store, 10, true);
+		f.store.close();
+		stores.splice(stores.indexOf(f.store), 1);
+		const db = await Store.open(f.path);
+		stores.push(db);
+		fire(db, 10);
+		expect(fire(db, 18)).toBeNull();
+		expect(admissions).toBe(1);
+		const remaining = () => db.monitors.coverage(id).gaps[0]?.remaining;
+		settle(db, 11);
+		expect(remaining()).toEqual([{ from: at(1), to: at(5) }]);
+		settle(db, 12);
+		expect(remaining()).toEqual([
+			{ from: at(1), to: at(2) },
+			{ from: at(4), to: at(5) },
+		]);
+		settle(db, 13);
+		fire(db, 13);
+		expect(remaining()).toEqual([]);
+		expect(admissions).toBe(4);
+		expect(db.monitors.eventRows(id)).toHaveLength(4);
+	});
 }
 
 async function pendingFixture() {

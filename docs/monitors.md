@@ -239,12 +239,81 @@ Receipts persist in the existing SQLite `meta` table in the event admission tran
 
 ### Continuous coverage accounting
 
-Webhook monitors may opt into `continuousCoverage: true` (default false). Every
-admission then requires `payload.coverage` with explicit `from` and `to` bounds,
+Webhook, cron, script and watcher monitors may opt into `continuousCoverage: true`
+(default false). They share the same coverage accounting contract: every
+admission requires `payload.coverage` with explicit `from` and `to` bounds,
 for example `{"coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}`.
 Bounds are canonical UTC timestamps and describe a half-open interval `[from,to)`;
 malformed, missing or inverted bounds are rejected before admission. They are a
 producer's coverage contract, not a range inferred from polling time or prose.
+
+For native cron, script and watcher triggers, a trusted local operator must
+predeclare `trigger.coverageCheckpoints` in the persisted monitor configuration:
+an array of 1–256 `{source, from, to}` string-valued entries. The runtime copies
+the matching entry's bounds into `payload.coverage`; a notification without an
+exact source match is ignored, not admitted. Source identity is:
+
+- **Cron:** the scheduled slot's canonical UTC ISO timestamp, such as
+  `2026-12-01T02:00:00.000Z`, not its local display time or the time of execution.
+- **Script:** the entire trimmed stdout token, and only when the script exits 0.
+  Keep diagnostics out of stdout; a failed script does not establish coverage.
+- **Watcher:** the absolute path emitted by the watcher, resolved from the real
+  watched root and the reported filename. Use that exact path, not a relative
+  filename or a symlink alias of the root.
+
+Sources are deduplicated per monitor. Treat a source identity and its declared
+interval as immutable and never reuse it for new work, even after restart or a
+configuration update. In particular, do not overwrite one watched filename for
+successive intervals: publish a new immutable checkpoint file at a new path.
+Only matching triggers are admitted, and admission is not successful completion.
+Slot time, polling time, file modification time and elapsed time are never proof
+of coverage. The operator must verify that the declared interval is justified by
+the source evidence; matching a configured source does not independently audit it.
+
+For example, persist this script monitor after verifying a complete audit receipt
+for the declared interval. The command must be under configured `scriptRoot`:
+
+```json
+{
+  "name": "bounded-audit",
+  "continuousCoverage": true,
+  "trigger": {
+    "kind": "script",
+    "command": ["/srv/monitor-scripts/read-audit-receipt"],
+    "intervalMs": 60000,
+    "coverageCheckpoints": [
+      {
+        "source": "audit-2026-12-01-01-v1",
+        "from": "2026-12-01T01:00:00.000Z",
+        "to": "2026-12-01T02:00:00.000Z"
+      }
+    ]
+  },
+  "eventTypes": ["audit.complete"],
+  "instruction": "Read the immutable audit receipt, verify its evidence, and persist a non-silent note describing the result.",
+  "enabled": true
+}
+```
+
+The executable below uses `jq` to read an operator-verified immutable receipt.
+It performs no writes or external actions, emits only the configured token on
+success, and exits nonzero for a missing, malformed or nonmatching receipt:
+
+```sh
+#!/bin/sh
+exec jq -er 'select(.complete == true
+  and .source == "audit-2026-12-01-01-v1"
+  and .from == "2026-12-01T01:00:00.000Z"
+  and .to == "2026-12-01T02:00:00.000Z") | .source' \
+  /srv/audit-receipts/audit-2026-12-01-01-v1.json
+```
+
+Repeated successful reads of this token do not admit new work. For the next
+verified interval, use a fresh source and predeclare its bounds. Cron and watcher
+triggers use the same checkpoint array with their respective source identities.
+Manual admission (`monitors test` / `monitor.test`) still requires explicit
+`payload.coverage`, including for native monitors; it does not look up a checkpoint
+from a manually supplied source. Webhook producers also supply bounds explicitly.
 
 `failed` and `failed_no_retry` retain durable gaps, their original intervals,
 failure references, remaining ranges and recovery claims in `monitor.inspect.coverage`.
@@ -287,14 +356,12 @@ therefore remain restricted to trusted processes.
 The caller is responsible for verifying the referenced
 evidence before asserting bounded backfill or supersession.
 
-Native cron, script and watcher monitors cannot opt in: their current payloads do
-not establish explicit coverage bounds. To migrate a scheduled check, use a
-scheduled external producer that persists its source checkpoint and posts bounded
-payloads to a webhook monitor. Never derive coverage solely from the wall clock.
+An external scheduled producer may instead persist its source checkpoint and post
+bounded payloads to a webhook monitor. Never derive coverage solely from the wall clock.
 A change-driven producer's local skip receipt is not automatically gateway proof;
 unresolved gateway gaps must prevent skipping, or be reconciled with bounded
-verified evidence through the operator RPC. Trusted native scheduled-producer
-bounds remain separate follow-up work.
+verified evidence through the operator RPC. Native checkpoints supply declared
+bounds, not automatic proof for a producer's local skip receipt.
 
 ```sh
 gajaeway monitors add --json '{"name":"weekday-review","trigger":{"kind":"cron","schedule":"30 8 * * 1-5","timezone":"Asia/Seoul"},"eventTypes":["review.due"],"burstPolicy":"dedupe","enabled":true}'

@@ -142,6 +142,19 @@ gajaeway monitors test <monitor-id> --type changed --payload '{"source":"manual"
 
 Declare event types with `add`; use a partial JSON update to change them later. `update` changes a monitor in place, preserving its ID and event history; its `--enabled` option requires an explicit `true` or `false`. Use `test --wait[=SECONDS]` to observe a submitted event’s stage transitions over the event stream without repeatedly inspecting the database; use `inspect` for recent history before retrying a trigger. Webhooks are dangerous when exposed beyond loopback: set an explicit non-loopback bind only when required, put it behind authenticated ingress, and require authentication at that ingress. Do not expose an unauthenticated webhook directly to the Internet.
 
+For a continuous monitor, use the [shared coverage contract and read-only script example](../monitors.md#continuous-coverage-accounting):
+
+1. Before enabling native cron/script/watcher intake with `continuousCoverage: true`, have a trusted local operator persist `trigger.coverageCheckpoints` (1–256 `{source, from, to}` string-valued entries). Verify evidence for each canonical UTC half-open interval; do not derive proof from uptime, polling time or a file timestamp.
+2. Match the source exactly: canonical UTC cron slot ISO timestamp, the entire trimmed stdout token from a successful exit-0 script, or the watcher's emitted absolute path resolved from its real root. Use read-only scripts. Only matching notifications are admitted, with the configured bounds in `payload.coverage`; unmatched notifications are ignored and repeated sources are deduplicated per monitor.
+3. Keep source identities and intervals immutable and never reuse a source, even after restart or update. Publish new watcher receipts at unique paths, not by overwriting a shared filename. Predeclare a new source for each new interval.
+4. Manual admission still needs explicit `payload.coverage`; the earlier generic `test` command is not sufficient for continuous monitors. For example:
+
+```sh
+gajaeway monitors test <monitor-id> --type audit.complete --payload '{"source":"manual","coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}' --wait=60
+```
+
+Inspect `coverage` for pending obligations and remaining gaps. Admission is not successful completion; unrelated successful polls and `[SILENT]` alone do not close gaps. Disable intake before removal, and resolve outstanding obligations through verified bounded completion or evidence-backed operator resolution, not blind replay.
+
 ## Memory
 
 ```sh

@@ -13,7 +13,7 @@ import {
 } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
-import { coverageEnabledKey } from "../store/monitor-coverage";
+import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
 import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
 
@@ -147,10 +147,11 @@ export class MonitorRegistry {
 		return { records, invalid };
 	}
 	#record(row: ReturnType<Store["monitors"]["rows"]>[number]): MonitorRecord {
-		return {
-			...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
-			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
-		};
+		return rowToRecord(
+			row,
+			this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)),
+			this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
+		);
 	}
 	get(monitorId: string): MonitorRecord | undefined {
 		const row = this.#database.monitors.row(monitorId);
@@ -306,9 +307,14 @@ export class MonitorRegistry {
 	}
 }
 
-function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
+function rowToRecord(
+	row: ReturnType<Store["monitors"]["rows"]>[number],
+	reportToJson: string | undefined,
+	continuousCoverage: boolean,
+): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
 	const record: MonitorRecord = {
+		continuousCoverage,
 		monitorId: row.monitor_id,
 		name: row.name,
 		trigger:
@@ -359,10 +365,7 @@ export function validateSpec(spec: MonitorSpec): void {
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
-	if (spec.continuousCoverage && spec.trigger.kind !== "webhook")
-		throw new Error(
-			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds (webhook or manual admission); cron, script and watcher bounds are not supported",
-		);
+	validateCoverageCheckpoints(spec);
 	if (spec.channelTarget) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);
@@ -409,6 +412,41 @@ function validateMentionUserIds(target: MonitorChannelTarget): void {
 	if (!pattern) throw new Error(`monitor channelTarget.mentionUserIds is not supported for ${target.origin.platform}`);
 	if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !pattern.test(id)))
 		throw new Error(`monitor channelTarget.mentionUserIds must be a list of ${target.origin.platform} user ids`);
+}
+function validateCoverageCheckpoints(spec: MonitorSpec): void {
+	const checkpoints: unknown = (spec.trigger as { coverageCheckpoints?: unknown }).coverageCheckpoints;
+	if (!spec.continuousCoverage || spec.trigger.kind === "webhook") {
+		if (checkpoints !== undefined)
+			throw new Error("monitor trigger.coverageCheckpoints requires continuousCoverage on a native monitor");
+		return;
+	}
+	if (!Array.isArray(checkpoints) || checkpoints.length < 1 || checkpoints.length > 256)
+		throw new Error(
+			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds or a native monitor with 1..256 trigger.coverageCheckpoints",
+		);
+	const sources = new Set<string>();
+	for (const checkpoint of checkpoints) {
+		if (
+			!checkpoint ||
+			typeof checkpoint !== "object" ||
+			Array.isArray(checkpoint) ||
+			typeof checkpoint.source !== "string" ||
+			!checkpoint.source.trim() ||
+			checkpoint.source.length > 512
+		)
+			throw new Error("monitor coverage checkpoint source must be a non-empty string of at most 512 characters");
+		const source = checkpoint.source;
+		if (sources.has(source)) throw new Error("monitor coverage checkpoint source must be unique");
+		sources.add(source);
+		if (
+			spec.trigger.kind === "cron" &&
+			(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(source) ||
+				!Number.isFinite(Date.parse(source)) ||
+				new Date(source).toISOString() !== source)
+		)
+			throw new Error("monitor cron coverage checkpoint source must be a canonical UTC slot");
+		coverageInterval(checkpoint);
+	}
 }
 function validateTrigger(trigger: TriggerSpec): void {
 	if (!trigger || typeof trigger !== "object") throw new Error("monitor trigger is required");

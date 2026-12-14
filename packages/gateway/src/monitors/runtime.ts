@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { stripControlCharacters } from "@gajae-gateway/log";
+import type { MonitorRecord } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
+import { WebhookIdempotencyConflict } from "../store/groups/monitors";
 import type { MonitorPropagator } from "./propagate";
 import type { MonitorRegistry } from "./registry";
 import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
@@ -13,6 +16,45 @@ type WebhookTrigger = { kind: "webhook"; route: string; auth?: { kind: "hmac" | 
 
 export class MonitorRuntimeError extends Error {
 	readonly code = "monitor_runtime_invalid";
+}
+
+/** A notification selects a persisted checkpoint; it never supplies its bounds. */
+export function submitCheckpoint(
+	registry: MonitorRegistry,
+	propagator: MonitorPropagator,
+	snapshot: MonitorRecord,
+	source: string,
+): string | null {
+	const { monitorId } = snapshot;
+	const current = registry.get(monitorId);
+	const eventType = current?.eventTypes[0];
+	// A poll can finish after a refresh, even after its command was replaced.
+	if (
+		!current?.enabled ||
+		!current.continuousCoverage ||
+		!eventType ||
+		eventType !== snapshot.eventTypes[0] ||
+		JSON.stringify(current.trigger) !== JSON.stringify(snapshot.trigger)
+	)
+		return null;
+	const trigger = current.trigger;
+	if (trigger.kind === "webhook") return null;
+	const checkpoint = trigger.coverageCheckpoints?.find((entry) => entry.source === source);
+	if (!checkpoint) return null;
+	const coverage = { from: checkpoint.from, to: checkpoint.to };
+	if (trigger.kind === "cron")
+		return propagator.submitSlot(monitorId, eventType, { at: source, coverage }, new Date(source));
+	const payload = trigger.kind === "watcher" ? { path: source, coverage } : { stdout: source, coverage };
+	const key = createHash("sha256")
+		.update(JSON.stringify([trigger.kind, source]))
+		.digest("hex");
+	try {
+		return propagator.submit(monitorId, eventType, payload, `native:${key}`);
+	} catch (error) {
+		if (!(error instanceof WebhookIdempotencyConflict)) throw error;
+		console.error(`monitor_checkpoint_conflict monitor=${monitorId} key=${key}`);
+		return null;
+	}
 }
 
 export class MonitorRuntime {
@@ -126,7 +168,10 @@ export class MonitorRuntime {
 						// submitSlot returns an id for both admitted and overlap-skipped
 						// outcomes; only an already-claimed slot returns null.
 						fire: (slotAt) =>
-							this.#propagator.submitSlot(monitor.monitorId, eventType, { at: slotAt.toISOString() }, slotAt) !== null,
+							(monitor.continuousCoverage
+								? submitCheckpoint(this.#registry, this.#propagator, monitor, slotAt.toISOString())
+								: this.#propagator.submitSlot(monitor.monitorId, eventType, { at: slotAt.toISOString() }, slotAt)) !==
+							null,
 						skipped: (skip) => {
 							const oldest = skip.oldest.toISOString();
 							const newest = skip.newest.toISOString();
@@ -149,7 +194,10 @@ export class MonitorRuntime {
 				await startWatcher(
 					monitor.trigger.root,
 					this.#config.watcherRoots,
-					(path) => this.#propagator.submit(monitor.monitorId, eventType, { path }),
+					(path) =>
+						monitor.continuousCoverage
+							? submitCheckpoint(this.#registry, this.#propagator, monitor, path)
+							: this.#propagator.submit(monitor.monitorId, eventType, { path }),
 					monitor.trigger.debounceMs,
 				),
 			);
@@ -157,8 +205,14 @@ export class MonitorRuntime {
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
 			this.#stops.push(
-				await startScript(monitor.trigger.command, monitor.trigger.intervalMs, this.#config.scriptRoot, (stdout) =>
-					this.#propagator.submit(monitor.monitorId, eventType, { stdout }),
+				await startScript(
+					monitor.trigger.command,
+					monitor.trigger.intervalMs,
+					this.#config.scriptRoot,
+					(stdout, complete) => {
+						if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
+						else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+					},
 				),
 			);
 		}

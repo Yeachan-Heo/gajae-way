@@ -538,14 +538,37 @@ export interface MemorySearchResult {
  * at creation, never inferred; unknown types route to the catch-all session.
  */
 export type TriggerSpec =
-	| { readonly kind: "cron"; readonly schedule: string; readonly timezone?: string }
+	| {
+			readonly kind: "cron";
+			readonly schedule: string;
+			readonly timezone?: string;
+			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+	  }
 	| {
 			readonly kind: "webhook";
 			readonly route: string;
 			readonly auth?: { readonly kind: "hmac" | "bearer"; readonly credentialFile: string };
 	  }
-	| { readonly kind: "watcher"; readonly root: string; readonly debounceMs?: number }
-	| { readonly kind: "script"; readonly command: readonly string[]; readonly intervalMs: number };
+	| {
+			readonly kind: "watcher";
+			readonly root: string;
+			readonly debounceMs?: number;
+			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+	  }
+	| {
+			readonly kind: "script";
+			readonly command: readonly string[];
+			readonly intervalMs: number;
+			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+	  };
+
+/** Trusted operator-declared interval for an exact native notification source. */
+export interface MonitorCoverageCheckpoint {
+	/** Canonical UTC cron slot, trimmed successful script stdout, or emitted watcher path. */
+	readonly source: string;
+	readonly from: string;
+	readonly to: string;
+}
 
 export type BurstPolicyKind = "coalesce" | "dedupe" | "serialize" | "drop";
 export type MonitorOverlapPolicy = "queue" | "skip";

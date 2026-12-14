@@ -217,6 +217,27 @@ test("webhook refuses non-loopback exposure without explicit opt-in", () => {
 	expect(() => startWebhook({ bind: "0.0.0.0", port: 0, monitors: () => [], submit: () => "event" })).toThrow();
 });
 
+test("script checkpoint requires complete stdout and successful exit", async () => {
+	const root = await mkdtemp(join(tmpdir(), "checkpoint-"));
+	try {
+		const script = join(root, "poll.sh");
+		for (const [command, expected] of [
+			["echo batch", true],
+			["echo batch; exit 1", false],
+			["printf 'batch%65536s' ''", false],
+		] as const) {
+			await writeFile(script, `#!/bin/sh\n${command}\n`, { mode: 0o755 });
+			const results: boolean[] = [];
+			const stop = await startScript([script], 100_000, root, (_, complete) => results.push(complete));
+			for (let i = 0; i < 100 && !results.length; i++) await Bun.sleep(20);
+			stop();
+			expect(results).toEqual([expected]);
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("watcher and script honor allowlists and ActionGuard", async () => {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-trigger-"));
 	const outside = await mkdtemp(join(tmpdir(), "gajaeway-outside-"));
