@@ -1542,6 +1542,11 @@ function confirmAndSettleMonitorDelivery(
 	});
 }
 
+function reportSlowHandler(phase: "hello" | "hello.delivery_sweep" | "gateway.status", startedAt: number): void {
+	const elapsedMs = performance.now() - startedAt;
+	if (elapsedMs > 1_000) console.warn(`gateway slow handler: phase=${phase} elapsedMs=${elapsedMs.toFixed(1)}`);
+}
+
 async function handleFrame(
 	connection: Connection,
 	frame: Frame,
@@ -1550,6 +1555,13 @@ async function handleFrame(
 	stop: (reason?: string) => Promise<void>,
 	isStopping: () => boolean,
 ): Promise<void> {
+	const diagnosticPhase =
+		!connection.negotiated && frame.type === "hello"
+			? "hello"
+			: connection.negotiated && frame.type === "request" && frame.verb === "gateway.status"
+				? "gateway.status"
+				: undefined;
+	const handlerStartedAt = diagnosticPhase === undefined ? undefined : performance.now();
 	try {
 		if (!connection.negotiated) {
 			if (frame.type !== "hello") throw new ProtocolError("negotiation_required", "send hello before requests");
@@ -1599,7 +1611,14 @@ async function handleFrame(
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
-			const sweep = runtime.delivery.sweep(Date.now(), true);
+			const sweepStartedAt = performance.now();
+			const sweep = (() => {
+				try {
+					return runtime.delivery.sweep(Date.now(), true);
+				} finally {
+					reportSlowHandler("hello.delivery_sweep", sweepStartedAt);
+				}
+			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads)
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
@@ -1617,6 +1636,9 @@ async function handleFrame(
 				`gateway request failed${frame.type === "request" ? ` (${frame.verb})` : ""}: ${diagnostic(error)}`,
 			);
 		writeError(connection, error, frame.type === "request" ? frame.id : undefined);
+	} finally {
+		if (diagnosticPhase !== undefined && handlerStartedAt !== undefined)
+			reportSlowHandler(diagnosticPhase, handlerStartedAt);
 	}
 }
 
@@ -1976,6 +1998,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.dispose": {
+			const result = await runtime.work.dispose(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -2027,6 +2054,7 @@ async function handleRequest(
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
 						accepted_at: record.createdAt,
+						...(record.disposition ? { disposition: record.disposition } : {}),
 						attempt: attempt
 							? {
 									op_ref: attempt.opRef,

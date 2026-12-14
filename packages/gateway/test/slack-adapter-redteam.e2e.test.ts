@@ -188,16 +188,16 @@ for (const explicit of [false, true]) {
 	});
 }
 
-test("RT-SLACK-34 plain channel reply threads under the triggering message; an explicit target wins", async () => {
-	const f = await fixture({ "slack:C1": { engagement: "mention-open" } }, "plain reply");
-	await f.adapter.requestInbound("C1:2.0", origin, "plain", engagement);
-	await settle();
-	expect(f.posts).toEqual([["C1", "plain reply", "2.0"]]);
-	const explicit = await fixture({ "slack:C1": { engagement: "mention-open" } }, "[REPLY:C1:9.0] elsewhere");
-	await explicit.adapter.requestInbound("C1:3.0", origin, "plain", engagement);
-	await settle();
-	expect(explicit.posts).toEqual([["C1", "elsewhere", "9.0"]]);
-});
+for (const explicit of [false, true]) {
+	test(`RT-SLACK-34 plain channel reply ${explicit ? "uses explicit target" : "threads under triggering message"}`, async () => {
+		const reply = explicit ? "[REPLY:C1:9.0] elsewhere" : "plain reply";
+		const f = await fixture({ "slack:C1": { engagement: "mention-open" } }, reply);
+		const result = await f.adapter.requestInbound(explicit ? "C1:3.0" : "C1:2.0", origin, "plain", engagement);
+		expect(result?.engaged).toBe(true);
+		await eventually(() => f.database.outbox.rows()[0]?.state === "confirmed");
+		expect(f.posts).toEqual([["C1", explicit ? "elsewhere" : "plain reply", explicit ? "9.0" : "2.0"]]);
+	});
+}
 
 for (const platform of ["slack", "discord", "telegram"] as const) {
 	test(`RT-SLACK-46 ${platform} channel triggering root preserves platform routing on redelivery`, async () => {
