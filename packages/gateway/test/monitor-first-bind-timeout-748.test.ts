@@ -578,7 +578,8 @@ test.each([
 			database,
 			registry,
 			sessionPort: multiOriginPort as SessionPort,
-			now: () => now,
+			// Let separate clock reads diverge so restoring A cannot silently shift its TTL.
+			now: () => ++now,
 			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(database),
 			emit: () => {},
@@ -629,6 +630,8 @@ test.each([
 		expect(degradedFailure).toBeDefined();
 		const stateA = pipeline.sessionSafetyState(originKeyA);
 		expect(stateA.firstAttemptBindFailures).toBe(3);
+		const originalA = readiness.snapshot(now).failure;
+		expect(originalA?.origin).toBe(originKeyA);
 		if (scenario === "expire") now += FUNCTIONAL_READINESS_WINDOW_MS;
 		else now++;
 		originBWillFail = true;
@@ -663,7 +666,7 @@ test.each([
 			database.close();
 			return;
 		}
-		expect(readiness.snapshot(now).failure?.origin).toBe(originKeyA);
+		expect(readiness.snapshot(now).failure).toEqual(originalA);
 		// B's success should NOT have triggered readinessSuccesses because A is still degraded
 		const successesAfterB = readinessSuccesses.length;
 		expect(successesAfterB).toBe(0); // No first-attempt bind success yet because A is still degraded

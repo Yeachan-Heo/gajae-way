@@ -1344,14 +1344,14 @@ export class MonitorPropagator {
 			let protocolResponseByteLength: number | undefined;
 			let protocolResponseEntryCount: number | null = null;
 			let protocolValidationActive = false;
-			let readinessFailure: { readonly code: string; readonly detail: string } | undefined;
+			let readinessFailure: { readonly code: string; readonly detail: string; readonly at?: number } | undefined;
 			let opRef: string | undefined;
 			const flushReadinessFailure = () => {
 				if (!readinessFailure) return;
 				this.#recordReadinessFailure({
 					...readinessFailure,
 					originKey: sessionOriginKey,
-					at: this.#now(),
+					at: readinessFailure.at ?? this.#now(),
 				});
 				readinessFailure = undefined;
 			};
@@ -2044,14 +2044,16 @@ export class MonitorPropagator {
 					const state = this.#safetyState(sessionOriginKey);
 					state.firstAttemptBindFailures += 1;
 					if (state.firstAttemptBindFailures >= FUNCTIONAL_READINESS_FAILURE_THRESHOLD) {
+						const at = this.#now();
 						readinessFailure = {
+							at,
 							code: "monitor_bind_degraded",
 							detail: `monitor first-attempt bind failed ${state.firstAttemptBindFailures} times consecutively; binding may be slow or queue-saturated (#748)`,
 						};
 						this.#degradedBindOrigins.set(sessionOriginKey, {
 							monitorId: monitor.monitorId,
 							eventType: claimedEventType,
-							at: this.#now(),
+							at,
 							detail: readinessFailure.detail,
 						});
 					}
