@@ -2805,7 +2805,7 @@ export class WorkLaneManager {
 				outcome.kind === "failed"
 					? `awaiting_checks failed: checks=red after ${cycle.retries} re-steers; pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha.slice(0, 12)}`
 					: undefined;
-			this.#putJob(name, settled, tx, holdReason);
+			this.#putJob(name, settled, tx, { holdReason });
 			// A privately admitted intervention replaces this internal checks
 			// report. Preserve existing sanitized fallback behavior otherwise.
 			if (
@@ -2874,9 +2874,14 @@ export class WorkLaneManager {
 		});
 		return payload;
 	}
-	#putJob(name: string, job: LaneJobRecord, tx?: WriteTx, holdReason?: string): void {
+	#putJob(
+		name: string,
+		job: LaneJobRecord,
+		tx?: WriteTx,
+		hold: { holdReason?: string; runtime?: WorkAttemptRuntime } = {},
+	): void {
 		const write = (inner: WriteTx) => {
-			const record = this.#recordHold(inner, name, job, { holdReason });
+			const record = this.#recordHold(inner, name, job, hold);
 			this.#db.work.putLaneJob(inner, {
 				...record,
 				laneKey: laneJobIdentity(name).laneKey,
@@ -2911,7 +2916,7 @@ export class WorkLaneManager {
 		const last = job.attempts.at(-1);
 		const existing = previous?.state === job.state ? history.at(-1) : undefined;
 		if (previous?.state === job.state) {
-			// Settlement may enrich a receipt or backfill a pre-upgrade open attempt.
+			// Recovery or settlement may backfill a pre-upgrade open attempt.
 			// Never announce completed historical holds or unrelated attempts.
 			const prior = previous.attempts.at(-1);
 			if (!runtime || runtime.opRef !== last?.opRef) return retained;
@@ -2968,7 +2973,8 @@ export class WorkLaneManager {
 					this.#db.inbox.enqueue(tx, {
 						messageId: id,
 						originKey: owner.originKey,
-						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(target)),
+						// Origin keys omit Discord thread visibility, which fences parent fallback.
+						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(matchingParent?.origin ?? target)),
 						body: text,
 						receivedAt: job.updatedAt,
 						source: "lane_report",
@@ -3378,7 +3384,21 @@ export class WorkLaneManager {
 					return;
 				}
 				const open = job?.attempts.find((attempt) => attempt.endedAt === undefined);
-				if (!job || !open || this.#db.work.workAttemptGet(open.opRef)) return;
+				if (!job || !open) return;
+				const runtime = this.#db.work.workAttemptGet(open.opRef);
+				if (runtime) {
+					// A held attempt may remain observable indefinitely without settling.
+					if (
+						(job.state === "awaiting_operator" || job.state === "stalled") &&
+						!job.holdEvents?.length &&
+						runtime.settledAt === null &&
+						runtime.jobId === job.jobId &&
+						runtime.sessionKey === workSessionKey(name) &&
+						runtime.sessionId === open.sessionId
+					)
+						this.#putJob(name, job, undefined, { runtime });
+					return;
+				}
 				this.#prepareAttempt(
 					makeRuntime(
 						this.#db,

@@ -112,9 +112,19 @@ test("#934 quiet response-only CI exhaustion excludes hostile check labels from 
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 });
 
-for (const matchingParent of [true, false]) {
-	test(`#934 direct Slack hold ${matchingParent ? "preserves matching" : "rejects mismatched"} captured trigger routing`, async () => {
-		const owner: OriginRef = { platform: "slack", kind: "channel", conversationId: "COWNER" };
+for (const route of ["matching Slack", "mismatched Slack", "private Discord"]) {
+	test(`#934 direct hold respects ${route} captured routing`, async () => {
+		const matchingParent = route !== "mismatched Slack";
+		const owner: OriginRef =
+			route === "private Discord"
+				? {
+						platform: "discord",
+						kind: "thread",
+						conversationId: "123:456",
+						parentId: "123",
+						threadVisibility: "private",
+					}
+				: { platform: "slack", kind: "channel", conversationId: "COWNER" };
 		const captured: OriginRef = matchingParent ? owner : { ...owner, conversationId: "COTHER" };
 		// Even a plausible owner-channel trigger cannot authorize a mismatched captured parent.
 		const triggerMessageId = "COWNER:1730000000.000001";
@@ -149,7 +159,7 @@ for (const matchingParent of [true, false]) {
 		const row = f.db.inbox.pendingOldest(originKey(owner))!;
 		expect(row.message_id).toBe(f.job().holdEvents![0]!.id);
 		expect(JSON.parse(row.origin_ref_json)).toEqual(
-			matchingParent
+			route === "matching Slack"
 				? { platform: "slack", kind: "thread", conversationId: triggerMessageId, parentId: "COWNER" }
 				: owner,
 		);
@@ -157,12 +167,12 @@ for (const matchingParent of [true, false]) {
 	});
 }
 
-test("#934 recovery backfills a legacy open hold on silent settlement exactly once", async () => {
+test("#934 recovery backfills a v3 open hold before silent settlement exactly once", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 	const attempt = await started(f);
 	await f.manager.stop();
-	const legacy = { ...f.job(), state: "awaiting_operator" as const };
+	const legacy = { ...f.job(), schemaVersion: 3, state: "awaiting_operator" as const };
 	delete legacy.holdEvents;
 	f.db.transaction((tx) =>
 		f.db.work.putLaneJob(tx, { ...legacy, laneKey: laneJobIdentity("a").laneKey, json: JSON.stringify(legacy) }),
@@ -171,6 +181,14 @@ test("#934 recovery backfills a legacy open hold on silent settlement exactly on
 	expect(f.job().attempts[0]?.endedAt).toBeUndefined();
 	expect(f.db.work.workAttemptGet(attempt.opRef)?.settledAt).toBeNull();
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	await f.restart();
+	await f.manager.recover();
+	expect(f.job().holdEvents).toHaveLength(1);
+	const active = f.job().holdEvents![0]!;
+	expect(active).toMatchObject({ opRef: attempt.opRef, routing: "admitted", observationActive: true });
+	expect(f.db.inbox.pendingOldest(originKey(origin))!.message_id).toBe(active.id);
+	expect(f.db.work.workAttemptGet(attempt.opRef)?.settledAt).toBeNull();
+	await f.manager.stop();
 	f.port.complete(attempt.opRef, "[SILENT]");
 	f.port.status = async (input) => ({
 		operationRef: input.opRef,
@@ -184,7 +202,7 @@ test("#934 recovery backfills a legacy open hold on silent settlement exactly on
 	expect(f.db.work.workAttemptGet(attempt.opRef)?.output.disposition).toBe("silent");
 	expect(f.job().holdEvents).toHaveLength(1);
 	const event = f.job().holdEvents![0]!;
-	expect(event).toMatchObject({ opRef: attempt.opRef, routing: "admitted", observationActive: false });
+	expect(event).toMatchObject({ id: active.id, opRef: attempt.opRef, routing: "admitted", observationActive: false });
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 	expect(f.db.inbox.pendingOldest(originKey(origin))!.message_id).toBe(event.id);
 	expect(f.db.inbox.pendingOldest(originKey(origin))!.body).toContain("Automatic continuation stopped");
