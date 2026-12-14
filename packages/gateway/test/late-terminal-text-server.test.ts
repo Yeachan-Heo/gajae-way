@@ -24,8 +24,10 @@ afterEach(async () => {
 /** The op finished, but its original output stays unreadable while it is pending. */
 class PendingOutputPort extends ScriptedSessionPort {
 	readonly pending = new Set<string>();
+	readonly outputAttempts: string[] = [];
 
 	override async fetchWorkerOutput(input: Parameters<ScriptedSessionPort["fetchWorkerOutput"]>[0]) {
+		this.outputAttempts.push(input.opRef);
 		if (this.pending.has(input.opRef)) return { status: "absent", code: "output_pending" } as const;
 		return await super.fetchWorkerOutput(input);
 	}
@@ -41,6 +43,10 @@ test.each([
 	"empty",
 	"notice",
 	"completed",
+	"completed expiry answer",
+	"completed expiry miss",
+	"completed pending notice",
+	"completed inflight notice",
 	"pruned",
 	"old",
 	"matching answer",
@@ -50,8 +56,13 @@ test.each([
 ])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
 	const legacyNotice = slot !== "empty";
 	const queued = slot === "queued then expired matching answer";
+	const unsettled = slot === "completed pending notice" || slot === "completed inflight notice";
+	const expiry = slot === "completed expiry answer" || slot === "completed expiry miss";
 	const completed =
-		slot === "completed" || queued || slot === "expired matching answer" || slot === "confirmed matching answer";
+		slot.startsWith("completed") ||
+		queued ||
+		slot === "expired matching answer" ||
+		slot === "confirmed matching answer";
 	const answer = slot.endsWith("matching answer") ? TERMINAL_TEXT_UNRECOVERABLE_NOTICE : "LATE-ANSWER";
 	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-terminal-")));
 	const workspace = join(home, "workspace");
@@ -109,6 +120,10 @@ test.each([
 	port.complete(opRef, answer);
 	port.pending.add(opRef);
 	const legacyId = deterministicTerminalDeliveryId(originKey, triggerId, 0);
+	const legacyPayload = JSON.stringify({
+		text: "[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.",
+		replyToMessageId: triggerId,
+	});
 	if (legacyNotice) {
 		db.transaction((tx) => {
 			db.inbox.claimTerminal(tx, opRef, 0, legacyId);
@@ -116,14 +131,12 @@ test.each([
 				deliveryId: legacyId,
 				turnId: "legacy-turn",
 				originKey,
-				payloadJson: JSON.stringify({
-					text: "[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.",
-					replyToMessageId: triggerId,
-				}),
+				payloadJson: legacyPayload,
 			});
 			if (slot === "expired matching answer") {
 				for (let i = 0; i < 5; i++) db.outbox.fail(tx, legacyId);
-			} else if (!queued) db.outbox.confirm(tx, legacyId);
+			} else if (slot === "completed inflight notice") db.outbox.markInflight(tx, legacyId);
+			else if (!queued && !unsettled) db.outbox.confirm(tx, legacyId);
 			if (completed || slot === "old") db.inbox.turnComplete(tx, opRef);
 		});
 		if (slot === "notice") {
@@ -171,9 +184,13 @@ test.each([
 	if (completed) {
 		await until(() => db.core.metaGet(lateKey) !== undefined, "completed base trigger was skipped", 3000);
 		expect(rows()).toHaveLength(1);
-		port.pending.delete(opRef);
+		if (unsettled) {
+			expect(db.outbox.get(legacyId)?.state).toBe(slot === "completed inflight notice" ? "inflight" : "pending");
+		}
+		if (slot !== "completed expiry miss") port.pending.delete(opRef);
 		const before = db.core.metaGet(lateKey);
-		offsetMs += 3 * MINUTE;
+		const outputAttemptsBefore = port.outputAttempts.length;
+		offsetMs += (expiry ? 31 : 3) * MINUTE;
 		await restart();
 		if (queued) {
 			// A proven match must not duplicate a retryable notice or retire its watch.
@@ -187,7 +204,18 @@ test.each([
 			await restart();
 		}
 		await until(() => db.core.metaGet(lateKey) === undefined, "adopted watch was not cleared");
-		expect(db.outbox.get(legacyId)?.state).toBe(queued || slot === "expired matching answer" ? "expired" : "confirmed");
+		if (expiry) expect(port.outputAttempts.length).toBeGreaterThan(outputAttemptsBefore);
+		expect(db.outbox.get(legacyId)?.state).toBe(
+			queued || unsettled || slot === "expired matching answer" ? "expired" : "confirmed",
+		);
+		expect(db.outbox.get(legacyId)?.payloadJson).toBe(legacyPayload);
+		if (slot === "completed expiry miss") {
+			expect(rows()).toEqual([{ deliveryId: legacyId, payload: JSON.parse(legacyPayload) }]);
+			await restart();
+			expect(db.core.metaGet(lateKey)).toBeUndefined();
+			expect(rows()).toEqual([{ deliveryId: legacyId, payload: JSON.parse(legacyPayload) }]);
+			return;
+		}
 		if (slot === "confirmed matching answer") {
 			expect(rows()).toHaveLength(1);
 			return;
@@ -196,6 +224,19 @@ test.each([
 			deliveryId: deterministicTerminalDeliveryId(originKey, triggerId, 1),
 			payload: expect.objectContaining({ text: answer, replyToMessageId: triggerId }),
 		});
+		if (unsettled || expiry) {
+			const answerId = deterministicTerminalDeliveryId(originKey, triggerId, 1);
+			expect(rows()).toHaveLength(2);
+			await restart();
+			expect(db.core.metaGet(lateKey)).toBeUndefined();
+			expect(rows()).toHaveLength(2);
+			expect(db.outbox.listUndelivered(24 * 60 * MINUTE, Date.now(), true).map((row) => row.deliveryId)).toEqual([
+				answerId,
+			]);
+			expect(db.outbox.get(legacyId)?.payloadJson).toBe(legacyPayload);
+			if (unsettled) expect(db.outbox.get(legacyId)?.state).toBe("expired");
+			expect(port.sendAttempts.filter((send) => send.opRef === opRef)).toHaveLength(1);
+		}
 		return;
 	}
 	await until(() => db.core.metaGet(`terminal_text_miss:${opRef}`) !== undefined, "first miss was not recorded");

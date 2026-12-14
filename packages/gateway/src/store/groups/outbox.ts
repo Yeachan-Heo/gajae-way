@@ -179,6 +179,15 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/** Stop retries without claiming the adapter did (or did not) post the original payload. */
+	expireSuperseded(tx: WriteTx, deliveryId: string): LedgerOutcome {
+		const row = this.get(deliveryId);
+		if (!row) return "unknown";
+		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		return "transitioned";
+	}
+
 	fail(tx: WriteTx, deliveryId: string, ambiguous = false, reason?: string): LedgerOutcome {
 		const row = this.get(deliveryId);
 		if (!row) return "unknown";

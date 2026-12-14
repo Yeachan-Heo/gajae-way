@@ -4477,6 +4477,11 @@ async function createInboundTurnLifecycle(
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
+			// A reconnect must not replay a superseded notice after the answer.
+			// Keep slot zero intact: the adapter may already have seen its id.
+			if (terminalPartOffset === 1 && firstTerminalRow && text !== TERMINAL_TEXT_UNRECOVERABLE_NOTICE) {
+				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
+			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
 			commitFinishedTurn(replyText);
 			applyShutup(text);

@@ -2771,10 +2771,7 @@ class OriginActor {
 		}
 		const now = this.#manager.now();
 		const expired = now - current.since >= TERMINAL_TEXT_LATE_DEADLINE_MS;
-		if (expired && current.legacyNotice) {
-			database.core.metaDelete(key);
-			return;
-		}
+		// Backoff can cross the deadline. Always give the bound op one final read.
 		if (!expired && now < current.nextProbeAt) return;
 		const turn: InboundTurn = {
 			originKey: this.originKey,
@@ -2786,9 +2783,9 @@ class OriginActor {
 		};
 		let found = await this.#readLateTerminalText(turn, sessionId);
 		if (this.#stopped || this.#manager.stopped) return;
-		if (current.legacyNotice && (found === "lost" || found?.text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)) {
+		if (current.legacyNotice && found !== "lost" && found?.text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) {
 			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
-			if (found === "lost" || receipt?.state === "confirmed") {
+			if (receipt?.state === "confirmed") {
 				database.core.metaDelete(key);
 				return;
 			}
@@ -2820,6 +2817,10 @@ class OriginActor {
 			return;
 		}
 		if (expired || found === "lost") {
+			if (current.legacyNotice) {
+				database.core.metaDelete(key);
+				return;
+			}
 			const delivered = await this.#manager.emitBindHold({
 				originKey: this.originKey,
 				trigger,
