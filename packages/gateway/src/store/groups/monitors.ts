@@ -158,8 +158,8 @@ export interface MonitorEventDbRow {
 	readonly skipped_by: string | null;
 	readonly updated_at: string;
 	readonly procedure_json: string | null;
-	/** Epoch of the origin's session binding at admission; 0 when the origin had no binding. */
-	readonly escalation_epoch: number;
+	/** Admission epoch; 0 for a new binding, null for unknown legacy provenance. */
+	readonly escalation_epoch: number | null;
 }
 
 const REPLAYABLE_MONITOR =
@@ -723,7 +723,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			this.eventUpdate(tx, eventId, "delivered");
 			// Commit recovery with confirmation, even if the post-commit callback never runs.
 			// A late acknowledgment must not clear a newer streak's marker.
-			if (row.session_origin_key) {
+			if (row.session_origin_key && row.escalation_epoch !== null) {
 				const key = this.escalationKey(row.session_origin_key, row.monitor_id, row.escalation_epoch);
 				const marker = this.#core.metaGet(key);
 				if (marker && this.escalationRecovered(marker, row.monitor_id, row.session_origin_key, row.escalation_epoch)) {

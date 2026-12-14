@@ -586,10 +586,31 @@ test("migrations 46 and 47 are idempotent when a partially upgraded database alr
 		torn.exec(
 			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 46;",
 		);
+		torn.exec(`
+			INSERT INTO monitor_events(event_id,monitor_id,event_type,payload_json,fired_at,stage,updated_at) VALUES
+				('open','m','tick','{}','1','failed','1'),
+				('unknown','m','tick','{}','2','contract_unmet','2'),
+				('known','m','tick','{}','3','failed_no_retry','3'),
+				('rolled','m','tick','{}','4','failed_no_retry','4');
+			INSERT INTO broker_owned_bindings(authority_key,session_id,origin_key,epoch,repo,created_at) VALUES
+				('a','first','monitor/eventtype/tick/parent=m',0,'repo','1'),
+				('a','later','monitor/eventtype/tick/parent=m',1,'repo','4');
+			INSERT INTO monitor_failures(event_id,code,detail,failed_at,session_id) VALUES
+				('known','failure','','3','first'), ('rolled','failure','','4','later');
+		`);
 		torn.close();
 
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.monitors.eventGet("open")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("unknown")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("rolled")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("known")).toMatchObject({
+			session_origin_key: "monitor/eventtype/tick/parent=m",
+			escalation_epoch: 0,
+		});
+		expect(upgraded.monitors.pendingExpiredEscalations()).toEqual(["known"]);
+		upgraded.monitors.clearExpiredEscalation("known");
 		upgraded.close();
 		const raw = new Database(path);
 		const monitorEventColumns = raw
@@ -610,6 +631,7 @@ test("migrations 46 and 47 are idempotent when a partially upgraded database alr
 
 		const reopened = await Store.open(path);
 		expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(reopened.monitors.pendingExpiredEscalations()).toEqual([]);
 		reopened.close();
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions

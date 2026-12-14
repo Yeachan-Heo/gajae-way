@@ -4,7 +4,7 @@ import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
-import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
+import { GjcCliUnavailableError, GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
@@ -18,6 +18,7 @@ import {
 	SessionBusyStalledError,
 	SessionContractError,
 	SessionCreateHeldError,
+	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
 } from "../src/orchestrator/session-port";
 import {
@@ -99,6 +100,69 @@ async function brokerPortFixture(cli: CliRunner, instanceId = "session-port-rebi
 		sleep: async () => {},
 	});
 	return { port, repo, database: store, agentDir, authority };
+}
+
+for (const state of ["not_live", "session_unavailable"] as const) {
+	test(`session indexing deadline returns a typed readiness timeout for ${state} and retains its pending create`, async () => {
+		let clock = 0;
+		let creates = 0;
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) {
+				creates++;
+				return createSuccess("cold-session");
+			}
+			if (args.includes("inspect"))
+				return state === "session_unavailable"
+					? createFailure(state, "not indexed")
+					: {
+							exitCode: 0,
+							stdout: JSON.stringify({ ok: true, result: { session: { sessionId: "cold-session", live: false } } }),
+							stderr: "",
+						};
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const { database, repo, authority } = await brokerPortFixture(run);
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			cli: run,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			now: () => clock,
+			sleep: async () => {
+				clock += 60_000;
+			},
+		});
+		const input = { originKey: "readiness-deadline", epoch: 0, repo };
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const error = await port.bind(input).catch((error: unknown) => error);
+			expect(error).toBeInstanceOf(SessionReadinessTimeoutError);
+			expect(error).toMatchObject({ name: "SessionReadinessTimeoutError", sessionId: "cold-session", lastCode: state });
+			expect(port.hasPendingSessionCreate(input)).toBe(true);
+			expect(database.bindings.getSessionRecord(input.originKey)).toEqual({ sessionId: "cold-session", epoch: 0 });
+		}
+		expect(creates).toBe(1);
+		expect(clock).toBe(120_000);
+	});
+}
+
+for (const failure of [
+	new GjcCliUnavailableError("broker unavailable"),
+	new GjcCommandQueueTimeoutError(100),
+	new BrokerAuthorityError("unowned_session"),
+]) {
+	test(`session indexing preserves ${failure.constructor.name} instead of reporting a readiness deadline`, async () => {
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) return createSuccess("cold-session");
+			if (args.includes("inspect")) throw failure;
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const { port, repo } = await brokerPortFixture(run);
+		const input = { originKey: "readiness-exclusion", epoch: 0, repo };
+		const error = await port.bind(input).catch((error: unknown) => error);
+		expect(error).toBe(failure);
+		expect(error).not.toBeInstanceOf(SessionReadinessTimeoutError);
+		expect(port.hasPendingSessionCreate(input)).toBe(true);
+	});
 }
 
 test("pending session.create observation is scoped to its origin and epoch", async () => {

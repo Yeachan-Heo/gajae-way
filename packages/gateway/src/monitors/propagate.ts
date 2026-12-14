@@ -31,6 +31,7 @@ import {
 	LastAssistantUnreadableError,
 	type SessionBinding,
 	type SessionPort,
+	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
 	SessionTerminalError,
 	sessionRequestStep,
@@ -2101,7 +2102,7 @@ export class MonitorPropagator {
 					if (updated) noDeliveryRecorded = true;
 				}
 				const validDeliveryEntries: typeof nonSilentEntries = [];
-				const contractFailures = new Map<number, [MonitorEventDbRow, ...MonitorEventDbRow[]]>();
+				const contractFailures = new Map<number | null, [MonitorEventDbRow, ...MonitorEventDbRow[]]>();
 				for (const entry of nonSilentEntries) {
 					const eventRow = fenced.find((row) => row.event_id === entry.eventId);
 					const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
@@ -2471,7 +2472,7 @@ export class MonitorPropagator {
 	deliveryConfirmed(turnId: string): void {
 		for (const row of this.#database.monitors.eventsByBatch(turnId)) {
 			if (row.stage !== "delivered") continue;
-			if (!row.session_origin_key) continue;
+			if (!row.session_origin_key || row.escalation_epoch === null) continue;
 			this.#clearConsecutiveFailedEventCount(row.session_origin_key, row.monitor_id, row.escalation_epoch);
 			if (this.#trackTerminalFailure(row)) this.#database.monitors.clearExpiredEscalation(row.event_id);
 		}
@@ -2630,7 +2631,7 @@ export class MonitorPropagator {
 		row: Pick<MonitorEventDbRow, "monitor_id" | "session_origin_key" | "escalation_epoch">,
 	): boolean {
 		const monitor = this.#registry.get(row.monitor_id);
-		if (!monitor || !row.session_origin_key) return true;
+		if (!monitor || !row.session_origin_key || row.escalation_epoch === null) return true;
 		// Issue #780 P2 #2: use the epoch captured on the event row at admission, not
 		// the binding's current epoch — by the time a failure settles, the binding may
 		// already have rotated to a new epoch, and that failure belongs to the old one.
@@ -3574,6 +3575,7 @@ function isDurableNoSendFailureForOperation(
  * times out and never recovers without a rebind.
  */
 function isBindTimeoutError(error: unknown): boolean {
+	if (error instanceof SessionReadinessTimeoutError) return true;
 	const message = error instanceof Error ? error.message : String(error);
 	return (
 		(message.includes("timeout") || message.includes("timed out")) &&

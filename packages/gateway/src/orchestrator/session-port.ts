@@ -473,6 +473,19 @@ export interface SessionRequestResult {
 	readonly contextUsage?: SessionContextUsage;
 }
 
+/** A created session failed to become live within the Router indexing budget. */
+export class SessionReadinessTimeoutError extends Error {
+	readonly sessionId: string;
+	readonly lastCode: string | undefined;
+
+	constructor(sessionId: string, lastCode?: string) {
+		super(`session ${sessionId} was created but never became live (${lastCode})`);
+		this.name = "SessionReadinessTimeoutError";
+		this.sessionId = sessionId;
+		this.lastCode = lastCode;
+	}
+}
+
 export class SessionRequestTimeoutError extends Error {
 	readonly sessionId: string;
 	readonly opRef: string;
@@ -1176,7 +1189,7 @@ export class BrokerSessionPort implements SessionPort {
 	/** Wait for the broker to index a created session; broker outages must reach the caller's readiness retry. */
 	async #awaitIndexed(sessionId: string, repo: string): Promise<void> {
 		this.#assertOwned({ sessionId, repo });
-		const deadline = Date.now() + SESSION_READY_TIMEOUT_MS;
+		const deadline = this.#now() + SESSION_READY_TIMEOUT_MS;
 		let lastCode: string | undefined;
 		for (;;) {
 			try {
@@ -1191,8 +1204,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (!isSessionGoneCode(code)) return;
 				lastCode = code;
 			}
-			if (Date.now() >= deadline)
-				throw new Error(`session ${sessionId} was created but never became live (${lastCode})`);
+			if (this.#now() >= deadline) throw new SessionReadinessTimeoutError(sessionId, lastCode);
 			await this.#sleep(SESSION_READY_POLL_MS);
 		}
 	}

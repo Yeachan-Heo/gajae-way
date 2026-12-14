@@ -7,6 +7,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
 		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
+		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
 		CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
 		CREATE TABLE conversation_context_state (origin_key TEXT PRIMARY KEY, floor_row_id INTEGER NOT NULL DEFAULT 0);
 		INSERT INTO conversation_context_state VALUES ('empty', 120);
@@ -61,7 +64,7 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
 		expect(db.query("SELECT * FROM monitor_events ORDER BY event_id").all()).toEqual(
-			monitorEvents.map((event) => ({ ...event, session_origin_key: null, escalation_epoch: 0 })),
+			monitorEvents.map((event) => ({ ...event, session_origin_key: null, escalation_epoch: null })),
 		);
 		expect(db.query("SELECT * FROM broker_operations ORDER BY operation, scope").all()).toEqual(brokerOperations);
 

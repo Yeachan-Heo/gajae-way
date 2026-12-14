@@ -13,11 +13,71 @@ import {
 } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError, GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
-import type { SessionPort } from "../src/orchestrator/session-port";
+import { type SessionPort, SessionReadinessTimeoutError } from "../src/orchestrator/session-port";
 import { RelayHelloError } from "../src/orchestrator/tail-runner";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS } from "../src/store/groups/monitors";
 import { attachTestBrokerOwnership, initializeTestBrokerAuthority, sessionPortFromScript } from "./session-port.fake";
+
+test("session readiness deadlines rotate a persisted cold monitor binding exactly once at the threshold (#781)", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-readiness-timeout-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "readiness-timeout",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["test.readiness_timeout"],
+			burstPolicy: "serialize",
+		});
+		const origin = `monitor/eventtype/test.readiness_timeout/parent=${monitor.monitorId}`;
+		const attemptedEpochs: number[] = [];
+		const port: Partial<SessionPort> = {
+			bind: async (input) => {
+				attemptedEpochs.push(input.epoch);
+				const sessionId = `cold-session-${input.epoch}`;
+				database.transaction((tx) => {
+					expect(database.bindings.bindAtEpoch(tx, input.originKey, sessionId, input.epoch)).toBe(true);
+				});
+				if (input.epoch === 0) throw new SessionReadinessTimeoutError(sessionId, "not_live");
+				return { ...input, sessionId };
+			},
+			request: async (input) =>
+				({
+					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
+					assistant: {
+						text: JSON.stringify([
+							{ eventId: input.text.match(/"eventId":"([^"]+)"/)?.[1], note: "Ready after rotation." },
+						]),
+					},
+				}) as never,
+			runExclusive: async (_, fn) => fn(),
+		};
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: port as SessionPort,
+			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			repo: join(home, "workspace"),
+		});
+		for (let index = 0; index < MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD; index++) {
+			await pipeline.submitAwaitable(monitor.monitorId, "test.readiness_timeout", {});
+			if (index < MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD - 1) {
+				expect(database.bindings.getSessionRecord(origin)).toEqual({ sessionId: "cold-session-0", epoch: 0 });
+				expect(pipeline.sessionSafetyState(origin).bindTimeoutFailures).toBe(index + 1);
+			}
+		}
+		expect(attemptedEpochs).toEqual([...Array(MONITOR_BIND_TIMEOUT_REBIND_THRESHOLD).fill(0), 1]);
+		expect(database.bindings.getSessionRecord(origin)).toEqual({ sessionId: "cold-session-1", epoch: 1 });
+		expect(pipeline.sessionSafetyState(origin).bindTimeoutFailures).toBe(0);
+		await pipeline.drain();
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("repeated bind timeouts on one origin across consecutive events trigger rebind (issue #780)", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-bind-rebind-"));
