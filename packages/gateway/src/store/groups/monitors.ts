@@ -922,24 +922,13 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.all(...params) as MonitorEventDbRow[];
 	}
 
-	/**
-	 * Epoch-scoped variant: a success from a different epoch than `epoch` does NOT
-	 * reopen a streak for the marker minted in `epoch`, because a rotation is a
-	 * recovery boundary per issue #780 P2 #2.
-	 */
-	successAfterEventInEpoch(monitorId: string, sessionOriginKey: string, eventId: string, epoch: number): boolean {
-		return Boolean(
-			this.#db
-				.prepare(
-					`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND session_origin_key = ?
-					 AND stage IN ('delivered', 'authored_no_delivery') AND ${REPLAYABLE_MONITOR}
-					 AND escalation_epoch = ?
-					 AND (fired_at > (SELECT fired_at FROM monitor_events WHERE event_id = ?)
-					 OR (fired_at = (SELECT fired_at FROM monitor_events WHERE event_id = ?)
-					 AND rowid > (SELECT rowid FROM monitor_events WHERE event_id = ?))) LIMIT 1`,
-				)
-				.get(monitorId, sessionOriginKey, epoch, eventId, eventId, eventId),
-		);
+	// Snapshot the same ordering tuple as eventRows: the marker outlives history retention.
+	escalationBoundary(eventId: string): { firedAt: string; eventRowId: number } {
+		const boundary = this.#db
+			.prepare("SELECT fired_at AS firedAt, rowid AS eventRowId FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { firedAt: string; eventRowId: number } | null;
+		if (!boundary) throw new Error("Missing escalation boundary event");
+		return boundary;
 	}
 
 	escalationKey(sessionOriginKey: string, monitorId: string, epoch: number): string {
@@ -947,14 +936,23 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	}
 
 	escalationRecovered(marker: string, monitorId: string, origin: string, epoch: number): boolean {
-		let eventId: unknown;
+		let boundary: { firedAt?: unknown; eventRowId?: unknown };
 		try {
-			eventId = JSON.parse(marker)?.eventId;
+			boundary = JSON.parse(marker);
 		} catch {
 			// A malformed marker remains conservative: do not duplicate an alert.
 			return false;
 		}
-		return typeof eventId === "string" && this.successAfterEventInEpoch(monitorId, origin, eventId, epoch);
+		if (typeof boundary?.firedAt !== "string" || typeof boundary.eventRowId !== "number") return false;
+		return Boolean(
+			this.#db
+				.prepare(
+					`SELECT 1 FROM monitor_events WHERE monitor_id = ? AND session_origin_key = ?
+					 AND stage IN ('delivered', 'authored_no_delivery') AND ${REPLAYABLE_MONITOR}
+					 AND escalation_epoch = ? AND (fired_at, rowid) > (?, ?) LIMIT 1`,
+				)
+				.get(monitorId, origin, epoch, boundary.firedAt, boundary.eventRowId),
+		);
 	}
 
 	eventGet(eventId: string, includeQuarantined = false): MonitorEventDbRow | undefined {

@@ -2583,7 +2583,7 @@ export class MonitorPropagator {
 		monitorId: string,
 		sessionOriginKey: string,
 		epoch: number,
-	): { count: number; latestFailureEventId?: string } {
+	): { count: number; latestFailureEventId?: string; sawSuccess?: boolean } {
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) return { count: 0 };
 
@@ -2614,7 +2614,8 @@ export class MonitorPropagator {
 				}
 				// Only a terminal success closes a streak. Retryable `failed` and every
 				// other nonterminal stage remain undecided until a later transition.
-				if (row.stage === "delivered" || row.stage === "authored_no_delivery") return { count, latestFailureEventId };
+				if (row.stage === "delivered" || row.stage === "authored_no_delivery")
+					return { count, latestFailureEventId, sawSuccess: true };
 			}
 			if (page.length < pageSize) return { count, latestFailureEventId };
 		}
@@ -2719,7 +2720,11 @@ export class MonitorPropagator {
 				);
 				// Mark escalation as sent durably only after outbox enqueue succeeds
 				if (enqueued) {
-					this.#database.core.metaSet(escalationKey, JSON.stringify({ escalatedAt: this.#now(), monitorId, eventId }));
+					const boundary = this.#database.monitors.escalationBoundary(eventId);
+					this.#database.core.metaSet(
+						escalationKey,
+						JSON.stringify({ escalatedAt: this.#now(), monitorId, eventId, ...boundary }),
+					);
 				}
 				return enqueued;
 			});
@@ -2763,10 +2768,10 @@ export class MonitorPropagator {
 		const state = this.#safetyState(sessionOriginKey);
 		const currentBinding = this.#database.bindings.getSessionRecord(sessionOriginKey);
 		const epoch = capturedEpoch ?? currentBinding?.epoch ?? 0;
-		const { count: consecutiveCount } = this.#countConsecutiveFailures(monitorId, sessionOriginKey, epoch);
+		const { count, sawSuccess } = this.#countConsecutiveFailures(monitorId, sessionOriginKey, epoch);
 
-		if (consecutiveCount === 0) {
-			// Clear durable escalation flag when streak is cleared
+		// An empty history after retention is not evidence of recovery.
+		if (count === 0 && sawSuccess) {
 			const escalationKey = this.#database.monitors.escalationKey(sessionOriginKey, monitorId, epoch);
 			this.#database.core.metaDelete(escalationKey);
 			state.escalatedForCurrentStreak = false;

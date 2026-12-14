@@ -213,13 +213,24 @@ test("fresh pipeline reconciles stale reaping escalations after an outbox outage
 	}
 });
 
-for (const callbackFailure of [false, true]) {
-	test(`delayed delivery acknowledgment escalates the already-thresholded newer streak${callbackFailure ? " after callback outbox failure and reconcile" : " immediately"}`, async () => {
+for (const scenario of [
+	"immediately",
+	"after callback outbox failure and reconcile",
+	"after history pruning",
+] as const) {
+	test(`delayed delivery acknowledgment escalates the already-thresholded newer streak ${scenario}`, async () => {
+		const callbackFailure = scenario === "after callback outbox failure and reconcile";
 		const f = await reviewFixture();
 		const enqueue = spyOn(f.database.outbox, "enqueue");
 		try {
 			for (let i = 0; i < 3; i++) await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
 			expect(f.alerts()).toHaveLength(1);
+			if (scenario === "after history pruning") {
+				const swept = f.database.transaction((tx) =>
+					f.database.monitors.sweep(tx, { historyCutoff: "9999-01-01T00:00:00.000Z", batch: 10 }),
+				);
+				expect(swept.events).toBe(3);
+			}
 			f.control.response = "success";
 			const recovered = await f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
 			const turnId = f.database.monitors.eventGet(recovered)?.batch_id;
