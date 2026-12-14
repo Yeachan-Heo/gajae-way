@@ -836,8 +836,13 @@ test("RT-CAP-01 the caps hold across separate turns and every rejection is logge
 	await withCapturedLog(async (lines) => {
 		const { client, database } = await gateway(["[REACT:👍@same]", "[REACT:👍@same]", "[REACT:🔥@same]"]);
 		for (let index = 0; index < 3; index++) {
-			await humanMessage(client, `c${index}`, `m${index}`);
-			await Bun.sleep(150);
+			const messageId = `m${index}`;
+			await humanMessage(client, `c${index}`, messageId);
+			// An overlapping message becomes a steer with its own acknowledgement reaction.
+			const row = () => database.inbox.messageRow(messageId, ORIGIN_KEY);
+			const deadline = performance.now() + 2_000;
+			while (row()?.turn_state !== "done" && performance.now() < deadline) await Bun.sleep(5);
+			expect(row()).toMatchObject({ turn_role: "trigger", turn_state: "done" });
 		}
 		await settle();
 		// Exactly one reaction ever lands on `same`, across three separate turns.
