@@ -127,7 +127,7 @@ export class SweepLimiter {
 		// A read a finished unit left behind (a fire-and-forget promise) is an ordinary sweep read.
 		if (turn && !turn.finished)
 			return await turn.serialRead(async () => {
-				if (turn.readSlotHeld && !this.#reads.waiting) return await work();
+				if (turn.readSlotHeld && !this.#reads.waiting) return await this.#heldRead(turn, work);
 				if (turn.readSlotHeld && !turn.yieldedReadSlot) {
 					turn.yieldedReadSlot = true;
 					turn.dropReadSlot();
@@ -146,13 +146,26 @@ export class SweepLimiter {
 					}
 				}
 				turn.holdReadSlot(() => this.#reads.release());
-				return await work();
+				return await this.#heldRead(turn, work);
 			});
 		await this.#reads.acquire("ordinary");
 		try {
 			return await work();
 		} finally {
 			this.#reads.release();
+		}
+	}
+
+	async #heldRead<T>(turn: SweepTurn, work: () => Promise<T>): Promise<T> {
+		try {
+			return await work();
+		} finally {
+			// A waiter may have arrived during the child. Don't make it wait
+			// through non-CLI work until the unit asks for its next read.
+			if (!turn.yieldedReadSlot && this.#reads.waiting) {
+				turn.yieldedReadSlot = true;
+				turn.dropReadSlot();
+			}
 		}
 	}
 

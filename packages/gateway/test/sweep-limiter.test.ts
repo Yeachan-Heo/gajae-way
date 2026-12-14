@@ -206,6 +206,30 @@ test("a control operation inside a sweep never waits for the sweep read slot", a
 	expect((await reading).live).toBe(true);
 });
 
+test("a monitor queued during a persona read can proceed before the unit requests another read", async () => {
+	const limiter = new SweepLimiter();
+	const turn = await new SweepTurns().take();
+	const started = deferred();
+	const finish = deferred();
+	const order: string[] = [];
+	const page = limiter.runTurn(turn, () =>
+		limiter.read(async () => {
+			started.resolve();
+			await finish.promise;
+			order.push("page");
+		}),
+	);
+	await started.promise;
+	const monitor = limiter.run(() => limiter.read(async () => void order.push("monitor")));
+	finish.resolve();
+	await page;
+	expect(turn.held).toBe(true);
+	order.push("between-reads");
+	turn.release();
+	await monitor;
+	expect(order).toEqual(["page", "monitor", "between-reads"]);
+});
+
 test("a persona unit yields once then competes with bounded priority under sustained contention", async () => {
 	const limiter = new SweepLimiter();
 	const turns = new SweepTurns();
