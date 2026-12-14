@@ -7,6 +7,7 @@ import { FUNCTIONAL_READINESS_WINDOW_MS, FunctionalReadiness } from "../src/func
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError, GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
+import { sanitizeDiagnostic } from "../src/orchestrator/rebind";
 import type { SessionBindInput, SessionPort } from "../src/orchestrator/session-port";
 import { Store } from "../src/store";
 
@@ -124,9 +125,9 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 			bind: async (_input: SessionBindInput) => {
 				bindAttempts++;
 				// Local CLI pool queue timeout (preserved through sanitizer)
-				const error = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000);
+				const error = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000, "sdk request");
 				// The production sanitizer may reconstruct the error as a plain Error.
-				throw bindAttempts === 2 ? new Error(error.message) : error;
+				throw bindAttempts === 2 ? new Error(sanitizeDiagnostic(error.message)) : error;
 			},
 			runExclusive: async (_, fn) => fn(),
 		};
@@ -167,6 +168,8 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 			const failure = database.monitors.failure(eventId);
 			expect(failure?.code).toBe("session_bind_failed");
 			expect(failure?.detail).toContain('"queueWaitMs":35000');
+			expect(failure?.detail).toContain('"cliSubcommand":"sdk request"');
+			expect(failure?.detail).toContain('"operation":"session.create"');
 		}
 
 		// Verify degraded readiness signal was recorded after 3rd failure

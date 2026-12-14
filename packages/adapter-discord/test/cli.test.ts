@@ -9,19 +9,21 @@ import { encodeFrame, PROFILE_VERSION } from "@gajae-gateway/protocol";
 
 import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
-async function startGateway(path: string): Promise<Server> {
+async function startGateway(path: string, allowNegotiation: Promise<void>): Promise<Server> {
 	const server = createServer((socket) => {
 		let negotiated = false;
 		socket.on("data", () => {
 			if (negotiated) return;
 			negotiated = true;
-			socket.write(
-				encodeFrame({
-					v: PROFILE_VERSION,
-					type: "negotiated",
-					payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
-				}),
-			);
+			void allowNegotiation.then(() => {
+				socket.write(
+					encodeFrame({
+						v: PROFILE_VERSION,
+						type: "negotiated",
+						payload: { profileVersion: PROFILE_VERSION, capabilities: ["chat.images"] },
+					}),
+				);
+			});
 		});
 	});
 	await new Promise<void>((resolve, reject) => {
@@ -106,7 +108,11 @@ describe("startup failures terminate even with live recovery timers", () => {
 		let gateway: Server | undefined;
 		let killChild: (() => void) | undefined;
 		try {
-			gateway = await startGateway(gatewaySocket);
+			let allowNegotiation!: () => void;
+			const negotiationAllowed = new Promise<void>((resolve) => {
+				allowNegotiation = resolve;
+			});
+			gateway = await startGateway(gatewaySocket, negotiationAllowed);
 			await Bun.write(join(home, "token"), "fixture-not-a-real-token");
 			await Bun.write(
 				join(home, "adapter-discord.json"),
@@ -138,16 +144,25 @@ Client.prototype.login = async function () {
 				if (timedOut) child.kill();
 			} else {
 				// Successful startup must stay resident, then release its lock on SIGTERM.
-				let loginObserved = false;
-				for (let attempt = 0; attempt < 100; attempt++) {
-					const log = Bun.file(join(home, "adapter-discord.log"));
-					if ((await log.exists()) && (await log.text()).includes("fixture login succeeded")) {
-						loginObserved = true;
-						break;
+				const logPath = join(home, "adapter-discord.log");
+				async function waitForLog(message: string): Promise<boolean> {
+					for (let attempt = 0; attempt < 100; attempt++) {
+						const log = Bun.file(logPath);
+						if ((await log.exists()) && (await log.text()).includes(message)) return true;
+						await Bun.sleep(20);
 					}
-					await Bun.sleep(20);
+					return false;
 				}
+				const loginObserved = await waitForLog("fixture login succeeded");
 				expect(loginObserved).toBe(true);
+				// Login returns before connectInitial negotiates with the gateway. Hold
+				// that reply to exercise the ordering even on a fast CI host; killing
+				// at the login marker races the server's write and can raise EPIPE.
+				const startupMessage = "Discord adapter connected to gateway.";
+				expect((await Bun.file(logPath).text()).includes(startupMessage)).toBe(false);
+				expect(child.exitCode).toBeNull();
+				allowNegotiation();
+				expect(await waitForLog(startupMessage)).toBe(true);
 				expect(child.exitCode).toBeNull();
 				child.kill("SIGTERM");
 			}

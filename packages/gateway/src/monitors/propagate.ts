@@ -284,7 +284,7 @@ export interface MonitorSessionSafetyState {
 	stalledSessionId: string | undefined;
 	/** Consecutive exact `sdk_prompt_terminal_failed` prior-run-busy failures in this epoch. */
 	priorRunBusyFailures: number;
-	/** Consecutive first-attempt bind failures in this epoch; tracks #748 degradation. */
+	/** Consecutive first-attempt bind failures for this origin, across session rolls. */
 	firstAttemptBindFailures: number;
 	/** Result of the last native-compaction attempt, or undefined if never attempted. */
 	nativeCompaction: NativeCompactionStatus | undefined;
@@ -1334,13 +1334,9 @@ export class MonitorPropagator {
 		// One generic port owns all same-origin authoring serialization; monitor
 		// leases remain active while a prior call is awaiting a terminal receipt.
 		await this.#sessionPort.runExclusive(sessionOriginKey, async () => {
-			// A replayed batch: reconcile bumps dispatch_attempts before re-dispatching
-			// a stranded or failed event, so a non-zero count means these events are
-			// not this session's own fresh work. Their context failure says nothing
-			// about the CURRENT session and must not feed its streak — the payload is
-			// old, and the failure may well have been produced against a session that
-			// no longer exists.
-			const replayedBatch = claimed.some((row) => row.dispatch_attempts > 0);
+			// The pre-claim stage records prior dispatch. Reconcile spends retry
+			// budget even for admitted rows that have never reached a session.
+			const replayedBatch = claimed.some((row) => row.stage !== "admitted");
 			let protocolResponseByteLength: number | undefined;
 			let protocolResponseEntryCount: number | null = null;
 			let protocolValidationActive = false;
@@ -2036,11 +2032,7 @@ export class MonitorPropagator {
 					}
 				});
 				// Track consecutive first-attempt bind failures per monitor origin (#748)
-				if (
-					transitionedFailure &&
-					code === "session_bind_failed" &&
-					claimed.some((row) => row.dispatch_attempts === 0)
-				) {
+				if (transitionedFailure && code === "session_bind_failed" && claimed.some((row) => row.stage === "admitted")) {
 					const state = this.#safetyState(sessionOriginKey);
 					state.firstAttemptBindFailures += 1;
 					if (state.firstAttemptBindFailures >= FUNCTIONAL_READINESS_FAILURE_THRESHOLD) {
@@ -2835,9 +2827,8 @@ export class MonitorPropagator {
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
 		state.priorRunBusyFailures = 0;
-		state.firstAttemptBindFailures = 0;
+		// Rotation alone is not evidence that the next bind will succeed.
 		state.turns = 0;
-		if (this.#degradedBindOrigins.has(sessionOriginKey)) this.refreshBindReadiness(sessionOriginKey);
 		state.lastContextTokens = undefined;
 		console.info(
 			`monitor session rolled for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} native_compaction=${state.nativeCompaction ?? "not_attempted"} digest=${digest.length}B.`,
