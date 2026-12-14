@@ -977,6 +977,14 @@ export class BrokerSessionPort implements SessionPort {
 		};
 	}
 
+	#operationCutoff() {
+		const now = this.#now();
+		return {
+			completedBefore: new Date(now - BROKER_OPERATION_RETENTION_MS).toISOString(),
+			pendingBefore: new Date(now - BROKER_INTENT_RETENTION_MS).toISOString(),
+		};
+	}
+
 	/** Records the intent of a broker mutation (its own committed transaction) or returns the row an earlier attempt left. */
 	#beginOperation(
 		operation: BrokerOperationKind,
@@ -984,13 +992,8 @@ export class BrokerSessionPort implements SessionPort {
 		operationRef: string,
 		request: () => string,
 	): BrokerOperationRecord {
-		const now = this.#now();
-		const cutoff = {
-			completedBefore: new Date(now - BROKER_OPERATION_RETENTION_MS).toISOString(),
-			pendingBefore: new Date(now - BROKER_INTENT_RETENTION_MS).toISOString(),
-		};
 		return this.#database.transaction((tx) => {
-			this.#database.bindings.pruneBrokerOperations(tx, cutoff);
+			this.#database.bindings.pruneBrokerOperations(tx, this.#operationCutoff());
 			return this.#database.bindings.beginBrokerOperation(tx, this.#authority, {
 				operation,
 				scope,
@@ -2049,25 +2052,28 @@ export class BrokerSessionPort implements SessionPort {
 		// ledger the broker answers every `session.create` with `unavailable`. A
 		// journaled intent replays the request it recorded, so it is not looked up again.
 		const operation = ifIdle ? "session.close_if_idle" : "session.close";
-		const open = async (replay: boolean): Promise<BrokerOperationRecord | undefined> => {
-			const target = replay ? undefined : await this.#closeTarget(sessionId);
-			if (target?.gone) return undefined;
-			return this.#beginOperation(
+		const { bindings } = this.#database;
+		let intent = bindings.brokerOperation(this.#authority, operation, sessionId);
+		if (intent) {
+			// Pruning may remove the replay candidate. Never commit a placeholder
+			// replacement: a restart would replay it without an authority lookup.
+			intent = this.#database.transaction((tx) => {
+				bindings.assertAuthority(this.#authority);
+				bindings.pruneBrokerOperations(tx, this.#operationCutoff());
+				return bindings.brokerOperation(this.#authority, operation, sessionId);
+			});
+		}
+		if (!intent) {
+			const target = await this.#closeTarget(sessionId);
+			if (target.gone) return;
+			intent = this.#beginOperation(
 				operation,
 				sessionId,
 				`${ifIdle ? "gw-close-idle" : "gw-close"}-${randomUUID()}`,
-				() => JSON.stringify({ sessionId, ...target?.authority, ...(ifIdle ? { ifIdle: true } : {}) }),
+				() => JSON.stringify({ sessionId, ...target.authority, ...(ifIdle ? { ifIdle: true } : {}) }),
 			);
-		};
-		const journaled = this.#database.bindings.brokerOperation(this.#authority, operation, sessionId);
-		let intent = await open(journaled !== undefined);
-		if (journaled && intent && !intent.resumed) {
-			// The journaled row expired and was pruned as this one began: this is a new close after all.
-			this.#releaseOperation(intent);
-			intent = await open(false);
 		}
-		// No intent: the broker already records this host as ended, so there is nothing to close.
-		if (!intent || intent.state === "complete") return;
+		if (intent.state === "complete") return;
 		// Lifecycle op: the per-session `control` route prohibits it for the
 		// daemon CLI (adapter_operation_prohibited on gjc 0.16.x); only the
 		// `global` route carries it, like session.create and session.delete.

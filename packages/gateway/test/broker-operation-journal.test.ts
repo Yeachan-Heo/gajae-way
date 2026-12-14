@@ -1959,6 +1959,75 @@ test("a journaled close replays the request it recorded without looking authorit
 	expect(closeInputs()).toEqual([{ sessionId: "sdk-1" }]);
 });
 
+test("an aged bare close interrupted after replacement commits replays the bound request and key from a fresh port", async () => {
+	const { path, authority, repo } = await setup();
+	const store = database!;
+	const sessionId = "sdk-1";
+	const oldKey = "gw-close-aged-bare";
+	await createOwnedSessionFixture(store, authority, { sessionId, repo, originKey: "lane/c", epoch: 0 });
+	store.transaction((tx) =>
+		store.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.close",
+			scope: sessionId,
+			operationRef: oldKey,
+			requestJson: JSON.stringify({ sessionId }),
+		}),
+	);
+	const sql = new Database(path);
+	try {
+		sql.run("UPDATE broker_operations SET created_at = ? WHERE operation_ref = ?", [
+			new Date(Date.now() - 25 * 60 * 60_000).toISOString(),
+			oldKey,
+		]);
+	} finally {
+		sql.close();
+	}
+	const first = closeRecordingPort(authority, repo, () => [{ sessionId, ...fakeCloseAuthority(sessionId) }]);
+	const transaction = store.transaction;
+	const runTransaction = transaction.bind(store);
+	let interrupted = false;
+	store.transaction = (fn) => {
+		const result = runTransaction(fn);
+		const committed = store.bindings.brokerOperation(authority, "session.close", sessionId);
+		if (committed && committed.operationRef !== oldKey) {
+			interrupted = true;
+			throw new Error("interrupted after replacement commit");
+		}
+		return result;
+	};
+	try {
+		await expect(first.port.close({ sessionId, repo })).rejects.toThrow("interrupted after replacement commit");
+	} finally {
+		store.transaction = transaction;
+	}
+	expect(interrupted).toBe(true);
+	expect(first.closeInputs()).toEqual([]);
+	const replacement = required(
+		store.bindings.brokerOperation(authority, "session.close", sessionId),
+		"replacement close",
+	);
+	expect(replacement.operationRef).not.toBe(oldKey);
+	expect(replacement).toMatchObject({ state: "pending", requestJson: boundClose(sessionId) });
+
+	store.close();
+	database = await Store.open(path);
+	const fresh = closeRecordingPort(authority, repo, () => {
+		throw new Error("replacement replay must not look up authority again");
+	});
+	await fresh.port.close({ sessionId, repo });
+	expect(fresh.calls).toHaveLength(1);
+	const replay = fresh.calls[0]!;
+	expect(replay).toContain("session.close");
+	expect(replay[replay.indexOf("--idempotency-key") + 1]).toBe(replacement.operationRef);
+	expect(replay[replay.indexOf("--json-input") + 1]).toBe(replacement.requestJson);
+	expect(fresh.closeInputs()).toEqual([JSON.parse(boundClose(sessionId))]);
+	expect(database.bindings.brokerOperation(authority, "session.close", sessionId)).toMatchObject({
+		state: "complete",
+		operationRef: replacement.operationRef,
+		requestJson: replacement.requestJson,
+	});
+});
+
 test("a failed authority lookup fails the close before any intent is journaled", async () => {
 	const { authority, repo } = await setup();
 	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
