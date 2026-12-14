@@ -253,19 +253,28 @@ test("a missing monitor terminalizes a saved answer before delivery admission", 
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-missing-"));
 	const database = await Store.open(join(directory, "gateway.db"));
 	const registry = new MonitorRegistry(database);
+	const delivered: ChatMessagePayload[] = [];
+	const stages: string[] = [];
+	let prompts = 0;
 	const pipeline = new MonitorPropagator({
 		database,
 		registry,
 		sessionPort: sessionPortFromScript({
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async () => {
+				prompts++;
 				throw new Error("stored answers must not be re-authored");
 			},
 		}),
 		memory: { enqueueExistingId: () => {} } as never,
 		delivery: new DeliveryService(database),
 		ownerTarget: { origin: target },
-		emit: () => {},
+		emit: (event) => {
+			stages.push(event.stage);
+		},
+		deliver: (payload) => {
+			delivered.push(payload);
+		},
 	});
 	try {
 		const eventId = crypto.randomUUID();
@@ -288,10 +297,98 @@ test("a missing monitor terminalizes a saved answer before delivery admission", 
 			expect(database.monitors.authoredOutput(eventId)).toBe(answer);
 			expect(database.memory.coversEvent(eventId)).toBe(true);
 			expect(database.outbox.rows()).toHaveLength(0);
+			expect(database.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+			expect(prompts).toBe(0);
+			expect(delivered).toEqual([]);
+			expect(stages).toEqual(["failed_no_retry"]);
 		}
 	} finally {
 		pipeline.dispose();
 		await pipeline.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a fresh authoring failure in a mixed batch preserves recovered pending delivery", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-mixed-recovery-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "mixed-recovery-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.changed"],
+			burstPolicy: "coalesce",
+			channelTarget: { origin: target },
+			reportTo: target,
+		});
+		const answer = "Rollback finished: replica restored from snapshot 7.";
+		const prompts: Array<Array<{ eventId: string }>> = [];
+		const delivered: ChatMessagePayload[] = [];
+		const notifications: string[] = [];
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					prompts.push(eventsFromPrompt(text));
+					return "not valid JSON";
+				},
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => {
+				delivered.push(payload);
+			},
+			notifyInbound: async (key) => {
+				notifications.push(key);
+			},
+		});
+		const recoveredId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 1 });
+		const freshId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 2 });
+		// Persist the earlier answer while both events wait in the same burst window.
+		database.transaction((tx) => {
+			database.monitors.authoredOutputCreate(tx, recoveredId, answer);
+			database.monitors.eventUpdate(tx, recoveredId, "failed");
+		});
+		for (let attempt = 0; attempt < 400; attempt++) {
+			if (
+				database.monitors.eventGet(freshId)?.stage === "failed" &&
+				database.monitors.eventLiveLeaseOwner(freshId) === undefined
+			)
+				break;
+			await Bun.sleep(5);
+		}
+		expect(prompts.map((events) => events.map((event) => event.eventId))).toEqual([[freshId]]);
+		expect(database.monitors.eventGet(freshId)?.stage).toBe("failed");
+		expect(database.monitors.eventLiveLeaseOwner(freshId)).toBeUndefined();
+		expect(delivered).toHaveLength(1);
+		expect(delivered[0]?.text).toBe(answer);
+		const outbox = database.outbox.rows();
+		expect(outbox).toHaveLength(1);
+		const report = database.inbox.pendingOldest(originKey(target));
+		expect(report?.message_id).toBe(`monitor-report:${recoveredId}`);
+		expect(report?.body.endsWith(answer)).toBe(true);
+		for (let sweep = 0; sweep < 3; sweep++) {
+			expect(database.monitors.eventGet(recoveredId)?.stage).toBe("authored");
+			expect(database.monitors.eventGet(recoveredId)?.batch_id).toBe(outbox[0]?.turn_id);
+			expect(database.monitors.eventLiveLeaseOwner(recoveredId)).toBeUndefined();
+			expect(database.monitors.failure(recoveredId)).toBeUndefined();
+			expect(database.monitors.authoredOutput(recoveredId)).toBe(answer);
+			expect(database.outbox.rows()).toEqual(outbox);
+			expect(delivered).toHaveLength(1);
+			expect(database.inbox.pendingOldest(originKey(target))).toEqual(report);
+			expect(database.inbox.pendingByOrigin().find((row) => row.origin_key === originKey(target))?.n).toBe(1);
+			expect(notifications).toEqual([originKey(target)]);
+			if (sweep < 2) await pipeline.reconcile();
+		}
+	} finally {
+		pipeline?.dispose();
+		await pipeline?.drain();
 		database.close();
 		await rm(directory, { recursive: true, force: true });
 	}

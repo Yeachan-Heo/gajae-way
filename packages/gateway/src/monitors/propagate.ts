@@ -1327,8 +1327,11 @@ export class MonitorPropagator {
 			const output = this.#database.monitors.authoredOutput(row.event_id);
 			if (output !== undefined) staleAuthoredRows.push({ row, output });
 		}
-		for (const stale of staleAuthoredRows)
+		for (const stale of staleAuthoredRows) {
 			this.#author(stale.row.event_id, stale.output, isSilentNote(stale.output), stale.row);
+			// A failure of the fresh batch must not replace the recovered delivery's batch id.
+			this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, stale.row.event_id, leaseId));
+		}
 		const recovered = new Set(staleAuthoredRows.map((stale) => stale.row.event_id));
 		// Fence the initial stage claim: only rows we still own transition.
 		const claimed: typeof leased = [];
