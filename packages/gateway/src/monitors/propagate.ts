@@ -82,7 +82,7 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 	"memory.audit":
 		"For memory.audit events: run the memory validator (gajaeway memory audit) and put a one-line pass report or the failure diagnostics plus your repair attempt into the note.",
 	"memory.debloat":
-		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
+		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
 };
 
 /** First line of every monitor authoring prompt: execute before reporting. */
@@ -929,10 +929,13 @@ export class MonitorPropagator {
 		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
 			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
-		// A terminal transition that did not complete the turn (refusal, max_tokens,
-		// cancellation, missing/unknown receipt) has no result to recover: keep the
-		// pointer and leave the event held for operator judgement.
-		if (state === "terminal_ok" && projected !== "completed") return { kind: "hold", reason: "unresolved" };
+		if (state === "terminal_ok" && projected !== "completed") {
+			// An incomplete turn may have performed side effects before the size roll.
+			// Dropping its identity would allow a fresh prompt on the replacement session.
+			if (turn.sizeRolled || requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
+			// Retire a definitively incomplete turn in the event settlement transaction.
+			return { kind: "terminal", raw };
+		}
 		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
 			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
@@ -1058,7 +1061,11 @@ export class MonitorPropagator {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
-			if (state !== "terminal_ok" || !completedAuthoringTurn(report.status)) continue;
+			if (state !== "terminal_ok" || isUnaccountedTerminal(report.status)) continue;
+			if (!completedAuthoringTurn(report.status)) {
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				continue;
+			}
 			const output = await this.#readAuthoringResult(turn, members, report);
 			if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));

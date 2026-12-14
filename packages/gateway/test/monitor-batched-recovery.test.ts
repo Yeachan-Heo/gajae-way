@@ -6,6 +6,7 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { Store } from "../src/store";
 import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS } from "../src/store/groups/monitors";
 import type { SessionPortResponder } from "./session-port.fake";
@@ -31,29 +32,33 @@ async function harness(respond: SessionPortResponder) {
 		burstPolicy: "dedupe",
 		enabled: true,
 	});
-	const propagator = new MonitorPropagator({
+	return { propagator: createPropagator(database, respond), monitor, database };
+}
+
+function createPropagator(
+	database: Store,
+	respond: SessionPortResponder,
+	memory = new MemoryClosureQueue(database, home),
+) {
+	return new MonitorPropagator({
 		database,
-		registry,
+		registry: new MonitorRegistry(database),
 		sessionPort: sessionPortFromScript({ bind: async () => ({ sessionId: "s1" }), respond }),
-		memory: new MemoryClosureQueue(database, home),
+		memory,
 		delivery: new DeliveryService(database),
 		emit: () => {},
 	});
-	return { propagator, monitor, database };
 }
 
 const stage = (db: Store, id: string) => db.monitors.eventRows().find((row) => row.event_id === id)?.stage;
 
 test("an event stranded at batched by a dead process is recovered by reconcile", async () => {
-	const {
-		propagator,
-		monitor,
-		database: db,
-	} = await harness(async () => JSON.stringify([{ eventId: "PLACEHOLDER", note: "done" }]));
+	const eventId = crypto.randomUUID();
+	const respond = async () => JSON.stringify([{ eventId, note: "done" }]);
+	const { monitor, database: db } = await harness(respond);
 
 	// Simulate the crash: the row is left at `batched` with no authored output, exactly the
 	// state a gateway restart mid-dispatch leaves behind.
-	const eventId = crypto.randomUUID();
 	db.transaction((tx) => {
 		db.monitors.eventCreate(tx, {
 			eventId,
@@ -63,14 +68,25 @@ test("an event stranded at batched by a dead process is recovered by reconcile",
 			firedAt: new Date().toISOString(),
 		});
 		db.monitors.eventUpdate(tx, eventId, "batched", crypto.randomUUID());
+		const origin = { platform: "discord", kind: "dm", conversationId: "c1", peerId: "p1" };
+		db.bindings.rotateEpoch(tx, "discord/dm/c1/peer=p1", JSON.stringify(origin));
+		db.memory.createIntent(tx, { id: "mi1", kind: "daily_capture", payloadJson: "{}" });
+		db.memory.quarantine(tx, "mi1", "test quarantine");
 	});
 	expect(stage(db, eventId)).toBe("batched");
 	expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
 
-	await propagator.reconcile();
-
-	// Recovery re-dispatched it: it is no longer parked at batched.
-	expect(stage(db, eventId)).not.toBe("batched");
+	db.close();
+	database = await Store.open(join(home, "gateway.db"));
+	const projector = new RuntimeCycleProjector(database, { queueDepth: 0 });
+	const persistent = ["stale_session_identity", "memory_closure_blocked"] as const;
+	expect(projector.project().gates).toEqual([...persistent, "monitor_settlement_stuck"]);
+	const memory = new MemoryClosureQueue(database, home);
+	await Promise.all([memory.initialize(), createPropagator(database, respond, memory).reconcile()]);
+	await memory.drain();
+	// A transition to failed or dispatched would still leave the restart gated.
+	expect(stage(database, eventId)).toBe("authored_no_delivery");
+	expect(projector.project().gates).toEqual(persistent);
 });
 
 test("reconcile does not touch an event this process is still dispatching", async () => {
