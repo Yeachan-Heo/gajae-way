@@ -131,6 +131,7 @@ test.each([
 	"present",
 	"missing",
 	"absent",
+	"truncated",
 ])("a late [SILENT] never replaces the monitor response (relay receipt: %s)", async (receiptState) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-late-silent-request-"));
 	let pipeline: MonitorPropagator | undefined;
@@ -169,7 +170,10 @@ test.each([
 							kind: "prompt",
 							clientRef,
 							status: "terminal_ok",
-							receiptState,
+							receiptState: receiptState === "truncated" ? "present" : receiptState,
+							...(receiptState === "truncated"
+								? { content: { version: 1, type: "text", text: "{", byteLength: 1, truncated: true } }
+								: {}),
 							startedAt: started.get(clientRef),
 							terminalAt: Date.now(),
 							outcome: { reason: "end_turn", provenance: "agent" },

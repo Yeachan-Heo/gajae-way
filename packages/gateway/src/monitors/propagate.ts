@@ -2111,40 +2111,15 @@ export class MonitorPropagator {
 		turn: AuthoringTurnPointer,
 		rows: readonly MonitorEventDbRow[],
 	): Promise<string> {
-		const startedAt = requestResult.status.status.startedAt;
-		const notBeforeMs =
-			typeof startedAt === "number" && Number.isFinite(startedAt)
-				? startedAt
-				: Math.min(...rows.map((row) => Date.parse(row.fired_at)));
-		try {
-			// The in-request read rode the request's own relay while it was up
-			// (`SessionRequestInput.fetchWorkerOutput`); a proven read is the
-			// invocation-owned answer. Unproven or missing, the read is retried
-			// over the CLI recovery transport after the request closed the relay.
-			if (requestResult.workerOutput?.status === "proven") return requestResult.workerOutput.text;
-			const output = await this.#sessionPort.fetchWorkerOutput({
-				sessionId: turn.sessionId,
-				repo: this.#repo,
-				opRef: turn.opRef,
-				notBeforeMs,
-				terminalIdentity: requestResult.status.status,
-			});
-			if (output.status === "proven") return output.text;
-			// Unavailable/absent is never a verdict about the answer: the session's
-			// last message can be a later turn's text (a late `[SILENT]`, a prior
-			// event's response), so falling back to `requestResult.assistant`
-			// reopens #809. The authoring pointer is kept and the read is retried.
-			console.error(
-				`monitor response unavailable for turn ${turn.opRef} session=${turn.sessionId} (${output.code}); the authoring op's own result is recovered on retry`,
-			);
-			throw new AuthoringResultUnavailableError(output.code);
-		} catch (error) {
-			if (error instanceof AuthoringResultUnavailableError) throw error;
-			console.error(
-				`monitor response read failed for turn ${turn.opRef} session=${turn.sessionId}: ${failureDetail(error)}; the authoring op's own result is recovered on retry`,
-			);
-			throw new AuthoringResultUnavailableError("transport_error");
-		}
+		// Only a proven relay result can bypass the same opRef-scoped read used
+		// for saved turns. Never substitute the session's last assistant (#809).
+		if (requestResult.workerOutput?.status === "proven") return requestResult.workerOutput.text;
+		const output = await this.#readAuthoringResult(turn, rows, requestResult.status);
+		if (output.status === "proven") return output.text;
+		console.error(
+			`monitor response unavailable for turn ${turn.opRef} session=${turn.sessionId} (${output.code}); the authoring op's own result is recovered on retry`,
+		);
+		throw new AuthoringResultUnavailableError(output.code);
 	}
 
 	/**
