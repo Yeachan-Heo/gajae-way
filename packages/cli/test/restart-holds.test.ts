@@ -142,6 +142,59 @@ describe("restart drain blocking-origin detail (#859)", () => {
 });
 
 describe("read-only hold commands (#859)", () => {
+	test("ops holds forwards paging and prints continuation even for an empty page", async () => {
+		const requests: unknown[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { holds: [], nextOffset: 73 } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const lines: string[] = [];
+		const log = spyOn(console, "log").mockImplementation((line) => lines.push(String(line)));
+		try {
+			await main(["ops", "holds", "--offset", "40", "--limit", "3"]);
+			expect(requests).toEqual([{ verb: "ops.holds", params: { offset: 40, limit: 3 } }]);
+			expect(lines).toEqual(["holds: none in this page", "continue: gajaeway ops holds --offset 73 --limit 3"]);
+			lines.length = 0;
+			await main(["ops", "holds", "--json", "--offset", "73"]);
+			expect(lines).toEqual([JSON.stringify({ holds: [], nextOffset: 73 })]);
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+		}
+	});
+
+	test("ops holds rejects malformed and duplicate paging flags before connecting", async () => {
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff");
+		const error = spyOn(console, "error").mockImplementation(() => {});
+		const previousExit = process.exitCode;
+		try {
+			for (const args of [
+				["--limit", "0"],
+				["--limit", "21"],
+				["--limit", "1.5"],
+				["--offset", "-1"],
+				["--offset", "9007199254740992"],
+				["--offset"],
+				["--limit", "--json"],
+				["--offset", "0", "--offset", "1"],
+				["--json", "--json"],
+				["--limit", "NaN"],
+			]) {
+				process.exitCode = 0;
+				await main(["ops", "holds", ...args]);
+				expect(process.exitCode).toBe(2);
+			}
+			expect(connect).not.toHaveBeenCalled();
+		} finally {
+			connect.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	});
+
 	test("ops holds lists durable escalated holds naming origins and opRefs", async () => {
 		const holds = [
 			{

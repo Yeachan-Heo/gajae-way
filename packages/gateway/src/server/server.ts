@@ -27,6 +27,8 @@ import {
 	negotiate,
 	OPS_CYCLE_DEFAULT_LIMIT,
 	OPS_CYCLE_MAX_LIMIT,
+	OPS_HOLDS_DEFAULT_LIMIT,
+	OPS_HOLDS_MAX_LIMIT,
 	OrderedFrameWriter,
 	type OriginPlatform,
 	type OriginRef,
@@ -2190,8 +2192,16 @@ async function handleRequest(
 			});
 			return;
 		case "ops.holds": {
-			const holds = await runtime.personaSessions.listHolds();
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { holds } });
+			const value = request.params === undefined ? {} : request.params;
+			if (typeof value !== "object" || value === null || Array.isArray(value))
+				throw new ProtocolError("invalid_params", "ops.holds parameters must be an object");
+			const { limit = OPS_HOLDS_DEFAULT_LIMIT, offset = 0 } = value as { limit?: unknown; offset?: unknown };
+			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > OPS_HOLDS_MAX_LIMIT)
+				throw new ProtocolError("invalid_params", `limit must be an integer from 1 to ${OPS_HOLDS_MAX_LIMIT}`);
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
+			const result = await runtime.personaSessions.listHoldPage(offset, limit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
 		case "session.list": {

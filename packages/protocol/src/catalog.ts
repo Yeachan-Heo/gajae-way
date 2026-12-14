@@ -1321,8 +1321,20 @@ export interface GatewayHoldReport {
 	readonly wouldBlockDrain: boolean;
 }
 
+export const OPS_HOLDS_DEFAULT_LIMIT = 20;
+export const OPS_HOLDS_MAX_LIMIT = 20;
+
+export interface OpsHoldsParams {
+	/** 1..OPS_HOLDS_MAX_LIMIT; defaults to OPS_HOLDS_DEFAULT_LIMIT. */
+	readonly limit?: number;
+	/** Scan offset to resume; defaults to 0. */
+	readonly offset?: number;
+}
+
 export interface OpsHoldsResult {
 	readonly holds: readonly GatewayHoldReport[];
+	/** Resume here when present, including after an empty budget-limited page. */
+	readonly nextOffset?: number;
 }
 
 export interface OpsCycleResult {
@@ -1513,7 +1525,7 @@ export interface VerbCatalogV01 {
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
-	"ops.holds": { params: undefined; result: OpsHoldsResult };
+	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
 
 	"ops.cycle": { params: OpsCycleParams | undefined; result: OpsCycleResult };
 }

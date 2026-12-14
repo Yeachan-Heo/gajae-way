@@ -252,6 +252,10 @@ function escalatedHoldKey(opRef: string): string {
 	return `escalated-hold:${opRef}`;
 }
 
+function holdRequiresExitKey(opRef: string): string {
+	return `retired-hold-requires-exit:${opRef}`;
+}
+
 /**
  * When a hold was first durably observed (epoch ms, decimal string). The
  * restart drain's bounded exemption and `ops holds` read it: a hold whose
@@ -272,7 +276,6 @@ function parseRetiredHoldFirstSeen(value: string | undefined): number | undefine
 	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
 }
 
-/** A restart-blocking hold an operator may inspect or abandon (`ops holds`); shape lives in the protocol catalog. */
 export type { GatewayHoldReport };
 
 /**
@@ -623,6 +626,7 @@ function completeInboundTurn(
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
+	if (changed === 1) store.core.metaDelete(holdRequiresExitKey(opRef));
 	// Clean up relay unavailability tracker when turn completes (#766)
 	if (changed === 1) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	if (changed === 1) store.core.metaDelete(retiredHoldDeadSinceKey(opRef));
@@ -1466,14 +1470,54 @@ export class PersonaSessionManager {
 		}
 	}
 
-	/** Every durable escalated hold this gateway knows, with drain-blocking detail (#859). */
-	async listHolds(): Promise<GatewayHoldReport[]> {
-		const reports: GatewayHoldReport[] = [];
-		for (const actor of this.#actors.values()) {
-			const holds = await actor.enqueue(async () => await actor.listHolds());
-			for (const hold of holds ?? []) reports.push(hold);
+	/** Durable rows precede actor recovery; absent or busy actors fail closed. */
+	async listHoldPage(offset: number, limit: number) {
+		const deadline = Date.now() + 2000;
+		const rows = this.database.inbox.openHoldPage(escalatedHoldKey(""), offset, limit + 1);
+		const holds: GatewayHoldReport[] = [];
+		let bytes = 0;
+		for (const row of rows.slice(0, limit)) {
+			const actor = this.#actors.get(row.origin_key);
+			const probeDeadline = Math.min(deadline, Date.now() + STATUS_RECHECK_MIN_MS);
+			const report = this.holdReport(row.origin_key, row.turn_op_ref, row.bound_session_id, true);
+			// Reserve ample space for the response envelope and separators.
+			bytes += Buffer.byteLength(JSON.stringify(report)) + 2;
+			if (bytes > 512 * 1024) {
+				if (!holds.length) throw new Error("hold exceeds response budget");
+				break;
+			}
+			const blocked =
+				actor && Date.now() < probeDeadline
+					? await beforeDeadline(
+							actor.enqueue(() => actor.holdBlocksDrain(row.turn_epoch, row.turn_op_ref, probeDeadline)),
+							probeDeadline,
+						)
+					: true;
+			holds.push({ ...report, wouldBlockDrain: blocked !== false });
 		}
-		return reports;
+		return { holds, ...(rows.length > holds.length ? { nextOffset: offset + holds.length } : {}) };
+	}
+
+	holdReport(originKey: string, opRef: string, sessionId: string | null, wouldBlockDrain: boolean): GatewayHoldReport {
+		const database = this.database;
+		const trigger = database.inbox.turnRow(opRef);
+		const now = this.now();
+		const heldSinceMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(opRef)));
+		const parked = parseParkedMark(database.core.metaGet(retiredHoldParkedKey(opRef))) !== undefined;
+		return {
+			wouldBlockDrain,
+			originKey,
+			opRef,
+			sessionId,
+			triggerState: (trigger?.state ?? "other") as GatewayHoldReport["triggerState"],
+			turnState: trigger?.turn_state ?? null,
+			...(heldSinceMs === undefined ? {} : { heldSinceMs: now - heldSinceMs }),
+			escalated: true,
+			parked,
+			...(deadMark === undefined ? {} : { deadSinceMs: now - deadMark.at }),
+			noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(opRef)) !== undefined,
+		};
 	}
 
 	/** Blocking holds recorded by the last timed-out drainForRestart (#859). */
@@ -2009,7 +2053,7 @@ class OriginActor {
 
 	#blocker(bound?: BoundTurn): GatewayHoldReport {
 		if (bound && this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined)
-			return this.#holdReport(bound, true);
+			return this.#manager.holdReport(this.originKey, bound.turn.opRef, bound.sessionId, true);
 		return {
 			originKey: this.originKey,
 			opRef: bound?.turn.opRef ?? "current",
@@ -2029,15 +2073,8 @@ class OriginActor {
 		const opRef = bound.turn.opRef;
 		const firstSeen = parseRetiredHoldFirstSeen(this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
 		if (firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs) {
-			const report = await beforeDeadline(this.#restartDrainStatus(bound), deadlineMs);
-			if (!report || this.#stopped || this.#manager.stopped || report.operationRef !== opRef) return true;
-			// An inconclusive retry cannot outrun evidence still pending from a
-			// cancelled drain. A matching terminal read can settle it independently.
-			if (report.status.status === "unknown" && bound.pendingRestartReads) return true;
-			return (
-				bound.activeUntilTerminal === true ||
-				(report.status.status !== "unknown" && !isTerminalStatus(report.status.status))
-			);
+			const blocked = await beforeDeadline(this.#restartDrainProbe(bound, true), deadlineMs);
+			return blocked !== false || this.#stopped || this.#manager.stopped;
 		}
 		const verdict = bound.restartDrainVerdict;
 		if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
@@ -2047,37 +2084,9 @@ class OriginActor {
 		return blocked;
 	}
 
-	#holdReport(bound: BoundTurn, wouldBlockDrain: boolean): GatewayHoldReport {
-		const database = this.#manager.database;
-		const opRef = bound.turn.opRef;
-		const trigger = database.inbox.turnRow(opRef);
-		const now = this.#manager.now();
-		const heldSinceMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
-		const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(opRef)));
-		const parked = parseParkedMark(database.core.metaGet(retiredHoldParkedKey(opRef))) !== undefined;
-		return {
-			wouldBlockDrain,
-			originKey: this.originKey,
-			opRef,
-			sessionId: bound.sessionId,
-			triggerState: (trigger?.state ?? "other") as GatewayHoldReport["triggerState"],
-			turnState: trigger?.turn_state ?? null,
-			...(heldSinceMs === undefined ? {} : { heldSinceMs: now - heldSinceMs }),
-			escalated: true,
-			parked,
-			...(deadMark === undefined ? {} : { deadSinceMs: now - deadMark.at }),
-			noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(opRef)) !== undefined,
-		};
-	}
-
-	async listHolds(): Promise<GatewayHoldReport[]> {
-		const reports: GatewayHoldReport[] = [];
-		for (const bound of [...this.#retired.values(), ...(this.#current ? [this.#current] : [])]) {
-			if (this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) === undefined) continue;
-			const blocked = await this.#blocksDrain(bound, Date.now() + STATUS_RECHECK_MIN_MS);
-			reports.push(this.#holdReport(bound, blocked));
-		}
-		return reports;
+	async holdBlocksDrain(epoch: number, opRef: string, deadline: number): Promise<boolean> {
+		const bound = this.#retired.get(`${epoch}:${opRef}`);
+		return !bound || Date.now() >= deadline || (await this.#blocksDrain(bound, deadline));
 	}
 
 	/** Age and inconclusive reads cannot erase evidence of a running producer. */
@@ -2086,6 +2095,15 @@ class OriginActor {
 		const status = report.status.status;
 		if (status === "accepted" || status === "in_flight") bound.activeUntilTerminal = true;
 		else if (isTerminalStatus(status)) bound.activeUntilTerminal = false;
+		else return;
+		// Neither losing the endpoint nor restarting turns positive evidence
+		// into a never-confirmed send. Terminal status still permits background jobs.
+		if (bound.answerWanted) {
+			const core = this.#manager.database.core;
+			const key = holdRequiresExitKey(bound.turn.opRef);
+			if (core.metaGet(key) === undefined && core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined)
+				core.metaSet(key, "1");
+		}
 	}
 
 	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
@@ -2100,15 +2118,24 @@ class OriginActor {
 		}
 	}
 
-	/** True unless the held operation is reported settled and its host process is proven exited. */
-	async #restartDrainProbe(bound: BoundTurn): Promise<boolean> {
+	async #restartDrainProbe(bound: BoundTurn, aged = false): Promise<boolean> {
 		try {
 			const report = await this.#restartDrainStatus(bound);
 			if (this.#stopped || this.#manager.stopped) return true;
 			const port = this.#manager.port;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
-			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal || port.hostExited === undefined)
-				return true;
+			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal) return true;
+			if (report.status.status === "unknown") {
+				const db = this.#manager.database;
+				if (
+					aged &&
+					!bound.pendingRestartReads &&
+					db.inbox.turnRow(bound.turn.opRef)?.turn_state === "bound" &&
+					db.core.metaGet(holdRequiresExitKey(bound.turn.opRef)) === undefined
+				)
+					return false;
+			} else if (!isTerminalStatus(report.status.status)) return true;
+			if (!port.hostExited) return true;
 			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) !== true;
 		} catch {
 			// Unreadable host evidence keeps the producer fence.

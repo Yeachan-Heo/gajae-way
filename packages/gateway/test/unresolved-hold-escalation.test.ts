@@ -2261,7 +2261,7 @@ test("a timed-out drain names blocking holds without settling them (#859)", asyn
 		// not reported as drain-blocking once its bound elapsed.
 		await sweepMinutes(clock, f.manager, f.originKey, 121);
 		await expect(f.manager.cancelRestartDrain("reported-drain")).resolves.toBe(true);
-		const holds = await f.manager.listHolds();
+		const { holds } = await f.manager.listHoldPage(0, 20);
 		expect(holds).toHaveLength(1);
 		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, escalated: true, wouldBlockDrain: false });
 		await expect(f.manager.drainForRestart("aged-reported-drain", 20)).resolves.toBe("drained");
@@ -2269,6 +2269,75 @@ test("a timed-out drain names blocking holds without settling them (#859)", asyn
 		expect(f.db.inbox.turnRow(f.heldOpRef)?.turn_state).not.toBe("done");
 		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
 		expect(f.port.sendAttempts.filter((send) => send.opRef === f.heldOpRef)).toHaveLength(0);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("durable hold pages bound serialized data and only probe the requested page", async () => {
+	const f = await heldOrigin("page", { heldForMs: 11 * MINUTE, live: false, newerMessage: false });
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		for (const opRef of ["000-a", "000-b"]) {
+			const originKey = `loopback/loopback/${opRef}`;
+			const receivedAt = new Date().toISOString();
+			f.db.transaction((tx) => {
+				f.db.inbox.enqueue(tx, { messageId: opRef, originKey, originRefJson: "{}", body: "held", receivedAt });
+				f.db.inbox.bindTurn(tx, {
+					messageId: opRef,
+					originKey,
+					epoch: 0,
+					opRef,
+					sessionId: "s".repeat(300_000),
+					dispatchedAt: receivedAt,
+				});
+				f.db.core.metaSet(`escalated-hold:${opRef}`, "1");
+			});
+		}
+		let probes = 0;
+		f.port.status = async () => {
+			probes++;
+			throw endpointStale();
+		};
+		const first = await f.manager.listHoldPage(0, 20);
+		expect(first.holds.map((h) => h.opRef)).toEqual(["000-a"]);
+		expect(first.nextOffset).toBe(1);
+		expect((await f.manager.listHoldPage(1, 1)).nextOffset).toBe(2);
+		expect(probes).toBe(0);
+		const last = await f.manager.listHoldPage(2, 1);
+		expect(last.holds.map((h) => h.opRef)).toEqual([f.heldOpRef]);
+		expect(last.nextOffset).toBeUndefined();
+		expect(probes).toBe(1);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("legacy accepted hold requires exit proof after readoption and aging", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("legacy-accepted", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	f.db.transaction((tx) => {
+		expect(f.db.inbox.turnAccept(tx, f.heldOpRef)).toBe(true);
+		f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+		f.db.bindings.rotateEpoch(tx, f.originKey);
+	});
+	staleHold(f);
+	try {
+		expect((await f.manager.listHoldPage(0, 1)).holds).toMatchObject([
+			{ opRef: f.heldOpRef, turnState: "accepted", wouldBlockDrain: true },
+		]);
+		await f.manager.recover();
+		await clock.advance(121 * MINUTE);
+		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("timed_out");
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("drained");
 	} finally {
 		await f.manager.stop();
 	}
@@ -2302,12 +2371,14 @@ for (const evidence of ["accepted", "mismatch", "pending"] as const) {
 			if (evidence === "pending") expect(probes).toBe(1);
 			if (evidence === "accepted") {
 				expect(probes).toBeGreaterThan(1);
-				expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
+				expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
 				f.port.status = async () => ({
 					operationRef: f.heldOpRef,
 					status: { status: "terminal_ok" },
 					summaryCompleted: true,
 				});
+				await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("timed_out");
+				f.port.setHostExited(f.binding.sessionId, true);
 				await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("drained");
 			}
 		} finally {
@@ -2354,7 +2425,7 @@ test("late active evidence on an aged hold blocks an unreadable drain retry (#86
 		await expect(f.manager.drainForRestart("late-active-retry", 35)).resolves.toBe("timed_out");
 		expect(probes).toBeGreaterThan(beforeRetry);
 		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
-		expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
+		expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
 	} finally {
 		await f.manager.stop();
 	}
@@ -2472,7 +2543,7 @@ test("an aged in_flight hold is reported as blocking in both lastDrainBlockers a
 			throw endpointStale();
 		};
 		// Cancel the first drain before trying again.
-		expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
+		expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
 		await expect(f.manager.cancelRestartDrain("aged-inflight-report-drain")).resolves.toBe(true);
 		// Second drain attempt: status now shows in_flight (host revived).
 		// Drain times out because hold still blocks (cached verdict says blocked).
@@ -2487,7 +2558,7 @@ test("an aged in_flight hold is reported as blocking in both lastDrainBlockers a
 			wouldBlockDrain: true,
 		});
 		// Verify ops.holds also reports it as blocking (even without fresh probe)
-		const holds = await f.manager.listHolds();
+		const { holds } = await f.manager.listHoldPage(0, 20);
 		expect(holds).toHaveLength(1);
 		expect(holds[0]).toMatchObject({
 			opRef: f.heldOpRef,
@@ -2571,7 +2642,7 @@ test("an aged escalated hold whose status is in_flight still blocks the drain (#
 			wouldBlockDrain: true,
 		});
 		// Verify ops.holds also reports it as wouldBlockDrain: true
-		const holds = await f.manager.listHolds();
+		const { holds } = await f.manager.listHoldPage(0, 20);
 		expect(holds).toHaveLength(1);
 		expect(holds[0]).toMatchObject({
 			opRef: f.heldOpRef,

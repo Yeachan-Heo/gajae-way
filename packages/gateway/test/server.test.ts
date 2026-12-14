@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,6 +19,7 @@ import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
@@ -4160,6 +4161,66 @@ test("work.run records a durable lane job and work.jobs projects it (issue #10)"
 	expect(database.work.laneJobJson(jobId)).toBe(damaged);
 	expect(sessionPort.sends).toHaveLength(1);
 	client.close();
+});
+
+test("ops.holds validates paging and forwards bounded pages and continuation", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-holds-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: async () => ({ sessionId: "unused" }),
+		respond: async () => "",
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const page = spyOn(PersonaSessionManager.prototype, "listHoldPage").mockResolvedValue({ holds: [], nextOffset: 37 });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		let sequence = 0;
+		const request = async (params?: unknown) => {
+			const id = `holds-${sequence++}`;
+			client.send({ v: "0.1", type: "request", id, verb: "ops.holds", ...(params === undefined ? {} : { params }) });
+			await waitFrame(client.frames, id);
+			return client.frames.find((frame) => frame.id === id);
+		};
+		expect((await request()).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(0, 20);
+		expect((await request({ offset: 37, limit: 1 })).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(37, 1);
+		page.mockResolvedValue({ holds: [] });
+		expect((await request({ offset: 99, limit: 20 })).result).toEqual({ holds: [] });
+		for (const params of [
+			null,
+			[],
+			"bad",
+			1,
+			{ limit: null },
+			{ offset: null },
+			{ limit: 0 },
+			{ limit: 21 },
+			{ limit: 1.5 },
+			{ offset: -1 },
+			{ offset: 0.5 },
+			{ offset: "1" },
+			{ limit: "1" },
+			{ offset: Number.MAX_SAFE_INTEGER + 1 },
+		]) {
+			expect(await request(params)).toMatchObject({ type: "error", error: { code: "invalid_params" } });
+		}
+		expect(page).toHaveBeenCalledTimes(3);
+	} finally {
+		page.mockRestore();
+		client.close();
+	}
 });
 
 test("work.jobs pages newest-first so a home with many jobs stays under the frame cap", async () => {
