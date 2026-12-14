@@ -1077,6 +1077,19 @@ const OUTCOME_UNKNOWN = {
 	}),
 };
 
+test("bind surfaces a local resume queue timeout without replacing the saved session", async () => {
+	const timeout = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.resume", 35000);
+	const h = await resumeHarness({
+		onResume: () => {
+			throw timeout;
+		},
+	});
+	await expect(h.port.bind(h.target)).rejects.toThrow(timeout.message);
+	expect(h.resumeCalls()).toHaveLength(1);
+	expect(h.calls.some((args) => args.includes("session.create"))).toBe(false);
+	expect(database?.bindings.getSessionRecord(h.target.originKey)).toMatchObject({ sessionId: "saved-1", epoch: 3 });
+});
+
 test("가8: resume is the global lifecycle op with the saved transcript, the binding's workspace and a per-host idempotency key", async () => {
 	const h = await resumeHarness({
 		onResume: () => {

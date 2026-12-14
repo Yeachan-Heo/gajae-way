@@ -802,10 +802,10 @@ export class BrokerSessionPort implements SessionPort {
 								epoch: input.epoch,
 							});
 						} catch (error) {
-							// A broker that went away mid-resume says nothing about the
-							// session: the caller waits for it rather than replacing a
-							// resumable session with a cold one.
-							if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+							// Neither local queue saturation nor broker unavailability
+							// proves the saved session needs a cold replacement.
+							if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+								throw error;
 							// Saved authority cannot be resumed: replace it below.
 							console.error(
 								`session_resume_failed origin=${input.originKey} epoch=${input.epoch} session=${existing.sessionId} path=bind detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
