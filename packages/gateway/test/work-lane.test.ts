@@ -9568,7 +9568,7 @@ test("completion check: a lane in a PR-checks cycle keeps its retries, deadline 
 	expect(f.port.sends).toHaveLength(3);
 });
 
-test("completion check: a re-steer that cannot open keeps a durable marker and recovery reports it once", async () => {
+async function failedCompletionResteer() {
 	const check = scriptedCompletionCheck([unmet("C2 unmet")]);
 	const f = await fixture(check.options);
 	const first = await started(f, "a", origin);
@@ -9582,8 +9582,27 @@ test("completion check: a re-steer that cannot open keeps a durable marker and r
 	expect(f.job().completionCheck).toMatchObject({ retries: 1, pendingResteer: { opRef: first.opRef } });
 	expect(f.notices).toEqual([]);
 
-	// A new gateway process finds only the durable marker.
 	f.port.bind = bind;
+	return { f, first };
+}
+
+test("#803 manual start reports an owed completion re-steer before sending a new prompt", async () => {
+	const { f, first } = await failedCompletionResteer();
+	const send = f.port.send.bind(f.port);
+	let reportsAtSend: string[] = [];
+	f.port.send = async (input) => {
+		reportsAtSend = laneReports(f);
+		return send(input);
+	};
+	const resumed = await f.manager.start({ name: "a", text: "continue", cwd: f.directory });
+	expect(resumed).toMatchObject({ started: true, sessionId: first.sessionId });
+	expect(reportsAtSend).toEqual(["[lane a] attempt_ended: completion_check resteer_failed retries=1"]);
+	expect(f.job().completionCheck?.pendingResteer).toBeUndefined();
+});
+
+test("completion check: a re-steer that cannot open keeps a durable marker and recovery reports it once", async () => {
+	const { f, first } = await failedCompletionResteer();
+	// A new gateway process finds only the durable marker.
 	await f.restart();
 	expect(laneReports(f)).toEqual(["[lane a] attempt_ended: completion_check resteer_failed retries=1"]);
 	expect(f.notices[0]?.origin).toEqual(origin);
