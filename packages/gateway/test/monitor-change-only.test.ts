@@ -128,6 +128,7 @@ async function setupTestGateway(existingMonitorId?: string) {
 					return (
 						stage === "authored" ||
 						stage === "authored_no_delivery" ||
+						stage === "contract_unmet" ||
 						stage === "failed" ||
 						stage === "failed_no_retry"
 					);
@@ -299,11 +300,35 @@ test("change-only policy defaults off and persists explicit updates across resta
 	}
 });
 
-test("invalid authored fact key is rejected without admitting a delivery", async () => {
+test("authored facts at both length limits are delivered and suppressed on repeat", async () => {
+	const entry = { ...fact("42"), factKey: "k".repeat(1024), revision: "r".repeat(512) };
 	const ctx = await setupTestGateway();
-	const [eventId] = await ctx.submit({ ...fact("42"), factKey: "invalid key with spaces" });
-	expect(ctx.deliveries()).toHaveLength(0);
-	expect(ctx.db.monitors.eventGet(eventId!)?.stage).toBe("failed");
-	expect(ctx.db.monitors.failure(eventId!)).toBeDefined();
-	expect(ctx.db.monitors.authoredOutput(eventId!)).toBeUndefined();
+	await ctx.submit(entry);
+	const [delivery] = ctx.deliveries();
+	if (!delivery) throw new Error("expected a delivery at the length limits");
+	expect(JSON.parse(delivery.payload_json).text).toBe(entry.note);
+	await ctx.confirm(delivery.delivery_id);
+	const [repeat] = await ctx.submit(entry);
+	if (!repeat) throw new Error("expected a repeat observation");
+	expect(ctx.db.monitors.eventGet(repeat)?.stage).toBe("authored_no_delivery");
+	expect(ctx.deliveries()).toHaveLength(1);
 });
+
+for (const [label, invalid] of [
+	["key with spaces", { factKey: "invalid key with spaces" }],
+	["empty key", { factKey: "" }],
+	["oversized key", { factKey: "k".repeat(1025) }],
+	["revision with spaces", { revision: "invalid revision" }],
+	["empty revision", { revision: "" }],
+	["oversized revision", { revision: "r".repeat(513) }],
+] as const) {
+	test(`authored ${label} is rejected without admitting a delivery`, async () => {
+		const ctx = await setupTestGateway();
+		const [eventId] = await ctx.submit({ ...fact("42"), ...invalid });
+		if (!eventId) throw new Error("expected an observation");
+		expect(ctx.deliveries()).toHaveLength(0);
+		expect(ctx.db.monitors.eventGet(eventId)?.stage).toBe("failed");
+		expect(ctx.db.monitors.failure(eventId)).toBeDefined();
+		expect(ctx.db.monitors.authoredOutput(eventId)).toBeUndefined();
+	});
+}
