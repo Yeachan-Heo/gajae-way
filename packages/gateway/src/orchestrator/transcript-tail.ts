@@ -23,8 +23,6 @@ export const TRANSCRIPT_TAIL_MAX_SCAN_BYTES = 16 * 1024 * 1024;
 /** A row longer than this (an image or huge tool output) is skipped, never buffered whole. */
 export const TRANSCRIPT_TAIL_MAX_ROW_BYTES = 4 * 1024 * 1024;
 const CHUNK_BYTES = 256 * 1024;
-/** Text handed to redaction: enough to cover the shown prefix, bounded for huge messages. */
-const REDACT_INPUT_CHARS = 64 * 1024;
 const TOOL_NAME_MAX_CHARS = 64;
 
 export interface TranscriptTailOptions {
@@ -60,8 +58,8 @@ function iso(value: unknown): string | null {
 
 /** Redacts first, then cuts, so a cut can never expose part of a secret the full text would hide. */
 function bounded(text: string, max: number, redact: (text: string) => string): { text: string; truncated: boolean } {
-	const redacted = redact(text.length > REDACT_INPUT_CHARS ? text.slice(0, REDACT_INPUT_CHARS) : text);
-	const truncated = text.length > REDACT_INPUT_CHARS || redacted.length > max;
+	const redacted = redact(text);
+	const truncated = redacted.length > max;
 	return { text: truncated ? `${redacted.slice(0, max - 1)}…` : redacted, truncated };
 }
 

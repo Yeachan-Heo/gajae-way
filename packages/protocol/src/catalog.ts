@@ -446,7 +446,7 @@ export interface SessionRecallResult {
  * work lane without bound, and the full projection outgrows the 1 MiB frame
  * (#814): a client-side `--limit` never shrinks the response. Specify `limit`
  * or `offset` (including zero) to accept a partial list. Without either, the
- * gateway rejects a result that would require another page.
+ * gateway returns the complete listing if it fits one frame, or an error.
  */
 export interface SessionListParams {
 	/** 1..SESSION_LIST_MAX_LIMIT; defaults to SESSION_LIST_DEFAULT_LIMIT. */

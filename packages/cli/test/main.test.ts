@@ -1898,7 +1898,9 @@ describe("work operator commands", () => {
 			...progressResult,
 			toolInFlight: null,
 			toolCalls: [{ name: "bad\x1b[2J", intent: "intent\x9b31m", at: null, status: "unknown" as const }],
-			assistantTexts: [{ at: null, text: "start\x1b]0;spoof\x07\u202eend", truncated: false }],
+			assistantTexts: [
+				{ at: null, text: "start\x1b]0;spoof\x07\u202eend\u0080\u009f\u200d\u{e0001}\u{10000}", truncated: false },
+			],
 		};
 		const output = await run(["status", "fix", "--progress"], malicious);
 		const rendered = output.lines.join("\n");
@@ -1907,7 +1909,21 @@ describe("work operator commands", () => {
 		expect(rendered).toContain("start\\u{1b}]0;spoof\\u{7}\\u{202e}end");
 		expect(rendered).toContain("now running: unknown (skipped transcript rows)");
 		const json = await run(["status", "fix", "--progress", "--json"], malicious);
-		expect(JSON.parse(json.lines[0] ?? "")).toEqual(malicious);
+		const encoded = json.lines[0] ?? "";
+		expect(encoded).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+		for (const escaped of [
+			"\\u001b",
+			"\\u0007",
+			"\\u009b",
+			"\\u202e",
+			"\\u0080",
+			"\\u009f",
+			"\\u200d",
+			"\\udb40\\udc01",
+		])
+			expect(encoded).toContain(escaped);
+		expect(encoded).toContain("\u{10000}");
+		expect(JSON.parse(encoded)).toEqual(malicious);
 	});
 
 	test("work status --progress names an unreadable transcript instead of inventing progress", async () => {

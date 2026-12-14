@@ -5111,6 +5111,30 @@ for (const verb of ["work.start", "work.run"] as const) {
 	});
 }
 
+test("session.list returns a frame-safe unpaged list beyond the default count and page byte budget", async () => {
+	const f = await workSocketFixture();
+	f.database.transaction((tx) => {
+		for (let i = 0; i < 101; i++) {
+			const origin = { platform: "discord", kind: "channel", conversationId: `c${i}` };
+			const key = originKey(origin as never);
+			f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin));
+			f.database.bindings.markSessionBootstrapped(tx, key, 0, {
+				includedSections: Array(16).fill("x".repeat(200)),
+				byteCount: 1,
+				truncated: false,
+				diagnostics: Array(16).fill("y".repeat(200)),
+			});
+		}
+	});
+	f.client.send({ v: "0.1", type: "request", id: "all", verb: "session.list" });
+	await waitFrame(f.client.frames, "all");
+	const frame = f.client.frames.find((frame) => frame.id === "all");
+	expect(frame.type).toBe("response");
+	expect(frame.result.sessions).toHaveLength(101);
+	expect(Buffer.byteLength(JSON.stringify(frame))).toBeGreaterThan(SESSION_LIST_MAX_RESPONSE_BYTES);
+	f.client.close();
+});
+
 test("session.list pages, filters and bounds rows on the gateway so a small --limit fits the frame (#814)", async () => {
 	const f = await workSocketFixture();
 	// 400 conversations whose bootstrap recorded many long diagnostics: unpaged,

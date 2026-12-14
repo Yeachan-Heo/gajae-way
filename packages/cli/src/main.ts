@@ -1322,8 +1322,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
 								...(progress.limit === undefined ? {} : { limit: progress.limit }),
 							} satisfies WorkProgressParams);
-							if (progress.json) console.log(JSON.stringify(result));
-							else for (const line of renderWorkProgress(result)) console.log(line);
+							if (progress.json) {
+								console.log(
+									JSON.stringify(result).replace(/[\u0080-\u009f\p{Cf}]/gu, (character) =>
+										character
+											.split("")
+											.map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+											.join(""),
+									),
+								);
+							} else for (const line of renderWorkProgress(result)) console.log(line);
 						} else if (command === "status") {
 							try {
 								console.log(JSON.stringify(await client.request<WorkStatusResult>("work.status", { name })));

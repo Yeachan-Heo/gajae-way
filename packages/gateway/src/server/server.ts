@@ -20,6 +20,7 @@ import {
 	isShutupToken,
 	isSilentOutput,
 	LOOPBACK_ORIGIN,
+	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -2212,35 +2213,42 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
 			if (key !== undefined && (typeof key !== "string" || !key))
 				throw new ProtocolError("invalid_params", "originKey must be a non-empty string");
-			const page = options.database.bindings.sessionPage({
-				limit,
-				offset,
-				...(key === undefined ? {} : { originKey: key as string }),
-			});
+			const paged = "limit" in value || "offset" in value;
+			const readPage = (offset: number) =>
+				options.database.bindings.sessionPage({
+					limit,
+					offset,
+					...(key === undefined ? {} : { originKey: key as string }),
+				});
+			let page = readPage(offset);
 			const sessions: unknown[] = [];
-			let bytes = 0;
-			for (const row of page.rows) {
-				const session = {
-					origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
-					createdAt: row.created_at,
-					lastActivityAt: row.last_activity_at,
-					epoch: row.epoch,
-					bootstrap: bootstrapProjection(row),
-				};
-				// The frame bound holds for any limit: the page ends early at the byte budget.
-				bytes += Buffer.byteLength(JSON.stringify(session));
-				if (sessions.length > 0 && bytes > SESSION_LIST_MAX_RESPONSE_BYTES) break;
-				sessions.push(session);
-			}
-			// v1 clients omitting paging interpret any success as the complete list.
-			if (!("limit" in value) && !("offset" in value) && sessions.length < page.total)
-				throw new ProtocolError("invalid_params", "session.list exceeds one page; specify limit and offset");
-			connection.write({
+			const response = {
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
 				result: { total: page.total, offset, sessions },
-			});
+			} as const;
+			// Unpaged requests opt into the full frame budget, including the envelope.
+			let bytes = Buffer.byteLength(JSON.stringify(paged ? sessions : response));
+			do {
+				for (const row of page.rows) {
+					const session = {
+						origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
+						createdAt: row.created_at,
+						lastActivityAt: row.last_activity_at,
+						epoch: row.epoch,
+						bootstrap: bootstrapProjection(row),
+					};
+					bytes += Buffer.byteLength(JSON.stringify(session)) + (sessions.length ? 1 : 0);
+					if (paged && sessions.length > 0 && bytes > SESSION_LIST_MAX_RESPONSE_BYTES) break;
+					if (bytes > MAX_FRAME_BYTES)
+						throw new ProtocolError("invalid_params", "session.list exceeds one frame; specify limit and offset");
+					sessions.push(session);
+				}
+				if (paged || sessions.length >= page.total) break;
+				page = readPage(sessions.length);
+			} while (page.rows.length);
+			connection.write(response);
 			return;
 		}
 		case "session.modelChoices": {

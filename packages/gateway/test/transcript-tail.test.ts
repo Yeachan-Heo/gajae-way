@@ -51,6 +51,17 @@ const header = (): Row => ({
 });
 const lines = (rows: Row[]) => rows.map((row) => `${JSON.stringify(row)}\n`).join("");
 
+test("oversized JWTs are redacted before preview clipping", async () => {
+	const prefix = "eyJabcdefgh.eyJ";
+	const token = `${prefix}${"a".repeat(70000)}.signature`;
+	await writeFile(path, lines([header(), assistant(0, text(token), call("c", "read", JSON.stringify({ token })))]));
+	const guard = new SecretGuard({ files: [], envNames: [], env: {} }, { log: () => {} });
+	const tail = await readTranscriptTail(path, { limit: 5, redact: (value) => guard.redact(value).text });
+	expect(tail.assistantTexts).toHaveLength(1);
+	expect(tail.toolCalls).toHaveLength(1);
+	expect(JSON.stringify(tail)).not.toContain(prefix);
+});
+
 test("reads recent texts and tool calls with ok/error status, intents and the turn start", async () => {
 	await writeFile(
 		path,
