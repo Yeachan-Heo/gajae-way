@@ -1797,11 +1797,9 @@ test("large memory.audit and concurrent progress remain independently parseable 
 	};
 	const root = memoryRoot(directory);
 	await mkdir(root, { recursive: true });
-	for (let index = 0; index < 2200; index++)
-		await writeFile(
-			join(root, `orphan-${index.toString().padStart(4, "0")}.md`),
-			`orphan ${index} ${"x".repeat(80)}\n`,
-		);
+	// Exercise a large response without making corpus initialization commit thousands of files.
+	const links = Array.from({ length: 4000 }, (_, index) => `[link](../outside-${index}.md)`);
+	await writeFile(join(root, "links.md"), links.join("\n"));
 	const database = await Store.open(config.dbPath);
 	const sessionPort = sessionPortFromResponder({
 		bind: (key, epoch) => bindWorkFixture(key, epoch),

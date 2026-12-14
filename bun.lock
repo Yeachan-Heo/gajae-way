@@ -72,6 +72,17 @@
         "@gajae-gateway/protocol": "workspace:*",
       },
     },
+    "packages/console": {
+      "name": "@gajae-gateway/console",
+      "version": "0.1.0",
+      "bin": {
+        "gajaeway-console": "./dist/main.js",
+      },
+      "peerDependencies": {
+        "@gajae-gateway/protocol": "^0.4.0",
+        "@gajae-gateway/sdk": "^0.4.0",
+      },
+    },
     "packages/gateway": {
       "name": "@gajae-gateway/gateway",
       "version": "0.1.0",
@@ -164,6 +175,8 @@
     "@gajae-gateway/cli": ["@gajae-gateway/cli@workspace:packages/cli"],
 
     "@gajae-gateway/conformance": ["@gajae-gateway/conformance@workspace:packages/conformance"],
+
+    "@gajae-gateway/console": ["@gajae-gateway/console@workspace:packages/console"],
 
     "@gajae-gateway/gateway": ["@gajae-gateway/gateway@workspace:packages/gateway"],
 
