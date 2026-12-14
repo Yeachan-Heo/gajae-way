@@ -111,7 +111,7 @@ function gateway(
 	cursorPath: string,
 	fetchChannel: (id: string) => Promise<unknown>,
 	requests: Array<{ verb: string; params: any }>,
-	channels: Record<string, { engagement: string }> = {},
+	channels: Record<string, { engagement: string; threadOnMention?: boolean }> = {},
 	requestImpl?: (verb: string, params: unknown) => Promise<unknown>,
 	prepareImpl?: () => Promise<{ images: Array<{ data: string; mimeType: "image/jpeg" }>; notice: string }>,
 	withClient = true,
@@ -4397,6 +4397,249 @@ test("recovered thread text cannot overtake an older parent-channel image target
 		expect(acknowledged?.params).toEqual(request);
 	} finally {
 		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a requestless parent starter blocks discovered thread history until preparation succeeds", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-requestless-starter-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const now = Date.now();
+	const parentId = snowflakeFromTimestamp(now - 86_400_000);
+	const imageId = snowflakeFromTimestamp(now - 120_000);
+	// Message-created threads have the starter's ID, not a separately allocated ID.
+	const threadId = imageId;
+	const textId = snowflakeFromTimestamp(now - 30_000);
+	const watermark = snowflakeFromTimestamp(now - 180_000);
+	const thread = {
+		id: threadId,
+		parentId,
+		type: 11,
+		isThread: () => true,
+		isDMBased: () => false,
+		messages: {
+			fetch: async (query: unknown): Promise<unknown[]> => {
+				const after = historyAfter(query);
+				return after && BigInt(after) < BigInt(textId) ? [text] : [];
+			},
+		},
+	};
+	const text = { ...dmMessage(textId, threadId), channel: thread };
+	const source = {
+		...dmMessage(imageId, parentId, true),
+		content: "<@bot> describe this",
+		channel: { id: parentId, isDMBased: () => false },
+		hasThread: true,
+		thread,
+		startThread: async () => {
+			throw Object.assign(new Error("A thread has already been created for this message"), { code: 160004 });
+		},
+	};
+	const parent = {
+		messages: {
+			fetch: async (query: unknown) => {
+				if (singleFetchId(query)) return source;
+				const after = historyAfter(query);
+				return after && BigInt(after) < BigInt(imageId) ? [source] : [];
+			},
+		},
+		threads: {
+			fetchActive: async () => ({ threads: new Map([[threadId, thread]]) }),
+			fetchArchived: async () => ({ threads: new Map(), hasMore: false }),
+		},
+	};
+	let ready = false;
+	let preparations = 0;
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, { ...emptyCursors(), recoveredThrough: { [parentId]: watermark } });
+		await writeFile(
+			join(home, "image-outbox.json"),
+			JSON.stringify([{ messageId: imageId, channelId: parentId, live: true, createdAt: now - 120_000 }]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async (id) => (id === parentId ? parent : thread),
+			requests,
+			{ [parentId]: { engagement: "open", threadOnMention: true } },
+			undefined,
+			async () => {
+				preparations++;
+				if (!ready) throw new DiscordImagePreparationError("retryable", undefined, true);
+				return { images: [image], notice: "" };
+			},
+		);
+		await bounded(adapter.recoverMissedMessages());
+		expect(preparations).toBeGreaterThan(0);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toEqual([]);
+		const blocked = await loadRecoveryCursors(cursorPath);
+		expect(blocked.recoveredThrough[threadId]).not.toBe(textId);
+		const pending = JSON.parse(await readFile(join(home, "image-outbox.json"), "utf8"))[0];
+		expect(pending.request).toBeUndefined();
+		expect(pending.origin).toBeUndefined();
+		ready = true;
+		await bounded(adapter.recoverMissedMessages());
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			imageId,
+			textId,
+		]);
+		expect(
+			requests.find((entry) => entry.verb === "chat.send" && entry.params.messageId === imageId)?.params.origin,
+		).toMatchObject({ kind: "thread", conversationId: threadId, parentId });
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[threadId]).toBe(textId);
+	} finally {
+		held.cleanup();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+for (const scenario of [
+	"legacy-known-dm-missing-outbox",
+	"legacy-known-dm-empty-outbox",
+	"replaced-configured-channel",
+] as const) {
+	test(`${scenario} recovers history older than the bootstrap window`, async () => {
+		const home = await mkdtemp(join(tmpdir(), "discord-restore-floor-regression-"));
+		const cleanupTimers = trackTimers();
+		const cursorPath = join(home, "recovery-cursor.json");
+		const now = Date.now();
+		const channelId = snowflakeFromTimestamp(now - 40 * 86_400_000);
+		const id = snowflakeFromTimestamp(now - 20 * 86_400_000);
+		const configured = scenario === "replaced-configured-channel";
+		const message = configured
+			? { ...dmMessage(id, channelId), channel: { id: channelId, isDMBased: () => false } }
+			: dmMessage(id, channelId);
+		const afters: string[] = [];
+		const requests: Array<{ verb: string; params: any }> = [];
+		try {
+			await saveRecoveryCursors(cursorPath, {
+				...emptyCursors(),
+				gatewayDbIdentity: configured ? "old-db" : undefined,
+				knownDms: configured ? {} : { [channelId]: { lastSeenAt: new Date(now).toISOString(), seq: 1 } },
+				sequence: configured ? 0 : 1,
+			});
+			if (scenario !== "legacy-known-dm-missing-outbox") await writeFile(join(home, "image-outbox.json"), "[]");
+			const adapter = gateway(
+				cursorPath,
+				async () => ({
+					messages: {
+						fetch: async (query: unknown) => {
+							const after = historyAfter(query);
+							if (after) afters.push(after);
+							return after && BigInt(after) < BigInt(id) ? [message] : [];
+						},
+					},
+				}),
+				requests,
+				configured ? { [channelId]: { engagement: "open" } } : {},
+				async (verb) =>
+					verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: true, turnId: "turn-1" },
+			);
+			await bounded(adapter.recoverMissedMessages());
+			await adapter.cursorsFlushed;
+			expect(afters.length).toBeGreaterThan(0);
+			expect(BigInt(afters[0]!)).toBeLessThan(BigInt(snowflakeFromTimestamp(now - 29 * 86_400_000)));
+			expect(BigInt(afters[0]!)).toBeGreaterThan(BigInt(snowflakeFromTimestamp(now - 31 * 86_400_000)));
+			expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+				id,
+			]);
+			const cursors = await loadRecoveryCursors(cursorPath);
+			expect(cursors.gatewayDbIdentity).toBe("new-db");
+			expect(cursors.recoveredThrough[channelId]).toBe(id);
+		} finally {
+			cleanupTimers();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+}
+
+test("an owner settling after ACK during restore persistence cannot suppress image replay", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-restore-owner-settlement-"));
+	const held = holdRetryTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const channelId = "restore-settlement-dm";
+	const now = Date.now();
+	const id = snowflakeFromTimestamp(now - 60_000);
+	const message = dmMessage(id, channelId, true);
+	const completionEntered = deferred();
+	const completionRelease = deferred();
+	const rewindEntered = deferred();
+	const rewindRelease = deferred();
+	let identity = "test-db";
+	let blockCompletion = true;
+	let blockRewind = false;
+	const requests: Array<{ verb: string; params: any }> = [];
+	const realPut = ImageOutbox.prototype.put;
+	const putSpy = spyOn(ImageOutbox.prototype, "put").mockImplementation(async function (
+		this: ImageOutbox,
+		entry: PendingImage,
+	) {
+		if (entry.messageId === id && entry.completed && blockCompletion) {
+			blockCompletion = false;
+			// This write is reached only after the inbound ACK has returned, not while
+			// the gateway request (and its ACK generation guard) is still pending.
+			completionEntered.release();
+			await completionRelease.promise;
+		}
+		return realPut.call(this, entry);
+	});
+	let live: Promise<ImageOutcome> | undefined;
+	let recovery: Promise<void> | undefined;
+	try {
+		await saveRecoveryCursors(cursorPath, { ...emptyCursors(), recoveredThrough: { [channelId]: id } });
+		const adapter = gateway(
+			cursorPath,
+			async () => ({
+				messages: {
+					fetch: async (query: unknown) => {
+						if (singleFetchId(query)) return message;
+						const after = historyAfter(query);
+						return after && BigInt(after) < BigInt(id) ? [message] : [];
+					},
+				},
+			}),
+			requests,
+			{},
+			async (verb) => (verb === "gateway.status" ? { database: { identity } } : { engaged: true, turnId: "turn-1" }),
+		);
+		const flushed = Object.getOwnPropertyDescriptor(ReconnectingGateway.prototype, "cursorsFlushed")!.get!;
+		Object.defineProperty(adapter, "cursorsFlushed", {
+			configurable: true,
+			get() {
+				const durable = flushed.call(adapter) as Promise<void>;
+				if (!blockRewind) return durable;
+				blockRewind = false;
+				rewindEntered.release();
+				return Promise.all([durable, rewindRelease.promise]).then(() => {});
+			},
+		});
+		const engagement = decideInbound(message as never, bot, {});
+		expect(engagement).toBeDefined();
+		live = adapter.processImage(message as never, engagement!);
+		await bounded(completionEntered.promise);
+		expect(requests.filter((entry) => entry.verb === "chat.send")).toHaveLength(1);
+		identity = "restored-db";
+		blockRewind = true;
+		recovery = adapter.recoverMissedMessages();
+		await bounded(rewindEntered.promise);
+		completionRelease.release();
+		expect(await bounded(live)).toBe("unavailable");
+		rewindRelease.release();
+		await bounded(recovery);
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([
+			id,
+			id,
+		]);
+		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("restored-db");
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough[channelId]).toBe(id);
+	} finally {
+		completionRelease.release();
+		rewindRelease.release();
+		await Promise.allSettled([live, recovery]);
+		putSpy.mockRestore();
+		held.cleanup();
 		await rm(home, { recursive: true, force: true });
 	}
 });

@@ -1935,11 +1935,12 @@ export class ReconnectingGateway {
 	#progressOff: (() => void) | undefined;
 	readonly #inbound = new RecoveryGate();
 	readonly #imageOutbox: ImageOutbox;
-	readonly #imageOwners = new Map<string, Promise<ImageOutcome>>();
+	readonly #imageOwners = new Map<string, { promise: Promise<ImageOutcome>; generation: number }>();
 	readonly #imageRetries = new Map<string, ReturnType<typeof setTimeout>>();
 	readonly #imageRetryAttempts = new Map<string, number>();
 	readonly #imageSettled = new Map<string, Set<() => void>>();
 	readonly #imageDone = new Set<string>();
+	#imageGeneration = 0;
 	readonly #imageUnsent = new Set<string>();
 	readonly #imageAdmissionFailures = new Map<string, number>();
 	readonly #imageTurnOpen = new Set<string>();
@@ -1961,6 +1962,7 @@ export class ReconnectingGateway {
 	readonly unnamedThreads = new UnnamedThreads();
 	#cursors: RecoveryCursorState | undefined;
 	#cursorLoads: Promise<void> | undefined;
+	#loadedKnownDms = false;
 	#cursorFault: string | undefined;
 	#cursorSaves: Promise<void> = Promise.resolve();
 	#cursorSaveFault = false;
@@ -2087,7 +2089,7 @@ export class ReconnectingGateway {
 		retry = false,
 		livePresence = !recovered && !ordered,
 	): Promise<ImageOutcome> {
-		const existing = this.#imageOwners.get(message.id);
+		const existing = this.#imageOwners.get(message.id)?.promise;
 		if (existing) {
 			if (!recovered && !ordered) return existing;
 			return existing.then((outcome) =>
@@ -2579,9 +2581,18 @@ export class ReconnectingGateway {
 				!candidate.terminal &&
 				candidate.deferred !== true &&
 				(candidate.channelId === channelId ||
-					(conversationId !== undefined && this.imageDestinationConversation(candidate) === conversationId)) &&
+					(conversationId !== undefined && this.imageMayTarget(candidate, conversationId))) &&
 				snowflakeIsAfter(messageId, candidate.messageId),
 		);
+	}
+
+	private imageMayTarget(entry: PendingImage, conversationId: string): boolean {
+		const destination = this.imageDestinationConversation(entry);
+		if (destination !== undefined) return destination === conversationId;
+		// Discord threads created from a message share its snowflake. A crash
+		// between creation and persisting the origin leaves that thread a possible
+		// destination until adoption or a durable fallback to the parent.
+		return entry.live === true && !entry.dm && !entry.request && entry.messageId === conversationId;
 	}
 
 	/** The conversation a durable image intent's acknowledged turn belongs to. */
@@ -2838,8 +2849,9 @@ export class ReconnectingGateway {
 		retry: () => Promise<ImageOutcome>,
 	): Promise<ImageOutcome> {
 		const existing = this.#imageOwners.get(id);
-		if (existing) return existing;
-		const promise = work()
+		if (existing) return existing.promise;
+		const generation = this.#imageGeneration;
+		const promise: Promise<ImageOutcome> = work()
 			.catch((error: unknown) => {
 				console.error(
 					`Discord image owner failed message=${id}: ${summarizeRecoveryFailure(error)}; retrying with backoff.`,
@@ -2848,6 +2860,9 @@ export class ReconnectingGateway {
 			})
 			.then((result) => {
 				this.#imageOwners.delete(id);
+				// An ACK can already have left the inbound gate when the database
+				// changes. Neither joined history nor the done cache may trust it.
+				if (owner.generation !== this.#imageGeneration) result = "unavailable";
 				if (result === "unavailable" && !this.#imageRetries.has(id)) {
 					this.scheduleImageRetry(id, channelId, retry);
 				} else if (result !== "unavailable") {
@@ -2858,7 +2873,8 @@ export class ReconnectingGateway {
 				}
 				return result;
 			});
-		this.#imageOwners.set(id, promise);
+		const owner = { generation, promise };
+		this.#imageOwners.set(id, owner);
 		return promise;
 	}
 
@@ -2892,6 +2908,11 @@ export class ReconnectingGateway {
 			return this.terminateImage(entry, "image replay exceeds gateway dedupe retention");
 		}
 		if (isImageIntentExpired(entry)) return this.terminateImage(entry, "image intent unresolved for 24 hours");
+		const generation = this.#imageGeneration;
+		// Preparation can span a restore. An actual send belongs to the
+		// generation it joins, not the one that started downloading bytes.
+		const owner = this.#imageOwners.get(entry.messageId);
+		if (owner) owner.generation = generation;
 		const verdict = await this.#inbound.join(entry.messageId, async () => {
 			// A delete/edit can invalidate the row while preparation, thread creation, or
 			// this gate's wait is pending. Re-read the authoritative row before dispatch so
@@ -2980,6 +3001,7 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 		});
+		if (generation !== this.#imageGeneration) return "unavailable";
 		if (verdict === "unavailable") {
 			// The gate cannot carry "skip"; report it from the durable outcome so the
 			// owner does not arm a retry for an already dead-lettered intent.
@@ -3807,6 +3829,7 @@ export class ReconnectingGateway {
 		this.#cursorLoads ??= loadRecoveryCursors(this.recoveryCursorPath)
 			.then((state) => {
 				this.#cursors = state;
+				this.#loadedKnownDms = Object.keys(pruneKnownDms(state, Date.now()).knownDms).length > 0;
 				this.#cursorFault = undefined;
 			})
 			.catch((error: unknown) => {
@@ -3911,6 +3934,7 @@ export class ReconnectingGateway {
 			// The rewind invalidates completed tombstones; without this the post-rewind
 			// walk would still skip every image this process already delivered, and a
 			// completed DM whose tombstone was just cleared would drop out of history.
+			this.#imageGeneration++;
 			this.#imageDone.clear();
 			this.#inbound.resetAcknowledged();
 			const latest = this.#cursors ?? state;
@@ -3951,6 +3975,9 @@ export class ReconnectingGateway {
 			// Live DM discovery need not have advanced a watermark. On restore,
 			// scan the full horizon instead of the 24h bootstrap window.
 			const recoveredThrough = { ...next.recoveredThrough };
+			for (const id of Object.keys(this.config.channels ?? {})) {
+				if (!next.quarantined[id]) recoveredThrough[id] ??= floor;
+			}
 			// Completed DMs remain recovery targets even when the live set is full.
 			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
 				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
@@ -3963,6 +3990,10 @@ export class ReconnectingGateway {
 			if (this.#cursorSaveFault) return false;
 			try {
 				await this.#imageOutbox.invalidateCompleted();
+				// Owners started during cursor persistence could still have read
+				// a pre-restore tombstone. Fence those observations as well.
+				this.#imageGeneration++;
+				this.#imageDone.clear();
 			} catch {
 				// Keep the identity unadopted so the next status poll retries the replay.
 				return false;
@@ -3979,10 +4010,9 @@ export class ReconnectingGateway {
 
 	/** True when a cursor state recorded progress that a database restore could invalidate. */
 	private async hasRecoveryEvidence(state: RecoveryCursorState): Promise<boolean> {
-		// Only state that can suppress a message matters: a watermark past a gap and a
-		// completion tombstone that skips a replay. knownDms/attempts/dead letters say
-		// nothing about how far history was walked, so they must not force a rewind on a
-		// fresh install that merely handled live traffic before its first status poll.
+		// Legacy adapters recorded live DMs even without a watermark. Distinguish
+		// those from traffic seen on a fresh install before its first status poll.
+		if (this.#loadedKnownDms) return true;
 		if (Object.keys(state.recoveredThrough).length > 0 || Object.keys(state.quarantined).length > 0) return true;
 		const pending = await this.#imageOutbox.load().catch(() => undefined);
 		return pending === undefined ? true : pending.some((entry) => entry.completed === true);
