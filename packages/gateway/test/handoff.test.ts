@@ -691,7 +691,12 @@ test("a watch cannot route back to an origin already in its handoff chain", asyn
 		[KEY_A]: () => "Waiting for the original room.\n[WATCH:gajae-way-dev] 30m wait for the reply",
 	});
 	say(client, B, "handoff-to-a", "Please take this work.");
-	await settle();
+	for (
+		let attempt = 0;
+		attempt < 400 && !delivered(client, "chan-a").join("\n").includes("already in this handoff chain");
+		attempt++
+	)
+		await Bun.sleep(5);
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_B, KEY_A]);
 	expect(database.inbox.watchRows()).toEqual([]);
 	expect(delivered(client, "chan-a").join("\n")).toContain("already in this handoff chain");
