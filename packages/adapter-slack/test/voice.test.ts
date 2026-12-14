@@ -451,21 +451,31 @@ test("spoken text is cleaned and capped once before segmenting", async () => {
 	expect(api.uploads).toHaveLength(2);
 });
 
-test("a pending voice upload cannot delay the next same-origin text confirmation", async () => {
+test.each([
+	"synthesis",
+	"upload",
+])("pending voice %s cannot delay the next same-origin text confirmation", async (stage) => {
 	const api = new Api();
 	const gateway = new Gateway();
-	const replies = new SlackVoiceReplies(SPEECH, { fetch: speechRecorder().fetcher });
 	const pending = Promise.withResolvers<void>();
-	let uploading = false;
+	const started = Promise.withResolvers<void>();
+	const { fetcher } = recorder(async () => {
+		if (stage === "synthesis") {
+			started.resolve();
+			await pending.promise;
+		}
+		return new Response(WAV, { headers: { "content-type": "audio/wav" } });
+	});
+	const replies = new SlackVoiceReplies(SPEECH, { fetch: fetcher });
 	api.uploadFile = async () => {
-		uploading = true;
+		started.resolve();
 		await pending.promise;
 	};
 	const off = subscribeSlackDeliveries(gateway, api, console, undefined, undefined, undefined, undefined, replies);
 	try {
 		for (const handler of gateway.handlers) handler(delivery({ voiceText: "hi" }));
-		await Bun.sleep(0);
-		expect(uploading).toBe(true);
+		await started.promise;
+		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
 		for (const handler of gateway.handlers) handler(delivery({ deliveryId: "d2", text: "next" }));
 		await Bun.sleep(0);
 		expect(gateway.requests).toEqual([
