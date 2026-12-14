@@ -16,6 +16,13 @@ import { resolveLaneReportOrigin } from "./work";
 export const ANSWER_CHECK_MS = 15 * 60_000;
 const MAX_RECOVERY_ROWS = 50;
 
+function expiredAnswerError(deliveryId: string): ProtocolError {
+	return new ProtocolError(
+		"invalid_params",
+		`Answer delivery expired. Ask an operator to verify no receipt before running gajaeway ops redeliver ${deliveryId}`,
+	);
+}
+
 function answerDeliveryOrigin(origin: OriginRef, replyToMessageId?: unknown): OriginRef {
 	if (origin.platform !== "slack") return origin;
 	const channel = origin.kind === "thread" ? origin.parentId : origin.conversationId;
@@ -196,18 +203,19 @@ export class AnswersGroup {
 			const row = this.get(id);
 			if (!row || this.quarantined(id) || row.originKey !== owner || row.answerOriginKey !== answerOriginKey)
 				throw new ProtocolError("unauthorized", "answer and requests must belong to the caller conversation");
-			if (row.deliveryId && row.deliveryId !== deliveryId)
+			if (row.deliveryId && row.deliveryId !== deliveryId) {
+				const expired = this.#db
+					.prepare("SELECT 1 FROM deliveries WHERE delivery_id = ? AND state = 'expired'")
+					.get(row.deliveryId);
+				if (expired) throw expiredAnswerError(row.deliveryId);
 				throw new ProtocolError(
 					"invalid_params",
 					"request already has a correlated delivery; reconcile it rather than resend",
 				);
+			}
 			return row;
 		});
-		if (delivery.state === "expired")
-			throw new ProtocolError(
-				"invalid_params",
-				`Answer delivery expired. Ask an operator to verify no receipt before running gajaeway ops redeliver ${deliveryId}`,
-			);
+		if (delivery.state === "expired") throw expiredAnswerError(deliveryId);
 		for (const row of rows) {
 			const confirmed = delivery.state === "confirmed";
 			this.put(tx, {

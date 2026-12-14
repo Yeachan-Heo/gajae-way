@@ -304,6 +304,7 @@ test("expired pending answers direct retries to operator redelivery without rese
 	const id = required(f.sent[0].deliveryId);
 	f.db.transaction((tx) => f.db.outbox.expireStale(tx, 1000, Date.now() + 60000));
 	expect(() => f.answers(params)).toThrow(`gajaeway ops redeliver ${id}`);
+	expect(() => f.answers({ ...params, text: "Revised answer" })).toThrow(`gajaeway ops redeliver ${id}`);
 	expect(() => f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: id })).toThrow("ops redeliver");
 	expect(f.db.answers.get("request-1")).toMatchObject({ state: "open", deliveryId: id });
 	expect(f.sent).toHaveLength(1);
