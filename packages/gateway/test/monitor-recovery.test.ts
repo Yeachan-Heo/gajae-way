@@ -651,12 +651,18 @@ describe("monitor crash-boundary state machine", () => {
 		propagators.push(propagator);
 		db.transaction((tx) => db.monitors.delete(tx, monitor.monitorId));
 
-		const reconciling = propagator.reconcile();
-		createOutput(db, eventId, "completed response");
-		updateEvent(db, eventId, "authored");
-		await reconciling;
+		// Race the status lookup, not the earlier await before eventsOpen().
+		const status = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			const report = await status(input);
+			createOutput(db, eventId, "completed response");
+			updateEvent(db, eventId, "authored");
+			return report;
+		};
+		await propagator.reconcile();
 
 		expect(stage(db, eventId)).toBe("authored");
+		expect(db.monitors.authoredOutput(eventId)).toBe("completed response");
 		expect(db.monitors.failure(eventId)).toBeUndefined();
 	});
 

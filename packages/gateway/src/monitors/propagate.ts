@@ -2949,7 +2949,7 @@ export class MonitorPropagator {
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
 		const intentId = `monitor-event-intent:${eventId}`;
 		let recovered: ChatMessagePayload | undefined;
-		let echoSettled = false;
+		let failureStage: "contract_unmet" | "failed_no_retry" | undefined;
 		let intentInserted = false;
 		let reportInserted = false;
 		const result = this.#database.transaction((tx) => {
@@ -3008,13 +3008,26 @@ export class MonitorPropagator {
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				// An admitted delivery can still settle after its monitor disappears.
+				if (!monitor && needsDelivery) {
+					if (
+						this.#database.monitors.eventTerminalFail(
+							tx,
+							eventId,
+							"monitor_invalid",
+							"dispatch setup failed (monitor_invalid)",
+						)
+					)
+						failureStage = "failed_no_retry";
+					return false;
+				}
 				// A crash can leave an answer persisted before live echo classification.
 				// Don't reclassify a delivery already admitted under an earlier contract.
 				if (monitor && target && this.#isContractEcho(monitor, eventRow, storedOutput)) {
 					if (needsDelivery) {
 						this.#database.monitors.eventUpdate(tx, eventId, "contract_unmet");
 						this.#database.monitors.failureRecord(tx, eventId, ECHO_FAILURE_CODE, ECHO_FAILURE_DETAIL);
-						echoSettled = true;
+						failureStage = "contract_unmet";
 						return false;
 					}
 				} else if (monitor?.reportTo) {
@@ -3054,7 +3067,7 @@ export class MonitorPropagator {
 		// Pending delivery can span many sweeps. Wake each queue only on admission.
 		if (intentInserted) this.#memory.enqueueExistingId(intentId);
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
-		if (echoSettled) this.#emitStage(eventRow, "contract_unmet");
+		if (failureStage) this.#emitStage(eventRow, failureStage);
 		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
 	}
 	/**

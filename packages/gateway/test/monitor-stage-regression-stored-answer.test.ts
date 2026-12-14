@@ -107,6 +107,8 @@ for (const recipient of ["channel", "owner"] as const) {
 				expect(database.monitors.eventGet(eventId)?.batch_id).toEqual(outbox[0]?.turn_id);
 				expect(JSON.parse(outbox[0]?.payload_json ?? "null")).toEqual(delivered[0]);
 
+				// Losing the monitor after admission must not cancel the pending delivery.
+				if (legacyIntent) registry.remove(monitor.monitorId);
 				await pipeline.reconcile();
 				await pipeline.reconcile();
 
@@ -138,6 +140,54 @@ for (const recipient of ["channel", "owner"] as const) {
 		});
 	}
 }
+
+test("a missing monitor terminalizes a saved answer before delivery admission", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-missing-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort: sessionPortFromScript({
+			bind: async () => ({ sessionId: "monitor-session" }),
+			respond: async () => {
+				throw new Error("stored answers must not be re-authored");
+			},
+		}),
+		memory: { enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(database),
+		ownerTarget: { origin: target },
+		emit: () => {},
+	});
+	try {
+		const eventId = crypto.randomUUID();
+		const answer = "Deploy finished.";
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: crypto.randomUUID(),
+				eventType: "deploy.changed",
+				payloadJson: "{}",
+				firedAt: new Date().toISOString(),
+			});
+			database.monitors.eventUpdate(tx, eventId, "failed");
+			database.monitors.authoredOutputCreate(tx, eventId, answer);
+		});
+		for (let attempt = 0; attempt < 2; attempt++) {
+			await pipeline.reconcile();
+			expect(database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+			expect(database.monitors.failure(eventId)?.code).toBe("monitor_invalid");
+			expect(database.monitors.authoredOutput(eventId)).toBe(answer);
+			expect(database.memory.coversEvent(eventId)).toBe(true);
+			expect(database.outbox.rows()).toHaveLength(0);
+		}
+	} finally {
+		pipeline.dispose();
+		await pipeline.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 
 test.each([
 	"failed",
