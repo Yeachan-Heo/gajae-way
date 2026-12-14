@@ -122,12 +122,17 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 		const readinessFailures: Array<{ code: string; detail: string; originKey: string; at: number }> = [];
 
 		const failingPort: Partial<SessionPort> = {
-			bind: async (_input: SessionBindInput) => {
+			bind: async (input: SessionBindInput) => {
 				bindAttempts++;
-				// Local CLI pool queue timeout (preserved through sanitizer)
-				const error = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000, "sdk request");
-				// The production sanitizer may reconstruct the error as a plain Error.
-				throw bindAttempts === 2 ? new Error(sanitizeDiagnostic(error.message)) : error;
+				if (bindAttempts === 2) {
+					return { ...input, sessionId: "configure-timeout", startupModelApplied: false };
+				}
+				throw new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000, "sdk request");
+			},
+			setModel: async () => {
+				// A sanitized configuration timeout must continue the same bind streak.
+				const error = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "model.profile.set", 35000, "sdk request");
+				throw new Error(sanitizeDiagnostic(error.message));
 			},
 			runExclusive: async (_, fn) => fn(),
 		};
@@ -169,7 +174,8 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 			expect(failure?.code).toBe("session_bind_failed");
 			expect(failure?.detail).toContain('"queueWaitMs":35000');
 			expect(failure?.detail).toContain('"cliSubcommand":"sdk request"');
-			expect(failure?.detail).toContain('"operation":"session.create"');
+			const operation = eventId === eventIds[1] ? "model.profile.set" : "session.create";
+			expect(failure?.detail).toContain(`"operation":"${operation}"`);
 		}
 
 		// Verify degraded readiness signal was recorded after 3rd failure
