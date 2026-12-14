@@ -83,10 +83,11 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 });
 
 test.each([
-	["skips a never-prompted stale slot for a newer queued slot", false, false],
-	["recovers both never-prompted slots from one catch-up batch", true, false],
-	["waits for the last catch-up lease before recovering the batch", true, true],
-] as const)("restart %s", async (_, sameBatch, staggered) => {
+	["skips a never-prompted stale slot for a newer queued slot", false, false, false],
+	["recovers both never-prompted slots from one catch-up batch", true, false, false],
+	["waits for the last catch-up lease before recovering the batch", true, true, false],
+	["keeps catch-up siblings together when a fence fails mid-claim", true, false, true],
+] as const)("restart %s", async (_, sameBatch, staggered, loseFence) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
 	const databasePath = join(directory, "gateway.db");
 	let database: Store | undefined;
@@ -152,9 +153,14 @@ test.each([
 				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" })));
 			},
 		});
+		const reopened = database;
+		let claims = 0;
 		pipeline = new MonitorPropagator({
 			database,
 			registry: new MonitorRegistry(database),
+			fencedUpdate: (id, lease, batch, at) =>
+				!(loseFence && ++claims === 2) &&
+				reopened.transaction((tx) => reopened.monitors.eventFencedUpdate(tx, id, lease, "batched", batch, at)),
 			sessionPort,
 			now: () => now,
 			memory: { enqueueExistingId() {} } as never,
@@ -162,13 +168,14 @@ test.each([
 			emit: () => {},
 		});
 		await pipeline.reconcile();
-		if (staggered) {
+		if (staggered || loseFence) {
+			expect(submitted).toEqual([]);
 			expect(database.monitors.eventGet(stale)).toMatchObject({
 				stage: "batched",
 				batch_id: "interrupted-batch",
-				dispatch_attempts: 0,
+				dispatch_attempts: loseFence ? 1 : 0,
 			});
-			expect(submitted).toEqual([]);
+			expect(database.monitors.eventGet(newest)?.batch_id).toBe("interrupted-batch");
 			now += 60_001;
 			await pipeline.reconcile();
 		}

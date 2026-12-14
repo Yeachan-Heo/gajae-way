@@ -1226,7 +1226,16 @@ export class MonitorPropagator {
 			);
 			return;
 		}
-		const batchId = crypto.randomUUID();
+		// A second interruption between per-event fences must not split a
+		// recovered catch-up batch. The lease ID still identifies this attempt.
+		const priorBatch = rows[0]?.batch_id;
+		const recoveringBatch =
+			monitor.trigger.kind === "cron" &&
+			rows.length > 1 &&
+			priorBatch != null &&
+			rows.every((row) => row.stage === "batched" && row.batch_id === priorBatch);
+		const batchId = recoveringBatch ? priorBatch : crypto.randomUUID();
+		const requireWholeBatch = resumeTurn !== undefined || recoveringBatch;
 		// Red-team blocker 1: acquire a durable lease per event BEFORE claiming the
 		// batch. The lease survives this process (owner token + expiry), so a new
 		// gateway process whose reconcile sees the stranded `batched` rows will NOT
@@ -1244,7 +1253,7 @@ export class MonitorPropagator {
 				leased.push(row);
 			}
 		}
-		if (!leased.length || (resumeTurn && leased.length !== rows.length)) {
+		if (!leased.length || (requireWholeBatch && leased.length !== rows.length)) {
 			for (const row of leased)
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
 			return;
@@ -1260,7 +1269,7 @@ export class MonitorPropagator {
 		for (const row of leased) {
 			if (this.#fencedUpdate(row.event_id, leaseId, batchId, now())) claimed.push(row);
 		}
-		if (!claimed.length || (resumeTurn && claimed.length !== leased.length)) {
+		if (!claimed.length || (requireWholeBatch && claimed.length !== leased.length)) {
 			// Ownership changed during the claim: release every acquired lease and
 			// let a later sweep reclaim any rows already moved to `batched`.
 			for (const row of leased)
