@@ -75,7 +75,7 @@ export class MonitorRegistry {
 			publication,
 			createdAt: new Date().toISOString(),
 		};
-		const publicationJson = record.publication ? JSON.stringify(record.publication) : null;
+		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
 		this.#database.transaction((tx) => {
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -155,10 +155,14 @@ export class MonitorRegistry {
 		return { records, invalid };
 	}
 	get(monitorId: string): MonitorRecord | undefined {
+		return this.#read(monitorId)?.record;
+	}
+	#read(monitorId: string) {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
 		try {
-			return rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+			const record = rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+			return { record, publicationJson: row.publication_json };
 		} catch {
 			return undefined;
 		}
@@ -175,8 +179,9 @@ export class MonitorRegistry {
 		if (schedule === undefined && Object.keys(patch).length === 0) throw new Error("monitor update requires a change");
 
 		return this.#database.transaction((tx) => {
-			const current = this.get(monitorId);
-			if (!current) return undefined;
+			const stored = this.#read(monitorId);
+			if (!stored) return undefined;
+			const current = stored.record;
 			let trigger = current.trigger;
 			if (patch.trigger !== undefined) {
 				if (!patch.trigger || typeof patch.trigger !== "object") throw new Error("invalid monitor trigger");
@@ -223,7 +228,13 @@ export class MonitorRegistry {
 			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
-			const publicationJson = updated.publication ? JSON.stringify(updated.publication) : null;
+			// Never persist the inferred mode as an explicit publication on unrelated edits.
+			const publicationJson =
+				patch.publication !== undefined
+					? JSON.stringify(patch.publication)
+					: patch.channelTarget !== undefined
+						? null
+						: stored.publicationJson;
 			// A changed schedule is checked like a new one; an unchanged stored one is left as it is
 			// (so an operator can still disable or rename a monitor saved before this check).
 			if (updated.trigger.kind === "cron" && (schedule !== undefined || patch.trigger !== undefined))

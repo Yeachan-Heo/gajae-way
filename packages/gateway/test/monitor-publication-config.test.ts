@@ -54,6 +54,25 @@ for (const channelTarget of [null, target]) {
 		}));
 }
 
+test("legacy routing remains inferred until publication is explicitly set", async () => {
+	const store = await Store.open(":memory:");
+	try {
+		const registry = new MonitorRegistry(store);
+		const { monitorId } = registry.add({ ...spec, channelTarget: target });
+		const stored = () => store.monitors.row(monitorId)?.publication_json;
+		expect(stored()).toBeNull();
+		registry.update({ monitorId, name: "renamed" });
+		expect(stored()).toBeNull();
+		registry.update({ monitorId, channelTarget: null });
+		expect(stored()).toBeNull();
+		registry.update({ monitorId, publication: { kind: "none" } });
+		registry.update({ monitorId, enabled: false });
+		expect(stored()).toBe(JSON.stringify({ kind: "none" }));
+	} finally {
+		store.close();
+	}
+});
+
 test("changing legacy channelTarget updates effective publication and explicit none clears old destination", () =>
 	fixture(async (registry) => {
 		const { monitorId } = registry.add({ ...spec, channelTarget: target });
