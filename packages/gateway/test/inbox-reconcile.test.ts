@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { OriginSilentAlerter } from "../src/ops/origin-silent";
 import {
+	completeInboundTurn,
 	deterministicBindHoldDeliveryId,
 	linkOpenEscalatedHoldNotices,
 	PersonaSessionManager,
@@ -258,6 +259,73 @@ test("#951 queued startup recovery settles legacy claims without a stale item no
 		await manager.stop();
 	}
 });
+
+for (const noticePosted of [false, true]) {
+	test(`#951 legacy terminal recovery repairs a persisted hold (noticePosted=${noticePosted})`, async () => {
+		await seed("accepted", true, "journaled");
+		db.transaction((tx) => {
+			db.inbox.claimTerminal(tx, "op-old", 0, "answer");
+			db.outbox.create(tx, { deliveryId: "answer", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
+			db.outbox.confirm(tx, "answer");
+		});
+		// A base-version crash left confirmed claims but no terminal-plan seal.
+		const notice = sweep().find((entry) => entry.payload?.text.startsWith("[inbox unresolved]"));
+		expect(notice).toBeDefined();
+		if (!notice) throw new Error("missing unresolved notice");
+		const noticeId = notice.deliveryId;
+		expect(receipt()?.outcome).toBe("held");
+		expect(db.outbox.get(noticeId)?.state).toBe("pending");
+		expect(() =>
+			db.transaction((tx) => {
+				sealTerminalPlan(db, "op-old");
+				completeInboundTurn(db, tx, "op-old");
+				expect(receipt()?.outcome).toBe("delivered");
+				throw new Error("rollback recovery");
+			}),
+		).toThrow("rollback recovery");
+		expect(db.inbox.turnRow("op-old")?.state).toBe("pending");
+		expect(receipt()?.outcome).toBe("held");
+		expect(db.outbox.get(noticeId)?.state).toBe("pending");
+		if (noticePosted) db.transaction((tx) => db.outbox.confirm(tx, noticeId));
+		db.close();
+		db = await Store.open(join(home, "gateway.db"));
+		const port = attachTestBrokerOwnership(db, new ScriptedSessionPort(), join(home, "agent"));
+		port.setSessionState("session", { repo: join(home, "workspace"), live: true });
+		port.seedOperation("op-old", "session", "terminal_ok", "answer");
+		const manager = new PersonaSessionManager({
+			database: db,
+			port,
+			instanceId: "restart",
+			repo: join(home, "workspace"),
+			onTurnStart: () => ({
+				text: "private task",
+				onTerminal: async ({ text }) => {
+					expect(text).toBe("answer");
+				},
+			}),
+		});
+		try {
+			await manager.recover();
+			expect(port.sendAttempts).toHaveLength(0);
+			expect(db.inbox.turnRow("op-old")?.state).toBe("done");
+			expect(receipt()).toMatchObject({
+				outcome: "delivered",
+				reason: "exact_terminal_deliveries_confirmed",
+				intervention: null,
+				evidence: { turnState: "done", terminalDeliveryIds: ["answer"] },
+			});
+			expect(db.outbox.get(noticeId)?.state).toBe(noticePosted ? "confirmed" : "expired");
+		} finally {
+			await manager.stop();
+		}
+		db.close();
+		db = await Store.open(join(home, "gateway.db"));
+		expect(receipt()?.outcome).toBe("delivered");
+		expect(db.outbox.get(noticeId)?.state).toBe(noticePosted ? "confirmed" : "expired");
+		expect(sweep().some((entry) => entry.payload?.text.startsWith("[inbox unresolved]"))).toBe(false);
+		expect(db.inbox.reconciliationReceipts()).toHaveLength(1);
+	});
+}
 
 for (const control of ["setModel", "setServiceTier"] as const) {
 	for (const outcome of ["success", "failure"] as const) {

@@ -158,6 +158,12 @@ export class OutboxGroup {
 		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts);
 	}
 
+	/** Cancel a queued notice whose obligation has resolved; never rewrite a posted or in-flight delivery. */
+	expirePending(tx: WriteTx, deliveryId: string): void {
+		if (this.get(deliveryId)?.state !== "pending") return;
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+	}
+
 	/** Terminal states are monotonic: late duplicate confirms/fails cannot rewrite them. */
 	confirm(tx: WriteTx, deliveryId: string): LedgerOutcome {
 		const row = this.get(deliveryId);

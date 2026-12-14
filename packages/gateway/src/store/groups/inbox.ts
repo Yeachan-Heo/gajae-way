@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { OpsCycleResult } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
@@ -13,6 +14,10 @@ export type InboxReconciliationReceipt = OpsCycleResult["inboxReconciliations"][
 
 export function inboxReconciliationKey(messageId: string, epoch: number, opRef?: string): string {
 	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify(opRef === undefined ? [messageId, epoch] : [messageId, epoch, opRef])}`;
+}
+
+export function inboxReconciliationNoticeId(messageId: string, epoch: number): string {
+	return `gw-s-${createHash("sha256").update(inboxReconciliationKey(messageId, epoch)).digest("hex").slice(0, 32)}`;
 }
 
 /** One durable platform or lane-report message and its turn lifecycle. */

@@ -9,10 +9,15 @@ import {
 } from "@gajae-gateway/protocol";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { threadMuteKey } from "../engagement/policy";
-import { completeInboundTurn, retryInboundTurn, terminalPlanMatches } from "../orchestrator/persona-session";
+import { completeInboundTurn, confirmedTerminalPlan, retryInboundTurn } from "../orchestrator/persona-session";
 import { sanitizeDiagnostic } from "../orchestrator/rebind";
 import type { Store } from "../store";
-import { type InboxReconciliationReceipt, inboxReconciliationKey, terminalDeliveryIds } from "../store/groups/inbox";
+import {
+	type InboxReconciliationReceipt,
+	inboxReconciliationKey,
+	inboxReconciliationNoticeId,
+	terminalDeliveryIds,
+} from "../store/groups/inbox";
 
 /**
  * Origin liveness, not process liveness (#688). On 2026-10-26 two Discord
@@ -219,30 +224,7 @@ export class OriginSilentAlerter {
 				const sendAttempted = database.inbox.sendAttempted(row.turn_op_ref);
 				const promptJournalPresent = database.inbox.promptJournalPresent(row.turn_op_ref);
 				const ids = terminalDeliveryIds(row.terminal_delivery_id);
-				// A filtered subset of malformed claims is not proof that every terminal part arrived.
-				let completeClaims = false;
-				try {
-					const claims: unknown = JSON.parse(row.terminal_delivery_id ?? "null");
-					completeClaims =
-						typeof claims === "object" &&
-						claims !== null &&
-						!Array.isArray(claims) &&
-						Object.keys(claims).length === ids.length &&
-						ids.every((_, index) => Object.hasOwn(claims, index)) &&
-						new Set(ids).size === ids.length;
-				} catch {
-					// Retain corrupt accounting as an intervention, never permission to replay.
-				}
-				const delivered =
-					row.turn_role === "trigger" &&
-					completeClaims &&
-					ids.length > 0 &&
-					row.terminal_delivery_id !== null &&
-					terminalPlanMatches(database, row.turn_op_ref, row.terminal_delivery_id) &&
-					ids.every((id) => {
-						const delivery = database.outbox.get(id);
-						return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
-					});
+				const delivered = confirmedTerminalPlan(database, row, ids);
 				const sameOwner = binding?.epoch === row.turn_epoch && binding?.sessionId === row.bound_session_id;
 				let outcome: InboxReconciliationReceipt["outcome"] = "held";
 				let reason = muted ? "thread_muted" : sameOwner ? "admission_unknown" : "ownership_changed";
@@ -298,7 +280,7 @@ export class OriginSilentAlerter {
 					queue(
 						"silent",
 						row.origin_key,
-						`gw-s-${createHash("sha256").update(key).digest("hex").slice(0, 32)}`,
+						inboxReconciliationNoticeId(row.message_id, row.turn_epoch),
 						`[inbox unresolved] ${displayKey(row.origin_key)} message=${displayKey(row.message_id)} op=${displayKey(row.turn_op_ref)} epoch=${row.turn_epoch} checked=${receipt.checkedAt} outcome=${reason} reason=${block.reason}. ${intervention}`,
 					);
 					itemNotices.add(row.origin_key);

@@ -31,6 +31,9 @@ import {
 	editedOriginalId,
 	type InboundMessageRow,
 	type InboundTurn,
+	type InboxReconciliationReceipt,
+	inboxReconciliationKey,
+	inboxReconciliationNoticeId,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -607,6 +610,65 @@ export function terminalPlanMatches(store: Store, opRef: string, claims: string)
 	return store.core.metaGet(terminalPlanKey(opRef)) === claims;
 }
 
+/** Only a sealed, contiguous plan with every part confirmed proves delivery. */
+export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	if (
+		row.turn_role !== "trigger" ||
+		!row.turn_op_ref ||
+		!row.terminal_delivery_id ||
+		!ids.length ||
+		!terminalPlanMatches(store, row.turn_op_ref, row.terminal_delivery_id)
+	)
+		return false;
+	try {
+		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (
+			!claims ||
+			typeof claims !== "object" ||
+			Array.isArray(claims) ||
+			Object.keys(claims).length !== ids.length ||
+			new Set(ids).size !== ids.length ||
+			!ids.every((_, index) => Object.hasOwn(claims, index))
+		)
+			return false;
+	} catch {
+		return false;
+	}
+	return ids.every((id) => {
+		const delivery = store.outbox.get(id);
+		return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
+	});
+}
+
+/** A sweep may have held legacy claims before recovery finished the terminal callback. */
+function resolveHeldReconciliation(store: Store, tx: WriteTx, row: InboundMessageRow, opRef: string): void {
+	if (row.turn_epoch === null || !row.terminal_delivery_id) return;
+	for (const key of [
+		inboxReconciliationKey(row.message_id, row.turn_epoch),
+		inboxReconciliationKey(row.message_id, row.turn_epoch, opRef),
+	]) {
+		const raw = store.core.metaGet(key);
+		if (!raw) continue;
+		const receipt = JSON.parse(raw) as InboxReconciliationReceipt;
+		if (receipt.opRef !== opRef || receipt.outcome !== "held") continue;
+		const ids = terminalDeliveryIds(row.terminal_delivery_id);
+		if (!confirmedTerminalPlan(store, row, ids)) return;
+		store.core.metaSet(
+			key,
+			JSON.stringify({
+				...receipt,
+				outcome: "delivered",
+				reason: "exact_terminal_deliveries_confirmed",
+				checkedAt: new Date().toISOString(),
+				intervention: null,
+				evidence: { ...receipt.evidence, turnState: "done", terminalDeliveryIds: ids },
+			} satisfies InboxReconciliationReceipt),
+		);
+		store.outbox.expirePending(tx, inboxReconciliationNoticeId(row.message_id, row.turn_epoch));
+		return;
+	}
+}
+
 /** Release refusal evidence only after this captured owner completes durably. */
 export function completeInboundTurn(
 	store: Store,
@@ -618,6 +680,7 @@ export function completeInboundTurn(
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
 	const trigger = store.inbox.turnRow(opRef);
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
+	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
 	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
