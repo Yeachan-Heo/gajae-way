@@ -951,10 +951,10 @@ export class WorkLaneManager {
 			this.#queueNotificationOrigin(notifyOriginKey ?? key);
 			const id = randomUUID();
 			const result = this.#db.transaction((tx): WorkQueueAddResult => {
-				if (
-					this.#db.workQueue.listQueuedOrigins().some((origin) => this.#db.workQueue.getByName(tx, origin, input.name))
-				)
-					return { queued: false, reason: "a lane with this name is already queued" };
+				const conflict = this.#db.workQueue.nameConflict(tx, key, input.name);
+				if (conflict === "quarantined")
+					return { queued: false, reason: "remove the quarantined queue entry before resubmitting this name" };
+				if (conflict === "queued") return { queued: false, reason: "a lane with this name is already queued" };
 				if (
 					this.#latestRuntime(input.name)?.settledAt === null ||
 					(this.#admissions.get(input.name)?.failedAt === undefined && this.#admissions.has(input.name))

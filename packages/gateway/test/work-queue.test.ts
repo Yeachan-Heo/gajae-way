@@ -476,6 +476,13 @@ test("authority cutover quarantines pending queue entries across startup until e
 	expect(f.db.inspectBrokerAuthority().openWork).toBe(0);
 	expect(f.db.core.collectOpenWork("replayable").work.queued).toEqual([]);
 	expect(f.db.core.collectOpenWork("quarantined").work.queued).toMatchObject([{ id, cutoverId }]);
+	const quarantinedEntries = f.entries();
+	expect(await f.manager.queueAdd({ name: "old", text: "task reviewed", cwd: f.directory })).toEqual({
+		queued: false,
+		reason: "remove the quarantined queue entry before resubmitting this name",
+	});
+	expect(f.port.sends).toHaveLength(0);
+	expect(f.entries()).toEqual(quarantinedEntries);
 	expect(await f.manager.queueRemove(originKey(origin), "old")).toEqual({ removed: true });
 	const reviewed = await f.manager.queueAdd({ name: "old", text: "task reviewed", cwd: f.directory });
 	if (!reviewed.queued) throw new Error(reviewed.reason);

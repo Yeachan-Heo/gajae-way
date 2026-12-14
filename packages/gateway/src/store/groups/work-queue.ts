@@ -102,6 +102,19 @@ export class WorkQueueGroup {
 		this.#db.prepare("UPDATE work_queue SET last_error = ? WHERE id = ? AND state = 'queued'").run(tx, error, id);
 	}
 
+	// Runnable names compete globally. Quarantine only reserves the local
+	// unique index slot until the operator explicitly removes the entry.
+	nameConflict(tx: WriteTx, originKey: string, name: string): "queued" | "quarantined" | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT CASE WHEN ${runnable} THEN 'queued' ELSE 'quarantined' END AS conflict
+				FROM work_queue WHERE state = 'queued' AND name = ? AND (conversation_origin_key = ? OR (${runnable}))
+				ORDER BY conversation_origin_key = ? DESC LIMIT 1`,
+			)
+			.getWithWrite(tx, name, originKey, originKey) as { conflict: "queued" | "quarantined" } | null;
+		return row?.conflict;
+	}
+
 	getByName(tx: WriteTx, originKey: string, name: string): WorkQueueRow | undefined {
 		return (
 			(this.#db
