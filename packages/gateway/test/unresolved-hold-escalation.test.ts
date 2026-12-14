@@ -2342,11 +2342,17 @@ test("late active evidence on an aged hold blocks an unreadable drain retry (#86
 		await expect(f.manager.drainForRestart("late-active-first", 35)).resolves.toBe("timed_out");
 		expect(probes).toBe(1);
 		expect(completed).toBe(false);
+		await expect(f.manager.cancelRestartDrain("late-active-first")).resolves.toBe(true);
+		// An unreadable retry must not overtake the still-pending active response.
+		await expect(f.manager.drainForRestart("late-active-overlap", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		expect(probes).toBeGreaterThan(1);
+		await expect(f.manager.cancelRestartDrain("late-active-overlap")).resolves.toBe(true);
 		resolve();
 		await until(() => completed);
-		await expect(f.manager.cancelRestartDrain("late-active-first")).resolves.toBe(true);
+		const beforeRetry = probes;
 		await expect(f.manager.drainForRestart("late-active-retry", 35)).resolves.toBe("timed_out");
-		expect(probes).toBeGreaterThan(1);
+		expect(probes).toBeGreaterThan(beforeRetry);
 		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
 		expect((await f.manager.listHolds())[0]?.wouldBlockDrain).toBe(true);
 	} finally {

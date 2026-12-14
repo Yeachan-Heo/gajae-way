@@ -1751,6 +1751,7 @@ type BoundTurn = PersonaTurnIdentity & {
 	answerWanted: boolean;
 	/** Only blocked restart probes are shared across the drain loop's short polling interval. */
 	restartDrainVerdict?: { checkedAtMs: number; blocked: true };
+	pendingRestartReads?: number;
 	activeUntilTerminal?: boolean;
 	/**
 	 * The relay that owned this turn is gone (died mid-turn, or the turn was
@@ -2030,6 +2031,9 @@ class OriginActor {
 		if (firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs) {
 			const report = await beforeDeadline(this.#restartDrainStatus(bound), deadlineMs);
 			if (!report || this.#stopped || this.#manager.stopped || report.operationRef !== opRef) return true;
+			// An inconclusive retry cannot outrun evidence still pending from a
+			// cancelled drain. A matching terminal read can settle it independently.
+			if (report.status.status === "unknown" && bound.pendingRestartReads) return true;
 			return (
 				bound.activeUntilTerminal === true ||
 				(report.status.status !== "unknown" && !isTerminalStatus(report.status.status))
@@ -2086,9 +2090,14 @@ class OriginActor {
 
 	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
 	async #restartDrainStatus(bound: BoundTurn): Promise<StatusReport> {
-		const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
-		if (!this.#stopped && !this.#manager.stopped) this.#recordActivity(bound, report);
-		return report;
+		bound.pendingRestartReads = (bound.pendingRestartReads ?? 0) + 1;
+		try {
+			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
+			if (!this.#stopped && !this.#manager.stopped) this.#recordActivity(bound, report);
+			return report;
+		} finally {
+			bound.pendingRestartReads--;
+		}
 	}
 
 	/** True unless the held operation is reported settled and its host process is proven exited. */
