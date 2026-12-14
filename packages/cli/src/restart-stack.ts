@@ -67,6 +67,10 @@ export interface RestartStep {
 	binaryModifiedAt?: string;
 	agentSync?: { readonly command: readonly string[]; readonly exitStatus: number; readonly error?: string };
 	detail?: string;
+	/** Broker recovery state: recovered (stop + restore succeeded), recovery_required (restore failed or not attempted), or not_attempted (conditions not met). */
+	brokerRecoveryState?: "recovered" | "recovery_required" | "not_attempted";
+	/** Reason for recovery state, if recovery_required or not_attempted. */
+	brokerRecoveryReason?: string;
 }
 
 export interface RestartReceipt {
@@ -173,6 +177,13 @@ class CommandUnsettledError extends Error {
 	constructor(command: readonly string[]) {
 		super(`command did not exit after SIGKILL: ${command.join(" ")}`);
 		this.name = "CommandUnsettledError";
+	}
+}
+
+class RestartDrainRejectedError extends Error {
+	constructor(message: string) {
+		super(message);
+		this.name = "RestartDrainRejectedError";
 	}
 }
 
@@ -706,17 +717,25 @@ async function runRestartStackWithLease(
 			throw restartDrain.superseded.reason instanceof Error
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
-		if (restartDrain !== undefined && !gatewayRestarted) await restartDrain.assertActive();
+		try {
+			if (restartDrain !== undefined && !gatewayRestarted) await restartDrain.assertActive();
+		} catch (error) {
+			// Prepare rejects as soon as an owner is pending, before the gateway
+			// sends its superseded event. Yield via cancel() without starting recovery.
+			if (
+				error instanceof ProtocolError &&
+				error.code === "verb_failed" &&
+				error.message === "restart drain is being superseded by an owner restart"
+			)
+				throw error;
+			throw new RestartDrainRejectedError(error instanceof Error ? error.message : String(error));
+		}
 		if (restartDrain?.superseded.aborted)
 			throw restartDrain.superseded.reason instanceof Error
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
 	};
-	const runServiceCommand = async (
-		command: readonly string[],
-		_runOptions?: { readonly allowFailure?: boolean },
-	): Promise<number> => {
-		await assertRestartDrain();
+	const runSettledCommand = async (command: readonly string[]): Promise<number> => {
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
@@ -744,6 +763,14 @@ async function runRestartStackWithLease(
 		} finally {
 			clearTimeout(timeout);
 		}
+		return status;
+	};
+	const runServiceCommand = async (
+		command: readonly string[],
+		_runOptions?: { readonly allowFailure?: boolean },
+	): Promise<number> => {
+		await assertRestartDrain();
+		const status = await runSettledCommand(command);
 		// Keep the lease until the manager command settles; a pending owner restart
 		// can then take over without racing the operation already in flight.
 		if (restartDrain?.superseded.aborted)
@@ -778,6 +805,10 @@ async function runRestartStackWithLease(
 	let previousPinVersion: string | undefined;
 	/** True once the broker step's start command for the new broker has succeeded. */
 	let brokerStepStartedNewBroker = false;
+	/** True once the broker stop command for an update has succeeded. */
+	let brokerStopSucceeded = false;
+	/** Drain error that occurred after broker stop (used to decide on recovery). */
+	let drainRejectionError: RestartDrainRejectedError | undefined;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -881,6 +912,9 @@ async function runRestartStackWithLease(
 				const stopStatus = await runServiceCommand(stopCommand);
 				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
 					throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
+				// An absent launchd job permits normal provisioning, but a failed
+				// bootout is not evidence that this update stopped the broker.
+				brokerStopSucceeded = stopStatus === 0;
 
 				const provisionCommand = [
 					join(binDir, "gajaeway-gateway"),
@@ -958,6 +992,17 @@ async function runRestartStackWithLease(
 				receipt.state = "indeterminate";
 				receipt.detail = step.detail;
 			}
+			// Track if this was a drain-rejection error (after broker stop, not supersession)
+			if (
+				step.label === "dev.gajaeway.broker" &&
+				receipt.trigger === "update" &&
+				brokerStopSucceeded &&
+				error instanceof RestartDrainRejectedError
+			) {
+				if (!restartDrain?.superseded.aborted) {
+					drainRejectionError = error;
+				}
+			}
 		}
 		if (step.label === "dev.gajaeway.gateway" && step.result === "ok") gatewayRestarted = true;
 		if (
@@ -971,6 +1016,84 @@ async function runRestartStackWithLease(
 		}
 		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
 			receipt.state = step.result === "stale" ? "stale" : "failed";
+
+			// Restore the broker if it was successfully stopped but a drain-rejection occurred
+			// (from assertActive, not from superseded). Only restore if the new broker
+			// hasn't been started yet (#929). Only attempt recovery for drain-rejection errors,
+			// not for other command failures or superseded drains (#929).
+			if (
+				step.label === "dev.gajaeway.broker" &&
+				brokerStopSucceeded &&
+				!brokerStepStartedNewBroker &&
+				receipt.trigger === "update" &&
+				drainRejectionError
+			) {
+				const originalFailure = step.detail;
+				step.brokerRecoveryState = "recovery_required";
+				step.brokerRecoveryReason = originalFailure;
+				try {
+					// Recovery launches the installed update's broker host, which checks
+					// gjc/current against its new release manifest, not the old pin.
+					// Skip the rejected drain assertion, but still wait for manager settlement.
+					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
+					const restoreIssuedAt = now();
+					const restoreStatus = await runSettledCommand(restoreCommand);
+					if (restoreStatus !== 0) {
+						step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
+						step.brokerRecoveryState = "recovery_required";
+						step.brokerRecoveryReason = step.detail;
+					} else {
+						// A verification failure does not mean the new process stopped.
+						brokerStepStartedNewBroker = true;
+						let verifyError: string | undefined;
+						let restored: RestartStepResult | undefined;
+						try {
+							await verifyStep(step, restoreIssuedAt);
+							restored = step.result;
+						} catch (error) {
+							// Capture the thrown verify error (P3)
+							verifyError = error instanceof Error ? error.message : String(error);
+						}
+						// After verifyStep, step.result could be any RestartStepResult; check if restoration succeeded
+						if (restored === "ok") {
+							// Broker successfully restored and verified; mark it as recovered
+							step.result = "failed"; // Keep result as failed since the step failed initially
+							step.detail = `${originalFailure}; broker recovered and verified`;
+							step.brokerRecoveryState = "recovered";
+							delete step.brokerRecoveryReason;
+						} else {
+							// Restore succeeded but verification failed
+							step.result = "failed";
+							const verifyMsg = verifyError ?? step.detail ?? "unknown reason";
+							step.detail = `${originalFailure}; broker restore verification failed: ${verifyMsg}`;
+							step.brokerRecoveryState = "recovery_required";
+							step.brokerRecoveryReason = step.detail;
+						}
+					}
+				} catch (restoreError) {
+					step.result = "failed";
+					step.detail = `${originalFailure}; broker restore error: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+					step.brokerRecoveryState = "recovery_required";
+					step.brokerRecoveryReason = step.detail;
+					if (restoreError instanceof RestartOperationIndeterminateError) {
+						receipt.state = "indeterminate";
+						receipt.detail = step.detail;
+					}
+				}
+			} else if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
+				// Broker step failed but conditions weren't met for recovery attempt
+				if (!brokerStopSucceeded) {
+					step.brokerRecoveryState = "not_attempted";
+					step.brokerRecoveryReason = "broker was not successfully stopped";
+				} else if (brokerStepStartedNewBroker) {
+					step.brokerRecoveryState = "not_attempted";
+					step.brokerRecoveryReason = "new broker was already started";
+				} else if (!drainRejectionError) {
+					step.brokerRecoveryState = "not_attempted";
+					step.brokerRecoveryReason = "failure was not a drain-rejection error";
+				}
+			}
+
 			// Restore the pin only when the broker step failed before it started the
 			// new broker (stop, provision, or start command failure); once the
 			// start command succeeded the new broker runs on the flipped pin, so a
@@ -1324,6 +1447,8 @@ export function renderRestartReceipt(
 			step.processStartedAt === undefined ? undefined : `started=${step.processStartedAt}`,
 			step.binaryModifiedAt === undefined ? undefined : `binary=${step.binaryModifiedAt}`,
 			step.agentSync?.error === undefined ? undefined : `agentSync.error=${step.agentSync.error}`,
+			step.brokerRecoveryState === undefined ? undefined : `recovery=${step.brokerRecoveryState}`,
+			step.brokerRecoveryReason === undefined ? undefined : `recoveryReason: ${step.brokerRecoveryReason}`,
 			step.detail,
 		].filter((fact) => fact !== undefined);
 		lines.push(`${step.label}: ${step.result}${facts.length > 0 ? ` ${facts.join(" ")}` : ""}`);

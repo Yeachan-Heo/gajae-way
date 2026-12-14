@@ -44,6 +44,7 @@ test.each([
 	"notice",
 	"completed",
 	"completed expiry answer",
+	"completed expiry pending notice",
 	"completed expiry miss",
 	"completed pending notice",
 	"completed inflight notice",
@@ -56,8 +57,8 @@ test.each([
 ])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
 	const legacyNotice = slot !== "empty";
 	const queued = slot === "queued then expired matching answer";
-	const unsettled = slot === "completed pending notice" || slot === "completed inflight notice";
-	const expiry = slot === "completed expiry answer" || slot === "completed expiry miss";
+	const unsettled = slot.endsWith("pending notice") || slot === "completed inflight notice";
+	const expiry = slot.startsWith("completed expiry ");
 	const completed =
 		slot.startsWith("completed") ||
 		queued ||

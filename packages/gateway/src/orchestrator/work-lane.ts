@@ -15,6 +15,7 @@ import {
 	validateOriginRef,
 	type WorkDirective,
 	type WorkDirectiveResult,
+	type WorkDisposeResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -78,6 +79,7 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
+import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
 
 const owners = new WeakSet<Store>();
@@ -211,6 +213,8 @@ export interface CheckStatusSnapshot {
 }
 
 export interface CheckStatusClient {
+	/** Only clients that rely on a named Git remote can rule out retries without one. */
+	readonly requiresGitRemote?: boolean;
 	/**
 	 * Snapshot the PR for `headSha`, preferring `prNumber` when supplied and
 	 * `branchName` when several exact-head PRs are available. Returns null only
@@ -241,6 +245,8 @@ export interface WorkLaneManagerOptions {
 	readonly notifyPersona?: (originKey: string) => void;
 	readonly deliverFallback?: (payload: ChatMessagePayload) => void;
 	readonly brokerGeneration?: () => number;
+	/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
+	readonly sweep?: SweepLimiter;
 	readonly pollMs?: number;
 	readonly waitTimeoutMs?: number;
 	/** How long consecutive host-gone verdicts must persist before a live observer settles `host_lost`. */
@@ -321,6 +327,7 @@ export class WorkLaneManager {
 	readonly #options: WorkLaneManagerOptions;
 	readonly #db: Store;
 	readonly #port: SessionPort;
+	readonly #sweep: SweepLimiter;
 	readonly #observers = new Map<string, Observer>();
 	/** Includes dropped observers no longer reachable through #observers. */
 	readonly #observerDisposals = new Set<Promise<void>>();
@@ -346,6 +353,7 @@ export class WorkLaneManager {
 		this.#options = options;
 		this.#db = options.database;
 		this.#port = options.port;
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		options.lanes.setRecoveryGate(() => this.recover());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
@@ -1162,13 +1170,16 @@ export class WorkLaneManager {
 				state: job.state,
 				reason: "the lane is awaiting PR checks; wait for check polling to settle it",
 			};
-		if (job?.state === "done")
+		if (job?.state === "done" || job?.state === "disposed")
 			return {
 				started: false,
 				held: true,
 				jobId,
 				state: job.state,
-				reason: "the lane is complete; retire it before creating another lane with this name",
+				reason:
+					job.state === "disposed"
+						? "the obligation was explicitly disposed; use a new lane name for new work"
+						: "the lane is complete; retire it before creating another lane with this name",
 			};
 		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
 			if (!input.resume)
@@ -1450,6 +1461,117 @@ export class WorkLaneManager {
 		if (!accepted) throw workError("work send acceptance uncertain", "send_acceptance_uncertain", latest);
 		return { started: true, jobId, opRef, sessionKey, sessionId: runtime.sessionId };
 	}
+	async dispose(params: unknown): Promise<WorkDisposeResult> {
+		const name = parseName(params);
+		const input = params as Record<string, unknown>;
+		for (const field of ["opRef", "reason", "evidence", "key"])
+			if (
+				typeof input[field] !== "string" ||
+				!(input[field] as string).trim() ||
+				(input[field] as string).length > 2048
+			)
+				throw new ProtocolError("invalid_params", `work.dispose requires ${field} (1-2048 characters)`);
+		if (input.dryRun !== undefined && typeof input.dryRun !== "boolean")
+			throw new ProtocolError("invalid_params", "dryRun must be boolean");
+		if (input.callerSessionId !== undefined && (typeof input.callerSessionId !== "string" || !input.callerSessionId))
+			throw new ProtocolError("unauthorized", "invalid caller session");
+		const opRef = input.opRef as string;
+		const key = input.key as string;
+		const reason = (input.reason as string).trim();
+		const evidence = (input.evidence as string).trim();
+		this.#live();
+		return this.#port.runExclusive(workSessionKey(name), async () => {
+			this.#live();
+			const authorize = () => {
+				if (input.callerSessionId === undefined) return "local-operator";
+				const caller = this.#db.bindings.originForSessionId(input.callerSessionId as string);
+				const runtime = this.#latestRuntime(name);
+				const owner = runtime && runtimeAuthorizationOwner(runtime);
+				const configuredOwner = this.#options.ownerTarget?.();
+				if (
+					!caller ||
+					caller.startsWith(WORK_SESSION_PREFIX) ||
+					(caller !== (owner?.kind === "persona" ? owner.originKey : owner?.rootOriginKey) &&
+						caller !== (configuredOwner ? originKey(configuredOwner) : undefined))
+				)
+					throw new ProtocolError("unauthorized", "work.dispose requires the owning conversation or operator");
+				return caller;
+			};
+			const actor = authorize();
+			const validate = () => {
+				const job = this.#job(name, true)!;
+				if (job.attempts.at(-1)?.opRef !== opRef) throw new ProtocolError("invalid_params", "dispose attempt changed");
+				if (this.#db.bindings.getSessionRecord(workSessionKey(name))?.sessionId)
+					throw new ProtocolError("invalid_params", "dispose requires an unbound lane");
+				if (job.disposition) {
+					if (
+						job.disposition.key !== key ||
+						job.disposition.reason !== reason ||
+						job.disposition.evidence !== evidence ||
+						job.disposition.actor !== actor
+					)
+						throw new ProtocolError("invalid_params", "conflicting disposition");
+					return job;
+				}
+				const attempt = job.attempts.at(-1)!;
+				const authority = this.#db.bindings.brokerAuthority();
+				if (
+					authority &&
+					this.#db.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify([attempt.sessionId, opRef]))
+						?.state === "pending"
+				)
+					throw new ProtocolError("invalid_params", "dispose attempt dispatch pending");
+				if (
+					job.state !== "awaiting_operator" ||
+					!attempt.endedAt ||
+					!attempt.endState ||
+					["running", "accepted"].includes(attempt.endState) ||
+					this.#db.work.workAttemptOpenByLane(laneJobIdentity(name).laneKey) ||
+					this.#admissions.has(name)
+				)
+					throw new ProtocolError("invalid_params", "dispose requires a settled awaiting_operator attempt");
+				return job;
+			};
+			let job = validate();
+			if (!job.disposition) {
+				const attempt = job.attempts.at(-1)!;
+				let terminal = false;
+				try {
+					const result = await this.#port.status({ sessionId: attempt.sessionId, repo: job.lane.worktreePath, opRef });
+					terminal =
+						result.operationRef === opRef &&
+						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
+						(result.status.status === "terminal_ok" || result.status.status === "failed") &&
+						result.status.receiptState === "present";
+				} catch {
+					/* Liveness must independently prove absence below. */
+				}
+				if (!terminal) {
+					const live = await this.#port.liveness?.({ sessionId: attempt.sessionId, repo: job.lane.worktreePath });
+					if (!live || live.live !== false || live.disowned)
+						throw new ProtocolError("invalid_params", "dispose execution end unproven");
+				}
+			}
+			// No await between revalidation and the journaled write; rollback covers both state and audit.
+			return this.#db.transaction((tx) => {
+				this.#live();
+				authorize();
+				job = validate();
+				const disposition = job.disposition ?? {
+					key,
+					opRef,
+					actor,
+					reason,
+					evidence,
+					at: this.#at(),
+					priorState: "awaiting_operator" as const,
+				};
+				if (!job.disposition && input.dryRun !== true)
+					this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
+			});
+		});
+	}
 	async status(params: unknown): Promise<WorkStatusResult> {
 		const name = parseName(params);
 		const admission = this.#job(name) ? undefined : this.#admissions.get(name);
@@ -1501,6 +1623,7 @@ export class WorkLaneManager {
 			jobId: job.jobId,
 			state: job.state,
 			sessionId: this.#db.bindings.getSessionRecord(key)?.sessionId ?? "",
+			...(job.disposition ? { disposition: job.disposition } : {}),
 			lastActivityAt: this.#db.bindings.workLaneRows().find((row) => row.origin_key === key)?.last_activity_at ?? null,
 			attempt: attempt
 				? {
@@ -1727,7 +1850,9 @@ export class WorkLaneManager {
 		observer.timer = setTimeout(() => {
 			observer.timer = undefined;
 			if (!this.#current(observer)) return;
-			observer.task = this.#tick(observer)
+			// Observer polling is a sweep: its CLI reads share the process-wide sweep read bound.
+			observer.task = this.#sweep
+				.run(() => this.#tick(observer))
 				.then(
 					() => {
 						this.#failures.delete(opRef);
@@ -2365,6 +2490,7 @@ export class WorkLaneManager {
 					facts.branch &&
 					facts.branch !== "HEAD" &&
 					facts.pushed !== false &&
+					!facts.noCheckRepository &&
 					checks === undefined &&
 					this.#options.checkStatusClient
 				) {
@@ -2795,7 +2921,7 @@ export class WorkLaneManager {
 					continue;
 				}
 				if (row.state !== "pending") continue;
-				if (job.state === "aborted") {
+				if (job.state === "aborted" || job.state === "disposed") {
 					this.#fallbackLaneReport(row, "parent_aborted");
 					continue;
 				}
@@ -2934,6 +3060,7 @@ export class WorkLaneManager {
 			job.state === "awaiting_operator" ||
 			job.state === "awaiting_checks" ||
 			job.state === "stalled" ||
+			job.state === "disposed" ||
 			job.state === "done" ||
 			job.state === "aborted"
 		)
@@ -3124,7 +3251,7 @@ export class WorkLaneManager {
 				let status: PromptStatusBody | undefined;
 				let statusError: unknown;
 				try {
-					status = await this.#query(runtime, observer.tail);
+					status = await this.#sweep.run(() => this.#query(runtime, observer.tail));
 				} catch (error) {
 					/* Liveness decides whether authority can be recovered. */
 					statusError = error;
@@ -3182,7 +3309,10 @@ export class WorkLaneManager {
 				}
 				let live: { live: boolean | undefined; disowned: boolean } = { live: undefined, disowned: false };
 				try {
-					live = (await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd })) ?? live;
+					live =
+						(await this.#sweep.run(
+							async () => await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd }),
+						)) ?? live;
 				} catch {
 					/* Indeterminate authority is not a replay permit. */
 				}
@@ -3995,6 +4125,7 @@ async function collectRepoFacts(
 			branch?: string;
 			/** true/false when known; null when remote probes were unavailable. */
 			pushed?: boolean | null;
+			noCheckRepository?: boolean;
 			/** Known branch head shared by every configured push URL. */
 			remoteHeadSha?: string;
 			/** null: no PR has this exact head; absent: not pushed, no client, or the lookup failed. */
@@ -4027,7 +4158,17 @@ async function collectRepoFacts(
 				.map((url) => url.trim())
 				.filter(Boolean);
 			if (pushUrlsResult.exitCode !== 0) {
+				// A direct URL push leaves no named remote. Only rule out lookup
+				// retries, not publication, when the client needs a remote.
 				result.pushed = null;
+				if (pushUrlsResult.exitCode === 2 && checkClient?.requiresGitRemote) {
+					try {
+						const remotes = await runGit(["-C", worktreePath, "remote"], { timeoutMs: timeouts.local });
+						result.noCheckRepository = remotes.exitCode === 0 && remotes.stdout.trim() === "";
+					} catch {
+						// A failed listing cannot rule out another remote.
+					}
+				}
 			} else if (pushUrls.length === 0) {
 				result.pushed = false;
 			} else {

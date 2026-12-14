@@ -5,6 +5,7 @@ import { isAbsolute, join, resolve } from "node:path";
 import type {
 	MonitorEventOperatorResult,
 	MonitorEventRecord,
+	MonitorInvalidRecord,
 	MonitorRecord,
 	MonitorScheduleProjection,
 	MonitorUpdateParams,
@@ -32,7 +33,6 @@ import {
 	ProtocolError,
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
-
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
 
@@ -69,9 +69,26 @@ import {
 import { type RunSetupOptions, runSetup } from "./setup";
 import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
 
+/**
+ * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
+ * Use this to sanitize untrusted error messages before logging to prevent control-character smuggling.
+ */
+function stripControlCharacters(value: string): string {
+	let stripped = "";
+	for (const character of value) {
+		const code = character.codePointAt(0) ?? 0;
+		if ((code >= 0 && code <= 0x1f) || code === 0x7f) {
+			stripped += " ";
+		} else {
+			stripped += character;
+		}
+	}
+	return stripped;
+}
+
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number } = {},
+	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
 ): Promise<GajaewayClient> {
 	return GajaewayClient.connectSocketWithBackoff(path, { ...options, deadlineMs: 30_000 });
 }
@@ -131,7 +148,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID|--owner ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -504,12 +521,13 @@ export function sloExitCode(result: OpsSloResult): number {
 }
 
 const OPS_USAGE =
-	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
+	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
 
-const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--json]";
+const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json] (1-300 seconds)";
 
-function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; json: boolean } {
+function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; json: boolean; waitMs: number } {
 	const params: { limit?: number; offset?: number } = {};
+	let waitMs = 0;
 	const seen = new Set<string>();
 	let json = false;
 	for (let index = 0; index < args.length; index++) {
@@ -519,7 +537,7 @@ function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; j
 			json = true;
 			continue;
 		}
-		if (flag !== "--limit" && flag !== "--offset") throw new Error(OPS_CYCLE_USAGE);
+		if (flag !== "--limit" && flag !== "--offset" && flag !== "--wait") throw new Error(OPS_CYCLE_USAGE);
 		if (seen.has(flag)) throw new Error(OPS_CYCLE_USAGE);
 		seen.add(flag);
 		const value = args[++index];
@@ -529,9 +547,48 @@ function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; j
 		if (flag === "--limit") {
 			if (number < 1 || number > OPS_CYCLE_MAX_LIMIT) throw new Error(OPS_CYCLE_USAGE);
 			params.limit = number;
+		} else if (flag === "--wait") {
+			if (number < 1 || number > 300) throw new Error(OPS_CYCLE_USAGE);
+			waitMs = number * 1000;
 		} else params.offset = number;
 	}
-	return { params, json };
+	return { params, json, waitMs };
+}
+
+async function readCycle(client: GajaewayClient, params: OpsCycleParams, waitMs: number): Promise<OpsCycleResult> {
+	async function snapshot() {
+		const result = await client.opsCycle(params);
+		if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
+		requireCycleMonitorFailureDiagnostics(result);
+		return result;
+	}
+	let result = await snapshot();
+	if (!waitMs || !cycleExitCode(result)) return result;
+
+	// Boot reconciliation runs asynchronously. Bound even a stalled follow-up
+	// request; on expiry report the last gated snapshot, never a synthetic pass.
+	const deadline = performance.now() + waitMs;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), waitMs);
+	});
+	try {
+		while (cycleExitCode(result)) {
+			// A fractional final sleep can round down and spin requests until expiry.
+			if (deadline - performance.now() <= 500) {
+				await expired;
+				break;
+			}
+			await Bun.sleep(500);
+			if (performance.now() >= deadline) break;
+			const next = await Promise.race([snapshot(), expired]);
+			if (!next || performance.now() >= deadline) break;
+			result = next;
+		}
+		return result;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 function parseOpsSloArgs(args: readonly string[]): { params: OpsSloParams; json: boolean } {
@@ -741,7 +798,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 	try {
 		switch (parsed.command) {
 			case "status": {
-				const client = await connectGatewaySocket(parsed.socket);
+				// A socket accepted during restart can go silent before hello completes.
+				// Leave room to reconnect without retrying or shortening gateway.status.
+				const client = await connectGatewaySocket(parsed.socket, { negotiationTimeoutMs: 10_000 });
 				try {
 					console.log(JSON.stringify(await client.status()));
 				} finally {
@@ -922,9 +981,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						console.log(JSON.stringify(await client.request("ops.redeliver", redeliverParams)));
 					else if (command === "integrity") console.log(JSON.stringify(await client.request("ops.integrity")));
 					else if (cycle) {
-						const result = await client.opsCycle(cycle.params);
-						if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
-						requireCycleMonitorFailureDiagnostics(result);
+						const result = await readCycle(client, cycle.params, cycle.waitMs);
 						if (cycle.json) console.log(JSON.stringify(result));
 						else for (const line of renderCycle(result)) console.log(line);
 						// Fail-closed: a gated/degraded cycle exits non-zero even though the
@@ -1024,7 +1081,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						const result = await client.request<{
 							monitors: MonitorRecord[];
 							schedules: Record<string, MonitorScheduleProjection>;
+							invalid?: MonitorInvalidRecord[];
 						}>("monitor.list");
+						for (const bad of result.invalid ?? []) {
+							const escapedId = stripControlCharacters(bad.monitorId);
+							const escapedName = stripControlCharacters(bad.name);
+							const escapedReason = stripControlCharacters(bad.reason);
+							console.error(
+								`invalid monitor ${escapedId} (${escapedName})${bad.loadable ? "" : " does not run"}: ${escapedReason}. ${
+									bad.loadable
+										? `Fix it with: gajaeway monitors update ${escapedId} --schedule "<five-field cron>"`
+										: `Remove it with: gajaeway monitors remove ${escapedId}`
+								}`,
+							);
+						}
 						const rows: MonitorListRow[] = result.monitors.map((monitor) => ({
 							monitor,
 							schedule: result.schedules[monitor.monitorId] ?? null,
@@ -1069,6 +1139,55 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, ...args] = parsed.rest;
 				const usage =
 					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+				if (command === "dispose") {
+					const [name, ...flags] = args;
+					const values: Record<string, string> = {};
+					let dryRun = false;
+					const disposeUsage =
+						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]";
+					if (!name || name.startsWith("--")) throw new Error(disposeUsage);
+					for (let i = 0; i < flags.length; i++) {
+						const flag = flags[i];
+						if (flag === "--dry-run" && !dryRun) {
+							dryRun = true;
+							continue;
+						}
+						const value = flags[i + 1];
+						if (
+							!flag ||
+							!value ||
+							!["--op-ref", "--reason", "--evidence", "--key"].includes(flag) ||
+							values[flag] !== undefined ||
+							!value.trim() ||
+							value.startsWith("--")
+						)
+							throw new Error(disposeUsage);
+						values[flag] = value;
+						i++;
+					}
+					const opRef = values["--op-ref"],
+						reason = values["--reason"],
+						evidence = values["--evidence"],
+						key = values["--key"];
+					if (!opRef || !reason || !evidence || !key) throw new Error(disposeUsage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const result = await client.request("work.dispose", {
+							name,
+							opRef,
+							reason,
+							evidence,
+							key,
+							dryRun,
+							...(callerSessionId ? { callerSessionId } : {}),
+						});
+						console.log(JSON.stringify(result, null, 2));
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
@@ -1179,10 +1298,12 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}`
 										: `not retired: ${result.reason}`,
 								);
+								if (!result.retired) process.exitCode = 1;
 							}
 						} else {
 							const result = await client.request<WorkJobsResult>("work.jobs", jobsPage);
 							for (const job of result.jobs) {
+								if (job.disposition) console.log(`disposition: ${JSON.stringify(job.disposition)}`);
 								// lane_key is the stored `work-<name>`; print the name work.retire accepts.
 								const name = job.lane_key.startsWith("work-") ? job.lane_key.slice("work-".length) : job.lane_key;
 								const state = job.quarantined
