@@ -1720,6 +1720,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	 * Undefined values retain the identity of already-consumed occurrences.
 	 */
 	humanSteerTexts: Map<string, string | undefined>;
+	/** A replayed host user row cannot consume another identical pending steer. */
+	seenUserEventIds: Set<string>;
 	retired: boolean;
 	detached: boolean;
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
@@ -2858,6 +2860,7 @@ class OriginActor {
 			...(tail ? { tail } : {}),
 			lifecycle,
 			humanSteerTexts: new Map(),
+			seenUserEventIds: new Set(),
 			retired,
 			detached,
 			tailTerminalObserved: false,
@@ -3343,6 +3346,7 @@ class OriginActor {
 			tail,
 			lifecycle,
 			humanSteerTexts: new Map(),
+			seenUserEventIds: new Set(),
 			retired: false,
 			detached: false,
 			tailTerminalObserved: false,
@@ -4827,7 +4831,9 @@ class OriginActor {
 		if (frame.steerEcho) {
 			const echoed = messageText(frame.payload.content)?.trim();
 			let human = false;
-			if (echoed !== undefined) {
+			const replay = frame.eventId !== undefined && bound.seenUserEventIds.has(frame.eventId);
+			if (frame.eventId !== undefined) bound.seenUserEventIds.add(frame.eventId);
+			if (!replay && echoed !== undefined) {
 				for (const [clientRef, text] of bound.humanSteerTexts) {
 					if (text !== echoed) continue;
 					bound.humanSteerTexts.set(clientRef, undefined);
@@ -5614,6 +5620,7 @@ class OriginActor {
 
 	async #settleAfterTerminal(bound: BoundTurn, resetApplied = false): Promise<void> {
 		bound.humanSteerTexts.clear();
+		bound.seenUserEventIds.clear();
 		if (this.#observer && this.#observer.epoch !== this.#epoch()) await this.#closeObserver("epoch_changed");
 		if (this.#observer?.sessionId === bound.sessionId && (bound.stallHostTerminated || bound.stallHostTerminating))
 			await this.#closeObserver("host_terminated");
@@ -5984,6 +5991,7 @@ class OriginActor {
 	/** Drops actor tracking for a turn that is already closed durably, then serves anything queued behind it. */
 	async #forgetClosed(bound: BoundTurn): Promise<void> {
 		bound.humanSteerTexts.clear();
+		bound.seenUserEventIds.clear();
 		this.#holdSweeps.delete(bound.turn.opRef);
 		this.#producerPresentLogged.delete(bound.turn.opRef);
 		this.#clearStallReconciliation(bound);

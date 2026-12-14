@@ -1617,9 +1617,11 @@ for (const refuseSecond of [false, true]) {
 			expect(port.steers).toHaveLength(2);
 			expect(port.steers[0]!.text).toBe(port.steers[1]!.text);
 			const send = port.sends[0]!;
-			for (let index = 0; index < 3; index++) port.emitSteerEcho(send.sessionId, port.steers[0]!.text, `echo-${index}`);
-			for (let attempt = 0; attempt < 200 && echoes.length < 3; attempt++) await Bun.sleep(5);
-			expect(echoes).toEqual(refuseSecond ? [true, false, false] : [true, true, false]);
+			// A replay of the first host message must not spend the second occurrence.
+			for (const id of ["echo-1", "echo-1", "echo-2", "extra"])
+				port.emitSteerEcho(send.sessionId, port.steers[0]!.text, id);
+			for (let attempt = 0; attempt < 200 && echoes.length < 4; attempt++) await Bun.sleep(5);
+			expect(echoes).toEqual([true, false, !refuseSecond, false]);
 		} finally {
 			await manager.stop();
 			database.close();
