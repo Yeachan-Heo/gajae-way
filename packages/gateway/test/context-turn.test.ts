@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { GatewayConfig } from "../src/config";
 import { initializeMemory } from "../src/memory/doctrine";
 import { BUILT_IN_AXES } from "../src/memory/registry";
+import { PERSONA_COMPACTION_TOKENS } from "../src/orchestrator/persona-session";
 import type { SessionPort } from "../src/orchestrator/session-port";
 import { buildSessionBootstrap } from "../src/persona/bootstrap";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
@@ -399,6 +400,55 @@ test("epoch bootstrap commits on first terminal success and is not repeated afte
 	send(client, "bootstrap-after-restart", "after restart");
 	await waitUntil(() => preambles.length === 3);
 	expect(preambles[2]).not.toContain("## Session bootstrap");
+	client.close();
+});
+
+test("a persisted epoch restores bootstrap on restart compaction and on context loss with an AGENTS.md edit", async () => {
+	const gatewayConfig = await config();
+	const agents = join(directory, "workspace", "AGENTS.md");
+	await mkdir(join(directory, "workspace"), { recursive: true });
+	await writeFile(agents, "original instructions");
+	let database = await Store.open(gatewayConfig.dbPath);
+	const preambles: string[] = [];
+	const sessionPort: SessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => ({ sessionId: `session-${key}-${epoch}` }),
+		respond: async (_session, _text, preamble) => {
+			preambles.push(preamble ?? "");
+			return "ok";
+		},
+	});
+	let { client } = await start(gatewayConfig, database, sessionPort);
+	send(client, "initial", "first request");
+	await waitUntil(() => database.bindings.getSessionBootstrap(ORIGIN_KEY)?.lastBootstrappedEpoch === 0);
+	const marker = /bootstrap-id: (session-bootstrap:[a-f0-9]+)/.exec(preambles[0] ?? "")?.[1];
+	expect(marker).toBeString();
+	client.close();
+	await server?.stop();
+	server = undefined;
+
+	database = await Store.open(gatewayConfig.dbPath);
+	expect(database.bindings.getSessionBootstrap(ORIGIN_KEY)?.lastBootstrappedEpoch).toBe(0);
+	let usage = { percent: 80, tokens: PERSONA_COMPACTION_TOKENS };
+	sessionPort.contextUsage = async () => usage;
+	sessionPort.runCompaction = async () => ({ status: "succeeded" });
+	({ client } = await start(gatewayConfig, database, sessionPort));
+	send(client, "compact", "first request after restart");
+	await waitUntil(() => preambles.length === 2);
+	expect(preambles[1]?.match(/## Session bootstrap/g)).toHaveLength(1);
+	expect(preambles[1]).toContain(`bootstrap-id: ${marker}`);
+
+	usage = { percent: 20, tokens: 50000 };
+	send(client, "baseline", "new baseline");
+	await waitUntil(() => preambles.length === 3);
+	expect(preambles[2]).not.toContain("## Session bootstrap");
+
+	await writeFile(agents, "revised workspace instructions");
+	usage = { percent: 10, tokens: 25000 };
+	send(client, "shrink", "after context loss");
+	await waitUntil(() => preambles.length === 4);
+	expect(preambles[3]?.match(/## Session bootstrap/g)).toHaveLength(1);
+	expect(preambles[3]).toContain(`bootstrap-id: ${marker}`);
+	expect(preambles[3]?.match(/revised workspace instructions/g)).toHaveLength(1);
 	client.close();
 });
 
