@@ -45,10 +45,13 @@ test.each([
 	"old",
 	"matching answer",
 	"expired matching answer",
+	"queued then expired matching answer",
 	"confirmed matching answer",
 ])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
 	const legacyNotice = slot !== "empty";
-	const completed = slot === "completed" || slot === "expired matching answer" || slot === "confirmed matching answer";
+	const queued = slot === "queued then expired matching answer";
+	const completed =
+		slot === "completed" || queued || slot === "expired matching answer" || slot === "confirmed matching answer";
 	const answer = slot.endsWith("matching answer") ? TERMINAL_TEXT_UNRECOVERABLE_NOTICE : "LATE-ANSWER";
 	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-terminal-")));
 	const workspace = join(home, "workspace");
@@ -120,7 +123,7 @@ test.each([
 			});
 			if (slot === "expired matching answer") {
 				for (let i = 0; i < 5; i++) db.outbox.fail(tx, legacyId);
-			} else db.outbox.confirm(tx, legacyId);
+			} else if (!queued) db.outbox.confirm(tx, legacyId);
 			if (completed || slot === "old") db.inbox.turnComplete(tx, opRef);
 		});
 		if (slot === "notice") {
@@ -169,10 +172,22 @@ test.each([
 		await until(() => db.core.metaGet(lateKey) !== undefined, "completed base trigger was skipped", 3000);
 		expect(rows()).toHaveLength(1);
 		port.pending.delete(opRef);
+		const before = db.core.metaGet(lateKey);
 		offsetMs += 3 * MINUTE;
 		await restart();
+		if (queued) {
+			// A proven match must not duplicate a retryable notice or retire its watch.
+			await until(() => db.core.metaGet(lateKey) !== before, "matching answer was not probed");
+			expect(db.core.metaGet(lateKey)).toBeDefined();
+			expect(rows()).toHaveLength(1);
+			db.transaction((tx) => {
+				for (let i = 0; i < 5; i++) db.outbox.fail(tx, legacyId);
+			});
+			offsetMs += 9 * MINUTE;
+			await restart();
+		}
 		await until(() => db.core.metaGet(lateKey) === undefined, "adopted watch was not cleared");
-		expect(db.outbox.get(legacyId)?.state).toBe(slot === "expired matching answer" ? "expired" : "confirmed");
+		expect(db.outbox.get(legacyId)?.state).toBe(queued || slot === "expired matching answer" ? "expired" : "confirmed");
 		if (slot === "confirmed matching answer") {
 			expect(rows()).toHaveLength(1);
 			return;
