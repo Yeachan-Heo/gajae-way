@@ -366,42 +366,61 @@ test("cold-start recovery waits for both gateway client and Discord user", async
 });
 
 test("an active thread gap is recovered once through its configured parent", async () => {
-	const cursorPath = join(home, "thread-gap", "recovery-cursor.json");
-	const missed = message(snowflakeFromTimestamp(Date.now() - 60_000), {
+	await exerciseThreadGap(false);
+});
+
+test("a thread first discovered after restore and restart replays beyond bootstrap", async () => {
+	await exerciseThreadGap(true);
+});
+
+async function exerciseThreadGap(restore: boolean) {
+	const cursorPath = join(home, restore ? "thread-restore" : "thread-gap", "recovery-cursor.json");
+	const missed = message(snowflakeFromTimestamp(Date.now() - (restore ? 25 * 86400_000 : 60_000)), {
 		channel: { id: "thread-1", parentId: "channel-1", isThread: () => true, name: "monitor" },
 	});
 	const thread = Object.assign(fakeChannel([missed]), { id: "thread-1", parentId: "channel-1" });
+	let visible = !restore;
 	const parent = Object.assign(fakeChannel([]), {
 		threads: {
-			fetchActive: async () => ({ threads: [thread] }),
+			fetchActive: async () => ({ threads: visible ? [thread] : [] }),
 			fetchArchived: async () => ({ threads: [], hasMore: false }),
 		},
 	});
 	const sent: string[] = [];
-	const gateway = new ReconnectingGateway(
-		"socket",
-		{ channels: { fetch: async (id: string) => (id === "thread-1" ? thread : parent) } },
-		{ tokenFile: "token", token: "redacted", configPath: "config", channels: { "channel-1": {} } } as never,
-		undefined,
-		undefined,
-		cursorPath,
-		() => bot,
-		{
-			request: async (verb: string, params?: unknown) => {
-				if (verb === "gateway.status") return { database: { identity: "test-db" } };
-				sent.push((params as { messageId: string }).messageId);
-				return {};
-			},
-			onChatMessage: () => () => {},
-		} as never,
-		async () => {},
-	);
+	const connect = () =>
+		new ReconnectingGateway(
+			"socket",
+			{ channels: { fetch: async (id: string) => (id === "thread-1" ? thread : parent) } },
+			{ tokenFile: "token", token: "redacted", configPath: "config", channels: { "channel-1": {} } } as never,
+			undefined,
+			undefined,
+			cursorPath,
+			() => bot,
+			{
+				request: async (verb: string, params?: unknown) => {
+					if (verb === "gateway.status") return { database: { identity: "test-db" } };
+					sent.push((params as { messageId: string }).messageId);
+					return {};
+				},
+				onChatMessage: () => () => {},
+			} as never,
+			async () => {},
+		);
+	if (restore) {
+		await saveRecoveryCursors(cursorPath, { ...cursorState({}), gatewayDbIdentity: "previous" });
+		const initial = connect();
+		await initial.recoverMissedMessages();
+		await initial.cursorsFlushed;
+		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("test-db");
+		visible = true;
+	}
+	const gateway = connect();
 	await gateway.recoverMissedMessages();
 	expect(sent).toEqual([missed.id]);
 	expect((await loadRecoveryCursors(cursorPath)).recoveredThrough["thread-1"]).toBe(missed.id);
 	await gateway.recoverMissedMessages();
 	expect(sent).toEqual([missed.id]);
-});
+}
 
 test("a rejected identity probe holds recovery instead of advancing a stale cursor", async () => {
 	const cursorPath = join(home, "identity-probe-failure", "recovery-cursor.json");

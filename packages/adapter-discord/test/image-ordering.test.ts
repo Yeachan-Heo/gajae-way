@@ -526,7 +526,16 @@ test("a cursor-store write failure does not block image delivery or duplicate it
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("acked");
 		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([id]);
 		expect(JSON.parse(await readFile(join(home, "image-outbox.json"), "utf8"))).toEqual([
-			{ messageId: id, channelId, completed: true, completedAt: expect.any(Number), declined: true, dm: true },
+			{
+				messageId: id,
+				channelId,
+				completed: true,
+				completedAt: expect.any(Number),
+				declined: true,
+				dm: true,
+				sourceIdentity: expect.any(String),
+				sourceText: "describe this",
+			},
 		]);
 		await rm(cursorPath, { recursive: true });
 		await saveRecoveryCursors(cursorPath, emptyCursors());
@@ -1108,7 +1117,16 @@ test("a duplicate live image event is coalesced while its first send is settling
 		await bounded(waiter);
 		expect(sends).toBe(2);
 		expect(JSON.parse(await readFile(join(home, "image-outbox.json"), "utf8"))).toEqual([
-			{ messageId: id, channelId, completed: true, completedAt: expect.any(Number), declined: true, dm: true },
+			{
+				messageId: id,
+				channelId,
+				completed: true,
+				completedAt: expect.any(Number),
+				declined: true,
+				dm: true,
+				sourceIdentity: expect.any(String),
+				sourceText: "describe this",
+			},
 		]);
 	} finally {
 		cleanupTimers();
@@ -1834,6 +1852,82 @@ test("a history join inherits a capacity hold from the live owner", async () => 
 		expect(await bounded(adapter.processImage(message as never, engagement!))).toBe("skip");
 		await bounded(waiter, 2_000);
 		expect(requests).toEqual([]);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
+test("offline edited completed DM image is not redelivered after gateway replacement", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-offline-edited-completed-dm-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const channelId = "offline-edited-completed-dm";
+	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const original = dmMessage(id, channelId, true);
+	const edited = {
+		...original,
+		attachments: [
+			{ name: "replacement.png", contentType: "image/png", url: "https://cdn.discordapp.com/replacement.png" },
+		],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	const fetched: string[] = [];
+	try {
+		await saveRecoveryCursors(cursorPath, emptyCursors());
+		const adapter = gateway(
+			cursorPath,
+			async () => ({ messages: { fetch: async () => original } }),
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "test-db" } } : { engaged: true, turnId: "original-turn" },
+		);
+		const engagement = decideInbound(original as never, bot, {});
+		expect(engagement).toBeDefined();
+		expect(await bounded(adapter.processImage(original as never, engagement!))).toBe("acked");
+		await adapter.cursorsFlushed;
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([id]);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
+			{ messageId: id, channelId, dm: true, completed: true },
+		]);
+
+		// Restart from the adapter's own completion record, not a hand-built tombstone.
+		const restarted = gateway(
+			cursorPath,
+			async (requested) => {
+				fetched.push(requested);
+				return {
+					messages: {
+						fetch: async (query: unknown) => {
+							if (singleFetchId(query) === id) return edited;
+							const after = historyAfter(query);
+							return after && BigInt(after) < BigInt(id) ? [edited] : [];
+						},
+					},
+				};
+			},
+			requests,
+			{},
+			async (verb) =>
+				verb === "gateway.status"
+					? { database: { identity: "replacement-db" } }
+					: { engaged: true, turnId: "unexpected-redelivery" },
+		);
+		await bounded(restarted.recoverMissedMessages());
+		await restarted.cursorsFlushed;
+		expect(fetched).toContain(channelId);
+		expect((await loadRecoveryCursors(cursorPath)).gatewayDbIdentity).toBe("replacement-db");
+		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([id]);
+		expect(restarted.deadLetters).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ messageId: id, summary: "image source changed after the message was edited" }),
+			]),
+		);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toMatchObject([
+			{ messageId: id, channelId, terminal: true },
+		]);
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });

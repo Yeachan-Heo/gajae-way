@@ -100,6 +100,8 @@ export interface RecoveryCursorState {
 	readonly sequence: number;
 	/** Inode of the gateway database seen at the last cursor write; detects operator restore. */
 	readonly gatewayDbIdentity?: string;
+	/** Parents whose as-yet undiscovered threads need the full replay lookback. */
+	readonly restoredThreadParents?: readonly string[];
 }
 
 export type RecoveryGateResult = "acked" | "declined" | "duplicate" | "unavailable";
@@ -214,6 +216,9 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		// collide with old ones and the retention order would be wrong after a restart.
 		sequence: Math.max(stored, ...seqs, 0),
 		...(typeof record.gatewayDbIdentity === "string" ? { gatewayDbIdentity: record.gatewayDbIdentity } : {}),
+		...(Array.isArray(record.restoredThreadParents)
+			? { restoredThreadParents: record.restoredThreadParents.filter((id): id is string => typeof id === "string") }
+			: {}),
 	};
 }
 

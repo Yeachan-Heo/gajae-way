@@ -43,7 +43,7 @@ import {
 	type StatusReactionsMode,
 } from "./config";
 import { GatewayDownAlarm, lastLogLine } from "./down-alert";
-import { ImageOutbox, ImageOutboxCapacityError, type PendingImage } from "./image-outbox";
+import { ImageOutbox, ImageOutboxCapacityError, imageReplayEvidence, type PendingImage } from "./image-outbox";
 import { type DiscordMessageOriginShape, discordMessageOrigin } from "./origin";
 import { loadDiscordMedia, parseDiscordMedia } from "./outgoing-attachments";
 import {
@@ -3021,7 +3021,8 @@ export class ReconnectingGateway {
 			completed: true,
 			completedAt: Date.now(),
 			...(verdict === "declined" ? { declined: true } : {}),
-			...(entry.dm ? { dm: true } : {}),
+			// A restored DM is fetched again. Keep its admission evidence, not the request bytes.
+			...(entry.dm ? { dm: true, ...imageReplayEvidence(entry) } : {}),
 		});
 		return "acked";
 	}
@@ -3362,6 +3363,19 @@ export class ReconnectingGateway {
 						if (this.notePartialDiscovery(conversationId)) incomplete = true;
 					}
 					if (this.#unreadableRecoveryTargets.has(conversationId)) blocked.add(conversationId);
+					// Discovery can lag the restore by multiple passes or a restart. Seed only
+					// missing cursors, before pending images and history choose their horizon.
+					if (result.threadIds.length && this.#cursors.restoredThreadParents?.includes(conversationId)) {
+						const recoveredThrough = { ...this.#cursors.recoveredThrough };
+						const floor = snowflakeFromTimestamp(now - IMAGE_REPLAY_RETENTION_MS);
+						let changed = false;
+						for (const id of result.threadIds) {
+							if (recoveredThrough[id] || this.#cursors.quarantined[id]) continue;
+							recoveredThrough[id] = floor;
+							changed = true;
+						}
+						if (changed) this.persist({ ...this.#cursors, recoveredThrough });
+					}
 					for (const threadId of result.threadIds) {
 						if (seen.has(threadId)) continue;
 						this.#recoverableIds.add(threadId);
@@ -3981,7 +3995,7 @@ export class ReconnectingGateway {
 			// Completed DMs remain recovery targets even when the live set is full.
 			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
 				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
-			next = { ...next, knownDms, recoveredThrough };
+			next = { ...next, knownDms, recoveredThrough, restoredThreadParents: Object.keys(this.config.channels ?? {}) };
 			// Persist the rewind and DM discovery while completion tombstones still
 			// exist. A crash or cursor write failure must not lose the only durable
 			// reference to a non-enumerable DM before the restore can replay it.

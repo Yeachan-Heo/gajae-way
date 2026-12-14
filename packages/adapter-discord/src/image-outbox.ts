@@ -32,6 +32,13 @@ export type PendingImage = {
 	readonly deferred?: boolean;
 };
 
+export function imageReplayEvidence({ sourceIdentity, sourceText }: PendingImage) {
+	return {
+		...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
+		...(sourceText !== undefined ? { sourceText } : {}),
+	};
+}
+
 const SNOWFLAKE = /^\d{1,20}$/;
 /** New unresolved intents are refused past this bound; existing intents keep retrying. */
 const MAX_UNRESOLVED_IMAGES = 1_000;
@@ -268,7 +275,9 @@ export class ImageOutbox {
 			if (!entries.some((entry) => entry.completed)) return;
 			const kept: PendingImage[] = entries.flatMap((entry) => {
 				if (!entry.completed) return [entry];
-				return entry.dm ? [{ messageId: entry.messageId, channelId: entry.channelId, dm: true, restored: true }] : [];
+				if (!entry.dm) return [];
+				const { messageId, channelId } = entry;
+				return [{ messageId, channelId, ...imageReplayEvidence(entry), dm: true, restored: true }];
 			});
 			await writeEntries(this.#path, kept);
 			this.#entries = kept;
