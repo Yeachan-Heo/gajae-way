@@ -158,9 +158,8 @@ test.each([
 		pipeline = new MonitorPropagator({
 			database,
 			registry: new MonitorRegistry(database),
-			fencedUpdate: (id, lease, batch, at) =>
-				!(loseFence && ++claims === 2) &&
-				reopened.transaction((tx) => reopened.monitors.eventFencedUpdate(tx, id, lease, "batched", batch, at)),
+			fencedUpdate: (tx, id, lease, batch, at) =>
+				!(loseFence && ++claims === 2) && reopened.monitors.eventFencedUpdate(tx, id, lease, "batched", batch, at),
 			sessionPort,
 			now: () => now,
 			memory: { enqueueExistingId() {} } as never,
@@ -188,6 +187,82 @@ test.each([
 	} finally {
 		await pipeline?.drain();
 		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("initial catch-up fences publish together and legacy mixed batches recover separately", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
+	const path = join(directory, "gateway.db");
+	const database = await Store.open(path);
+	const reader = await Store.open(path);
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "legacy",
+		trigger: { kind: "cron", schedule: "* * * * *" },
+		eventTypes: ["changed"],
+		overlap: "queue",
+	});
+	const now = Math.ceil(Date.now() / 60000) * 60000 + 60000;
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_, text) => JSON.stringify(events(text).map(({ eventId }) => ({ eventId, note: "recorded" }))),
+	});
+	function events(text: string) {
+		return JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+	}
+	const calls: { ids: string[]; budget?: number }[] = [];
+	const request = sessionPort.request.bind(sessionPort);
+	sessionPort.request = (input) => {
+		calls.push({ ids: events(input.text).map((e) => e.eventId), budget: input.maxWaitMs });
+		return request(input);
+	};
+	const visible: string[] = [];
+	let firstId: string | undefined;
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		now: () => now,
+		fencedUpdate: (tx, id, lease, batch, at) => {
+			const ok = database.monitors.eventFencedUpdate(tx, id, lease, "batched", batch, at);
+			firstId ??= id;
+			visible.push(reader.monitors.eventGet(firstId)!.stage);
+			return ok;
+		},
+		memory: { enqueueExistingId() {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+	});
+	try {
+		const fire = (at: number) => pipeline.submitSlot(monitor.monitorId, "changed", {}, new Date(at))!;
+		fire(now - 60000);
+		fire(now);
+		await pipeline.reconcile();
+		expect(calls).toHaveLength(0);
+		await Bun.sleep(350);
+		expect(visible).toEqual(["admitted", "admitted"]);
+		expect(calls[0]?.ids).toHaveLength(2);
+		const manual = crypto.randomUUID();
+		const scheduled = crypto.randomUUID();
+		database.transaction((tx) => {
+			const event = { monitorId: monitor.monitorId, eventType: "changed", payloadJson: "{}" };
+			database.monitors.slotClaimWithEvent(tx, {
+				...event,
+				eventId: scheduled,
+				slotAt: new Date(now + 60000).toISOString(),
+				overlap: "queue",
+			});
+			database.monitors.eventCreate(tx, { ...event, eventId: manual, firedAt: new Date(now + 120000).toISOString() });
+			for (const id of [manual, scheduled]) database.monitors.eventUpdate(tx, id, "batched", "legacy");
+		});
+		await pipeline.reconcile();
+		expect(calls.slice(1)).toContainEqual({ ids: [scheduled], budget: 120000 });
+		expect(calls.slice(1)).toContainEqual({ ids: [manual], budget: undefined });
+	} finally {
+		await pipeline.drain();
+		reader.close();
+		database.close();
 		await rm(directory, { recursive: true, force: true });
 	}
 });

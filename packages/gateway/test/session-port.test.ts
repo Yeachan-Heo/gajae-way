@@ -2304,6 +2304,66 @@ test("request keeps observing an accepted op on the CLI when its relay tears mid
 	expect(relay.requests.filter((request) => request.operation === "turn.prompt")).toHaveLength(1);
 });
 
+for (const stalled of [
+	"submission",
+	"status",
+	"status-fallback",
+	"send-recovery",
+	"busy-retry",
+	"busy-probe",
+	"busy-sleep",
+] as const) {
+	test(`request maxWaitMs bounds a stalled ${stalled} without cancelling or replacing the operation`, async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+		const repo = join(home, "workspace");
+		const opRef = "gw-deadline-1";
+		await createOwnedSessionFixture(database, authority, { sessionId: "sdk-1", repo, originKey: "deadline", epoch: 0 });
+		let submissions = 0;
+		const relay = scriptedRelay((request) => {
+			if (request.operation === "turn.prompt") {
+				submissions++;
+				if (stalled.startsWith("busy") && submissions === 1) return { ok: false, error: { code: "busy" } };
+				if (stalled.startsWith("status")) return { ok: true, result: { accepted: true, clientRef: opRef } };
+				if (stalled === "send-recovery") return { ok: false, error: { code: "client_ref_conflict" } };
+			}
+			if (stalled === "status-fallback") relay.streams[0]!.close();
+			return new Promise(() => {});
+		});
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			cli: async () =>
+				stalled === "busy-probe" || stalled === "status-fallback"
+					? await new Promise(() => {})
+					: { exitCode: 1, stdout: "", stderr: "unavailable" },
+			tailRunner: new TailRunner({ stream: relay.spawn, repo, requestTimeoutMs: 5_000 }),
+			...(stalled === "busy-retry" ? { sleep: async () => {} } : {}),
+		});
+		const started = Date.now();
+		const failure = await port
+			.request({ sessionId: "sdk-1", repo, text: "go", opRef, maxWaitMs: 50 })
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect((failure as SessionRequestTimeoutError).sessionId).toBe("sdk-1");
+		expect((failure as SessionRequestTimeoutError).opRef).toBe(opRef);
+		expect((failure as SessionRequestTimeoutError).lastStatus.operationRef).toBe(opRef);
+		expect(submissions).toBe(stalled === "busy-retry" ? 2 : 1);
+		const intent = database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", opRef]));
+		expect(intent?.operationRef).toBe(opRef);
+		expect(intent?.state).toBe(
+			stalled === "busy-probe" || stalled === "busy-sleep" || stalled.startsWith("status") ? "complete" : "pending",
+		);
+		expect(
+			relay.requests.every((request) => request.operation === "turn.prompt" || request.operation === "turn.result"),
+		).toBe(true);
+		await Bun.sleep(60);
+		expect(submissions).toBe(stalled === "busy-retry" ? 2 : 1);
+	});
+}
+
 // Issue #9: the bounded request wait was a fixed wall-clock cap. Long monitor
 // turns (canonicalize, townhall) legitimately run 25-40 minutes while emitting
 // tool activity the whole way, and were killed as SessionRequestTimeoutError

@@ -2545,6 +2545,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 
 	async function dispatchWithPriorPointer(options: {
 		priorStatus: PriorStatus;
+		manualCron?: boolean;
 		currentSessionId?: string;
 		priorSessionId?: string;
 		priorReceiptState?: "missing" | "unknown";
@@ -2583,7 +2584,12 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			eventTypes: ["test.event"],
 		});
 		db.transaction((tx) => {
-			const pointer = JSON.stringify({ sessionId: priorSessionId, opRef: priorOpRef, eventIds });
+			const pointer = JSON.stringify({
+				sessionId: priorSessionId,
+				opRef: priorOpRef,
+				eventIds,
+				manualCron: options.manualCron,
+			});
 			for (const id of eventIds) {
 				db.monitors.eventCreate(tx, {
 					eventId: id,
@@ -2655,7 +2661,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		const statusCalls: Array<{ sessionId: string; opRef: string }> = [];
 		sessionPort.status = async (input) => {
 			statusCalls.push({ sessionId: input.sessionId, opRef: input.opRef });
-			if (input.opRef !== priorOpRef) return originalStatus(input);
+			if (input.opRef !== priorOpRef || requests > 0) return originalStatus(input);
 			if (options.priorStatus === "throws") throw new Error("broker_unavailable");
 			return {
 				operationRef: input.opRef,
@@ -2697,8 +2703,15 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		expect(result.statusCalls).toContainEqual({ sessionId: result.priorSessionId, opRef: result.priorOpRef });
 	}
 
-	test("a saved cron turn without a retained slot is probed without restarting a wait", async () => {
+	test("a legacy slotless manual cron pointer keeps waiting on the same operation", async () => {
 		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight" });
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(1);
+		expect(result.pointerAtPrompt()).toContain(result.priorOpRef);
+	});
+
+	test("a known scheduled turn without a retained slot is probed without restarting a wait", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight", manualCron: false });
 		expectOldPointerStatus(result);
 		expect(result.requests).toBe(0);
 		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);

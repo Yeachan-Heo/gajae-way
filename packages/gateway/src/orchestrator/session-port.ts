@@ -57,6 +57,9 @@ import {
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
+type RequestObservation = <T>(work: () => Promise<T>) => Promise<T>;
+const observeWithoutDeadline: RequestObservation = (work) => work();
+
 /** `anthropic/claude-opus-5-5:xhigh` → model id + thinking level; a string without a known level suffix is returned whole. */
 export function splitThinkingSuffix(selection: string): { readonly model: string; readonly thinking?: string } {
 	const at = selection.lastIndexOf(":");
@@ -1529,6 +1532,10 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	async send(input: SessionSendInput): Promise<SendReceipt> {
+		return this.#send(input);
+	}
+
+	async #send(input: SessionSendInput, observe: RequestObservation = observeWithoutDeadline): Promise<SendReceipt> {
 		this.#assertOwned(input);
 		assertValidOpRef(input.opRef);
 		if (input.text.trim().length === 0) throw new OpRefError("prompt text must not be empty");
@@ -1570,8 +1577,8 @@ export class BrokerSessionPort implements SessionPort {
 		try {
 			const receipt =
 				intent.resumed && !isBrokerPromptBusyRefusal(intent)
-					? await this.#acceptedPrompt(input, relay)
-					: await this.#submitPrompt(input, relay, intent, text);
+					? await observe(() => this.#acceptedPrompt(input, relay))
+					: await this.#submitPrompt(input, relay, intent, text, observe);
 			return this.#completePromptOperation(intent, receipt);
 		} finally {
 			if (!input.relay) await relay.close();
@@ -1604,10 +1611,11 @@ export class BrokerSessionPort implements SessionPort {
 		relay: TailHandle,
 		intent: BrokerOperationRecord,
 		text: string,
+		observe: RequestObservation,
 	): Promise<SendReceipt> {
 		if (input.model) {
 			try {
-				await this.setModel({ sessionId: input.sessionId, repo: input.repo, selection: input.model });
+				await observe(() => this.setModel({ sessionId: input.sessionId, repo: input.repo, selection: input.model! }));
 			} catch (error) {
 				// Model selection is preflight: no turn.prompt was issued yet.
 				if (!isBrokerPromptBusyRefusal(intent)) this.#releaseOperation(intent);
@@ -1636,13 +1644,14 @@ export class BrokerSessionPort implements SessionPort {
 		let progressAt = this.#now();
 		let nextSampleAt = 0;
 		for (;;) {
+			await observe(() => Promise.resolve());
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
 			if (retryingBusy) {
 				submission = this.#database.transaction((tx) =>
 					this.#database.bindings.rearmBrokerPromptOperation(tx, this.#authority, submission),
 				);
 				if (submission.state === "complete") return JSON.parse(submission.resultJson!) as SendReceipt;
-				if (submission.resumed) return await this.#acceptedPrompt(input, relay);
+				if (submission.resumed) return await observe(() => this.#acceptedPrompt(input, relay));
 			}
 			try {
 				this.#database.bindings.assertAuthority(this.#authority);
@@ -1652,14 +1661,16 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			let response: RelayResponse;
 			try {
-				response = await relay.control(
-					"turn.prompt",
-					{
-						text,
-						clientRef: input.opRef,
-						...(input.images?.length ? { images: input.images } : {}),
-					},
-					{ beforeWrite: input.beforeWrite, onPayloadTooLarge: input.onPayloadTooLarge },
+				response = await observe(() =>
+					relay.control(
+						"turn.prompt",
+						{
+							text,
+							clientRef: input.opRef,
+							...(input.images?.length ? { images: input.images } : {}),
+						},
+						{ beforeWrite: input.beforeWrite, onPayloadTooLarge: input.onPayloadTooLarge },
+					),
 				);
 			} catch (error) {
 				// The retry never reached the host (relay gone before the frame was
@@ -1707,7 +1718,7 @@ export class BrokerSessionPort implements SessionPort {
 			const sampledAt = this.#now();
 			if (sampledAt >= nextSampleAt) {
 				nextSampleAt = sampledAt + BUSY_PROGRESS_SAMPLE_MS;
-				const sample = await this.#busyProgress(input);
+				const sample = await observe(() => this.#busyProgress(input));
 				// An incomplete sample is not evidence of a stall: restart the clock.
 				if (sample === undefined || sample !== progress) {
 					progress = sample;
@@ -1721,7 +1732,7 @@ export class BrokerSessionPort implements SessionPort {
 				waited = true;
 				console.info(`session_busy_wait session=${input.sessionId} opRef=${input.opRef}`);
 			}
-			await this.#sleep(BUSY_POLL_MS);
+			await observe(() => this.#sleep(BUSY_POLL_MS));
 		}
 	}
 
@@ -2283,6 +2294,33 @@ export class BrokerSessionPort implements SessionPort {
 		// the handle's frames only feed the stall alarm and the activity lease.
 		let lastActivityAt = this.#now();
 		const waitUntil = lastActivityAt + (input.maxWaitMs ?? Infinity);
+		let lastStatus: StatusReport = {
+			operationRef: input.opRef,
+			status: { status: "unknown", clientRef: input.opRef },
+			summaryCompleted: false,
+		};
+		// This bounds observation, not execution: never abort the host or discard
+		// the journal identity when a relay response does not arrive in time.
+		const observe: RequestObservation = async (work) => {
+			if (waitUntil === Infinity) return work();
+			const timeout = () => new SessionRequestTimeoutError(input.sessionId, input.opRef, lastStatus);
+			const remaining = waitUntil - this.#now();
+			if (remaining <= 0) throw timeout();
+			// Monthly schedules can exceed the timer range; the relay's own
+			// per-call timeout is shorter than that remaining budget.
+			if (remaining > 2_147_483_647) return work();
+			let timer: ReturnType<typeof setTimeout> | undefined;
+			try {
+				return await Promise.race([
+					work(),
+					new Promise<never>((_, reject) => {
+						timer = setTimeout(() => reject(timeout()), remaining);
+					}),
+				]);
+			} finally {
+				clearTimeout(timer);
+			}
+		};
 		let relay: TailHandle;
 		try {
 			relay = await this.attachTail({
@@ -2309,12 +2347,14 @@ export class BrokerSessionPort implements SessionPort {
 		const target = { sessionId: input.sessionId, repo: input.repo, opRef: input.opRef };
 		const readStatus = async (): Promise<StatusReport> => {
 			try {
-				return await this.status({ ...target, relay });
+				lastStatus = await observe(() => this.status({ ...target, relay }));
+				return lastStatus;
 			} catch (error) {
 				if (!isRelayTransportFailure(error)) throw markSessionRequestStep(error, "status");
 				console.error(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
 				try {
-					return await this.status(target);
+					lastStatus = await observe(() => this.status(target));
+					return lastStatus;
 				} catch (fallbackError) {
 					throw markSessionRequestStep(fallbackError, "status");
 				}
@@ -2333,19 +2373,23 @@ export class BrokerSessionPort implements SessionPort {
 			let receipt: SendReceipt;
 			let status: StatusReport | undefined;
 			try {
-				receipt = await this.send({
-					...input,
-					relay,
-					...(input.maxWaitMs === undefined
-						? {}
-						: {
-								busyWaitMs: Math.min(input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS, Math.max(0, waitUntil - this.#now())),
-							}),
-				});
+				receipt = await this.#send(
+					{
+						...input,
+						relay,
+						...(input.maxWaitMs === undefined
+							? {}
+							: {
+									busyWaitMs: Math.min(input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS, Math.max(0, waitUntil - this.#now())),
+								}),
+					},
+					observe,
+				);
 				relay.correlate(input.opRef, receipt);
 			} catch (sendError) {
 				if (sendError instanceof BrokerAuthorityError) throw markSessionRequestStep(sendError, "authority");
 				const taggedSendError = markSessionRequestStep(sendError, "send");
+				if (sendError instanceof SessionRequestTimeoutError) throw taggedSendError;
 				// Preserve local validation/fingerprint or journal-identity errors.
 				// Recovery must not disguise them as a prior operation's success.
 				if (sendError instanceof OpRefError) throw taggedSendError;
@@ -2357,7 +2401,8 @@ export class BrokerSessionPort implements SessionPort {
 					status = await readStatus();
 				} catch (statusError) {
 					const taggedStatusError = markSessionRequestStep(statusError, "status");
-					if (statusError instanceof BrokerAuthorityError) throw taggedStatusError;
+					if (statusError instanceof BrokerAuthorityError || statusError instanceof SessionRequestTimeoutError)
+						throw taggedStatusError;
 					throw taggedSendError;
 				}
 				if (status.status.status === "unknown") throw taggedSendError;
@@ -2372,7 +2417,7 @@ export class BrokerSessionPort implements SessionPort {
 			status ??= await readStatus();
 			while (!isTerminalStatus(status.status.status) && this.#now() < Math.min(lastActivityAt + leaseMs, waitUntil)) {
 				this.checkStalls();
-				await this.#sleep(Math.min(pollMs, Math.max(0, waitUntil - this.#now())));
+				await observe(() => this.#sleep(Math.min(pollMs, Math.max(0, waitUntil - this.#now()))));
 				status = await readStatus();
 			}
 			if (!isTerminalStatus(status.status.status))

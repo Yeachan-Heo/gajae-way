@@ -327,7 +327,7 @@ export class MonitorPropagator {
 	readonly #onReadinessSuccess: ((input: { readonly originKey: string; readonly at: number }) => void) | undefined;
 	readonly #now: () => number;
 	readonly #acquireLease: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
-	readonly #fencedUpdate: (eventId: string, leaseId: string, batchId: string, now: number) => boolean;
+	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 	#batches = new Map<string, { eventIds: string[]; timer: ReturnType<typeof setTimeout> }>();
 	/** Event ids this process is dispatching right now, so reconcile never double-runs them. */
 	#inFlight = new Set<string>();
@@ -398,7 +398,7 @@ export class MonitorPropagator {
 		 */
 		acquireLease?: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
 		/** Injectable fenced-batching seam (tests): defaults to the durable fenced update. */
-		fencedUpdate?: (eventId: string, leaseId: string, batchId: string, now: number) => boolean;
+		fencedUpdate?: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 		/** Native-compaction seam. Defaults to the honest `unavailable` port. */
 		compaction?: CompactionPort;
 		/**
@@ -437,10 +437,8 @@ export class MonitorPropagator {
 				));
 		this.#fencedUpdate =
 			options.fencedUpdate ??
-			((eventId, lease, batch, at) =>
-				this.#database.transaction((tx) =>
-					this.#database.monitors.eventFencedUpdate(tx, eventId, lease, "batched", batch, at),
-				));
+			((tx, eventId, lease, batch, at) =>
+				this.#database.monitors.eventFencedUpdate(tx, eventId, lease, "batched", batch, at));
 		this.#compaction = options.compaction ?? unavailableCompactionPort;
 		this.#contextFailureRollThreshold = options.contextFailureRollThreshold ?? MONITOR_CONTEXT_FAILURE_ROLL_THRESHOLD;
 		this.#protocolFailureRollThreshold =
@@ -726,6 +724,9 @@ export class MonitorPropagator {
 			await this.#recoverUnresolvedTurns();
 			// Replay oldest-first: recovery must re-author events in the order they fired.
 			const resumedAuthoringEvents = new Set<string>();
+			// Startup catch-up is already admitted but still inside its burst window.
+			// Leave these events to their timer instead of replaying them as singletons.
+			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
 				const row = this.#database.monitors.eventGet(candidate.event_id);
@@ -1107,7 +1108,10 @@ export class MonitorPropagator {
 		const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
 		let rows: MonitorEventDbRow[];
 		if (raw === undefined && row.stage === "batched" && row.batch_id && this.#database.monitors.isScheduledSlot(row)) {
-			rows = this.#database.monitors.eventsByBatch(row.batch_id).filter((member) => member.stage === "batched");
+			// Legacy batches could also contain manual submissions. Recover those separately.
+			rows = this.#database.monitors
+				.eventsByBatch(row.batch_id)
+				.filter((member) => member.stage === "batched" && this.#database.monitors.isScheduledSlot(member));
 			if (rows.length < 2 || !rows.some((member) => member.event_id === row.event_id)) return undefined;
 			// Per-event leases can expire between sweeps. Defer instead of falling
 			// back to a singleton that its still-leased sibling could supersede.
@@ -1264,11 +1268,11 @@ export class MonitorPropagator {
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
 			return;
 		}
-		// Fence the initial stage claim: only rows we still own transition.
-		const claimed: typeof leased = [];
-		for (const row of leased) {
-			if (this.#fencedUpdate(row.event_id, leaseId, batchId, now())) claimed.push(row);
-		}
+		// Publish membership in one commit: a crash between fences must not
+		// leave a catch-up sibling looking like a separate, newer batch.
+		const claimed = this.#database.transaction((tx) =>
+			leased.filter((row) => this.#fencedUpdate(tx, row.event_id, leaseId, batchId, now())),
+		);
 		if (!claimed.length || (requireWholeBatch && claimed.length !== leased.length)) {
 			// Ownership changed during the claim: release every acquired lease and
 			// let a later sweep reclaim any rows already moved to `batched`.
@@ -1398,10 +1402,12 @@ export class MonitorPropagator {
 					if (!claimed.length) return;
 				}
 				// A catch-up batch covers the window through its newest surviving slot.
-				const slot =
-					monitor.trigger.kind === "cron" && claimed.every((row) => this.#database.monitors.isScheduledSlot(row))
-						? claimed.reduce((latest, row) => (row.fired_at > latest.fired_at ? row : latest))
-						: undefined;
+				// A saved mixed turn is indivisible; its scheduled members still bound the wait.
+				const scheduled =
+					monitor.trigger.kind === "cron" ? claimed.filter((row) => this.#database.monitors.isScheduledSlot(row)) : [];
+				const slot = scheduled.length
+					? scheduled.reduce((latest, row) => (row.fired_at > latest.fired_at ? row : latest))
+					: undefined;
 				const period = slot && cronPeriodMs(monitor, slot.fired_at);
 				const deadline = slot && period ? Date.parse(slot.fired_at) + period : undefined;
 				if (period && period <= 2_147_483_647) {
@@ -1697,9 +1703,8 @@ export class MonitorPropagator {
 					sessionId,
 					opRef,
 					eventIds: authoringEventIds,
-					...(monitor.trigger.kind === "cron" &&
-					(reusedOpRef === undefined ? !slot : (resumeTurn ?? savedTurn)?.manualCron)
-						? { manualCron: true }
+					...(monitor.trigger.kind === "cron"
+						? { manualCron: reusedOpRef === undefined || slot ? !slot : (resumeTurn ?? savedTurn)?.manualCron }
 						: {}),
 					...(resumeTurn?.sizeRolled || (reusedOpRef !== undefined && savedTurn?.sizeRolled)
 						? { sizeRolled: true }
@@ -1733,8 +1738,8 @@ export class MonitorPropagator {
 					opRef,
 					...(deadline !== undefined
 						? { maxWaitMs: Math.max(0, deadline - now()) }
-						: monitor.trigger.kind === "cron" && !turn.manualCron && (resumeTurn || replayedBatch)
-							? { maxWaitMs: 0 } // Legacy saved turns may have lost their slot to retention. Probe only.
+						: turn.manualCron === false && (resumeTurn || replayedBatch)
+							? { maxWaitMs: 0 } // Only known scheduled turns are probe-only after slot retention.
 							: {}),
 					...(reusedOpRef === undefined && this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined
 						? { sampleContext: true }
@@ -3351,7 +3356,7 @@ function parseAuthoringTurnPointer(raw: string): AuthoringTurnPointer | undefine
 		sessionId: record.sessionId,
 		opRef: record.opRef,
 		eventIds,
-		...(record.manualCron === true ? { manualCron: true } : {}),
+		...(typeof record.manualCron === "boolean" ? { manualCron: record.manualCron } : {}),
 		...(record.sizeRolled === true ? { sizeRolled: true } : {}),
 	};
 }
