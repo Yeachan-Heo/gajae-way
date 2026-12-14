@@ -14,6 +14,7 @@ import {
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError, GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import { type SessionPort, SessionReadinessTimeoutError } from "../src/orchestrator/session-port";
+import { inSweep } from "../src/orchestrator/sweep-limiter";
 import { RelayHelloError } from "../src/orchestrator/tail-runner";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS } from "../src/store/groups/monitors";
@@ -1347,6 +1348,7 @@ test("expired monitor deliveries trigger one durable escalation live, during rep
 			const origin = `monitor/eventtype/test.expiry/parent=${monitor.monitorId}`;
 			const delivery = new DeliveryService(database);
 			const messages: ChatMessagePayload[] = [];
+			const escalationScopes: boolean[] = [];
 			const makePipeline = () =>
 				new MonitorPropagator({
 					database,
@@ -1355,7 +1357,10 @@ test("expired monitor deliveries trigger one durable escalation live, during rep
 					sessionPort: {} as SessionPort,
 					memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
 					emit: () => {},
-					deliver: (payload) => messages.push(payload),
+					deliver: (payload) => {
+						if (payload.text.includes("[monitor escalation]")) escalationScopes.push(inSweep());
+						messages.push(payload);
+					},
 					ownerTarget: { origin: { platform: "loopback", kind: "loopback", conversationId: "owner" } },
 				});
 			const pipeline = makePipeline();
@@ -1399,6 +1404,8 @@ test("expired monitor deliveries trigger one durable escalation live, during rep
 				}
 			}
 			expect(database.monitors.eventGet("event-2")?.stage).toBe("failed_no_retry");
+			// Replaying an escalation sends a notification, outside the late-result read sweep.
+			expect(escalationScopes).toEqual([false]);
 			expect(messages.filter((payload) => payload.text.includes("[monitor escalation]"))).toHaveLength(1);
 			expect(database.monitors.pendingExpiredEscalations()).toEqual([]);
 			await makePipeline().reconcile();

@@ -38,6 +38,7 @@ import {
 	type SessionSendInput,
 	type WorkerOutputResult,
 } from "../src/orchestrator/session-port";
+import { inSweep } from "../src/orchestrator/sweep-limiter";
 import { RelayClosedError, type TailHandle, TailRunner } from "../src/orchestrator/tail-runner";
 import {
 	assertOutsideServiceDirectory,
@@ -425,6 +426,44 @@ async function started(f: Awaited<ReturnType<typeof fixture>>, name = "a", paren
 	if (!result.started) throw new Error("unexpected hold");
 	return result;
 }
+
+test("observer polling reads in sweep scope; a work.status read stays ordinary work", async () => {
+	const f = await fixture();
+	const scopes: Array<{ readonly sweep: boolean; readonly source: string }> = [];
+	let source = "observer";
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		scopes.push({ sweep: inSweep(), source });
+		return await status(input);
+	};
+	await started(f);
+	await until(() => scopes.some((entry) => entry.source === "observer" && entry.sweep));
+	source = "verb";
+	const before = scopes.length;
+	await f.manager.status({ name: "a" });
+	const verbReads = scopes.slice(before).filter((entry) => entry.source === "verb" && !entry.sweep);
+	expect(verbReads.length).toBeGreaterThan(0);
+});
+
+test("restart recovery probes of open attempts run in sweep scope", async () => {
+	const f = await fixture();
+	await started(f);
+	const scopes: Array<{ readonly kind: string; readonly sweep: boolean }> = [];
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		scopes.push({ kind: "status", sweep: inSweep() });
+		return await status(input);
+	};
+	const liveness = f.port.liveness.bind(f.port);
+	f.port.liveness = async (input) => {
+		scopes.push({ kind: "liveness", sweep: inSweep() });
+		return await liveness(input);
+	};
+	await f.restart();
+	const recoveryReads = scopes.slice();
+	expect(recoveryReads.length).toBeGreaterThan(0);
+	expect(recoveryReads.every((entry) => entry.sweep)).toBe(true);
+});
 
 test("work.start during a broker restart waits for broker readiness and starts the lane", async () => {
 	const logs: string[] = [];
@@ -6199,6 +6238,32 @@ async function laneRepo(directory: string, branch: string, push: boolean) {
 	return git(directory, "rev-parse", "HEAD");
 }
 
+/** Creates a repository with no origin remote. */
+async function laneRepoNoOrigin(directory: string, branch: string, publishByUrl = false) {
+	const env = {
+		...process.env,
+		GIT_AUTHOR_NAME: "t",
+		GIT_AUTHOR_EMAIL: "t@t",
+		GIT_COMMITTER_NAME: "t",
+		GIT_COMMITTER_EMAIL: "t@t",
+	};
+	const git = (cwd: string, ...args: string[]) => {
+		const run = Bun.spawnSync(["git", "-C", cwd, ...args], { env, stdout: "pipe", stderr: "pipe" });
+		if (run.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr.toString()}`);
+		return run.stdout.toString().trim();
+	};
+	git(directory, "init", "-q", "-b", branch);
+	git(directory, "commit", "-q", "--allow-empty", "-m", "lane head");
+	if (publishByUrl) {
+		const remote = `${directory}-published.git`;
+		cleanups.push(() => rm(remote, { recursive: true, force: true }));
+		git(directory, "init", "-q", "--bare", remote);
+		git(directory, "push", "-q", `file://${remote}`, branch);
+		expect(git(directory, "remote")).toBe("");
+	}
+	return git(directory, "rev-parse", "HEAD");
+}
+
 type CheckStatusAnswer = Omit<CheckStatusSnapshot, "headSha"> & { readonly headSha?: string };
 
 function withHeadSha(
@@ -7091,6 +7156,71 @@ test("#481 a detached checkout is not parked when no PR lookup can be attempted"
 	expect(f.job().state).toBe("attempt_ended");
 	expect(f.job().awaitingChecks).toBeUndefined();
 	expect(checks.calls).toEqual([]);
+});
+
+test("#794 GH_REPO lets the gh client retry without a named remote", () => {
+	const previous = process.env.GH_REPO;
+	try {
+		delete process.env.GH_REPO;
+		const client = ghCheckStatusClient();
+		expect(client.requiresGitRemote).toBe(true);
+		process.env.GH_REPO = "owner/repository";
+		expect(client.requiresGitRemote).toBe(false);
+	} finally {
+		if (previous === undefined) delete process.env.GH_REPO;
+		else process.env.GH_REPO = previous;
+	}
+});
+
+test("#794 no remotes means no retries for a remote-dependent client", async () => {
+	const checks = scriptedChecks(undefined);
+	const client = { ...checks.client, requiresGitRemote: true };
+	const f = await fixture({ checkStatusClient: client, ownerTarget: () => origin });
+	const head = await laneRepoNoOrigin(f.directory, "fix/no-origin");
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "done");
+	await until(() => checksNotice(f, "[lane a] attempt_ended") !== undefined);
+	expect(f.job().state).toBe("attempt_ended");
+	expect(f.job().awaitingChecks).toBeUndefined();
+	const notice = checksNotice(f, "[lane a] attempt_ended");
+	expect(notice).toBeDefined();
+	expect(notice).toContain("pushed=unknown");
+	expect(checks.calls).toEqual([{ headSha: head, cwd: f.directory }]);
+});
+
+test("#794 a URL-only push recovers from a failed lookup with independent repository context", async () => {
+	const checks = scriptedChecks(undefined);
+	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	const head = await laneRepoNoOrigin(f.directory, "fix/url-only", true);
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "done");
+	await until(() => f.job().state === "awaiting_checks");
+	expect(f.job().awaitingChecks).toMatchObject({ prNumber: null, headSha: head });
+	expect(checks.calls).toEqual([{ headSha: head, cwd: f.directory }]);
+	checks.set({ prNumber: 795, headSha: head, status: "green", failingChecks: [], prState: "open" });
+	await pollUntil(f, () => f.job().state === "done");
+	expect(checksNotice(f, "[lane a] checks passed")).toContain(`head=${head.slice(0, 12)} pr=795 checks=green`);
+});
+
+test("#794 an alternate publishing remote keeps checks tracking after a lookup failure", async () => {
+	const checks = scriptedChecks(undefined);
+	const client = { ...checks.client, requiresGitRemote: true };
+	const f = await fixture({ checkStatusClient: client, ownerTarget: () => origin });
+	const head = await laneRepo(f.directory, "fix/alternate-remote", true);
+	const rename = Bun.spawnSync(["git", "-C", f.directory, "remote", "rename", "origin", "upstream"], {
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	expect(rename.exitCode).toBe(0);
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "done");
+	await until(() => f.job().state === "awaiting_checks");
+	expect(f.job().awaitingChecks).toMatchObject({ prNumber: null, headSha: head });
+	expect(checks.calls).toEqual([{ headSha: head, cwd: f.directory }]);
+
+	checks.set({ prNumber: 794, headSha: head, status: "green", failingChecks: [], prState: "open" });
+	await pollUntil(f, () => f.job().state === "done");
+	expect(checksNotice(f, "[lane a] checks passed")).toContain(`head=${head.slice(0, 12)} pr=794 checks=green`);
 });
 
 test("#595 completed lane with already-green remote-head checks settles without parking", async () => {

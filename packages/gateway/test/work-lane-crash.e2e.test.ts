@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { Store } from "../src/store";
@@ -48,6 +48,21 @@ function singleEffect(f: WorkFixture, opRef: string, sessionId: string) {
 async function notice(client: Awaited<ReturnType<WorkFixture["connect"]>>) {
 	return eventually(() => client.frames.find((frame) => frame.event === "chat.message"), Boolean, "start notification");
 }
+
+test("fixture call polling reads only newline-terminated records and rejects committed corruption", async () => {
+	const f = await WorkFixture.create();
+	fixtures.push(f);
+	const path = join(f.home, "calls.jsonl");
+	const first = { method: "send", input: { text: "first" } };
+	const second = { method: "send", input: { text: "second" } };
+	const line = JSON.stringify(second);
+	writeFileSync(path, `${JSON.stringify(first)}\n${line.slice(0, -4)}`);
+	expect(f.calls("send")).toEqual([first]);
+	appendFileSync(path, `${line.slice(-4)}\n`);
+	expect(f.calls("send")).toEqual([first, second]);
+	appendFileSync(path, "{broken\n");
+	expect(() => f.calls("send")).toThrow(SyntaxError);
+});
 
 test("fixture JSON publication preserves the previous document during partial writes and concurrent barrier polling", async () => {
 	// No child is needed: exercise the same barrier polling reader, without SIGKILL or scheduling races.

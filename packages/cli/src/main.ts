@@ -88,7 +88,7 @@ function stripControlCharacters(value: string): string {
 
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number } = {},
+	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
 ): Promise<GajaewayClient> {
 	return GajaewayClient.connectSocketWithBackoff(path, { ...options, deadlineMs: 30_000 });
 }
@@ -798,7 +798,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 	try {
 		switch (parsed.command) {
 			case "status": {
-				const client = await connectGatewaySocket(parsed.socket);
+				// A socket accepted during restart can go silent before hello completes.
+				// Leave room to reconnect without retrying or shortening gateway.status.
+				const client = await connectGatewaySocket(parsed.socket, { negotiationTimeoutMs: 10_000 });
 				try {
 					console.log(JSON.stringify(await client.status()));
 				} finally {
