@@ -3714,7 +3714,7 @@ async function createInboundTurnLifecycle(
 			) !== deliveryId
 		)
 			return;
-		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId);
+		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId, true, key);
 		if (!payload) return;
 		deliveredParts.push(text);
 		assistantDeliveryStarted = true;

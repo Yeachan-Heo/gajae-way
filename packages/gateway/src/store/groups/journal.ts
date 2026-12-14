@@ -62,6 +62,7 @@ export const JOURNAL_PROJECTIONS: {
 			"turn_id",
 			"origin_key",
 			"payload_json",
+			"coordinator_origin_key",
 			"state",
 			"attempts",
 			"created_at",
@@ -130,7 +131,12 @@ export class JournalGroup {
 			)
 			.all(entity) as Array<{ entity_key: string; row_json: string | null }>;
 		return new Map(
-			rows.map((row) => [row.entity_key, row.row_json === null ? null : (JSON.parse(row.row_json) as JournalRows[E])]),
+			rows.map((row) => {
+				const snapshot = row.row_json === null ? null : JSON.parse(row.row_json);
+				// Pre-v46 delivery snapshots have no provenance; never infer it from the destination.
+				if (entity === "delivery" && snapshot) snapshot.coordinator_origin_key ??= null;
+				return [row.entity_key, snapshot];
+			}),
 		);
 	}
 

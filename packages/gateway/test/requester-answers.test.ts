@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -434,6 +435,27 @@ test("mixed-owner text resolution and unknown IDs roll back the entire send", as
 	expect(f.sent).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
 	expect(f.answers().answers[0].deliveryId).toBeNull();
+});
+
+test("journal repair retains ambiguous answer correlation and text retry without resending", async () => {
+	const f = await fixture();
+	await f.start();
+	const params = { action: "resolve", requestIds: ["request-1"] };
+	f.answers({ ...params, text: "The answer" });
+	const id = required(f.sent[0].deliveryId);
+	f.db.transaction((tx) => f.db.outbox.fail(tx, id, true));
+	const raw = new Database(join(f.cwd, "..", "gateway.db"));
+	try {
+		raw.query("DELETE FROM deliveries WHERE delivery_id = ?").run(id);
+	} finally {
+		raw.close();
+	}
+	expect(f.db.outbox.get(id)).toBeUndefined();
+	f.db.replayJournal();
+	expect(f.db.outbox.get(id)?.state).toBe("failed_ambiguous");
+	expect(f.answers({ ...params, deliveryId: id }).answers[0].state).toBe("open");
+	expect(f.answers({ ...params, text: "The answer" }).answers[0].deliveryId).toBe(id);
+	expect(f.sent).toHaveLength(1);
 });
 
 test("unlinked ambiguous output retains normal retries while linked output is reconciled", async () => {

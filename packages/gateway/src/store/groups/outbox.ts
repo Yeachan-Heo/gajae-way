@@ -48,6 +48,7 @@ export interface DeliveryDbRow {
 	readonly turn_id: string;
 	readonly origin_key: string;
 	readonly payload_json: string;
+	readonly coordinator_origin_key: string | null;
 	readonly state: string;
 	readonly attempts: number;
 	readonly created_at: string;
@@ -87,7 +88,7 @@ export interface UnsettledDeliveryRow {
 }
 
 const DELIVERY_COLUMNS =
-	"delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error";
+	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error";
 
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
@@ -452,15 +453,14 @@ export class OutboxGroup {
 			const row = deliveries.get(deliveryId);
 			if (row)
 				this.#db
-					.prepare(
-						"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-					)
+					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 					.run(
 						tx,
 						row.delivery_id,
 						row.turn_id,
 						row.origin_key,
 						row.payload_json,
+						row.coordinator_origin_key,
 						row.state,
 						row.attempts,
 						row.created_at,

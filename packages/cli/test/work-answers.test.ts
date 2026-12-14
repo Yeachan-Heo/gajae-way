@@ -3,32 +3,47 @@ import { parseWorkAnswersArgs } from "../src/work-answers";
 
 test("requester answer CLI parses explicit multi-request text and delivery correlations", () => {
 	expect(parseWorkAnswersArgs(["resolve", "--text", "Concise blocker", "one", "two", "--json"], "caller")).toEqual({
-		action: "resolve",
-		callerSessionId: "caller",
-		text: "Concise blocker",
-		requestIds: ["one", "two"],
+		params: {
+			action: "resolve",
+			callerSessionId: "caller",
+			text: "Concise blocker",
+			requestIds: ["one", "two"],
+		},
+		json: true,
 	});
 	expect(parseWorkAnswersArgs(["resolve", "one", "--delivery", "receipt"], "caller")).toEqual({
-		action: "resolve",
-		callerSessionId: "caller",
-		deliveryId: "receipt",
-		requestIds: ["one"],
+		params: {
+			action: "resolve",
+			callerSessionId: "caller",
+			deliveryId: "receipt",
+			requestIds: ["one"],
+		},
+		json: false,
 	});
 	expect(parseWorkAnswersArgs(["list", "--offset", "100", "--json"], "caller")).toEqual({
-		action: "list",
-		callerSessionId: "caller",
-		offset: 100,
+		params: {
+			action: "list",
+			callerSessionId: "caller",
+			offset: 100,
+		},
+		json: true,
 	});
 });
 
 test("requester answer CLI preserves literal text beginning with option prefixes", () => {
 	for (const text of ["--flag is unsupported", "--json", "--delivery", "--text", "--"]) {
-		expect(parseWorkAnswersArgs(["resolve", "--text", text, "one", "--json"], "caller")).toEqual({
-			action: "resolve",
-			callerSessionId: "caller",
-			text,
-			requestIds: ["one"],
-		});
+		for (const json of [false, true]) {
+			const args = ["resolve", "--text", text, "one", ...(json ? ["--json"] : [])];
+			expect(parseWorkAnswersArgs(args, "caller")).toEqual({
+				params: {
+					action: "resolve",
+					callerSessionId: "caller",
+					text,
+					requestIds: ["one"],
+				},
+				json,
+			});
+		}
 	}
 });
 

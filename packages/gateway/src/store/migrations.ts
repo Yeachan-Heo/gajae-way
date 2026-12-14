@@ -789,9 +789,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			const seededAt = new Date().toISOString();
 			for (const entity of ["lane_job", "attempt", "delivery"] as const satisfies readonly JournalEntity[]) {
 				const { table, key } = JOURNAL_PROJECTIONS[entity];
+				// Coordinator provenance is added only in v46.
+				const source = entity === "delivery" ? `(SELECT *, NULL AS coordinator_origin_key FROM ${table})` : table;
 				host.database
 					.statement(
-						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity)}, ? FROM ${table} ORDER BY ${key}`,
+						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity)}, ? FROM ${source} ORDER BY ${key}`,
 					)
 					.run(entity, seededAt);
 			}

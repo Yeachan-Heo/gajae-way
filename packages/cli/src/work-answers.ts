@@ -3,7 +3,10 @@ import type { WorkAnswersParams } from "@gajae-gateway/protocol";
 export const WORK_ANSWERS_USAGE =
 	"usage: gajaeway work answers list [--json] [--offset N] | resolve (--delivery ID | --text ANSWER) REQUEST_ID... [--json]";
 
-export function parseWorkAnswersArgs(args: readonly string[], callerSessionId: string | undefined): WorkAnswersParams {
+export function parseWorkAnswersArgs(
+	args: readonly string[],
+	callerSessionId: string | undefined,
+): { params: WorkAnswersParams; json: boolean } {
 	if (!callerSessionId) throw new Error("work answers requires GJC_SESSION_ID of the requesting conversation");
 	const [action, ...rest] = args;
 	if (action !== "list" && action !== "resolve") throw new Error(WORK_ANSWERS_USAGE);
@@ -42,11 +45,14 @@ export function parseWorkAnswersArgs(args: readonly string[], callerSessionId: s
 	)
 		throw new Error(WORK_ANSWERS_USAGE);
 	return {
-		action,
-		callerSessionId,
-		...(action === "resolve" ? { requestIds } : {}),
-		...(deliveryId ? { deliveryId } : {}),
-		...(text === undefined ? {} : { text }),
-		...(offset === undefined ? {} : { offset }),
+		params: {
+			action,
+			callerSessionId,
+			...(action === "resolve" ? { requestIds } : {}),
+			...(deliveryId ? { deliveryId } : {}),
+			...(text === undefined ? {} : { text }),
+			...(offset === undefined ? {} : { offset }),
+		},
+		json,
 	};
 }
