@@ -929,10 +929,13 @@ export class MonitorPropagator {
 		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
 			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
-		// A terminal transition that did not complete the turn (refusal, max_tokens,
-		// cancellation, missing/unknown receipt) has no result to recover: keep the
-		// pointer and leave the event held for operator judgement.
-		if (state === "terminal_ok" && projected !== "completed") return { kind: "hold", reason: "unresolved" };
+		if (state === "terminal_ok" && projected !== "completed") {
+			// An incomplete turn may have performed side effects before the size roll.
+			// Dropping its identity would allow a fresh prompt on the replacement session.
+			if (turn.sizeRolled || requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
+			// Retire a definitively incomplete turn in the event settlement transaction.
+			return { kind: "terminal", raw };
+		}
 		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
 			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
@@ -1058,7 +1061,11 @@ export class MonitorPropagator {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
-			if (state !== "terminal_ok" || !completedAuthoringTurn(report.status)) continue;
+			if (state !== "terminal_ok" || isUnaccountedTerminal(report.status)) continue;
+			if (!completedAuthoringTurn(report.status)) {
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				continue;
+			}
 			const output = await this.#readAuthoringResult(turn, members, report);
 			if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));

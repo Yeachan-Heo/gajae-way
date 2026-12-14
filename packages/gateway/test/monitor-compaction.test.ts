@@ -2854,6 +2854,9 @@ for (const restart of [false, true]) {
 		"readable",
 		"definitively absent",
 		"temporarily absent",
+		"cancelled",
+		"max_tokens",
+		"refusal",
 		"running",
 		"unknown",
 		"throws",
@@ -2945,6 +2948,12 @@ for (const restart of [false, true]) {
 				if (result === "temporarily absent")
 					sessionPort.fetchWorkerOutput = async (input) =>
 						input.opRef === saved.opRef ? { status: "absent", code: "transport_error" } : fetchWorkerOutput(input);
+				if (result === "cancelled" || result === "max_tokens" || result === "refusal")
+					sessionPort.status = async (input) => {
+						const report = await status(input);
+						if (input.opRef !== saved.opRef || report.status.status !== "terminal_ok") return report;
+						return { ...report, status: { ...report.status, receiptState: "present", outcome: { reason: result } } };
+					};
 				if (result === "running")
 					sessionPort.status = async (input) =>
 						input.opRef === saved.opRef
@@ -3079,6 +3088,19 @@ test("a given-up saved turn does not defer a size roll and its late result is ha
 		const sends = sessionPort.sendAttempts.length;
 		const statusReads = sessionPort.statusReads.length;
 		const outputReads = sessionPort.workerOutputReads.length;
+		const status = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			const report = await status(input);
+			if (input.opRef !== saved.opRef || report.status.status !== "terminal_ok") return report;
+			return { ...report, status: { ...report.status, receiptState: "present", outcome: { reason: "cancelled" } } };
+		};
+		await pipeline.reconcile();
+		expect(database.core.metaGet(pointerKey)).toBe(JSON.stringify({ ...saved, sizeRolled: true }));
+		expect(database.monitors.eventGet(eventA)?.stage).toBe("failed_no_retry");
+		expect(database.monitors.authoredOutput(eventA)).toBeUndefined();
+		expect(sessionPort.workerOutputReads).toHaveLength(outputReads);
+		sessionPort.status = status;
+		await pipeline.reconcile(); // Wrap the historical recovery cursor before probing again.
 		await pipeline.reconcile();
 		expect(requests).not.toHaveBeenCalled();
 		requests.mockRestore();
