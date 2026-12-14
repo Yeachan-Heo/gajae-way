@@ -92,7 +92,10 @@ export class OutboxGroup {
 	readonly #db: GroupDb;
 	readonly #journal: JournalGroup;
 
-	constructor(core: StoreCore) {
+	constructor(
+		core: StoreCore,
+		private readonly onConfirmed?: (tx: WriteTx, id: string) => void,
+	) {
 		this.#db = core.groupDb("outbox");
 		this.#journal = new JournalGroup(core);
 	}
@@ -170,6 +173,7 @@ export class OutboxGroup {
 		if (!row) return "unknown";
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
+		this.onConfirmed?.(tx, deliveryId);
 		return "transitioned";
 	}
 

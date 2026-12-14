@@ -33,7 +33,6 @@ import {
 	type InboundTurn,
 	type InboxReconciliationReceipt,
 	inboxReconciliationKey,
-	inboxReconciliationNoticeId,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -620,8 +619,7 @@ export function terminalPlanMatches(store: Store, opRef: string, claims: string)
 	return store.core.metaGet(terminalPlanKey(opRef)) === claims;
 }
 
-/** Only a sealed, contiguous plan with every part confirmed proves delivery. */
-export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
 	if (
 		row.turn_role !== "trigger" ||
 		!row.turn_op_ref ||
@@ -644,10 +642,18 @@ export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids:
 	} catch {
 		return false;
 	}
-	return ids.every((id) => {
-		const delivery = store.outbox.get(id);
-		return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
-	});
+	return true;
+}
+
+/** Only a sealed, contiguous plan with every part confirmed proves delivery. */
+export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	return (
+		sealedTerminalPlan(store, row, ids) &&
+		ids.every((id) => {
+			const delivery = store.outbox.get(id);
+			return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
+		})
+	);
 }
 
 /** A sweep may have held legacy claims before recovery finished the terminal callback. */
@@ -662,19 +668,11 @@ function resolveHeldReconciliation(store: Store, tx: WriteTx, row: InboundMessag
 		const receipt = JSON.parse(raw) as InboxReconciliationReceipt;
 		if (receipt.opRef !== opRef || receipt.outcome !== "held") continue;
 		const ids = terminalDeliveryIds(row.terminal_delivery_id);
-		if (!confirmedTerminalPlan(store, row, ids)) return;
-		store.core.metaSet(
-			key,
-			JSON.stringify({
-				...receipt,
-				outcome: "delivered",
-				reason: "exact_terminal_deliveries_confirmed",
-				checkedAt: new Date().toISOString(),
-				intervention: null,
-				evidence: { ...receipt.evidence, turnState: "done", terminalDeliveryIds: ids },
-			} satisfies InboxReconciliationReceipt),
-		);
-		store.outbox.expirePending(tx, inboxReconciliationNoticeId(row.message_id, row.turn_epoch));
+		if (!sealedTerminalPlan(store, row, ids) || receipt.originKey !== row.origin_key) return;
+		store.trackHeldDeliveries(tx, key, {
+			...receipt,
+			evidence: { ...receipt.evidence, turnState: "done", terminalDeliveryIds: ids },
+		});
 		return;
 	}
 }

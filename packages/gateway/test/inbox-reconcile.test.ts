@@ -327,6 +327,48 @@ for (const noticePosted of [false, true]) {
 	});
 }
 
+test("#951 late outbox confirmation repairs a completed turn's persisted hold only after every part", async () => {
+	await seed("accepted");
+	const notice = sweep().find((entry) => entry.payload?.text.startsWith("[inbox unresolved]"));
+	expect(notice).toBeDefined();
+	if (!notice) throw new Error("missing unresolved notice");
+	const noticeId = notice.deliveryId;
+	expect(receipt()?.outcome).toBe("held");
+	db.transaction((tx) => {
+		for (const [part, deliveryId] of ["answer-0", "answer-1"].entries()) {
+			db.inbox.claimTerminal(tx, "op-old", part, deliveryId);
+			db.outbox.create(tx, { deliveryId, turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
+		}
+		sealTerminalPlan(db, "op-old");
+		expect(completeInboundTurn(db, tx, "op-old")).toBe(1);
+	});
+	expect(db.inbox.turnRow("op-old")?.state).toBe("done");
+	expect(receipt()?.outcome).toBe("held");
+	expect(db.outbox.get(noticeId)?.state).toBe("pending");
+	db.close();
+	db = await Store.open(join(home, "gateway.db"));
+	expect(receipt()?.outcome).toBe("held");
+	expect(db.outbox.get(noticeId)?.state).toBe("pending");
+	db.transaction((tx) => db.outbox.confirm(tx, "answer-0"));
+	expect(db.outbox.get("answer-0")?.state).toBe("confirmed");
+	expect(db.outbox.get("answer-1")?.state).toBe("pending");
+	expect(receipt()?.outcome).toBe("held");
+	expect(db.outbox.get(noticeId)?.state).toBe("pending");
+	db.transaction((tx) => db.outbox.confirm(tx, "answer-1"));
+	expect(receipt()).toMatchObject({
+		outcome: "delivered",
+		reason: "exact_terminal_deliveries_confirmed",
+		intervention: null,
+		evidence: { turnState: "done", terminalDeliveryIds: ["answer-0", "answer-1"] },
+	});
+	expect(db.outbox.get(noticeId)?.state).toBe("expired");
+	db.close();
+	db = await Store.open(join(home, "gateway.db"));
+	expect(receipt()?.outcome).toBe("delivered");
+	expect(db.outbox.get(noticeId)?.state).toBe("expired");
+	expect(db.inbox.reconciliationReceipts()).toHaveLength(1);
+});
+
 for (const control of ["setModel", "setServiceTier"] as const) {
 	for (const outcome of ["success", "failure"] as const) {
 		test(`#951 sweep defers live ${control} await on ${outcome} without stranding the actor`, async () => {

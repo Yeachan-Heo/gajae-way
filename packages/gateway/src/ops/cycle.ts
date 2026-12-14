@@ -7,6 +7,7 @@ import {
 	type CyclePhase,
 	type CycleSessionView,
 	LOOPBACK_ORIGIN,
+	MAX_FRAME_BYTES,
 	type MonitorFailureDiagnostic,
 	monitorSessionOrigin,
 	OPS_CYCLE_DEFAULT_LIMIT,
@@ -14,6 +15,7 @@ import {
 	type OpsCycleResult,
 	type OpsSloResult,
 	originKey,
+	PROFILE_VERSION,
 	type SilentOriginView,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
@@ -197,6 +199,25 @@ export interface RuntimeCycleSources {
 	readonly brokerExitRecord: unknown;
 	readonly brokerAgent: BrokerAgentDrift | null;
 	readonly slo: OpsSloResult;
+}
+
+/** Budget the actual envelope, including the client's escaped correlation id. */
+export function cycleResponse(id: string, cycle: OpsCycleResult) {
+	const result = { ...cycle };
+	const frame = { v: PROFILE_VERSION, type: "response", id, result } as const;
+	let excess = Buffer.byteLength(JSON.stringify(frame)) - MAX_FRAME_BYTES;
+	// Keep the highest-priority receipts and preserve existing diagnostics first.
+	for (const field of ["inboxReconciliations", "silentOrigins"] as const) {
+		if (excess <= 0) break;
+		const items = result[field];
+		let count = items.length;
+		while (count && excess > 0) {
+			excess -= Buffer.byteLength(JSON.stringify(items[--count])) + (count ? 1 : 0);
+		}
+		if (field === "inboxReconciliations") result.inboxReconciliations = result.inboxReconciliations.slice(0, count);
+		else result.silentOrigins = result.silentOrigins.slice(0, count);
+	}
+	return frame;
 }
 
 export class RuntimeCycleProjector {

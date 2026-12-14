@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { encodeFrame, MAX_FRAME_BYTES } from "@gajae-gateway/protocol";
 import {
 	AGENT_DISK_MIN_FREE_BYTES,
 	AGENT_DISK_MIN_FREE_RATIO,
+	cycleResponse,
 	INBOUND_STARVATION_MS,
 	MONITOR_TERMINAL_STREAK_THRESHOLD,
 	observeAgentDisk,
@@ -120,6 +122,13 @@ describe("runtime cycle projection", () => {
 			expect(first.every((item) => item.outcome === "held")).toBe(true);
 			expect(first[0]).toEqual(receipt(119, "held"));
 			expect(first[99]).toEqual(receipt(20, "held"));
+			const cycle = projector.project();
+			const id = '한글"';
+			const single = cycleResponse(id, { ...cycle, inboxReconciliations: first.slice(0, 1) });
+			const framePadding = MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify(single));
+			const frame = cycleResponse(id + "x".repeat(framePadding), cycle);
+			expect(frame.result.inboxReconciliations).toEqual(first.slice(0, 1));
+			expect(Buffer.byteLength(encodeFrame(frame))).toBe(MAX_FRAME_BYTES + 1);
 			expect(projector.project().inboxReconciliations).toEqual(first);
 			database.transaction(() => {
 				for (let index = 0; index < 120; index++) {
