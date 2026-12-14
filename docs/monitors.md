@@ -175,7 +175,7 @@ Monitor authoring uses the same broker-bound `SessionPort` and its request/respo
 
 ## Burst policies
 
-Burst handling is per monitor and event type. The default is `coalesce`.
+Burst handling is per monitor and event type. The default is `coalesce`. To keep compact reports within the 16 KiB operation-result limit, bursts larger than 200 events are authored in successive turns of at most 200 events each. The full JSON response for each turn must still fit within 16 KiB.
 
 - `coalesce`: collect a short 250 ms batch and author each event together.
 - `dedupe`: retain only distinct JSON payloads in that batch; duplicate arrivals are marked `deduped`.

@@ -11,6 +11,114 @@ import { sessionPortFromScript } from "./session-port.fake";
 
 const target: OriginRef = { platform: "discord", kind: "channel", conversationId: "report-room" };
 
+test.each([
+	["empty", ""],
+	["whitespace", " \t\n "],
+	["silent marker", "[SILENT]"],
+])("reconcile terminalizes a failed saved %s answer exactly once without delivery or report", async (_label, storedAnswer) => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-silent-stored-answer-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "silent-stored-answer-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.changed"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+			reportTo: target,
+		});
+		const eventId = crypto.randomUUID();
+		const leaseId = crypto.randomUUID();
+		const now = Date.now();
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId,
+				monitorId: monitor.monitorId,
+				eventType: "rollback.changed",
+				payloadJson: JSON.stringify({ run: 1 }),
+				firedAt: new Date(now).toISOString(),
+			});
+			database.monitors.eventUpdate(tx, eventId, "dispatched");
+			database.monitors.eventAcquireLease(tx, eventId, "failed-owner", leaseId, 60_000);
+			database.monitors.authoredOutputCreate(tx, eventId, storedAnswer);
+			expect(
+				database.monitors.eventFencedFail(
+					tx,
+					eventId,
+					leaseId,
+					`batch-${crypto.randomUUID()}`,
+					"post_auth_failure",
+					"dispatch failed after authoring",
+					now,
+					false,
+				),
+			).toBe(true);
+			database.monitors.eventReleaseLease(tx, eventId, leaseId);
+		});
+		const delivered: ChatMessagePayload[] = [];
+		const notifications: string[] = [];
+		const memoryWakes: string[] = [];
+		const stages: string[] = [];
+		let prompts = 0;
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					prompts++;
+					return JSON.stringify(
+						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Unexpected fresh answer." })),
+					);
+				},
+			}),
+			memory: { enqueueExistingId: (id: string) => memoryWakes.push(id) } as never,
+			delivery: new DeliveryService(database),
+			emit: (event) => {
+				if (event.eventId === eventId) stages.push(event.stage);
+			},
+			deliver: (payload) => {
+				delivered.push(payload);
+			},
+			notifyInbound: async (key) => {
+				notifications.push(key);
+			},
+		});
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("failed");
+		expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
+		expect(database.memory.coversEvent(eventId)).toBe(false);
+
+		for (let sweep = 0; sweep < 2; sweep++) {
+			await pipeline.reconcile();
+
+			expect(database.monitors.authoredOutput(eventId)).toBe(storedAnswer);
+			expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+			expect(database.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+			expect(database.memory.coversEvent(eventId)).toBe(true);
+			expect(database.memory.rows()).toHaveLength(1);
+			expect(JSON.parse(database.memory.get(`monitor-event-intent:${eventId}`)?.payload_json ?? "null")).toMatchObject({
+				identity: `monitor-event:${eventId}`,
+				replyText: storedAnswer,
+			});
+			expect(memoryWakes).toEqual([`monitor-event-intent:${eventId}`]);
+			expect(prompts).toBe(0);
+			expect(delivered).toEqual([]);
+			expect(database.outbox.rows()).toEqual([]);
+			expect(database.inbox.pendingByOrigin()).toEqual([]);
+			expect(database.inbox.pendingOldest(originKey(target))).toBeUndefined();
+			expect(notifications).toEqual([]);
+			expect(stages).toEqual(["authored_no_delivery"]);
+		}
+	} finally {
+		pipeline?.dispose();
+		await pipeline?.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 for (const recipient of ["channel", "owner"] as const) {
 	for (const legacyIntent of [false, true]) {
 		test(`reconcile delivers a failed stored answer with missing outbox once to ${recipient} (${legacyIntent ? "legacy" : "missing"} memory intent)`, async () => {

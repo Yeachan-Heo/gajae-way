@@ -77,8 +77,17 @@ import {
 import { readMonitorProcedure } from "./procedure";
 import type { MonitorRegistry } from "./registry";
 
+// A blank note is still an authored answer, but has nothing to deliver.
+function isSilentNote(note: string): boolean {
+	return note.trim() === "" || isSilentOutput(note);
+}
+
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
 const DIGEST_NOTE_SCAN_FACTOR = 4;
+// turn.result has a 16 KiB ceiling and no cursor. Preserve the 200-event
+// single-turn contract: compact UUID + [SILENT] entries use 13,801 bytes,
+// leaving room for separators/formatting. At 238 even compact JSON fails.
+const MAX_BURST_EVENTS_PER_TURN = 200;
 const ECHO_FAILURE_CODE = "authored_echo_suspected";
 const ECHO_FAILURE_DETAIL = "delivery suppressed: note echoes the monitor contract without new evidence";
 
@@ -577,7 +586,7 @@ export class MonitorPropagator {
 			eventIds: [eventId],
 			timer: setTimeout(() => {
 				this.#batches.delete(key);
-				void this.#dispatch(batch.eventIds);
+				void this.#dispatchBurst(batch.eventIds);
 			}, 250),
 		};
 		this.#batches.set(key, batch);
@@ -651,7 +660,7 @@ export class MonitorPropagator {
 			eventIds: [eventId],
 			timer: setTimeout(() => {
 				this.#batches.delete(key);
-				void this.#dispatch(batch.eventIds);
+				void this.#dispatchBurst(batch.eventIds);
 			}, 250),
 		};
 		this.#batches.set(key, batch);
@@ -749,9 +758,9 @@ export class MonitorPropagator {
 				// it for delivery — no fresh authoring turn is sent. Lease-guarded: a
 				// row whose dispatch lease another attempt holds is left alone, so a
 				// live authoring turn still completes and fences on its own lease.
-				if (output) {
+				if (output !== undefined) {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					this.#author(row.event_id, output, row.stage === "authored_no_delivery" || isSilentOutput(output), row);
+					this.#author(row.event_id, output, isSilentNote(output), row);
 					continue;
 				}
 				// A silent note is never delivered, so `authored` would wait forever for a
@@ -759,10 +768,12 @@ export class MonitorPropagator {
 				// The stored output is gone but the memory intent may still name a
 				// silent reply (a pre-#842 row whose authored_outputs was swept):
 				// terminalize those the same way instead of authored-forever.
-				if (row.stage === "authored" && this.#sweptIntentWasSilent(row.event_id))
+				if (row.stage === "authored" && this.#sweptIntentWasSilent(row.event_id)) {
 					this.#database.transaction((tx) =>
 						this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery"),
 					);
+					this.#emitStage(row, "authored_no_delivery");
+				}
 				if (this.#recoverable(row)) {
 					// Red-team blocker 1: a live dispatch lease owned by ANOTHER attempt
 					// means the authoring turn may still complete elsewhere; a new
@@ -1155,8 +1166,24 @@ export class MonitorPropagator {
 		if ((TERMINAL_STAGES as readonly string[]).includes(row.stage)) return false;
 		if (!RECONCILABLE_STAGES.includes(row.stage as never) && row.stage !== "authored_no_delivery") return false;
 		if (row.stage === "authored_no_delivery") return false;
-		if (row.stage === "batched") return !this.#inFlight.has(row.event_id);
-		return ["admitted", "dispatched", "failed"].includes(row.stage);
+		if (row.stage === "batched" || row.stage === "admitted") return !this.#inFlight.has(row.event_id);
+		return ["dispatched", "failed"].includes(row.stage);
+	}
+	// Split only new bursts, never the membership of a saved operation.
+	// Reserve queued rows against local reconciliation while earlier turns run.
+	async #dispatchBurst(eventIds: string[]): Promise<void> {
+		if (eventIds.length <= MAX_BURST_EVENTS_PER_TURN) return this.#dispatch(eventIds);
+		for (const id of eventIds) this.#inFlight.add(id);
+		let offset = 0;
+		try {
+			while (offset < eventIds.length && !this.#closing) {
+				const chunk = eventIds.slice(offset, offset + MAX_BURST_EVENTS_PER_TURN);
+				offset += chunk.length;
+				await this.#dispatch(chunk);
+			}
+		} finally {
+			for (const id of eventIds.slice(offset)) this.#inFlight.delete(id);
+		}
 	}
 	async #dispatch(eventIds: string[], resumeTurn?: AuthoringTurnPointer): Promise<void> {
 		for (const id of eventIds) this.#inFlight.add(id);
@@ -1277,7 +1304,7 @@ export class MonitorPropagator {
 			if (output !== undefined) staleAuthoredRows.push({ row, output });
 		}
 		for (const stale of staleAuthoredRows)
-			this.#author(stale.row.event_id, stale.output, isSilentOutput(stale.output), stale.row);
+			this.#author(stale.row.event_id, stale.output, isSilentNote(stale.output), stale.row);
 		const recovered = new Set(staleAuthoredRows.map((stale) => stale.row.event_id));
 		// Fence the initial stage claim: only rows we still own transition.
 		const claimed: typeof leased = [];
@@ -1890,7 +1917,7 @@ export class MonitorPropagator {
 							// the stage, restores the memory intent from the STORED answer, and
 							// re-enqueues it via the deterministic monitor-report:<eventId> id.
 							const storedNote = this.#database.monitors.authoredOutput(entry.eventId);
-							if (storedNote !== undefined) this.#author(entry.eventId, storedNote, isSilentOutput(storedNote), row);
+							if (storedNote !== undefined) this.#author(entry.eventId, storedNote, isSilentNote(storedNote), row);
 							continue;
 						}
 						successfullyAuthoredIds.add(entry.eventId);
@@ -1947,7 +1974,7 @@ export class MonitorPropagator {
 							successfullyAuthoredIds.has(entry.eventId) &&
 							fenced.some((row) => row.event_id === entry.eventId),
 					)
-					.filter((entry) => !isSilentOutput(entry.note));
+					.filter((entry) => !isSilentNote(entry.note));
 				const silentEntries = authored
 					.filter(
 						(entry): entry is { eventId: string; note: string } =>
@@ -1956,7 +1983,7 @@ export class MonitorPropagator {
 							successfullyAuthoredIds.has(entry.eventId) &&
 							fenced.some((row) => row.event_id === entry.eventId),
 					)
-					.filter((entry) => isSilentOutput(entry.note));
+					.filter((entry) => isSilentNote(entry.note));
 				// Mark all silent notes as authored_no_delivery
 				let noDeliveryRecorded = false;
 				for (const entry of silentEntries) {
@@ -2889,7 +2916,7 @@ export class MonitorPropagator {
 			monitor.monitorId,
 			MONITOR_DIGEST_MAX_NOTES * DIGEST_NOTE_SCAN_FACTOR,
 		)) {
-			if (isSilentOutput(row.note) || this.#isContractEcho(monitor, row, row.note)) continue;
+			if (isSilentNote(row.note) || this.#isContractEcho(monitor, row, row.note)) continue;
 			notes.push({ eventType: row.event_type, firedAt: row.fired_at, note: row.note });
 		}
 		return notes;
@@ -2924,7 +2951,7 @@ export class MonitorPropagator {
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
 		const intentId = `monitor-event-intent:${eventId}`;
 		let recovered: ChatMessagePayload | undefined;
-		let failureStage: "contract_unmet" | "failed_no_retry" | undefined;
+		let terminalStage: "contract_unmet" | "failed_no_retry" | "authored_no_delivery" | undefined;
 		let intentInserted = false;
 		let reportInserted = false;
 		const result = this.#database.transaction((tx) => {
@@ -2956,8 +2983,7 @@ export class MonitorPropagator {
 				// regression: a failed/dispatched row that already holds output
 				// settles immediately for silence or report-only delivery.
 				const storedOutput = this.#database.monitors.authoredOutput(eventId);
-				if (!storedOutput) return false;
-				const silentStored = isSilentOutput(storedOutput);
+				if (storedOutput === undefined) return false;
 				if (!this.#database.memory.coversEvent(eventId)) {
 					this.#database.memory.createIntent(tx, {
 						id: intentId,
@@ -2976,8 +3002,9 @@ export class MonitorPropagator {
 				if (!current) return false;
 				const regressed = ["admitted", "batched", "dispatched", "failed"].includes(current.stage);
 				if (!regressed && current.stage !== "authored") return false;
-				if (silentStored) {
-					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
+				if (isSilentNote(storedOutput)) {
+					terminalStage = "authored_no_delivery";
+					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
@@ -2993,7 +3020,7 @@ export class MonitorPropagator {
 							"dispatch setup failed (monitor_invalid)",
 						)
 					)
-						failureStage = "failed_no_retry";
+						terminalStage = "failed_no_retry";
 					return false;
 				}
 				// A crash can leave an answer persisted before live echo classification.
@@ -3002,7 +3029,7 @@ export class MonitorPropagator {
 					if (needsDelivery) {
 						this.#database.monitors.eventUpdate(tx, eventId, "contract_unmet");
 						this.#database.monitors.failureRecord(tx, eventId, ECHO_FAILURE_CODE, ECHO_FAILURE_DETAIL);
-						failureStage = "contract_unmet";
+						terminalStage = "contract_unmet";
 						return false;
 					}
 				} else if (monitor?.reportTo) {
@@ -3011,7 +3038,8 @@ export class MonitorPropagator {
 				// Match live dispatch even without a report. A removed target
 				// must not supersede an already queued delivery.
 				if (monitor && !target && needsDelivery) {
-					this.#database.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
+					terminalStage = "authored_no_delivery";
+					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
 				if (monitor && target && needsDelivery) {
@@ -3042,7 +3070,7 @@ export class MonitorPropagator {
 		// Pending delivery can span many sweeps. Wake each queue only on admission.
 		if (intentInserted) this.#memory.enqueueExistingId(intentId);
 		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
-		if (failureStage) this.#emitStage(eventRow, failureStage);
+		if (terminalStage) this.#emitStage(eventRow, terminalStage);
 		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
 	}
 	/**
@@ -3063,7 +3091,7 @@ export class MonitorPropagator {
 			// proves nothing about the note. The only bare payload that counts as
 			// a silent note is the literal silence token itself.
 			const replyText = (parsed as { replyText?: unknown } | null)?.replyText;
-			if (typeof replyText === "string") return isSilentOutput(replyText);
+			if (typeof replyText === "string") return isSilentNote(replyText);
 			return typeof parsed === "string" && isSilentOutput(parsed);
 		} catch {
 			// A non-JSON payload says nothing about the note; never invent silence.
@@ -3095,7 +3123,7 @@ export class MonitorPropagator {
 		event: Pick<MonitorEventDbRow, "event_id" | "event_type" | "payload_json" | "fired_at">,
 		note: string,
 	): boolean {
-		if (isSilentOutput(note)) return false;
+		if (isSilentNote(note)) return false;
 		if (!monitor.channelTarget && !this.#ownerTarget) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}
