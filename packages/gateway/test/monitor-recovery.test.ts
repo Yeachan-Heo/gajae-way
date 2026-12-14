@@ -2379,6 +2379,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 
 	test("operator reset preserves multiple overdue cron retry attempts and their backoff", async () => {
 		const { db, eventId, opRef, pointer, sessionPort, propagator, advance, now } = await hourlyPendingTurn();
+		const status = sessionPort.status.bind(sessionPort);
 		sessionPort.status = async () => ({ operationRef: opRef, status: { status: "unknown" }, summaryCompleted: false });
 		await propagator.reconcile();
 		expect(stage(db, eventId)).toBe("failed_no_retry");
@@ -2407,6 +2408,12 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(attempt);
 			advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempt] ?? 0) + 60_000);
 		}
+		sessionPort.status = status;
+		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "late after reset" }]));
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("late after reset");
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
