@@ -462,12 +462,47 @@ test("coverage resolve requires hello, refuses declared adapters and records soc
 				);
 				await wait((frame) => frame.type === "negotiated");
 			}
+			if (mode === "operator") {
+				for (const [id, verb, params] of [
+					[
+						"malformed-bounds",
+						"monitor.coverage.resolve",
+						{ claimId: "malformed", from: "not-a-date", to: at(3), evidence: "receipt:malformed" },
+					],
+					["empty-evidence", "monitor.coverage.resolve", { claimId: "empty", from: at(1), to: at(3), evidence: "" }],
+					["missing-bounds", "monitor.test", { payload: {} }],
+					["unresolved-gap", "monitor.remove", {}],
+				] as const) {
+					if (verb === "monitor.test")
+						new MonitorRegistry(f.store).update({ monitorId: f.monitor.monitorId, enabled: true });
+					socket.write(
+						`${JSON.stringify({ v: "0.1", type: "request", id, verb, params: { monitorId: f.monitor.monitorId, ...params } })}\n`,
+					);
+					expect(await wait((frame) => frame.id === id)).toMatchObject({
+						type: "error",
+						error: { code: "invalid_params" },
+					});
+					if (verb === "monitor.test")
+						new MonitorRegistry(f.store).update({ monitorId: f.monitor.monitorId, enabled: false });
+					expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+				}
+			}
 			socket.write(
 				`${JSON.stringify({ v: "0.1", type: "request", id: mode, verb: "monitor.coverage.resolve", params: { monitorId: f.monitor.monitorId, claimId: "rpc", from: at(1), to: at(3), evidence: "receipt:rpc" } })}\n`,
 			);
-			const reply = await wait((frame) => frame.id === mode || frame.type === "error");
-			if (mode === "operator") expect(reply).toMatchObject({ type: "response", result: { done: true } });
-			else {
+			const reply = await wait((frame) => frame.id === mode || (mode === "no-hello" && frame.type === "error"));
+			if (mode === "operator") {
+				expect(reply).toMatchObject({ type: "response", result: { done: true } });
+				socket.write(
+					`${JSON.stringify({ v: "0.1", type: "request", id: "conflicting-claim", verb: "monitor.coverage.resolve", params: { monitorId: f.monitor.monitorId, claimId: "rpc", from: at(1), to: at(3), evidence: "receipt:conflicting" } })}\n`,
+				);
+				expect(await wait((frame) => frame.id === "conflicting-claim")).toMatchObject({
+					type: "error",
+					error: { code: "invalid_params" },
+				});
+				expect(f.gaps()[0]?.claims).toHaveLength(1);
+				expect(f.gaps()[0]?.claims[0]?.evidence).toBe("receipt:rpc");
+			} else {
 				expect(reply.type).toBe("error");
 				expect(f.gaps()[0]?.remaining).toHaveLength(1);
 			}

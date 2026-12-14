@@ -10,6 +10,7 @@ import type { GroupDb, StoreCore } from "../core";
 import {
 	applyCoverage,
 	type CoverageClaim,
+	CoverageInputError,
 	type CoverageState,
 	coverageEnabledKey,
 	coverageInterval,
@@ -202,7 +203,7 @@ export class MonitorsGroup {
 			!input.evidence.trim() ||
 			input.evidence.length > 1000
 		)
-			throw new Error("coverage claim requires bounded identity and evidence");
+			throw new CoverageInputError("coverage claim requires bounded identity and evidence");
 		const state = this.coverage(monitorId);
 		applyCoverage(state, {
 			...interval,
@@ -480,7 +481,7 @@ export class MonitorsGroup {
 		const state = this.coverage(id);
 		const discharged = new Set(state.gaps.filter((gap) => !gap.remaining.length).map((gap) => gap.eventId));
 		if (state.gaps.some((gap) => gap.remaining.length) || state.pending.some((entry) => !discharged.has(entry.eventId)))
-			throw new Error("monitor coverage must finish or be resolved with evidence before removal");
+			throw new CoverageInputError("monitor coverage must finish or be resolved with evidence before removal");
 		return this.#db.prepare("DELETE FROM monitors WHERE monitor_id = ?").run(tx, id).changes > 0;
 	}
 

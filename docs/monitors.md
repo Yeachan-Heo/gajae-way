@@ -276,7 +276,10 @@ admissions; rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
-conflicting reuse of a claim ID and is idempotent on identical retries. Like
+conflicting reuse of a claim ID and is idempotent on identical retries.
+Invalid or conflicting claims, invalid `monitor.test` coverage bounds, and
+coverage-blocked `monitor.remove` requests return `invalid_params` with a reason.
+Like
 `monitor.settle`, its trust boundary is the local socket's filesystem permissions
 and hello negotiation, not a separate operator credential. Unlike `monitor.settle`,
 it rejects connections that declared adapter metadata in hello with `unauthorized`,

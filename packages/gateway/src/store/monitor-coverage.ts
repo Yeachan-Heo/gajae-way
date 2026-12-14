@@ -8,7 +8,9 @@ import type { StoreCore } from "./core";
 export type { CoverageClaim, CoverageInterval, CoverageState };
 export const coverageEnabledKey = (id: string) => `monitor_continuous_coverage:${id}`;
 const stateKey = (id: string) => `monitor_coverage:${id}`;
-export class InvalidCoverageBoundsError extends Error {
+/** Fixed validation messages safe to return to socket callers. */
+export class CoverageInputError extends Error {}
+export class InvalidCoverageBoundsError extends CoverageInputError {
 	readonly name = "InvalidCoverageBoundsError";
 }
 export function coverageInterval(value: unknown): CoverageInterval {
@@ -39,7 +41,7 @@ export function applyCoverage(state: CoverageState, claim: CoverageClaim): void 
 	const prior = state.claims.find((entry) => entry.claimId === claim.claimId);
 	if (prior) {
 		if (JSON.stringify(prior) !== JSON.stringify(claim))
-			throw new Error("coverage claim conflicts with recorded evidence");
+			throw new CoverageInputError("coverage claim conflicts with recorded evidence");
 		return;
 	}
 	state.claims.push(claim);

@@ -139,7 +139,7 @@ import {
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { ExpiredDeliveryRow } from "../store/groups/outbox";
-import { coveragePage } from "../store/monitor-coverage";
+import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -1604,6 +1604,10 @@ async function handleFrame(
 			await handleRequest(connection, frame, options, runtime, stop);
 		}
 	} catch (error) {
+		if (error instanceof CoverageInputError && frame.type === "request") {
+			writeError(connection, new ProtocolError("invalid_params", error.message), frame.id);
+			return;
+		}
 		// Non-protocol failures are sanitized on the wire and in daemon logs: SDK
 		// envelopes can carry provider text containing credentials.
 		if (!(error instanceof ProtocolError))
