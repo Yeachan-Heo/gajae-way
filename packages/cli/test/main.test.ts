@@ -946,9 +946,12 @@ describe("sessions paging is done by the gateway (#814)", () => {
 		expect(output.errors).toEqual([]);
 	});
 
-	test("sessions list without paging flags asks for the gateway's default page", async () => {
-		const output = await run(["list"], { total: 0, offset: 0, sessions: [] });
-		expect(output.requests).toEqual([{ verb: "session.list", params: undefined }]);
+	test("sessions list opts into paging even without flags and reports the next offset", async () => {
+		for (const args of [["list"], ["list", "--offset", "0"]]) {
+			const output = await run(args, { total: 400, offset: 0, sessions: [session("c0"), session("c1")] });
+			expect(output.requests).toEqual([{ verb: "session.list", params: { offset: 0 } }]);
+			expect(output.errors).toEqual(["sessions 1-2 of 400 (next: --offset 2)"]);
+		}
 	});
 
 	test("sessions inspect asks for exactly one row by index or by origin key", async () => {

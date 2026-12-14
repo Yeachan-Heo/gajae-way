@@ -444,7 +444,9 @@ export interface SessionRecallResult {
  * One page of `session.list`, oldest `createdAt` first. Paged and filtered on
  * the gateway because a home accumulates a session row per conversation and
  * work lane without bound, and the full projection outgrows the 1 MiB frame
- * (#814): a client-side `--limit` never shrinks the response.
+ * (#814): a client-side `--limit` never shrinks the response. Specify `limit`
+ * or `offset` (including zero) to accept a partial list. Without either, the
+ * gateway rejects a result that would require another page.
  */
 export interface SessionListParams {
 	/** 1..SESSION_LIST_MAX_LIMIT; defaults to SESSION_LIST_DEFAULT_LIMIT. */

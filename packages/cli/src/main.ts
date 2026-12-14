@@ -899,16 +899,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				// The gateway pages and filters (#814): the unpaged list outgrew the
 				// 1 MiB frame, so a client-side --limit could never make it fit.
 				let listOptions: ListOptions | undefined;
-				let params: SessionListParams | undefined;
+				let params: SessionListParams;
 				if (command === "list") {
 					listOptions = parseListOptions(parsed.rest.slice(1), SESSION_COLUMNS);
 					if (listOptions.limit !== undefined && (listOptions.limit < 1 || listOptions.limit > SESSION_LIST_MAX_LIMIT))
 						throw new Error(`--limit expects 1..${SESSION_LIST_MAX_LIMIT}\n${sessionsUsage}`);
-					if (listOptions.limit !== undefined || listOptions.offset !== 0)
-						params = {
-							...(listOptions.limit === undefined ? {} : { limit: listOptions.limit }),
-							...(listOptions.offset === 0 ? {} : { offset: listOptions.offset }),
-						};
+					// Explicit offset zero opts into paging even for a bare `sessions list`.
+					params = {
+						...(listOptions.limit === undefined ? {} : { limit: listOptions.limit }),
+						...(listOptions.limit !== undefined && listOptions.offset === 0 ? {} : { offset: listOptions.offset }),
+					};
 				} else if (command === "inspect" && selector && parsed.rest.length === 2) {
 					const index = Number(selector);
 					if (Number.isInteger(index) && index < 0) throw new Error(`Unknown session: ${selector}`);
@@ -920,7 +920,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					if (
 						!Number.isSafeInteger(result.total) ||
 						!Number.isSafeInteger(result.offset) ||
-						result.offset !== (params?.offset ?? 0) ||
+						result.offset !== (params.offset ?? 0) ||
 						!Array.isArray(result.sessions)
 					)
 						throw new Error(
@@ -945,7 +945,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						const session = result.sessions[0];
 						if (
 							result.sessions.length > 1 ||
-							(params?.originKey && session && originKey(session.origin) !== params.originKey)
+							(params.originKey && session && originKey(session.origin) !== params.originKey)
 						)
 							throw new Error("Gateway did not honor the session inspection filter; restart the gateway");
 						if (!session) throw new Error(`Unknown session: ${selector}`);
