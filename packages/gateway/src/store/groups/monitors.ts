@@ -218,8 +218,16 @@ export class MonitorsGroup {
 	reconcileCoverage(_tx: WriteTx, monitorId: string): void {
 		const state = this.coverage(monitorId);
 		if (!state.pending.length) return;
+		const recorded = new Set(state.gaps.map((gap) => gap.eventId));
 		state.pending = state.pending.filter((entry) => {
 			const event = this.eventGet(entry.eventId);
+			// Once terminal, the gap alone tracks outstanding work. A retryable
+			// failure must stay pending so its eventual success can supply evidence.
+			if (
+				recorded.has(entry.eventId) &&
+				(!event || ["failed_no_retry", "skipped", "contract_unmet"].includes(event.stage))
+			)
+				return false;
 			// Quarantined rows are invisible to replay. Keep the obligation, not
 			// a pending reference that can never settle. Never mutate frozen history.
 			if (!event) {

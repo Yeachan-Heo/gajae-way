@@ -190,8 +190,20 @@ test("skipped intervals remain owed after predecessor succeeds", async () => {
 		f.store.monitors.eventUpdate(tx, "1", "authored_no_delivery");
 	});
 	f.reconcile();
+	expect(f.store.monitors.coverage(f.id).pending).toEqual([]);
 	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(2), to: at(3) }]);
 	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, f.id, "2"))).toBe(true);
+});
+
+test("settled failures leave the pending scan without dropping retryable work", async () => {
+	const f = await fixture();
+	f.event("exhausted", 1, 2, "failed_no_retry");
+	f.event("retrying", 2, 3, "failed");
+	f.event("verified", 1, 2, "authored_no_delivery");
+	f.reconcile();
+	const state = f.store.monitors.coverage(f.monitor.monitorId);
+	expect(state.pending.map((entry) => entry.eventId)).toEqual(["retrying"]);
+	expect(state.gaps.map((gap) => gap.remaining)).toEqual([[], [{ from: at(2), to: at(3) }]]);
 });
 
 test("failed interval is closed only by fully covering successful evidence", async () => {
