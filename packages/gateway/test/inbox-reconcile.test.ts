@@ -28,10 +28,10 @@ afterEach(async () => {
 	db?.close();
 	if (home) await rm(home, { recursive: true, force: true });
 });
-async function seed(state: "bound" | "accepted", attempted = true, withJournal = false): Promise<void> {
+async function seed(state: "bound" | "accepted", attempted = true, broker?: "owned" | "journaled") {
 	home = await mkdtemp(join(tmpdir(), "inbox-reconcile-"));
 	db = await Store.open(join(home, "gateway.db"));
-	const authority = withJournal ? initializeTestBrokerAuthority(db, join(home, "agent")) : undefined;
+	const authority = broker ? initializeTestBrokerAuthority(db, join(home, "agent")) : undefined;
 	if (authority)
 		await createOwnedSessionFixture(db, authority, {
 			sessionId: "session",
@@ -48,7 +48,7 @@ async function seed(state: "bound" | "accepted", attempted = true, withJournal =
 			receivedAt: "2026-11-01T00:00:00Z",
 		});
 		if (!authority) db.bindings.bindAtEpoch(tx, ORIGIN, "session", 0);
-		if (authority)
+		if (authority && broker === "journaled")
 			db.bindings.beginBrokerOperation(tx, authority, {
 				operation: "turn.prompt",
 				scope: JSON.stringify(["session", "op-old"]),
@@ -59,6 +59,7 @@ async function seed(state: "bound" | "accepted", attempted = true, withJournal =
 		if (attempted) db.inbox.markSendAttempted(tx, "op-old");
 		if (state === "accepted") db.inbox.turnAccept(tx, "op-old");
 	});
+	return authority;
 }
 function sweep() {
 	return new OriginSilentAlerter(db, () => OWNER).sweep(NOW);
@@ -68,7 +69,7 @@ function receipt() {
 }
 
 test("#935 journal evidence overrides a missing send stamp", async () => {
-	await seed("bound", false, true);
+	await seed("bound", false, "journaled");
 	sweep();
 	expect(receipt()).toMatchObject({ outcome: "held", evidence: { promptJournalPresent: true } });
 	expect(db.inbox.pendingOldest(ORIGIN)).toBeUndefined();
@@ -148,11 +149,17 @@ test("#935 proven unsent bound item requeues once across concurrent stores and r
 
 for (const delivered of [true, false]) {
 	test(`#951 same-epoch retry can settle but cannot replay again (delivered=${delivered})`, async () => {
-		await seed("bound", false);
+		const authority = await seed("bound", false, delivered ? "owned" : undefined);
 		sweep();
 		db.transaction((tx) => {
 			db.inbox.bindTurn(tx, { messageId: "old", originKey: ORIGIN, epoch: 0, opRef: "retry", sessionId: "session" });
-			if (!delivered) return;
+			if (!authority) return;
+			db.bindings.beginBrokerOperation(tx, authority, {
+				operation: "turn.prompt",
+				scope: JSON.stringify(["session", "retry"]),
+				operationRef: "retry",
+				requestJson: "{}",
+			});
 			db.inbox.markSendAttempted(tx, "retry");
 			db.inbox.turnAccept(tx, "retry");
 			db.inbox.claimTerminal(tx, "retry", 0, "answer");
@@ -162,7 +169,29 @@ for (const delivered of [true, false]) {
 		if (delivered) sealTerminalPlan(db, "retry");
 		db.close();
 		db = await Store.open(join(home, "gateway.db"));
-		sweep();
+		if (delivered) {
+			// The restarted host knows the session but has lost the retry operation.
+			const port = attachTestBrokerOwnership(db, new ScriptedSessionPort(), join(home, "agent"));
+			port.setSessionState("session", { repo: join(home, "workspace"), live: true });
+			const manager = new PersonaSessionManager({
+				database: db,
+				port,
+				instanceId: "restart",
+				repo: join(home, "workspace"),
+				onTurnStart: () => ({ text: "private task" }),
+			});
+			try {
+				await manager.recover();
+				expect(port.statusReads.some((read) => read.opRef === "retry")).toBe(true);
+				new OriginSilentAlerter(db, () => OWNER, {
+					ownsTurn: (origin, op) => manager.ownsTurn(origin, op),
+				}).sweep(NOW);
+				expect(db.inbox.turnRow("retry")?.state).toBe("done");
+				expect(port.sendAttempts).toHaveLength(0);
+			} finally {
+				await manager.stop();
+			}
+		} else sweep();
 		expect(sweep()).toHaveLength(0);
 		expect(db.inbox.turnRow("retry")?.state).toBe(delivered ? "done" : "pending");
 		expect(db.core.metaGet(`fresh_turn_attempt:${ORIGIN}:0:old`)).toBe("1");
@@ -200,7 +229,7 @@ test("#951 batch rotates past 100 owned turns across restart", async () => {
 });
 
 test("#951 queued startup recovery settles legacy claims without a stale item notice", async () => {
-	await seed("accepted", true, true);
+	await seed("accepted", true, "journaled");
 	db.transaction((tx) => {
 		db.inbox.claimTerminal(tx, "op-old", 0, "answer");
 		db.outbox.create(tx, { deliveryId: "answer", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
