@@ -256,23 +256,42 @@ test("transcript continuation hands off the persona turn without losing the earl
 	const turns = new SweepTurns();
 	const turn = await turns.take();
 	const held: boolean[] = [];
+	const continuation = deferred();
+	const finishPage = deferred();
+	const order: string[] = [];
 	const { port, repo, sessionIds } = await ownedPort(async (args, options) => {
 		expect(options?.priority).toBe("background");
 		held.push(turn.held);
-		const next = args.includes("next-page");
+		const last = args.includes("last-page");
+		if (args.includes("next-page")) {
+			continuation.resolve();
+			await finishPage.promise;
+			order.push("page-2");
+		}
+		if (last) order.push("page-3");
 		const page = {
-			items: [{ role: "assistant", ts: new Date().toISOString(), body: next ? "[SILENT]" : "answer" }],
-			complete: next,
-			continuationCursor: "next-page",
+			items: [{ role: "assistant", ts: new Date().toISOString(), body: held.length === 1 ? "answer" : "[SILENT]" }],
+			complete: last,
+			continuationCursor: held.length === 1 ? "next-page" : "last-page",
 		};
 		return { exitCode: 0, stdout: JSON.stringify({ page }), stderr: "" };
 	});
-	const result = await limiter.runTurn(turn, () =>
+	const recovery = limiter.runTurn(turn, () =>
 		port.fetchAssistantSince({ sessionId: sessionIds[0]!, repo, notBeforeMs: 0, preferSpoken: true }),
 	);
-	expect(held).toEqual([true, false]);
-	expect(turns.tryTake()).toBeDefined();
-	expect(result).toMatchObject({ text: "answer", pages: 2 });
+	await continuation.promise;
+	// Another origin can start during pagination, but its read and a waiting
+	// monitor must both serialize with the active page and progress before page 3.
+	const next = await turns.take();
+	const monitor = limiter.run(() => limiter.read(async () => void order.push("monitor")));
+	const origin = limiter
+		.runTurn(next, () => limiter.read(async () => void order.push("origin")))
+		.finally(() => next.release());
+	finishPage.resolve();
+	const [result] = await Promise.all([recovery, monitor, origin]);
+	expect(held).toEqual([true, false, false]);
+	expect(order).toEqual(["page-2", "origin", "monitor", "page-3"]);
+	expect(result).toMatchObject({ text: "answer", pages: 3 });
 	turn.release();
 });
 
