@@ -6,7 +6,7 @@ import type { ChatMessagePayload, OriginRef } from "@gajae-gateway/protocol";
 import { SlackWebApi } from "../src/api";
 import { describeInboundBody, type SlackFileLike } from "../src/attachments";
 import { type LoadedSlackAdapterConfig, loadSlackAdapterConfig, SlackAdapterStartupError } from "../src/config";
-import { type GatewayClientLike, settleSlackDelivery, startSlackAdapter } from "../src/main";
+import { type GatewayClientLike, settleSlackDelivery, startSlackAdapter, subscribeSlackDeliveries } from "../src/main";
 import type { WebSocketLike } from "../src/socket";
 import {
 	firstSlackVoiceClip,
@@ -44,7 +44,12 @@ const SPEECH: SlackSpeechConfig = {
 	voices: {},
 	apiKey: "speech-test-key",
 };
-const WAV = Uint8Array.from([...Buffer.from("RIFF"), ...new Uint8Array(60)]);
+const WAV = Uint8Array.from([
+	...Buffer.from("RIFF"),
+	...new Uint8Array(4),
+	...Buffer.from("WAVE"),
+	...new Uint8Array(52),
+]);
 const AUDIO = Uint8Array.from([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]);
 
 type Call = { url: string; init?: RequestInit };
@@ -386,6 +391,93 @@ function speechRecorder() {
 	return recorder(() => new Response(WAV, { headers: { "content-type": "audio/wav" } }));
 }
 
+test("speech requires both the RIFF container and WAVE form type", async () => {
+	for (const offset of [0, 1, 2, 3, 8, 9, 10, 11]) {
+		const invalid = WAV.slice();
+		invalid[offset] = 0;
+		const tts = recorder(() => new Response(invalid));
+		expect(await synthesizeSlackSpeech("hello", "voice-a", SPEECH, { fetch: tts.fetcher })).toBeUndefined();
+	}
+	const tts = speechRecorder();
+	expect(await synthesizeSlackSpeech("hello", "voice-a", SPEECH, { fetch: tts.fetcher })).toEqual(WAV);
+});
+
+test("long spoken replies preserve surrogate pairs and synthesize and upload segments sequentially", async () => {
+	for (const text of ["a".repeat(4096), "a".repeat(4097), `${"a".repeat(4095)}😀${"b".repeat(4096)}`]) {
+		const inputs: string[] = [];
+		const events: string[] = [];
+		const tts = recorder((_url, init) => {
+			inputs.push(JSON.parse(String(init?.body)).input);
+			events.push(`synthesize ${inputs.length}`);
+			return new Response(WAV);
+		});
+		const replies = new SlackVoiceReplies(SPEECH, { fetch: tts.fetcher });
+		await replies.reply(
+			{
+				async uploadFile(channel, file, threadTs) {
+					const index = inputs.length;
+					events.push(`upload ${index}`);
+					expect(channel).toBe("C1");
+					expect(threadTs).toBe("1.000");
+					expect(file.bytes).toEqual(WAV);
+					await Bun.sleep(1);
+					events.push(`uploaded ${index}`);
+				},
+			},
+			delivery({ voiceText: text }),
+			"C1",
+			"1.000",
+		);
+		expect(inputs.join("")).toBe(text);
+		for (const input of inputs) {
+			expect(input.length).toBeGreaterThan(0);
+			expect(input.length).toBeLessThanOrEqual(4096);
+			expect(input.isWellFormed()).toBe(true);
+		}
+		expect(events).toEqual(
+			inputs.flatMap((_input, index) => [`synthesize ${index + 1}`, `upload ${index + 1}`, `uploaded ${index + 1}`]),
+		);
+	}
+});
+
+test("spoken text is cleaned and capped once before segmenting", async () => {
+	const tts = speechRecorder();
+	const replies = new SlackVoiceReplies({ ...SPEECH, maxSpokenChars: 5000 }, { fetch: tts.fetcher });
+	const api = new Api();
+	await replies.reply(api, delivery({ voiceText: `https://example.test ${"a".repeat(6000)}` }), "C1", undefined);
+	const inputs = tts.calls.map((call) => JSON.parse(String(call.init?.body)).input as string);
+	expect(inputs.map((input) => input.length)).toEqual([4096, 904]);
+	expect(inputs.join("")).toBe("a".repeat(5000));
+	expect(api.uploads).toHaveLength(2);
+});
+
+test("a pending voice upload cannot delay the next same-origin text confirmation", async () => {
+	const api = new Api();
+	const gateway = new Gateway();
+	const replies = new SlackVoiceReplies(SPEECH, { fetch: speechRecorder().fetcher });
+	const pending = Promise.withResolvers<void>();
+	let uploading = false;
+	api.uploadFile = async () => {
+		uploading = true;
+		await pending.promise;
+	};
+	const off = subscribeSlackDeliveries(gateway, api, console, undefined, undefined, undefined, undefined, replies);
+	try {
+		for (const handler of gateway.handlers) handler(delivery({ voiceText: "hi" }));
+		await Bun.sleep(0);
+		expect(uploading).toBe(true);
+		for (const handler of gateway.handlers) handler(delivery({ deliveryId: "d2", text: "next" }));
+		await Bun.sleep(0);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "d1" } },
+			{ verb: "delivery.confirm", params: { deliveryId: "d2" } },
+		]);
+	} finally {
+		pending.resolve();
+		off();
+	}
+});
+
 test("a voiceText delivery posts the text, confirms, then uploads the WAV into the same thread", async () => {
 	const api = new Api();
 	const gateway = new Gateway();
@@ -402,6 +494,7 @@ test("a voiceText delivery posts the text, confirms, then uploads the WAV into t
 		undefined,
 		replies,
 	);
+	await Bun.sleep(0);
 	expect(api.events).toEqual([
 		"post C1 1700000000.000100 세 시 회의입니다.",
 		"upload C1 1700000000.000100 voice-reply.wav",
@@ -441,6 +534,7 @@ test("an upload or synthesis failure never fails the delivery", async () => {
 			undefined,
 			replies,
 		);
+		await Bun.sleep(0);
 		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
 		expect(api.uploads).toEqual([]);
 		expect(logs.length).toBe(1);

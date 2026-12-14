@@ -32,7 +32,7 @@ import {
 	prepareSlackImages,
 	type SlackFileCarrier,
 } from "./attachments";
-import { SlackDirectory } from "./author";
+import { SlackDirectory, slackAuthorTrust } from "./author";
 import { adapterHome, type LoadedSlackAdapterConfig, loadSlackAdapterConfig } from "./config";
 import { SlackFileShares } from "./file-shares";
 import { describePanelResponse, type SlackBlockAction } from "./interactions";
@@ -456,7 +456,7 @@ export async function settleSlackDelivery(
 				if (outcome.kind === "folded")
 					posted?.remember(message.origin, outcome.message.channel, outcome.message.ts, outcome.message.text, threadTs);
 				await gateway.request("delivery.confirm", { deliveryId });
-				await voiceReplies?.reply(api, message, channel, threadTs);
+				void voiceReplies?.reply(api, message, channel, threadTs);
 				return;
 			}
 		}
@@ -476,9 +476,9 @@ export async function settleSlackDelivery(
 		await gateway.request("delivery.confirm", { deliveryId });
 		// Voice rides AFTER the text, and only after the text landed and the
 		// delivery is confirmed: the readable half is the guaranteed one, and a
-		// slow synthesis must not hold the ledger open into a redelivery. `reply`
+		// slow synthesis must not delay ACKs for later queued deliveries. `reply`
 		// never throws, and without a configured speech section it is absent.
-		await voiceReplies?.reply(api, message, channel, threadTs);
+		void voiceReplies?.reply(api, message, channel, threadTs);
 	} catch (error) {
 		await gateway.request("delivery.fail", {
 			deliveryId,
@@ -1131,6 +1131,19 @@ export async function startSlackAdapter(
 		...(auth.team ? { teamName: auth.team } : {}),
 	};
 	const directory = new SlackDirectory(api);
+	/**
+	 * Every path that hands a human message to the gateway (live, edit, recovery, slash
+	 * command) states the author's trust, so the gateway's guest policy cannot be skipped
+	 * by a recovered or edited message. Members are stated explicitly: the gateway treats
+	 * a missing trust field as unverified and, by default, fails closed on it.
+	 */
+	const withAuthorTrust = async <T extends EngagementContext>(
+		engagement: T,
+		userId: string | undefined,
+	): Promise<T> => {
+		if (userId === undefined) return engagement;
+		return { ...engagement, trust: slackAuthorTrust(await directory.user(userId)) };
+	};
 	const status = new WorkingStatus(api, log);
 	const live = config.liveReplies === true ? new LiveReplyTracker(api, log) : undefined;
 	const voicePorts = {
@@ -1317,7 +1330,7 @@ export async function startSlackAdapter(
 				// id, so live traffic records the bounded set recovery will revisit.
 				await rememberDm(message);
 				if (envelope.subtype === "message_changed") {
-					const editToSend = describeMessageEdit(
+					let editToSend = describeMessageEdit(
 						envelope,
 						identity,
 						directory,
@@ -1326,6 +1339,10 @@ export async function startSlackAdapter(
 						bodyOptions,
 					);
 					if (editToSend) {
+						editToSend = {
+							...editToSend,
+							engagement: await withAuthorTrust(editToSend.engagement, envelope.message?.user),
+						};
 						rememberOrigin(messageId, editToSend.origin);
 						gateway.sendEdit(
 							editToSend.messageId,
@@ -1345,9 +1362,10 @@ export async function startSlackAdapter(
 				// conversation's ingress chain, so a text sent right after a long clip
 				// still reaches the gateway second.
 				const clip = command === undefined && config.voice ? firstSlackVoiceClip(message.files) : undefined;
-				const engagement = withRootExcerpt(
+				let engagement = withRootExcerpt(
 					engagementForMessage(message, admitted.origin, identity, directory, config.channels),
 				);
+				engagement = await withAuthorTrust(engagement, message.user);
 				const origin = routedOrigin;
 				let voice = false;
 				let prepared: Awaited<ReturnType<typeof prepareSlackImages>> | undefined;
@@ -1417,12 +1435,20 @@ export async function startSlackAdapter(
 			// `/model` read, so a rebind looked like it was accepted and changed nothing.
 			const argument = (command.text ?? "").trim();
 			const commandLine = argument ? `${command.command} ${argument}` : command.command;
-			const sent = await gateway.requestRecovered(`slash-${command.trigger_id}`, origin, commandLine, {
-				mentioned: true,
-				group: origin.kind !== "dm",
-				authorId: command.user_id,
-				...(command.user_name ? { authorHandle: command.user_name } : {}),
-			});
+			const sent = await gateway.requestRecovered(
+				`slash-${command.trigger_id}`,
+				origin,
+				commandLine,
+				await withAuthorTrust(
+					{
+						mentioned: true,
+						group: origin.kind !== "dm",
+						authorId: command.user_id,
+						...(command.user_name ? { authorHandle: command.user_name } : {}),
+					},
+					command.user_id,
+				),
+			);
 			// Honest ack: the gateway owns command authorization, not the adapter, and
 			// "we could not ask" is a different answer from "it said no".
 			await api.respond(command.response_url, {
@@ -1480,8 +1506,9 @@ export async function startSlackAdapter(
 			if (text === "") return "skip";
 			const messageId = slackMessageId(message.channel, message.ts);
 			const origin = rememberOrigin(messageId, admitted.origin);
-			const engagement = withRootExcerpt(
-				engagementForMessage(message, admitted.origin, identity, directory, config.channels),
+			const engagement = await withAuthorTrust(
+				withRootExcerpt(engagementForMessage(message, admitted.origin, identity, directory, config.channels)),
+				message.user,
 			);
 			const recordFailure = async (
 				classification: ReturnType<typeof classifyRecoveryFailure>,

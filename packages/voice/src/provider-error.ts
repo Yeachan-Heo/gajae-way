@@ -74,7 +74,12 @@ function classify(httpStatus: number, fields: ProviderFields): ProviderErrorCate
 		.join(" ")
 		.toLowerCase()
 		.replace(/[-\s]+/g, "_");
-	if (signals.includes("quota_exceeded") || signals.includes("insufficient_credits")) return "quota_exceeded";
+	if (
+		/(?:quota_exceeded|insufficient_credits|credit_balance_exhausted|insufficient_quota|billing_hard_limit_reached|billing_limit_reached)/.test(
+			signals,
+		)
+	)
+		return "quota_exceeded";
 	if (
 		httpStatus === 401 ||
 		httpStatus === 403 ||

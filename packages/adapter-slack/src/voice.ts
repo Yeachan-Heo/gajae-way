@@ -21,6 +21,7 @@ import type { SlackFileLike } from "./attachments";
 /** Beyond this the turn is waiting on a third party; the attachment line alone is better. */
 const DEFAULT_TRANSCRIPTION_TIMEOUT_MS = 20_000;
 const DEFAULT_SPEECH_TIMEOUT_MS = 30_000;
+const MAX_SPEECH_INPUT_UNITS = 4096;
 /** Slack clips are far below this; the guard is against a hostile or mislabeled upload. */
 export const MAX_VOICE_CLIP_BYTES = 25 * 1024 * 1024;
 export const MAX_VOICE_CLIP_DURATION_MS = 5 * 60 * 1000;
@@ -313,6 +314,15 @@ export async function synthesizeSlackSpeech(
 	ports: VoicePorts,
 ): Promise<Uint8Array | undefined> {
 	const spoken = config.maxSpokenChars === undefined ? speakable(text) : speakable(text, config.maxSpokenChars);
+	return synthesizeSpeechSegment(spoken, voice, config, ports);
+}
+
+async function synthesizeSpeechSegment(
+	spoken: string,
+	voice: string,
+	config: SlackSpeechConfig,
+	ports: VoicePorts,
+): Promise<Uint8Array | undefined> {
 	if (spoken === "") return undefined;
 	try {
 		return await withTimeout(config.timeoutMs ?? DEFAULT_SPEECH_TIMEOUT_MS, async (signal) => {
@@ -332,8 +342,18 @@ export async function synthesizeSlackSpeech(
 				ports.log?.("voice synthesis failed: response size out of range");
 				return undefined;
 			}
-			// "RIFF": anything else is an error body served with a 200, not audio.
-			if (wav.byteLength < 44 || wav[0] !== 0x52 || wav[1] !== 0x49 || wav[2] !== 0x46 || wav[3] !== 0x46) {
+			// RIFF also contains non-audio formats; require the WAVE form type.
+			if (
+				wav.byteLength < 44 ||
+				wav[0] !== 0x52 ||
+				wav[1] !== 0x49 ||
+				wav[2] !== 0x46 ||
+				wav[3] !== 0x46 ||
+				wav[8] !== 0x57 ||
+				wav[9] !== 0x41 ||
+				wav[10] !== 0x56 ||
+				wav[11] !== 0x45
+			) {
 				ports.log?.(`voice synthesis failed: text-to-speech returned ${wav.byteLength} bytes that are not WAV`);
 				return undefined;
 			}
@@ -391,9 +411,20 @@ export class SlackVoiceReplies {
 			if (!api.uploadFile) throw new Error("this Slack client cannot upload files");
 			const speaker = message.turnId === undefined ? undefined : this.#speakers.get(message.turnId);
 			const voice = selectVoice(this.config, speaker, channel);
-			const wav = await synthesizeSlackSpeech(message.voiceText, voice, this.config, this.ports);
-			if (!wav) return;
-			await api.uploadFile(channel, { name: "voice-reply.wav", bytes: wav }, threadTs);
+			const spoken =
+				this.config.maxSpokenChars === undefined
+					? speakable(message.voiceText)
+					: speakable(message.voiceText, this.config.maxSpokenChars);
+			for (let start = 0; start < spoken.length; ) {
+				let end = Math.min(start + MAX_SPEECH_INPUT_UNITS, spoken.length);
+				const last = spoken.charCodeAt(end - 1);
+				const next = spoken.charCodeAt(end);
+				if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+				const wav = await synthesizeSpeechSegment(spoken.slice(start, end), voice, this.config, this.ports);
+				if (!wav) return;
+				await api.uploadFile(channel, { name: "voice-reply.wav", bytes: wav }, threadTs);
+				start = end;
+			}
 		} catch (error) {
 			this.ports.log?.(`voice reply failed: ${errorText(error)}`);
 		}

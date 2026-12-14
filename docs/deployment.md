@@ -109,7 +109,7 @@ gajaeway ops restart-stack --status
 
 Before census, stop the gateway service and disable managed startup for the entire cutover window; follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) and retain its census and cutover evidence. The final restart loads a missing macOS LaunchAgent from its plist, including `dev.gajaeway.broker` once its provision manifest exists.
 
-Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 44; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
+Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 45; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
 
 ## Home and configuration
 
@@ -521,7 +521,7 @@ An optional `voice` section in `adapter-slack.json` turns on voice in and out. W
 
 - `endpoint` and `model` are required; `language` pins the transcription language (omit to let the model detect it). Slack's `webm` and `m4a` clips are sent as-is with their mime type and container filename, so no transcoding or ffmpeg step is involved; the endpoint must accept those containers, which OpenAI-compatible transcription APIs do.
 - The key comes from exactly one of `apiKeyFile` (relative to the config directory) or `apiKeyEnv` (an environment variable name). Errors name the file or variable, never the value.
-- `speechEndpoint`, `speechModel` and `voice` turn on spoken replies and must be set together; omit all three for transcription only. `maxSpokenChars` optionally caps the spoken text (default: the whole reply, with urls and code removed).
+- `speechEndpoint`, `speechModel` and `voice` turn on spoken replies and must be set together; omit all three for transcription only. `maxSpokenChars` optionally caps the spoken text (default: the whole reply, with urls and code removed). Long replies are split into segments of at most 4,096 characters and uploaded in order as separate WAVs. Speech runs after text confirmation without blocking later text deliveries.
 - `voices` optionally overrides the voice per Slack user id (`U…`/`W…`) or conversation id (`C…`/`D…`/`G…`). The speaker of the voice turn wins over the conversation, which wins over `voice`. Any non-empty string is accepted as a voice name — the set of valid voices belongs to the provider, not to the adapter — and an invalid key or a blank value is logged as a warning and ignored, so that speaker gets the default voice.
 - Before downloading audio, the adapter checks `chat.preflight` against gateway engagement policy. A denial or unavailable check skips transcription and the voice flag; `chat.send` still applies final policy. Only matching supported audio MIME types are forwarded (WebM, MP4/M4A, MPEG, Ogg, WAV, FLAC). Clips are limited to 25 MiB and, when Slack reports a duration, five minutes.
 - Any other malformed configuration field is a startup error. At runtime a failed download or a timeout forwards the clip line alone, a provider rejection appends `[transcription unavailable · <code>]`, and a synthesis or upload failure is logged while the text reply stays delivered. Response limits are 1 MiB for transcription JSON and 25 MiB for speech WAV. Slack file uploads have a 60-second deadline including retries.
@@ -586,7 +586,7 @@ If a service command times out with an indeterminate outcome, the restart receip
 
 An update-triggered restart stops the broker, runs journaled `broker-agent provision --mode update` under the broker lease, then starts the broker. If provisioning is unrecoverable, the restart receipt says to run `gajaeway setup --broker-agent`; inspect the provision status before restarting. On Linux, the service manager names the broker unit `gajaeway-broker.service`; on macOS the supervisor uses `dev.gajaeway.broker`.
 
-`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 44; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
+`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 45; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 
 ## Speech gate
 

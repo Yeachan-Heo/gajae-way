@@ -1430,20 +1430,26 @@ test("chat.preflight checks allowed and denied Slack DMs without recording or di
 			}));
 		};
 		const before = snapshot();
-		for (const authorId of ["allowed", "intruder"]) {
+		for (const [authorId, trust, engaged] of [
+			["allowed", "member", true],
+			["intruder", "member", false],
+			["allowed", "guest", false],
+			["allowed", "unverified", false],
+		] as const) {
+			const id = `${authorId}-${trust}`;
 			client.send({
 				v: "0.1",
 				type: "request",
-				id: authorId,
+				id,
 				verb: "chat.preflight",
 				params: {
 					origin: { platform: "slack", kind: "dm", conversationId: "D1", peerId: authorId },
-					engagement: { mentioned: false, group: false, authorId },
+					engagement: { mentioned: false, group: false, authorId, trust },
 				},
 			});
-			await waitFrame(client.frames, authorId);
-			expect(client.frames.find((frame) => frame.id === authorId)).toMatchObject({
-				result: { engaged: authorId === "allowed" },
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+				result: { engaged },
 			});
 		}
 		expect(snapshot()).toEqual(before);
@@ -1855,11 +1861,9 @@ test("large memory.audit and concurrent progress remain independently parseable 
 	};
 	const root = memoryRoot(directory);
 	await mkdir(root, { recursive: true });
-	for (let index = 0; index < 2200; index++)
-		await writeFile(
-			join(root, `orphan-${index.toString().padStart(4, "0")}.md`),
-			`orphan ${index} ${"x".repeat(80)}\n`,
-		);
+	// Exercise a large response without making corpus initialization commit thousands of files.
+	const links = Array.from({ length: 4000 }, (_, index) => `[link](../outside-${index}.md)`);
+	await writeFile(join(root, "links.md"), links.join("\n"));
 	const database = await Store.open(config.dbPath);
 	const sessionPort = sessionPortFromResponder({
 		bind: (key, epoch) => bindWorkFixture(key, epoch),
