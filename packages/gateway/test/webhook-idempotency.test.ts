@@ -231,10 +231,18 @@ test("invalid coverage bounds return 400 without an event or receipt and allow c
 		expect(f.database.monitors.coverage(f.monitorId).pending).toHaveLength(0);
 		expect(f.admitted).toBe(0);
 	}
-	const response = await f.request("coverage-retry", JSON.stringify({ coverage: { from, to } }));
+	const corrected = JSON.stringify({ coverage: { from, to } });
+	const response = await f.request("coverage-retry", corrected);
 	expect(response.status).toBe(202);
 	const receipt = await response.json();
 	expect(await (await f.request("coverage-retry", "", "GET")).json()).toEqual(receipt);
+	const ledger = f.database.monitors.coverage(f.monitorId);
+	expect(ledger.pending).toHaveLength(1);
+	expect(ledger.pending[0]?.interval).toEqual({ from, to });
+	const duplicate = await f.request("coverage-retry", corrected);
+	expect(duplicate.status).toBe(202);
+	expect(await duplicate.json()).toEqual(receipt);
+	expect(f.database.monitors.coverage(f.monitorId)).toEqual(ledger);
 	expect(f.database.monitors.eventRows()).toHaveLength(1);
 	expect(f.admitted).toBe(1);
 });
