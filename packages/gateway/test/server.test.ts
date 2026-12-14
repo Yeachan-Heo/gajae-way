@@ -382,7 +382,11 @@ test("Discord recovery cannot replay an answered mention after inbound retention
 	client.close();
 });
 
-test("Discord recovery recognizes a completed public thread starter replayed from its parent after retention (#962)", async () => {
+test.each([
+	["public", "962100", true],
+	["private", "962100", false],
+	["public", "962101", false],
+] as const)("Discord parent recovery after retention: %s thread 962100, message %s, eligible %s (#962)", async (visibility, messageId, eligible) => {
 	const { client, database, sessionPort } = await startDeliveryServer({
 		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
 	});
@@ -391,11 +395,10 @@ test("Discord recovery recognizes a completed public thread starter replayed fro
 		kind: "thread",
 		conversationId: "962100",
 		parentId: "962200",
-		threadVisibility: "public",
+		threadVisibility: visibility,
 	} as const;
 	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
 	const wrongParent = { ...parent, conversationId: "962300" };
-	const messageId = thread.conversationId;
 	const key = originKey(thread);
 	const engagement = { mentioned: true, group: true, authorId: "owner" };
 	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
@@ -418,7 +421,9 @@ test("Discord recovery recognizes a completed public thread starter replayed fro
 	expect(database.inbox.messageExists(messageId)).toBe(false);
 	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
 	expect(await send("non-recovery", parent)).toMatchObject({ error: { code: "invalid_params" } });
-	expect(await send("recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(await send("recovery", parent, true)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
 	expect(database.inbox.messageExists(messageId)).toBe(false);
 	expect(sessionPort.sends).toHaveLength(1);
 	client.close();
