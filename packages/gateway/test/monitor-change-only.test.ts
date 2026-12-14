@@ -43,8 +43,8 @@ async function waitFor<T>(read: () => T | undefined, label: string): Promise<T> 
 	throw new Error(`timed out waiting for ${label}`);
 }
 
-async function setupTestGateway() {
-	directory = await mkdtemp(join(tmpdir(), "gajaeway-change-only-"));
+async function setupTestGateway(existingMonitorId?: string) {
+	if (!existingMonitorId) directory = await mkdtemp(join(tmpdir(), "gajaeway-change-only-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
 		home: directory,
@@ -67,14 +67,18 @@ async function setupTestGateway() {
 		},
 	});
 	attachTestBrokerOwnership(db, sessionPort, config.gjc.agentDir);
-	const monitor = new MonitorRegistry(db).add({
-		name: "change-only-watch",
-		trigger: { kind: "cron", schedule: "0 0 1 1 *" },
-		eventTypes: ["status.changed"],
-		channelTarget: { origin: target },
-		changeOnlyPolicy: true,
-		burstPolicy: "coalesce",
-	});
+	const registry = new MonitorRegistry(db);
+	const monitor = existingMonitorId
+		? registry.get(existingMonitorId)
+		: registry.add({
+				name: "change-only-watch",
+				trigger: { kind: "cron", schedule: "0 0 1 1 *" },
+				eventTypes: ["status.changed"],
+				channelTarget: { origin: target },
+				changeOnlyPolicy: true,
+				burstPolicy: "coalesce",
+			});
+	if (!monitor) throw new Error(`missing persisted monitor ${existingMonitorId}`);
 	server = await startUnixServer({ config, database: db, sessionPort, onStop: () => db.close() });
 	const frames: Array<Record<string, unknown>> = [];
 	let buffered = "";
@@ -244,24 +248,32 @@ test("overlapping pending batches A+B then B+C admit only C in the second delive
 	for (const id of repeats) expect(ctx.db.monitors.eventGet(id)?.stage).toBe("authored_no_delivery");
 });
 
-test("change-only policy survives closing the server and reopening its store", async () => {
+test("restarted gateway suppresses every confirmed fact but delivers changed revisions", async () => {
 	const ctx = await setupTestGateway();
 	const registry = new MonitorRegistry(ctx.db);
 	expect(registry.get(ctx.monitor.monitorId)?.changeOnlyPolicy).toBe(true);
 	expect(registry.update({ monitorId: ctx.monitor.monitorId, name: "renamed-watch" })?.changeOnlyPolicy).toBe(true);
-	await ctx.submit(fact("42"));
+	await ctx.submit(fact("A"), fact("B"));
 	await ctx.confirm(ctx.deliveries()[0]!.delivery_id);
 	socket?.end();
 	socket = undefined;
 	await server!.stop();
 	server = undefined;
 	database = undefined;
-	database = await Store.open(ctx.config.dbPath);
-	expect(new MonitorRegistry(database).get(ctx.monitor.monitorId)).toMatchObject({
+	const restarted = await setupTestGateway(ctx.monitor.monitorId);
+	expect(restarted.monitor).toMatchObject({
 		name: "renamed-watch",
 		changeOnlyPolicy: true,
 		channelTarget: { origin: target },
 	});
+	const repeats = await restarted.submit(
+		{ ...fact("A"), note: "A still unchanged." },
+		{ ...fact("B"), note: "B still unchanged." },
+	);
+	expect(restarted.deliveries()).toHaveLength(1);
+	for (const id of repeats) expect(restarted.db.monitors.eventGet(id)?.stage).toBe("authored_no_delivery");
+	await restarted.submit(fact("B", "v2"));
+	expect(restarted.deliveries()).toHaveLength(2);
 });
 
 test("change-only policy defaults off and persists explicit updates across restarts", async () => {
