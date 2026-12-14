@@ -3289,8 +3289,24 @@ class OriginActor {
 		// Before the turn starts: the stall clock is not running yet and the
 		// actor queue holds every steer and later send until the context is ready.
 		let context: PreparedContext;
+		const checkpointKey = `bootstrap-context:${this.originKey}`;
+		const scope = `${epoch}:${binding.sessionId}:`;
+		let resend = false;
 		try {
 			context = await this.#prepareContext(binding.sessionId, epoch, opRef, tail);
+			// Keep the unresolved fence until the resend intent is durable. A
+			// crash before this handoff still recovers via the below-line read.
+			const core = this.#manager.database.core;
+			if (lifecycle.rebuildSessionBootstrap || lifecycle.sessionBootstrap) {
+				const saved = core.metaGet(checkpointKey);
+				const baseline = saved?.startsWith(scope) ? saved.slice(scope.length) : undefined;
+				resend =
+					context.compacted ||
+					baseline === "pending" ||
+					(context.usage !== undefined && context.usage.percent < Number(baseline));
+				if (resend) core.metaSet(checkpointKey, `${scope}pending`);
+			}
+			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
 		} catch (error) {
 			try {
 				await tail.close();
@@ -3470,13 +3486,10 @@ class OriginActor {
 			);
 			return;
 		}
-		const preamble = await this.#withRebuiltBootstrap(
-			this.#preambleForSend(binding.sessionId, epoch, lifecycle, context),
-			binding.sessionId,
-			epoch,
-			lifecycle,
-		);
+		const base = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context, resend);
+		const preamble = await this.#withRebuiltBootstrap(base, binding.sessionId, epoch, lifecycle);
 		const systemPreamble = [preamble.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n");
+		let carriesBootstrap = !!lifecycle.sessionBootstrap || base.text !== preamble.text;
 		try {
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
@@ -3487,6 +3500,14 @@ class OriginActor {
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
 				...(systemPreamble ? { systemPreamble } : {}),
+				...(base.text !== preamble.text
+					? {
+							systemPreambleWithoutRebuild: [base.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n"),
+							onRebuildOmitted: () => {
+								carriesBootstrap = false;
+							},
+						}
+					: {}),
 				...(lifecycle.sendModelFallback ? { model: lifecycle.sendModelFallback } : {}),
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
@@ -3502,7 +3523,12 @@ class OriginActor {
 				},
 			});
 			tail.correlate(opRef, receipt);
-			this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, opRef));
+			this.#manager.database.transaction((tx) => {
+				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
+				if (carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap && context.usage)) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage?.percent ?? 0}`);
+				}
+			});
 			this.#manager.recordSessionReady(this.originKey);
 			if (preamble.next) this.#personaPreamble.set(binding.sessionId, preamble.next);
 			this.#bindFailures = 0;
@@ -5375,6 +5401,7 @@ class OriginActor {
 		epoch: number,
 		lifecycle: PersonaTurnLifecycle,
 		context: PreparedContext,
+		resend: boolean,
 	): { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string } {
 		const persona = lifecycle.systemPreamble;
 		if (!persona) return lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {};
@@ -5385,7 +5412,7 @@ class OriginActor {
 		// A persona change can also coincide with evidence of history loss.
 		const contextLoss = context.compacted
 			? "compacted"
-			: previous && contextPercent !== undefined && contextPercent < previous.contextPercent
+			: resend || (previous && contextPercent !== undefined && contextPercent < previous.contextPercent)
 				? "context_shrank"
 				: undefined;
 		const reason = !previous
@@ -5486,7 +5513,6 @@ class OriginActor {
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
 		if (unresolved && belowLine) {
 			// The earlier run landed: the context is compacted and the persona goes back in.
-			database.core.metaDelete(unresolvedKey);
 			this.#manager.log(
 				`persona_compaction_resolved origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage!.tokens} evidence=context_below_line`,
 			);
@@ -5538,11 +5564,14 @@ class OriginActor {
 			);
 		// Answered, or a first run that never reached the host (refused before
 		// dispatch, frame never written): nothing is left compacting.
-		database.core.metaDelete(unresolvedKey);
-		// A barrier that compacted put the persona out of the context whatever its size.
-		if (unresolved && status !== "succeeded") return await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
-		if (unresolved) return { compacted: true };
+		// For compacted results the caller releases the fence after recording intent.
 		if (status === "succeeded") return { compacted: true };
+		if (unresolved) {
+			const result = await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
+			if (!result.compacted) database.core.metaDelete(unresolvedKey);
+			return result;
+		}
+		database.core.metaDelete(unresolvedKey);
 		return { ...(usage ? { usage } : {}), compacted: false };
 	}
 

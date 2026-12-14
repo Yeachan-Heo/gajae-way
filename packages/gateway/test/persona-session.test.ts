@@ -5950,6 +5950,26 @@ test("a send after a compaction or a context drop carries the session bootstrap 
 	).toEqual(["reason=compacted", "reason=context_shrank"]);
 });
 
+test("a frame-budget omission keeps the rebuild pending until a bootstrap-bearing send is accepted", async () => {
+	const port = new ContextUsagePort();
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => "restored",
+		agentsMdSection: () => "workspace",
+	});
+	const send = port.send.bind(port);
+	port.send = async (input) => {
+		input.onRebuildOmitted?.();
+		return send({ ...input, systemPreamble: input.systemPreambleWithoutRebuild });
+	};
+	port.percent = COMPACTION_PERCENT;
+	expect(await sendTurn(port, "near limit")).toBe(`${PERSONA}\n\nworkspace`);
+	port.send = send;
+	port.percent = 3;
+	expect(await sendTurn(port, "smaller")).toBe(`${PERSONA}\n\nrestored\n\nworkspace`);
+	expect(await sendTurn(port, "steady")).toBe("workspace");
+});
+
 test("the first turn after restart rebuilds the bootstrap when it immediately compacts", async () => {
 	const port = new ContextUsagePort();
 	let rebuilt = 0;

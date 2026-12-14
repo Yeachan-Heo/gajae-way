@@ -403,6 +403,52 @@ test("epoch bootstrap commits on first terminal success and is not repeated afte
 	client.close();
 });
 
+test("startup replays a compacted turn with bootstrap even before its first send was written", async () => {
+	const cfg = await config();
+	const snapshot = join(directory, "before-write.db");
+	let database = await Store.open(cfg.dbPath);
+	const preambles: string[] = [];
+	const port: SessionPort = sessionPortFromScript({
+		bind: async (key, epoch) => ({ sessionId: `session-${key}-${epoch}` }),
+		respond: async (_session, _text, preamble) => {
+			preambles.push(preamble ?? "");
+			return "ok";
+		},
+	});
+	let { client } = await start(cfg, database, port);
+	send(client, "initial", "start");
+	await waitUntil(() => database.bindings.getSessionBootstrap(ORIGIN_KEY)?.lastBootstrappedEpoch === 0);
+	const original = port.send.bind(port);
+	port.contextUsage = async () => ({ percent: 80, tokens: PERSONA_COMPACTION_TOKENS });
+	port.runCompaction = async () => ({ status: "succeeded" });
+	port.send = async (input) => {
+		const db = new Database(cfg.dbPath);
+		try {
+			db.run("VACUUM INTO ?", [snapshot]);
+		} finally {
+			db.close();
+		}
+		return original(input);
+	};
+	send(client, "compact", "pending at crash");
+	await waitUntil(() => preambles.length === 2);
+	client.close();
+	await server?.stop();
+	server = undefined;
+
+	port.send = original;
+	port.contextUsage = async () => ({ percent: 3, tokens: 3000 });
+	database = await Store.open(snapshot);
+	expect(database.core.metaGet(`compaction-unresolved:${ORIGIN_KEY}`)).toBeUndefined();
+	({ client } = await start({ ...cfg, dbPath: snapshot }, database, port));
+	await waitUntil(() => preambles.length === 3);
+	expect(preambles[2]?.match(/## Session bootstrap/g)).toHaveLength(1);
+	send(client, "next", "after acceptance");
+	await waitUntil(() => preambles.length === 4);
+	expect(preambles[3]).not.toContain("## Session bootstrap");
+	client.close();
+});
+
 test("a persisted epoch restores bootstrap on restart compaction and on context loss with an AGENTS.md edit", async () => {
 	const gatewayConfig = await config();
 	const agents = join(directory, "workspace", "AGENTS.md");
@@ -442,6 +488,11 @@ test("a persisted epoch restores bootstrap on restart compaction and on context 
 	await waitUntil(() => preambles.length === 3);
 	expect(preambles[2]).not.toContain("## Session bootstrap");
 
+	client.close();
+	await (server as GatewayServer | undefined)?.stop();
+	server = undefined;
+	database = await Store.open(gatewayConfig.dbPath);
+	({ client } = await start(gatewayConfig, database, sessionPort));
 	await writeFile(agents, "revised workspace instructions");
 	usage = { percent: 10, tokens: 25000 };
 	send(client, "shrink", "after context loss");
