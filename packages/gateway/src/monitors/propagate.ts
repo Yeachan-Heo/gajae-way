@@ -2662,11 +2662,21 @@ export class MonitorPropagator {
 			// Keep the old marker until the replacement notice and marker commit atomically.
 			state.escalatedForCurrentStreak = false;
 		}
+		if (
+			!this.#emitMonitorEscalation(
+				prior,
+				monitorId,
+				consecutiveCount,
+				escalationKey,
+				latestFailureEventId,
+				sessionOriginKey,
+				epoch,
+			)
+		)
+			return false;
 		console.error(
 			`monitor escalation triggered for ${sessionOriginKey} (monitor ${monitorId}): consecutive_failures=${consecutiveCount}`,
 		);
-		if (!this.#emitMonitorEscalation(prior, monitorId, consecutiveCount, escalationKey, latestFailureEventId))
-			return false;
 		state.escalatedForCurrentStreak = true;
 		return true;
 	}
@@ -2682,6 +2692,8 @@ export class MonitorPropagator {
 		failureCount: number,
 		escalationKey: string,
 		eventId: string,
+		sessionOriginKey: string,
+		epoch: number,
 	): boolean {
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor) return false;
@@ -2708,6 +2720,10 @@ export class MonitorPropagator {
 			const admitted = this.#database.transaction((tx) => {
 				// Another reconciler may have claimed or reset this streak since the history read.
 				if (this.#database.core.metaGet(escalationKey) !== expectedMarker) return false;
+				// A delayed confirmation can split the streak without changing an absent marker.
+				// Leave the check journaled for replay rather than enqueue a stale alert.
+				const current = this.#countConsecutiveFailures(monitorId, sessionOriginKey, epoch);
+				if (current.count !== failureCount || current.latestFailureEventId !== eventId) return false;
 				const enqueued = this.#database.outbox.enqueue(
 					tx,
 					{

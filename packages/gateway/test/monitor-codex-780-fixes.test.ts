@@ -279,6 +279,44 @@ for (const scenario of [
 	});
 }
 
+test("confirmation splitting a streak before outbox claim prevents a stale alert", async () => {
+	const f = await reviewFixture();
+	const get = f.database.core.metaGet.bind(f.database.core);
+	const read = spyOn(f.database.core, "metaGet");
+	try {
+		const submit = () => f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		await submit();
+		await submit();
+		f.control.response = "success";
+		const recovery = f.database.monitors.eventGet(await submit());
+		const delivery = f.delivered.find((entry) => entry.turnId === recovery?.batch_id);
+		if (!delivery?.deliveryId) throw new Error("missing recovery delivery");
+		const { deliveryId, turnId } = delivery;
+		f.control.response = "failure";
+		let confirmed = false;
+		read.mockImplementation((key) => {
+			if (!confirmed && key.startsWith("monitor_escalation:")) {
+				confirmed = true;
+				f.database.transaction((tx) => {
+					f.database.outbox.confirm(tx, deliveryId);
+					f.database.monitors.settleForTurn(tx, turnId, "delivered");
+				});
+			}
+			return get(key);
+		});
+		await submit();
+		expect(confirmed).toBe(true);
+		expect(f.alerts()).toHaveLength(0);
+		await submit();
+		expect(f.alerts()).toHaveLength(0);
+		await submit();
+		expect(f.alerts()).toHaveLength(1);
+	} finally {
+		read.mockRestore();
+		await f.close();
+	}
+});
+
 test("coalescing separates captured origins across an eventTypes update", async () => {
 	const f = await reviewFixture("coalesce");
 	try {
