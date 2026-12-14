@@ -53,8 +53,8 @@ class Slot {
 		this.#available = capacity;
 	}
 
-	get priorityWaiting(): boolean {
-		return this.#priority.length > 0;
+	get waiting(): boolean {
+		return this.#priority.length > 0 || this.#waiting.length > 0;
 	}
 
 	tryAcquire(): boolean {
@@ -103,9 +103,10 @@ class Slot {
  * call. A persona sweep unit occupies an origin mailbox a user message may be
  * waiting on, so its reads are served ahead of those, one at a time, and while
  * it holds its turn it keeps the slot between its reads rather than queueing
- * behind other sweeps (it gives the slot up at a read boundary when another
- * unit's read is waiting). A unit that hands its turn on (a control operation
- * or host termination) gives the slot up too and continues with per-read
+ * behind other sweeps. It yields at the first contested read boundary, then
+ * competes under the slot's bounded priority policy at subsequent boundaries.
+ * A unit that hands its turn on (control, host termination or transcript
+ * pagination) gives the slot up too and continues with per-read
  * acquisition, so nothing that holds the slot ever waits for a turn: there is
  * no cycle to deadlock on. Control operations (send, bind, resume, relay
  * attach) leave the sweep scope and run as ordinary interactive work.
@@ -126,10 +127,16 @@ export class SweepLimiter {
 		// A read a finished unit left behind (a fire-and-forget promise) is an ordinary sweep read.
 		if (turn && !turn.finished)
 			return await turn.serialRead(async () => {
-				// Another unit's read is waiting (e.g. a unit that handed its turn on): let it in.
-				if (turn.readSlotHeld && this.#reads.priorityWaiting) turn.dropReadSlot();
-				if (turn.readSlotHeld) return await work();
-				await this.#reads.acquire("priority");
+				if (turn.readSlotHeld && !this.#reads.waiting) return await this.#heldRead(turn, work);
+				if (turn.readSlotHeld && !turn.yieldedReadSlot) {
+					turn.yieldedReadSlot = true;
+					turn.dropReadSlot();
+				}
+				// Queue before releasing after the initial yield. Otherwise every
+				// ordinary waiter wins by default, bypassing PRIORITY_RUN entirely.
+				const grant = this.#reads.acquire("priority");
+				turn.dropReadSlot();
+				await grant;
 				// Only a unit that holds its turn keeps the slot between reads.
 				if (!turn.held) {
 					try {
@@ -139,13 +146,26 @@ export class SweepLimiter {
 					}
 				}
 				turn.holdReadSlot(() => this.#reads.release());
-				return await work();
+				return await this.#heldRead(turn, work);
 			});
 		await this.#reads.acquire("ordinary");
 		try {
 			return await work();
 		} finally {
 			this.#reads.release();
+		}
+	}
+
+	async #heldRead<T>(turn: SweepTurn, work: () => Promise<T>): Promise<T> {
+		try {
+			return await work();
+		} finally {
+			// A waiter may have arrived during the child. Don't make it wait
+			// through non-CLI work until the unit asks for its next read.
+			if (!turn.yieldedReadSlot && this.#reads.waiting) {
+				turn.yieldedReadSlot = true;
+				turn.dropReadSlot();
+			}
 		}
 	}
 
@@ -186,6 +206,8 @@ export class SweepTurn {
 	#activeReads = 0;
 	#readCount = 0;
 	#handedOn = false;
+	/** @internal Whether this unit already let a waiter go first between reads. */
+	yieldedReadSlot = false;
 
 	constructor(slot: Slot) {
 		this.#slot = slot;
@@ -297,25 +319,6 @@ export function outsideSweep<T>(work: () => T): T {
 export async function sweepHandOn<T>(work: () => Promise<T>): Promise<T> {
 	scope.getStore()?.turn?.handOn();
 	return await work();
-}
-
-/**
- * Runs `run` at most once at a time: a call while the previous run is still in
- * flight is skipped (logged), and a failed run clears the guard.
- */
-export function singleFlight(subsystem: string, run: () => Promise<void>, log: (line: string) => void): () => void {
-	let inFlight: Promise<void> | undefined;
-	return () => {
-		if (inFlight) {
-			log(`reconcile_sweep_skipped subsystem=${subsystem} reason=in_flight`);
-			return;
-		}
-		const current = run().finally(() => {
-			inFlight = undefined;
-		});
-		current.catch(() => {});
-		inFlight = current;
-	};
 }
 
 /**

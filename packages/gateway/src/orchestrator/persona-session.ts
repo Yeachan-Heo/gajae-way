@@ -5466,6 +5466,7 @@ class OriginActor {
 					return;
 				}
 				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
+				if (!this.#stillTracked(bound)) return;
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: terminalError(report, openTool, failedTurnEvidence),

@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	CATCH_ALL_EVENT_ORIGIN,
 	type ChatMessagePayload,
@@ -83,7 +84,7 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 	"memory.audit":
 		"For memory.audit events: run the memory validator (gajaeway memory audit) and put a one-line pass report or the failure diagnostics plus your repair attempt into the note.",
 	"memory.debloat":
-		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
+		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
 };
 
 /** First line of every monitor authoring prompt: execute before reporting. */
@@ -298,6 +299,8 @@ export class MonitorPropagator {
 	readonly #registry: MonitorRegistry;
 	readonly #sessionPort: SessionPort;
 	readonly #sweep: SweepLimiter;
+	/** Marks replay only; controls stay outside sweep scope, and concurrent live dispatch is unaffected. */
+	readonly #replaying = new AsyncLocalStorage<boolean>();
 	readonly #memory: MemoryClosureQueue;
 	readonly #delivery: DeliveryService;
 	readonly #emit: (event: MonitorEventRecord) => void;
@@ -513,23 +516,31 @@ export class MonitorPropagator {
 		}
 		this.#claims.clear();
 	}
-	submit(monitorId: string, eventType: string, payload: unknown): string {
+	webhookReceipt(monitorId: string, key: string) {
+		return this.#database.monitors.webhookReceipt(monitorId, key);
+	}
+
+	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
 		if (typeof eventType !== "string" || !eventType) throw new Error("event type is required");
 		const eventId = crypto.randomUUID();
 		const firedAt = new Date().toISOString();
-		const skippedBy = this.#database.transaction((tx) =>
-			this.#database.monitors.eventCreate(tx, {
+		const admission = this.#database.transaction((tx) => {
+			const row = {
 				eventId,
 				monitorId,
 				eventType,
 				payloadJson: JSON.stringify(payload ?? null),
 				firedAt,
 				overlap: monitor.overlap,
-			}),
-		);
+			};
+			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
+			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+		});
+		if (!admission.created) return admission.eventId;
+		const { skippedBy } = admission;
 		if (skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt }, skippedBy);
 			return eventId;
@@ -779,7 +790,7 @@ export class MonitorPropagator {
 						}
 						if (disposition.kind === "resume") {
 							for (const eventId of disposition.turn.eventIds) resumedAuthoringEvents.add(eventId);
-							await this.#dispatch([...disposition.turn.eventIds], disposition.turn);
+							await this.#replaying.run(true, () => this.#dispatch([...disposition.turn.eventIds], disposition.turn));
 							continue;
 						}
 						if (disposition.kind === "monitor_invalid") {
@@ -840,7 +851,7 @@ export class MonitorPropagator {
 					this.#database.transaction((tx) => {
 						for (const eventId of eventIds) this.#database.monitors.eventIncrementAttempts(tx, eventId);
 					});
-					await this.#dispatch(eventIds);
+					await this.#replaying.run(true, () => this.#dispatch(eventIds));
 				}
 			}
 		} finally {
@@ -914,24 +925,26 @@ export class MonitorPropagator {
 		// session from row.event_type (including catch-all) or the current binding.
 		let report: StatusReport;
 		try {
-			report = await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+			report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 		} catch {
 			// An unreadable status is not proof that the turn stopped running.
 			return { kind: "hold", reason: "unresolved" };
 		}
 		const state = report.status?.status;
 		const projected = projectOpState(report.status);
-		// A raw `failed` report with a missing/unknown receipt is not a proven failure:
-		// canonically it projects to `terminal_missing_receipt`/`terminal_uncertain`, the
-		// operator-hold states. It keeps the saved operation identity until a
-		// correlated receipt or definitive no-send evidence resolves it (#827).
-		if (state === "failed" && !isUnaccountedTerminal(report.status) && !turn.sizeRolled)
+		// A failed report without a receipt is not execution-end proof, regardless
+		// of its error code. Retain the identity until correlated terminal or
+		// definitive no-send evidence resolves it (#827, #918).
+		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
 			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
-		// A terminal transition that did not complete the turn (refusal, max_tokens,
-		// cancellation, missing/unknown receipt) has no result to recover: keep the
-		// pointer and leave the event held for operator judgement.
-		if (state === "terminal_ok" && projected !== "completed") return { kind: "hold", reason: "unresolved" };
+		if (state === "terminal_ok" && projected !== "completed") {
+			// An incomplete turn may have performed side effects before the size roll.
+			// Dropping its identity would allow a fresh prompt on the replacement session.
+			if (turn.sizeRolled || requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
+			// Retire a definitively incomplete turn in the event settlement transaction.
+			return { kind: "terminal", raw };
+		}
 		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
 			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
@@ -969,6 +982,12 @@ export class MonitorPropagator {
 		return { kind: "resume", turn };
 	}
 
+	/** Replay marks only these leaf reads as sweep work, never bind/request or other controls. */
+	#authoringStatus(input: Parameters<SessionPort["status"]>[0]): Promise<StatusReport> {
+		const read = () => this.#sessionPort.status(input);
+		return this.#replaying.getStore() ? this.#sweep.run(read) : read();
+	}
+
 	/**
 	 * The saved operation's own original output (`turn.result` by clientRef), never
 	 * the session's latest assistant message. The floor is the operation's reported
@@ -985,13 +1004,15 @@ export class MonitorPropagator {
 				? startedAt
 				: Math.min(...rows.map((row) => Date.parse(row.fired_at)));
 		try {
-			return await this.#sessionPort.fetchWorkerOutput({
-				sessionId: turn.sessionId,
-				repo: this.#repo,
-				opRef: turn.opRef,
-				notBeforeMs,
-				terminalIdentity: report.status,
-			});
+			const read = () =>
+				this.#sessionPort.fetchWorkerOutput({
+					sessionId: turn.sessionId,
+					repo: this.#repo,
+					opRef: turn.opRef,
+					notBeforeMs,
+					terminalIdentity: report.status,
+				});
+			return await (this.#replaying.getStore() ? this.#sweep.run(read) : read());
 		} catch {
 			return { status: "absent", code: "transport_error" };
 		}
@@ -1046,20 +1067,22 @@ export class MonitorPropagator {
 			}
 			let report: StatusReport;
 			try {
-				report = await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+				report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
 				continue;
 			}
 			const state = report.status?.status;
-			// Only a resolved end retires the pointer. A raw `failed` report whose receipt
-			// is still missing/unknown is unresolved: keep it for a late correlated
-			// receipt instead of forgetting an identity that may still become readable
-			// (#827).
-			if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+			// Check status first: a completed result takes precedence over a busy marker.
+			// Without independent proof of non-admission, preserve the late receipt path.
+			if (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))) {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
-			if (state !== "terminal_ok" || !completedAuthoringTurn(report.status)) continue;
+			if (state !== "terminal_ok" || isUnaccountedTerminal(report.status)) continue;
+			if (!completedAuthoringTurn(report.status)) {
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				continue;
+			}
 			const output = await this.#readAuthoringResult(turn, members, report);
 			if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
@@ -1477,13 +1500,13 @@ export class MonitorPropagator {
 								// A proven failure permits fresh authoring; every unresolved end holds
 								// the pointer instead of resending a prompt (#742, #827).
 								try {
-									const report = await this.#sessionPort.status({
+									const report = await this.#authoringStatus({
 										sessionId,
 										repo: this.#repo,
 										opRef: prior.opRef,
 									});
 									const state = report.status?.status;
-									if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+									if (isResolvedFailure(report.status)) {
 										// A proven failure or an ended attempt permits fresh authoring
 									} else {
 										// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
@@ -1541,16 +1564,19 @@ export class MonitorPropagator {
 							// cross-session still follows the documented failure-roll path.
 							let heldUnresolvedStatus = false;
 							try {
-								const report = await this.#sessionPort.status({
+								const report = await this.#authoringStatus({
 									sessionId: prior.sessionId,
 									repo: this.#repo,
 									opRef: prior.opRef,
 								});
 								const state = report.status?.status;
+								const resolvedFailure =
+									isResolvedFailure(report.status) ||
+									(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
 								heldUnresolvedStatus =
 									state === "terminal_ok"
 										? !completedAuthoringTurn(report.status)
-										: state === "failed" && isUnaccountedTerminal(report.status);
+										: state === "failed" && !resolvedFailure;
 								if (state === "accepted" || state === "in_flight") {
 									// Old turn still running: hold this dispatch, keep the pointer.
 									throw new AuthoringResultUnavailableError("output_pending");
@@ -1560,7 +1586,7 @@ export class MonitorPropagator {
 									// For safety, hold instead of attempting cross-session harvest.
 									throw new AuthoringResultUnavailableError("output_pending");
 								}
-								if (state === "failed" && !isUnaccountedTerminal(report.status)) {
+								if (resolvedFailure) {
 									// A proven failure or an ended attempt permits a fresh prompt.
 									eventIdsToForget.push(row.event_id);
 								} else if (state === "unknown" || typeof state === "undefined") {
@@ -2047,7 +2073,7 @@ export class MonitorPropagator {
 		}
 		const readStatus = async () => {
 			try {
-				return await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+				return await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
 				// An unreadable status says nothing about the operation: the pointer stays.
 				throw new AuthoringResultUnavailableError("transport_error");
@@ -2104,7 +2130,7 @@ export class MonitorPropagator {
 				throw new AuthoringResultUnavailableError("output_pending");
 			let report: StatusReport;
 			try {
-				report = await this.#sessionPort.status({ sessionId: prior.sessionId, repo: this.#repo, opRef: prior.opRef });
+				report = await this.#authoringStatus({ sessionId: prior.sessionId, repo: this.#repo, opRef: prior.opRef });
 			} catch {
 				throw new AuthoringResultUnavailableError("transport_error");
 			}
@@ -2132,29 +2158,17 @@ export class MonitorPropagator {
 			return undefined;
 		}
 		try {
-			const report = await this.#sessionPort.status({ sessionId, repo: this.#repo, opRef: prior.opRef });
+			const report = await this.#authoringStatus({ sessionId, repo: this.#repo, opRef: prior.opRef });
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
 			if (state === "failed") {
-				// A raw `failed` report whose receipt is missing/unknown is not proof the
-				// turn failed. Hold the saved operation instead of resending a prompt that
+				// A `failed` report without a receipt is not proof execution ended.
+				// Hold the saved operation instead of resending a prompt that
 				// may duplicate work the unaccounted turn already did (#827) — unless an
 				// exact authority-scoped busy refusal, or a durable no-send failure on
 				// every member event of this exact session/op, proves it was never admitted.
-				if (isUnaccountedTerminal(report.status)) {
-					const authority = this.#database.bindings.brokerAuthority();
-					const neverAdmitted =
-						authority !== null &&
-						(this.#promptBusyRefused(prior) ||
-							prior.eventIds.every((eventId) =>
-								isDurableNoSendFailureForOperation(
-									this.#database.monitors.failure(eventId),
-									prior.sessionId,
-									prior.opRef,
-								),
-							));
-					if (!neverAdmitted) throw new AuthoringResultUnavailableError("output_pending");
-				}
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
+					throw new AuthoringResultUnavailableError("output_pending");
 				forget();
 				return undefined;
 			}
@@ -2166,6 +2180,17 @@ export class MonitorPropagator {
 		}
 		return undefined;
 	}
+	/** A moved binding needs the same complete no-send evidence as an in-place retry. */
+	#batchNeverSent(turn: AuthoringTurnPointer): boolean {
+		return (
+			this.#database.bindings.brokerAuthority() !== null &&
+			turn.eventIds.length > 0 &&
+			turn.eventIds.every((eventId) =>
+				isDurableNoSendFailureForOperation(this.#database.monitors.failure(eventId), turn.sessionId, turn.opRef),
+			)
+		);
+	}
+
 	/** Exact authority-scoped no-send evidence for this session and prompt. */
 	#promptBusyRefused(turn: AuthoringTurnPointer): boolean {
 		const authority = this.#database.bindings.brokerAuthority();
@@ -2951,6 +2976,15 @@ function completedAuthoringTurn(status: StatusReport["status"]): boolean {
  */
 function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
 	return requiresOperatorHold(projectOpState(status));
+}
+
+/**
+ * Resolve only accounted failures. An error code describes the failure, not
+ * whether execution ended; missing/unknown receipts retain the operator hold.
+ * Replacing the session cannot supply end proof for the old operation (#918).
+ */
+function isResolvedFailure(status: StatusReport["status"]): boolean {
+	return status.status === "failed" && !isUnaccountedTerminal(status);
 }
 
 /**

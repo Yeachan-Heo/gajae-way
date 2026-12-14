@@ -9,7 +9,6 @@ import {
 	SWEEP_READ_TIMEOUT_MS,
 	SweepLimiter,
 	SweepTurns,
-	singleFlight,
 	sweepControl,
 	sweepHandOn,
 } from "../src/orchestrator/sweep-limiter";
@@ -246,7 +245,31 @@ test("a control operation inside a sweep never waits for the sweep read slot", a
 	expect((await reading).live).toBe(true);
 });
 
-test("a persona unit keeps the read slot across its reads; other sweeps read between units", async () => {
+test("a monitor queued during a persona read can proceed before the unit requests another read", async () => {
+	const limiter = new SweepLimiter();
+	const turn = await new SweepTurns().take();
+	const started = deferred();
+	const finish = deferred();
+	const order: string[] = [];
+	const page = limiter.runTurn(turn, () =>
+		limiter.read(async () => {
+			started.resolve();
+			await finish.promise;
+			order.push("page");
+		}),
+	);
+	await started.promise;
+	const monitor = limiter.run(() => limiter.read(async () => void order.push("monitor")));
+	finish.resolve();
+	await page;
+	expect(turn.held).toBe(true);
+	order.push("between-reads");
+	turn.release();
+	await monitor;
+	expect(order).toEqual(["page", "monitor", "between-reads"]);
+});
+
+test("a persona unit yields once then competes with bounded priority under sustained contention", async () => {
 	const limiter = new SweepLimiter();
 	const turns = new SweepTurns();
 	const order: string[] = [];
@@ -256,18 +279,59 @@ test("a persona unit keeps the read slot across its reads; other sweeps read bet
 			await Bun.sleep(2);
 		});
 	const turn = await turns.take();
-	const unit = limiter.runTurn(turn, async () => {
-		await read("unit-1");
-		await Bun.sleep(5); // non-read work between reads: the slot stays with the unit
-		await read("unit-2");
-		await read("unit-3");
+	await limiter.runTurn(turn, () => read("unit-1"));
+	const other = limiter.run(async () => Promise.all([read("lane"), read("monitor")]));
+	await limiter.runTurn(turn, async () => {
+		for (let i = 2; i <= 12; i++) await read(`unit-${i}`);
 	});
-	await Bun.sleep(1);
-	const other = limiter.run(async () => await read("lane"));
-	await unit;
 	turn.release();
 	await other;
-	expect(order).toEqual(["unit-1", "unit-2", "unit-3", "lane"]);
+	expect(order.slice(0, 4)).toEqual(["unit-1", "lane", "unit-2", "unit-3"]);
+	expect(order.indexOf("monitor")).toBeLessThan(order.indexOf("unit-12"));
+});
+
+test("transcript continuation hands off the persona turn without losing the earlier spoken answer", async () => {
+	const limiter = new SweepLimiter();
+	const turns = new SweepTurns();
+	const turn = await turns.take();
+	const held: boolean[] = [];
+	const continuation = deferred();
+	const finishPage = deferred();
+	const order: string[] = [];
+	const { port, repo, sessionIds } = await ownedPort(async (args, options) => {
+		expect(options?.priority).toBe("background");
+		held.push(turn.held);
+		const last = args.includes("last-page");
+		if (args.includes("next-page")) {
+			continuation.resolve();
+			await finishPage.promise;
+			order.push("page-2");
+		}
+		if (last) order.push("page-3");
+		const page = {
+			items: [{ role: "assistant", ts: new Date().toISOString(), body: held.length === 1 ? "answer" : "[SILENT]" }],
+			complete: last,
+			continuationCursor: held.length === 1 ? "next-page" : "last-page",
+		};
+		return { exitCode: 0, stdout: JSON.stringify({ page }), stderr: "" };
+	});
+	const recovery = limiter.runTurn(turn, () =>
+		port.fetchAssistantSince({ sessionId: sessionIds[0]!, repo, notBeforeMs: 0, preferSpoken: true }),
+	);
+	await continuation.promise;
+	// Another origin can start during pagination, but its read and a waiting
+	// monitor must both serialize with the active page and progress before page 3.
+	const next = await turns.take();
+	const monitor = limiter.run(() => limiter.read(async () => void order.push("monitor")));
+	const origin = limiter
+		.runTurn(next, () => limiter.read(async () => void order.push("origin")))
+		.finally(() => next.release());
+	finishPage.resolve();
+	const [result] = await Promise.all([recovery, monitor, origin]);
+	expect(held).toEqual([true, false, false]);
+	expect(order).toEqual(["page-2", "origin", "monitor", "page-3"]);
+	expect(result).toMatchObject({ text: "answer", pages: 3 });
+	turn.release();
 });
 
 test("a unit gives the read slot up with its turn and a finished unit leaks no slot", async () => {
@@ -318,31 +382,6 @@ test("sweepHandOn keeps the sweep scope while handing the turn on", async () => 
 	next?.release();
 	turn.release();
 	expect(seen).toEqual([true]);
-});
-
-test("singleFlight skips a run while one is in flight and a failed run clears the guard", async () => {
-	const logs: string[] = [];
-	let runs = 0;
-	const gate = Promise.withResolvers<void>();
-	let fail = true;
-	const tick = singleFlight(
-		"persona",
-		async () => {
-			runs++;
-			await gate.promise;
-			if (fail) throw new Error("sweep failed");
-		},
-		(line) => logs.push(line),
-	);
-	tick();
-	tick();
-	expect(runs).toBe(1);
-	expect(logs).toEqual(["reconcile_sweep_skipped subsystem=persona reason=in_flight"]);
-	gate.resolve();
-	await Bun.sleep(1);
-	fail = false;
-	tick();
-	expect(runs).toBe(2);
 });
 
 test("BrokerSessionPort control methods leave the sweep scope; host termination hands the turn on but keeps its reads in scope", async () => {

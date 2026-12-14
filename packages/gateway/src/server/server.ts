@@ -121,7 +121,7 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
-import { SweepLimiter, singleFlight } from "../orchestrator/sweep-limiter";
+import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
@@ -1272,37 +1272,29 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
 	// Each chain runs at most once at a time: a sweep still in flight when the
 	// next tick fires is not started a second time (the slow sweep is the load).
-	const personaSweep = singleFlight(
-		"persona",
-		async () =>
-			await personaSessions
-				.recover()
-				.then(async () => {
-					await personaSessions.sweepIdleHosts();
-					await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
-				})
-				.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`)),
-		console.info,
+	const personaReconcile = skipWhileInFlight(
+		async () => {
+			await personaSessions.recover();
+			await personaSessions.sweepIdleHosts();
+			await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
+		},
+		() => console.info("reconcile_sweep_skipped subsystem=persona reason=in_flight"),
 	);
-	const laneSweep = singleFlight(
-		"lane",
-		async () =>
-			await work
-				.recover()
-				.then(async () => {
-					await lanes.sweep();
-					// Also release dead/disowned lanes via reconciliation; its liveness
-					// probes are sweep reads, its retirements ordinary work.
-					await sweep.run(async () => await lanes.retireAllDead());
-				})
-				.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`)),
-		console.info,
+	const laneReconcile = skipWhileInFlight(
+		async () => {
+			await work.recover();
+			await lanes.sweep();
+			await sweep.run(async () => await lanes.retireAllDead());
+		},
+		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		personaSweep();
-		laneSweep();
+		void personaReconcile().catch((error: unknown) =>
+			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
+		);
+		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
 	}, options.reconcileIntervalMs ?? 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
@@ -1550,6 +1542,11 @@ function confirmAndSettleMonitorDelivery(
 	});
 }
 
+function reportSlowHandler(phase: "hello" | "hello.delivery_sweep" | "gateway.status", startedAt: number): void {
+	const elapsedMs = performance.now() - startedAt;
+	if (elapsedMs > 1_000) console.warn(`gateway slow handler: phase=${phase} elapsedMs=${elapsedMs.toFixed(1)}`);
+}
+
 async function handleFrame(
 	connection: Connection,
 	frame: Frame,
@@ -1558,6 +1555,13 @@ async function handleFrame(
 	stop: (reason?: string) => Promise<void>,
 	isStopping: () => boolean,
 ): Promise<void> {
+	const diagnosticPhase =
+		!connection.negotiated && frame.type === "hello"
+			? "hello"
+			: connection.negotiated && frame.type === "request" && frame.verb === "gateway.status"
+				? "gateway.status"
+				: undefined;
+	const handlerStartedAt = diagnosticPhase === undefined ? undefined : performance.now();
 	try {
 		if (!connection.negotiated) {
 			if (frame.type !== "hello") throw new ProtocolError("negotiation_required", "send hello before requests");
@@ -1607,7 +1611,14 @@ async function handleFrame(
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
-			const sweep = runtime.delivery.sweep(Date.now(), true);
+			const sweepStartedAt = performance.now();
+			const sweep = (() => {
+				try {
+					return runtime.delivery.sweep(Date.now(), true);
+				} finally {
+					reportSlowHandler("hello.delivery_sweep", sweepStartedAt);
+				}
+			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads)
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
@@ -1625,6 +1636,9 @@ async function handleFrame(
 				`gateway request failed${frame.type === "request" ? ` (${frame.verb})` : ""}: ${diagnostic(error)}`,
 			);
 		writeError(connection, error, frame.type === "request" ? frame.id : undefined);
+	} finally {
+		if (diagnosticPhase !== undefined && handlerStartedAt !== undefined)
+			reportSlowHandler(diagnosticPhase, handlerStartedAt);
 	}
 }
 
@@ -1984,6 +1998,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.dispose": {
+			const result = await runtime.work.dispose(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -2035,6 +2054,7 @@ async function handleRequest(
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
 						accepted_at: record.createdAt,
+						...(record.disposition ? { disposition: record.disposition } : {}),
 						attempt: attempt
 							? {
 									op_ref: attempt.opRef,
@@ -2357,7 +2377,7 @@ async function handleRequest(
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: { monitors, schedules },
+				result: { monitors, schedules, invalid: runtime.registry.invalid() },
 			});
 			return;
 		}
