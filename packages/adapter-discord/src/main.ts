@@ -2795,7 +2795,13 @@ export class ReconnectingGateway {
 		try {
 			const drop = new Set(
 				(await this.#imageOutbox.load())
-					.filter((entry) => entry.completed && !entry.dm && !reachable.has(entry.channelId))
+					.filter(
+						(entry) =>
+							entry.completed &&
+							!entry.dm &&
+							!reachable.has(entry.channelId) &&
+							(entry.declined || isImageReplayBeyondDedupe(entry)),
+					)
 					.map((entry) => entry.messageId),
 			);
 			if (drop.size > 0) await this.#imageOutbox.compact((entry) => !drop.has(entry.messageId));
@@ -3021,8 +3027,9 @@ export class ReconnectingGateway {
 			completed: true,
 			completedAt: Date.now(),
 			...(verdict === "declined" ? { declined: true } : {}),
-			// A restored DM is fetched again. Keep its admission evidence, not the request bytes.
-			...(entry.dm ? { dm: true, ...imageReplayEvidence(entry) } : {}),
+			// Restored sources are fetched again. Keep admission evidence, not request bytes.
+			...(entry.dm || verdict !== "declined" ? imageReplayEvidence(entry) : {}),
+			...(entry.dm ? { dm: true } : {}),
 		});
 		return "acked";
 	}
@@ -3928,12 +3935,21 @@ export class ReconnectingGateway {
 		if (identity === state.gatewayDbIdentity) return true;
 		const legacy = state.gatewayDbIdentity === undefined;
 		let next: RecoveryCursorState = this.#cursors ?? state;
+		// Legacy live guild sends never advanced cursors, even before the first history pass.
+		const configured = new Set(Object.keys(this.config.channels ?? {}));
 		if (!legacy || (await this.hasRecoveryEvidence(next))) {
+			const retainGuild = (entry: PendingImage) =>
+				!entry.declined && !configured.has(entry.channelId) && !isImageReplayBeyondDedupe(entry);
+			const replayChannels = new Set<string>();
 			let completedDms: Array<{ channelId: string; at: number }> = [];
 			try {
 				const observed = new Map<string, number>();
 				for (const entry of await this.#imageOutbox.load()) {
-					if (!entry.dm || !entry.completed) continue;
+					if (!entry.completed) continue;
+					if (!entry.dm) {
+						if (retainGuild(entry)) replayChannels.add(entry.channelId);
+						continue;
+					}
 					const at = entry.completedAt ?? snowflakeTimestamp(entry.messageId);
 					if (at <= 0) continue;
 					observed.set(entry.channelId, Math.max(observed.get(entry.channelId) ?? 0, at));
@@ -3989,13 +4005,13 @@ export class ReconnectingGateway {
 			// Live DM discovery need not have advanced a watermark. On restore,
 			// scan the full horizon instead of the 24h bootstrap window.
 			const recoveredThrough = { ...next.recoveredThrough };
-			for (const id of Object.keys(this.config.channels ?? {})) {
+			for (const id of [...configured, ...replayChannels]) {
 				if (!next.quarantined[id]) recoveredThrough[id] ??= floor;
 			}
 			// Completed DMs remain recovery targets even when the live set is full.
 			for (const id of [...Object.keys(knownDms), ...completedDms.map((dm) => dm.channelId)])
 				recoveredThrough[id] ??= next.quarantined[id]?.watermark ?? floor;
-			next = { ...next, knownDms, recoveredThrough, restoredThreadParents: Object.keys(this.config.channels ?? {}) };
+			next = { ...next, knownDms, recoveredThrough, restoredThreadParents: [...configured] };
 			// Persist the rewind and DM discovery while completion tombstones still
 			// exist. A crash or cursor write failure must not lose the only durable
 			// reference to a non-enumerable DM before the restore can replay it.
@@ -4003,7 +4019,7 @@ export class ReconnectingGateway {
 			await this.cursorsFlushed;
 			if (this.#cursorSaveFault) return false;
 			try {
-				await this.#imageOutbox.invalidateCompleted();
+				await this.#imageOutbox.invalidateCompleted(retainGuild);
 				// Owners started during cursor persistence could still have read
 				// a pre-restore tombstone. Fence those observations as well.
 				this.#imageGeneration++;
@@ -4017,6 +4033,19 @@ export class ReconnectingGateway {
 					? "Discord recovery cursors predate gateway database identity tracking; rewound their watermarks to the replay floor and invalidated image completion tombstones, so a database restore during the upgrade cannot hide messages."
 					: "Discord gateway database was replaced; rewound recovery watermarks and invalidated image completion tombstones after the gateway socket identity changed.",
 			);
+		} else if (configured.size) {
+			// Seed the legacy gap without resetting acknowledgements made in this process.
+			const floor = snowflakeFromTimestamp(Date.now() - IMAGE_REPLAY_RETENTION_MS);
+			const latest = this.#cursors ?? next;
+			const recoveredThrough = { ...latest.recoveredThrough };
+			for (const id of configured) recoveredThrough[id] ??= floor;
+			this.persist({
+				...latest,
+				recoveredThrough,
+				restoredThreadParents: [...configured],
+				gatewayDbIdentity: identity,
+			});
+			return true;
 		}
 		this.persist({ ...(this.#cursors ?? next), gatewayDbIdentity: identity });
 		return true;
@@ -4382,6 +4411,7 @@ interface RecoveryThreadManagerLike {
 	fetchArchived(options: {
 		readonly type: "public" | "private";
 		readonly limit: number;
+		readonly before?: Date | string;
 	}): Promise<{ readonly threads: unknown; readonly hasMore?: boolean }>;
 }
 
@@ -4398,12 +4428,17 @@ async function discoverRecoveryThreadIds(
 	const manager = (parent as { readonly threads?: Partial<RecoveryThreadManagerLike> }).threads;
 	if (!manager || typeof manager.fetchActive !== "function" || typeof manager.fetchArchived !== "function")
 		return { threadIds: [], complete: true };
-	const candidates: Array<{ readonly thread: RecoveryThreadLike; readonly archived: boolean }> = [];
+	const cutoff = nowMs - RECOVERY_THREAD_RETENTION_MS;
+	const ids = new Set<string>();
 	let failed = false;
+	const addThread = (thread: RecoveryThreadLike): void => {
+		if (ids.has(thread.id)) return;
+		if (ids.size >= RECOVERY_THREAD_TARGET_CAP) failed = true;
+		else ids.add(thread.id);
+	};
 	try {
 		const active = await manager.fetchActive(false);
-		for (const value of collectionValues(active.threads))
-			if (isRecoveryThread(value, parentId)) candidates.push({ thread: value, archived: false });
+		for (const value of collectionValues(active.threads)) if (isRecoveryThread(value, parentId)) addThread(value);
 	} catch (error) {
 		failed = true;
 		console.error(
@@ -4412,22 +4447,47 @@ async function discoverRecoveryThreadIds(
 	}
 	for (const type of ["public", "private"] as const) {
 		try {
-			const archived = await manager.fetchArchived({ type, limit: 100 });
-			for (const value of collectionValues(archived.threads))
-				if (isRecoveryThread(value, parentId)) candidates.push({ thread: value, archived: true });
+			let before: Date | string | undefined;
+			while (true) {
+				const archived = await manager.fetchArchived({ type, limit: 100, before });
+				const threads = collectionValues(archived.threads).filter((value): value is RecoveryThreadLike =>
+					isRecoveryThread(value, parentId),
+				);
+				for (const thread of threads) if (threadActivityTimestamp(thread) >= cutoff) addThread(thread);
+				if (!archived.hasMore) break;
+				const last = threads.at(-1);
+				// discord.js 14.27 uses archive dates for public threads, but snowflake
+				// IDs for joined private threads (the default fetchAll: false endpoint).
+				if (type === "public" && last?.archiveTimestamp != null && last.archiveTimestamp < cutoff) break;
+				if (ids.size >= RECOVERY_THREAD_TARGET_CAP || !last) {
+					failed = true;
+					break;
+				}
+				if (type === "public") {
+					const timestamp = last.archiveTimestamp;
+					if (
+						timestamp == null ||
+						!Number.isFinite(timestamp) ||
+						(before instanceof Date && timestamp >= before.getTime())
+					) {
+						failed = true;
+						break;
+					}
+					before = new Date(timestamp);
+				} else {
+					if (!/^\d{17,19}$/.test(last.id) || (typeof before === "string" && BigInt(last.id) >= BigInt(before))) {
+						failed = true;
+						break;
+					}
+					before = last.id;
+				}
+			}
 		} catch (error) {
 			failed = true;
 			console.error(
 				`Discord recovery could not enumerate archived ${type} threads for channel ${parentId}: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
-	}
-	const cutoff = nowMs - RECOVERY_THREAD_RETENTION_MS;
-	const ids = new Set<string>();
-	for (const { thread, archived } of candidates) {
-		if (archived && threadActivityTimestamp(thread) < cutoff) continue;
-		ids.add(thread.id);
-		if (ids.size >= RECOVERY_THREAD_TARGET_CAP) break;
 	}
 	if (failed)
 		console.warn(

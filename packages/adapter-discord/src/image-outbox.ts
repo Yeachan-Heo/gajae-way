@@ -21,7 +21,7 @@ export type PendingImage = {
 	readonly live?: boolean;
 	/** The gateway explicitly declined this send: no work ran, so no quota-charged tombstone. */
 	readonly declined?: boolean;
-	/** A restore turned this completed DM into a replay target; it is already queued. */
+	/** A restore turned this completion into a replay target; it is already queued. */
 	readonly restored?: boolean;
 	readonly dm?: boolean;
 	/**
@@ -268,16 +268,18 @@ export class ImageOutbox {
 		return this.#entries;
 	}
 
-	/** Retain non-enumerable DM targets as replay intents after a gateway restore. */
-	async invalidateCompleted(): Promise<void> {
+	/** Retain non-enumerable sources as replay intents after a gateway restore. */
+	async invalidateCompleted(retainGuild: (entry: PendingImage) => boolean): Promise<void> {
 		return this.#serialize(async () => {
 			const entries = await this.#loadEntries();
 			if (!entries.some((entry) => entry.completed)) return;
 			const kept: PendingImage[] = entries.flatMap((entry) => {
 				if (!entry.completed) return [entry];
-				if (!entry.dm) return [];
+				if (!entry.dm && !retainGuild(entry)) return [];
 				const { messageId, channelId } = entry;
-				return [{ messageId, channelId, ...imageReplayEvidence(entry), dm: true, restored: true }];
+				return [
+					{ messageId, channelId, ...imageReplayEvidence(entry), ...(entry.dm ? { dm: true } : {}), restored: true },
+				];
 			});
 			await writeEntries(this.#path, kept);
 			this.#entries = kept;
@@ -329,36 +331,36 @@ export class ImageOutbox {
 					)
 						throw new ImageOutboxCapacityError();
 				}
-				// The work-pool bound below refuses a write that would take a *new* slot: a
-				// first intent or a promotion out of the parked pool. An admitted intent must
-				// always be able to record its own progress; otherwise failure or completion
-				// evidence would wedge live images that are already past admission.
-				const promoting = existing?.deferred === true && entry.deferred !== true;
-				if (index === -1 || promoting) {
-					// Parked rows are not deliverable work: the gateway was never asked about
-					// them, so they must not consume the pool authorized images compete for.
-					const unresolved = pruned.filter(
-						(pending) => !pending.completed && !pending.terminal && pending.deferred !== true,
-					);
-					// `unresolved` already counts the row being written, so an exact bound admits
-					// the last slot and only an overfull pool refuses.
-					if (unresolved.length > MAX_UNRESOLVED_IMAGES) throw new ImageOutboxCapacityError();
-					// Evidence caps gate new intents only. A parked row is already an admitted
-					// intent, so its promotion must not be blocked by evidence that cannot be
-					// evicted; otherwise a bounded parked backlog would decay into terminal rows.
-					if (index === -1) {
-						const terminal = pruned.filter((pending) => pending.terminal);
-						// Declined tombstones are reclaimable evidence, never delivery quota:
-						// one declined image must not be able to block a later authorized one.
-						const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
-						if (
-							terminal.filter((pending) => pending.channelId === entry.channelId).length >=
-								MAX_TERMINAL_IMAGES_PER_CHANNEL ||
-							terminal.length >= MAX_TERMINAL_IMAGES ||
-							completed.length >= MAX_COMPLETED_IMAGES
-						)
-							throw new ImageOutboxCapacityError();
-					}
+				// Predecessors and a full parked pool can both stall preparation.
+				// Bound this stage separately with the same channel share as parked
+				// rows, without relaxing ordering for non-parked intents.
+				if (!entry.request && !entry.deferred && (!existing || existing.deferred)) {
+					const preparing = pruned.filter((row) => !row.completed && !row.terminal && !row.request && !row.deferred);
+					if (
+						preparing.length > MAX_DEFERRED_IMAGES ||
+						preparing.filter((row) => row.channelId === entry.channelId).length > MAX_DEFERRED_IMAGES_PER_CHANNEL
+					)
+						throw new ImageOutboxCapacityError();
+				}
+				if (entry.request && !existing?.request) {
+					const work = pruned.filter((row) => !row.completed && !row.terminal && row.request);
+					if (work.length > MAX_UNRESOLVED_IMAGES) throw new ImageOutboxCapacityError();
+				}
+				// Evidence caps gate new intents only. A parked row is already an admitted
+				// intent, so its promotion must not be blocked by evidence that cannot be
+				// evicted; otherwise a bounded parked backlog would decay into terminal rows.
+				if (index === -1) {
+					const terminal = pruned.filter((pending) => pending.terminal);
+					// Declined tombstones are reclaimable evidence, never delivery quota:
+					// one declined image must not be able to block a later authorized one.
+					const completed = pruned.filter((pending) => pending.completed && pending.declined !== true);
+					if (
+						terminal.filter((pending) => pending.channelId === entry.channelId).length >=
+							MAX_TERMINAL_IMAGES_PER_CHANNEL ||
+						terminal.length >= MAX_TERMINAL_IMAGES ||
+						completed.length >= MAX_COMPLETED_IMAGES
+					)
+						throw new ImageOutboxCapacityError();
 				}
 			}
 			await writeEntries(this.#path, pruned);

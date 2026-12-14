@@ -1934,17 +1934,17 @@ test("offline edited completed DM image is not redelivered after gateway replace
 	}
 }, 12_000);
 
-test("a replaced gateway database invalidates completion tombstones", async () => {
+test("a replaced gateway database requeues completed images from unconfigured guild channels", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-restore-"));
 	const cleanupTimers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
 	const outboxPath = join(home, "image-outbox.json");
-	const channelId = "restore-dm";
-	const id = snowflakeFromTimestamp(Date.now() - 60_000);
+	const channelId = "restore-guild";
+	const id = snowflakeFromTimestamp(Date.now() - 3 * 86400000);
+	const visited: string[] = [];
 	try {
 		await saveRecoveryCursors(cursorPath, {
 			...emptyCursors(),
-			recoveredThrough: { [channelId]: snowflakeFromTimestamp(Date.now() - 60_000) },
 			gatewayDbIdentity: "0:0",
 		});
 		await writeFile(
@@ -1953,7 +1953,10 @@ test("a replaced gateway database invalidates completion tombstones", async () =
 		);
 		const adapter = gateway(
 			cursorPath,
-			async () => ({ messages: { fetch: async () => [] } }),
+			async (target) => {
+				visited.push(target);
+				return { messages: { fetch: async () => [] } };
+			},
 			[],
 			{},
 			async (verb) =>
@@ -1961,7 +1964,10 @@ test("a replaced gateway database invalidates completion tombstones", async () =
 		);
 		await bounded(adapter.recoverMissedMessages());
 		await adapter.cursorsFlushed;
-		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([]);
+		expect(visited).toContain(channelId);
+		expect(JSON.parse(await readFile(outboxPath, "utf8"))).toEqual([
+			{ messageId: id, channelId, restored: true, failureAt: expect.any(Number) },
+		]);
 		const cursors = await loadRecoveryCursors(cursorPath);
 		expect(cursors.gatewayDbIdentity).toBe("new-db");
 		const watermark = cursors.recoveredThrough[channelId] ?? cursors.quarantined[channelId]?.watermark;
@@ -2735,12 +2741,12 @@ test("a restore rediscovers an in-window completed DM evicted from knownDms", as
 	}
 });
 
-test("completed rows outside every recovery target are reclaimed", async () => {
+test("expired completed rows outside every recovery target are reclaimed", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-reclaim-"));
 	const cleanupTimers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
 	const outboxPath = join(home, "image-outbox.json");
-	const orphanId = snowflakeFromTimestamp(Date.now() - 60_000);
+	const orphanId = snowflakeFromTimestamp(Date.now() - 31 * 86400000);
 	const durableId = snowflakeFromTimestamp(Date.now() - 120_000);
 	try {
 		await saveRecoveryCursors(cursorPath, {

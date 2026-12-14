@@ -146,6 +146,7 @@ describe("ImageOutbox", () => {
 		const work = Array.from({ length: 750 }, (_, index) => ({
 			messageId: String(base + BigInt(index)),
 			channelId: `work-${index % 3}`,
+			request: { image: "prepared" },
 		}));
 		const parked = Array.from({ length: 250 }, (_, index) => ({
 			messageId: String(base + 10_000n + BigInt(index)),
@@ -154,7 +155,11 @@ describe("ImageOutbox", () => {
 		}));
 		await writeFile(path, JSON.stringify([...work, ...parked]));
 		const outbox = new ImageOutbox(path);
-		const admitted: PendingImage = { messageId: String(base + 20_000n), channelId: "work-admitted" };
+		const admitted: PendingImage = {
+			messageId: String(base + 20_000n),
+			channelId: "work-admitted",
+			request: { image: "prepared" },
+		};
 		// 750 deliverable rows plus 250 parked ones fill the journal only when parked
 		// backpressure is charged to the pool it never ran in.
 		await expect(outbox.put(admitted)).resolves.toBeUndefined();
@@ -165,17 +170,73 @@ describe("ImageOutbox", () => {
 		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
 	});
 
+	test("full parked and unprepared pools preserve prepared admission and enforce channel shares", async () => {
+		const base = 1571558400000000000n;
+		const work: PendingImage[] = Array.from({ length: 999 }, (_, index) => ({
+			messageId: String(base + BigInt(index)),
+			channelId: "work",
+			request: { image: "prepared" },
+		}));
+		const parked: PendingImage[] = Array.from({ length: 250 }, (_, index) => ({
+			messageId: String(base + 10_000n + BigInt(index)),
+			channelId: `channel-${index % 5}`,
+			deferred: true,
+		}));
+		const preparing: PendingImage[] = Array.from({ length: 249 }, (_, index) => ({
+			messageId: String(base + 20_000n + BigInt(index)),
+			channelId: `channel-${index % 5}`,
+		}));
+		await writeFile(path, JSON.stringify([...work, ...parked, ...preparing]));
+		const outbox = new ImageOutbox(path);
+		const before = await readFile(path, "utf8");
+		// Channel 0 already holds 50 unprepared rows: it cannot take channel 4's last slot.
+		const overflow: PendingImage = { messageId: String(base + 30_000n), channelId: "channel-0" };
+		await expect(outbox.put(overflow)).rejects.toBeInstanceOf(ImageOutboxCapacityError);
+		expect(await readFile(path, "utf8")).toBe(before);
+		const last: PendingImage = { messageId: String(base + 30_001n), channelId: "channel-4" };
+		await expect(outbox.put(last)).resolves.toBeUndefined();
+		const full = await readFile(path, "utf8");
+		// A fresh channel cannot exceed the global 250-row preparation bound either.
+		await expect(outbox.put({ ...overflow, channelId: "new-channel" })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		await expect(outbox.put({ ...overflow, channelId: "new-channel", deferred: true })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		expect(await readFile(path, "utf8")).toBe(full);
+		expect(await outbox.get(overflow.messageId)).toBeUndefined();
+		// Retries do not require a new preparation slot, and prepared work bypasses both pools.
+		await expect(outbox.put({ ...last, failureAt: 1 })).resolves.toBeUndefined();
+		const admitted: PendingImage = { ...overflow, request: { image: "prepared" } };
+		await expect(outbox.put(admitted)).resolves.toBeUndefined();
+		const loaded = await new ImageOutbox(path).load();
+		expect(loaded).toContainEqual(admitted);
+		expect(loaded.filter((entry) => entry.request)).toHaveLength(1_000);
+		expect(loaded.filter((entry) => entry.deferred)).toEqual(parked);
+		const unprepared = loaded.filter((entry) => !entry.request && !entry.deferred);
+		expect(unprepared).toHaveLength(250);
+		for (let channel = 0; channel < 5; channel++) {
+			expect(unprepared.filter((entry) => entry.channelId === `channel-${channel}`)).toHaveLength(50);
+		}
+		// Promotion still respects the prepared quota and must preserve the original intent on overflow.
+		await expect(outbox.put({ ...last, request: { image: "prepared" } })).rejects.toBeInstanceOf(
+			ImageOutboxCapacityError,
+		);
+		expect(await outbox.get(last.messageId)).toEqual({ ...last, failureAt: 1 });
+	});
+
 	test("a full work pool still records parked backpressure on its own quota", async () => {
 		const base = 1571558400000000000n;
 		const work = Array.from({ length: 1_000 }, (_, index) => ({
 			messageId: String(base + BigInt(index)),
 			channelId: "channel",
+			request: { image: "prepared" },
 		}));
 		await writeFile(path, JSON.stringify(work));
 		const outbox = new ImageOutbox(path);
-		await expect(outbox.put({ messageId: String(base + 20_000n), channelId: "channel" })).rejects.toBeInstanceOf(
-			ImageOutboxCapacityError,
-		);
+		await expect(
+			outbox.put({ messageId: String(base + 20_000n), channelId: "channel", request: { image: "prepared" } }),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
 		// Parking is not admission: a full work pool must not turn every budget deferral
 		// into a dead letter.
 		await expect(
@@ -341,15 +402,16 @@ describe("ImageOutbox", () => {
 		const entries = Array.from({ length: 1_000 }, (_, index) => ({
 			messageId: String(base + BigInt(index)),
 			channelId: "channel",
+			request: { image: "prepared" },
 		}));
 		await writeFile(
 			path,
 			JSON.stringify([...entries, { messageId: String(base + 1_000n), channelId: "channel", terminal: true }]),
 		);
 		const outbox = new ImageOutbox(path);
-		await expect(outbox.put({ messageId: String(base + 2_000n), channelId: "channel" })).rejects.toThrow(
-			"admission bound",
-		);
+		await expect(
+			outbox.put({ messageId: String(base + 2_000n), channelId: "channel", request: { image: "prepared" } }),
+		).rejects.toThrow("admission bound");
 		// An existing intent and a terminal row are still admitted.
 		await outbox.put({ ...entries[0]!, failureAt: Date.now() });
 		await outbox.put({ messageId: String(base + 2_001n), channelId: "channel", terminal: true, audited: true });
@@ -387,7 +449,8 @@ describe("ImageOutbox", () => {
 	test("a restored overfull journal preserves every unresolved id on load and on update", async () => {
 		const base = 1571558400000000000n;
 		const ids = (count: number) => Array.from({ length: count }, (_, index) => String(base + BigInt(index)));
-		const rows = (count: number) => ids(count).map((messageId) => ({ messageId, channelId: "channel" }));
+		const rows = (count: number) =>
+			ids(count).map((messageId) => ({ messageId, channelId: "channel", request: { image: "prepared" } }));
 		const persistedIds = async () =>
 			(JSON.parse(await readFile(path, "utf8")) as Array<{ messageId: string }>).map((entry) => entry.messageId);
 
@@ -398,14 +461,12 @@ describe("ImageOutbox", () => {
 			// intent here would silently lose an image the gateway already accepted.
 			expect((await outbox.load()).map((entry) => entry.messageId)).toEqual(ids(count));
 			// An admitted intent keeps its exact journal slot while it records progress.
-			await expect(
-				outbox.put({ messageId: ids(count)[0] as string, channelId: "channel", failureAt: Date.now() }),
-			).resolves.toBeUndefined();
+			await expect(outbox.put({ ...rows(count)[0]!, failureAt: Date.now() })).resolves.toBeUndefined();
 			expect(await persistedIds()).toEqual(ids(count));
 			// A refusal writes nothing: no eviction, no reordering, no dropped evidence.
-			await expect(outbox.put({ messageId: String(base + 50_000n), channelId: "channel" })).rejects.toBeInstanceOf(
-				ImageOutboxCapacityError,
-			);
+			await expect(
+				outbox.put({ messageId: String(base + 50_000n), channelId: "channel", request: { image: "prepared" } }),
+			).rejects.toBeInstanceOf(ImageOutboxCapacityError);
 			expect(await persistedIds()).toEqual(ids(count));
 		}
 	});
@@ -461,17 +522,22 @@ describe("ImageOutbox", () => {
 				Array.from({ length: 999 }, (_, index) => ({
 					messageId: String(base + BigInt(index)),
 					channelId: "channel",
+					request: { image: "prepared" },
 				})),
 			),
 		);
 		const outbox = new ImageOutbox(path);
-		const last: PendingImage = { messageId: String(base + 10_000n), channelId: "channel" };
+		const last: PendingImage = {
+			messageId: String(base + 10_000n),
+			channelId: "channel",
+			request: { image: "prepared" },
+		};
 		// The bound is a count of intents, so the 1000th still fits.
 		await expect(outbox.put(last)).resolves.toBeUndefined();
 		expect((await outbox.load()).filter((entry) => !entry.completed && !entry.terminal)).toHaveLength(1_000);
-		await expect(outbox.put({ messageId: String(base + 10_001n), channelId: "channel" })).rejects.toBeInstanceOf(
-			ImageOutboxCapacityError,
-		);
+		await expect(
+			outbox.put({ messageId: String(base + 10_001n), channelId: "channel", request: { image: "prepared" } }),
+		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
 		expect((await outbox.load()).filter((entry) => !entry.completed && !entry.terminal)).toHaveLength(1_000);
 	});
 
@@ -514,6 +580,7 @@ describe("ImageOutbox", () => {
 		const work = Array.from({ length: 999 }, (_, index) => ({
 			messageId: String(base + BigInt(index)),
 			channelId: "channel",
+			request: { image: "prepared" },
 		}));
 		const parked: PendingImage[] = ["parked-a", "parked-b"].map((channelId, index) => ({
 			messageId: String(base + 10_000n + BigInt(index)),
@@ -530,23 +597,28 @@ describe("ImageOutbox", () => {
 		const outbox = new ImageOutbox(path);
 		// Terminal evidence at its cap must not block a promotion: the parked row is already an
 		// admitted intent, and the evidence it would wait for can never be evicted here.
-		const promoted: PendingImage = { messageId: parked[0]!.messageId, channelId: parked[0]!.channelId };
+		const promoted: PendingImage = {
+			messageId: parked[0]!.messageId,
+			channelId: parked[0]!.channelId,
+			request: { image: "prepared" },
+		};
 		await expect(outbox.put(promoted)).resolves.toBeUndefined();
 		expect(await outbox.get(promoted.messageId)).toEqual(promoted);
 		// The work pool is exactly full now, so the next promotion keeps its parked row instead
 		// of losing the intent or turning it terminal.
 		await expect(
-			outbox.put({ messageId: parked[1]!.messageId, channelId: parked[1]!.channelId }),
+			outbox.put({ messageId: parked[1]!.messageId, channelId: parked[1]!.channelId, request: { image: "prepared" } }),
 		).rejects.toBeInstanceOf(ImageOutboxCapacityError);
 		expect(await outbox.get(parked[1]!.messageId)).toMatchObject({ deferred: true });
 		// Making room lets the same promotion through with the same durable id.
 		await outbox.remove(String(base));
 		await expect(
-			outbox.put({ messageId: parked[1]!.messageId, channelId: parked[1]!.channelId }),
+			outbox.put({ messageId: parked[1]!.messageId, channelId: parked[1]!.channelId, request: { image: "prepared" } }),
 		).resolves.toBeUndefined();
 		expect(await outbox.get(parked[1]!.messageId)).toEqual({
 			messageId: parked[1]!.messageId,
 			channelId: parked[1]!.channelId,
+			request: { image: "prepared" },
 		});
 	});
 });

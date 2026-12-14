@@ -373,6 +373,92 @@ test("a thread first discovered after restore and restart replays beyond bootstr
 	await exerciseThreadGap(true);
 });
 
+for (const type of ["public", "private"] as const) {
+	for (const count of [101, 200, 201]) {
+		test(`archived ${type} discovery paginates ${count} threads and preserves incomplete recovery at the cap`, async () => {
+			const cursorPath = join(home, `archived-${type}-${count}`, "recovery-cursor.json");
+			const now = Date.now();
+			const threads = Array.from({ length: count }, (_, index) => {
+				const id = snowflakeFromTimestamp(now - 60_000 - index * 1000);
+				const missed = message(snowflakeFromTimestamp(now - 25 * 86400_000 - index * 1000), {
+					channel: { id, parentId: "channel-1", isThread: () => true },
+				});
+				return Object.assign(fakeChannel([missed]), {
+					id,
+					parentId: "channel-1",
+					archiveTimestamp: now - index * 1000,
+					missed,
+				});
+			});
+			const calls: Array<{ type: string; limit: number; before?: Date | string }> = [];
+			const parent = Object.assign(fakeChannel([]), {
+				threads: {
+					fetchActive: async () => ({ threads: [] }),
+					fetchArchived: async (options: { type: string; limit: number; before?: Date | string }) => {
+						calls.push(options);
+						if (options.type !== type) return { threads: new Map(), hasMore: false };
+						const before = options.before;
+						if (before !== undefined) {
+							if (type === "public") expect(before).toBeInstanceOf(Date);
+							else expect(typeof before).toBe("string");
+						}
+						const remaining = threads.filter((thread) =>
+							before === undefined
+								? true
+								: before instanceof Date
+									? thread.archiveTimestamp < before.getTime()
+									: BigInt(thread.id) < BigInt(before),
+						);
+						return {
+							threads: new Map(remaining.slice(0, options.limit).map((thread) => [thread.id, thread])),
+							hasMore: remaining.length > options.limit,
+						};
+					},
+				},
+			});
+			await saveRecoveryCursors(cursorPath, { ...cursorState({}), gatewayDbIdentity: "previous" });
+			const sent: string[] = [];
+			const gateway = new ReconnectingGateway(
+				"socket",
+				{ channels: { fetch: async (id: string) => threads.find((thread) => thread.id === id) ?? parent } },
+				{ tokenFile: "token", token: "redacted", configPath: "config", channels: { "channel-1": {} } } as never,
+				undefined,
+				undefined,
+				cursorPath,
+				() => bot,
+				{
+					request: async (verb: string, params?: unknown) => {
+						if (verb === "gateway.status") return { database: { identity: "test-db" } };
+						sent.push((params as { messageId: string }).messageId);
+						return {};
+					},
+					onChatMessage: () => () => {},
+				} as never,
+				async () => {},
+			);
+			const cleanupTimers = trackTimers();
+			try {
+				await gateway.recoverMissedMessages();
+				await gateway.cursorsFlushed;
+				const pages = calls.filter((call) => call.type === type);
+				expect(pages).toHaveLength(2);
+				expect(pages.map((page) => page.limit)).toEqual([100, 100]);
+				expect(pages[1]?.before).toEqual(type === "public" ? new Date(threads[99]!.archiveTimestamp) : threads[99]!.id);
+				expect(sent).toEqual(threads.slice(0, 200).map((thread) => thread.missed.id));
+				expect(gateway.recoveryRetryPending).toBe(count > 200);
+				const state = await loadRecoveryCursors(cursorPath);
+				expect(state.recoveredThrough[threads[100]!.id]).toBe(threads[100]!.missed.id);
+				if (count > 200) {
+					expect(state.recoveredThrough[threads[200]!.id]).toBeUndefined();
+					expect(state.restoredThreadParents).toContain("channel-1");
+				}
+			} finally {
+				cleanupTimers();
+			}
+		});
+	}
+}
+
 async function exerciseThreadGap(restore: boolean) {
 	const cursorPath = join(home, restore ? "thread-restore" : "thread-gap", "recovery-cursor.json");
 	const missed = message(snowflakeFromTimestamp(Date.now() - (restore ? 25 * 86400_000 : 60_000)), {
@@ -501,7 +587,9 @@ test("a permission-dead thread keeps its gap and does not block sibling recovery
 	await gateway.recoverMissedMessages();
 	const state = await loadRecoveryCursors(cursorPath);
 	expect(state.recoveredThrough["thread-good"]).toBe(healthyMessage.id);
-	expect(state.recoveredThrough["thread-blocked"]).toBeUndefined();
+	expect(BigInt(state.recoveredThrough["thread-blocked"]!)).toBeLessThan(
+		BigInt(snowflakeFromTimestamp(Date.now() - 29 * 86400000)),
+	);
 	expect(gateway.recoveryRetryPending).toBe(false);
 });
 
@@ -1612,7 +1700,9 @@ test("a channel that lost access is quarantined without blocking healthy recover
 	await settle();
 	const state = await loadRecoveryCursors(cursorPath);
 	expect(state.recoveredThrough["channel-1"]).toBe(inbound.id);
-	expect(state.recoveredThrough["channel-gone"]).toBeUndefined();
+	expect(BigInt(state.recoveredThrough["channel-gone"]!)).toBeLessThan(
+		BigInt(snowflakeFromTimestamp(Date.now() - 29 * 86400000)),
+	);
 	expect(state.quarantined["channel-gone"]).toBeUndefined();
 	expect(gateway.recoveryRetryPending).toBe(true);
 	await gateway.recoverMissedMessages();
@@ -1819,6 +1909,7 @@ test("a channel mention answered in a new thread types in the thread and arms pr
 
 test("a live image retry adopts the thread destination the first attempt never persisted", async () => {
 	const cursorPath = join(home, "live-image-thread-retry", "recovery-cursor.json");
+	await saveRecoveryCursors(cursorPath, { ...cursorState({}), gatewayDbIdentity: "test-db" });
 	const cleanupTimers = trackTimers();
 	// Older than the bootstrap window, so recovery resolves this durable intent
 	// directly instead of waiting for a later history page.
@@ -1967,7 +2058,7 @@ test("a populated legacy cursor state is rewound before its first database ident
 	}
 });
 
-test("an empty cursor store adopts its first database identity without rewinding", async () => {
+test("an empty legacy store seeds the replay floor on first identity adoption", async () => {
 	const cursorPath = join(home, "fresh-db-identity", "recovery-cursor.json");
 	const cleanupTimers = trackTimers();
 	const gateway = wiredGateway(fakeChannel([]), { request: async () => ({}) }, cursorPath);
@@ -1981,7 +2072,9 @@ test("an empty cursor store adopts its first database identity without rewinding
 			state = await loadRecoveryCursors(cursorPath);
 		}
 		expect(state.gatewayDbIdentity).toBe("9:99");
-		expect(state.recoveredThrough).toEqual({});
+		expect(BigInt(state.recoveredThrough["channel-1"]!)).toBeLessThan(
+			BigInt(snowflakeFromTimestamp(Date.now() - 29 * 86400000)),
+		);
 	} finally {
 		cleanupTimers();
 	}
@@ -1990,6 +2083,7 @@ test("an empty cursor store adopts its first database identity without rewinding
 test("a live image retry adopts the thread a crashed attempt already created", async () => {
 	const directory = join(home, "live-image-thread-adopt");
 	const cursorPath = join(directory, "recovery-cursor.json");
+	await saveRecoveryCursors(cursorPath, { ...cursorState({}), gatewayDbIdentity: "test-db" });
 	const cleanupTimers = trackTimers();
 	const id = snowflakeFromTimestamp(Date.now() - RECOVERY_BOOTSTRAP_LOOKBACK_MS - 60_000);
 	const inbound = Object.assign(message(id, { content: `<@${bot.id}> describe this` }), {
