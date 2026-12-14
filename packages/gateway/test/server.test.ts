@@ -382,6 +382,71 @@ test("Discord recovery cannot replay an answered mention after inbound retention
 	client.close();
 });
 
+test("Discord recovery cannot replay a declined message answered through an edit after retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "962-edit" } as const;
+	const key = originKey(origin);
+	const messageId = "962-edit-original";
+	const request = async (
+		id: string,
+		verb: "chat.send" | "chat.edit",
+		text: string,
+		mentioned: boolean,
+		recovery = false,
+	) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb,
+			params: {
+				origin,
+				messageId,
+				text,
+				engagement: { mentioned, group: true, authorId: "owner" },
+				...(recovery ? { recovery: true } : {}),
+			},
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("declined", "chat.send", "not addressed to the persona", false)).toMatchObject({
+		result: { engaged: false, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(database.inbox.recentInbound(key, 10, new Date(0).toISOString())).toContainEqual(
+		expect.objectContaining({ id: messageId, body: "not addressed to the persona" }),
+	);
+	expect(sessionPort.sends).toHaveLength(0);
+	expect(await request("mentioned-edit", "chat.edit", "hello @agent", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const edit = database.inbox.turnRow(sessionPort.sends[0]!.opRef);
+	expect(edit).toMatchObject({ state: "done" });
+	expect(edit?.message_id).toStartWith(`edit:${messageId}:`);
+	expect(await request("before-expiry", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	const expiry = Date.parse(edit?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)).toBeUndefined();
+	expect(await request("recovery", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(database.inbox.knownMessage(key, messageId)).toBe(true);
+	expect(await request("distinct-edit", "chat.edit", "hello @agent, another question", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
 test.each([
 	["public", "962100", true],
 	["private", "962100", false],

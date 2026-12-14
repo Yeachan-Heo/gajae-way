@@ -3041,11 +3041,18 @@ async function sendChat(
 			return true;
 		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
 	};
+	// Discord history returns the original ID even when only an edit triggered a turn.
+	// Both adapter paths render the same text, so match that revision, not every future edit.
+	const recoveredEditId =
+		origin.platform === "discord" && params.recovery === true && inboundMessageId && params.text
+			? messageEditId(inboundMessageId, params.text)
+			: undefined;
+	const discordDuplicate = (id: string): boolean =>
+		sweptDuplicate(id) || (params.recovery === true && options.database.inbox.discordCompleted(key, id));
+	const duplicate = (id: string): boolean =>
+		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId));
 	if (origin.platform === "discord" && inboundMessageId) {
-		if (
-			sweptDuplicate(inboundMessageId) ||
-			(params.recovery === true && options.database.inbox.discordCompleted(key, inboundMessageId))
-		) {
+		if (duplicate(inboundMessageId)) {
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3163,7 +3170,7 @@ async function sendChat(
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
 			// A sweep can run while the speech gate is awaited.
-			if (origin.platform === "discord" && sweptDuplicate(messageId))
+			if (origin.platform === "discord" && duplicate(messageId))
 				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
