@@ -77,6 +77,25 @@ test("file config is canonical while per-process CLI overrides win", async () =>
 	expect(config.logVerbosity).toBe("warn");
 });
 
+test("Slack policy typos fail parsing and cannot replace a live channel restriction", async () => {
+	const path = await home();
+	const write = (slack: unknown) => Bun.write(join(path, "config.json"), JSON.stringify({ schemaVersion: 1, slack }));
+	await write({ guestPolicy: { channel: "drop" } });
+	const current = await loadConfig({ home: path });
+	for (const slack of [{ guestPolcy: { channel: "drop" } }, { guestPolicy: { chanel: "drop" } }]) {
+		expect(() => parseConfigFile({ schemaVersion: 1, slack })).toThrow("contains an unknown field");
+		await write(slack);
+		const result = await reloadConfig(current);
+		expect(result.ok).toBe(false);
+		expect(result.config).toBe(current);
+		expect(result.config.slack?.guestPolicy?.channel).toBe("drop");
+	}
+	await write({ guestPolicy: { channel: "allow", failClosed: false } });
+	const updated = await reloadConfig(current);
+	expect(updated.ok).toBe(true);
+	expect(updated.config.slack?.guestPolicy).toEqual({ channel: "allow", failClosed: false });
+});
+
 test("rejects a credential file reachable through more than one source", async () => {
 	const path = await home();
 	await Bun.write(
