@@ -268,6 +268,19 @@ export class MonitorsGroup {
 		return true;
 	}
 
+	// Terminal reconciliation retires pending entries. Recovery needs the original
+	// admission interval, not just the fragments still outstanding in the gap.
+	#restoreCoveragePending(eventId: string): void {
+		const event = this.eventGet(eventId);
+		if (!event) return;
+		const state = this.coverage(event.monitor_id);
+		if (state.pending.some((entry) => entry.eventId === eventId)) return;
+		const gap = state.gaps.find((entry) => entry.eventId === eventId);
+		if (!gap) return;
+		state.pending.push({ eventId, eventType: gap.eventType, interval: gap.interval });
+		saveCoverage(this.#core, event.monitor_id, state);
+	}
+
 	#recordCoverageFailure(eventId: string, reason: string): void {
 		const event = this.eventGet(eventId);
 		if (!event || !["failed", "failed_no_retry", "skipped", "contract_unmet"].includes(event.stage)) return;
@@ -818,6 +831,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			(row.stage === "authored" || (row.stage === "failed_no_retry" && this.authoredOutput(eventId) !== undefined))
 		) {
 			this.eventUpdate(tx, eventId, "delivered");
+			if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 			return true;
 		}
 		if (stage === "authored" && row.stage === "authored") return false;
@@ -913,6 +927,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 			return { retried: false, reason: "dispatch_in_flight" };
 		}
+		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
 	}
 
@@ -923,13 +938,13 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 */
 	eventReopenGivenUp(tx: WriteTx, eventId: string, now = Date.now()): boolean {
 		const nowIso = new Date(now).toISOString();
-		return (
-			this.#db
-				.prepare(
-					"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
-				)
-				.run(tx, nowIso, eventId, nowIso).changes > 0
-		);
+		const changed = this.#db
+			.prepare(
+				"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+			)
+			.run(tx, nowIso, eventId, nowIso).changes;
+		if (changed) this.#restoreCoveragePending(eventId);
+		return changed > 0;
 	}
 
 	eventsFailExpiredDelivery(

@@ -206,6 +206,52 @@ test("settled failures leave the pending scan without dropping retryable work", 
 	expect(state.gaps.map((gap) => gap.remaining)).toEqual([[], [{ from: at(2), to: at(3) }]]);
 });
 
+for (const recovery of ["eventOperatorRetry", "eventReopenGivenUp"] as const) {
+	test(`${recovery} closes a retired failed interval with authored evidence exactly once`, async () => {
+		const f = await fixture();
+		f.event("failed", 1, 3, "failed_no_retry");
+		f.reconcile();
+		expect(f.store.monitors.coverage(f.monitor.monitorId).pending).toEqual([]);
+		expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+		const recovered = f.store.transaction((tx) => f.store.monitors[recovery](tx, "failed"));
+		expect(recovered).toEqual(
+			recovery === "eventOperatorRetry" ? { retried: true, previousStage: "failed_no_retry" } : true,
+		);
+		f.store.transaction((tx) => {
+			f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; no changes.");
+			f.store.monitors.eventUpdate(tx, "failed", "authored_no_delivery");
+		});
+		f.reconcile();
+		f.reconcile();
+		const state = f.store.monitors.coverage(f.monitor.monitorId);
+		expect(state.pending).toEqual([]);
+		expect(state.gaps).toHaveLength(1);
+		expect(state.gaps[0]?.remaining).toEqual([]);
+		expect(state.gaps[0]?.claims).toHaveLength(1);
+		expect(state.claims).toHaveLength(1);
+	});
+}
+
+test("late delivered settlement closes a retired failed interval with existing authored evidence exactly once", async () => {
+	const f = await fixture();
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.store.transaction((tx) =>
+		f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; changes reported."),
+	);
+	f.reconcile();
+	expect(f.store.monitors.coverage(f.monitor.monitorId).pending).toEqual([]);
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+	expect(f.store.transaction((tx) => f.store.monitors.eventSettle(tx, "failed", "delivered"))).toBe(true);
+	f.reconcile();
+	f.reconcile();
+	const state = f.store.monitors.coverage(f.monitor.monitorId);
+	expect(state.pending).toEqual([]);
+	expect(state.gaps).toHaveLength(1);
+	expect(state.gaps[0]?.remaining).toEqual([]);
+	expect(state.gaps[0]?.claims).toHaveLength(1);
+	expect(state.claims).toHaveLength(1);
+});
+
 test("failed interval is closed only by fully covering successful evidence", async () => {
 	const f = await fixture();
 	f.event("failed", 1, 3, "failed");
