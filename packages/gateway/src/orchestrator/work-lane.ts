@@ -1558,8 +1558,7 @@ export class WorkLaneManager {
 					terminal =
 						result.operationRef === opRef &&
 						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						(result.status.status === "terminal_ok" || result.status.status === "failed") &&
-						result.status.receiptState === "present";
+						hasTerminalReceipt(result.status);
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
@@ -2930,13 +2929,14 @@ export class WorkLaneManager {
 			.update(JSON.stringify([last?.opRef ?? null, job.state, sequence]))
 			.digest("hex")}`;
 		const id = existing?.id ?? privateReportId ?? workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
-		const execution = runtime?.turnEndObservedAt
-			? ("ended" as const)
-			: runtime?.terminal?.reasonCode === "send_rejected" &&
-					runtime.terminal.refusalCode === "busy" &&
-					!hasAcceptanceEvidence(runtime)
-				? ("not_admitted" as const)
-				: ("unproven" as const);
+		const execution =
+			runtime?.turnEndObservedAt || hasTerminalReceipt(runtime?.terminal?.status)
+				? ("ended" as const)
+				: runtime?.terminal?.reasonCode === "send_rejected" &&
+						runtime.terminal.refusalCode === "busy" &&
+						!hasAcceptanceEvidence(runtime)
+					? ("not_admitted" as const)
+					: ("unproven" as const);
 		const observationActive = last !== undefined && last.endedAt === undefined;
 		const reason = utf8Prefix(
 			sanitizeDiagnostic(holdReason ?? job.escalations.at(-1) ?? `lane entered ${job.state}`),
@@ -4029,13 +4029,13 @@ function safeStatus(status: PromptStatusBody): PromptStatusBody {
 		};
 	return result;
 }
+function hasTerminalReceipt(status?: PromptStatusBody): boolean {
+	return (status?.status === "terminal_ok" || status?.status === "failed") && status.receiptState === "present";
+}
+
 /** Called only after #query has validated the operation and client reference. */
 function provesAcceptance(status: PromptStatusBody): boolean {
-	return (
-		status.status === "accepted" ||
-		status.status === "in_flight" ||
-		((status.status === "terminal_ok" || status.status === "failed") && status.receiptState === "present")
-	);
+	return status.status === "accepted" || status.status === "in_flight" || hasTerminalReceipt(status);
 }
 
 /** Bound the leading excerpt without splitting a Unicode scalar. */

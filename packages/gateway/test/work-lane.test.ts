@@ -274,15 +274,22 @@ test("#934 no-progress budget emits a stalled event and explicit resume creates 
 			...(index === 3 ? { resume: true } : {}),
 		});
 		if (!result.started) throw new Error("unexpected hold");
+		// Recover the budget-ending attempts from broker receipts without a live end event.
+		const recovering = index === 2 || index === 5;
+		if (recovering) await f.manager.stop();
 		f.port.complete(result.opRef, "no progress");
 		f.port.status = async (input) => ({
 			operationRef: input.opRef,
 			status: { status: "terminal_ok", receiptState: "present", outcome: { reason: "max_tokens" } },
 			summaryCompleted: true,
 		});
+		if (recovering) await f.restart();
 		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
-		if (index === 2 || index === 5) {
+		if (recovering) {
 			expect(f.job().state).toBe("stalled");
+			expect(f.db.work.workAttemptGet(result.opRef)?.turnEndObservedAt).toBeUndefined();
+			expect(f.job().holdEvents!.at(-1)!.execution).toBe("ended");
+			expect(f.job().holdEvents!.at(-1)!.nextAction).toContain("explicit resume");
 			expect(f.job().holdEvents).toHaveLength(index === 2 ? 1 : 2);
 			expect(f.job().holdEvents!.at(-1)!.reason).toContain("continuation budget exhausted");
 			expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
