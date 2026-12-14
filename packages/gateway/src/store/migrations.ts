@@ -1032,4 +1032,26 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(45, new Date().toISOString());
 		});
 	}
+	// Before scheduled expiry, an operator reset left no durable distinction
+	// from an ordinary retry, even after attempts incremented again. Preserve
+	// those outstanding budgets once, not on every restart. Untouched v11
+	// slots predate operator resets and still follow their scheduled deadline.
+	if (
+		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
+		host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get()
+	) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				INSERT OR IGNORE INTO meta (key, value)
+				SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+				FROM monitor_events e JOIN meta p ON p.key = 'monitor_authoring_turn:' || e.event_id
+				WHERE e.stage IN ('failed', 'dispatched', 'batched', 'admitted')
+					AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+						AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+						AND (s.event_id = e.event_id OR (s.event_id IS NULL
+							AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
+				INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
+			`);
+		});
+	}
 }

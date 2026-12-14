@@ -2363,6 +2363,8 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		const { db, eventId, opRef, pointer, sessionPort, propagator } = await hourlyPendingTurn();
 		await propagator.reconcile();
 		expect(stage(db, eventId)).toBe("failed");
+		// Opening a current store again must not grandfather an ordinary retry.
+		(await Store.open(join(home, "gateway.db"))).close();
 		const status = sessionPort.status.bind(sessionPort);
 		sessionPort.status = async () => ({ operationRef: opRef, status: { status: "unknown" }, summaryCompleted: false });
 		await propagator.reconcile();
@@ -2377,7 +2379,7 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
-	test("operator reset preserves multiple overdue cron retry attempts and their backoff", async () => {
+	test.each([false, true])("operator reset preserves overdue retries and backoff (upgrade: %s)", async (upgrade) => {
 		const { db, eventId, opRef, pointer, sessionPort, propagator, advance, now } = await hourlyPendingTurn();
 		const status = sessionPort.status.bind(sessionPort);
 		sessionPort.status = async () => ({ operationRef: opRef, status: { status: "unknown" }, summaryCompleted: false });
@@ -2388,6 +2390,12 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			retried: true,
 			previousStage: "failed_no_retry",
 		});
+		if (upgrade) {
+			db.core.metaDelete(`monitor_operator_retry:${eventId}`);
+			db.core.metaDelete("monitor_retry_budget_upgrade_v1");
+			const upgraded = await Store.open(join(home, "gateway.db"));
+			upgraded.close();
+		}
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			await propagator.reconcile();
 			expect(stage(db, eventId)).toBe("failed");
@@ -2417,23 +2425,30 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
-	for (const ambiguous of [false, true]) {
+	for (const claimant of ["legacy", "ambiguous", "manual"] as const) {
+		const ambiguous = claimant === "ambiguous";
+		const expires = claimant === "legacy";
 		test(
 			ambiguous
 				? "unlinked cron slot does not expire ambiguous payload.at claimants"
-				: "unlinked cron slot expires by payload.at rather than fired_at and harvests a late result",
+				: expires
+					? "unlinked cron slot expires by payload.at rather than fired_at and harvests a late result"
+					: "unlinked retained cron slot does not expire a unique manual matching payload after v12",
 			async () => {
 				const { db, monitorId, eventId, opRef, slot, pointer, sessionPort, propagator, now } =
 					await hourlyPendingTurn();
-				// A replay dispatched at the following slot: computing the deadline
-				// from fired_at would incorrectly give this event another hour.
+				// A legacy replay at the following slot must expire; a post-v12 manual
+				// event matching a retained, unlinked slot must not inherit its deadline.
 				const raw = new Database(join(home, "gateway.db"));
 				const firedAt = new Date(now()).toISOString();
 				const payloadJson = JSON.stringify({ at: slot.toISOString() });
 				try {
 					raw
-						.query("UPDATE monitor_slots SET event_id = NULL WHERE monitor_id = ? AND slot_at = ?")
-						.run(monitorId, slot.toISOString());
+						.query("UPDATE monitor_slots SET event_id = NULL, created_at = ? WHERE monitor_id = ? AND slot_at = ?")
+						.run(slot.toISOString(), monitorId, slot.toISOString());
+					raw
+						.query("UPDATE schema_migrations SET applied_at = ? WHERE version = 12")
+						.run(new Date(now() + (claimant === "manual" ? -1 : 1)).toISOString());
 					raw
 						.query("UPDATE monitor_events SET payload_json = ?, fired_at = ?, updated_at = ? WHERE event_id = ?")
 						.run(payloadJson, firedAt, firedAt, eventId);
@@ -2452,10 +2467,10 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 					summaryCompleted: false,
 				});
 				await propagator.reconcile();
-				expect(stage(db, eventId)).toBe(ambiguous ? "failed" : "failed_no_retry");
+				expect(stage(db, eventId)).toBe(expires ? "failed_no_retry" : "failed");
 				expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(1);
 				expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
-				if (!ambiguous) {
+				if (expires) {
 					expect(db.monitors.failure(eventId)?.code).toBe("authoring_turn_unresolved");
 					sessionPort.status = status;
 					sessionPort.seedOperation(

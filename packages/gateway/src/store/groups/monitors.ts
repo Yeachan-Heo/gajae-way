@@ -1150,6 +1150,10 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			)
 			.run(tx, row.monitorId, row.slotAt, row.eventId, new Date().toISOString()).changes;
 		if (claim === 0) return { admitted: false };
+		// Fresh stores must remain pristine for broker initialization. Mark
+		// their first slot here so restart won't grandfather a new retry.
+		if (this.#core.metaGet("monitor_retry_budget_upgrade_v1") === undefined)
+			this.#core.metaSet("monitor_retry_budget_upgrade_v1", "1");
 		const skippedBy = this.eventCreate(tx, {
 			eventId: row.eventId,
 			monitorId: row.monitorId,
@@ -1175,14 +1179,17 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 	/** Resolve the slot governing this retry, never an operator-granted budget. */
 	scheduledRetrySlot(event: MonitorEventDbRow): string | undefined {
 		if (this.#core.metaGet(`monitor_operator_retry:${event.event_id}`) !== undefined) return;
-		// A linked claim is authoritative. For null claims fired_at is dispatch
-		// time; only the unique, exact cron payload identifies the scheduled instant.
+		// After v12 every scheduled event has a linked claim. A manual
+		// submission can copy a pruned event's payload, but not its pre-v12
+		// dispatch time. Only match legacy claims within that producer era.
 		const slot = this.#db
 			.prepare(
 				`SELECT s.slot_at FROM monitor_events e JOIN monitor_slots s ON s.monitor_id = e.monitor_id
 				WHERE e.event_id = ? AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
 				AND ((s.event_id = e.event_id AND s.slot_at = e.fired_at)
 					OR (s.event_id IS NULL AND s.slot_at <= e.fired_at AND e.payload_json = json_object('at', s.slot_at)
+						AND s.created_at <= e.fired_at
+						AND e.fired_at < (SELECT applied_at FROM schema_migrations WHERE version = 12)
 						AND NOT EXISTS (SELECT 1 FROM monitor_events other WHERE other.monitor_id = e.monitor_id
 							AND other.payload_json = e.payload_json AND other.event_id <> e.event_id)))
 				ORDER BY s.event_id IS NULL LIMIT 1`,
