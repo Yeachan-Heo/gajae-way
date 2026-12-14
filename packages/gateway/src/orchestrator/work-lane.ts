@@ -347,6 +347,7 @@ export class WorkLaneManager {
 	#queueDrain?: Promise<void>;
 	#queueRecovered = false;
 	readonly #queueStarting = new Set<string>();
+	readonly #queueReservations = new Set<{ originKey: string; name: string }>();
 	#stopped = false;
 	#stopPromise?: Promise<void>;
 	constructor(options: WorkLaneManagerOptions) {
@@ -960,6 +961,8 @@ export class WorkLaneManager {
 					(this.#admissions.get(input.name)?.failedAt === undefined && this.#admissions.has(input.name))
 				)
 					return { queued: false, reason: "a lane with this name is already running" };
+				if (input.cwd === undefined && input.repo === undefined && !this.#job(input.name))
+					return { queued: false, reason: "work lane requires cwd or repo" };
 				this.#db.workQueue.add(tx, {
 					id,
 					originKey: key,
@@ -1041,10 +1044,14 @@ export class WorkLaneManager {
 					const queuedOpRef = `gw-work-queue-${entry.id}`;
 					const prepared = this.#db.work.workAttemptGet(queuedOpRef);
 					const limit = this.#db.transaction((tx) => this.#db.workQueue.getLimit(tx, key)) ?? 1;
-					const live = this.#options.lanes
-						.activeLanes()
-						.filter((lane) => lane.attemptOpen && this.#rootForLane(lane.name)?.originKey === key).length;
-					if (!prepared && live >= limit) break;
+					if (!prepared) {
+						// A reservation overlaps its durable attempt until the send returns.
+						const occupied = new Set<string>();
+						for (const slot of this.#queueReservations) if (slot.originKey === key) occupied.add(slot.name);
+						for (const lane of this.#options.lanes.activeLanes())
+							if (lane.attemptOpen && this.#rootForLane(lane.name)?.originKey === key) occupied.add(lane.name);
+						if (occupied.size >= limit) break;
+					}
 					this.#queueStarting.add(entry.name);
 					try {
 						const target = entry.notify_origin_key ?? key;
@@ -1157,13 +1164,7 @@ export class WorkLaneManager {
 			runCall,
 			...(queuedOpRef ? { opRef: queuedOpRef } : {}),
 		};
-		if (this.#job(input.name)) {
-			const result = await this.#startAdmitted(input, mode, context);
-			const key =
-				parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
-			if (result.started && mode === "start" && !queuedOpRef && key) this.#scheduleQueue(key);
-			return result;
-		}
+		if (this.#job(input.name)) return this.#startAdmitted(input, mode, context);
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
 		if (admitting && admitting.failedAt === undefined)
@@ -1179,9 +1180,6 @@ export class WorkLaneManager {
 		try {
 			const result = await this.#startAdmitted(input, mode, context);
 			if (this.#admissions.get(input.name) === admission) this.#admissions.delete(input.name);
-			const key =
-				parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
-			if (result.started && mode === "start" && !queuedOpRef && key) this.#scheduleQueue(key);
 			return result;
 		} catch (error) {
 			if (this.#admissions.get(input.name) === admission) {
@@ -1192,9 +1190,23 @@ export class WorkLaneManager {
 		}
 	}
 	async #startAdmitted(input: WorkInput, mode: "start" | "run", context: StartContext): Promise<WorkStartResult> {
-		await this.recover();
-		this.#live();
-		return this.#port.runExclusive(workSessionKey(input.name), () => this.#startLocked(input, mode, context));
+		const { parent } = context;
+		const key =
+			parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+		// Reserve before recovery can trigger a drain, including for existing lanes.
+		const slot = key ? { originKey: key, name: input.name } : undefined;
+		if (slot) this.#queueReservations.add(slot);
+		try {
+			await this.recover();
+			this.#live();
+			return await this.#port.runExclusive(workSessionKey(input.name), () => this.#startLocked(input, mode, context));
+		} finally {
+			if (slot) {
+				this.#queueReservations.delete(slot);
+				// A failed direct bind also frees capacity. Never retry a failed drain here.
+				if (!context.opRef) this.#scheduleQueue(slot.originKey);
+			}
+		}
 	}
 	/** New authorized work, never execution settlement, prompt replay, or writer transfer. */
 	async #successorSource(

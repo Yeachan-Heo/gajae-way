@@ -277,6 +277,97 @@ test("a removed snapshot cannot dispatch through a same-name replacement", async
 	expect(f.port.sends[1]?.opRef).toBe(`gw-work-queue-${f.entries()[2]?.id}`);
 });
 
+for (const failBind of [false, true]) {
+	test(`direct start reservation at limit one ${failBind ? "releases and wakes queued work on bind failure" : "holds queued work until settlement"}`, async () => {
+		const f = await fixture();
+		f.limit(1);
+		const bind = f.port.bind.bind(f.port);
+		let releaseBind!: () => void;
+		const blocked = new Promise<void>((resolve) => {
+			releaseBind = resolve;
+		});
+		let bindEntered = false;
+		f.port.bind = async (input) => {
+			if (input.originKey === workSessionKey("direct")) {
+				bindEntered = true;
+				await blocked;
+				if (failBind) throw new Error("injected direct bind failure");
+			}
+			return bind(input);
+		};
+		// Attach the rejection handler before allowing the held bind to fail.
+		const direct = f.start("direct").then(
+			(result) => ({ result, error: undefined }),
+			(error: unknown) => ({ result: undefined, error }),
+		);
+		try {
+			await until(() => bindEntered);
+			expect(await f.manager.queueAdd({ name: "waiting", text: "task waiting", cwd: f.directory })).toMatchObject({
+				queued: true,
+			});
+			// Await a complete drain while the direct start has no persisted attempt yet.
+			await f.manager.queueSetLimit(originKey(origin), 1);
+			expect(f.entries()[0]).toMatchObject({ state: "queued", last_error: null });
+			expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+			expect(f.port.sends).toHaveLength(0);
+			releaseBind();
+			const outcome = await direct;
+			if (failBind) {
+				expect(outcome.error).toBeInstanceOf(Error);
+				expect(String(outcome.error)).toContain("bind failed");
+			} else {
+				if (!outcome.result) throw outcome.error;
+				await f.manager.queueSetLimit(originKey(origin), 1);
+				expect(f.entries()[0]).toMatchObject({ state: "queued", last_error: null });
+				expect(f.port.sends.map((send) => send.text)).toEqual(["task direct"]);
+				f.port.complete(outcome.result.opRef, "done");
+			}
+			// No queue API call here: failure or settlement must wake the pending entry.
+			await until(() => f.entries()[0]?.state === "started");
+			expect(f.entries()[0]?.last_error).toBeNull();
+			expect(f.port.sends.map((send) => send.text)).toEqual(
+				failBind ? ["task waiting"] : ["task direct", "task waiting"],
+			);
+			expect(f.db.work.workAttemptOpen()).toHaveLength(1);
+		} finally {
+			releaseBind();
+			await direct;
+		}
+	});
+}
+
+test("pathless fresh queue work is rejected without persisting an entry or lane", async () => {
+	const f = await fixture();
+	expect(await f.manager.queueAdd({ name: "pathless", text: "task pathless" })).toMatchObject({
+		queued: false,
+		reason: expect.stringContaining("cwd or repo"),
+	});
+	expect(f.entries()).toEqual([]);
+	expect(f.db.work.laneJobJson(laneJobIdentity("pathless").jobId)).toBeUndefined();
+	expect(f.db.work.workAttemptOpen()).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(0);
+});
+
+test("pathless queue work reuses an existing settled lane", async () => {
+	const f = await fixture();
+	f.limit(1);
+	const first = await f.start("reusable");
+	f.port.complete(first.opRef, "done");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const queued = await f.manager.queueAdd({ name: "reusable", text: "reuse settled lane" });
+	if (!queued.queued) throw new Error(queued.reason);
+	expect(f.entries()[0]).toMatchObject({ id: queued.id, state: "started", last_error: null });
+	expect(f.port.sends).toHaveLength(2);
+	expect(f.port.sends[1]).toMatchObject({
+		sessionId: first.sessionId,
+		repo: f.directory,
+		opRef: `gw-work-queue-${queued.id}`,
+		text: "reuse settled lane",
+	});
+	expect(f.db.bindings.workLaneRows()).toHaveLength(1);
+	expect(f.db.work.workAttemptOpen()).toHaveLength(1);
+});
+
 test("queue auto-advance starts the oldest queued entry after lane settlement", async () => {
 	const f = await fixture();
 	f.limit(1);
