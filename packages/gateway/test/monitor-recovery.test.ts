@@ -23,6 +23,7 @@ import {
 	SessionRequestTimeoutError,
 	SessionTerminalError,
 } from "../src/orchestrator/session-port";
+import { currentSweep, inSweep, SweepLimiter } from "../src/orchestrator/sweep-limiter";
 import { RelayHelloError, RelayRefusedError } from "../src/orchestrator/tail-runner";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -55,6 +56,7 @@ async function harness(
 	options: {
 		ownerTarget?: { origin: { platform: "loopback"; kind: "loopback"; conversationId: "loopback" } };
 		now?: () => number;
+		sweep?: SweepLimiter;
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
@@ -77,6 +79,7 @@ async function harness(
 		emit: () => {},
 		...(options.ownerTarget ? { ownerTarget: options.ownerTarget } : {}),
 		...(options.now ? { now: options.now } : {}),
+		...(options.sweep ? { sweep: options.sweep } : {}),
 	});
 	propagators.push(propagator);
 	return { propagator, monitor, database, registry, sessionPort };
@@ -178,6 +181,85 @@ function seedEvent(db: Store, monitorId: string, stage: string, batchId: string 
 function backdateMonitor(db: Store, monitorId: string, createdAt: Date): void {
 	db.transaction((tx) => db.monitors.setCreatedAt(tx, monitorId, createdAt.toISOString()));
 }
+
+test("below-limit persisted replay waits behind an active shared read and scopes only read leaves", async () => {
+	const sweep = new SweepLimiter();
+	const {
+		database: db,
+		monitor,
+		propagator,
+		sessionPort,
+	} = await harness(
+		async () => {
+			throw new Error("a completed persisted turn must not be resent");
+		},
+		{ sweep },
+	);
+	const eventId = seedEvent(db, monitor.monitorId, "batched", "persisted-batch");
+	const opRef = "persisted-authoring-turn";
+	db.core.metaSet(`monitor_authoring_turn:${eventId}`, JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }));
+	sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "recovered" }]));
+	const controls: boolean[] = [];
+	const bind = sessionPort.bind.bind(sessionPort);
+	sessionPort.bind = async (input) => {
+		controls.push(inSweep());
+		return await bind(input);
+	};
+	let enteredStatus!: () => void;
+	const statusEntered = new Promise<void>((resolve) => {
+		enteredStatus = resolve;
+	});
+	const scopes: boolean[] = [];
+	let reads = 0;
+	const status = sessionPort.status.bind(sessionPort);
+	sessionPort.status = async (input) => {
+		scopes.push(inSweep());
+		enteredStatus();
+		const read = async () => {
+			reads++;
+			return await status(input);
+		};
+		return await (currentSweep()?.read(read) ?? read());
+	};
+	const output = sessionPort.fetchWorkerOutput.bind(sessionPort);
+	sessionPort.fetchWorkerOutput = async (input) => {
+		scopes.push(inSweep());
+		const read = async () => {
+			reads++;
+			return await output(input);
+		};
+		return await (currentSweep()?.read(read) ?? read());
+	};
+	let release!: () => void;
+	let active!: () => void;
+	const activeRead = new Promise<void>((resolve) => {
+		active = resolve;
+	});
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const otherRead = sweep.run(() =>
+		sweep.read(async () => {
+			active();
+			await held;
+		}),
+	);
+	await activeRead;
+	const replay = propagator.reconcile();
+	try {
+		await statusEntered;
+		expect(reads).toBe(0);
+		expect(controls).toEqual([false]);
+	} finally {
+		release();
+		await otherRead;
+		await replay;
+	}
+	expect(reads).toBeGreaterThanOrEqual(3);
+	expect(scopes.every(Boolean)).toBe(true);
+	expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	expect(inSweep()).toBe(false);
+});
 
 test("monitor.inspect exposes quarantined accepted and failed history without recovery sends", async () => {
 	let sends = 0;
@@ -2510,6 +2592,24 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			expect(prompts()).toBe(0);
 		});
 	}
+
+	test("reconcile reads exhausted and given-up turns in sweep scope", async () => {
+		const { sessionPort, propagator, advance } = await heldSkipMonitor("unknown");
+		const scopes: boolean[] = [];
+		const status = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			scopes.push(inSweep());
+			return await status(input);
+		};
+		// Held on the exhausted-turn disposition read, then given up and rescanned as a late result.
+		await propagator.reconcile();
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		await propagator.reconcile();
+		expect(scopes.length).toBeGreaterThanOrEqual(3);
+		expect(scopes.every(Boolean)).toBe(true);
+		expect(inSweep()).toBe(false);
+	});
 
 	test("a late result reopens the whole given-up batch and is harvested from its own op, never resent", async () => {
 		const { db, eventIds, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown", 2);
