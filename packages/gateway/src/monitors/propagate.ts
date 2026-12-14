@@ -853,6 +853,7 @@ export class MonitorPropagator {
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];
+					if (!eventIds.length) continue;
 					for (const eventId of eventIds) resumedAuthoringEvents.add(eventId);
 					this.#database.transaction((tx) => {
 						for (const eventId of eventIds) this.#database.monitors.eventIncrementAttempts(tx, eventId);
@@ -1108,6 +1109,10 @@ export class MonitorPropagator {
 		if (raw === undefined && row.stage === "batched" && row.batch_id && this.#database.monitors.isScheduledSlot(row)) {
 			rows = this.#database.monitors.eventsByBatch(row.batch_id).filter((member) => member.stage === "batched");
 			if (rows.length < 2 || !rows.some((member) => member.event_id === row.event_id)) return undefined;
+			// Per-event leases can expire between sweeps. Defer instead of falling
+			// back to a singleton that its still-leased sibling could supersede.
+			const now = this.#now();
+			if (rows.some((member) => this.#database.monitors.eventLiveLeaseOwner(member.event_id, now))) return [];
 		} else {
 			if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
 			rows = this.#database.monitors.eventsByIds([...turn.eventIds]);

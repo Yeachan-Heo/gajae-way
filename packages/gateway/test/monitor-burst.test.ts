@@ -83,9 +83,10 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 });
 
 test.each([
-	["skips a never-prompted stale slot for a newer queued slot", false],
-	["recovers both never-prompted slots from one catch-up batch", true],
-] as const)("restart %s", async (_, sameBatch) => {
+	["skips a never-prompted stale slot for a newer queued slot", false, false],
+	["recovers both never-prompted slots from one catch-up batch", true, false],
+	["waits for the last catch-up lease before recovering the batch", true, true],
+] as const)("restart %s", async (_, sameBatch, staggered) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
 	const databasePath = join(directory, "gateway.db");
 	let database: Store | undefined;
@@ -102,7 +103,7 @@ test.each([
 		});
 		const hour = 3_600_000;
 		const staleAt = Math.ceil(Date.now() / hour) * hour + 900_000;
-		const now = staleAt + hour;
+		let now = staleAt + hour;
 		const stale = crypto.randomUUID();
 		const newest = crypto.randomUUID();
 		const store = database;
@@ -125,6 +126,9 @@ test.each([
 			// Model interruption after batching but before acquiring the origin and submitting a prompt.
 			store.monitors.eventUpdate(tx, stale, "batched", "interrupted-batch");
 			if (sameBatch) store.monitors.eventUpdate(tx, newest, "batched", "interrupted-batch");
+			if (staggered) {
+				expect(store.monitors.eventAcquireLease(tx, newest, "previous-process", "live", 60_000, now)).toBe(true);
+			}
 			expect(store.monitors.eventAcquireLease(tx, stale, "previous-process", "expired-lease", 60_000, staleAt)).toBe(
 				true,
 			);
@@ -158,6 +162,16 @@ test.each([
 			emit: () => {},
 		});
 		await pipeline.reconcile();
+		if (staggered) {
+			expect(database.monitors.eventGet(stale)).toMatchObject({
+				stage: "batched",
+				batch_id: "interrupted-batch",
+				dispatch_attempts: 0,
+			});
+			expect(submitted).toEqual([]);
+			now += 60_001;
+			await pipeline.reconcile();
+		}
 		await pipeline.drain();
 		expect(database.monitors.eventGet(stale)).toMatchObject(
 			sameBatch ? { stage: "authored_no_delivery" } : { stage: "skipped", skipped_by: newest },
