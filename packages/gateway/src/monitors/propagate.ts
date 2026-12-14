@@ -2644,8 +2644,10 @@ export class MonitorPropagator {
 			epoch,
 		);
 
+		// Delivery confirmations also recheck the streak, including during journal replay.
+		if (consecutiveCount === 0) return true;
 		console.error(
-			`monitor failed event for ${sessionOriginKey} (monitor ${monitorId}): consecutive_failures=${consecutiveCount}/${MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD}`,
+			`monitor failure streak for ${sessionOriginKey} (monitor ${monitorId}): consecutive_failures=${consecutiveCount}/${MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD}`,
 		);
 
 		if (consecutiveCount < MONITOR_FAILED_EVENT_ESCALATION_THRESHOLD || !latestFailureEventId) return true;
@@ -2764,9 +2766,6 @@ export class MonitorPropagator {
 		const { count: consecutiveCount } = this.#countConsecutiveFailures(monitorId, sessionOriginKey, epoch);
 
 		if (consecutiveCount === 0) {
-			console.error(
-				`monitor failure streak cleared for ${sessionOriginKey} (monitor ${monitorId}): previous failures now recovered`,
-			);
 			// Clear durable escalation flag when streak is cleared
 			const escalationKey = this.#database.monitors.escalationKey(sessionOriginKey, monitorId, epoch);
 			this.#database.core.metaDelete(escalationKey);
