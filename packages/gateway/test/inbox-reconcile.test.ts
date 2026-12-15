@@ -257,6 +257,9 @@ test("#951 queued startup recovery settles legacy claims without a stale item no
 		db.outbox.create(tx, { deliveryId: "answer", turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
 		db.outbox.confirm(tx, "answer");
 	});
+	// Restart with only the legacy claim and confirmation, before any reconciliation sweep.
+	db.close();
+	db = await Store.open(join(home, "gateway.db"));
 	const port = attachTestBrokerOwnership(db, new ScriptedSessionPort(), join(home, "agent"));
 	port.setSessionState("session", { repo: join(home, "workspace"), live: true });
 	port.seedOperation("op-old", "session", "terminal_ok", "answer");
@@ -274,6 +277,7 @@ test("#951 queued startup recovery settles legacy claims without a stale item no
 		}).sweep(NOW);
 		await recovering;
 		expect(transitions.some((entry) => entry.payload?.text.startsWith("[inbox unresolved]"))).toBe(false);
+		expect(port.sendAttempts).toHaveLength(0);
 		expect(receipt()).toBeUndefined();
 		expect(db.inbox.turnRow("op-old")?.state).toBe("done");
 	} finally {
