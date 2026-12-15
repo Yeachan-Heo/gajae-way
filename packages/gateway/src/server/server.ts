@@ -3929,6 +3929,34 @@ async function createInboundTurnLifecycle(
 	 */
 	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		if (!nonLoopback) return;
+		// Slack replies default INTO a thread when the persona names no target:
+		// - a channel mention is answered in a thread rooted at the triggering
+		//   message (the room stays readable; the conversation continues in the
+		//   thread, which is its own session);
+		// - a DM that arrived inside a thread keeps its DM session identity (the
+		//   origin has no thread), so the root survives only in the trigger's
+		//   engagement metadata and is reused here.
+		// Thread origins already carry their root; explicit [REPLY:…] always wins.
+		// Slack only: a Discord DM's reply metadata is an ordinary "replied to X"
+		// note whose delivery would otherwise turn into a quoted reply nobody asked for.
+		const inboundThreadRoot = laneReport
+			? undefined
+			: origin.platform !== "slack"
+				? undefined
+				: origin.kind === "channel" &&
+						nonLoopback &&
+						isSlackMessageId(editedOriginalId(row.message_id) ?? row.message_id)
+					? (editedOriginalId(row.message_id) ?? row.message_id)
+					: origin.kind === "dm" && typeof engagement?.replyTo?.messageId === "string" && engagement.replyTo.messageId
+						? engagement.replyTo.messageId
+						: undefined;
+		// A terminal reply with no visible text (reaction-only, directive-only) must
+		// still flush files held during the turn.
+		const flushHeldFilesAtTurnEnd = async () => {
+			if (source !== "terminal") return;
+			await deliverFiles([...heldFiles], inboundThreadRoot);
+			heldFiles.clear();
+		};
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
@@ -3936,6 +3964,7 @@ async function createInboundTurnLifecycle(
 		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
 		let message = routed.text;
 		if (!message) {
+			await flushHeldFilesAtTurnEnd();
 			await handOffAll(handoffsAfterDelivery);
 			return;
 		}
@@ -3943,6 +3972,7 @@ async function createInboundTurnLifecycle(
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return;
 			}
@@ -4018,6 +4048,7 @@ async function createInboundTurnLifecycle(
 			}
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return;
 			}
@@ -4049,27 +4080,6 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
-		// Slack replies default INTO a thread when the persona names no target:
-		// - a channel mention is answered in a thread rooted at the triggering
-		//   message (the room stays readable; the conversation continues in the
-		//   thread, which is its own session);
-		// - a DM that arrived inside a thread keeps its DM session identity (the
-		//   origin has no thread), so the root survives only in the trigger's
-		//   engagement metadata and is reused here.
-		// Thread origins already carry their root; explicit [REPLY:…] always wins.
-		// Slack only: a Discord DM's reply metadata is an ordinary "replied to X"
-		// note whose delivery would otherwise turn into a quoted reply nobody asked for.
-		const inboundThreadRoot = laneReport
-			? undefined
-			: origin.platform !== "slack"
-				? undefined
-				: origin.kind === "channel" &&
-						nonLoopback &&
-						isSlackMessageId(editedOriginalId(row.message_id) ?? row.message_id)
-					? (editedOriginalId(row.message_id) ?? row.message_id)
-					: origin.kind === "dm" && typeof engagement?.replyTo?.messageId === "string" && engagement.replyTo.messageId
-						? engagement.replyTo.messageId
-						: undefined;
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;

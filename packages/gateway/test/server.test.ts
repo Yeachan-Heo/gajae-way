@@ -1714,7 +1714,7 @@ test("a watch wake steered into a running turn never arms a human reply", async 
 	}
 });
 
-for (const terminal of ["different answer", "repeated directive", "[SILENT]", "failure after stop"] as const) {
+for (const terminal of ["different answer", "repeated directive", "[SILENT]", "[REACT:eyes]", "failure after stop"] as const) {
 	test(`held MEDIA survives ${terminal} without early or duplicate uploads`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-"));
 		const config: GatewayConfig = {
@@ -1774,10 +1774,10 @@ for (const terminal of ["different answer", "repeated directive", "[SILENT]", "f
 			expect(uploads[0].payload.deliveryId).toStartWith("gw-f-");
 			expect(
 				messages()
-					.filter((frame) => !frame.payload.file)
+					.filter((frame) => !frame.payload.file && !frame.payload.reaction)
 					.map((frame) => frame.payload.text),
 			).toEqual(
-				terminal === "[SILENT]" || terminal === "failure after stop"
+				terminal === "[SILENT]" || terminal === "[REACT:eyes]" || terminal === "failure after stop"
 					? []
 					: [terminal === "repeated directive" ? "Finished." : terminal],
 			);
