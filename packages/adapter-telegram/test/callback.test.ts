@@ -1,11 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
+import { GajaewayClient } from "@gajae-gateway/sdk";
 import {
 	describeTelegramCallback,
 	type GatewayClientLike,
+	ReconnectingGateway,
 	TelegramAdapter,
 	TelegramBotApi,
 	type TelegramCallbackQuery,
@@ -137,6 +139,78 @@ test.each(["invalid_params", "unauthorized"] as const)("answerCallbackQuery cons
 		expect(accepted).toBe(true);
 		expect(answered.length).toBe(1);
 		expect(answered[0]?.callbackQueryId).toBe("callback_1");
+		const reloaded = await TelegramAdapterState.load(home);
+		expect(reloaded.updateId).toBe(5);
+		expect(reloaded.lastRejection).toEqual({ updateId: 5, verb: "engagement.callback", code });
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("callback denial keeps the gateway connected for the next request", async () => {
+	const home = await temporaryHome();
+	const denial = new ProtocolError("unauthorized", "not the owner");
+	const client = {
+		...mockGateway([]),
+		request: async (verb: string) => {
+			if (verb === "engagement.callback") throw denial;
+			return "ok";
+		},
+	};
+	const connect = spyOn(GajaewayClient, "connectSocket").mockResolvedValue(client as unknown as GajaewayClient);
+	try {
+		const gateway = new ReconnectingGateway(
+			"unused",
+			new TelegramBotApi("unused"),
+			await TelegramAdapterState.load(home),
+		);
+		// Keep background timers out of this request-path test.
+		const lifecycle = gateway as unknown as { monitor(): void; scheduleReconnect(): void };
+		spyOn(lifecycle, "monitor").mockImplementation(() => {});
+		const reconnect = spyOn(lifecycle, "scheduleReconnect").mockImplementation(() => {});
+		await gateway.connect();
+		await expect(gateway.request("engagement.callback")).rejects.toBe(denial);
+		expect(reconnect).not.toHaveBeenCalled();
+		expect(await gateway.request<string>("gateway.status")).toBe("ok");
+	} finally {
+		connect.mockRestore();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("transient callback failure still acknowledges Telegram and leaves the update retryable", async () => {
+	const home = await temporaryHome();
+	try {
+		const state = await TelegramAdapterState.load(home);
+		const adapter = new TelegramAdapter(
+			state,
+			"agent",
+			"900",
+			{ chats: { "22": { engagement: "open" } } },
+			{
+				save: async () => Promise.reject(new Error("unexpected attachment")),
+			},
+		);
+		const failure = new Error("offline");
+		const update = { update_id: 5, callback_query: callbackUpdate(555, "approve:light") };
+		const answered: string[] = [];
+		const bot = { answerCallbackQuery: async (id: string) => void answered.push(id) };
+		await expect(
+			adapter.handleUpdate(
+				{
+					request: async () => {
+						throw failure;
+					},
+				},
+				update,
+				bot,
+			),
+		).rejects.toBe(failure);
+		expect(answered).toEqual(["callback_1"]);
+		expect(state.updateId).toBeUndefined();
+		expect(state.lastRejection).toBeUndefined();
+		expect(await adapter.handleUpdate(mockGateway([]), update, bot)).toBe(true);
+		expect(state.updateId).toBe(5);
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}

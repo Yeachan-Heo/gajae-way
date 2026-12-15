@@ -328,7 +328,7 @@ export class TelegramBotApi implements TelegramFileApi {
 		});
 	}
 
-	/** Answers a callback query to stop the client spinning; always succeeds. */
+	/** Answers a callback query to stop the client spinning. */
 	answerCallbackQuery(callbackQueryId: string, text?: string): Promise<unknown> {
 		return this.call("answerCallbackQuery", {
 			callback_query_id: callbackQueryId,
@@ -847,6 +847,14 @@ export class TelegramAdapter {
 		// Answer it immediately (even if rejected/offline) so the client stops spinning.
 		const callback = describeTelegramCallback(update.callback_query, this.botUserId);
 		if (callback) {
+			// Dismissing Telegram's spinner does not confirm gateway admission.
+			if (bot && update.callback_query) {
+				try {
+					await bot.answerCallbackQuery(update.callback_query.id);
+				} catch {
+					console.warn("Failed to acknowledge callback_query");
+				}
+			}
 			const chatId =
 				callback.origin.kind === "dm"
 					? callback.origin.conversationId
@@ -855,19 +863,9 @@ export class TelegramAdapter {
 				try {
 					await gateway.request("engagement.callback", callback);
 				} catch (error) {
-					if (!(error instanceof ProtocolError) || (error.code !== "invalid_params" && error.code !== "unauthorized"))
-						throw error;
-					// Gateway rejected the callback, but we still answer it below
-				}
-			}
-			// Always answer the callback to stop the client spinning, even if rejected.
-			// Treat acknowledgement as best-effort: if it fails, don't block polling.
-			if (bot && update.callback_query) {
-				try {
-					await bot.answerCallbackQuery(update.callback_query.id);
-				} catch (error) {
-					// Log but don't re-throw; acknowledgement failure must not stall the adapter.
-					console.error("Failed to acknowledge callback_query:", error);
+					const code = terminalRejection("engagement.callback", error);
+					if (!code) throw error;
+					return this.state.rejectUpdate(update.update_id, "engagement.callback", code);
 				}
 			}
 			return this.state.acceptUpdate(update.update_id);
@@ -1147,6 +1145,13 @@ export async function startTelegramAdapter(config: LoadedTelegramAdapterConfig):
 	}
 }
 
+function terminalRejection(verb: string, error: unknown): "invalid_params" | "unauthorized" | undefined {
+	if (!(error instanceof ProtocolError)) return undefined;
+	if (error.code === "invalid_params") return error.code;
+	if (verb === "engagement.callback" && error.code === "unauthorized") return error.code;
+	return undefined;
+}
+
 export class ReconnectingGateway implements GatewayClientLike {
 	#client: GajaewayClient | undefined;
 	#reconnecting = false;
@@ -1208,7 +1213,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		try {
 			return await this.#client.request<T>(verb, params);
 		} catch (error) {
-			if (!(error instanceof ProtocolError) || error.code !== "invalid_params") this.scheduleReconnect();
+			if (!terminalRejection(verb, error)) this.scheduleReconnect();
 			throw error;
 		}
 	}
