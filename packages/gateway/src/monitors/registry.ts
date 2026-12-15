@@ -19,6 +19,11 @@ const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monit
 // Store the binding, not the resolved origin. JSON null is an explicit opt-out.
 const FOLLOW_CHANNEL = JSON.stringify("channelTarget");
 
+function defaultReportTo(target: MonitorSpec["channelTarget"]) {
+	const origin = target?.origin;
+	return origin && (isChatPlatform(origin.platform) || origin.platform === "loopback") ? origin : undefined;
+}
+
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
 const SERVICE_TIERS = new Set(["none", "auto", "default", "flex", "scale", "priority", "openai-only", "claude-only"]);
@@ -54,8 +59,7 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
-		// Default reportTo to delivery channel if not explicitly provided
-		const reportTo = spec.reportTo !== undefined ? spec.reportTo : (spec.channelTarget?.origin ?? undefined);
+		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -156,7 +160,7 @@ export class MonitorRegistry {
 			} else if (Object.hasOwn(patch, "channelTarget")) {
 				const stored = this.#database.core.metaGet(reportToKey);
 				if (stored === undefined || stored === FOLLOW_CHANNEL) {
-					reportTo = patch.channelTarget?.origin;
+					reportTo = defaultReportTo(patch.channelTarget);
 					binding = FOLLOW_CHANNEL;
 				}
 			}
@@ -282,7 +286,11 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo:
-			reportToJson === FOLLOW_CHANNEL ? channelTarget?.origin : reportToJson ? JSON.parse(reportToJson) : undefined,
+			reportToJson === FOLLOW_CHANNEL
+				? defaultReportTo(channelTarget)
+				: reportToJson
+					? JSON.parse(reportToJson)
+					: undefined,
 		createdAt: row.created_at,
 	};
 	validateSpec(record);

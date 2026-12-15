@@ -586,7 +586,7 @@ export interface MonitorSpec {
 	 * seeded with the monitor digest. Unset means never roll on context size.
 	 */
 	readonly contextRollTokens?: number;
-	/** Inject each reportable authored result as an internal report into this conversation session. When a monitor has a channelTarget and reportTo is not explicitly provided, it defaults to channelTarget.origin. Set to null to suppress internal reports while keeping channel delivery. */
+	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin. Set to null to suppress internal reports. */
 	readonly reportTo?: OriginRef | null;
 	readonly enabled?: boolean;
 }
@@ -1311,7 +1311,7 @@ export interface VerbCatalogV01 {
 	"memory.autolink": { params: undefined; result: MemoryOperationAccepted };
 	"memory.status": { params: { readonly opRef: string }; result: MemoryOperationStatusResult };
 	"memory.search": { params: MemorySearchParams; result: MemorySearchResult };
-	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string } };
+	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string; readonly reportTo?: OriginRef | null } };
 	"monitor.update": { params: MonitorUpdateParams; result: { readonly monitorId: string } };
 	"monitor.list": {
 		params: undefined;

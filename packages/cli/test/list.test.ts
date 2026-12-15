@@ -197,6 +197,58 @@ describe("monitors list rendering", () => {
 		).toEqual([JSON.stringify({ ...envelope.result, monitors: [{ name: "nightly-audit", enabled: true }] })]);
 	});
 
+	test("reportTo flags only legacy channel targets for review in table output", () => {
+		const rows = [
+			monitorRow(),
+			monitorRow(monitor({ reportTo: undefined })),
+			monitorRow(monitor({ reportTo: null })),
+			monitorRow(monitor({ channelTarget: null, reportTo: undefined })),
+			monitorRow(monitor({ channelTarget: undefined, reportTo: undefined })),
+		];
+		const envelope = monitorEnvelope(rows);
+		expect(
+			renderList(MONITOR_COLUMNS, rows, parseListOptions(["--fields", "reportTo"], MONITOR_COLUMNS), envelope),
+		).toEqual(["REPORT_TO", "discord/channel/111", "review", "-", "-", "-"]);
+		const defaults = renderList(MONITOR_COLUMNS, rows, parseListOptions([], MONITOR_COLUMNS), envelope);
+		expect(defaults[2]).toContain("review");
+		for (const index of [1, 3, 4, 5]) expect(defaults[index]).not.toContain("review");
+	});
+
+	test("JSON preserves typed reportTo and legacy, null, and absent target states", () => {
+		const rows = [
+			monitorRow(),
+			monitorRow(monitor({ reportTo: undefined })),
+			monitorRow(monitor({ reportTo: null })),
+			monitorRow(monitor({ channelTarget: null, reportTo: undefined })),
+			monitorRow(monitor({ channelTarget: undefined, reportTo: undefined })),
+		];
+		const envelope = monitorEnvelope(rows);
+		for (const args of [["--json"], ["--json", "--limit", "5"]]) {
+			expect(renderList(MONITOR_COLUMNS, rows, parseListOptions(args, MONITOR_COLUMNS), envelope)).toEqual([
+				JSON.stringify(envelope.result),
+			]);
+		}
+		const projected = renderList(
+			MONITOR_COLUMNS,
+			rows,
+			parseListOptions(["--json", "--fields", "target,reportTo"], MONITOR_COLUMNS),
+			envelope,
+		);
+		expect(JSON.parse(projected[0] as string)).toEqual({
+			...envelope.result,
+			monitors: [
+				{ target: "discord/channel/999", reportTo: "discord/channel/111" },
+				{ target: "discord/channel/999", reportTo: null },
+				{ target: "discord/channel/999", reportTo: null },
+				{ target: null, reportTo: null },
+				{ target: null, reportTo: null },
+			],
+		});
+		expect(
+			renderList(MONITOR_COLUMNS, rows, parseListOptions(["--fields", "target"], MONITOR_COLUMNS), envelope),
+		).toEqual(["TARGET", "discord/channel/999", "discord/channel/999", "discord/channel/999", "-", "-"]);
+	});
+
 	test("contextRollTokens renders configured budgets and unset values in table and JSON projections", () => {
 		const rows = [monitorRow(monitor({ contextRollTokens: 100_000 })), monitorRow()];
 		const envelope = monitorEnvelope(rows);

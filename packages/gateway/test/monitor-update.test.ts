@@ -143,6 +143,20 @@ test("monitor.update RPC returns the stable ID and monitor.inspect reads the cha
 			"contextRollTokens",
 		);
 		expect(database.monitors.rows()[0]?.context_roll_tokens).toBeNull();
+		const origin = { platform: "discord", kind: "channel", conversationId: "delivery" };
+		const spec = {
+			name: "default-report",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["rpc.report"],
+			channelTarget: { origin },
+			enabled: false,
+		};
+		expect(await request("default", "monitor.add", spec)).toMatchObject({
+			result: { monitorId: expect.any(String), reportTo: origin },
+		});
+		expect(await request("silent", "monitor.add", { ...spec, name: "silent", reportTo: null })).toMatchObject({
+			result: { monitorId: expect.any(String), reportTo: null },
+		});
 	} finally {
 		socket?.end();
 		await server?.stop();

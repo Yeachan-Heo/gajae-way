@@ -180,6 +180,8 @@ Webhook binding defaults to loopback. A non-loopback bind requires both `webhook
 
 ## CLI
 
+`monitors add` returns the monitor ID and effective `reportTo` when configured. Omit `reportTo` to follow a chat or loopback delivery target as it changes, specify an origin to pin it, or set it to `null` for one-way notifications. The `monitors list` table shows `review` for a delivery target with no report destination or explicit opt-out. Legacy monitors keep their existing behavior until you set `reportTo` or update their delivery target.
+
 ```sh
 gajaeway monitors add --json '{"name":"weekday-review","trigger":{"kind":"cron","schedule":"30 8 * * 1-5","timezone":"Asia/Seoul"},"eventTypes":["review.due"],"burstPolicy":"dedupe","enabled":true}'
 gajaeway monitors update <monitor-id> --schedule '0 9 * * 1-5'

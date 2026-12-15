@@ -37,10 +37,20 @@ test("reportTo survives a store reopen on the current schema", async () => {
 			eventTypes: ["reopen.changed"],
 			reportTo: target,
 		});
+		const silent = new MonitorRegistry(database).add({
+			name: "silent-watch",
+			trigger: monitor.trigger,
+			eventTypes: ["silent.changed"],
+			channelTarget: { origin: target },
+			reportTo: null,
+		});
 		const schemaVersion = database.schemaVersion;
 		database.close();
 		database = await Store.open(path);
 		expect(database.schemaVersion).toBe(schemaVersion);
+		const reopened = new MonitorRegistry(database);
+		expect(reopened.get(silent.monitorId)?.reportTo).toBeNull();
+		expect(reopened.update({ monitorId: silent.monitorId, channelTarget: null })?.reportTo).toBeNull();
 		expect(new MonitorRegistry(database).get(monitor.monitorId)).toMatchObject({
 			name: "reopen-watch",
 			reportTo: target,
@@ -340,15 +350,17 @@ test("the runtime routes a monitor report into the target conversation's persona
 	let server: GatewayServer | undefined;
 	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
 	const personaPrompts: string[] = [];
+	const preambles: string[] = [];
 	try {
 		const sessionPort = sessionPortFromResponder({
 			bind: (key, epoch) => `${key}-session-${epoch}`,
-			respond: async (_sessionId, text) => {
+			respond: async (_sessionId, text, preamble) => {
 				if (text.startsWith(MONITOR_AUTHORING_HEADER))
 					return JSON.stringify(
 						eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "Completed by monitor." })),
 					);
 				personaPrompts.push(text);
+				preambles.push(preamble ?? "");
 				return "[SILENT]";
 			},
 		});
@@ -358,7 +370,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["runtime.completed"],
 			burstPolicy: "serialize",
-			reportTo: target,
+			channelTarget: { origin: target },
 		});
 		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 
@@ -401,6 +413,8 @@ test("the runtime routes a monitor report into the target conversation's persona
 		if (!targetPrompt) throw new Error("monitor report never reached the target persona session");
 		expect(targetPrompt).toContain("[Internal report from another Gajae session");
 		expect(targetPrompt).toContain('Monitor "runtime-watch" result for runtime.completed');
+		expect(preambles[0]).toContain("monitors add");
+		expect(preambles[0]).toContain('"reportTo": null');
 		expect(database.bindings.getSessionRecord(originKey(target))?.sessionId).toBe(`${originKey(target)}-session-0`);
 	} finally {
 		socket?.end();
@@ -461,6 +475,24 @@ test("reportTo defaults to channelTarget.origin when not explicitly provided", a
 			channelTarget,
 		});
 		expect(monitor.reportTo).toEqual(target);
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a non-conversation target cannot default to an invalid report destination", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "non-chat",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["nonchat.test"],
+			channelTarget: { origin: { platform: "monitor", kind: "eventtype", conversationId: "other" } },
+		});
+		expect(registry.get(monitor.monitorId)).toEqual(monitor);
+		expect(monitor.reportTo).toBeUndefined();
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
