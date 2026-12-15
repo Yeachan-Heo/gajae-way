@@ -162,6 +162,10 @@ export class InboxGroup {
 		return this.#core.metaGet(`discord-starter-parent:${messageId}`);
 	}
 
+	discordLegacyStarterParent(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-legacy-starter-parent:${messageId}`);
+	}
+
 	discordCompleted(originKey: string, messageId: string): boolean {
 		return (
 			this.#db
@@ -1460,8 +1464,14 @@ export class InboxGroup {
 			// Visibility is not part of the canonical origin key.
 			if (row.origin_key.startsWith("discord/thread/")) {
 				const origin = JSON.parse(row.origin_ref_json);
-				if (origin.threadVisibility === "public" && origin.conversationId === row.message_id && origin.parentId)
-					this.#core.metaSet(`discord-starter-parent:${row.message_id}`, origin.parentId);
+				if (origin.kind === "thread" && origin.conversationId === row.message_id && origin.parentId) {
+					if (origin.threadVisibility === "public")
+						this.#core.metaSet(`discord-starter-parent:${row.message_id}`, origin.parentId);
+					// Legacy producers omitted visibility. Preserve only the exact starter identity;
+					// do not upgrade missing visibility to public.
+					else if (origin.threadVisibility === undefined)
+						this.#core.metaSet(`discord-legacy-starter-parent:${row.message_id}`, origin.parentId);
+				}
 			}
 		}
 		return deleted.length;

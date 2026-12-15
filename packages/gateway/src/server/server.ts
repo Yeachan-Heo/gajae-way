@@ -3064,7 +3064,8 @@ async function sendChat(
 		if (
 			params.recovery === true &&
 			origin.kind === "channel" &&
-			options.database.inbox.discordSweptStarterParent(id) === origin.conversationId
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
 		)
 			return true;
 		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
