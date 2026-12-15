@@ -64,6 +64,19 @@ function bounded(text: string, max: number, redact: (text: string) => string): {
 }
 
 /**
+ * Redacts a message's text blocks together so a secret split across a block
+ * boundary is still recognized. When per-block redaction and combined redaction
+ * differ, the combined redacted text is returned as one item rather than
+ * splitting a replacement token across block boundaries.
+ */
+function redactTextBlocks(blocks: readonly string[], redact: (text: string) => string): readonly string[] {
+	if (blocks.length <= 1) return blocks.map(redact);
+	const perBlock = blocks.map(redact);
+	const combined = redact(blocks.join(""));
+	return perBlock.join("") === combined ? perBlock : [combined];
+}
+
+/**
  * Feeds complete rows to `visit`, newest first, until it returns true or the
  * scan floor is reached. The bytes after the last newline are a row still being
  * written and are never parsed; the first row of a window that does not start at
@@ -140,6 +153,7 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 		const tools: WorkProgressToolCall[] = [];
 		let toolInFlight: WorkProgressToolCall | null = null;
 		let turnStartedAt: string | null = null;
+		let newestUserSeen = false;
 		// Any assistant or user message newer than the row being visited.
 		let newerMessage = false;
 		let skippedRows = 0;
@@ -159,10 +173,21 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 				return false;
 			}
 			if (message.role === "user") {
-				turnStartedAt ??= at;
+				if (!newestUserSeen) {
+					turnStartedAt = at;
+					newestUserSeen = true;
+				}
 				newerMessage = true;
 			} else if (message.role === "assistant") {
 				const content = Array.isArray(message.content) ? message.content : [];
+				const textBlocks: string[] = [];
+				for (const blockValue of content) {
+					const block = record(blockValue);
+					if (block?.type === "text" && typeof block.text === "string" && block.text.trim())
+						textBlocks.push(block.text.trim());
+				}
+				const redactedTexts = redactTextBlocks(textBlocks, redact);
+				let nextText = redactedTexts.length - 1;
 				for (let i = content.length - 1; i >= 0; i--) {
 					const block = record(content[i]);
 					if (block?.type === "toolCall" && typeof block.name === "string") {
@@ -190,13 +215,21 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 						if (status === "running") toolInFlight ??= call;
 						if (tools.length < limit) tools.push(call);
 					} else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
-						if (texts.length < limit)
-							texts.push({ at, ...bounded(block.text.trim(), WORK_PROGRESS_TEXT_MAX_CHARS, redact) });
+						if (redactedTexts.length === textBlocks.length && nextText >= 0) {
+							if (texts.length < limit)
+								texts.push({ at, ...bounded(redactedTexts[nextText], WORK_PROGRESS_TEXT_MAX_CHARS, redact) });
+							nextText--;
+						}
 					}
+				}
+				if (redactedTexts.length !== textBlocks.length) {
+					const merged = redactedTexts[0] ?? "";
+					if (merged && texts.length < limit)
+						texts.push({ at, ...bounded(merged, WORK_PROGRESS_TEXT_MAX_CHARS, redact) });
 				}
 				newerMessage = true;
 			}
-			return turnStartedAt !== null && texts.length >= limit && tools.length >= limit;
+			return newestUserSeen && texts.length >= limit && tools.length >= limit;
 		};
 		const scan = await scanBackward(
 			handle,

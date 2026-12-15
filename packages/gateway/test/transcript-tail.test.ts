@@ -267,6 +267,39 @@ test("the outbound secret redaction is applied to texts and intents before trunc
 	expect(tail.toolCalls[0]?.intent).toBe("export TOKEN=[REDACTED:known_secret]");
 });
 
+test("a registered secret split across assistant text blocks cannot be reconstructed", async () => {
+	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
+	await writeFile(
+		path,
+		lines([header(), user(0, "go"), assistant(1000, text(envSecret.slice(0, 10)), text(envSecret.slice(10)))]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: { DEPLOY_TOKEN: envSecret } }, { log: () => {} });
+	const tail = await readTranscriptTail(path, { limit: 5, redact: (value) => guard.redact(value).text });
+	const serialized = JSON.stringify(tail);
+	expect(serialized).not.toContain(envSecret.slice(0, 10) + envSecret.slice(10));
+	expect(tail.assistantTexts.map((item) => item.text).join("")).not.toContain(envSecret);
+	expect(tail.assistantTexts.map((item) => item.text).join("")).toContain("REDACTED");
+});
+
+test("a malformed newest user timestamp is not replaced by an older turn timestamp", async () => {
+	const newest = user(2000, "latest");
+	newest.timestamp = "not-a-timestamp";
+	(newest.message as Row).timestamp = "not-a-timestamp";
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "old"),
+			assistant(1000, text("old answer")),
+			newest,
+			assistant(3000, text("latest answer")),
+		]),
+	);
+	const tail = await readTranscriptTail(path, { limit: 5, redact: noRedact });
+	expect(tail.turnStartedAt).toBeNull();
+	expect(tail.assistantTexts.map((item) => item.text)).toEqual(["old answer", "latest answer"]);
+});
+
 test("reading never changes the transcript", async () => {
 	await writeFile(path, lines([header(), user(0, "go"), assistant(1000, call("c1", "bash", "Working"))]));
 	const before = await stat(path);
