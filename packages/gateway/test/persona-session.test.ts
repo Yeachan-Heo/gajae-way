@@ -44,6 +44,7 @@ import {
 } from "../src/orchestrator/tail-runner";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
+import { inboxReconciliationKey } from "../src/store/groups/inbox";
 import { attachTestBrokerOwnership, ScriptedSessionPort, scriptedRelay, steerRefused } from "./session-port.fake";
 
 let home = "";
@@ -1214,6 +1215,77 @@ test("a turn that fails with a tool still running names the tool and hands over 
 	expect(terminalLine2).toContain("cause=Agent run failed after execution started");
 	expect(terminalLine2).toContain("open_tool=bash open_tool_elapsed_ms=300000");
 	expect(logs.some((line) => line.startsWith("failed_turn_answer_recovered "))).toBe(true);
+});
+
+test("a recovered failure answer seals its terminal plan and resolves a held receipt (#951)", async () => {
+	let now = 1_000_000;
+	const port = new ScriptedSessionPort();
+	const failures: string[] = [];
+	const frames: string[] = [];
+	home = await mkdtemp(join(tmpdir(), "gajaeway-persona-session-"));
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		now: () => now,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFrame: ({ frame }) => {
+				frames.push(frame.rawKind);
+			},
+			onFailure: ({ turn }) => {
+				failures.push(turn.opRef);
+				database!.transaction((tx) => {
+					database!.inbox.claimTerminal(tx, turn.opRef, 0, "recovered-answer");
+					database!.outbox.create(tx, {
+						deliveryId: "recovered-answer",
+						turnId: turn.opRef,
+						originKey: KEY,
+						payloadJson: "{}",
+					});
+					database!.outbox.confirm(tx, "recovered-answer");
+				});
+			},
+		}),
+	});
+	port.fetchAssistantSince = async () => ({ text: "answer recovered from transcript", pages: 1, complete: true });
+	enqueue("recovered-seal", "work that failed");
+	await manager.notifyInbound(KEY);
+	const first = port.sends[0]!;
+	const receiptKey = inboxReconciliationKey("recovered-seal", 0, first.opRef);
+	database.core.metaSet(
+		receiptKey,
+		JSON.stringify({
+			messageId: "recovered-seal",
+			originKey: KEY,
+			opRef: first.opRef,
+			sourceEpoch: 0,
+			checkedAt: new Date(now).toISOString(),
+			outcome: "held",
+			semanticCompletion: "unverified",
+			reason: "ambiguous_terminal",
+			nextCheckAt: null,
+			intervention: null,
+			owner: null,
+			evidence: {
+				sessionId: first.sessionId,
+				turnState: "bound",
+				sendAttempted: true,
+				promptJournalPresent: false,
+				terminalDeliveryIds: [],
+			},
+		}),
+	);
+	port.emitTool(first.sessionId, { toolName: "bash", args: { command: "op whoami" } });
+	await eventually(() => frames.includes("tool_execution_start"), "tool start did not reach the actor");
+	now += 300_000;
+	port.fail(first.opRef, "Agent run failed after execution started.", { code: "prompt_failed" });
+	await eventually(() => failures.length === 1, "failure did not reach the lifecycle");
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.state === "done", "failed turn did not complete");
+	expect(JSON.parse(database.core.metaGet(receiptKey)!).outcome).toBe("delivered");
 });
 
 test("a failed turn whose answer already reached the tail neither re-reads the transcript nor blames a finished tool", async () => {

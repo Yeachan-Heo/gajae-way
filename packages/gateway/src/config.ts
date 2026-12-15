@@ -174,6 +174,24 @@ export interface GatewayConfigFile {
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
 	readonly restartNotice?: RestartNoticeConfig;
+	/** Platform-specific policies. */
+	readonly slack?: SlackGatewayPolicy;
+}
+
+export interface SlackGatewayPolicy {
+	/** Guest account policy (is_restricted, is_ultra_restricted, is_stranger). */
+	readonly guestPolicy?: {
+		/** How to handle guest DMs: "drop" or "allow". Default: "drop". */
+		dm?: "drop" | "allow";
+		/** How to handle guests in channels: "drop" or "allow". Default: "allow" (see #899 for restricted mode). */
+		channel?: "drop" | "allow";
+		/** User IDs to always deny. */
+		denyUsers?: readonly string[];
+		/** User IDs to always allow despite being guests. */
+		allowUsers?: readonly string[];
+		/** Fail closed when users.info fails. Default: true. */
+		failClosed?: boolean;
+	};
 }
 
 export interface RestartNoticeConfig {
@@ -772,6 +790,37 @@ function parseDmPolicy(value: unknown): DmPolicy {
 	return value as DmPolicy;
 }
 
+function parseSlackConfig(value: unknown): SlackGatewayPolicy {
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		throw new ConfigError("config_invalid", "slack must be an object");
+	const config = value as Record<string, unknown>;
+	if (Object.keys(config).some((key) => key !== "guestPolicy"))
+		throw new ConfigError("config_invalid", "slack contains an unknown field");
+	const guestPolicy = config.guestPolicy;
+	if (guestPolicy === undefined) return {};
+	if (typeof guestPolicy !== "object" || guestPolicy === null || Array.isArray(guestPolicy))
+		throw new ConfigError("config_invalid", "slack.guestPolicy must be an object");
+	const known = ["dm", "channel", "denyUsers", "allowUsers", "failClosed"];
+	if (Object.keys(guestPolicy).some((key) => !known.includes(key)))
+		throw new ConfigError("config_invalid", "slack.guestPolicy contains an unknown field");
+	const { dm, channel, denyUsers, allowUsers, failClosed } = guestPolicy as Record<string, unknown>;
+	if (dm !== undefined && dm !== "drop" && dm !== "allow")
+		throw new ConfigError("config_invalid", "slack.guestPolicy.dm must be 'drop' or 'allow'");
+	if (channel !== undefined && channel !== "drop" && channel !== "allow")
+		throw new ConfigError("config_invalid", "slack.guestPolicy.channel must be 'drop' or 'allow'");
+	if (failClosed !== undefined && typeof failClosed !== "boolean")
+		throw new ConfigError("config_invalid", "slack.guestPolicy.failClosed must be a boolean");
+	return {
+		guestPolicy: {
+			...(dm === undefined ? {} : { dm }),
+			...(channel === undefined ? {} : { channel }),
+			...(denyUsers === undefined ? {} : { denyUsers: parseStringArray(denyUsers, "slack.guestPolicy.denyUsers") }),
+			...(allowUsers === undefined ? {} : { allowUsers: parseStringArray(allowUsers, "slack.guestPolicy.allowUsers") }),
+			...(failClosed === undefined ? {} : { failClosed }),
+		},
+	};
+}
+
 function parseGjcConfig(value: unknown): { readonly agentDir?: string } | undefined {
 	if (value === undefined) return undefined;
 	const input = requireObject(value, "gjc");
@@ -868,6 +917,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(parseInterimSpeech(input.interimSpeech) ? { interimSpeech: parseInterimSpeech(input.interimSpeech) } : {}),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
+		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
 	};
 }
 
@@ -991,6 +1041,7 @@ export const RELOADABLE_FIELDS = [
 	"handoffTargets",
 	"sessions",
 	"restartNotice",
+	"slack",
 ] as const;
 
 /** Fields bound to live startup resources and therefore changeable only by restart. */

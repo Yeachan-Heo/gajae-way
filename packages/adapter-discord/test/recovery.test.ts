@@ -1571,8 +1571,8 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 		const failed = () => logs.some((line) => line.includes("engagement.reaction failed: unhealthy_failed_closed"));
 		for (let attempt = 0; attempt < 200 && !failed(); attempt++) await settle(5);
 		expect(failed()).toBe(true);
-		// scheduleReconnect synchronously clears this instance's client. Other
-		// Discord instances can reconnect without changing its availability.
+		// scheduleReconnect clears this gateway's client synchronously. Other
+		// Discord instances can log reconnects while the rejection is pending.
 		expect(gateway.gatewayAvailable()).toBe(true);
 	} finally {
 		console.error = original;
