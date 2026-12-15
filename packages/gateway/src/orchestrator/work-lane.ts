@@ -79,7 +79,7 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
-import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
+import { isRelayTransportFailure, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
 
 const owners = new WeakSet<Store>();
 /** Consecutive failed reconciliations between authority re-checks through recovery. */
@@ -1522,26 +1522,51 @@ export class WorkLaneManager {
 		let refusalCode: string | undefined;
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
+		let writeStarted = false;
+		let sizeRejected = false;
 		try {
-			// Recovery observes the original operation without resending its prompt.
-			const receipt = await this.#port.send({
+			const text = this.#withDirectives(input.text, context.parent);
+			const request = {
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: this.#withDirectives(prompt, context.parent),
+				text,
+				beforeWrite: () => {
+					writeStarted = true;
+				},
+				onPayloadTooLarge: () => {
+					sizeRejected = true;
+				},
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(notice ? { systemPreamble: notice.text } : {}),
 				codingRegister: true,
 				// Only this bind receipt can prove the requested model was applied at startup.
 				...(input.model && binding.startupModelApplied !== true ? { model: input.model } : {}),
-			});
+			};
+			// Let the relay budget the exact serialized envelope, including its live IDs.
+			// Only an unwritten first submission releases the journal fingerprint;
+			// never change the prompt after a write (including a busy refusal).
+			let receipt: Awaited<ReturnType<SessionPort["send"]>>;
+			try {
+				const suffix = prompt.slice(input.text.length);
+				receipt = await this.#port.send(suffix ? { ...request, text: text + suffix } : request);
+			} catch (error) {
+				if (prompt === input.text || writeStarted || !sizeRejected || !(error instanceof RelayPayloadTooLargeError))
+					throw error;
+				sizeRejected = false;
+				this.#live();
+				if (!this.#writeCurrent(observer)) throw error;
+				receipt = await this.#port.send(request);
+			}
 			observer.tail?.correlate(opRef, receipt);
 			accepted = receipt.operationRef === opRef && receipt.sessionId === runtime.sessionId;
 		} catch (error) {
-			rejected = definitiveRefusal(error);
+			const tooLarge = error instanceof RelayPayloadTooLargeError && (!writeStarted || sizeRejected);
+			rejected = tooLarge || definitiveRefusal(error);
 			if (rejected) refusalCode = safeRefusal(error);
-			const code =
-				typeof error === "object" && error !== null && "details" in error
+			const code = tooLarge
+				? error.code
+				: typeof error === "object" && error !== null && "details" in error
 					? (error.details as { code?: unknown } | undefined)?.code
 					: undefined;
 			// Track transport_unavailable specifically: the message was definitely not delivered

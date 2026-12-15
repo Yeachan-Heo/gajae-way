@@ -45,5 +45,8 @@ test("request frames enforce the UTF-8 byte limit before writing and keep the re
 		result: { operation: "small" },
 	});
 	expect(relay.requests.map((request) => request.operation)).toEqual(["boundary", "small"]);
+	expect(
+		relay.streams[0]!.written.filter((frame) => frame.type === "control_request").map((frame) => frame.id),
+	).toEqual(["gw-0-1", "gw-0-2"]);
 	await handle.close();
 });

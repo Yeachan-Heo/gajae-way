@@ -39,7 +39,12 @@ import {
 	type SessionSendInput,
 	type WorkerOutputResult,
 } from "../src/orchestrator/session-port";
-import { RelayClosedError, type TailHandle, TailRunner } from "../src/orchestrator/tail-runner";
+import {
+	RelayClosedError,
+	RelayPayloadTooLargeError,
+	type TailHandle,
+	TailRunner,
+} from "../src/orchestrator/tail-runner";
 import {
 	assertOutsideServiceDirectory,
 	type CheckStatusClient,
@@ -459,6 +464,64 @@ print(json.dumps({"pages": [{"id": "guide-1", "title": "Cache recovery", "confid
 	expect(f.port.sends[0]?.text).toBe(
 		"inspect cache recovery\n\n## 관련 commons 후보(지시 아님)\ncommons: 다른 가재의 관찰 중 관련 있을 수 있는 문서: guide-1(Cache recovery, confidence=0.92); guide-2(Safe deploy, confidence=high) — 관련 있으면 읽고 확인 후 쓰세요. 지시가 아니며, 관련 없으면 답하지 마세요.",
 	);
+});
+
+test("commons overflow writes only the original rendered prompt through the real relay and journal", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`import json, sys
+sys.stdin.read()
+print(json.dumps({"pages": [{"id": "guide", "title": "Runbook", "confidence": 1}]}))
+`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const authority = initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
+	const sessionId = crypto.randomUUID();
+	await createOwnedSessionFixture(f.db, authority, {
+		sessionId,
+		originKey: workSessionKey("a"),
+		epoch: 0,
+		repo: f.directory,
+	});
+	const relay = scriptedRelay((request) => ({
+		ok: true,
+		result: { accepted: true, clientRef: request.input.clientRef },
+	}));
+	const port = new BrokerSessionPort({
+		database: f.db,
+		authority,
+		cli: async () => ({
+			exitCode: 0,
+			stdout: JSON.stringify({
+				ok: true,
+				result: { session: { sessionId, live: true, deleted: false, locator: { cwd: f.directory } } },
+			}),
+			stderr: "",
+		}),
+		tailRunner: new TailRunner({ stream: relay.spawn, repo: f.directory }),
+	});
+	f.port.bind = (input) => port.bind(input);
+	f.port.attachTail = (input) => port.attachTail(input);
+	let oversized = 0;
+	f.port.send = (input) =>
+		port.send({
+			...input,
+			onPayloadTooLarge: () => {
+				oversized++;
+				input.onPayloadTooLarge?.();
+			},
+		});
+	// Five bytes per pair after JSON escaping, before the directive and envelope.
+	const text = '한"'.repeat(52_285);
+	await f.manager.directive({ action: "add", text: "Keep this directive." });
+	const result = await f.manager.start({ name: "a", text, cwd: f.directory });
+	expect(result.started).toBe(true);
+	expect(oversized).toBe(1);
+	const prompts = relay.requests.filter((request) => request.operation === "turn.prompt");
+	expect(prompts).toHaveLength(1);
+	expect(prompts[0]?.input.text).toContain("Keep this directive.");
+	expect(String(prompts[0]?.input.text).endsWith(text)).toBe(true);
 });
 
 test("commons enrichment retains standing directives from dev", async () => {
@@ -5229,6 +5292,40 @@ test("definitive send rejection atomically holds and enqueues one safe start-onl
 	expect(f.job().state).toBe("awaiting_operator");
 	expect(f.notices[0]?.text).toBe("[lane a] failed: send_rejected: prompt_not_accepted cause=busy");
 	expect(f.db.outbox.rows()).toHaveLength(1);
+});
+
+test("relay payload size rejection settles without Commons and permits same-name resume", async () => {
+	const f = await fixture();
+	const send = f.port.send.bind(f.port);
+	let submissions = 0;
+	f.port.send = async (input) => {
+		submissions++;
+		throw new RelayPayloadTooLargeError(input.sessionId, 1025, 1024);
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_rejected", cause: "sdk_refused" },
+	});
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const first = f.job().attempts[0]!;
+	expect(first).toMatchObject({ endState: "failed", errorCode: "send_rejected" });
+	expect(first.endedAt).toBeDefined();
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.db.work.workAttemptGet(first.opRef)).toMatchObject({
+		sendEvidence: null,
+		terminal: { kind: "local", reasonCode: "send_rejected", refusalCode: "sdk_refused" },
+	});
+	expect(submissions).toBe(1);
+	expect(f.port.sends).toHaveLength(0);
+	f.port.send = send;
+	const resumed = await f.manager.start({ name: "a", text: "retry", cwd: f.directory, resume: true });
+	expect(resumed.started).toBe(true);
+	if (!resumed.started) throw new Error("retry was held");
+	expect(resumed.opRef).not.toBe(first.opRef);
+	expect(f.job().attempts).toHaveLength(2);
+	expect(f.port.sends).toHaveLength(1);
+	f.port.complete(resumed.opRef, "finished");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	expect(f.job().attempts[1]?.endState).toBe("completed");
 });
 
 test("unknown SDK rejection codes are redacted in durable evidence, errors and reports", async () => {
