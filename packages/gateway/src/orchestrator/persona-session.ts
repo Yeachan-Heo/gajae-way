@@ -2322,26 +2322,35 @@ class OriginActor {
 		};
 	}
 
-	/** Only detached escalated holds qualify. Recheck exemptions on every poll. */
-	async #blocksDrain(bound: BoundTurn, deadlineMs: number): Promise<boolean> {
+	/**
+	 * Only detached escalated holds qualify, and only with a matching operation
+	 * status plus host-exit proof: the age bound never substitutes for proof
+	 * that the producer cannot still run. Recheck exemptions on every poll.
+	 */
+	async #blocksDrain(bound: BoundTurn, deadlineMs: number, observeOnly = false): Promise<boolean> {
 		if (!bound.retired || !bound.answerWanted || !bound.detached) return true;
 		const opRef = bound.turn.opRef;
 		const firstSeen = parseRetiredHoldFirstSeen(this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
-		if (firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs) {
-			const blocked = await beforeDeadline(this.#restartDrainProbe(bound, true), deadlineMs);
+		const aged = firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs;
+		// An aged hold re-probes on every poll: its status or host exit may be
+		// observed after the age bound without waiting out a cached verdict.
+		if (aged) {
+			const blocked = await beforeDeadline(this.#restartDrainProbe(bound, observeOnly), deadlineMs);
 			return blocked !== false || this.#stopped || this.#manager.stopped;
 		}
 		const verdict = bound.restartDrainVerdict;
-		if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
-		const blocked = await beforeDeadline(this.#restartDrainProbe(bound), deadlineMs);
+		if (!observeOnly && verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
+		const blocked = await beforeDeadline(this.#restartDrainProbe(bound, observeOnly), deadlineMs);
 		if (blocked === undefined || this.#stopped || this.#manager.stopped) return true;
-		bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
+		if (!observeOnly)
+			bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
 		return blocked;
 	}
 
+	/** `ops.holds` is diagnostic: its probe must not persist producer evidence. */
 	async holdBlocksDrain(epoch: number, opRef: string, deadline: number): Promise<boolean> {
 		const bound = this.#retired.get(`${epoch}:${opRef}`);
-		return !bound || Date.now() >= deadline || (await this.#blocksDrain(bound, deadline));
+		return !bound || Date.now() >= deadline || (await this.#blocksDrain(bound, deadline, true));
 	}
 
 	/**
@@ -2369,39 +2378,25 @@ class OriginActor {
 	}
 
 	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
-	async #restartDrainStatus(bound: BoundTurn): Promise<StatusReport> {
+	async #restartDrainStatus(bound: BoundTurn, observeOnly = false): Promise<StatusReport> {
 		bound.pendingRestartReads = (bound.pendingRestartReads ?? 0) + 1;
 		try {
 			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
-			if (!this.#stopped && !this.#manager.stopped) this.#recordActivity(bound, report);
+			if (!observeOnly && !this.#stopped && !this.#manager.stopped) this.#recordActivity(bound, report);
 			return report;
 		} finally {
 			bound.pendingRestartReads--;
 		}
 	}
 
-	async #restartDrainProbe(bound: BoundTurn, aged = false): Promise<boolean> {
+	async #restartDrainProbe(bound: BoundTurn, observeOnly = false): Promise<boolean> {
 		try {
-			const report = await this.#restartDrainStatus(bound);
+			const report = await this.#restartDrainStatus(bound, observeOnly);
 			if (this.#stopped || this.#manager.stopped) return true;
 			const port = this.#manager.port;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
 			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal) return true;
-			if (report.status.status === "unknown") {
-				const db = this.#manager.database;
-				if (
-					aged &&
-					!bound.pendingRestartReads &&
-					db.inbox.turnRow(bound.turn.opRef)?.turn_state === "bound" &&
-					// Only an authenticated non-admission (no send attempt persisted)
-					// can never have a live producer; a send-attempted lost ACK must
-					// prove producer exit on a restart that may kill its process.
-					db.inbox.sendAttemptedAt(bound.turn.opRef) === undefined &&
-					db.core.metaGet(holdRequiresExitKey(bound.turn.opRef)) === undefined &&
-					db.core.metaGet(holdActivityProvenanceKey(bound.turn.opRef)) !== undefined
-				)
-					return false;
-			} else if (!isTerminalStatus(report.status.status)) return true;
+			if (report.status.status === "accepted" || report.status.status === "in_flight") return true;
 			if (!port.hostExited) return true;
 			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) !== true;
 		} catch {

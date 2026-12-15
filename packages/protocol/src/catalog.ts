@@ -1307,8 +1307,8 @@ export const OPS_CYCLE_MAX_LIMIT = 500;
 /**
  * One durable escalated hold an operator can inspect (`ops.holds`) (#859).
  * Mirrors the gateway's drain-blocking analysis: `wouldBlockDrain` holds are
- * the ones refusing `ops restart-stack`; the others are exempt by their
- * elapsed bound or proven host exit and recover after a restart.
+ * the ones refusing `ops restart-stack`; the others are exempt by proven host
+ * exit and recover after a restart. The diagnostic probe is observational.
  */
 export interface GatewayHoldReport {
 	readonly originKey: string;

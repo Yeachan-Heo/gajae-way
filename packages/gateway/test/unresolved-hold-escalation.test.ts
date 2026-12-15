@@ -2645,6 +2645,25 @@ for (const source of ["drain", "reconcile"] as const) {
 	});
 }
 
+test("ops.holds diagnostics do not persist producer evidence that later blocks drain (#860)", async () => {
+	const f = await heldOrigin("observational-holds", { heldForMs: 11 * MINUTE, live: false, newerMessage: false });
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "in_flight" },
+			summaryCompleted: false,
+		});
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBeUndefined();
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("an aged in_flight hold is reported as blocking in both lastDrainBlockers and ops.holds (#860)", async () => {
 	const clock = new VirtualClock();
 	const f = await heldOrigin("aged-inflight-reporting", {
