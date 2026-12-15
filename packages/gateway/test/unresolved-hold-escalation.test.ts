@@ -2526,6 +2526,48 @@ for (const active of ["accepted", "in_flight"] as const) {
 	});
 }
 
+for (const active of ["accepted", "in_flight"] as const) {
+	test(`declined operator hold preserves ${active} producer evidence for aged drain (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`declined-hold-${active}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: active },
+			summaryCompleted: false,
+		});
+		f.port.attachTail = async () => {
+			throw endpointStale();
+		};
+		try {
+			await f.manager.recover();
+			// Escalation reads the same active status again and declines to rotate a
+			// live producer, but the observation must stay durable.
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeUndefined();
+			expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "unknown" },
+				summaryCompleted: false,
+			});
+			await f.manager.recover();
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+			await sweepMinutes(clock, f.manager, f.originKey, 121);
+			await expect(f.manager.drainForRestart("declined-hold", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			f.port.setHostExited(f.binding.sessionId, true);
+			await expect(f.manager.drainForRestart("declined-hold", 35)).resolves.toBe("drained");
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
 for (const source of ["drain", "reconcile"] as const) {
 	test(`active evidence from ${source} survives the age cutoff (#860)`, async () => {
 		const clock = new VirtualClock();

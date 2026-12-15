@@ -2106,6 +2106,20 @@ class OriginActor {
 		}
 	}
 
+	/**
+	 * Recovery that never adopted a BoundTurn still observes a matching active
+	 * operation. Persist that producer evidence so a later escalation and aged
+	 * drain cannot fail open on an unreadable status (#860).
+	 */
+	#recordUnadoptedRecoveryActivity(turn: InboundTurn, report: StatusReport): void {
+		if (report.operationRef !== turn.opRef) return;
+		const status = report.status.status;
+		if (status !== "accepted" && status !== "in_flight") return;
+		const core = this.#manager.database.core;
+		const key = holdRequiresExitKey(turn.opRef);
+		if (core.metaGet(key) === undefined) core.metaSet(key, "1");
+	}
+
 	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
 	async #restartDrainStatus(bound: BoundTurn): Promise<StatusReport> {
 		bound.pendingRestartReads = (bound.pendingRestartReads ?? 0) + 1;
@@ -2914,6 +2928,7 @@ class OriginActor {
 					await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind, recoveryReport: status })
 				)
 					return;
+				this.#recordUnadoptedRecoveryActivity(turn, status);
 				this.#logRecoveryHoldOnce(turn, decision.reason);
 				return;
 			}
