@@ -63,17 +63,63 @@ function bounded(text: string, max: number, redact: (text: string) => string): {
 	return { text: truncated ? `${redacted.slice(0, max - 1)}…` : redacted, truncated };
 }
 
+interface RedactField {
+	get(): string;
+	set(value: string): void;
+}
+
+type MutableToolCall = {
+	name: string;
+	intent?: string;
+	at: string | null;
+	status: WorkProgressToolCall["status"];
+};
+
 /**
- * Redacts a message's text blocks together so a secret split across a block
- * boundary is still recognized. When per-block redaction and combined redaction
- * differ, the combined redacted text is returned as one item rather than
- * splitting a replacement token across block boundaries.
+ * Redacts the separate returned strings as one stream. Known secrets shorter
+ * than the guard's matching window can be split across messages or fields so
+ * no single field matches; when a combination matches, the affected fields are
+ * merged into one redacted value and the earlier fragments are cleared.
  */
-function redactTextBlocks(blocks: readonly string[], redact: (text: string) => string): readonly string[] {
-	if (blocks.length <= 1) return blocks.map(redact);
-	const perBlock = blocks.map(redact);
-	const combined = redact(blocks.join(""));
-	return perBlock.join("") === combined ? perBlock : [combined];
+function redactAcrossFields(fields: readonly RedactField[], redact: (text: string) => string): void {
+	const changed = (values: readonly string[]): boolean => {
+		const joined = values.join("\n");
+		return redact(joined) !== values.map((value) => redact(value)).join("\n");
+	};
+	// Merge consecutive fields until every window of adjacent fields is clean.
+	for (let guard = 0; guard <= fields.length; guard++) {
+		let merged = false;
+		for (let start = 0; start < fields.length && !merged; start++) {
+			let values = [fields[start]!.get()];
+			if (!values[0]) continue;
+			for (let end = start + 1; end < fields.length; end++) {
+				values.push(fields[end]!.get());
+				if (!changed(values)) continue;
+				fields[end]!.set(redact(values.join("\n")));
+				for (let clear = start; clear < end; clear++) fields[clear]!.set("");
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) break;
+	}
+	// Also catch fragments placed in non-adjacent returned fields.
+	for (let guard = 0; guard <= fields.length * fields.length; guard++) {
+		let merged = false;
+		for (let i = 0; i < fields.length && !merged; i++) {
+			const first = fields[i]!.get();
+			if (!first) continue;
+			for (let j = i + 1; j < fields.length; j++) {
+				const second = fields[j]!.get();
+				if (!second || !changed([first, second])) continue;
+				fields[j]!.set(redact(`${first}\n${second}`));
+				fields[i]!.set("");
+				merged = true;
+				break;
+			}
+		}
+		if (!merged) break;
+	}
 }
 
 /**
@@ -149,9 +195,10 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 		const stat = await handle.stat();
 		if (!stat.isFile()) throw new Error("transcript is not a regular file");
 		const results = new Map<string, boolean>();
-		const texts: WorkProgressText[] = [];
-		const tools: WorkProgressToolCall[] = [];
-		let toolInFlight: WorkProgressToolCall | null = null;
+		const texts: Array<{ at: string | null; text: string; truncated: boolean }> = [];
+		const tools: MutableToolCall[] = [];
+		const fields: RedactField[] = [];
+		let toolInFlight: MutableToolCall | null = null;
 		let turnStartedAt: string | null = null;
 		let newestUserSeen = false;
 		// Any assistant or user message newer than the row being visited.
@@ -180,14 +227,6 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 				newerMessage = true;
 			} else if (message.role === "assistant") {
 				const content = Array.isArray(message.content) ? message.content : [];
-				const textBlocks: string[] = [];
-				for (const blockValue of content) {
-					const block = record(blockValue);
-					if (block?.type === "text" && typeof block.text === "string" && block.text.trim())
-						textBlocks.push(block.text.trim());
-				}
-				const redactedTexts = redactTextBlocks(textBlocks, redact);
-				let nextText = redactedTexts.length - 1;
 				for (let i = content.length - 1; i >= 0; i--) {
 					const block = record(content[i]);
 					if (block?.type === "toolCall" && typeof block.name === "string") {
@@ -204,7 +243,7 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 									? "error"
 									: "ok";
 						const intent = record(block.arguments)?._i;
-						const call: WorkProgressToolCall = {
+						const call: MutableToolCall = {
 							name: bounded(block.name, TOOL_NAME_MAX_CHARS, redact).text,
 							...(typeof intent === "string" && intent.trim()
 								? { intent: bounded(intent.trim(), WORK_PROGRESS_INTENT_MAX_CHARS, redact).text }
@@ -213,19 +252,20 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 							status,
 						};
 						if (status === "running") toolInFlight ??= call;
-						if (tools.length < limit) tools.push(call);
+						if (tools.length < limit) {
+							tools.push(call);
+							// Encounter order is newest-first; reversed later to name then intent.
+							if (call.intent !== undefined)
+								fields.push({ get: () => call.intent ?? "", set: (value) => (call.intent = value) });
+							fields.push({ get: () => call.name, set: (value) => (call.name = value) });
+						}
 					} else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
-						if (redactedTexts.length === textBlocks.length && nextText >= 0) {
-							if (texts.length < limit)
-								texts.push({ at, ...bounded(redactedTexts[nextText], WORK_PROGRESS_TEXT_MAX_CHARS, redact) });
-							nextText--;
+						if (texts.length < limit) {
+							const item = { at, ...bounded(block.text.trim(), WORK_PROGRESS_TEXT_MAX_CHARS, redact) };
+							texts.push(item);
+							fields.push({ get: () => item.text, set: (value) => (item.text = value) });
 						}
 					}
-				}
-				if (redactedTexts.length !== textBlocks.length) {
-					const merged = redactedTexts[0] ?? "";
-					if (merged && texts.length < limit)
-						texts.push({ at, ...bounded(merged, WORK_PROGRESS_TEXT_MAX_CHARS, redact) });
 				}
 				newerMessage = true;
 			}
@@ -241,6 +281,30 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 				skippedRows++;
 			},
 		);
+		fields.reverse();
+		// Narrowing does not see assignments made inside the scan closure.
+		const pendingCall = toolInFlight as MutableToolCall | null;
+		if (pendingCall && !tools.includes(pendingCall)) {
+			const inflight = pendingCall;
+			fields.push({ get: () => inflight.name, set: (value) => (inflight.name = value) });
+			if (inflight.intent !== undefined)
+				fields.push({ get: () => inflight.intent ?? "", set: (value) => (inflight.intent = value) });
+		}
+		redactAcrossFields(fields, redact);
+		const assistantTexts: WorkProgressText[] = texts.reverse().flatMap((item) => {
+			if (!item.text) return [];
+			const clipped = bounded(item.text, WORK_PROGRESS_TEXT_MAX_CHARS, redact);
+			return [{ at: item.at, text: clipped.text, truncated: item.truncated || clipped.truncated }];
+		});
+		const toolCalls: WorkProgressToolCall[] = tools.reverse().map((call) => {
+			const intent = call.intent ? bounded(call.intent, WORK_PROGRESS_INTENT_MAX_CHARS, redact).text : undefined;
+			return {
+				name: bounded(call.name, TOOL_NAME_MAX_CHARS, redact).text,
+				...(intent ? { intent } : {}),
+				at: call.at,
+				status: call.status,
+			};
+		});
 		return {
 			bytes: stat.size,
 			scannedBytes: scan.scannedBytes,
@@ -248,8 +312,8 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 			skippedRows,
 			turnStartedAt,
 			toolInFlight,
-			assistantTexts: texts.reverse(),
-			toolCalls: tools.reverse(),
+			assistantTexts,
+			toolCalls,
 		};
 	} finally {
 		await handle.close();

@@ -88,6 +88,13 @@ import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
 /** Consecutive failed reconciliations between authority re-checks through recovery. */
+/** Attempt end states recorded without broker-confirmed terminality (mirrors LaneGovernor). */
+const UNPROVEN_ATTEMPT_END_STATES = new Set([
+	"attempt_ended",
+	"terminal_uncertain",
+	"terminal_missing_receipt",
+	"failed",
+]);
 const FAILURES_PER_READOPTION = 8;
 /** Ceiling for the failure backoff between reconciliation polls. */
 const MAX_FAILURE_BACKOFF_MS = 30_000;
@@ -1711,8 +1718,14 @@ export class WorkLaneManager {
 		} catch {
 			return { ...snapshot, transcript: { status: "unavailable", reason: "unreadable" }, ...empty };
 		}
-		// A call without a saved result is only in flight while its attempt is open.
-		const settled = attempt === undefined || attempt.endedAt !== undefined;
+		// `attempt.endedAt` is the gateway observation, not broker-confirmed
+		// termination: an attempt that ended without a terminal receipt may still
+		// have an operation running on the broker. Without making a broker call,
+		// expose that uncertainty instead of labeling the call settled.
+		const ended = attempt !== undefined && attempt.endedAt !== undefined;
+		const confirmed = ended && attempt.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(attempt.endState);
+		const settled = attempt === undefined || confirmed;
+		const unconfirmed = ended && !confirmed;
 		return {
 			...snapshot,
 			transcript: {
@@ -1723,11 +1736,17 @@ export class WorkLaneManager {
 				skippedRows: tail.skippedRows,
 			},
 			turnStartedAt: tail.turnStartedAt,
-			toolInFlight: settled ? null : tail.toolInFlight,
+			toolInFlight: settled
+				? null
+				: tail.toolInFlight && unconfirmed
+					? { ...tail.toolInFlight, status: "unknown" }
+					: tail.toolInFlight,
 			assistantTexts: tail.assistantTexts,
 			toolCalls: settled
 				? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "no_result" } : call))
-				: tail.toolCalls,
+				: unconfirmed
+					? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "unknown" } : call))
+					: tail.toolCalls,
 		};
 	}
 	/**

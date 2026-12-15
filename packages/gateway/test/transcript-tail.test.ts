@@ -281,6 +281,32 @@ test("a registered secret split across assistant text blocks cannot be reconstru
 	expect(tail.assistantTexts.map((item) => item.text).join("")).toContain("REDACTED");
 });
 
+test("a registered secret split across assistant messages or fields cannot be reconstructed", async () => {
+	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "go"),
+			assistant(1000, text(`first ${envSecret.slice(0, 10)}`)),
+			assistant(2000, text(`${envSecret.slice(10)} second`)),
+			assistant(3000, text("third "), text(`${envSecret.slice(0, 8)}`), call("c1", "bash", envSecret.slice(8))),
+		]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: { DEPLOY_TOKEN: envSecret } }, { log: () => {} });
+	const tail = await readTranscriptTail(path, { limit: 5, redact: (value) => guard.redact(value).text });
+	const all = JSON.stringify(tail);
+	expect(all).not.toContain(envSecret.slice(0, 10) + envSecret.slice(10));
+	expect(all).not.toContain(envSecret);
+	expect(all).not.toContain(envSecret.slice(0, 8));
+	const joined = [
+		...tail.assistantTexts.map((item) => item.text),
+		...tail.toolCalls.map((item) => `${item.name}${item.intent ?? ""}`),
+	].join("");
+	expect(joined).not.toContain(envSecret);
+	expect(joined).toContain("REDACTED");
+});
+
 test("a malformed newest user timestamp is not replaced by an older turn timestamp", async () => {
 	const newest = user(2000, "latest");
 	newest.timestamp = "not-a-timestamp";

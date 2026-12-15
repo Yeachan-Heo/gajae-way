@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
@@ -9293,4 +9294,71 @@ test("#604: a conversation's directive binds only the lanes that conversation st
 	await expect(f.manager.directive({ action: "remove", id: "wd-00000000" })).rejects.toMatchObject({
 		detail: { reasonCode: "unknown_directive" },
 	});
+});
+
+test("work.progress keeps an unconfirmed ended attempt's pending tool call unknown", async () => {
+	const f = await fixture();
+	const agentDir = join(f.directory, "agent");
+	const sessionId = crypto.randomUUID();
+	const opRef = `op-${crypto.randomUUID()}`;
+	const now = Date.now();
+	const record = closeAttempt({
+		record: appendAttempt(
+			createLaneJobRecord({ jobId: laneJobIdentity("a").jobId, branch: "work/a", worktreePath: f.directory }),
+			{ opRef, sessionId, startedAt: new Date(now - 60_000).toISOString() },
+		),
+		opRef,
+		endState: "attempt_ended",
+		endedAt: new Date(now).toISOString(),
+	});
+	initializeTestBrokerAuthority(f.db, agentDir);
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...record,
+			laneKey: laneJobIdentity("a").laneKey,
+			json: JSON.stringify(record),
+		}),
+	);
+	const bucket = join(agentDir, "sessions", "--lane-a--");
+	await mkdir(bucket, { recursive: true });
+	const at = new Date(now - 1000).toISOString();
+	const rows = [
+		JSON.stringify({ type: "session", version: 5, id: sessionId, cwd: f.directory, timestamp: at }),
+		JSON.stringify({
+			type: "message",
+			id: "e1",
+			parentId: null,
+			timestamp: at,
+			message: { role: "user", timestamp: now - 1000, content: [{ type: "text", text: "run it" }] },
+		}),
+		JSON.stringify({
+			type: "message",
+			id: "e2",
+			parentId: "e1",
+			timestamp: at,
+			message: {
+				role: "assistant",
+				timestamp: now,
+				content: [
+					{ type: "text", text: "running the tool" },
+					{ type: "toolCall", id: "live", name: "bash", arguments: { command: "sleep 60", _i: "Waiting" } },
+				],
+			},
+		}),
+	];
+	await writeFile(join(bucket, `2026-12-15T00-00-00-000Z_${sessionId}.jsonl`), `${rows.join("\n")}\n`);
+	const operatorToken = "ab".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	let result: Awaited<ReturnType<typeof f.manager.progress>>;
+	try {
+		result = await f.manager.progress({ name: "a", limit: 5, operatorToken }, (text) => text);
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+	expect(result.transcript.status).toBe("ok");
+	expect(result.attempt).toMatchObject({ opRef, endState: "attempt_ended" });
+	expect(result.toolInFlight).toMatchObject({ name: "bash", status: "unknown" });
+	expect(result.toolCalls.map((call) => call.status)).toEqual(["unknown"]);
 });
