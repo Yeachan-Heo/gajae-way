@@ -538,10 +538,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 				(value.parent.kind === "lane" && value.parent.root === null),
 		);
 		workAssert(value.decision !== "suppressed" || output.knownSilence !== null);
-		workAssert(
-			value.decision !== "resteered" ||
-				(value.mode === "start" && value.wakeReportId === null && value.terminal.reasonCode === "end_turn"),
-		);
+		workAssert(value.decision !== "resteered" || (value.mode === "start" && value.terminal.reasonCode === "end_turn"));
 		workAssert(
 			value.decision !== "wake_unaccepted" ||
 				(value.wakeReportId !== null && value.mode === "start" && value.terminal !== null && !workAccepted(value)),

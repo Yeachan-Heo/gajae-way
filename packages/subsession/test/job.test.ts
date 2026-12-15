@@ -704,11 +704,11 @@ describe("completion-check cycle", () => {
 		expect(parseLaneJobRecord(JSON.stringify(owed))).toEqual(owed);
 	});
 
-	test("the attempt that opens consumes the owed re-steer and keeps the spent budget", () => {
+	test("preparing an attempt preserves the owed re-steer and spent budget", () => {
 		const owed = recordCompletionResteer(ended(), at, attempt().opRef);
 		const reopened = appendAttempt(owed, attempt({ opRef: "gw-lanejob-02" }));
 		expect(reopened.state).toBe("running");
-		expect(reopened.completionCheck).toEqual({ retries: 1 });
+		expect(reopened.completionCheck).toEqual(owed.completionCheck);
 		expect(parseLaneJobRecord(JSON.stringify(reopened))).toEqual(reopened);
 
 		const failedAgain = recordCompletionResteer(

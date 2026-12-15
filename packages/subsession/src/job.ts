@@ -135,13 +135,15 @@ export type CompletionCheckState = {
 	/** Re-steers already spent on failed completion checks in this cycle. */
 	readonly retries: number;
 	/**
-	 * Written by the settlement that decided to re-steer and consumed by the next
-	 * attempt that opens. A marker with no open attempt means that start never
+	 * Written by the settlement that decided to re-steer and consumed on
+	 * acceptance. A marker with no open attempt means that start never
 	 * happened, so the lane still owes its parent a report.
 	 */
 	readonly pendingResteer?: {
 		/** The attempt whose completion check failed. */
 		readonly opRef: string;
+		/** Bounded, sanitized re-steer prompt, retained only through dispatch. */
+		readonly prompt?: string;
 		readonly at: string;
 	};
 };
@@ -403,6 +405,7 @@ function parseCompletionCheck(value: unknown): CompletionCheckState {
 		retries,
 		pendingResteer: Object.freeze({
 			opRef: pending.opRef as string,
+			...(pending.prompt === undefined ? {} : { prompt: asString(pending.prompt) }),
 			at: assertRequiredTimestamp(pending.at, "completionCheck.pendingResteer.at"),
 		}),
 	});
@@ -739,9 +742,6 @@ export function appendAttempt(record: LaneJobRecord, attempt: JobAttempt): LaneJ
 	}
 	return Object.freeze({
 		...record,
-		...(record.completionCheck?.pendingResteer
-			? { completionCheck: Object.freeze({ retries: record.completionCheck.retries }) }
-			: {}),
 		sessions: record.sessions.includes(attempt.sessionId)
 			? record.sessions
 			: Object.freeze([...record.sessions, attempt.sessionId]),

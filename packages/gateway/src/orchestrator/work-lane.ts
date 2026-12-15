@@ -456,6 +456,12 @@ export class WorkLaneManager {
 		return this.#db.transaction((tx) => {
 			const current = this.#db.work.workAttemptGet(opRef);
 			const updated = this.#db.work.workAttemptUpdate(tx, opRef, expectedVersion, patch);
+			if (updated?.mode === "start" && current && !hasAcceptanceEvidence(current) && hasAcceptanceEvidence(updated)) {
+				const name = updated.sessionKey.slice("work/task/".length);
+				const job = this.#job(name);
+				if (job?.completionCheck?.pendingResteer && job.attempts.at(-1)?.opRef === opRef)
+					this.#putJob(name, { ...job, completionCheck: { retries: job.completionCheck.retries } }, tx);
+			}
 			if (
 				current &&
 				updated &&
@@ -1369,6 +1375,14 @@ export class WorkLaneManager {
 			...(successorOf ? { successorOf, successorRequestFingerprint: successorRequestFingerprint(input) } : {}),
 		};
 		job = appendAttempt(initialJob, { opRef, sessionId: binding.sessionId, startedAt: runtime.startedAt });
+		if (job.completionCheck?.pendingResteer)
+			job = {
+				...job,
+				completionCheck: {
+					retries: job.completionCheck.retries,
+					pendingResteer: { ...job.completionCheck.pendingResteer, prompt: input.text },
+				},
+			};
 		this.#prepareAttempt(runtime, job);
 
 		if (context.runCall?.active && !this.#detachedOwners.has(context.runCall.owner)) {
@@ -1376,6 +1390,23 @@ export class WorkLaneManager {
 			this.#runCalls.set(opRef, context.runCall);
 		}
 		const observer = this.#register(runtime);
+		return this.#sendPrepared(
+			observer,
+			input.text,
+			context.parent,
+			notice?.text,
+			binding.startupModelApplied === true ? undefined : input.model,
+		);
+	}
+	async #sendPrepared(
+		observer: Observer,
+		text: string,
+		parent: WorkParent | null,
+		preamble?: string,
+		model?: WorkInput["model"],
+	): Promise<WorkStartResult> {
+		const runtime = observer.runtime;
+		const { opRef, jobId, sessionKey } = runtime;
 		this.#attach(observer);
 		await observer.attaching;
 		if (!this.#writeCurrent(observer)) {
@@ -1402,12 +1433,11 @@ export class WorkLaneManager {
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: this.#withDirectives(input.text, context.parent),
+				text: this.#withDirectives(text, parent),
 				...(observer.tail ? { relay: observer.tail } : {}),
-				...(notice ? { systemPreamble: notice.text } : {}),
+				...(preamble ? { systemPreamble: preamble } : {}),
 				codingRegister: true,
-				// Only this bind receipt can prove the requested model was applied at startup.
-				...(input.model && binding.startupModelApplied !== true ? { model: input.model } : {}),
+				...(model ? { model } : {}),
 			});
 			observer.tail?.correlate(opRef, receipt);
 			accepted = receipt.operationRef === opRef && receipt.sessionId === runtime.sessionId;
@@ -2450,12 +2480,7 @@ export class WorkLaneManager {
 	 * that consumes it re-proves the attempt is still this observer's to settle.
 	 */
 	#requiresCompletionCheck(runtime: WorkAttemptRuntime): boolean {
-		return (
-			!!this.#options.completionCheck &&
-			runtime.mode === "start" &&
-			runtime.wakeReportId === null &&
-			runtime.terminal?.reasonCode === "end_turn"
-		);
+		return !!this.#options.completionCheck && runtime.mode === "start" && runtime.terminal?.reasonCode === "end_turn";
 	}
 	async #completionCheck(observer: Observer, runtime: WorkAttemptRuntime): Promise<CompletionVerdict | undefined> {
 		const gate = this.#options.completionCheck;
@@ -3416,6 +3441,51 @@ export class WorkLaneManager {
 		this.#recovery = recovery;
 		return recovery;
 	}
+	/** Unknown status alone never authorizes a second submission. */
+	async #recoverResteer(observer: Observer, unknownStatus: boolean): Promise<boolean> {
+		const { sessionKey, opRef, sessionId, cwd, epoch } = observer.runtime;
+		const name = sessionKey.slice("work/task/".length);
+		return this.#port.runExclusive(sessionKey, async () => {
+			const runtime = this.#db.work.workAttemptGet(opRef);
+			if (!this.#writeCurrent(observer) || !runtime || runtime.terminal || hasAcceptanceEvidence(runtime)) return false;
+			const job = this.#job(name);
+			const pending = job?.completionCheck?.pendingResteer;
+			if (!job || !pending || job.attempts.at(-1)?.opRef !== opRef || job.attempts.at(-2)?.opRef !== pending.opRef)
+				return false;
+			const gate = this.#options.completionCheck;
+			let absent = false;
+			try {
+				absent = this.#port.promptIntentAbsent?.({ sessionId, repo: cwd, opRef }) === true;
+			} catch {
+				// Inaccessible authority is not evidence of non-submission.
+			}
+			if (
+				!unknownStatus ||
+				!absent ||
+				runtime.sendPhase !== "prepared" ||
+				!pending.prompt ||
+				job.state !== "running" ||
+				!gate ||
+				job.lane.repository !== undefined ||
+				job.lane.worktreePath !== cwd ||
+				!trustedCompletionPath(gate.trustedWorktrees, cwd)
+			) {
+				this.#holdOpenExecution(observer);
+				return false;
+			}
+			const notice = this.#laneNotice(name, runtime.parent, epoch, true);
+			try {
+				await this.#sendPrepared(observer, pending.prompt, runtime.parent, notice?.text);
+			} catch (error) {
+				console.error(`completion_check_resteer_failed name=${name} opRef=${opRef} reason=${failureReason(error)}`);
+				if (this.#writeCurrent(observer)) {
+					if (!this.#db.work.workAttemptGet(opRef)?.terminal) this.#holdOpenExecution(observer);
+					this.#schedule(observer, 0);
+				}
+			}
+			return true;
+		});
+	}
 	async #recover(): Promise<void> {
 		for (const row of this.#db.work.laneJobRows()) {
 			if (this.#stopped) return;
@@ -3560,6 +3630,16 @@ export class WorkLaneManager {
 				}
 				if (!this.#current(observer)) continue;
 				if (live.live === true && !live.disowned && this.#binding(runtime)) {
+					if (
+						runtime.mode === "start" &&
+						!hasAcceptanceEvidence(runtime) &&
+						(!status || !provesAcceptance(status)) &&
+						(await this.#recoverResteer(
+							observer,
+							status?.status === "unknown" && !status.commandId && !status.turnId && !status.acceptedAt,
+						))
+					)
+						continue;
 					this.#attach(observer);
 					this.#schedule(observer, 0);
 					continue;
@@ -4352,7 +4432,10 @@ function logDetail(text: string): string {
  * and framed as data rather than as instructions.
  */
 function completionResteerText(output: string, overflow: boolean, retry: number, maxResteers: number): string {
-	const clean = sanitizeDiagnostic(output);
+	const clean = sanitizeDiagnostic(output).replaceAll(
+		"--- end of completion check output ---",
+		"[escaped closing marker]",
+	);
 	const summary = utf8Prefix(clean, COMPLETION_CHECK_SUMMARY_BYTES);
 	const truncated = overflow || summary.length < clean.length ? " (truncated)" : "";
 	return [
