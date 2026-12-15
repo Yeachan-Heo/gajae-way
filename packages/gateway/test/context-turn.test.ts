@@ -481,7 +481,7 @@ test("index policy upgrade restores the omitted project before the first turn's 
 	await writeFile(join(root, "MEMORY.md"), stale);
 
 	send(client, "policy-upgrade-turn", "first request after the upgrade");
-	await waitUntil(() => preambles.length === 1);
+	await waitUntil(() => dailyAtBootstrap.length === 1);
 
 	expect(preambles[0]).toContain("## Session bootstrap");
 	expect(preambles[0]).toContain("projects/aie-zeitgeist.md");
