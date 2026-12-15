@@ -653,6 +653,24 @@ test("a foreign turn's answer cannot replace the current turn's result-only term
 	}
 });
 
+test("a Korean answer quoting Japanese reaches the channel unchanged", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const { client } = await startGateway(port);
+	try {
+		sendChannelMessage(client, "quote", "일본어 아침 인사를 알려주세요");
+		await eventually(() => port.sends.length === 1, "missing persona send");
+		const send = port.sends.at(0);
+		if (!send) throw new Error("initial persona send disappeared");
+		const answer = "원문은 “おはようございます”입니다.";
+		port.complete(send.opRef, answer);
+		await eventually(() => database?.inbox.turnRow(send.opRef)?.turn_state === "done", "unsettled turn");
+		await eventually(() => messages(client).length > 0, "missing answer");
+		expect(messages(client).map((frame) => frame.payload.text)).toEqual([answer]);
+	} finally {
+		client.close();
+	}
+});
+
 test("a stalled turn reconciles terminal status after duplicate mid-work speech and releases queued lane reports", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const { client } = await startGateway(port);

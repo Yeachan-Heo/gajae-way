@@ -49,7 +49,10 @@ export function checkKanaGuard(
 ): { readonly blocked: true; readonly reason: string } | undefined {
 	if (conversationLanguage !== "ko") return undefined;
 
-	const kanaRatio = getKanaRatio(responseBody);
+	// Judge the surrounding Korean prose, not the cited example. A fully
+	// quoted Japanese reply without Korean commentary still needs the guard.
+	const prose = responseBody.replace(/"[^"\n]*"|'[^'\n]*'|“[^“”\n]*”|‘[^‘’\n]*’|「[^「」\n]*」|^>[^\n]*/gm, "");
+	const kanaRatio = getKanaRatio(detectLanguageFromText(prose) === "ko" ? prose : responseBody);
 	if (kanaRatio > KANA_THRESHOLD) {
 		return {
 			blocked: true,

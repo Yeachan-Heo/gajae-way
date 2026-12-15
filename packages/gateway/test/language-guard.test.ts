@@ -85,34 +85,16 @@ test("checkKanaGuard: allows Japanese response when language is undefined", () =
 	expect(result).toBeUndefined();
 });
 
-test("checkKanaGuard: blocks quoted Japanese in Korean conversation only if kana ratio is high", () => {
-	// A single quoted sentence might not trigger the guard
-	const singleQuote = '사용자가 "これはテスト" 이라고 말했습니다';
-	const kanaRatio = getKanaRatio(singleQuote);
-	if (kanaRatio > 0.05) {
-		expect(checkKanaGuard(singleQuote, "ko")).toBeDefined();
-	} else {
-		expect(checkKanaGuard(singleQuote, "ko")).toBeUndefined();
+test("checkKanaGuard: ignores Japanese citations in Korean commentary", () => {
+	for (const quote of ['"これはテスト"', "「これはテスト」", "‘これはテスト’", "\n> これはテスト"]) {
+		expect(checkKanaGuard(`인용문입니다: ${quote}`, "ko")).toBeUndefined();
 	}
 });
 
-test("checkKanaGuard: allows heavily quoted Japanese as long as total ratio is below threshold", () => {
-	// A message that's mostly Korean with some quoted Japanese
-	const result = checkKanaGuard(
-		`사용자의 메시지를 정리하면:
-"これはテスト"는 테스트를 의미합니다.
-실제로 대부분의 텍스트가 한국어입니다.`,
-		"ko",
-	);
-	// This should be okay because most of the text is Korean
-	const totalKanaRatio = getKanaRatio(
-		`사용자의 메시지를 정리하면:
-"これはテスト"는 테스트를 의미합니다.
-실제로 대부분의 텍스트가 한국어입니다.`,
-	);
-	if (totalKanaRatio <= 0.05) {
-		expect(result).toBeUndefined();
-	}
+test("checkKanaGuard: quotations cannot conceal a Japanese reply", () => {
+	expect(checkKanaGuard('"これはテストです"', "ko")).toBeDefined();
+	expect(checkKanaGuard('인용문 "테스트" これはテストです', "ko")).toBeDefined();
+	expect(checkKanaGuard('인용문 "これはテストです', "ko")).toBeDefined();
 });
 
 test("buildLanguageInstruction: returns Korean instruction when language is Korean", () => {
