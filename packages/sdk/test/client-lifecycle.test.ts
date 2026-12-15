@@ -388,6 +388,57 @@ test("socket close during negotiation rejects and releases the connection", asyn
 	);
 });
 
+test("a silent first hello leaves room to reconnect without shortening gateway.status", async () => {
+	let hellos = 0;
+	const requests: (string | undefined)[] = [];
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "hello") {
+				if (++hellos > 1) socket.write(negotiated());
+				return;
+			}
+			requests.push(frame.verb);
+			const response = { v: PROFILE_VERSION, type: "response", id: frame.id, result: { pid: 123 } };
+			setTimeout(() => socket.write(`${JSON.stringify(response)}\n`), 100);
+		},
+		async (path, peers) => {
+			const client = await GajaewayClient.connectSocketWithBackoff(path, {
+				initialMs: 5,
+				deadlineMs: 500,
+				requestTimeoutMs: 500,
+				negotiationTimeoutMs: 50,
+			});
+			try {
+				expect((await client.status()).pid).toBe(123);
+				expect(hellos).toBe(2);
+				expect(requests).toEqual(["gateway.status"]);
+			} finally {
+				await client.close();
+			}
+			await until(() => peers.size === 0);
+		},
+	);
+});
+
+test("a negotiated but unanswered status identifies the request and is not replayed", async () => {
+	let requests = 0;
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "hello") socket.write(negotiated());
+			else requests++;
+		},
+		async (path) => {
+			const client = await GajaewayClient.connectSocketWithBackoff(path, { requestTimeoutMs: 50, deadlineMs: 500 });
+			try {
+				await expect(client.status()).rejects.toThrow("request timed out after 50ms (gateway.status)");
+				expect(requests).toBe(1);
+			} finally {
+				await client.close();
+			}
+		},
+	);
+});
+
 test("a silent peer cannot wedge negotiation indefinitely", async () => {
 	await withSocket(
 		() => {},
