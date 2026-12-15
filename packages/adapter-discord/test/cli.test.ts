@@ -11,9 +11,12 @@ import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
 async function startGateway(path: string): Promise<Server> {
 	const server = createServer((socket) => {
+		// The fixture child is SIGTERM'd at arbitrary times; a write that races
+		// its close must not surface as an unhandled EPIPE inside another test.
+		socket.on("error", () => {});
 		let negotiated = false;
 		socket.on("data", () => {
-			if (negotiated) return;
+			if (negotiated || !socket.writable) return;
 			negotiated = true;
 			socket.write(
 				encodeFrame({
