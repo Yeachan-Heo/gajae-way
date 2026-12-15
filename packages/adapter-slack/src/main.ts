@@ -25,10 +25,11 @@ import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
 import { deliveryFailureIsAmbiguous, OutboundLimiter, SlackApiError, SlackWebApi } from "./api";
 import { describeInboundBody, isSlackNativeImage, prepareSlackImages, type SlackFileCarrier } from "./attachments";
-import { SlackDirectory } from "./author";
+import { SlackDirectory, slackAuthorTrust } from "./author";
 import { adapterHome, type LoadedSlackAdapterConfig, loadSlackAdapterConfig } from "./config";
+import { SlackFileShares } from "./file-shares";
 import { describePanelResponse, type SlackBlockAction } from "./interactions";
-import { LiveReplyTracker } from "./live-reply";
+import { type LiveMessage, LiveReplyTracker } from "./live-reply";
 
 import { type MentionDirectory, repairMentions } from "./mentions";
 import { chunkSlackMessage, markdownToMrkdwn } from "./mrkdwn";
@@ -67,6 +68,7 @@ import {
 	rememberParticipatedThread,
 	saveRecoveryCursors,
 } from "./recovery";
+import { SlackRootTexts } from "./root-text";
 import { type SlackSlashCommand, SlackSocketMode, type SocketModeOptions } from "./socket";
 import { isPresenceReaction, WorkingStatus } from "./status";
 import { mentionedUserIds, normalizeSlackText } from "./text";
@@ -193,7 +195,6 @@ export function decideInbound(
 	const engagement = engagementForMessage(message, slackMessageOrigin(message), identity, names, channels);
 	const origin = resolveSlackMessageOrigin(
 		message,
-		identity.botUserId,
 		engagement.mentioned && !extractBotCommand(message, identity.botUserId),
 	);
 	return { origin, engagement };
@@ -347,6 +348,20 @@ export function replyThreadTs(message: Pick<ChatMessagePayload, "origin" | "repl
 	return target.ts;
 }
 
+/**
+ * Told of every message this adapter posts: what it posted, where, and for which origin.
+ * Replies under a top-level post quote it, and reactions to any post follow its session.
+ */
+export interface SlackPostedMessages {
+	remember(origin: OriginRef, channel: string, ts: string, text: string, threadTs: string | undefined): void;
+	/**
+	 * Told of a file upload's reserved Slack file id before it completes (the upload returns no
+	 * message ts): the share's own message event is matched to this origin by that id later.
+	 * The returned function withdraws it if the upload fails.
+	 */
+	expectFileShare?(fileId: string, origin: OriginRef): () => void;
+}
+
 export async function settleSlackDelivery(
 	gateway: Pick<GatewayClientLike, "request">,
 	api: Pick<SlackWebApi, "postMessage" | "addReaction" | "removeReaction"> & Partial<Pick<SlackWebApi, "uploadFile">>,
@@ -355,6 +370,7 @@ export async function settleSlackDelivery(
 	status?: Pick<WorkingStatus, "clear" | "reassert">,
 	mentions?: MentionDirectory,
 	live?: LiveReplyTracker,
+	posted?: SlackPostedMessages,
 ): Promise<void> {
 	if (message.origin.platform !== "slack" || !message.deliveryId) return;
 	if (message.reaction) {
@@ -367,7 +383,7 @@ export async function settleSlackDelivery(
 	}
 	if (message.file) {
 		try {
-			await settleSlackFile(gateway, api, message);
+			await settleSlackFile(gateway, api, message, posted);
 		} finally {
 			await settleTurnPresence(message, status);
 		}
@@ -383,14 +399,16 @@ export async function settleSlackDelivery(
 		if (message.askUserPanel) {
 			const blocks = askUserPanelBlocks(message);
 			const fallback = askUserPanelFallback(message);
-			await api.postMessage(channel, fallback || message.text, threadTs, "delivery", blocks);
+			const sent = await api.postMessage(channel, fallback || message.text, threadTs, "delivery", blocks);
+			posted?.remember(message.origin, sent.channel || channel, sent.ts, fallback || message.text, threadTs);
 			await gateway.request("delivery.confirm", { deliveryId });
 			return;
 		}
 		if (message.approvalPanel) {
 			const blocks = approvalPanelBlocks(message);
 			const fallback = approvalPanelFallback(message);
-			await api.postMessage(channel, fallback || message.text, threadTs, "delivery", blocks);
+			const sent = await api.postMessage(channel, fallback || message.text, threadTs, "delivery", blocks);
+			posted?.remember(message.origin, sent.channel || channel, sent.ts, fallback || message.text, threadTs);
 			await gateway.request("delivery.confirm", { deliveryId });
 			return;
 		}
@@ -411,15 +429,33 @@ export async function settleSlackDelivery(
 				...(threadTs === undefined ? {} : { threadTs }),
 				text,
 				final: message.final,
+				// Every opening chunk is recorded as it lands, even if a later chunk fails.
+				...(posted
+					? {
+							onPosted: (sent: LiveMessage) =>
+								posted.remember(message.origin, sent.channel, sent.ts, sent.text, threadTs),
+						}
+					: {}),
 			});
 			if (outcome.kind !== "untracked") {
+				// A fold changes what the live message says.
+				if (outcome.kind === "folded")
+					posted?.remember(message.origin, outcome.message.channel, outcome.message.ts, outcome.message.text, threadTs);
 				await gateway.request("delivery.confirm", { deliveryId });
 				return;
 			}
 		}
 		// Every chunk must stay in the same Slack thread, not just the first chunk.
 		for (const chunk of chunkSlackMessage(text)) {
-			await api.postMessage(channel, chunk, threadTs);
+			const sent = await api.postMessage(channel, chunk, threadTs);
+			// Every chunk is recorded for reactions; only the first can be a thread root.
+			posted?.remember(
+				message.origin,
+				sent.channel || channel,
+				sent.ts,
+				visibleTextPosted ? chunk : repaired,
+				threadTs,
+			);
 			visibleTextPosted = true;
 		}
 		// voiceText is intentionally ignored: Slack has no bot voice messages.
@@ -459,18 +495,27 @@ export async function settleSlackFile(
 	gateway: Pick<GatewayClientLike, "request">,
 	api: Partial<Pick<SlackWebApi, "uploadFile">>,
 	message: ChatMessagePayload,
+	posted?: SlackPostedMessages,
 ): Promise<void> {
 	if (message.origin.platform !== "slack" || !message.deliveryId || !message.file) return;
 	const deliveryId = message.deliveryId;
+	let withdraw: (() => void) | undefined;
 	try {
 		if (!api.uploadFile) throw new SlackApiError(0, "unsupported", "this Slack client cannot upload files");
 		const channel = deliveryChannel(message.origin);
 		const threadTs = replyThreadTs(message);
 		const bytes = await readOutboundFile(message.file);
 		const initialComment = message.duplicateWarning ? `[recovered - may be a duplicate] ${message.text}` : undefined;
-		await api.uploadFile(channel, { name: message.file.name, bytes }, threadTs, initialComment);
+		// Registered when Slack reserves the file id, before completion: the share's message event
+		// can beat the upload's HTTP response.
+		const origin = message.origin;
+		await api.uploadFile(channel, { name: message.file.name, bytes }, threadTs, initialComment, (fileId) => {
+			withdraw = posted?.expectFileShare?.(fileId, origin);
+		});
+		withdraw = undefined;
 		await gateway.request("delivery.confirm", { deliveryId });
 	} catch (error) {
+		withdraw?.();
 		await gateway.request("delivery.fail", {
 			deliveryId,
 			reason: errorText(error),
@@ -568,12 +613,13 @@ export function subscribeSlackDeliveries(
 	status?: Pick<WorkingStatus, "clear" | "reassert">,
 	mentions?: MentionDirectory,
 	live?: LiveReplyTracker,
+	posted?: SlackPostedMessages,
 ): () => void {
 	const queue = settlementQueue(gateway);
 	return gateway.onChatMessage((message) => {
 		if (message.origin.platform !== "slack") return;
 		queue.run(settlementKey(message.origin), async () => {
-			await settleSlackDelivery(gateway, api, message, log, status, mentions, live).catch((error) =>
+			await settleSlackDelivery(gateway, api, message, log, status, mentions, live, posted).catch((error) =>
 				log.error(`Slack delivery settlement request failed: ${errorText(error)}`),
 			);
 		});
@@ -630,6 +676,8 @@ export class ReconnectingGateway implements GatewayClientLike {
 	 * message if the live send then fails before the gateway accepts it.
 	 */
 	readonly #pendingSends = new Map<string, Promise<RecoveredSend>>();
+	/** Includes image preparation, which must not be repeated for the same inbound id. */
+	readonly #pendingPrepared = new Map<string, Promise<RecoveredSend>>();
 	readonly #editOutbox = new Map<string, PendingEdit>();
 	readonly #settlements = new OrderedIngress();
 	#editFlush: Promise<void> | undefined;
@@ -652,6 +700,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		private readonly monitorIntervals = { healthy: 30_000, degraded: 5_000 },
 		private readonly reconnectDelayMs = 500,
 		readonly live?: LiveReplyTracker,
+		readonly posted?: SlackPostedMessages,
 	) {
 		if (initialClient) this.adoptClient(initialClient);
 	}
@@ -671,7 +720,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		this.#deliveryOff?.();
 		// Old in-flight Slack writes still own their place across a gateway reconnect.
 		settlementQueues.set(client, this.#settlements);
-		const off = subscribeSlackDeliveries(client, this.api, console, this.status, this.mentions, this.live);
+		const off = subscribeSlackDeliveries(client, this.api, console, this.status, this.mentions, this.live, this.posted);
 		const progressOff =
 			this.status || this.live ? subscribeSlackProgress(client, this.status, console, this.live) : undefined;
 		const handlersOff = client.onChatMessage((message) => {
@@ -758,6 +807,39 @@ export class ReconnectingGateway implements GatewayClientLike {
 		return () => {
 			this.#handlers.delete(handler);
 		};
+	}
+
+	/**
+	 * Inbound send whose image preparation is covered by the duplicate check.
+	 * Preparation shares the adapter's per-minute image budget, so paying for it
+	 * for an id that is already acknowledged (or in flight) starves genuinely new
+	 * images behind work whose only outcome can be "duplicate". The dedupe must
+	 * therefore happen before `send` runs, never inside it.
+	 */
+	async requestPrepared(
+		messageId: string,
+		send: () => Promise<RecoveredSend>,
+		retryFailedPreparation = false,
+	): Promise<RecoveredSend> {
+		const pending = this.#pendingPrepared.get(messageId) ?? this.#pendingSends.get(messageId);
+		if (pending) {
+			try {
+				const shared = await pending;
+				return shared.verdict === "unavailable" ? shared : { verdict: "duplicate" };
+			} catch (error) {
+				if (!retryFailedPreparation) throw error;
+				if (this.#pendingPrepared.get(messageId) === pending) this.#pendingPrepared.delete(messageId);
+				return this.requestPrepared(messageId, send);
+			}
+		}
+		if (this.#inbound.has(messageId)) return { verdict: "duplicate" };
+		const attempt = send();
+		this.#pendingPrepared.set(messageId, attempt);
+		try {
+			return await attempt;
+		} finally {
+			if (this.#pendingPrepared.get(messageId) === attempt) this.#pendingPrepared.delete(messageId);
+		}
 	}
 
 	async requestInbound(
@@ -1003,25 +1085,23 @@ export async function startSlackAdapter(
 		...(auth.team ? { teamName: auth.team } : {}),
 	};
 	const directory = new SlackDirectory(api);
+	/**
+	 * Every path that hands a human message to the gateway (live, edit, recovery, slash
+	 * command) states the author's trust, so the gateway's guest policy cannot be skipped
+	 * by a recovered or edited message. Members are stated explicitly: the gateway treats
+	 * a missing trust field as unverified and, by default, fails closed on it.
+	 */
+	const withAuthorTrust = async <T extends EngagementContext>(
+		engagement: T,
+		userId: string | undefined,
+	): Promise<T> => {
+		if (userId === undefined) return engagement;
+		return { ...engagement, trust: slackAuthorTrust(await directory.user(userId)) };
+	};
 	const status = new WorkingStatus(api, log);
 	const live = config.liveReplies === true ? new LiveReplyTracker(api, log) : undefined;
-	const gateway = new ReconnectingGateway(
-		config.gatewaySocket ?? join(adapterHome(), "gateway.sock"),
-		api,
-		undefined,
-		status,
-		directory,
-		{ healthy: 30_000, degraded: 5_000 },
-		500,
-		live,
-	);
-	const ingress = new OrderedIngress();
-	const imageBudget = new ImagePreparationBudget();
-	const prepareImages = (files: SlackFileCarrier["files"]) =>
-		(files ?? []).some(isSlackNativeImage)
-			? imageBudget.run(() => prepareSlackImages(files, config.botToken, ports.imageFetch))
-			: prepareSlackImages(files, config.botToken, ports.imageFetch);
-	// Preserve the first observed routing decision across successive mention edits.
+	// Preserve the first observed routing decision across successive mention edits, and
+	// the session each message this adapter posted belongs to, so reactions follow it.
 	// This cache is bounded like inbound identity memory; previous_message supplies
 	// the original snapshot when the adapter did not observe the message live.
 	const messageOrigins = new Map<string, OriginRef>();
@@ -1032,6 +1112,47 @@ export async function startSlackAdapter(
 		if (messageOrigins.size > 10_000) messageOrigins.delete(messageOrigins.keys().next().value as string);
 		return original;
 	};
+	const fileShares = new SlackFileShares();
+	// The bot's own file share is never admitted, and its upload returned no ts: Slack's message event
+	// is the first sight of it. Its logical origin comes from the upload that posted it, never from
+	// where it sits; an own share with no recorded upload stays unknown (channel fallback).
+	const rememberOwnFileShare = (message: SlackInboundMessage): void => {
+		const own = message.user === identity.botUserId || (identity.botId && message.bot_id === identity.botId);
+		if (!own || !message.files?.length || !message.channel || !message.ts) return;
+		if (!parseSlackMessageId(`${message.channel}:${message.ts}`)) return;
+		for (const file of message.files) {
+			const origin = file.id ? fileShares.claim(file.id) : undefined;
+			if (origin) {
+				rememberOrigin(slackMessageId(message.channel, message.ts), origin);
+				return;
+			}
+		}
+	};
+	const roots = new SlackRootTexts(api, (text) => normalizeSlackText(text, directory));
+	const posted: SlackPostedMessages = {
+		remember: (origin, channel, ts, text, threadTs) => {
+			rememberOrigin(slackMessageId(channel, ts), origin);
+			if (threadTs === undefined) roots.remember(channel, ts, text);
+		},
+		expectFileShare: (fileId, origin) => fileShares.expect(fileId, origin),
+	};
+	const gateway = new ReconnectingGateway(
+		config.gatewaySocket ?? join(adapterHome(), "gateway.sock"),
+		api,
+		undefined,
+		status,
+		directory,
+		{ healthy: 30_000, degraded: 5_000 },
+		500,
+		live,
+		posted,
+	);
+	const ingress = new OrderedIngress();
+	const imageBudget = new ImagePreparationBudget();
+	const prepareImages = (files: SlackFileCarrier["files"]) =>
+		(files ?? []).some(isSlackNativeImage)
+			? imageBudget.run(() => prepareSlackImages(files, config.botToken, ports.imageFetch))
+			: prepareSlackImages(files, config.botToken, ports.imageFetch);
 	const now = ports.now ?? Date.now;
 	const cursorPath = ports.recoveryCursorPath ?? recoveryCursorPath();
 	let cursors: RecoveryCursorState | undefined;
@@ -1080,7 +1201,7 @@ export async function startSlackAdapter(
 		if (!isSlackDmChannel(message.channel, message.channel_type)) return Promise.resolve();
 		return mutate((state) => rememberKnownDm(state, message.channel, now()));
 	};
-	/** Physical threads stay recoverable even when a bot-root reply uses the channel session. */
+	/** Physical threads the persona took part in stay recoverable after a missed event. */
 	const rememberThread = (origin: OriginRef, message: SlackInboundMessage): Promise<void> => {
 		if (origin.kind === "dm") return Promise.resolve();
 		const threadId =
@@ -1091,6 +1212,19 @@ export async function startSlackAdapter(
 					: undefined;
 		if (!threadId) return Promise.resolve();
 		return mutate((state) => rememberParticipatedThread(state, threadId, now()));
+	};
+	// Optional context only: answered from memory, so a cold root never delays this message.
+	const withRootExcerpt = (engagement: EngagementContext): EngagementContext => {
+		const replyTo = engagement.replyTo;
+		if (replyTo?.fromSelf !== true || replyTo.excerpt !== undefined) return engagement;
+		const excerpt = roots.excerpt(replyTo.messageId);
+		return excerpt ? { ...engagement, replyTo: { ...replyTo, excerpt } } : engagement;
+	};
+	// A cold root is looked up only after the gateway engaged a reply under it, so a message
+	// the gateway refuses never spends Slack quota.
+	const warmRoot = (engagement: EngagementContext): void => {
+		if (engagement.replyTo?.fromSelf === true && engagement.replyTo.excerpt === undefined)
+			roots.warm(engagement.replyTo.messageId);
 	};
 	const prime = async (message: SlackInboundMessage): Promise<void> => {
 		await Promise.all([
@@ -1113,6 +1247,7 @@ export async function startSlackAdapter(
 				envelope.subtype === "message_changed" && envelope.message
 					? { ...envelope.message, channel: envelope.channel }
 					: envelope;
+			if (envelope.subtype !== "message_changed") rememberOwnFileShare(message);
 			const admitted = decideInbound(message, identity, directory, config.channels);
 			if (!admitted) return;
 			const messageId = slackMessageId(message.channel, message.ts);
@@ -1134,7 +1269,7 @@ export async function startSlackAdapter(
 				// id, so live traffic records the bounded set recovery will revisit.
 				await rememberDm(message);
 				if (envelope.subtype === "message_changed") {
-					const editToSend = describeMessageEdit(
+					let editToSend = describeMessageEdit(
 						envelope,
 						identity,
 						directory,
@@ -1142,6 +1277,10 @@ export async function startSlackAdapter(
 						messageOrigins.get(messageId),
 					);
 					if (editToSend) {
+						editToSend = {
+							...editToSend,
+							engagement: await withAuthorTrust(editToSend.engagement, envelope.message?.user),
+						};
 						rememberOrigin(messageId, editToSend.origin);
 						gateway.sendEdit(
 							editToSend.messageId,
@@ -1155,26 +1294,37 @@ export async function startSlackAdapter(
 				}
 				const text = extractBotCommand(message, identity.botUserId) ?? renderInboundText(message, directory);
 				if (text === "") return;
-				const engagement = engagementForMessage(message, admitted.origin, identity, directory, config.channels);
+				let engagement = withRootExcerpt(
+					engagementForMessage(message, admitted.origin, identity, directory, config.channels),
+				);
+				engagement = await withAuthorTrust(engagement, message.user);
 				const origin = routedOrigin;
-				let prepared: Awaited<ReturnType<typeof prepareSlackImages>>;
+				let prepared: Awaited<ReturnType<typeof prepareSlackImages>> | undefined;
+				let sent: RecoveredSend;
 				try {
-					prepared = await prepareImages(message.files);
+					sent = await gateway.requestPrepared(
+						messageId,
+						async () => {
+							prepared = await prepareImages(message.files);
+							return gateway.requestRecovered(
+								messageId,
+								origin,
+								text,
+								engagement,
+								timestamp(message.ts),
+								prepared.images,
+							);
+						},
+						true,
+					);
 				} catch {
 					// Gateway authorization is authoritative and cannot be established locally. Do not
 					// post into a channel whose authorization is unknown, or send text without the image.
 					log.error("Slack image input preparation failed; chat.send was not dispatched.");
 					return;
 				}
-				const result = await gateway.requestInbound(
-					slackMessageId(message.channel, message.ts),
-					origin,
-					text,
-					engagement,
-					timestamp(message.ts),
-					prepared.images,
-				);
-				if (result?.engaged) {
+				if (sent.verdict === "acked" && sent.result?.engaged) {
+					warmRoot(engagement);
 					await rememberThread(origin, message);
 				}
 			});
@@ -1183,7 +1333,9 @@ export async function startSlackAdapter(
 			// Our own presence markers are not engagement, even if the identity check
 			// ever misses (e.g. a legacy bot user id): never report them inbound.
 			if (reaction.user === identity.botUserId && isPresenceReaction(reaction.reaction)) return;
-			const description = describeSlackReaction(reaction, identity.botUserId, directory);
+			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
+				messageOrigins.get(id),
+			);
 			if (description) gateway.sendReaction(description);
 		} else if (event.type === "block_actions") {
 			const blockAction = event as unknown as SlackBlockAction;
@@ -1203,12 +1355,20 @@ export async function startSlackAdapter(
 			// `/model` read, so a rebind looked like it was accepted and changed nothing.
 			const argument = (command.text ?? "").trim();
 			const commandLine = argument ? `${command.command} ${argument}` : command.command;
-			const sent = await gateway.requestRecovered(`slash-${command.trigger_id}`, origin, commandLine, {
-				mentioned: true,
-				group: origin.kind !== "dm",
-				authorId: command.user_id,
-				...(command.user_name ? { authorHandle: command.user_name } : {}),
-			});
+			const sent = await gateway.requestRecovered(
+				`slash-${command.trigger_id}`,
+				origin,
+				commandLine,
+				await withAuthorTrust(
+					{
+						mentioned: true,
+						group: origin.kind !== "dm",
+						authorId: command.user_id,
+						...(command.user_name ? { authorHandle: command.user_name } : {}),
+					},
+					command.user_id,
+				),
+			);
 			// Honest ack: the gateway owns command authorization, not the adapter, and
 			// "we could not ask" is a different answer from "it said no".
 			await api.respond(command.response_url, {
@@ -1266,7 +1426,10 @@ export async function startSlackAdapter(
 			if (text === "") return "skip";
 			const messageId = slackMessageId(message.channel, message.ts);
 			const origin = rememberOrigin(messageId, admitted.origin);
-			const engagement = engagementForMessage(message, admitted.origin, identity, directory, config.channels);
+			const engagement = await withAuthorTrust(
+				withRootExcerpt(engagementForMessage(message, admitted.origin, identity, directory, config.channels)),
+				message.user,
+			);
 			const recordFailure = async (
 				classification: ReturnType<typeof classifyRecoveryFailure>,
 				reason: string,
@@ -1291,9 +1454,24 @@ export async function startSlackAdapter(
 				);
 				return "discard";
 			};
-			let prepared: Awaited<ReturnType<typeof prepareSlackImages>>;
+			let prepared: Awaited<ReturnType<typeof prepareSlackImages>> | undefined;
+			let sent: RecoveredSend;
+			// A stale backfill (old, and the bot already posted after it in that
+			// conversation) is recorded so the persona's context is complete, but it
+			// never opens a turn: answering it now would re-answer something the room
+			// watched get answered hours ago (live, 2026-09-17).
 			try {
-				prepared = await prepareImages(message.files);
+				sent = await gateway.requestPrepared(messageId, async () => {
+					prepared = await prepareImages(message.files);
+					return gateway.requestRecovered(
+						messageId,
+						origin,
+						text,
+						stale ? { ...engagement, contextOnly: true } : engagement,
+						timestamp(message.ts),
+						prepared.images,
+					);
+				});
 			} catch (error) {
 				log.error("Slack recovery image input preparation failed; chat.send was not dispatched.");
 				if (
@@ -1303,18 +1481,6 @@ export async function startSlackAdapter(
 					return "unavailable";
 				return recordFailure("terminal-message", "Slack image input preparation failed.");
 			}
-			// A stale backfill (old, and the bot already posted after it in that
-			// conversation) is recorded so the persona's context is complete, but it
-			// never opens a turn: answering it now would re-answer something the room
-			// watched get answered hours ago (live, 2026-09-17).
-			const sent = await gateway.requestRecovered(
-				messageId,
-				origin,
-				text,
-				stale ? { ...engagement, contextOnly: true } : engagement,
-				timestamp(message.ts),
-				prepared.images,
-			);
 			if (sent.verdict !== "unavailable") {
 				const postedAt = Number(message.ts) * 1000;
 				const isWithinGrace = nowMs - postedAt < LIVE_DELIVERY_GRACE_MS;
@@ -1330,6 +1496,7 @@ export async function startSlackAdapter(
 				// after the grace period expires. Only clear once the grace period has passed.
 				if (!isWithinGrace) await mutate((state) => clearAttempt(state, messageId));
 				if (sent.verdict === "acked" && sent.result?.engaged) {
+					warmRoot(engagement);
 					await rememberThread(origin, message);
 				}
 				return sent.verdict;
