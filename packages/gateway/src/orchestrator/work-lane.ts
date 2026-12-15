@@ -2969,12 +2969,17 @@ export class WorkLaneManager {
 			if (target && PERSONA_PARENT_PLATFORMS.includes(target.platform)) {
 				const parent = runtime?.parent;
 				const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
+				const origin = matchingParent?.origin ?? target;
+				// Keys omit visibility. Never allow synthetic thread fallback without explicit public visibility.
+				const deliveryOrigin =
+					origin.platform === "discord" && origin.kind === "thread" && !origin.threadVisibility
+						? { ...origin, threadVisibility: "private" }
+						: origin;
 				workAssert(
 					this.#db.inbox.enqueue(tx, {
 						messageId: id,
 						originKey: owner.originKey,
-						// Origin keys omit Discord thread visibility, which fences parent fallback.
-						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(matchingParent?.origin ?? target)),
+						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
 						body: text,
 						receivedAt: job.updatedAt,
 						source: "lane_report",

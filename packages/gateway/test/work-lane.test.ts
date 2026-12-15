@@ -112,19 +112,18 @@ test("#934 quiet response-only CI exhaustion excludes hostile check labels from 
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 });
 
-for (const route of ["matching Slack", "mismatched Slack", "private Discord"]) {
+for (const route of ["matching Slack", "mismatched Slack", "private Discord", "public Discord", "key-only Discord"]) {
 	test(`#934 direct hold respects ${route} captured routing`, async () => {
-		const matchingParent = route !== "mismatched Slack";
-		const owner: OriginRef =
-			route === "private Discord"
-				? {
-						platform: "discord",
-						kind: "thread",
-						conversationId: "123:456",
-						parentId: "123",
-						threadVisibility: "private",
-					}
-				: { platform: "slack", kind: "channel", conversationId: "COWNER" };
+		const matchingParent = route !== "mismatched Slack" && route !== "key-only Discord";
+		const owner: OriginRef = route.endsWith("Discord")
+			? {
+					platform: "discord",
+					kind: "thread",
+					conversationId: `handoff:${"a".repeat(32)}`,
+					parentId: "123",
+					threadVisibility: route === "public Discord" ? "public" : "private",
+				}
+			: { platform: "slack", kind: "channel", conversationId: "COWNER" };
 		const captured: OriginRef = matchingParent ? owner : { ...owner, conversationId: "COTHER" };
 		// Even a plausible owner-channel trigger cannot authorize a mismatched captured parent.
 		const triggerMessageId = "COWNER:1730000000.000001";
