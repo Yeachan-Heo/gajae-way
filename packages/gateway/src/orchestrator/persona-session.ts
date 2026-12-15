@@ -5546,12 +5546,18 @@ class OriginActor {
 				}
 				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
 				if (!this.#stillTracked(bound)) return;
-				await bound.lifecycle.onFailure?.({
-					...bound,
-					error: terminalError(report, openTool, failedTurnEvidence),
-					status: report,
-					...(recoveredText ? { recoveredText } : {}),
-				});
+				if (bound.lifecycle.onFailure) {
+					// A recovered answer is delivered through the terminal slot like
+					// onTerminal's plan; seal it before completing the trigger (#951).
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onFailure({
+						...bound,
+						error: terminalError(report, openTool, failedTurnEvidence),
+						status: report,
+						...(recoveredText ? { recoveredText } : {}),
+					});
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			}
 		} catch (error) {
 			this.#manager.log(
