@@ -105,6 +105,7 @@ export class MonitorRuntime {
 					(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
 				);
 				console.error(`monitor_invalid id=${monitor.monitorId} kind=${monitor.trigger.kind} reason=${reason}`);
+				if (monitor.trigger.kind === "script") this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 			}
 		}
 	}
