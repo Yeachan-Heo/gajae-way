@@ -73,13 +73,9 @@ async function connect(socketPath: string): Promise<Client> {
 	return { send: (value) => socket.write(`${JSON.stringify(value)}\n`), frames };
 }
 
-async function settle(): Promise<void> {
-	for (let attempt = 0; attempt < 60; attempt++) await Bun.sleep(5);
-}
-
 /** Home with a workspace file and a secret; `reply` gets the home so it can name real paths. */
 async function gateway(
-	reply: (home: string) => string,
+	reply: (home: string) => string | Promise<string>,
 	setupWorkspace?: (home: string) => Promise<void>,
 ): Promise<{ client: Client; database: Store }> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-files-"));
@@ -106,10 +102,9 @@ async function gateway(
 		},
 	};
 	const database = await Store.open(config.dbPath);
-	const answer = reply(directory);
 	const sessionPort = sessionPortFromResponder({
 		bind: async (originKey, epoch) => `session-${originKey}-${epoch}`,
-		respond: async () => answer,
+		respond: async () => reply(directory),
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
@@ -119,7 +114,7 @@ async function gateway(
 	return { client, database };
 }
 
-function sendMessage(client: Client, origin: unknown, messageId: string): void {
+async function sendMessage(client: Client, origin: unknown, messageId: string): Promise<void> {
 	client.send({
 		v: "0.1",
 		type: "request",
@@ -132,6 +127,12 @@ function sendMessage(client: Client, origin: unknown, messageId: string): void {
 			engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "형님" },
 		},
 	});
+	// Each client runs one turn. Final progress follows all text, file and refusal frames.
+	const deadline = performance.now() + 4000;
+	while (!client.frames.some((f) => f.event === "chat.progress" && isRecord(f.payload) && f.payload.final === true)) {
+		if (performance.now() >= deadline) throw new Error(`Missing final chat.progress for ${messageId}`);
+		await Bun.sleep(5);
+	}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -156,11 +157,12 @@ function fileMessages(frames: readonly ChatMessageFrame[]): FileMessageFrame[] {
 }
 
 test("a MEDIA: line becomes a file delivery in the reply's thread and leaves the text clean", async () => {
-	const { client, database } = await gateway(
-		(home) => `보고서 올립니다.\nMEDIA:${join(home, "workspace", "report.csv")}`,
-	);
-	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
-	await settle();
+	const { client, database } = await gateway(async (home) => {
+		// Exercise a reply slower than the old 300 ms settle window.
+		await Bun.sleep(600);
+		return `보고서 올립니다.\nMEDIA:${join(home, "workspace", "report.csv")}`;
+	});
+	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
 	const delivered = messages(client.frames);
 	const text = delivered.filter((frame) => !frame.payload.file);
 	const files = fileMessages(delivered);
@@ -183,8 +185,7 @@ test("a MEDIA: line becomes a file delivery in the reply's thread and leaves the
 
 test("a file-only reply uploads the file and speaks no empty message", async () => {
 	const { client } = await gateway((home) => `MEDIA:${join(home, "workspace", "report.csv")}`);
-	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
-	await settle();
+	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
 	const delivered = messages(client.frames);
 	expect(delivered).toHaveLength(1);
 	expect(fileMessages(delivered)[0]?.payload.file.name).toBe("report.csv");
@@ -199,8 +200,7 @@ test("a MEDIA file in a symlinked persona workspace uploads from the canonical w
 			await symlink(externalWorkspace, join(home, "workspace"));
 		},
 	);
-	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
-	await settle();
+	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
 	const delivered = messages(client.frames);
 	expect(delivered.filter((frame) => !frame.payload.file).map((frame) => frame.payload.text)).toEqual(["보고서입니다"]);
 	expect(fileMessages(delivered).map((frame) => frame.payload.file.name)).toEqual(["report.csv"]);
@@ -209,8 +209,7 @@ test("a MEDIA file in a symlinked persona workspace uploads from the canonical w
 
 test("a file under the gateway home outside the workspace is refused with a visible note, never uploaded", async () => {
 	const { client } = await gateway((home) => `토큰입니다\nMEDIA:${join(home, "secrets", "slack-bot-token")}`);
-	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
-	await settle();
+	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
 	const delivered = messages(client.frames);
 	expect(delivered.some((frame) => frame.payload.file)).toBe(false);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual([
@@ -221,8 +220,7 @@ test("a file under the gateway home outside the workspace is refused with a visi
 
 test("a readable file outside the workspace is refused with a visible note, never uploaded", async () => {
 	const { client } = await gateway(() => "호스트 파일입니다\nMEDIA:/etc/hosts");
-	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
-	await settle();
+	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
 	const delivered = messages(client.frames);
 	expect(delivered.some((frame) => frame.payload.file)).toBe(false);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual([
@@ -233,8 +231,7 @@ test("a readable file outside the workspace is refused with a visible note, neve
 
 test("a Telegram topic reply turns a MEDIA: line into its own file delivery in the same topic", async () => {
 	const { client } = await gateway((home) => `보고서입니다\nMEDIA:${join(home, "workspace", "report.csv")}`);
-	sendMessage(client, TELEGRAM_TOPIC_ORIGIN, "tg-1");
-	await settle();
+	await sendMessage(client, TELEGRAM_TOPIC_ORIGIN, "tg-1");
 	const delivered = messages(client.frames);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual(["보고서입니다", "📎 report.csv"]);
 	const [file] = fileMessages(delivered);
@@ -256,8 +253,7 @@ test("a Telegram topic reply turns a MEDIA: line into its own file delivery in t
 
 test("on a platform without ledger uploads the MEDIA: line is passed through for the adapter", async () => {
 	const { client } = await gateway((home) => `여기요\nMEDIA:${join(home, "workspace", "report.csv")}`);
-	sendMessage(client, DISCORD_ORIGIN, "m1");
-	await settle();
+	await sendMessage(client, DISCORD_ORIGIN, "m1");
 	const delivered = messages(client.frames);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual([
 		`여기요\nMEDIA:${join(directory, "workspace", "report.csv")}`,
