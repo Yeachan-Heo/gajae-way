@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
@@ -1714,7 +1714,7 @@ test("a watch wake steered into a running turn never arms a human reply", async 
 	}
 });
 
-for (const terminal of ["different answer", "repeated directive"] as const) {
+for (const terminal of ["different answer", "repeated directive", "[SILENT]", "failure after stop"] as const) {
 	test(`held MEDIA survives ${terminal} without early or duplicate uploads`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-"));
 		const config: GatewayConfig = {
@@ -1757,23 +1757,30 @@ for (const terminal of ["different answer", "repeated directive"] as const) {
 			const send = sessionPort.sends[0]!;
 			const directive = `MEDIA:${attachment}`;
 			const messages = () => client.frames.filter((frame) => frame.event === "chat.message");
-			sessionPort.emitAssistant(send.sessionId, `${directive}\n${directive}`, "media-intermediate", send.opRef);
+			const held = `${directive}\n${directive}`;
+			if (terminal === "failure after stop") sessionPort.appendAssistant(send.sessionId, held, Date.now(), "stop");
+			sessionPort.emitAssistant(send.sessionId, held, "media-intermediate", send.opRef);
 			await Bun.sleep(100);
 			expect(messages()).toEqual([]);
 			const final = terminal === "repeated directive" ? `Finished.\n${directive}` : terminal;
-			sessionPort.complete(send.opRef, final);
+			if (terminal === "failure after stop") sessionPort.fail(send.opRef, "runtime failed after writing the answer");
+			else sessionPort.complete(send.opRef, final);
 			await waitForCompletedSend(database, sessionPort, 0);
 			for (let attempt = 0; attempt < 200 && !messages().some((frame) => frame.payload.file); attempt++)
 				await Bun.sleep(5);
 			const uploads = messages().filter((frame) => frame.payload.file);
 			expect(uploads).toHaveLength(1);
-			expect(uploads[0].payload.file).toMatchObject({ path: attachment, name: "report.txt" });
+			expect(uploads[0].payload.file).toMatchObject({ path: await realpath(attachment), name: "report.txt" });
 			expect(uploads[0].payload.deliveryId).toStartWith("gw-f-");
 			expect(
 				messages()
 					.filter((frame) => !frame.payload.file)
 					.map((frame) => frame.payload.text),
-			).toEqual([terminal === "repeated directive" ? "Finished." : terminal]);
+			).toEqual(
+				terminal === "[SILENT]" || terminal === "failure after stop"
+					? []
+					: [terminal === "repeated directive" ? "Finished." : terminal],
+			);
 		} finally {
 			client.close();
 		}

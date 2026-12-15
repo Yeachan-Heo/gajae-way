@@ -4200,7 +4200,7 @@ async function createInboundTurnLifecycle(
 			heldFiles.clear();
 		}
 		await handOffAll(handoffsAfterDelivery);
-		if (source === "held" && local.length > 0) return "held" as const;
+		if (source === "held" && (local.length > 0 || fileReply?.paths.length)) return "held" as const;
 	};
 	/**
 	 * Sends one [POST:] part to its target conversation through the ordinary
@@ -4443,7 +4443,7 @@ async function createInboundTurnLifecycle(
 				);
 			});
 			applyShutup(text);
-			if (deliveredParts.length === 0 && heldPosts.size === 0 && isSilentOutput(text)) return;
+			if (deliveredParts.length === 0 && heldPosts.size === 0 && heldFiles.size === 0 && isSilentOutput(text)) return;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) return;
