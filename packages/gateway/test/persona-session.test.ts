@@ -1233,7 +1233,9 @@ test("a recovered failure answer seals its terminal plan and resolves a held rec
 		now: () => now,
 		onTurnStart: ({ trigger }) => ({
 			text: trigger.body,
-			onFrame: ({ frame }) => frames.push(frame.rawKind),
+			onFrame: ({ frame }) => {
+				frames.push(frame.rawKind);
+			},
 			onFailure: ({ turn }) => {
 				failures.push(turn.opRef);
 				database!.transaction((tx) => {
