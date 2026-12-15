@@ -2314,6 +2314,57 @@ test("durable hold pages bound serialized data and only probe the requested page
 	}
 });
 
+test("a lost ACK escalated in flight still requires exit after restart and aging (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("lost-ack-escalation", {
+		heldForMs: 11 * MINUTE,
+		live: true,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	// Dispatch m-next normally, but lose the receipt after admission.
+	f.db.transaction((tx) => f.db.inbox.turnComplete(tx, f.heldOpRef, "no_delivery"));
+	const opRef = personaTurnOpRef("hold-test", f.originKey, 0, "m-next");
+	f.port.send = async (input) => {
+		input.beforeWrite?.();
+		f.port.seedAcceptedSend(input);
+		throw new Error("ACK lost after admission");
+	};
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		if (input.relay) throw new RelayClosedError(input.sessionId, "relay unavailable", false);
+		const report = await status(input);
+		// Only the CLI probe that triggers escalation sees the running operation.
+		if (report.status.status === "in_flight") staleHold(f);
+		return report;
+	};
+	f.port.unknownOps.add(opRef);
+	try {
+		await f.manager.notifyInbound(f.originKey);
+		await f.manager.reconcile(f.originKey);
+		await clock.advance(11 * MINUTE);
+		expect(f.db.inbox.turnRow(opRef)?.turn_state).toBe("bound");
+		expect(f.db.core.metaGet(`relay_unavailable:${opRef}`)).toBeDefined();
+		expect(f.db.core.metaGet(`escalated-hold:${opRef}`)).toBeUndefined();
+		f.port.unknownOps.delete(opRef);
+		await f.manager.reconcile(f.originKey);
+		expect(f.db.inbox.turnRow(opRef)?.turn_state).toBe("bound");
+		expect(f.db.core.metaGet(`escalated-hold:${opRef}`)).toBe("1");
+	} finally {
+		await f.manager.stop();
+	}
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await clock.advance(121 * MINUTE);
+		await expect(restarted.drainForRestart("lost-ack", 35)).resolves.toBe("timed_out");
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(restarted.drainForRestart("lost-ack", 35)).resolves.toBe("drained");
+	} finally {
+		await restarted.stop();
+	}
+});
+
 test("legacy accepted hold requires exit proof after readoption and aging", async () => {
 	const clock = new VirtualClock();
 	const f = await heldOrigin("legacy-accepted", {

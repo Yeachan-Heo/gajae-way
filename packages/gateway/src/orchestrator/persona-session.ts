@@ -2600,6 +2600,9 @@ class OriginActor {
 		const { nextEpoch, closedInputs } = database.transaction((tx) => {
 			const epoch = retiredEpoch ? this.#epoch() : database.bindings.rotateEpoch(tx, this.originKey);
 			database.core.metaSet(escalatedHoldKey(turn.opRef), "1");
+			// A lost ACK can leave a confirmed producer bound. Persist its evidence
+			// before adoption: the endpoint may never answer another probe.
+			if (bound?.activeUntilTerminal !== undefined) database.core.metaSet(holdRequiresExitKey(turn.opRef), "1");
 			database.core.metaSet(retiredHoldFirstSeenKey(turn.opRef), String(this.#manager.now()));
 			database.core.metaSet(escalationNoticeKey(this.originKey, turn.opRef), "1");
 			const claimed = database.inbox.sentContextIds(turn.opRef);
