@@ -24,8 +24,11 @@ test("snapshot is only a discovery hint for present unambiguous inactive rows", 
 	for (const patch of [
 		{ live: true },
 		{ ambiguous: true },
+		{ ambiguous: "true" },
+		{ indexSeq: -1 },
 		{ deleted: true },
 		{ terminalUncertain: true },
+		{ terminalUncertain: 1 },
 		{ activity: { state: "active", at: 1 } },
 		{ hostIncarnation: undefined },
 	]) {
@@ -36,6 +39,7 @@ test("snapshot is only a discovery hint for present unambiguous inactive rows", 
 test("incomplete pagination, warnings, duplicate IDs and malformed envelopes are unknown", () => {
 	for (const extra of [
 		{ complete: false },
+		{ complete: "false" },
 		{ continuationCursor: "next" },
 		{ warnings: ["probe_unavailable"] },
 		{ page: { complete: false } },

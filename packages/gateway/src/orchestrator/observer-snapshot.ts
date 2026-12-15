@@ -36,7 +36,7 @@ export function parseObserverSnapshot(stdout: string): ReadonlySet<string> | und
 			return undefined;
 		for (const source of [envelope, result]) {
 			if (
-				source.complete === false ||
+				(source.complete !== undefined && source.complete !== true) ||
 				source.continuationCursor != null ||
 				source.cursor != null ||
 				source.page != null ||
@@ -53,14 +53,15 @@ export function parseObserverSnapshot(stdout: string): ReadonlySet<string> | und
 			if (
 				row.live === false &&
 				row.deleted === false &&
-				row.ambiguous !== true &&
-				row.terminalUncertain !== true &&
+				(row.ambiguous === undefined || row.ambiguous === false) &&
+				(row.terminalUncertain === undefined || row.terminalUncertain === false) &&
 				record(row.activity)?.state === "idle" &&
 				typeof row.hostIncarnation === "string" &&
 				row.hostIncarnation.length > 0 &&
 				Number.isSafeInteger(row.endpointGeneration) &&
 				(row.endpointGeneration as number) >= 0 &&
 				Number.isSafeInteger(row.indexSeq) &&
+				(row.indexSeq as number) >= 0 &&
 				(row.indexSeq as number) <= (result.indexSeq as number)
 			)
 				inactive.add(row.sessionId);
