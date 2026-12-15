@@ -382,6 +382,8 @@ const OPS_CYCLE_PAGING_UNSUPPORTED =
 	"ops.cycle paging is unsupported by the running gateway; restart the gateway after updating it";
 const OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED =
 	"ops.cycle monitor failure diagnostics are unsupported by the running gateway; restart the gateway after updating it";
+const OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED =
+	"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it";
 
 function hasCyclePagingMetadata(cycle: OpsCycleResult): boolean {
 	return (
@@ -396,9 +398,14 @@ function requireCycleMonitorFailureDiagnostics(cycle: OpsCycleResult): void {
 	if (!Array.isArray(cycle.monitorFailures)) throw new Error(OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED);
 }
 
+function requireCycleInboxReconciliationDiagnostics(cycle: OpsCycleResult): void {
+	if (!Array.isArray(cycle.inboxReconciliations)) throw new Error(OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED);
+}
+
 export function renderCycle(cycle: OpsCycleResult): string[] {
 	if (!hasCyclePagingMetadata(cycle)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 	requireCycleMonitorFailureDiagnostics(cycle);
+	requireCycleInboxReconciliationDiagnostics(cycle);
 	const lines: string[] = [];
 	lines.push(`phase: ${cycle.phase}`);
 	if (cycle.gates.length > 0) lines.push(`gates: ${cycle.gates.join(", ")}`);
@@ -464,6 +471,10 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 		}
 		lines.push(silentLine);
 	}
+	for (const item of cycle.inboxReconciliations)
+		lines.push(
+			`inbox reconciliation: ${item.originKey} message=${item.messageId} epoch=${item.sourceEpoch} op=${item.opRef} outcome=${item.outcome} reason=${item.reason} checked=${item.checkedAt} owner=${item.owner ?? "unconfigured"} semanticCompletion=${item.semanticCompletion}${item.intervention ? ` next=${item.intervention}` : ""}`,
+		);
 	if (cycle.monitorAuthoringLost.length > 0)
 		lines.push(
 			`monitor authoring lost: ${cycle.monitorAuthoringLost.map((m) => `${m.eventType}=${m.consecutive} (last ${m.lastFiredAt})`).join(" ")}`,
@@ -560,6 +571,7 @@ async function readCycle(client: GajaewayClient, params: OpsCycleParams, waitMs:
 		const result = await client.opsCycle(params);
 		if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 		requireCycleMonitorFailureDiagnostics(result);
+		requireCycleInboxReconciliationDiagnostics(result);
 		return result;
 	}
 	let result = await snapshot();

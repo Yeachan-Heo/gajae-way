@@ -1347,6 +1347,32 @@ export interface OpsCycleResult {
 	}[];
 	/** Origins with user messages unanswered past the silence threshold; non-empty raises `origin_silent`. */
 	readonly silentOrigins: readonly SilentOriginView[];
+	/**
+	 * Metadata-only bounded snapshot, not a complete ledger or semantic completion proof.
+	 * At most 100 receipts / 64 KiB JSON; held first, then newest checkedAt, then stable key.
+	 * Oversized items are omitted whole. Projection compaction never deletes durable evidence
+	 * or replay-suppression keys; omitted receipts remain retained, including unresolved holds.
+	 */
+	readonly inboxReconciliations: readonly {
+		readonly messageId: string;
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sourceEpoch: number;
+		readonly checkedAt: string;
+		readonly outcome: "delivered" | "requeued" | "held";
+		readonly semanticCompletion: "unverified";
+		readonly reason: string;
+		readonly nextCheckAt: null;
+		readonly intervention: string | null;
+		readonly owner: string | null;
+		readonly evidence: {
+			readonly sessionId: string | null;
+			readonly turnState: string | null;
+			readonly sendAttempted: boolean;
+			readonly promptJournalPresent: boolean;
+			readonly terminalDeliveryIds: readonly string[];
+		};
+	}[];
 	/** Delivery ledger census across all states. */
 	readonly deliveries: {
 		readonly pending: number;

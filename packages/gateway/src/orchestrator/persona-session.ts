@@ -31,6 +31,8 @@ import {
 	editedOriginalId,
 	type InboundMessageRow,
 	type InboundTurn,
+	type InboxReconciliationReceipt,
+	inboxReconciliationKey,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -332,6 +334,12 @@ function openHoldTrigger(trigger: InboundMessageRow): boolean {
  * Returns how many links were added. Already pruned rows are not inferred.
  */
 export function linkOpenEscalatedHoldNotices(store: Store): number {
+	const links = escalationNoticeDeliveryKey("");
+	for (const key of store.core.metaKeysInRange(links, `${links}\uffff`)) {
+		const opRef = store.core.metaGet(key);
+		const trigger = opRef ? store.inbox.turnRow(opRef) : undefined;
+		if (!trigger || !openHoldTrigger(trigger)) store.core.metaDelete(key);
+	}
 	const prefix = escalatedHoldKey("");
 	let linked = 0;
 	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -596,8 +604,81 @@ function ownedTurnPrompt(store: Store, opRef: string) {
 	}
 }
 
+function terminalPlanKey(opRef: string): string {
+	return `terminal-plan-complete:${opRef}`;
+}
+
+/** Seal the exact claim map only after the entire terminal callback returned. */
+export function sealTerminalPlan(store: Store, opRef: string): void {
+	const trigger = store.inbox.turnRow(opRef);
+	if (trigger?.state === "pending" && trigger.terminal_delivery_id)
+		store.core.metaSet(terminalPlanKey(opRef), trigger.terminal_delivery_id);
+}
+
+export function terminalPlanMatches(store: Store, opRef: string, claims: string): boolean {
+	return store.core.metaGet(terminalPlanKey(opRef)) === claims;
+}
+
+function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	if (
+		row.turn_role !== "trigger" ||
+		!row.turn_op_ref ||
+		!row.terminal_delivery_id ||
+		!ids.length ||
+		!terminalPlanMatches(store, row.turn_op_ref, row.terminal_delivery_id)
+	)
+		return false;
+	try {
+		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (
+			!claims ||
+			typeof claims !== "object" ||
+			Array.isArray(claims) ||
+			Object.keys(claims).length !== ids.length ||
+			new Set(ids).size !== ids.length ||
+			!ids.every((_, index) => Object.hasOwn(claims, index))
+		)
+			return false;
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+/** Only a sealed, contiguous plan with every part confirmed proves delivery. */
+export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	return (
+		sealedTerminalPlan(store, row, ids) &&
+		ids.every((id) => {
+			const delivery = store.outbox.get(id);
+			return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
+		})
+	);
+}
+
+/** A sweep may have held legacy claims before recovery finished the terminal callback. */
+function resolveHeldReconciliation(store: Store, tx: WriteTx, row: InboundMessageRow, opRef: string): void {
+	if (row.turn_epoch === null || !row.terminal_delivery_id) return;
+	for (const key of [
+		inboxReconciliationKey(row.message_id, row.turn_epoch),
+		inboxReconciliationKey(row.message_id, row.turn_epoch, opRef),
+	]) {
+		const raw = store.core.metaGet(key);
+		if (!raw) continue;
+		const receipt = JSON.parse(raw) as InboxReconciliationReceipt;
+		if (receipt.opRef !== opRef || receipt.outcome !== "held") continue;
+		const ids = terminalDeliveryIds(row.terminal_delivery_id);
+		if (!sealedTerminalPlan(store, row, ids) || receipt.originKey !== row.origin_key) return;
+		store.trackHeldDeliveries(tx, key, {
+			...receipt,
+			evidence: { ...receipt.evidence, turnState: "done", terminalDeliveryIds: ids },
+		});
+		return;
+	}
+}
+
 /** Release refusal evidence only after this captured owner completes durably. */
-function completeInboundTurn(
+export function completeInboundTurn(
 	store: Store,
 	tx: WriteTx,
 	opRef: string,
@@ -607,6 +688,8 @@ function completeInboundTurn(
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
 	const trigger = store.inbox.turnRow(opRef);
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
+	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
+	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
@@ -1162,6 +1245,11 @@ export class PersonaSessionManager {
 	/** Current durable/in-memory admission hold for lane-report decisions. */
 	admissionHold(originKey: string): string | undefined {
 		return this.#actor(originKey).admissionHold();
+	}
+
+	/** Synchronous sweep fence: live actor work must finish before durable recovery can requeue its turn. */
+	ownsTurn(originKey: string, opRef: string): boolean {
+		return this.#actors.get(originKey)?.ownsTurn(opRef) ?? false;
 	}
 
 	/** Running-server heartbeat for tail-stall detection and bounded status reconciliation. */
@@ -1936,6 +2024,21 @@ class OriginActor {
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
 		this.originKey = originKey;
+	}
+
+	ownsTurn(opRef: string): boolean {
+		if (this.#current?.turn.opRef === opRef) return true;
+		for (const bound of this.#retired.values()) if (bound.turn.opRef === opRef) return true;
+		// Dispatch binds durably before startTurn, attach and context preparation await.
+		// Startup recovery can also settle accepted legacy turns before #current
+		// exists. Fence queued and active work, but not idle crash leftovers.
+		if (!this.mailboxBusy) return false;
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return (
+			row?.origin_key === this.originKey &&
+			row.state === "pending" &&
+			(row.turn_state === "bound" || row.turn_state === "accepted")
+		);
 	}
 
 	/** Active turns count; idle session IDs count only while the broker can manage them. */
@@ -5389,7 +5492,13 @@ class OriginActor {
 					// trigger with one notice instead of holding the turn forever.
 					text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
 				}
-				await bound.lifecycle.onTerminal?.({ ...bound, text, status: report });
+				if (bound.lifecycle.onTerminal) {
+					// A recovered callback may still be awaiting files or handoffs. Never
+					// let the sweep use an earlier attempt's seal during that interval.
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			} else if (!bound.retired || bound.answerWanted) {
 				if (bound.agentErrorRetryScheduled) return;
 				const openTool = bound.openTool && {
@@ -5437,12 +5546,18 @@ class OriginActor {
 				}
 				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
 				if (!this.#stillTracked(bound)) return;
-				await bound.lifecycle.onFailure?.({
-					...bound,
-					error: terminalError(report, openTool, failedTurnEvidence),
-					status: report,
-					...(recoveredText ? { recoveredText } : {}),
-				});
+				if (bound.lifecycle.onFailure) {
+					// A recovered answer is delivered through the terminal slot like
+					// onTerminal's plan; seal it before completing the trigger (#951).
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onFailure({
+						...bound,
+						error: terminalError(report, openTool, failedTurnEvidence),
+						status: report,
+						...(recoveredText ? { recoveredText } : {}),
+					});
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			}
 		} catch (error) {
 			this.#manager.log(
@@ -5496,7 +5611,11 @@ class OriginActor {
 		// failure diagnostic may have been delivered under another turn identity;
 		// only this row's claim satisfies the trigger's answer slot.
 		await this.#notifySettled(bound);
-		if (completed === 0) return;
+		if (completed === 0) {
+			// Another store may have reconciled a sealed plan during recovery.
+			if (this.#manager.database.inbox.turnRow(bound.turn.opRef)?.state === "done") await this.#forgetClosed(bound);
+			return;
+		}
 		// A steer issued into this turn whose answer tore: try the clientRef one
 		// more time now that the turn is over (the runtime still holds the
 		// recorded outcome). What stays unresolved is held on this op-ref for

@@ -92,7 +92,7 @@ import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
-import { RuntimeCycleProjector } from "../ops/cycle";
+import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
@@ -1269,7 +1269,9 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 	});
-	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
+		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
+	});
 	// Each chain runs at most once at a time: a sweep still in flight when the
 	// next tick fires is not started a second time (the slow sweep is the load).
 	const personaReconcile = skipWhileInFlight(
@@ -2193,12 +2195,7 @@ async function handleRequest(
 					"invalid_params",
 					`ops.cycle has ${result.sessionsTotal} sessions; request limit/offset paging to retrieve a complete session list`,
 				);
-			connection.write({
-				v: PROFILE_VERSION,
-				type: "response",
-				id: request.id,
-				result,
-			});
+			connection.write(cycleResponse(request.id, result));
 			return;
 		}
 		case "ops.integrity":
