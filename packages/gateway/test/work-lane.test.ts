@@ -2174,6 +2174,10 @@ test("a failed fresh bind after dead retirement preserves name-only retry and bo
 	const next = await f.manager.start({ name: "a", text: "retry" });
 	if (!next.started) throw new Error("unexpected hold");
 	expect(next.sessionId).not.toBe(first.sessionId);
+	await expect(f.manager.start({ name: "a", text: "duplicate", resume: false })).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open" },
+	});
+	expect(f.db.work.workAttemptOpen().map((attempt) => attempt.opRef)).toEqual([next.opRef]);
 	f.port.complete(next.opRef, "done");
 	await until(() => !!f.db.work.workAttemptGet(next.opRef)?.settledAt);
 	expect(f.job().attempts).toMatchObject([
