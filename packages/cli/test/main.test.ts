@@ -25,14 +25,20 @@ import {
 } from "../src/main";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
 
-async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
-	const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-slo-"));
+async function runOpsCli(
+	command: "slo" | "cycle",
+	results: readonly (OpsSloResult | OpsCycleResult)[],
+	args: readonly string[],
+) {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-ops-"));
 	const path = join(home, "gateway.sock");
+	let connections = 0;
 	const requests: Array<{ verb: string; params: unknown }> = [];
 	const listener = Bun.listen<{ buffer: string }>({
 		unix: path,
 		socket: {
 			open(socket) {
+				connections++;
 				socket.data = { buffer: "" };
 			},
 			data(socket, data) {
@@ -47,6 +53,7 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 					else if (frame.type === "request") {
 						if (frame.verb === undefined) throw new Error("gateway request omitted verb");
 						requests.push({ verb: frame.verb, params: frame.params });
+						const result = results[Math.min(requests.length - 1, results.length - 1)];
 						socket.write(`${JSON.stringify({ v: "0.1", type: "response", id: frame.id, result })}\n`);
 					}
 					newline = socket.data.buffer.indexOf("\n");
@@ -56,7 +63,7 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 	});
 	try {
 		const child = Bun.spawn(
-			[process.execPath, join(import.meta.dir, "../src/main.ts"), "--socket", path, "ops", "slo", ...args],
+			[process.execPath, join(import.meta.dir, "../src/main.ts"), "--socket", path, "ops", command, ...args],
 			{
 				cwd: join(import.meta.dir, "../../.."),
 				stdin: "ignore",
@@ -70,36 +77,26 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
-		return { requests, stdout, stderr, exitCode };
+		return { requests, stdout, stderr, exitCode, connections };
 	} finally {
 		listener.stop(true);
 		await rm(home, { recursive: true, force: true });
 	}
 }
 
-async function runOpsCycleCli(result: OpsCycleResult, args: readonly string[]) {
-	const requests: Array<{ verb: string; params: unknown }> = [];
-	const lines: string[] = [];
-	const errors: string[] = [];
-	const client: GajaewayClient = Object.create(GajaewayClient.prototype);
-	client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
-		requests.push({ verb, params });
-		return result as T;
+function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
+	return runOpsCli("slo", [result], args);
+}
+
+async function runOpsCycleCli(result: OpsCycleResult | readonly OpsCycleResult[], args: readonly string[]) {
+	const results: readonly OpsCycleResult[] = Array.isArray(result) ? result : [result as OpsCycleResult];
+	if (results.length === 0) throw new Error("ops cycle CLI harness requires at least one snapshot");
+	const output = await runOpsCli("cycle", results, args);
+	return {
+		...output,
+		lines: output.stdout ? output.stdout.replace(/\n$/, "").split("\n") : [],
+		errors: output.stderr ? output.stderr.replace(/\n$/, "").split("\n") : [],
 	};
-	client.close = async () => {};
-	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
-	const log = spyOn(console, "log").mockImplementation((line) => lines.push(String(line)));
-	const error = spyOn(console, "error").mockImplementation((line) => errors.push(String(line)));
-	const previousExit = process.exitCode;
-	try {
-		await main(["--socket", "/test/ops-cycle.sock", "ops", "cycle", ...args]);
-		return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
-	} finally {
-		connect.mockRestore();
-		log.mockRestore();
-		error.mockRestore();
-		process.exitCode = previousExit ?? 0;
-	}
 }
 
 function sampleSloResult(status: "ok" | "failed" | "insufficient" | "pending"): OpsSloResult {
@@ -224,6 +221,52 @@ describe("ops cycle paging CLI", () => {
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
 			expect(output.errors[0]).toContain("usage: gajaeway ops cycle");
+		}
+	});
+});
+describe("ops cycle wait CLI", () => {
+	test("waits through monitor settlement degradation and prints only the healthy final JSON", async () => {
+		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
+		const healthy = cycleResult({ generatedAt: "2026-08-26T00:00:00.500Z" });
+		const output = await runOpsCycleCli([degraded, healthy], ["--wait", "1", "--json"]);
+		expect(output.connections).toBe(1);
+		expect(output.requests).toEqual([
+			{ verb: "ops.cycle", params: {} },
+			{ verb: "ops.cycle", params: {} },
+		]);
+		expect(output.lines).toEqual([JSON.stringify(healthy)]);
+		expect(output.errors).toEqual([]);
+		expect(output.exitCode).toBe(0);
+	});
+
+	test("persistent identity and memory closure gates exit nonzero with only the final JSON", async () => {
+		const degraded = cycleResult({
+			phase: "degraded",
+			gates: ["stale_session_identity", "memory_closure_blocked"],
+			memoryClosing: true,
+		});
+		const final = cycleResult({ ...degraded, generatedAt: "2026-08-26T00:00:00.500Z" });
+		const output = await runOpsCycleCli([degraded, final], ["--wait", "1", "--json"]);
+		expect(output.connections).toBe(1);
+		expect(output.requests).toHaveLength(2);
+		for (const request of output.requests) expect(request).toEqual({ verb: "ops.cycle", params: {} });
+		expect(output.lines).toEqual([JSON.stringify(final)]);
+		expect(output.errors).toEqual([]);
+		expect(output.exitCode).toBe(1);
+	});
+
+	test("rejects zero, over-limit, and duplicate wait options before connecting", async () => {
+		for (const args of [
+			["--wait", "0", "--json"],
+			["--wait", "301", "--json"],
+			["--wait", "1", "--wait", "1", "--json"],
+		]) {
+			const output = await runOpsCycleCli(cycleResult(), args);
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain("usage: gajaeway ops cycle");
+			expect(output.exitCode).not.toBe(0);
 		}
 	});
 });
@@ -1697,6 +1740,48 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"superseded",
+				"--evidence",
+				"review",
+				"--key",
+				"decision-1",
+				"--dry-run",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "superseded",
+					evidence: "review",
+					key: "decision-1",
+					dryRun: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work dispose missing reason never connects", async () => {
+		const output = await run(
+			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
+			{},
+		);
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--reason");
+	});
+
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);
@@ -1748,19 +1833,20 @@ describe("work operator commands", () => {
 			});
 			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
 			expect(output.lines).toEqual([`retired: work/task/fix session=session-1 closed=${closed}`]);
+			expect(output.exitCode ?? 0).toBe(0);
 			expect(output.closed).toBe(true);
 		});
 	}
 
-	test("work retire prints refusal without inventing a session", async () => {
-		const output = await run(["retire", "fix"], {
-			retired: false,
-			sessionKey: "work/task/fix",
-			reason: "active attempt",
+	for (const reason of ["no bound lane for that name", "active attempt"]) {
+		test(`work retire exits 1 on refusal: ${reason}`, async () => {
+			const output = await run(["retire", "fix"], { retired: false, sessionKey: "work/task/fix", reason });
+			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+			expect(output.lines).toEqual([`not retired: ${reason}`]);
+			expect(output.closed).toBe(true);
+			expect(output.exitCode).toBe(1);
 		});
-		expect(output.lines).toEqual(["not retired: active attempt"]);
-		expect(output.closed).toBe(true);
-	});
+	}
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {
@@ -2069,19 +2155,88 @@ describe("memory async operations (#473)", () => {
 		const errors: string[] = [];
 		const originalErr = console.error;
 		console.error = (line: unknown) => errors.push(String(line));
+		let clockMs = 50_000;
+		const sleeps: number[] = [];
 		let polls = 0;
 		const client: Pick<GajaewayClient, "request"> = {
 			request: async <T>() => {
 				polls++;
-				return { status: "pending", elapsedMs: polls * 15 } as T;
+				return { status: "pending", elapsedMs: polls * 1_500 } as T;
 			},
 		};
 		try {
-			const result = await pollMemoryOp(client, "gw-ml-still-running", 20, 10);
-			expect(result.status).toBe("still_running");
-			expect(result.elapsedMs).toBe(polls * 15);
-			expect(polls).toBeGreaterThan(0);
-			expect(errors.join("\n")).toContain("gajaeway memory status gw-ml-still-running");
+			const result = await pollMemoryOp(client, "gw-ml-still-running", 3_000, 1_000, {
+				now: () => clockMs,
+				sleep: async (ms) => {
+					sleeps.push(ms);
+					clockMs += ms;
+				},
+			});
+			expect(result).toEqual({ status: "still_running", elapsedMs: 4_500 });
+			expect(polls).toBe(3);
+			expect(sleeps).toEqual([1_000, 1_000, 1_000]);
+			const stderr = errors.join("\n");
+			expect(stderr).toContain("5s operation elapsed; CLI wait ended after 3s");
+			expect(stderr).toContain("gajaeway memory status gw-ml-still-running");
+		} finally {
+			console.error = originalErr;
+		}
+	});
+
+	test("memory operation polling stops exactly at its wait deadline", async () => {
+		const errors: string[] = [];
+		const originalErr = console.error;
+		console.error = (line: unknown) => errors.push(String(line));
+		try {
+			// One tick before the deadline still polls, so a result that lands there is returned.
+			let beforeMs = 0;
+			let beforePolls = 0;
+			const completesLate: Pick<GajaewayClient, "request"> = {
+				request: async <T>() => {
+					beforePolls++;
+					return (
+						beforeMs === 19
+							? { status: "completed", elapsedMs: 19, result: { ok: true } }
+							: { status: "pending", elapsedMs: beforeMs }
+					) as T;
+				},
+			};
+			const completed = await pollMemoryOp(completesLate, "gw-ml-before-deadline", 20, 19, {
+				now: () => beforeMs,
+				sleep: async (ms) => {
+					beforeMs += ms;
+				},
+			});
+			expect(completed).toEqual({ status: "completed", elapsedMs: 19, result: { ok: true } });
+			expect(beforePolls).toBe(2);
+			expect(errors).toEqual([]);
+
+			// Reaching the deadline exactly does not poll again, even if the next poll would complete.
+			let atMs = 0;
+			let atPolls = 0;
+			const atSleeps: number[] = [];
+			const completesAtDeadline: Pick<GajaewayClient, "request"> = {
+				request: async <T>() => {
+					atPolls++;
+					return (
+						atMs >= 20
+							? { status: "completed", elapsedMs: atMs, result: { ok: true } }
+							: { status: "pending", elapsedMs: 15 }
+					) as T;
+				},
+			};
+			// The first wait lands exactly on the deadline; the operation reported only 15ms so far.
+			const stillRunning = await pollMemoryOp(completesAtDeadline, "gw-ml-at-deadline", 20, 10, {
+				now: () => atMs,
+				sleep: async (ms) => {
+					atSleeps.push(ms);
+					atMs = 20;
+				},
+			});
+			expect(stillRunning).toEqual({ status: "still_running", elapsedMs: 15 });
+			expect(atPolls).toBe(1);
+			expect(atSleeps).toEqual([10]);
+			expect(errors.join("\n")).toContain("gajaeway memory status gw-ml-at-deadline");
 		} finally {
 			console.error = originalErr;
 		}

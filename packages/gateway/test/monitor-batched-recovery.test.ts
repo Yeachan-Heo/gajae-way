@@ -6,7 +6,9 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { RuntimeCycleProjector } from "../src/ops/cycle";
 import { Store } from "../src/store";
+import { MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS } from "../src/store/groups/monitors";
 import type { SessionPortResponder } from "./session-port.fake";
 import { sessionPortFromScript } from "./session-port.fake";
 
@@ -30,29 +32,33 @@ async function harness(respond: SessionPortResponder) {
 		burstPolicy: "dedupe",
 		enabled: true,
 	});
-	const propagator = new MonitorPropagator({
+	return { propagator: createPropagator(database, respond), monitor, database };
+}
+
+function createPropagator(
+	database: Store,
+	respond: SessionPortResponder,
+	memory = new MemoryClosureQueue(database, home),
+) {
+	return new MonitorPropagator({
 		database,
-		registry,
+		registry: new MonitorRegistry(database),
 		sessionPort: sessionPortFromScript({ bind: async () => ({ sessionId: "s1" }), respond }),
-		memory: new MemoryClosureQueue(database, home),
+		memory,
 		delivery: new DeliveryService(database),
 		emit: () => {},
 	});
-	return { propagator, monitor, database };
 }
 
 const stage = (db: Store, id: string) => db.monitors.eventRows().find((row) => row.event_id === id)?.stage;
 
 test("an event stranded at batched by a dead process is recovered by reconcile", async () => {
-	const {
-		propagator,
-		monitor,
-		database: db,
-	} = await harness(async () => JSON.stringify([{ eventId: "PLACEHOLDER", note: "done" }]));
+	const eventId = crypto.randomUUID();
+	const respond = async () => JSON.stringify([{ eventId, note: "done" }]);
+	const { monitor, database: db } = await harness(respond);
 
 	// Simulate the crash: the row is left at `batched` with no authored output, exactly the
 	// state a gateway restart mid-dispatch leaves behind.
-	const eventId = crypto.randomUUID();
 	db.transaction((tx) => {
 		db.monitors.eventCreate(tx, {
 			eventId,
@@ -62,14 +68,25 @@ test("an event stranded at batched by a dead process is recovered by reconcile",
 			firedAt: new Date().toISOString(),
 		});
 		db.monitors.eventUpdate(tx, eventId, "batched", crypto.randomUUID());
+		const origin = { platform: "discord", kind: "dm", conversationId: "c1", peerId: "p1" };
+		db.bindings.rotateEpoch(tx, "discord/dm/c1/peer=p1", JSON.stringify(origin));
+		db.memory.createIntent(tx, { id: "mi1", kind: "daily_capture", payloadJson: "{}" });
+		db.memory.quarantine(tx, "mi1", "test quarantine");
 	});
 	expect(stage(db, eventId)).toBe("batched");
 	expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
 
-	await propagator.reconcile();
-
-	// Recovery re-dispatched it: it is no longer parked at batched.
-	expect(stage(db, eventId)).not.toBe("batched");
+	db.close();
+	database = await Store.open(join(home, "gateway.db"));
+	const projector = new RuntimeCycleProjector(database, { queueDepth: 0 });
+	const persistent = ["stale_session_identity", "memory_closure_blocked"] as const;
+	expect(projector.project().gates).toEqual([...persistent, "monitor_settlement_stuck"]);
+	const memory = new MemoryClosureQueue(database, home);
+	await Promise.all([memory.initialize(), createPropagator(database, respond, memory).reconcile()]);
+	await memory.drain();
+	// A transition to failed or dispatched would still leave the restart gated.
+	expect(stage(database, eventId)).toBe("authored_no_delivery");
+	expect(projector.project().gates).toEqual(persistent);
 });
 
 test("reconcile does not touch an event this process is still dispatching", async () => {
@@ -175,5 +192,74 @@ test("a mid-batch fence failure never leaves a coalesced authoring pointer half-
 		await propagatorRef.current?.drain().catch(() => {});
 		db.close();
 		await rm(fenceHome, { recursive: true, force: true });
+	}
+});
+
+test("historical recovery probes a shared batch once before an independent operation, including after restart", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-history-batch-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const db = database;
+	const registry = new MonitorRegistry(db);
+	const monitor = registry.add({
+		name: "history-batch",
+		trigger: { kind: "cron", schedule: "30 6 * * *" },
+		eventTypes: ["history.tick"],
+	});
+	const groups = [
+		{ opRef: "shared-operation", eventIds: ["a", "b", "d"] },
+		{ opRef: "independent-operation", eventIds: ["c"] },
+	];
+	db.transaction((tx) => {
+		for (const group of groups) {
+			const pointer = JSON.stringify({ sessionId: "s1", ...group });
+			for (const eventId of group.eventIds) {
+				db.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "history.tick",
+					payloadJson: "{}",
+					firedAt: new Date().toISOString(),
+				});
+				for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++)
+					db.monitors.eventIncrementAttempts(tx, eventId);
+				db.monitors.eventTerminalFail(tx, eventId, "authoring_turn_unresolved", "unresolved");
+				db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+			}
+		}
+	});
+	const port = sessionPortFromScript({ bind: async () => ({ sessionId: "s1" }), respond: async () => "[]" });
+	const status = port.status.bind(port);
+	const probed: string[] = [];
+	port.status = async (input) => {
+		probed.push(input.opRef);
+		return status(input);
+	};
+	const createPropagator = () =>
+		new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort: port,
+			memory: new MemoryClosureQueue(db, home),
+			delivery: new DeliveryService(db),
+			emit: () => {},
+		});
+	const first = createPropagator();
+	await first.reconcile();
+	expect(probed).toEqual(["shared-operation"]);
+	expect(db.core.metaGet("monitor_authoring_recovery_cursor")).toBe("a");
+	await first.drain();
+	const restarted = createPropagator();
+	try {
+		await restarted.reconcile();
+		expect(probed).toEqual(["shared-operation", "independent-operation"]);
+		await restarted.reconcile();
+		expect(probed).toHaveLength(2);
+		expect(db.core.metaGet("monitor_authoring_recovery_cursor")).toBe("");
+		await restarted.reconcile();
+		expect(probed).toEqual(["shared-operation", "independent-operation", "shared-operation"]);
+		for (const group of groups)
+			for (const eventId of group.eventIds) expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeDefined();
+	} finally {
+		await restarted.drain();
 	}
 });

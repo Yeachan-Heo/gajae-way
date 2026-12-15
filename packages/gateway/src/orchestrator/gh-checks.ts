@@ -134,6 +134,9 @@ function isLaterCheck(candidate: RollupEntry, previous: RollupEntry): boolean {
 /** Production client: bounded async PR/check lookups; failed GitHub Actions logs are a best-effort red-check tail. */
 export function ghCheckStatusClient(timeoutMs = 5_000, executable = "gh"): CheckStatusClient {
 	return {
+		get requiresGitRemote() {
+			return !process.env.GH_REPO;
+		},
 		async getCheckStatus(headSha, cwd, preferredPrNumber, branchName) {
 			try {
 				if (!/^[0-9a-f]{40}$/.test(headSha)) return undefined;
