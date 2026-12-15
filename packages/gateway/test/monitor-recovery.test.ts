@@ -2485,16 +2485,19 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
 		sessionPort.seedOperation(opRef, "s1", "in_flight");
 		let clock = slot.getTime() + 3_600_000;
-		const propagator = new MonitorPropagator({
-			database: db,
-			registry,
-			sessionPort,
-			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
-			delivery: new DeliveryService(db),
-			emit: () => {},
-			now: () => clock,
-		});
-		propagators.push(propagator);
+		function start(store: Store, port: typeof sessionPort) {
+			const propagator = new MonitorPropagator({
+				database: store,
+				registry: new MonitorRegistry(store),
+				sessionPort: port,
+				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+				delivery: new DeliveryService(store),
+				emit: () => {},
+				now: () => clock,
+			});
+			propagators.push(propagator);
+			return propagator;
+		}
 		return {
 			db,
 			monitorId,
@@ -2503,7 +2506,8 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			slot,
 			pointer,
 			sessionPort,
-			propagator,
+			propagator: start(db, sessionPort),
+			start,
 			advance: (ms: number) => {
 				clock += ms;
 			},
@@ -2532,9 +2536,10 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 	});
 
 	test.each([false, true])("operator reset preserves overdue retries and backoff (upgrade: %s)", async (upgrade) => {
-		const { db, eventId, opRef, pointer, sessionPort, propagator, advance, now } = await hourlyPendingTurn();
-		const status = sessionPort.status.bind(sessionPort);
-		sessionPort.status = async () => ({ operationRef: opRef, status: { status: "unknown" }, summaryCompleted: false });
+		const fixture = await hourlyPendingTurn();
+		const { eventId, opRef, pointer, advance, now } = fixture;
+		let { db, propagator, sessionPort } = fixture;
+		sessionPort.forgetOperation(opRef);
 		await propagator.reconcile();
 		expect(stage(db, eventId)).toBe("failed_no_retry");
 		const firedAt = db.monitors.eventGet(eventId)?.fired_at;
@@ -2543,10 +2548,18 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			previousStage: "failed_no_retry",
 		});
 		if (upgrade) {
+			// Base persisted the reset and saved turn but neither upgrade marker.
+			await propagator.drain();
 			db.core.metaDelete(`monitor_operator_retry:${eventId}`);
 			db.core.metaDelete("monitor_retry_budget_upgrade_v1");
-			const upgraded = await Store.open(join(home, "gateway.db"));
-			upgraded.close();
+			db.close();
+			database = await Store.open(join(home, "gateway.db"));
+			db = database;
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			sessionPort = fakeSessionPort(async () => "[]");
+			attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+			propagator = fixture.start(db, sessionPort);
+			advance(3_600_000);
 		}
 		for (let attempt = 1; attempt <= 3; attempt++) {
 			await propagator.reconcile();
@@ -2568,7 +2581,6 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(attempt);
 			advance((MONITOR_EVENT_RETRY_BACKOFF_MS[attempt] ?? 0) + 60_000);
 		}
-		sessionPort.status = status;
 		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "late after reset" }]));
 		await propagator.reconcile();
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
