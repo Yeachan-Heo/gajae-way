@@ -2442,6 +2442,13 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "monitor.test requires monitorId");
 			const monitor = runtime.registry.get(params.monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
+			// Test submissions are synthetic evidence: a declared adapter must not be
+			// able to mint coverage claims that subtract real gaps.
+			if (connection.adapterDeclared && monitor.continuousCoverage)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.test is not available to adapter connections for continuous-coverage monitors",
+				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
 				// biome-ignore lint/style/noNonNullAssertion: monitor.eventTypes is guaranteed to be non-empty when monitor exists

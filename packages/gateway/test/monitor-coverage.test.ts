@@ -571,3 +571,64 @@ test("coverage resolve requires hello, refuses declared adapters and records soc
 		await server.stop();
 	}
 });
+
+test("adapter monitor.test cannot mint coverage claims for a continuous-coverage monitor", async () => {
+	const f = await fixture();
+	f.event("failed", 1, 3, "failed_no_retry");
+	const home = homes.at(-1);
+	if (!home) throw new Error("missing test home");
+	const socketPath = join(home, "gateway.sock");
+	const server = await startUnixServer({
+		config: {
+			schemaVersion: 1,
+			home,
+			gjc: { agentDir: join(home, "agent") },
+			configPath: join(home, "config.json"),
+			socketPath,
+			dbPath: f.path,
+			logVerbosity: "info",
+		},
+		database: f.store,
+		sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+		onStop: () => {},
+	});
+	const frames: Array<Record<string, unknown>> = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: socketPath,
+		socket: {
+			data(_socket, data) {
+				buffered += Buffer.from(data).toString("utf8");
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line));
+			},
+		},
+	});
+	try {
+		const wait = async (predicate: (frame: Record<string, unknown>) => boolean) => {
+			for (let n = 0; n < 400; n++) {
+				const frame = frames.find(predicate);
+				if (frame) return frame;
+				await Bun.sleep(5);
+			}
+			throw new Error("missing RPC response");
+		};
+		socket.write(
+			`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } } })}\n`,
+		);
+		await wait((frame) => frame.type === "negotiated");
+		socket.write(
+			`${JSON.stringify({ v: "0.1", type: "request", id: "adapter-test", verb: "monitor.test", params: { monitorId: f.monitor.monitorId, eventType: "poll", payload: { coverage: { from: at(1), to: at(3) } } } })}\n`,
+		);
+		expect(await wait((frame) => frame.id === "adapter-test")).toMatchObject({
+			type: "error",
+			error: { code: "unauthorized" },
+		});
+		expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+		expect(f.gaps()[0]?.claims).toEqual([]);
+	} finally {
+		socket.end();
+		await server.stop();
+	}
+});
