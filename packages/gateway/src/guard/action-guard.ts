@@ -92,6 +92,7 @@ function spawnsGjcDirectly(command: string): boolean {
 }
 
 const nonSpawning = new Set(["state", "version", "help", "accounts", "setup", "skill", "move"]);
+const nonSpawningFlags = new Set(["-v", "--version", "-h", "--help"]);
 
 function launchesGjc(argv: readonly string[]): boolean {
 	let i = 0;
@@ -120,6 +121,8 @@ function launchesGjc(argv: readonly string[]): boolean {
 function spawnsSession(argv: readonly string[], i: number): boolean {
 	const arg = argv[i];
 	if (arg === "sdk") return argv[i + 1] === "session" && argv[i + 2] === "create";
-	if (arg?.startsWith("-")) return arg === "-p" || arg === "--print";
+	// Only explicitly verified non-spawning flags are safe; unknown flags such as
+	// --tmux (with or without a prompt) can launch a standalone session.
+	if (arg?.startsWith("-")) return !nonSpawningFlags.has(arg);
 	return !arg || !nonSpawning.has(arg);
 }

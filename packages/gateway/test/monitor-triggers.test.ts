@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATCH_ALL_EVENT_ORIGIN, originKey } from "@gajae-gateway/protocol";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { MonitorRuntime } from "../src/monitors/runtime";
 import { cronMatches, cronSlotsBetween, nextCronFire, startCron } from "../src/monitors/triggers/cron";
 import { startScript } from "../src/monitors/triggers/script";
 import { startWatcher } from "../src/monitors/triggers/watcher";
@@ -256,6 +257,50 @@ test("watcher and script honor allowlists and ActionGuard", async () => {
 	} finally {
 		await rm(root, { recursive: true, force: true });
 		await rm(outside, { recursive: true, force: true });
+	}
+});
+
+test("startup disables a persisted script monitor refused by the guard instead of failing", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-runtime-refused-"));
+	const originalError = console.error;
+	const logs: string[] = [];
+	console.error = (line: unknown) => void logs.push(String(line));
+	let database: Store | undefined;
+	try {
+		const gjc = join(root, "gjc");
+		await writeFile(gjc, "#!/bin/sh\nexit 0\n");
+		await chmod(gjc, 0o755);
+		const validScript = join(root, "echo.sh");
+		await writeFile(validScript, "#!/bin/sh\necho payload\n");
+		await chmod(validScript, 0o755);
+		database = await Store.open(join(root, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const refused = registry.add({
+			name: "refused",
+			trigger: { kind: "script", command: [gjc, "-p"], intervalMs: 100_000 },
+			eventTypes: ["backlog.watch"],
+		});
+		const valid = registry.add({
+			name: "valid",
+			trigger: { kind: "script", command: [validScript], intervalMs: 100_000 },
+			eventTypes: ["backlog.watch"],
+		});
+		const runtime = new MonitorRuntime({ scriptRoot: root } as never, registry, {
+			submit: () => "event",
+			submitSlot: () => "event",
+		} as never);
+		try {
+			await runtime.start();
+			expect(registry.get(refused.monitorId)?.enabled).toBe(false);
+			expect(registry.get(valid.monitorId)?.enabled).toBe(true);
+			expect(logs).toContainEqual(expect.stringContaining(`monitor_start_refused monitor=${refused.monitorId}`));
+		} finally {
+			await runtime.stop();
+		}
+	} finally {
+		console.error = originalError;
+		database?.close();
+		await rm(root, { recursive: true, force: true });
 	}
 });
 

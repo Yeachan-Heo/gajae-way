@@ -72,6 +72,8 @@ test("gjc direct spawn floor is detected in both modes", () => {
 		"gjc", // bare gjc with no args
 		"gjc -p", // print flag
 		"gjc --print", // print flag long form
+		"gjc --tmux", // tmux session launch flag
+		'gjc --tmux "prompt"', // prompt-bearing tmux session launch
 		"gjc sdk session create", // explicit spawn subcommand
 		"nohup gjc -p", // wrapped in nohup
 		"setsid gjc sdk session create", // wrapped in setsid

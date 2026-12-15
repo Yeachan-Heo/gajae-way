@@ -34,64 +34,80 @@ export class MonitorRuntime {
 	}
 	async start(): Promise<void> {
 		await this.stop();
-		const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
-		const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
-		if (webhooks.length) await this.#startWebhook(webhooks);
-		for (const monitor of monitors) {
-			const eventType = monitor.eventTypes[0];
-			if (eventType === undefined) throw new MonitorRuntimeError("monitor must declare at least one event type");
-			if (monitor.trigger.kind === "cron")
-				this.#stops.push(
-					startCron(
-						monitor.trigger.schedule,
-						{
-							// The cursor cannot precede monitor creation, even if skip state or
-							// an old slot-ledger row somehow does.
-							cursor: () => {
-								const created = Date.parse(monitor.createdAt);
-								const stored = this.#registry.cronCursor(monitor.monitorId);
-								return new Date(stored === undefined ? created : Math.max(created, Date.parse(stored)));
+		try {
+			const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
+			const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
+			if (webhooks.length) await this.#startWebhook(webhooks);
+			for (const monitor of monitors) {
+				const eventType = monitor.eventTypes[0];
+				if (eventType === undefined) throw new MonitorRuntimeError("monitor must declare at least one event type");
+				if (monitor.trigger.kind === "cron")
+					this.#stops.push(
+						startCron(
+							monitor.trigger.schedule,
+							{
+								// The cursor cannot precede monitor creation, even if skip state or
+								// an old slot-ledger row somehow does.
+								cursor: () => {
+									const created = Date.parse(monitor.createdAt);
+									const stored = this.#registry.cronCursor(monitor.monitorId);
+									return new Date(stored === undefined ? created : Math.max(created, Date.parse(stored)));
+								},
+								// submitSlot returns an id for both admitted and overlap-skipped
+								// outcomes; only an already-claimed slot returns null.
+								fire: (slotAt) =>
+									this.#propagator.submitSlot(monitor.monitorId, eventType, { at: slotAt.toISOString() }, slotAt) !==
+									null,
+								skipped: (skip) => {
+									const oldest = skip.oldest.toISOString();
+									const newest = skip.newest.toISOString();
+									this.#registry.recordCronSkip(
+										monitor.monitorId,
+										{ count: skip.count, oldest, newest },
+										(this.#clock?.() ?? new Date()).toISOString(),
+									);
+									console.error(
+										`monitor_slots_skipped monitor=${monitor.monitorId} count=${skip.count} oldest=${oldest} newest=${newest}`,
+									);
+								},
 							},
-							// submitSlot returns an id for both admitted and overlap-skipped
-							// outcomes; only an already-claimed slot returns null.
-							fire: (slotAt) =>
-								this.#propagator.submitSlot(monitor.monitorId, eventType, { at: slotAt.toISOString() }, slotAt) !==
-								null,
-							skipped: (skip) => {
-								const oldest = skip.oldest.toISOString();
-								const newest = skip.newest.toISOString();
-								this.#registry.recordCronSkip(
-									monitor.monitorId,
-									{ count: skip.count, oldest, newest },
-									(this.#clock?.() ?? new Date()).toISOString(),
-								);
-								console.error(
-									`monitor_slots_skipped monitor=${monitor.monitorId} count=${skip.count} oldest=${oldest} newest=${newest}`,
-								);
-							},
-						},
-						{ now: this.#clock, policy: this.#catchUp, timezone: monitor.trigger.timezone },
-					),
-				);
-			if (monitor.trigger.kind === "watcher") {
-				if (!this.#config.watcherRoots?.length) throw new MonitorRuntimeError("watcherRoots must be configured");
-				this.#stops.push(
-					await startWatcher(
-						monitor.trigger.root,
-						this.#config.watcherRoots,
-						(path) => this.#propagator.submit(monitor.monitorId, eventType, { path }),
-						monitor.trigger.debounceMs,
-					),
-				);
+							{ now: this.#clock, policy: this.#catchUp, timezone: monitor.trigger.timezone },
+						),
+					);
+				if (monitor.trigger.kind === "watcher") {
+					if (!this.#config.watcherRoots?.length) throw new MonitorRuntimeError("watcherRoots must be configured");
+					this.#stops.push(
+						await startWatcher(
+							monitor.trigger.root,
+							this.#config.watcherRoots,
+							(path) => this.#propagator.submit(monitor.monitorId, eventType, { path }),
+							monitor.trigger.debounceMs,
+						),
+					);
+				}
+				if (monitor.trigger.kind === "script") {
+					if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
+					try {
+						this.#stops.push(
+							await startScript(
+								monitor.trigger.command,
+								monitor.trigger.intervalMs,
+								this.#config.scriptRoot,
+								(stdout) => this.#propagator.submit(monitor.monitorId, eventType, { stdout }),
+							),
+						);
+					} catch (error) {
+						// A persisted monitor that the guard now refuses must not prevent the
+						// gateway from binding. Disable it durably so operators can fix it.
+						const detail = error instanceof Error ? error.message : String(error);
+						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
+						console.error(`monitor_start_refused monitor=${monitor.monitorId} detail=${detail}`);
+					}
+				}
 			}
-			if (monitor.trigger.kind === "script") {
-				if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
-				this.#stops.push(
-					await startScript(monitor.trigger.command, monitor.trigger.intervalMs, this.#config.scriptRoot, (stdout) =>
-						this.#propagator.submit(monitor.monitorId, eventType, { stdout }),
-					),
-				);
-			}
+		} catch (error) {
+			await this.stop();
+			throw error;
 		}
 	}
 	async refresh(): Promise<void> {
