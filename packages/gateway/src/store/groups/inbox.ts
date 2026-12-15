@@ -438,11 +438,11 @@ export class InboxGroup {
 		);
 	}
 
-	/** Bounded, durable worklist. Age triggers inspection, never permission to replay. */
+	/** Only triggers own terminal receipts. Held steers have separate recovery after terminal. */
 	reconciliationCandidates(cutoff: string, cursor: string): InboundMessageRow[] {
 		return this.#db
 			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
-			WHERE state = 'pending' AND turn_state IN ('bound', 'accepted')
+			WHERE state = 'pending' AND turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')
 			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
 			AND ${REPLAYABLE_INBOUND}
 			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch)

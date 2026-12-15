@@ -203,6 +203,27 @@ for (const delivered of [true, false]) {
 	});
 }
 
+test("#951 a held steer stays with steer recovery after its trigger completes", async () => {
+	await seed("accepted");
+	const steer = { messageId: "steer", epoch: 0, opRef: "op-old" };
+	db.transaction((tx) => {
+		db.inbox.enqueue(tx, {
+			messageId: steer.messageId,
+			originKey: ORIGIN,
+			originRefJson: JSON.stringify({ platform: "discord", kind: "channel", conversationId: "source" }),
+			body: "follow-up",
+			receivedAt: "2026-11-01T00:01:00Z",
+		});
+		expect(db.inbox.steerIssued(tx, steer)).toBe(true);
+		expect(completeInboundTurn(db, tx, steer.opRef)).toBe(1);
+	});
+	expect(sweep().some((entry) => entry.payload?.text.startsWith("[inbox unresolved]"))).toBe(false);
+	expect(db.inbox.steersHeldAfterTerminal(ORIGIN).map((row) => row.message_id)).toEqual(["steer"]);
+	db.transaction((tx) => expect(db.inbox.steerAccepted(tx, steer)).toBe(true));
+	expect(db.inbox.steersHeldAfterTerminal(ORIGIN)).toHaveLength(0);
+	expect(db.inbox.reconciliationReceipts()).toHaveLength(0);
+});
+
 test("#951 batch rotates past 100 owned turns across restart", async () => {
 	await seed("bound", false);
 	db.transaction((tx) => {
