@@ -1796,15 +1796,26 @@ async function handleRequest(
 		}
 		case "ops.cancelInbound": {
 			const { restartId, messageIds } = parseOpsCancelInboundParams(request.params);
-			const owner = runtime.restartDrainOwners.get(restartId);
-			if (owner !== undefined && owner !== connection)
-				throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+			const assertHeld = () => {
+				const owner = runtime.restartDrainOwners.get(restartId);
+				if (owner !== undefined && owner !== connection)
+					throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+				if (
+					runtime.stopping ||
+					runtime.pendingOwnerRestartId !== undefined ||
+					runtime.personaSessions.restartDrainId !== restartId
+				)
+					throw new ProtocolError("verb_failed", "matching restart drain is not held");
+			};
+			assertHeld();
+			// The ID fences new admissions before actors finish rendering existing
+			// prompts. Probe both prepare barriers, including for inherited drains.
 			if (
-				runtime.stopping ||
-				runtime.pendingOwnerRestartId !== undefined ||
-				runtime.personaSessions.restartDrainId !== restartId
+				(await runtime.personaSessions.drainForRestart(restartId, 0)) !== "drained" ||
+				!(await waitForRestartTerminalDeliveries(runtime, options.database, 0))
 			)
-				throw new ProtocolError("verb_failed", "matching restart drain is not held");
+				throw new ProtocolError("verb_failed", "restart drain is not ready for cancellation");
+			assertHeld();
 			// No await between checking the drain and committing the batch: admission
 			// cannot release the fence or bind a selected row during this transaction.
 			const cancelledMessageIds = options.database.transaction((tx) =>

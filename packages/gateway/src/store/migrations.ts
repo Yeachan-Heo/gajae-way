@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 45;
+export const LATEST_SCHEMA_VERSION = 46;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1030,6 +1030,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(45, new Date().toISOString());
+		});
+	}
+	if (current < 46) {
+		// Marker only: older gateways must refuse startup before sweeping or replaying
+		// receipts whose operator_cancelled outcome they do not understand.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(46, new Date().toISOString());
 		});
 	}
 }

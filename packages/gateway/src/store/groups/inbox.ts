@@ -951,6 +951,17 @@ export class InboxGroup {
 				throw new Error(`inbound ${messageId} is not pending or was cancelled by a different operation`);
 			pending.push(messageId);
 		}
+		// A different trigger may have sent a still-unbound row as context.
+		// Its durable claim survives actor settlement and process restart.
+		const claimed = this.#db
+			.prepare(
+				`SELECT claim.value AS message_id FROM inbound_messages AS trigger_row,
+					json_each(trigger_row.send_context_json) AS claim
+				WHERE trigger_row.send_context_json IS NOT NULL
+					AND claim.value IN (SELECT value FROM json_each(?)) LIMIT 1`,
+			)
+			.get(JSON.stringify(pending)) as { message_id: string } | null;
+		if (claimed) throw new Error(`inbound ${claimed.message_id} was already claimed by a prompt`);
 		const update = this.#db.prepare(
 			"UPDATE inbound_messages SET state = 'done', terminal_delivery_id = ? WHERE message_id = ? AND state = 'pending' AND turn_state IS NULL AND terminal_delivery_id IS NULL",
 		);

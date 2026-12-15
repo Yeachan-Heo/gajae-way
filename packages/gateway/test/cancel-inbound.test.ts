@@ -246,6 +246,31 @@ for (const consumed of [false, true]) {
 	});
 }
 
+test("another trigger's persisted prompt claim blocks the entire cancellation", async () => {
+	const { client, database } = await startServer(true);
+	database.transaction((tx) => {
+		database.inbox.bindTurn(tx, {
+			messageId: "b1",
+			originKey: "discord:dm:owner",
+			epoch: 0,
+			opRef: "captured",
+			sessionId: "session",
+		});
+		expect(database.inbox.markSendAttempted(tx, "captured", ["a1"])).toBe(true);
+	});
+	await expect(client.opsCancelInbound({ restartId: RESTART_ID, messageIds: ["a2", "a1"] })).rejects.toMatchObject({
+		code: "verb_failed",
+	});
+	const raw = new Database(join(home, "gateway.db"), { readonly: true });
+	try {
+		expect(
+			raw.query("SELECT count(*) AS n FROM inbound_messages WHERE message_id IN ('a1','a2') AND state='pending'").get(),
+		).toEqual({ n: 2 });
+	} finally {
+		raw.close();
+	}
+});
+
 test("aged cancellations remain replayable until the receipt retention period expires", async () => {
 	const { client, database } = await startServer(true);
 	database.transaction((tx) =>
@@ -259,6 +284,9 @@ test("aged cancellations remain replayable until the receipt retention period ex
 	);
 	const params = { restartId: RESTART_ID, messageIds: ["old-pending"] };
 	await client.opsCancelInbound(params);
+	// The pre-cancellation gateway rejects newer schemas before its received_at
+	// sweep or adapter context replay can run.
+	expect(database.schemaVersion).toBeGreaterThan(45);
 	database.sweep();
 	expect(database.inbox.messageExists("old-pending")).toBe(true);
 	expect((await client.opsCancelInbound(params)).cancelledMessageIds).toEqual(params.messageIds);
