@@ -254,6 +254,7 @@ describe("runUpdate", () => {
 						calls.restarts.push(restartHome);
 						expect(trigger).toBe("update");
 						expect(await leaseHeld(restartHome, "update")).toBe(false);
+						expect(await leaseHeld(restartHome, "services")).toBe(true);
 						return { receiptId: "r-1", supervisorPid: 42 };
 					},
 					platform: "darwin",
@@ -267,6 +268,7 @@ describe("runUpdate", () => {
 			expect(calls.downloads).toEqual([DARWIN_ASSET]);
 			expect(calls.restarts).toEqual([home]);
 			expect(await leaseHeld(home, "update")).toBe(false);
+			expect(await leaseHeld(home, "services")).toBe(false);
 			expect(serviceFiles.has(join(home, "agents", "dev.gajaeway.admin.plist"))).toBe(false);
 			for (const name of ["gajaeway", "gajaeway-gateway", "gajaeway-slack"]) {
 				const body = await readFile(join(dir, name), "utf8");

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promi
 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { acquireLease } from "@gajae-gateway/home";
+import { acquireLease, readLeaseOwner } from "@gajae-gateway/home";
 import type { OpsCycleResult, OpsSloResult } from "@gajae-gateway/protocol";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
@@ -24,6 +24,7 @@ import {
 	USAGE_EXIT_CODE,
 	usageFor,
 } from "../src/main";
+import { restartReceiptPath } from "../src/restart-stack";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
 
 async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
@@ -878,14 +879,21 @@ describe("service installation", () => {
 
 			installs.length = 0;
 			writes.length = 0;
-			process.exitCode = 0;
-			const lease = await acquireLease(home, "update");
-			try {
+			for (const name of ["update", "services"] as const) {
+				process.exitCode = 0;
+				await using _lease = await acquireLease(home, name);
 				await main(args, { services });
-			} finally {
-				await lease.release();
+				expect(process.exitCode).toBe(1);
+				expect(installs).toHaveLength(0);
+				expect(writes).toHaveLength(0);
 			}
+			// Launcher has returned but the detached worker has not yet acquired update.
+			process.exitCode = 0;
+			const priorOwner = await readLeaseOwner(home, "update");
+			await writeFile(restartReceiptPath(home), JSON.stringify({ id: "r1", trigger: "update", state: "queued" }));
+			await main(args, { services });
 			expect(process.exitCode).toBe(1);
+			expect(await readLeaseOwner(home, "update")).toEqual(priorOwner);
 			expect(installs).toHaveLength(0);
 			expect(writes).toHaveLength(0);
 		} finally {

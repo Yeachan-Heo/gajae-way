@@ -1348,6 +1348,11 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "services": {
 				const service = parseServicesArgs(parsed.rest);
 				const home = homeForEnvironment(process.env);
+				await using _services = await acquireLease(home, "services");
+				// Check before touching the worker's lease: even brief contention aborts it.
+				const restart = await readRestartReceipt(home);
+				if (restart?.state === "queued")
+					throw new Error(`services ${service.action} refused while restart-stack ${restart.id} is queued`);
 				const lease = await acquireLease(home, "update").catch((error: unknown) => {
 					if (error instanceof LeaseHeldError)
 						throw new Error(`services ${service.action} refused while the update lease is held: ${error.message}`, {

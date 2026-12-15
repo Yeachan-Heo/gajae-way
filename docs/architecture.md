@@ -86,7 +86,8 @@ The exported `LeaseName` union and `LEASE_NAMES` in `@gajae-gateway/home` define
 |---|---|
 | `gateway` | Gateway daemon process and home runtime. |
 | `broker` | Broker host and private broker-agent provisioning. |
-| `update` | Update operation and restart-stack supervisor. |
+| `services` | Service installation/repair and updates through restart launch. Acquired before `update`; the restart worker does not take it. |
+| `update` | Update operation, service installation/repair and restart-stack supervisor. |
 | `memory` | Gateway memory lifecycle and offline memory import. |
 | `adapter-discord` | Discord adapter process. |
 | `adapter-slack` | Slack adapter process. |
