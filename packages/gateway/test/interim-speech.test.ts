@@ -52,7 +52,18 @@ test("without a steer, mid-work assistant text is suppressed as narration", () =
 	expect(gate.admit("I found the issue in auth.ts")).toEqual({ deliver: false, reason: "narration" });
 });
 
-test("after notifySteered, the next mid-work assistant text IS delivered", () => {
+test("tool steps, inspection narration and bare files leave the next reply available", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	const held = { deliver: false, reason: "narration" } as const;
+	expect(gate.admit("A possible lead.", [{ type: "toolCall" }])).toEqual(held);
+	expect(gate.admit("로그부터 보겠습니다")).toEqual(held);
+	expect(gate.admit("Let me check that.")).toEqual(held);
+	expect(gate.admit("MEDIA: /tmp/report.txt")).toEqual(held);
+	expect(gate.admit("The logs show an expired certificate.")).toEqual({ deliver: true });
+});
+
+test("after notifySteered, the next mid-work finding IS delivered", () => {
 	const gate = new InterimSpeechGate();
 	gate.notifySteered();
 	expect(gate.admit("I found the issue in auth.ts")).toEqual({ deliver: true });

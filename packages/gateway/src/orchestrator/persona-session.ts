@@ -4006,10 +4006,7 @@ class OriginActor {
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
 			let failure: unknown;
 			// Registered before transport: the echo may arrive before the acceptance receipt.
-			const internalWatchWake = row.engagement_json
-				? (JSON.parse(row.engagement_json) as { internalWatchWake?: boolean }).internalWatchWake === true
-				: false;
-			const humanSteerText = row.source === "lane_report" || internalWatchWake ? undefined : steer.text.trim();
+			const humanSteerText = isHumanSteer(row) ? steer.text.trim() : undefined;
 			if (humanSteerText && !current.humanSteerTexts.has(clientRef))
 				current.humanSteerTexts.set(clientRef, humanSteerText);
 			// The transport can fail AFTER the request landed (CLI killed mid-print,
@@ -5219,6 +5216,18 @@ class OriginActor {
 							"error",
 						);
 					}
+				}
+				if (text === undefined && bound.stallHostTerminated) {
+					const owner = {
+						opRef: bound.turn.opRef,
+						originKey: this.originKey,
+						sessionId: bound.sessionId,
+						epoch: bound.epoch,
+						repo: this.#manager.repo,
+					};
+					// A terminal status can arrive after exit but before settlement. Keep
+					// the durable stop answer unless stronger terminal evidence replaced it.
+					if (confirmedStalledExit(this.#manager.database, owner)) text = stalledAnswer(this.#manager.database, owner);
 				}
 				if (text === undefined) {
 					const now = this.#manager.now();
@@ -6594,6 +6603,18 @@ function hasPersistedImages(imagesJson: string | null): boolean {
 	} catch {
 		return true;
 	}
+}
+
+function isHumanSteer(row: InboundMessageRow): boolean {
+	if (row.source !== "platform") return false;
+	// Handoffs and both kinds of wake share the platform inbox. Their requester
+	// is not a speaker in this conversation, even if the relay names one.
+	const engagement = row.engagement_json ? JSON.parse(row.engagement_json) : undefined;
+	if (engagement?.handoff !== undefined || engagement?.internalWatchWake || engagement?.authorIsBot) return false;
+	// The local operator has no platform author ID.
+	return (
+		row.origin_key.startsWith("loopback/") || (typeof engagement?.authorId === "string" && !!engagement.authorId.trim())
+	);
 }
 
 function laneSteerText(row: InboundMessageRow, lifecycle?: PersonaTurnLifecycle): string {

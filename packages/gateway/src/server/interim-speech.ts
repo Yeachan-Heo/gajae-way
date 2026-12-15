@@ -15,7 +15,29 @@
  * unconditionally outside this gate.
  */
 
-import { isSilenceToken } from "@gajae-gateway/protocol";
+import { isSilenceToken, isSilentOutput, parseFileReply } from "@gajae-gateway/protocol";
+
+// The host echoes the user row but doesn't tag subsequent prose with a
+// reply-to ID. Keep the procedural backstop even with a pending echo.
+const workIntent =
+	/^(?:(?:now|next|first|then|starting by)[,:]?\s+)?(?:let me |i(?:['’]ll| will| need to|['’]m going to) |going to |need to )?(?:check|look|read|inspect|review|scan|search|query|grep|open|examine|dig|pull up|verify|edit|update|patch|run|test|write|apply|build)\b/i;
+const workProgress =
+	/^(?:(?:now|next|first|then)[,:]?\s+)?(?:i(?:['’]m| am) )?(?:still )?(?:checking|looking|reading|inspecting|reviewing|scanning|searching|querying|grepping|opening|examining|digging|pulling up|verifying|editing|updating|patching|running|testing|writing|applying|building|working)\b(?!\s+(?:good|great|fine|ok|okay|solid|clean|promising|bad|rough|off|weird|sane)\b)/i;
+
+function isWorkStep(text: string): boolean {
+	const body = parseFileReply(text)?.body ?? text;
+	if (!body.trim()) return true;
+	return body.split(/[\n!?…]+|\.(?:\s+|$)/).every((part) => {
+		const sentence = part.trim();
+		return (
+			!sentence ||
+			workIntent.test(sentence) ||
+			workProgress.test(sentence) ||
+			(/(보|볼|봐|본|확인|조회|검색|읽|살펴|점검|찾아|뒤져|훑어|파악)/.test(sentence) &&
+				/(게요|게용|겠습니다|겠어요|겠네요|려고요|려구요|볼까|중이|중입니다|고 있|부터요)/.test(sentence))
+		);
+	});
+}
 
 export type InterimSuppressionReason =
 	/** Nothing left after trimming. */
@@ -52,10 +74,12 @@ export class InterimSpeechGate {
 	 * Only call this for MID-WORK messages: the final answer is delivered by the
 	 * caller unconditionally and must never pass through here.
 	 */
-	admit(text: string): InterimSpeechDecision {
+	admit(text: string, content?: unknown): InterimSpeechDecision {
 		const trimmed = text.trim();
 		if (!trimmed) return { deliver: false, reason: "empty" };
 		if (this.#pending > 0) {
+			const toolStep = Array.isArray(content) && content.some((part) => part?.type === "toolCall");
+			if (toolStep || (!isSilentOutput(trimmed) && isWorkStep(trimmed))) return { deliver: false, reason: "narration" };
 			this.#pending--;
 			if (isSilenceToken(trimmed)) return { deliver: false, reason: "silent" };
 			return { deliver: true };

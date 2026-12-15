@@ -3877,6 +3877,8 @@ async function createInboundTurnLifecycle(
 	const postRefusalsLogged = new Set<string>();
 	/** Requested paths this turn already handled, so the terminal pass and the cap see each file once. */
 	const filesHandled = new Set<string>();
+	/** Held attachment requests are validated and delivered through the normal terminal file path. */
+	const heldFiles = new Set<string>();
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -3922,8 +3924,8 @@ async function createInboundTurnLifecycle(
 	};
 	/**
 	 * `held` is mid-work text the speech gate suppressed: its reactions still
-	 * apply and its [POST:] parts are held for the turn's end, but none of its
-	 * text or files reach this conversation.
+	 * apply and its [POST:] parts and files are held for the turn's end, but none
+	 * of its text or files reach this conversation before then.
 	 */
 	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		if (!nonLoopback) return;
@@ -4025,6 +4027,7 @@ async function createInboundTurnLifecycle(
 		// the text for an adapter that attaches them natively.
 		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
 		if (fileReply) message = fileReply.body;
+		if (source === "held") for (const path of fileReply?.paths ?? []) heldFiles.add(path);
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
 		// part is judged by whether it CLOSES with the token, not whether it equals
@@ -4192,6 +4195,10 @@ async function createInboundTurnLifecycle(
 		}
 		if (fileReply && source !== "held")
 			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (source === "terminal") {
+			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			heldFiles.clear();
+		}
 		await handOffAll(handoffsAfterDelivery);
 		if (source === "held" && local.length > 0) return "held" as const;
 	};
@@ -4319,7 +4326,7 @@ async function createInboundTurnLifecycle(
 		let disposition: "held" | undefined;
 		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
 		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
-		// true, and the next assistant message is delivered as a response.
+		// true, and procedural work steps leave the reply available.
 		if (frame.steerEcho) {
 			interimSpeech.notifySteered();
 		}
@@ -4329,7 +4336,7 @@ async function createInboundTurnLifecycle(
 				outputTokens: lastKnown.outputTokens + Math.ceil(frame.assistantText.length / 4),
 			};
 			try {
-				const decision = interimSpeech.admit(frame.assistantText);
+				const decision = interimSpeech.admit(frame.assistantText, frame.payload.content);
 				if (decision.deliver) {
 					const before = deliveredParts.length;
 					try {

@@ -27,7 +27,7 @@ async function withRunningTurn(
 	run: (harness: {
 		message(role: string, id: string, text: string): Promise<TailFrame>;
 		tool(): Promise<TailFrame>;
-		steer(): Promise<void>;
+		steer(withRelays?: boolean): Promise<void>;
 		/** The host's user-row echo of the steer exactly as the gateway injected it. */
 		echoSteer(id?: string, index?: number): Promise<TailFrame>;
 		finish(text: string): Promise<void>;
@@ -121,11 +121,34 @@ async function withRunningTurn(
 			message: (role, id, text) => emit("message_end", { message: { role, id, content: [{ type: "text", text }] } }),
 			tool: () =>
 				emit("tool_execution_start", { toolName: "read", toolCallId: "read-write-ts", args: { path: "write.ts" } }),
-			steer: async () => {
+			steer: async (withRelays) => {
 				const count = port.steers.length;
+				if (withRelays) {
+					const originKey = "discord/channel/mid-work";
+					const handoff = {
+						chain: ["discord/channel/source", originKey],
+						sourceOriginKey: "discord/channel/source",
+						sourceMessageId: "source",
+						at: new Date().toISOString(),
+					};
+					database.transaction((tx) => {
+						for (const kind of ["handoff", "wake"]) {
+							database.inbox.enqueue(tx, {
+								messageId: `${kind}:relay`,
+								originKey,
+								originRefJson: JSON.stringify({ platform: "discord", kind: "channel", conversationId: "mid-work" }),
+								body: `Internal ${kind}`,
+								engagementJson: JSON.stringify({ mentioned: false, group: true, handoff }),
+							});
+						}
+					});
+				}
 				const messageId = `human-steer-${count}`;
 				sendChat(messageId, `Explain the fix before continuing (${count}).`);
-				await eventually(() => port.steers.length === count + 1, "mid-turn message was not injected as a steer");
+				await eventually(
+					() => port.steers.length === count + (withRelays ? 3 : 1),
+					"mid-turn message was not injected as a steer",
+				);
 				await eventually(
 					() =>
 						database.inbox
@@ -190,6 +213,25 @@ test("real tail: an injected human steer unlocks its assistant answer", async ()
 		);
 		await h.finish("Done.");
 		expect(h.messages()).toEqual(["The fix preserves the write order.", "Done."]);
+	});
+});
+
+test("real tail: handoff and wake echoes cannot unlock speech; work steps preserve the human reply", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer(true);
+		await h.echoSteer("handoff", 0);
+		await h.message("assistant", "handoff-response", "Internal relay response.");
+		await h.echoSteer("wake", 1);
+		await h.message("assistant", "wake-response", "Internal wake response.");
+		expect(h.notifications()).toBe(0);
+		await h.echoSteer("human", 2);
+		expect(h.notifications()).toBe(1);
+		await h.message("assistant", "narration", "Now edit write.ts.");
+		await h.message("assistant", "inspection", "I'll check the logs.\nMEDIA: /tmp/private.txt");
+		await h.message("assistant", "answer", "The fix preserves ordering.");
+		await eventually(() => h.messages().includes("The fix preserves ordering."), "steer reply was lost");
+		await h.finish("Finished.");
+		expect(h.messages()).toEqual(["The fix preserves ordering.", "Finished."]);
 	});
 });
 

@@ -3451,6 +3451,29 @@ test("confirmed exit restores a stop-concluded answer once after Store reopen", 
 	expect(f.port.sends).toHaveLength(1);
 });
 
+for (const workerAnswer of [undefined, "The complete worker answer."])
+	test(`terminal reconciliation preserves the stalled stop answer unless worker output is proven (${workerAnswer !== undefined})`, async () => {
+		const answer = "The replicas are ready.";
+		const f = await durableExitFixture("terminated", answer);
+		await f.reopen("terminal");
+		f.port.seedOperation(f.first.opRef, f.first.sessionId, "terminal_ok", workerAnswer ?? "");
+		if (workerAnswer === undefined)
+			f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+		const answerKey = `${f.proofKey}:answer`;
+		expect(database!.core.metaGet(answerKey)).toBeDefined();
+		await manager!.recover();
+		await manager!.tick(KEY);
+		expect(f.terminal).toEqual([workerAnswer ?? answer]);
+		expect(f.failures).toEqual([]);
+		expect(database!.inbox.turnRow(f.first.opRef)?.turn_state).toBe("done");
+		expect(database!.core.metaGet(answerKey)).toBeUndefined();
+		expect(database!.core.metaGet(f.proofKey)).toBeUndefined();
+		await manager!.recover();
+		await manager!.tick(KEY);
+		expect(f.terminal).toEqual([workerAnswer ?? answer]);
+		expect(f.port.sends).toHaveLength(1);
+	});
+
 for (const outcome of ["terminated", "already_gone", "async"] as const)
 	for (const observation of ["unknown", "unavailable"] as const)
 		test(`durable stalled-host exit survives pre-settlement Store reopen (${outcome}, ${observation})`, async () => {

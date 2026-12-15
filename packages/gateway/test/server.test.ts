@@ -1714,6 +1714,72 @@ test("a watch wake steered into a running turn never arms a human reply", async 
 	}
 });
 
+for (const terminal of ["different answer", "repeated directive"] as const) {
+	test(`held MEDIA survives ${terminal} without early or duplicate uploads`, async () => {
+		directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-"));
+		const config: GatewayConfig = {
+			schemaVersion: 1,
+			home: directory,
+			gjc: { agentDir: join(directory, "agent") },
+			configPath: join(directory, "config.json"),
+			socketPath: join(directory, "gateway.sock"),
+			dbPath: join(directory, "gateway.db"),
+			logVerbosity: "info",
+			dmPolicy: "open",
+		};
+		await mkdir(join(directory, "workspace"), { recursive: true });
+		const attachment = join(directory, "workspace", "report.txt");
+		await writeFile(attachment, "report contents");
+		const database = await Store.open(config.dbPath);
+		const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		const client = await connect(config.socketPath);
+		const origin = { platform: "telegram", kind: "dm", conversationId: "held-media", peerId: "p1" } as const;
+		try {
+			client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+			await waitFor(client.frames, 1);
+			client.send({
+				v: "0.1",
+				type: "request",
+				id: "media-start",
+				verb: "chat.send",
+				params: {
+					origin,
+					text: "Prepare a report",
+					messageId: "media-start",
+					engagement: { mentioned: false, group: false, authorId: "p1" },
+				},
+			});
+			await waitFrame(client.frames, "media-start");
+			for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+			expect(sessionPort.sends).toHaveLength(1);
+			const send = sessionPort.sends[0]!;
+			const directive = `MEDIA:${attachment}`;
+			const messages = () => client.frames.filter((frame) => frame.event === "chat.message");
+			sessionPort.emitAssistant(send.sessionId, `${directive}\n${directive}`, "media-intermediate", send.opRef);
+			await Bun.sleep(100);
+			expect(messages()).toEqual([]);
+			const final = terminal === "repeated directive" ? `Finished.\n${directive}` : terminal;
+			sessionPort.complete(send.opRef, final);
+			await waitForCompletedSend(database, sessionPort, 0);
+			for (let attempt = 0; attempt < 200 && !messages().some((frame) => frame.payload.file); attempt++)
+				await Bun.sleep(5);
+			const uploads = messages().filter((frame) => frame.payload.file);
+			expect(uploads).toHaveLength(1);
+			expect(uploads[0].payload.file).toMatchObject({ path: attachment, name: "report.txt" });
+			expect(uploads[0].payload.deliveryId).toStartWith("gw-f-");
+			expect(
+				messages()
+					.filter((frame) => !frame.payload.file)
+					.map((frame) => frame.payload.text),
+			).toEqual([terminal === "repeated directive" ? "Finished." : terminal]);
+		} finally {
+			client.close();
+		}
+	});
+}
+
 test("a failed platform turn still delivers a visible ledgered failure notice", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
 	const config: GatewayConfig = {
