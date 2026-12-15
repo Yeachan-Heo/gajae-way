@@ -237,6 +237,68 @@ Receipts persist in the existing SQLite `meta` table in the event admission tran
 
 ## CLI
 
+### Continuous coverage accounting
+
+Webhook monitors may opt into `continuousCoverage: true` (default false). Every
+admission then requires `payload.coverage` with explicit `from` and `to` bounds,
+for example `{"coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}`.
+Bounds are canonical UTC timestamps and describe a half-open interval `[from,to)`;
+malformed, missing or inverted bounds are rejected before admission. They are a
+producer's coverage contract, not a range inferred from polling time or prose.
+
+`failed` and `failed_no_retry` retain durable gaps, their original intervals,
+failure references, remaining ranges and recovery claims in `monitor.inspect.coverage`.
+On startup and each reconciliation sweep, a terminal successful event for the
+same monitor and event type subtracts only its explicitly declared range. Partial
+coverage splits the remainder. A successful unrelated poll, elapsed time and
+`[SILENT]` alone do not resolve a gap. A bounded poll without a delivery target
+must persist a nonempty, non-silent note to count as success. Otherwise its
+interval remains an unverified gap eligible for escalation and backfill.
+No recovery action or external side effect is replayed by coverage accounting.
+
+Previously reconciled successes also count against later gaps of the same type.
+Recorded socket evidence applies to current and later gaps across event types
+on that monitor, but only within the verified interval.
+Overlap skips and unmet contracts leave gaps, not successful evidence.
+An unresolved `failed_no_retry`, `skipped` or `contract_unmet` gap queues one metadata-only intervention to the
+monitor's configured `reportTo`, atomically with its durable escalation claim.
+Backfill is checked first; a fully reconciled gap produces no intervention.
+Without `reportTo`, the gap stays discoverable and unclaimed. Disabling a monitor
+does not erase already admitted obligations; disabled and non-continuous monitors
+do not acquire new obligations. History and claims remain after resolution.
+
+Removal is blocked until pending work succeeds or its gaps are resolved with
+evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
+claims, and concatenate remaining ranges and claims by gap event ID across pages.
+Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
+admissions; rollback requires restoring the corresponding pre-upgrade database.
+
+The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
+`from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
+conflicting reuse of a claim ID and is idempotent on identical retries.
+Invalid or conflicting claims, invalid `monitor.test` coverage bounds, and
+coverage-blocked `monitor.remove` requests return `invalid_params` with a reason.
+Like
+`monitor.settle`, its trust boundary is the local socket's filesystem permissions
+and hello negotiation, not a separate operator credential. Unlike `monitor.settle`,
+it rejects connections that declared adapter metadata in hello with `unauthorized`,
+before validating parameters or writing coverage claims. This is a guard against
+adapter misuse, not an authenticated operator role: hello metadata is self-reported,
+and omitting adapter metadata does not prove operator identity. Socket access must
+therefore remain restricted to trusted processes.
+The caller is responsible for verifying the referenced
+evidence before asserting bounded backfill or supersession.
+
+Native cron, script and watcher monitors cannot opt in: their current payloads do
+not establish explicit coverage bounds. To migrate a scheduled check, use a
+scheduled external producer that persists its source checkpoint and posts bounded
+payloads to a webhook monitor. Never derive coverage solely from the wall clock.
+A change-driven producer's local skip receipt is not automatically gateway proof;
+unresolved gateway gaps must prevent skipping, or be reconciled with bounded
+verified evidence through the operator RPC. Trusted native scheduled-producer
+bounds remain separate follow-up work.
+
 ```sh
 gajaeway monitors add --json '{"name":"weekday-review","trigger":{"kind":"cron","schedule":"30 8 * * 1-5","timezone":"Asia/Seoul"},"eventTypes":["review.due"],"burstPolicy":"dedupe","enabled":true}'
 gajaeway monitors update <monitor-id> --schedule '0 9 * * 1-5'
