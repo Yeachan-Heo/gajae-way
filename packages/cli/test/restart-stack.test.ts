@@ -509,47 +509,32 @@ test("restart-stack keeps the receipt indeterminate when the replacement socket 
 	}
 });
 
-test("restart-stack succeeds at socket reattachment when it becomes ready within the increased timeout", async () => {
+test("restart-stack reports failed replacement socket probes after 90 seconds without a timeout override", async () => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home });
-	let reattachAttempts = 0;
-	let originalCancelled = false;
-	const delayMs = 100;
-	const startTime = Date.now();
+	const { verifyTimeoutMs: _, ...options } = host.options;
+	const probes: number[] = [];
 	try {
 		const receipt = await runRestartStack({
-			...host.options,
-			id: "gateway-reattach-delayed-ready",
-			pollMs: 10,
-			verifyTimeoutMs: 150_000, // Allow 150 seconds instead of 90
-			now: () => Date.now(),
+			...options,
+			id: "gateway-reattach-missing",
 			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
 				if (prepareOptions?.mode === "reattach") {
-					reattachAttempts++;
-					const elapsedMs = Date.now() - startTime;
-					// Return undefined until delayMs has passed, simulating socket binding delay
-					if (elapsedMs < delayMs) return undefined;
-					return {
-						superseded: new AbortController().signal,
-						assertActive: async () => {},
-						cancel: async () => {},
-						close: async () => {},
-					};
+					probes.push(options.now());
+					prepareOptions.onSocketUnavailable?.("ENOENT");
+					return undefined;
 				}
 				return {
 					superseded: new AbortController().signal,
 					assertActive: async () => {},
-					cancel: async () => {
-						originalCancelled = true;
-					},
+					cancel: async () => {},
 					close: async () => {},
 				};
 			},
 		});
-		expect(receipt.state).toBe("ok");
-		// Should have attempted reattachment multiple times before socket became ready
-		expect(reattachAttempts).toBeGreaterThan(1);
-		expect(originalCancelled).toBe(false);
+		expect(receipt.state).toBe("indeterminate");
+		expect(probes).toHaveLength(91);
+		expect(receipt.detail).toContain("elapsedMs=90000 attempts=91 lastSocketError=ENOENT");
 	} finally {
 		await host.close();
 		await cleanup();
