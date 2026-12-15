@@ -5255,7 +5255,7 @@ class OriginActor {
 			if (!isRelayTransportFailure(error)) throw error;
 			this.#manager.log(
 				`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-				"error",
+				"warn",
 			);
 			// Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
 			// Record only the first unavailable timestamp for the current unavailability streak;
