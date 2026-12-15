@@ -456,6 +456,10 @@ function relayUnavailableTrackerKey(opRef: string): string {
  * First miss of a terminal operation's result text. Durable so the bounded
  * recovery window still expires after a gateway restart instead of restarting.
  */
+function heldOutputKey(opRef: string): string {
+	return `held-output:${opRef}`;
+}
+
 function terminalTextMissKey(opRef: string): string {
 	return `terminal_text_miss:${opRef}`;
 }
@@ -642,6 +646,7 @@ function completeInboundTurn(
 		if (store.core.metaGet(intentKey) === ESCALATION_NOTICE_REISSUE) store.core.metaDelete(intentKey);
 	}
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
+	if (changed === 1) store.core.metaDelete(heldOutputKey(opRef));
 	return changed;
 }
 
@@ -662,6 +667,7 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed > 0) store.core.metaDelete(stalledAnswerKey(opRef));
+	if (changed > 0) store.core.metaDelete(heldOutputKey(opRef));
 	return attempt;
 }
 
@@ -2865,6 +2871,9 @@ class OriginActor {
 			detached,
 			tailTerminalObserved: false,
 			replyVisible: false,
+			...(this.#manager.database.core.metaGet(heldOutputKey(turn.opRef)) === undefined
+				? {}
+				: { lastAssistantHeld: true }),
 			hadToolActivity: true,
 			permissionRequestObserved: false,
 			agentErrorRetryScheduled: false,
@@ -4498,7 +4507,10 @@ class OriginActor {
 	 */
 	async #recoverFailedTurnAnswer(bound: BoundTurn): Promise<string | undefined> {
 		const port = this.#manager.port;
-		if (bound.lastAssistantHeld)
+		const heldProvenance =
+			bound.lastAssistantHeld === true ||
+			this.#manager.database.core.metaGet(heldOutputKey(bound.turn.opRef)) !== undefined;
+		if (heldProvenance && bound.lastAssistantText !== undefined)
 			return (await this.#lastAssistantIsAnswering(bound)) ? bound.lastAssistantText : undefined;
 		if (bound.replyVisible || bound.lastAssistantText !== undefined) return undefined;
 		if (!port.fetchAssistantSince || bound.dispatchedAtMs === undefined) return undefined;
@@ -4510,7 +4522,10 @@ class OriginActor {
 				...this.#liveRelay(bound),
 			});
 			const text = found?.text?.trim();
-			if (!text) return undefined;
+			if (!text || !found) return undefined;
+			// A transcript row without a concluded stop reason is not a terminal
+			// answer: never publish held partial narration as the failed turn's reply.
+			if (found.stopReason !== "stop") return undefined;
 			this.#manager.log(
 				`failed_turn_answer_recovered origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} chars=${text.length}`,
 			);
@@ -4859,7 +4874,12 @@ class OriginActor {
 				};
 			else if (frame.rawKind === "tool_execution_end") bound.openTool = undefined;
 			const replyVisible = await bound.lifecycle.onFrame?.({ ...bound, frame });
-			if (frame.assistantText && !frame.steerEcho) bound.lastAssistantHeld = replyVisible === "held";
+			if (frame.assistantText && !frame.steerEcho) {
+				bound.lastAssistantHeld = replyVisible === "held";
+				const heldKey = heldOutputKey(bound.turn.opRef);
+				if (replyVisible === "held") this.#manager.database.core.metaSet(heldKey, "1");
+				else if (replyVisible === true) this.#manager.database.core.metaDelete(heldKey);
+			}
 			if (replyVisible === true) bound.replyVisible = true;
 			if (!bound.lifecycle.onFrame && frame.assistantText && frame.eventId && !frame.steerEcho) {
 				const key = `${sessionId}:${frame.eventId}`;

@@ -1768,6 +1768,7 @@ for (const terminal of [
 			sessionPort.emitAssistant(send.sessionId, held, "media-intermediate", send.opRef);
 			await Bun.sleep(100);
 			expect(messages()).toEqual([]);
+			expect(JSON.parse(database.core.metaGet(`held-files:${send.opRef}`) ?? "[]")).toEqual([attachment]);
 			const final = terminal === "repeated directive" ? `Finished.\n${directive}` : terminal;
 			if (terminal === "failure after stop") sessionPort.fail(send.opRef, "runtime failed after writing the answer");
 			else sessionPort.complete(send.opRef, final);
@@ -1776,6 +1777,7 @@ for (const terminal of [
 				await Bun.sleep(5);
 			const uploads = messages().filter((frame) => frame.payload.file);
 			expect(uploads).toHaveLength(1);
+			expect(database.core.metaGet(`held-files:${send.opRef}`)).toBeUndefined();
 			expect(uploads[0].payload.file).toMatchObject({ path: await realpath(attachment), name: "report.txt" });
 			expect(uploads[0].payload.deliveryId).toStartWith("gw-f-");
 			expect(

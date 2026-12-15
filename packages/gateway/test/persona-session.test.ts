@@ -1191,7 +1191,7 @@ test("a turn that fails with a tool still running names the tool and hands over 
 	const probes: number[] = [];
 	port.fetchAssistantSince = async (input) => {
 		probes.push(input.notBeforeMs);
-		return { text: "the answer written before the tool hung", pages: 1, complete: true };
+		return { text: "the answer written before the tool hung", pages: 1, complete: true, stopReason: "stop" };
 	};
 	enqueue("tool-timeout", "check the 1password session");
 	await manager.notifyInbound(KEY);
@@ -1215,6 +1215,53 @@ test("a turn that fails with a tool still running names the tool and hands over 
 	expect(terminalLine2).toContain("open_tool=bash open_tool_elapsed_ms=300000");
 	expect(logs.some((line) => line.startsWith("failed_turn_answer_recovered "))).toBe(true);
 });
+
+for (const held of [false, true]) {
+	test(`failed-turn transcript recovery rejects a non-concluded answer (held=${held})`, async () => {
+		const now = 1_000_000;
+		const port = new ScriptedSessionPort();
+		const failures: { notice: string; recovered?: string }[] = [];
+		home = await mkdtemp(join(tmpdir(), "gajaeway-persona-session-"));
+		database = await Store.open(join(home, "gateway.db"));
+		registerFixtureBindings(port);
+		manager = new PersonaSessionManager({
+			database,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			now: () => now,
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onFrame: () => (held ? "held" : undefined),
+				onFailure: ({ error, recoveredText }) => {
+					failures.push({
+						notice: formatFailureNotice(error),
+						...(recoveredText ? { recovered: recoveredText } : {}),
+					});
+				},
+			}),
+		});
+		port.fetchAssistantSince = async () => ({
+			text: "partial narration",
+			pages: 1,
+			complete: true,
+			stopReason: "toolUse",
+		});
+		enqueue(held ? "held-provenance" : "plain-failure", "do work");
+		await manager.notifyInbound(KEY);
+		const first = port.sends[0]!;
+		if (held) {
+			port.emitAssistant(first.sessionId, "partial narration", "held-frame", first.opRef);
+			await eventually(
+				() => database!.core.metaGet(`held-output:${first.opRef}`) !== undefined,
+				"held provenance was not persisted",
+			);
+		}
+		port.fail(first.opRef, "Agent run failed after execution started.", { code: "prompt_failed" });
+		await eventually(() => failures.length === 1, "failure did not reach the lifecycle");
+		expect(failures[0]!.recovered).toBeUndefined();
+	});
+}
 
 test("a failed turn whose answer already reached the tail neither re-reads the transcript nor blames a finished tool", async () => {
 	const port = new ScriptedSessionPort();

@@ -169,7 +169,10 @@ async function withRunningTurn(
 				});
 				port.complete(send.opRef, text);
 				stream.host({ type: "agent_end", ...correlation, outcome: { reason: "end_turn" } });
-				await eventually(() => messages().includes(text), "terminal answer was not delivered");
+				await eventually(
+					() => messages().some((message) => message === text || message.startsWith(`${text}\n`)),
+					"terminal answer was not delivered",
+				);
 			},
 			messages,
 			notifications: () => notify.mock.calls.length,
@@ -231,7 +234,8 @@ test("real tail: handoff and wake echoes cannot unlock speech; work steps preser
 		await h.message("assistant", "answer", "The fix preserves ordering.");
 		await eventually(() => h.messages().includes("The fix preserves ordering."), "steer reply was lost");
 		await h.finish("Finished.");
-		expect(h.messages()).toEqual(["The fix preserves ordering.", "Finished."]);
+		// Held Discord MEDIA rides native terminal text; the adapter validates it there.
+		expect(h.messages()).toEqual(["The fix preserves ordering.", "Finished.\nMEDIA:/tmp/private.txt"]);
 	});
 });
 

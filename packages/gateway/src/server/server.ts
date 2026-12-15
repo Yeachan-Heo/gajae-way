@@ -3878,7 +3878,25 @@ async function createInboundTurnLifecycle(
 	/** Requested paths this turn already handled, so the terminal pass and the cap see each file once. */
 	const filesHandled = new Set<string>();
 	/** Held attachment requests are validated and delivered through the normal terminal file path. */
-	const heldFiles = new Set<string>();
+	const heldFilesMetaKey = `held-files:${input.turn.opRef}`;
+	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
+	const readMetaList = (metaKey: string): string[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+		} catch {
+			return [];
+		}
+	};
+	const writeMetaList = (metaKey: string, values: Iterable<string>) => {
+		const list = [...values];
+		if (list.length === 0) options.database.core.metaDelete(metaKey);
+		else options.database.core.metaSet(metaKey, JSON.stringify(list));
+	};
+	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
+	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -3956,6 +3974,7 @@ async function createInboundTurnLifecycle(
 			if (source !== "terminal") return;
 			await deliverFiles([...heldFiles], inboundThreadRoot);
 			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
 		};
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
@@ -3963,6 +3982,13 @@ async function createInboundTurnLifecycle(
 		const routed = extractRoutingBlocks(rawMessage);
 		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
 		let message = routed.text;
+		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			const already = new Set(parseFileReply(message)?.paths ?? []);
+			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
+			if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+			heldNativeMedia.clear();
+			writeMetaList(heldMediaMetaKey, []);
+		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
 			await handOffAll(handoffsAfterDelivery);
@@ -4058,7 +4084,14 @@ async function createInboundTurnLifecycle(
 		// the text for an adapter that attaches them natively.
 		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
 		if (fileReply) message = fileReply.body;
-		if (source === "held") for (const path of fileReply?.paths ?? []) heldFiles.add(path);
+		if (source === "held") {
+			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
+			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
+			if (!platformSupportsFiles(origin.platform)) {
+				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
+				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
+			}
+		}
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
 		// part is judged by whether it CLOSES with the token, not whether it equals
@@ -4208,6 +4241,7 @@ async function createInboundTurnLifecycle(
 		if (source === "terminal") {
 			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
 			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
 		}
 		await handOffAll(handoffsAfterDelivery);
 		if (source === "held" && (local.length > 0 || fileReply?.paths.length)) return "held" as const;

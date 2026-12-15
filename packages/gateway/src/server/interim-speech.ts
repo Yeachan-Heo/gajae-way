@@ -15,7 +15,7 @@
  * unconditionally outside this gate.
  */
 
-import { isSilenceToken, isSilentOutput, parseFileReply } from "@gajae-gateway/protocol";
+import { isSilenceToken, isSilentOutput, parseFileReply, parseReactionReply } from "@gajae-gateway/protocol";
 
 // The host echoes the user row but doesn't tag subsequent prose with a
 // reply-to ID. Keep the procedural backstop even with a pending echo.
@@ -25,8 +25,12 @@ const workProgress =
 	/^(?:(?:now|next|first|then)[,:]?\s+)?(?:i(?:['’]m| am) )?(?:still )?(?:checking|looking|reading|inspecting|reviewing|scanning|searching|querying|grepping|opening|examining|digging|pulling up|verifying|editing|updating|patching|running|testing|writing|applying|building|working)\b(?!\s+(?:good|great|fine|ok|okay|solid|clean|promising|bad|rough|off|weird|sane)\b)/i;
 
 function isWorkStep(text: string): boolean {
-	const body = parseFileReply(text)?.body ?? text;
-	if (!body.trim()) return true;
+	const reactionReply = parseReactionReply(text);
+	const withoutReaction = reactionReply?.body ?? text;
+	const body = parseFileReply(withoutReaction)?.body ?? withoutReaction;
+	// Reaction-only output is a directive reply (the caller restores its credit);
+	// a file-only directive is held work output.
+	if (!body.trim()) return reactionReply === undefined;
 	return body.split(/[\n!?…]+|\.(?:\s+|$)/).every((part) => {
 		const sentence = part.trim();
 		return (

@@ -89,3 +89,10 @@ test("multiple steers reset the state: each steer unlocks one delivery", () => {
 	expect(gate.admit("second response")).toEqual({ deliver: true });
 	expect(gate.admit("not delivered again")).toEqual({ deliver: false, reason: "narration" });
 });
+
+test("reaction-prefixed work narration leaves the pending steer credit for the next answer", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	expect(gate.admit("[REACT:eyes] I'm checking the logs.")).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("The certificate expired yesterday.")).toEqual({ deliver: true });
+});
