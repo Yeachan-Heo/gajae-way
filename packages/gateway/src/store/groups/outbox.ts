@@ -92,7 +92,10 @@ export class OutboxGroup {
 	readonly #db: GroupDb;
 	readonly #journal: JournalGroup;
 
-	constructor(core: StoreCore) {
+	constructor(
+		core: StoreCore,
+		private readonly onConfirmed?: (tx: WriteTx, id: string) => void,
+	) {
 		this.#db = core.groupDb("outbox");
 		this.#journal = new JournalGroup(core);
 	}
@@ -158,12 +161,19 @@ export class OutboxGroup {
 		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts);
 	}
 
+	/** Cancel a queued notice whose obligation has resolved; never rewrite a posted or in-flight delivery. */
+	expirePending(tx: WriteTx, deliveryId: string): void {
+		if (this.get(deliveryId)?.state !== "pending") return;
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+	}
+
 	/** Terminal states are monotonic: late duplicate confirms/fails cannot rewrite them. */
 	confirm(tx: WriteTx, deliveryId: string): LedgerOutcome {
 		const row = this.get(deliveryId);
 		if (!row) return "unknown";
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
+		this.onConfirmed?.(tx, deliveryId);
 		return "transitioned";
 	}
 

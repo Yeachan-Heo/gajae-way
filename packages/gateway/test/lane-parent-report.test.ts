@@ -403,8 +403,8 @@ function createMonitor(
 
 async function captureParentLog<T>(run: () => Promise<T>): Promise<{ readonly value: T; readonly lines: string[] }> {
 	const lines: string[] = [];
-	const original = console.error;
-	console.error = (...args: unknown[]) => {
+	const original = console.info;
+	console.info = (...args: unknown[]) => {
 		const line = args.map(String).join(" ");
 		if (line.startsWith("work_parent_")) lines.push(line);
 		original(...args);
@@ -412,7 +412,7 @@ async function captureParentLog<T>(run: () => Promise<T>): Promise<{ readonly va
 	try {
 		return { value: await run(), lines };
 	} finally {
-		console.error = original;
+		console.info = original;
 	}
 }
 

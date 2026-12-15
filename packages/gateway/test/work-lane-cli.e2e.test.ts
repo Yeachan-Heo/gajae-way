@@ -269,7 +269,7 @@ test("SDK request timeout does not cancel a gated start over the real socket", a
 		expect(outcome).toHaveProperty("error");
 		const error = "error" in outcome ? outcome.error : undefined;
 		expect(error).toBeInstanceOf(ProtocolError);
-		expect(error).toMatchObject({ code: "verb_failed", message: "request timed out after 1000ms" });
+		expect(error).toMatchObject({ code: "verb_failed", message: "request timed out after 1000ms (work.start)" });
 
 		const admitting = await client.request<WorkStatusResult>("work.status", { name: "sdk-timeout" });
 		expect(admitting).toMatchObject({

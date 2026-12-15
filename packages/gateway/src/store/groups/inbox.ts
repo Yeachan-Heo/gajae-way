@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { OpsCycleResult } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -6,6 +8,17 @@ export const INBOUND_TURN_STATES = ["bound", "accepted", "done"] as const;
 export type InboundTurnState = (typeof INBOUND_TURN_STATES)[number];
 export const INBOUND_TURN_ROLES = ["trigger", "steer"] as const;
 export type InboundTurnRole = (typeof INBOUND_TURN_ROLES)[number];
+
+export const INBOX_RECONCILIATION_PREFIX = "inbox_reconciliation:";
+export type InboxReconciliationReceipt = OpsCycleResult["inboxReconciliations"][number];
+
+export function inboxReconciliationKey(messageId: string, epoch: number, opRef?: string): string {
+	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify(opRef === undefined ? [messageId, epoch] : [messageId, epoch, opRef])}`;
+}
+
+export function inboxReconciliationNoticeId(messageId: string, epoch: number): string {
+	return `gw-s-${createHash("sha256").update(inboxReconciliationKey(messageId, epoch)).digest("hex").slice(0, 32)}`;
+}
 
 /** One durable platform or lane-report message and its turn lifecycle. */
 export interface InboundMessageRow {
@@ -436,6 +449,67 @@ export class InboxGroup {
 		return row ?? undefined;
 	}
 
+	/** Any prompt journal entry contradicts a missing send stamp; fail closed across authorities. */
+	promptJournalPresent(opRef: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM broker_operations WHERE operation = 'turn.prompt' AND operation_ref = ? LIMIT 1")
+				.get(opRef) !== null
+		);
+	}
+
+	/** Only triggers own terminal receipts. Held steers have separate recovery after terminal. */
+	reconciliationCandidates(cutoff: string, cursor: string): InboundMessageRow[] {
+		return this.#db
+			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
+			WHERE state = 'pending' AND turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')
+			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
+			AND ${REPLAYABLE_INBOUND}
+			ORDER BY (received_at, message_id) <= (json_extract(?, '$[0]'), json_extract(?, '$[1]')),
+				received_at, message_id LIMIT 100`)
+			.all(cutoff, cursor, cursor) as InboundMessageRow[];
+	}
+
+	/**
+	 * Private operator evidence, not a ledger export: at most 100 receipts / 64 KiB
+	 * of JSON, held first, then newest checkedAt, with key as a stable tie-breaker.
+	 * Oversized receipts are omitted whole, never stripped of evidence. SQL bounds
+	 * both row materialization and bytes before JSON reaches the process.
+	 * This is projection compaction only: every durable receipt survives inbox
+	 * retention, including omitted/held receipts and the keys suppressing replay.
+	 * No age-based deletion is safe evidence of resolution; cycle reads never prune.
+	 */
+	reconciliationReceipts(): InboxReconciliationReceipt[] {
+		const maxBytes = 64 * 1024;
+		const rows = this.#db
+			.prepare(`SELECT value FROM (
+				SELECT *, SUM(bytes + 1) OVER (
+					ORDER BY held DESC, checked_at DESC, key ROWS UNBOUNDED PRECEDING
+				) AS total_bytes FROM (
+					SELECT key, value, length(CAST(value AS BLOB)) AS bytes,
+						json_extract(value, '$.outcome') = 'held' AS held,
+						json_extract(value, '$.checkedAt') AS checked_at
+					FROM meta WHERE key >= ? AND key < ?
+					AND length(CAST(value AS BLOB)) <= ?
+					ORDER BY held DESC, checked_at DESC, key LIMIT 100
+				)
+			) WHERE total_bytes + 1 <= ?
+			ORDER BY held DESC, checked_at DESC, key`)
+			.all(INBOX_RECONCILIATION_PREFIX, "inbox_reconciliation;", maxBytes - 2, maxBytes) as Array<{
+			value: string;
+		}>;
+		const receipts: InboxReconciliationReceipt[] = [];
+		let bytes = 2;
+		for (const row of rows) {
+			const receipt = JSON.parse(row.value) as InboxReconciliationReceipt;
+			const size = Buffer.byteLength(JSON.stringify(receipt)) + (receipts.length === 0 ? 0 : 1);
+			if (bytes + size > maxBytes) break;
+			receipts.push(receipt);
+			bytes += size;
+		}
+		return receipts;
+	}
+
 	hasPendingAgentRunNotice(originKey: string): boolean {
 		return (
 			this.#db
@@ -841,7 +915,8 @@ export class InboxGroup {
 
 	/**
 	 * Platform messages from non-bot authors still pending since `cutoff` or
-	 * earlier with no confirmed reply on their origin since they arrived (#688).
+	 * earlier. Bound/accepted obligations need individual settlement; otherwise
+	 * a confirmed reply on their origin since arrival suffices (#688).
 	 * Gateway hold notices (gw-h-) and silence alerts (gw-s-) are not replies.
 	 * Declined (policy-ignored) messages never enter the queue; thread mutes are
 	 * judged by the caller with the intake's own per-message mute key.
@@ -860,12 +935,12 @@ export class InboxGroup {
 				WHERE source = 'platform' AND state = 'pending' AND received_at <= ?
 					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
 					AND ${REPLAYABLE_INBOUND}
-					AND NOT EXISTS (
+					AND (turn_state IN ('bound', 'accepted') OR NOT EXISTS (
 						SELECT 1 FROM deliveries d
 						WHERE d.origin_key = inbound_messages.origin_key AND d.state = 'confirmed'
 							AND d.created_at >= inbound_messages.received_at
 							AND d.delivery_id NOT LIKE 'gw-h-%' AND d.delivery_id NOT LIKE 'gw-s-%'
-				)
+				))
 				ORDER BY origin_key, received_at, rowid`,
 			)
 			.all(cutoff) as Array<{
