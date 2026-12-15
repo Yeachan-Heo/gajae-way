@@ -468,6 +468,8 @@ export class WorkLaneManager {
 			};
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
+			const prefix = `work_delivery:${opRef}:`;
+			this.#db.core.metaDeleteRange(tx, prefix, `${prefix}\uffff`);
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
 			if (settled.runtime.decision === "reported" && admission?.kind === "persona") {
 				workAssert(
@@ -1340,12 +1342,14 @@ export class WorkLaneManager {
 		let refusalCode: string | undefined;
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
+		const standing = this.#activeDirectives(runtime);
+		this.#markDelivery(opRef, standing, "pending");
 		try {
 			const receipt = await this.#port.send({
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: this.#withDirectives(input.text, runtime),
+				text: standing.length ? `${directiveText(standing, "standing")}\n\n${input.text}` : input.text,
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(notice ? { systemPreamble: notice.text } : {}),
 				codingRegister: true,
@@ -1394,6 +1398,7 @@ export class WorkLaneManager {
 			this.#live();
 			throw workError("work send acceptance uncertain", "send_acceptance_uncertain", runtime);
 		}
+		this.#markDelivery(opRef, standing, accepted ? "confirmed" : "uncertain");
 		// Detect provably undelivered sends: transport_unavailable AND session has no record of the operation
 		// AND broker-reported activity is idle AND session has no accepted command/user turn for this clientRef.
 		// Missing/unreported activity counts as NOT idle (per #779 rule).
@@ -1567,23 +1572,22 @@ export class WorkLaneManager {
 					reasonCode: "directive_limit",
 				},
 			);
-		const directive: WorkDirective = {
-			id: this.#newDirectiveId(),
-			scope,
-			text: text.trim(),
-			createdAt: this.#at(),
-		};
-		this.#db.core.metaSet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`, JSON.stringify(directive));
-		const names = new Set<string>();
+		const directive = this.#insertDirective(scope, text.trim());
+		const attempts = new Map<string, string>();
 		for (const runtime of this.#db.work.workAttemptOpen(1000)) {
 			if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
 			if (directiveApplies(directive, laneDirectiveScope(runtime)))
-				names.add(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length));
+				attempts.set(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length), runtime.opRef);
 		}
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
-		for (const name of names) {
+		for (const [name, opRef] of attempts) {
 			try {
-				const result = await this.steer({ name, text: directiveText([directive], "new") });
+				await this.recover();
+				if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`) === undefined) {
+					propagated.push({ name, steered: false, reason: "directive_removed" });
+					continue;
+				}
+				const result = await this.#deliverDirectives(name, opRef, [directive], "new");
 				propagated.push(result.steered ? { name, steered: true } : { name, steered: false, reason: result.reason });
 			} catch (error) {
 				const reason =
@@ -1598,10 +1602,11 @@ export class WorkLaneManager {
 		);
 		return { directives: visible(), propagated };
 	}
-	#newDirectiveId(): string {
+	#insertDirective(scope: string, text: string): WorkDirective {
 		for (let attempt = 0; attempt < 10; attempt++) {
 			const id = `wd-${randomUUID().replaceAll("-", "")}`;
-			if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${id}`) === undefined) return id;
+			const directive = { id, scope, text, createdAt: this.#at() };
+			if (this.#db.core.metaInsert(`${DIRECTIVE_KEY_PREFIX}${id}`, JSON.stringify(directive))) return directive;
 		}
 		throw new ProtocolError("verb_failed", "cannot generate unique directive ID");
 	}
@@ -1631,9 +1636,29 @@ export class WorkLaneManager {
 		const scope = laneDirectiveScope(runtime);
 		return this.#directives().filter((directive) => directiveApplies(directive, scope));
 	}
-	#withDirectives(text: string, runtime: WorkAttemptRuntime): string {
-		const active = this.#activeDirectives(runtime);
-		return active.length === 0 ? text : `${directiveText(active, "standing")}\n\n${text}`;
+	#markDelivery(opRef: string, directives: WorkDirective[], state: "pending" | "uncertain" | "confirmed"): void {
+		if (!directives.length || this.#db.work.workAttemptGet(opRef)?.settledAt) return;
+		for (const { id } of directives) this.#db.core.metaSet(`work_delivery:${opRef}:${id}`, state);
+	}
+	async #deliverDirectives(
+		name: string,
+		opRef: string,
+		directives: WorkDirective[],
+		mode: "new" | "recovery_reconciliation",
+	) {
+		const missing = directives.filter(
+			({ id }) => this.#db.core.metaGet(`work_delivery:${opRef}:${id}`) !== "confirmed",
+		);
+		if (!missing.length) return { steered: true } as const;
+		this.#markDelivery(opRef, missing, "pending");
+		try {
+			const result = await this.#steerAttempt(name, opRef, directiveText(missing, mode));
+			if (result.steered) this.#markDelivery(opRef, missing, "confirmed");
+			return result;
+		} catch (error) {
+			this.#markDelivery(opRef, missing, "uncertain");
+			throw error;
+		}
 	}
 	async #reconcileDirectivesForAttempt(runtime: WorkAttemptRuntime): Promise<void> {
 		const active = this.#activeDirectives(runtime);
@@ -1641,7 +1666,7 @@ export class WorkLaneManager {
 		const name = runtime.sessionKey.slice(WORK_SESSION_PREFIX.length);
 		// Public steer waits on this recovery. Target only the attempt we adopted.
 		try {
-			const result = await this.#steerAttempt(name, runtime.opRef, directiveText(active, "recovery_reconciliation"));
+			const result = await this.#deliverDirectives(name, runtime.opRef, active, "recovery_reconciliation");
 			if (result.steered) return;
 		} catch {
 			// Uncertain delivery must not prevent observation of the live attempt.
@@ -3439,7 +3464,7 @@ function makeRuntime(
 const WORK_SESSION_PREFIX = "work/task/";
 const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
-const DIRECTIVE_ID = /^wd-[0-9a-f]+$/;
+const DIRECTIVE_ID = /^wd-(?:[0-9a-f]{8}|[0-9a-f]{32})$/;
 const MAX_DIRECTIVE_CHARS = 2_000;
 const MAX_DIRECTIVES_PER_SCOPE = 50;
 
