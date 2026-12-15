@@ -2079,7 +2079,7 @@ describe("memory async operations (#473)", () => {
 		try {
 			const result = await pollMemoryOp(client, "gw-ml-still-running", 20, 10);
 			expect(result.status).toBe("still_running");
-			expect(result.elapsedMs).toBeGreaterThanOrEqual(20);
+			expect(result.elapsedMs).toBe(polls * 15);
 			expect(polls).toBeGreaterThan(0);
 			expect(errors.join("\n")).toContain("gajaeway memory status gw-ml-still-running");
 		} finally {
