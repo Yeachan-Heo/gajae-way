@@ -1531,19 +1531,16 @@ export class MonitorPropagator {
 							const isTimeout = isBindTimeoutError(bindError);
 							const isSessionGone = isSessionUnavailable(bindError);
 							const isPendingWithoutSession = pendingCreate && !sessionExists;
-							// A pending session.create whose outcome is unknown (broker_unavailable)
-							// is exactly the torn-create case bound recovery exists for: the create
-							// may have applied on the broker while the response was lost, so the
-							// binding must rotate instead of retrying a possibly-poisoned epoch.
-							const isTornPendingCreate = pendingCreate && isBrokerUnavailable(bindError);
+							// The create journal stays pending through Router indexing. Once the
+							// session ID is persisted, a broker outage is not a torn create.
 							const isPureBrokerUnavailable = !isTimeout && isBrokerUnavailable(bindError);
 							const countBindFailure =
-								(isTimeout || isSessionGone || isPendingWithoutSession || isTornPendingCreate) &&
+								(isTimeout || isSessionGone || isPendingWithoutSession) &&
 								!(
 									bindError instanceof GjcCliError &&
 									bindError.diagnostics.includes("lifecycle_legacy_history_ambiguous")
 								) &&
-								!(bindError instanceof BrokerAuthorityError || (isPureBrokerUnavailable && !isTornPendingCreate));
+								!(bindError instanceof BrokerAuthorityError || (isPureBrokerUnavailable && !isPendingWithoutSession));
 							if (countBindFailure) {
 								if (safety.bindTimeoutEpoch !== boundEpoch) {
 									safety.bindTimeoutFailures = 0;

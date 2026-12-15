@@ -34,6 +34,7 @@ test("session readiness deadlines rotate a persisted cold monitor binding exactl
 		const origin = `monitor/eventtype/test.readiness_timeout/parent=${monitor.monitorId}`;
 		const attemptedEpochs: number[] = [];
 		const port: Partial<SessionPort> = {
+			hasPendingSessionCreate: ({ epoch }) => epoch === 0,
 			bind: async (input) => {
 				attemptedEpochs.push(input.epoch);
 				const sessionId = `cold-session-${input.epoch}`;
@@ -1678,9 +1679,10 @@ test("a session-gone bind error on an existing session rotates after the thresho
 	}
 });
 
-for (const [label, makeError] of [
-	["broker_unavailable", () => new GjcCliUnavailableError("broker_unavailable: host restarting")] as const,
-	["BrokerAuthorityError", () => new BrokerAuthorityError("unowned_session")] as const,
+for (const [label, makeError, pending] of [
+	["broker_unavailable", () => new GjcCliUnavailableError("broker_unavailable: host restarting"), false],
+	["broker_outage_during_indexing", () => new GjcCliUnavailableError("broker_unavailable: host restarting"), true],
+	["BrokerAuthorityError", () => new BrokerAuthorityError("unowned_session"), false],
 ] as const) {
 	test(`${label} bind errors never rotate an existing monitor binding (issue #780 P2 #1)`, async () => {
 		const home = await mkdtemp(join(tmpdir(), `gajaeway-monitor-no-rotate-${label}-`));
@@ -1699,6 +1701,7 @@ for (const [label, makeError] of [
 			});
 			const attemptedEpochs: number[] = [];
 			const port: Partial<SessionPort> = {
+				hasPendingSessionCreate: ({ epoch }) => pending && epoch === 0,
 				bind: async (input) => {
 					attemptedEpochs.push(input.epoch);
 					throw makeError();
