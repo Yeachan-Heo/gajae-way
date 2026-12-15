@@ -56,7 +56,7 @@ import {
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { DeliveryService } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, DeliveryService } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -133,7 +133,7 @@ import {
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
-import type { ExpiredDeliveryRow } from "../store/groups/outbox";
+import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -604,43 +604,32 @@ async function releaseOrTransferRestartDrain(runtime: Runtime, restartId: string
 	return (await runtime.personaSessions.cancelRestartDrain(restartId)) ? "cancelled" : "not_active";
 }
 
-async function waitForRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): Promise<void> {
+// Reconnect replays the durable outbox. Only a live dispatch needs time to ACK;
+// neither the age of the original reply nor a drain is evidence of failure.
+function awaitingRestartAck(delivery: DeliveryRow, now: number): boolean {
+	return delivery.state === "inflight" && now - Date.parse(delivery.updatedAt) < ACK_TIMEOUT_MS;
+}
+
+// Register before actor settlement, but wait only in the aggregate drain so
+// live replies reach the same deadline diagnostics as pre-drain deliveries.
+function trackRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): void {
 	const deliveryIds = terminalDeliveryId === null ? [] : terminalDeliveryIds(terminalDeliveryId);
 	if (deliveryIds.length === 0) return;
 	for (const id of deliveryIds) runtime.restartTerminalDeliveryIds.add(id);
-	let probeFailureLogged = false;
-	while (!runtime.stopping) {
-		try {
-			const deliveries = runtime.delivery.getMany(deliveryIds);
-			const settled =
-				deliveries.length === deliveryIds.length &&
-				deliveries.every((delivery) => delivery.state === "confirmed" || delivery.state === "expired");
-			for (const delivery of deliveries)
-				if (delivery.state === "confirmed" || delivery.state === "expired")
-					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-			if (settled) return;
-		} catch (error) {
-			if (!probeFailureLogged) {
-				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
-				probeFailureLogged = true;
-			}
-		}
-		if (!runtime.personaSessions.restartDrainActive) return;
-		await Bun.sleep(25);
+	try {
+		for (const delivery of runtime.delivery.getMany(deliveryIds))
+			if (delivery.state === "confirmed" || delivery.state === "expired")
+				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
+	} catch (error) {
+		console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
 	}
 }
 
 async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Store, waitMs: number): Promise<boolean> {
 	const deadline = Date.now() + waitMs;
 	let probeFailureLogged = false;
-	const ACK_TIMEOUT_MS = 60 * 1_000; // must match ACK_TIMEOUT_MS in outbox.ts
-	const MIN_DELIVERY_AGE_FOR_FORCE_FAIL_MS = 2 * 1_000; // force-fail deliveries at least 2s old
 	try {
 		for (const id of database.outbox.unsettledTerminalDeliveryIds()) runtime.restartTerminalDeliveryIds.add(id);
-		const deliveries = runtime.delivery.getMany([...runtime.restartTerminalDeliveryIds]);
-		for (const delivery of deliveries)
-			if (delivery.state === "confirmed" || delivery.state === "expired")
-				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
 	} catch (error) {
 		console.error(`restart terminal delivery index failed: ${diagnostic(error)}`);
 		return false;
@@ -651,43 +640,20 @@ async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Stor
 		try {
 			const now = Date.now();
 			const deliveries = runtime.delivery.getMany(deliveryIds);
-			for (const delivery of deliveries) {
-				if (delivery.state === "confirmed" || delivery.state === "expired") {
+			for (const delivery of deliveries)
+				if (delivery.state === "confirmed" || delivery.state === "expired")
 					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-					continue;
+			const ready =
+				deliveries.length === deliveryIds.length && !deliveries.some((delivery) => awaitingRestartAck(delivery, now));
+			if (ready || Date.now() >= deadline) {
+				for (const delivery of deliveries) {
+					if (!runtime.restartTerminalDeliveryIds.has(delivery.deliveryId)) continue;
+					console.warn(
+						`restart terminal delivery ${ready ? "deferred" : "unsettled"}: deliveryId=${safeDiagnosticField(delivery.deliveryId)} state=${delivery.state} adapter=${safeDiagnosticField(delivery.originKey.split("/")[0] ?? "unknown")} attempts=${delivery.attempts}`,
+					);
 				}
-				// Check if delivery is old enough and stuck in an unsettled state
-				const deliveryAge = now - Date.parse(delivery.createdAt);
-				const timeSinceUpdate = now - Date.parse(delivery.updatedAt);
-				const shouldForceFailInflight =
-					delivery.state === "inflight" && (timeSinceUpdate >= ACK_TIMEOUT_MS || deliveryAge >= ACK_TIMEOUT_MS);
-				const shouldForceFailAmbiguous =
-					delivery.state === "failed_ambiguous" && deliveryAge >= MIN_DELIVERY_AGE_FOR_FORCE_FAIL_MS;
-
-				if (shouldForceFailInflight) {
-					database.transaction((tx) =>
-						database.outbox.fail(tx, delivery.deliveryId, true, "restart drain: adapter ack timeout"),
-					);
-					console.info(
-						`restart terminal delivery failed during drain: deliveryId=${delivery.deliveryId} state=inflight age=${deliveryAge}ms updated=${timeSinceUpdate}ms`,
-					);
-					// Reload delivery state after update
-					const updated = runtime.delivery.get(delivery.deliveryId);
-					if (updated?.state === "expired") runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-				} else if (shouldForceFailAmbiguous) {
-					database.transaction((tx) =>
-						database.outbox.fail(tx, delivery.deliveryId, false, "restart drain: unresolved failure"),
-					);
-					console.info(
-						`restart terminal delivery failed during drain: deliveryId=${delivery.deliveryId} state=failed_ambiguous age=${deliveryAge}ms attempts=${delivery.attempts}`,
-					);
-					// Reload delivery state after update
-					const updated = runtime.delivery.get(delivery.deliveryId);
-					if (updated?.state === "expired") runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-				}
+				return ready;
 			}
-			if (deliveries.length === deliveryIds.length && deliveries.every((delivery) => delivery.state === "confirmed"))
-				return true;
 		} catch (error) {
 			if (!probeFailureLogged) {
 				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
@@ -4459,7 +4425,7 @@ async function createInboundTurnLifecycle(
 	};
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
-		if (nonLoopback) await waitForRestartTerminalDelivery(runtime, terminalDeliveryId);
+		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
 		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does

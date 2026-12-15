@@ -2734,6 +2734,53 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 			throw new Error("terminal reply was not persisted by the first gateway");
 		const deliveryId = terminalReply.payload.deliveryId;
 		expect(firstDatabase.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		// An old reply can have a live retry. Only the latest dispatch starts its ACK clock.
+		const ageReply = firstDatabase.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?");
+		firstDatabase.transaction((tx) => {
+			ageReply.run(tx, new Date(Date.now() - 90_000).toISOString(), deliveryId);
+			firstDatabase.outbox.fail(tx, deliveryId, false);
+		});
+		const prepare = async (id: string) => {
+			firstClient.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "gateway.restart.prepare",
+				params: { restartId: "retry-drain", waitMs: 80 },
+			});
+			await firstClient.waitForFrame(id);
+			return firstClient.frames.find((frame) => frame.id === id);
+		};
+		const pending = firstDatabase.outbox.get(deliveryId);
+		expect((await prepare("pending-retry"))?.result).toEqual({ ready: true, drained: true });
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(pending);
+		firstDatabase.transaction((tx) => {
+			for (let i = 0; i < 2; i++) {
+				firstDatabase.outbox.markInflight(tx, deliveryId);
+				firstDatabase.outbox.fail(tx, deliveryId, true);
+			}
+			firstDatabase.outbox.markInflight(tx, deliveryId);
+		});
+		const live = firstDatabase.outbox.get(deliveryId);
+		const liveResult = await prepare("live-retry");
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(live);
+		expect(liveResult?.error?.code).toBe("verb_failed");
+
+		const ageDispatch = firstDatabase.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = created_at WHERE delivery_id = ?");
+		firstDatabase.transaction((tx) => ageDispatch.run(tx, deliveryId));
+		const overdue = firstDatabase.outbox.get(deliveryId);
+		expect((await prepare("overdue-retry"))?.result).toEqual({ ready: true, drained: true });
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(overdue);
+
+		firstDatabase.transaction((tx) => firstDatabase.outbox.fail(tx, deliveryId, true));
+		const ambiguous = firstDatabase.outbox.get(deliveryId);
+		const deferred = await prepare("ambiguous-retry");
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(ambiguous);
+		expect(deferred?.result).toEqual({ ready: true, drained: true });
 		const oldTriggerAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1_000).toISOString();
 		const triggerRows = firstDatabase.core
 			.groupDb("inbox")
@@ -2754,6 +2801,7 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		client = await connect(config.socketPath);
 		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 		await waitFor(client.frames, 1);
+		database.transaction((tx) => database.outbox.markInflight(tx, deliveryId));
 		client.send({
 			v: "0.1",
 			type: "request",
@@ -2762,6 +2810,17 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 			params: { restartId: "durable-terminal", waitMs: 40 },
 		});
 		await client.waitForFrame("prepare-after-gateway-restart");
+		expect(client.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "durable terminal reply",
+					redelivered: true,
+					duplicateWarning: true,
+				}),
+			}),
+		);
 		expect(client.frames.find((frame) => frame.id === "prepare-after-gateway-restart")?.error?.code).toBe(
 			"verb_failed",
 		);
