@@ -1554,7 +1554,6 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 			{
 				request: async (verb: string) => {
 					if (verb === "engagement.reaction") throw new Error("unhealthy_failed_closed");
-					if (verb === "session.modelChoices") return { choices: ["still-connected"] };
 					return {};
 				},
 			},
@@ -1571,9 +1570,9 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 		const failed = () => logs.some((line) => line.includes("engagement.reaction failed: unhealthy_failed_closed"));
 		for (let attempt = 0; attempt < 200 && !failed(); attempt++) await settle(5);
 		expect(failed()).toBe(true);
-		// Scheduling a reconnect immediately drops this client. Probe it directly:
-		// other Discord gateways can log reconnects during the same tick.
-		expect(await gateway.modelChoices("user-1")).toEqual(["still-connected"]);
+		// scheduleReconnect clears this gateway's client synchronously. Other
+		// Discord instances can log reconnects while the rejection is pending.
+		expect(gateway.gatewayAvailable()).toBe(true);
 	} finally {
 		console.error = original;
 	}

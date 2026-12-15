@@ -82,6 +82,7 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
+import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
 
@@ -216,6 +217,8 @@ export interface CheckStatusSnapshot {
 }
 
 export interface CheckStatusClient {
+	/** Only clients that rely on a named Git remote can rule out retries without one. */
+	readonly requiresGitRemote?: boolean;
 	/**
 	 * Snapshot the PR for `headSha`, preferring `prNumber` when supplied and
 	 * `branchName` when several exact-head PRs are available. Returns null only
@@ -246,6 +249,8 @@ export interface WorkLaneManagerOptions {
 	readonly notifyPersona?: (originKey: string) => void;
 	readonly deliverFallback?: (payload: ChatMessagePayload) => void;
 	readonly brokerGeneration?: () => number;
+	/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
+	readonly sweep?: SweepLimiter;
 	readonly pollMs?: number;
 	readonly waitTimeoutMs?: number;
 	/** How long consecutive host-gone verdicts must persist before a live observer settles `host_lost`. */
@@ -326,6 +331,7 @@ export class WorkLaneManager {
 	readonly #options: WorkLaneManagerOptions;
 	readonly #db: Store;
 	readonly #port: SessionPort;
+	readonly #sweep: SweepLimiter;
 	readonly #observers = new Map<string, Observer>();
 	/** Includes dropped observers no longer reachable through #observers. */
 	readonly #observerDisposals = new Set<Promise<void>>();
@@ -351,6 +357,7 @@ export class WorkLaneManager {
 		this.#options = options;
 		this.#db = options.database;
 		this.#port = options.port;
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		options.lanes.setRecoveryGate(() => this.recover());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
@@ -822,7 +829,7 @@ export class WorkLaneManager {
 				origin: callerPersona,
 				...(triggerMessageId ? { triggerMessageId } : {}),
 			};
-			console.error(
+			console.info(
 				`work_parent_resolved verb=${mode} name=${input.name} source=session kind=${mode === "start" ? "persona" : "none"}`,
 			);
 			return parent;
@@ -834,7 +841,7 @@ export class WorkLaneManager {
 			const resolved = this.#monitorTargetParent(callerMonitor);
 			const monitorLabel = callerMonitor.parentId ? ` monitor=${callerMonitor.parentId}` : "";
 			if ("parent" in resolved) {
-				console.error(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
+				console.info(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
 				return resolved.parent;
 			}
 			fallback = ` fallback=monitor_${resolved.reason}${monitorLabel}`;
@@ -857,7 +864,7 @@ export class WorkLaneManager {
 						origin: structuredClone(owner),
 						...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
 					};
-					console.error(
+					console.info(
 						`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
 					);
 					return parent;
@@ -866,7 +873,7 @@ export class WorkLaneManager {
 				/* Invalid owner origins cannot become report targets. */
 			}
 		}
-		console.error(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
+		console.info(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
 		return null;
 	}
 	#monitorTargetParent(monitorOrigin: OriginRef): { readonly parent: WorkParent } | { readonly reason: string } {
@@ -1919,7 +1926,9 @@ export class WorkLaneManager {
 		observer.timer = setTimeout(() => {
 			observer.timer = undefined;
 			if (!this.#current(observer)) return;
-			observer.task = this.#tick(observer)
+			// Observer polling is a sweep: its CLI reads share the process-wide sweep read bound.
+			observer.task = this.#sweep
+				.run(() => this.#tick(observer))
 				.then(
 					() => {
 						this.#failures.delete(opRef);
@@ -2557,6 +2566,7 @@ export class WorkLaneManager {
 					facts.branch &&
 					facts.branch !== "HEAD" &&
 					facts.pushed !== false &&
+					!facts.noCheckRepository &&
 					checks === undefined &&
 					this.#options.checkStatusClient
 				) {
@@ -2648,7 +2658,7 @@ export class WorkLaneManager {
 					: settled.parent?.kind === "lane"
 						? `lane:${settled.parent.name}`
 						: "none";
-			console.error(`work_report decision=${settled.decision} parent=${parentLabel} reportId=${settled.reportId}`);
+			console.info(`work_report decision=${settled.decision} parent=${parentLabel} reportId=${settled.reportId}`);
 			if (settled.parent?.kind === "lane" && settled.decision === "reported")
 				console.error(
 					`lane_report_transition id=${settled.reportId} parent=${settled.parent.name} from=none to=pending reason=admitted`,
@@ -3317,7 +3327,7 @@ export class WorkLaneManager {
 				let status: PromptStatusBody | undefined;
 				let statusError: unknown;
 				try {
-					status = await this.#query(runtime, observer.tail);
+					status = await this.#sweep.run(() => this.#query(runtime, observer.tail));
 				} catch (error) {
 					/* Liveness decides whether authority can be recovered. */
 					statusError = error;
@@ -3375,7 +3385,10 @@ export class WorkLaneManager {
 				}
 				let live: { live: boolean | undefined; disowned: boolean } = { live: undefined, disowned: false };
 				try {
-					live = (await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd })) ?? live;
+					live =
+						(await this.#sweep.run(
+							async () => await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd }),
+						)) ?? live;
 				} catch {
 					/* Indeterminate authority is not a replay permit. */
 				}
@@ -4210,6 +4223,7 @@ async function collectRepoFacts(
 			branch?: string;
 			/** true/false when known; null when remote probes were unavailable. */
 			pushed?: boolean | null;
+			noCheckRepository?: boolean;
 			/** Known branch head shared by every configured push URL. */
 			remoteHeadSha?: string;
 			/** null: no PR has this exact head; absent: not pushed, no client, or the lookup failed. */
@@ -4242,7 +4256,17 @@ async function collectRepoFacts(
 				.map((url) => url.trim())
 				.filter(Boolean);
 			if (pushUrlsResult.exitCode !== 0) {
+				// A direct URL push leaves no named remote. Only rule out lookup
+				// retries, not publication, when the client needs a remote.
 				result.pushed = null;
+				if (pushUrlsResult.exitCode === 2 && checkClient?.requiresGitRemote) {
+					try {
+						const remotes = await runGit(["-C", worktreePath, "remote"], { timeoutMs: timeouts.local });
+						result.noCheckRepository = remotes.exitCode === 0 && remotes.stdout.trim() === "";
+					} catch {
+						// A failed listing cannot rule out another remote.
+					}
+				}
 			} else if (pushUrls.length === 0) {
 				result.pushed = false;
 			} else {
