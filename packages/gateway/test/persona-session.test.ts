@@ -5988,10 +5988,12 @@ test("a send after a compaction or a context drop carries the session bootstrap 
 	const port = new ContextUsagePort();
 	const logs: string[] = [];
 	let rebuilt = 0;
+	let initialBootstrap: string | undefined = "bootstrap once";
 	await preambleHarness(
 		port,
 		{
 			persona: () => PERSONA,
+			bootstrap: () => initialBootstrap,
 			rebuild: async () => {
 				rebuilt++;
 				return "bootstrap again";
@@ -6000,8 +6002,8 @@ test("a send after a compaction or a context drop carries the session bootstrap 
 		(line) => logs.push(line),
 	);
 	port.percent = 5;
-	// The first send and a growing context say nothing was lost.
-	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\nbootstrap once`);
+	initialBootstrap = undefined;
 	port.percent = COMPACTION_PERCENT - 1;
 	expect(await sendTurn(port, "growing")).toBeUndefined();
 	expect(rebuilt).toBe(0);
@@ -6011,15 +6013,18 @@ test("a send after a compaction or a context drop carries the session bootstrap 
 	expect(port.compactedAfterSends).toEqual([2]);
 	expect(rebuilt).toBe(1);
 
-	// gjc compacted on its own between turns: the usage reads lower than before.
+	// Successful compaction leaves post-compaction usage unknown; the next send
+	// carries the bootstrap until a numeric baseline can be recorded.
 	port.percent = COMPACTION_PERCENT - 1;
-	expect(await sendTurn(port, "regrown")).toBeUndefined();
+	expect(await sendTurn(port, "regrown")).toBe(`${PERSONA}\n\nbootstrap again`);
+	expect(rebuilt).toBe(2);
+	// gjc compacted on its own between turns: the usage reads lower than before.
 	port.percent = COMPACTION_PERCENT - 5;
 	expect(await sendTurn(port, "shrank")).toBe(`${PERSONA}\n\nbootstrap again`);
-	expect(rebuilt).toBe(2);
+	expect(rebuilt).toBe(3);
 	expect(
 		logs.filter((line) => line.startsWith("persona_bootstrap_resent ")).map((line) => line.match(/reason=\w+/)?.[0]),
-	).toEqual(["reason=compacted", "reason=context_shrank"]);
+	).toEqual(["reason=compacted", "reason=context_shrank", "reason=context_shrank"]);
 });
 
 test("a frame-budget omission keeps the rebuild pending until a bootstrap-bearing send is accepted", async () => {
@@ -6061,9 +6066,12 @@ test("the first turn after restart rebuilds the bootstrap when it immediately co
 	expect(rebuilt).toBe(1);
 
 	port.percent = 3;
-	expect(await sendTurn(port, "growing after restart")).toBeUndefined();
+	expect(await sendTurn(port, "growing after restart")).toBe(`${PERSONA}\n\nbootstrap after restart`);
 	expect(port.compactedAfterSends).toEqual([0]);
-	expect(rebuilt).toBe(1);
+	expect(rebuilt).toBe(2);
+	port.percent = 4;
+	expect(await sendTurn(port, "after baseline")).toBeUndefined();
+	expect(rebuilt).toBe(2);
 });
 
 test("a changed persona and AGENTS.md update do not mask a context drop or replace the rebuilt bootstrap", async () => {
@@ -6080,20 +6088,20 @@ test("a changed persona and AGENTS.md update do not mask a context drop or repla
 		},
 	});
 	port.percent = COMPACTION_PERCENT - 1;
-	expect(await sendTurn(port, "first")).toBe(PERSONA);
-	expect(rebuilt).toBe(0);
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\nbootstrap again`);
+	expect(rebuilt).toBe(1);
 
 	persona = `${PERSONA}\nnew rule`;
 	agentsMdSection = "## AGENTS.md\nupdated workspace instructions";
 	port.percent = COMPACTION_PERCENT - 5;
 	expect(await sendTurn(port, "changed and shrank")).toBe(`${persona}\n\nbootstrap again\n\n${agentsMdSection}`);
-	expect(rebuilt).toBe(1);
+	expect(rebuilt).toBe(2);
 	expect(port.compactedAfterSends).toEqual([]);
 
 	agentsMdSection = undefined;
 	port.percent = COMPACTION_PERCENT - 4;
 	expect(await sendTurn(port, "growing with updated persona")).toBeUndefined();
-	expect(rebuilt).toBe(1);
+	expect(rebuilt).toBe(2);
 });
 
 test("a bootstrap that cannot be rebuilt leaves the compacted send with the persona alone", async () => {
@@ -6115,7 +6123,7 @@ test("a bootstrap that cannot be rebuilt leaves the compacted send with the pers
 	expect(await sendTurn(port, "first")).toBe(PERSONA);
 	port.percent = COMPACTION_PERCENT - 5;
 	expect(await sendTurn(port, "shrank, rebuild throws")).toBe(PERSONA);
-	expect(logs.filter((line) => line.startsWith("persona_bootstrap_resend_failed "))).toHaveLength(1);
+	expect(logs.filter((line) => line.startsWith("persona_bootstrap_resend_failed "))).toHaveLength(2);
 	outcome = "nothing";
 	port.percent = COMPACTION_PERCENT - 9;
 	expect(await sendTurn(port, "shrank, nothing to rebuild")).toBe(PERSONA);
@@ -6130,7 +6138,7 @@ test("a bootstrap that cannot be rebuilt leaves the compacted send with the pers
 test("a send that already carries the epoch's bootstrap does not rebuild it", async () => {
 	const port = new ContextUsagePort();
 	let rebuilt = 0;
-	let bootstrap: string | undefined;
+	let bootstrap: string | undefined = "bootstrap once";
 	await preambleHarness(port, {
 		persona: () => PERSONA,
 		bootstrap: () => bootstrap,
@@ -6140,11 +6148,67 @@ test("a send that already carries the epoch's bootstrap does not rebuild it", as
 		},
 	});
 	port.percent = COMPACTION_PERCENT - 1;
-	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\nbootstrap once`);
 	bootstrap = "bootstrap for the new epoch";
 	port.percent = COMPACTION_PERCENT - 5;
 	expect(await sendTurn(port, "shrank with its own bootstrap")).toBe(`${PERSONA}\n\nbootstrap for the new epoch`);
 	expect(rebuilt).toBe(0);
+});
+
+test("a pre-upgrade bootstrapped session with a completed compaction rebuilds its bootstrap once", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "base-version bootstrap";
+		},
+	});
+	// Base-version sessions persisted bootstrap completion without the new
+	// scoped context checkpoint; a completed compaction left no unresolved fence.
+	database!.core.metaDelete(`bootstrap-context:${KEY}`);
+	port.percent = 3;
+	expect(await sendTurn(port, "first after upgrade")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(1);
+	port.percent = 4;
+	expect(await sendTurn(port, "growing after migration")).toBeUndefined();
+	expect(rebuilt).toBe(1);
+});
+
+test("a bounded persona refresh also rebuilds the bootstrap after an unobserved compaction", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	let rebuilt = 0;
+	await preambleHarness(
+		port,
+		{
+			persona: () => PERSONA,
+			rebuild: async () => {
+				rebuilt++;
+				return "refresh bootstrap";
+			},
+		},
+		(line) => logs.push(line),
+	);
+	const carried: boolean[] = [];
+	for (let send = 0; send <= PERSONA_PREAMBLE_REFRESH_SENDS; send++) {
+		port.percent = 1 + send * 0.5;
+		carried.push((await sendTurn(port, `turn ${send}`))?.includes("refresh bootstrap") ?? false);
+	}
+	expect(carried.map((value, index) => (value ? index : -1)).filter((index) => index >= 0)).toEqual([
+		0,
+		PERSONA_PREAMBLE_REFRESH_SENDS,
+	]);
+	expect(rebuilt).toBe(2);
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("persona_bootstrap_resent ") &&
+				line.includes(`origin=${KEY}`) &&
+				line.includes("reason=refresh"),
+		),
+	).toBe(true);
 });
 
 test("a compaction that does not succeed still sends the turn on the same session", async () => {

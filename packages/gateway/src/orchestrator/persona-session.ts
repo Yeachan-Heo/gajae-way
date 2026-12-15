@@ -3612,10 +3612,13 @@ class OriginActor {
 			if (lifecycle.rebuildSessionBootstrap || lifecycle.sessionBootstrap) {
 				const saved = core.metaGet(checkpointKey);
 				const baseline = saved?.startsWith(scope) ? saved.slice(scope.length) : undefined;
+				const missingBaseline =
+					baseline === undefined && !lifecycle.sessionBootstrap && lifecycle.rebuildSessionBootstrap !== undefined;
 				resend =
 					context.compacted ||
 					baseline === "pending" ||
-					(context.usage !== undefined && context.usage.percent < Number(baseline));
+					missingBaseline ||
+					(baseline !== undefined && context.usage !== undefined && context.usage.percent < Number(baseline));
 				if (resend) core.metaSet(checkpointKey, `${scope}pending`);
 			}
 			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
@@ -3837,8 +3840,8 @@ class OriginActor {
 			tail.correlate(opRef, receipt);
 			this.#manager.database.transaction((tx) => {
 				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
-				if (carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap && context.usage)) {
-					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage?.percent ?? 0}`);
+				if (context.usage !== undefined && (carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap))) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
 				}
 			});
 			this.#manager.recordSessionReady(this.originKey);
@@ -5766,7 +5769,9 @@ class OriginActor {
 		return {
 			text: lifecycle.sessionBootstrap ? `${persona}\n\n${lifecycle.sessionBootstrap}` : persona,
 			next: { signature, contextPercent: contextPercent ?? 0, sendsSince: 0 },
-			contextLoss,
+			// A bounded refresh also carries the bootstrap: an in-turn compaction
+			// that regrew before sampling leaves no usage drop to detect.
+			contextLoss: contextLoss ?? (reason === "refresh" ? "refresh" : undefined),
 		};
 	}
 
