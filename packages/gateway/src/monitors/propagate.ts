@@ -1944,7 +1944,12 @@ export class MonitorPropagator {
 							// the stage, restores the memory intent from the STORED answer, and
 							// re-enqueues it via the deterministic monitor-report:<eventId> id.
 							const storedNote = this.#database.monitors.authoredOutput(entry.eventId);
-							if (storedNote !== undefined) this.#author(entry.eventId, storedNote, isSilentNote(storedNote), row);
+							if (storedNote !== undefined) {
+								// Recovery can commit its own delivery turn before a callback throws.
+								// The fresh batch must no longer fail this row under its batch id.
+								recovered.add(entry.eventId);
+								this.#author(entry.eventId, storedNote, isSilentNote(storedNote), row);
+							}
 							continue;
 						}
 						successfullyAuthoredIds.add(entry.eventId);
@@ -2101,6 +2106,7 @@ export class MonitorPropagator {
 				let transitionedFailure = false;
 				this.#database.transaction((tx) => {
 					for (const row of leased) {
+						if (recovered.has(row.event_id)) continue;
 						const failed = this.#database.monitors.eventFencedFail(
 							tx,
 							row.event_id,

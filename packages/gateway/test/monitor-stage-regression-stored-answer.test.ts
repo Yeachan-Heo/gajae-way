@@ -310,6 +310,56 @@ test("a missing monitor terminalizes a saved answer before delivery admission", 
 	}
 });
 
+test("delivery callback failure after in-flight stored-answer recovery preserves the admitted turn", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-recovery-turn-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "recovery-turn-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.changed"],
+			burstPolicy: "serialize",
+			channelTarget: { origin: target },
+		});
+		const answer = "Rollback finished: replica restored from snapshot 7.";
+		const deliveries: string[] = [];
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					const [event] = eventsFromPrompt(text);
+					if (!event) throw new Error("missing event");
+					database.transaction((tx) => database.monitors.authoredOutputCreate(tx, event.eventId, answer));
+					return JSON.stringify([{ eventId: event.eventId, note: "[SILENT]" }]);
+				},
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => {
+				deliveries.push(payload.text);
+				if (deliveries.length === 1) throw new Error("adapter unavailable after admission");
+			},
+		});
+		await pipeline.submitAwaitable(monitor.monitorId, "rollback.changed", { run: 1 });
+		expect(deliveries).toEqual([answer]);
+		const outbox = database.outbox.rows();
+		expect(outbox).toHaveLength(1);
+		await pipeline.reconcile();
+		expect(database.outbox.rows()).toHaveLength(1);
+		expect(database.monitors.eventRows()[0]).toMatchObject({ stage: "authored", batch_id: outbox[0]?.turn_id });
+		expect(deliveries).toEqual([answer]);
+	} finally {
+		pipeline?.dispose();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a fresh authoring failure in a mixed batch preserves recovered pending delivery", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-mixed-recovery-"));
 	const database = await Store.open(join(directory, "gateway.db"));
