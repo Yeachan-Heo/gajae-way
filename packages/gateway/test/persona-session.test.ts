@@ -6211,6 +6211,67 @@ test("a bounded persona refresh also rebuilds the bootstrap after an unobserved 
 	).toBe(true);
 });
 
+test("an unreadable usage sample during pre-upgrade bootstrap recovery keeps the baseline pending", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "base-version bootstrap";
+		},
+	});
+	database!.core.metaDelete(`bootstrap-context:${KEY}`);
+	port.percent = 3;
+	port.nextUsageReads.push("undefined");
+	expect(await sendTurn(port, "first after upgrade")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(1);
+	port.percent = 2;
+	expect(await sendTurn(port, "readable baseline")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(2);
+	port.percent = 1;
+	expect(await sendTurn(port, "shrank")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(3);
+	port.percent = 2;
+	expect(await sendTurn(port, "growing")).toBeUndefined();
+	expect(rebuilt).toBe(3);
+});
+
+test("a refresh that omits the rebuilt bootstrap retries on the next turn", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	let initialBootstrap: string | undefined = "initial";
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		bootstrap: () => initialBootstrap,
+		agentsMdSection: () => "workspace",
+		rebuild: async () => {
+			rebuilt++;
+			return "restored";
+		},
+	});
+	const send = port.send.bind(port);
+	let omitted = false;
+	port.send = async (input) => {
+		if (!omitted && input.systemPreamble?.includes("restored")) {
+			omitted = true;
+			input.onRebuildOmitted?.();
+			return send({ ...input, systemPreamble: input.systemPreambleWithoutRebuild });
+		}
+		return send(input);
+	};
+	const preambles: string[] = [];
+	for (let turn = 0; turn <= PERSONA_PREAMBLE_REFRESH_SENDS + 2; turn++) {
+		port.percent = 1 + turn * 0.1;
+		preambles.push((await sendTurn(port, `turn ${turn}`)) ?? "");
+		initialBootstrap = undefined;
+	}
+	expect(rebuilt).toBe(2);
+	expect(preambles[PERSONA_PREAMBLE_REFRESH_SENDS]).toBe(`${PERSONA}\n\nworkspace`);
+	expect(preambles[PERSONA_PREAMBLE_REFRESH_SENDS + 1]).toBe(`${PERSONA}\n\nrestored\n\nworkspace`);
+	expect(preambles[PERSONA_PREAMBLE_REFRESH_SENDS + 2]).toBe("workspace");
+});
+
 test("a compaction that does not succeed still sends the turn on the same session", async () => {
 	const port = new ContextUsagePort();
 	const logs: string[] = [];

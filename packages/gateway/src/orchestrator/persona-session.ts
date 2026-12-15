@@ -3626,7 +3626,7 @@ class OriginActor {
 					pendingUsage ||
 					missingBaseline ||
 					(numericBaseline !== undefined && context.usage !== undefined && context.usage.percent < numericBaseline);
-				pendingUnknownUsage = (context.compacted || pendingUsage) && context.usage === undefined;
+				pendingUnknownUsage = (context.compacted || pendingUsage || missingBaseline) && context.usage === undefined;
 				if (resend) core.metaSet(checkpointKey, `${scope}${pendingUnknownUsage ? "pending-usage" : "pending"}`);
 			}
 			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
@@ -3813,6 +3813,8 @@ class OriginActor {
 		const preamble = await this.#withRebuiltBootstrap(base, binding.sessionId, epoch, lifecycle);
 		const systemPreamble = [preamble.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n");
 		let carriesBootstrap = !!lifecycle.sessionBootstrap || base.text !== preamble.text;
+		const expectedRebuild =
+			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
@@ -3846,16 +3848,24 @@ class OriginActor {
 				},
 			});
 			tail.correlate(opRef, receipt);
+			// An accepted fallback that omitted the rebuilt bootstrap must keep the
+			// resend pending and must not consume the refresh retry state.
+			const omittedRebuild = expectedRebuild && !carriesBootstrap;
 			this.#manager.database.transaction((tx) => {
 				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
-				if (context.usage !== undefined && (carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap))) {
+				if (omittedRebuild) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}pending`);
+				} else if (
+					context.usage !== undefined &&
+					(carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap))
+				) {
 					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
 				} else if (carriesBootstrap && !pendingUnknownUsage) {
 					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage?.percent ?? 0}`);
 				}
 			});
 			this.#manager.recordSessionReady(this.originKey);
-			if (preamble.next) this.#personaPreamble.set(binding.sessionId, preamble.next);
+			if (preamble.next && !omittedRebuild) this.#personaPreamble.set(binding.sessionId, preamble.next);
 			this.#bindFailures = 0;
 			this.#bindEpochPoisoned = false;
 			this.#clearBindWedgeProbe();
