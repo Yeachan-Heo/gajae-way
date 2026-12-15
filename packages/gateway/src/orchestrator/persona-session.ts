@@ -268,6 +268,11 @@ function holdRequiresExitKey(opRef: string): string {
 	return `retired-hold-requires-exit:${opRef}`;
 }
 
+/** Written when this version bound the turn, so the aged exemption excludes legacy rows. */
+function holdActivityProvenanceKey(opRef: string): string {
+	return `retired-hold-activity-provenance:${opRef}`;
+}
+
 /**
  * When a hold was first durably observed (epoch ms, decimal string). The
  * restart drain's bounded exemption and `ops holds` read it: a hold whose
@@ -720,6 +725,7 @@ export function completeInboundTurn(
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
 	if (changed === 1) store.core.metaDelete(holdRequiresExitKey(opRef));
+	if (changed === 1) store.core.metaDelete(holdActivityProvenanceKey(opRef));
 	// Clean up relay unavailability tracker when turn completes (#766)
 	if (changed === 1) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	if (changed === 1) store.core.metaDelete(retiredHoldDeadSinceKey(opRef));
@@ -2338,6 +2344,20 @@ class OriginActor {
 		return !bound || Date.now() >= deadline || (await this.#blocksDrain(bound, deadline));
 	}
 
+	/**
+	 * Neither losing the endpoint nor restarting turns positive evidence into
+	 * a never-confirmed send. Persist it for every matching active or terminal
+	 * observation, including legacy holds and unadopted recovery probes (#860).
+	 */
+	#recordProducerEvidence(opRef: string, report: StatusReport): void {
+		if (report.operationRef !== opRef) return;
+		const status = report.status.status;
+		if (status !== "accepted" && status !== "in_flight" && !isTerminalStatus(status)) return;
+		const core = this.#manager.database.core;
+		const key = holdRequiresExitKey(opRef);
+		if (core.metaGet(key) === undefined) core.metaSet(key, "1");
+	}
+
 	/** Age and inconclusive reads cannot erase evidence of a running producer. */
 	#recordActivity(bound: BoundTurn, report: StatusReport): void {
 		if (report.operationRef !== bound.turn.opRef) return;
@@ -2345,28 +2365,7 @@ class OriginActor {
 		if (status === "accepted" || status === "in_flight") bound.activeUntilTerminal = true;
 		else if (isTerminalStatus(status)) bound.activeUntilTerminal = false;
 		else return;
-		// Neither losing the endpoint nor restarting turns positive evidence
-		// into a never-confirmed send. Terminal status still permits background jobs.
-		if (bound.answerWanted) {
-			const core = this.#manager.database.core;
-			const key = holdRequiresExitKey(bound.turn.opRef);
-			if (core.metaGet(key) === undefined && core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined)
-				core.metaSet(key, "1");
-		}
-	}
-
-	/**
-	 * Recovery that never adopted a BoundTurn still observes a matching active
-	 * operation. Persist that producer evidence so a later escalation and aged
-	 * drain cannot fail open on an unreadable status (#860).
-	 */
-	#recordUnadoptedRecoveryActivity(turn: InboundTurn, report: StatusReport): void {
-		if (report.operationRef !== turn.opRef) return;
-		const status = report.status.status;
-		if (status !== "accepted" && status !== "in_flight") return;
-		const core = this.#manager.database.core;
-		const key = holdRequiresExitKey(turn.opRef);
-		if (core.metaGet(key) === undefined) core.metaSet(key, "1");
+		this.#recordProducerEvidence(bound.turn.opRef, report);
 	}
 
 	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
@@ -2394,7 +2393,8 @@ class OriginActor {
 					aged &&
 					!bound.pendingRestartReads &&
 					db.inbox.turnRow(bound.turn.opRef)?.turn_state === "bound" &&
-					db.core.metaGet(holdRequiresExitKey(bound.turn.opRef)) === undefined
+					db.core.metaGet(holdRequiresExitKey(bound.turn.opRef)) === undefined &&
+					db.core.metaGet(holdActivityProvenanceKey(bound.turn.opRef)) !== undefined
 				)
 					return false;
 			} else if (!isTerminalStatus(report.status.status)) return true;
@@ -2889,6 +2889,7 @@ class OriginActor {
 		if (!bound) {
 			// A turn recovery never adopted carries no status verdict yet: read it fresh.
 			const report = await this.#statusForRecovery(sessionId, turn.opRef);
+			this.#recordProducerEvidence(turn.opRef, report);
 			status = report.status.status;
 			// An accepted or in-flight op may still be mutating the workspace; no hold
 			// kind lifts that fence, whatever the broker liveness says (#772).
@@ -3108,6 +3109,7 @@ class OriginActor {
 			})
 		) {
 			const status = await this.#statusForRecovery(sessionId, turn.opRef);
+			this.#recordProducerEvidence(turn.opRef, status);
 			const bound = await this.#adoptRecoveredTurn(turn, sessionId, retired, true);
 			bound.stallHostTerminated = true;
 			await this.#reconcileBound(bound, status);
@@ -3118,6 +3120,7 @@ class OriginActor {
 		// reason to resend an accepted operation.
 		const first = await this.#inspectForRecovery(sessionId);
 		const status = await this.#statusForRecovery(sessionId, turn.opRef);
+		this.#recordProducerEvidence(turn.opRef, status);
 		const second = await this.#inspectForRecovery(sessionId);
 		// Registry liveness describes broker ownership, not producer-process exit.
 		// Unavailable status cannot close or replay an accepted operation.
@@ -3226,7 +3229,7 @@ class OriginActor {
 					await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind, recoveryReport: status })
 				)
 					return;
-				this.#recordUnadoptedRecoveryActivity(turn, status);
+				this.#recordProducerEvidence(turn.opRef, status);
 				this.#logRecoveryHoldOnce(turn, decision.reason);
 				return;
 			}
@@ -3728,15 +3731,17 @@ class OriginActor {
 		}
 		let bound: InboundMessageRow;
 		try {
-			bound = this.#manager.database.transaction((tx) =>
-				this.#manager.database.inbox.bindTurn(tx, {
+			bound = this.#manager.database.transaction((tx) => {
+				const row = this.#manager.database.inbox.bindTurn(tx, {
 					messageId: trigger.message_id,
 					originKey: this.originKey,
 					epoch,
 					opRef,
 					sessionId: binding.sessionId,
-				}),
-			);
+				});
+				this.#manager.database.core.metaSet(holdActivityProvenanceKey(opRef), "1");
+				return row;
+			});
 		} catch (error) {
 			this.#manager.releaseHostAdmission(this);
 			throw error;

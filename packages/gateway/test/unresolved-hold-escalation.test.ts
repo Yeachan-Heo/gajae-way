@@ -99,6 +99,8 @@ async function heldOrigin(
 		noticeReceipt?: () => EscalationNoticeReceipt;
 		/** Process-exit evidence for the held session's host (default: none). */
 		hostExited?: boolean;
+		/** Seed the current-version bind provenance marker (default: true). */
+		provenance?: boolean;
 	},
 ) {
 	if (!options.reuseHome) home = await mkdtemp(join(tmpdir(), "gajaeway-unresolved-hold-"));
@@ -129,6 +131,7 @@ async function heldOrigin(
 			sessionId: binding.sessionId,
 			dispatchedAt: sentAt,
 		});
+		if (options.provenance !== false) db.core.metaSet(`retired-hold-activity-provenance:${heldOpRef}`, "1");
 		expect(db.inbox.markSendAttempted(tx, heldOpRef, [], sentAt)).toBe(true);
 	});
 	port.setSessionState(binding.sessionId, { live: options.live });
@@ -2746,3 +2749,78 @@ test("an aged escalated hold whose status is in_flight still blocks the drain (#
 		await f.manager.stop();
 	}
 });
+
+test("legacy bound hold without activity provenance requires host exit after aging (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("legacy-bound-provenance", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+		provenance: false,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		expect(f.db.core.metaGet(`retired-hold-activity-provenance:${f.heldOpRef}`)).toBeUndefined();
+		await sweepMinutes(clock, f.manager, f.originKey, 121);
+		// A base-version recovery could have observed activity without persisting it;
+		// absence of the head provenance marker must stay fail-closed.
+		await expect(f.manager.drainForRestart("legacy-bound-aged", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("legacy-bound-aged")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("legacy-bound-exit", 35)).resolves.toBe("drained");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+for (const observed of ["accepted", "in_flight", "terminal_ok"] as const) {
+	test(`fresh escalation probe persists ${observed} evidence for aged drain (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`fresh-probe-${observed}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		let reads = 0;
+		f.port.status = async () => {
+			reads++;
+			return {
+				operationRef: f.heldOpRef,
+				status: { status: reads === 1 ? "unknown" : observed },
+				summaryCompleted: false,
+			};
+		};
+		f.port.attachTail = async () => {
+			throw endpointStale();
+		};
+		try {
+			// First recovery reads unknown, then the escalation's fresh probe sees the
+			// operation's evidence and declines to rotate. That evidence must persist.
+			await f.manager.recover();
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeUndefined();
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("1");
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "unknown" },
+				summaryCompleted: false,
+			});
+			await f.manager.recover();
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+			await sweepMinutes(clock, f.manager, f.originKey, 121);
+			await expect(f.manager.drainForRestart("fresh-probe", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			await expect(f.manager.cancelRestartDrain("fresh-probe")).resolves.toBe(true);
+			f.port.setHostExited(f.binding.sessionId, true);
+			await expect(f.manager.drainForRestart("fresh-probe-exit", 35)).resolves.toBe("drained");
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
