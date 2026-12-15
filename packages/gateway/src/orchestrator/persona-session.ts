@@ -3604,6 +3604,7 @@ class OriginActor {
 		const checkpointKey = `bootstrap-context:${this.originKey}`;
 		const scope = `${epoch}:${binding.sessionId}:`;
 		let resend = false;
+		let pendingUnknownUsage = false;
 		try {
 			context = await this.#prepareContext(binding.sessionId, epoch, opRef, tail);
 			// Keep the unresolved fence until the resend intent is durable. A
@@ -3612,14 +3613,21 @@ class OriginActor {
 			if (lifecycle.rebuildSessionBootstrap || lifecycle.sessionBootstrap) {
 				const saved = core.metaGet(checkpointKey);
 				const baseline = saved?.startsWith(scope) ? saved.slice(scope.length) : undefined;
+				const pendingUsage = baseline === "pending-usage";
 				const missingBaseline =
 					baseline === undefined && !lifecycle.sessionBootstrap && lifecycle.rebuildSessionBootstrap !== undefined;
+				const numericBaseline =
+					baseline !== undefined && baseline !== "pending" && baseline !== "pending-usage"
+						? Number(baseline)
+						: undefined;
 				resend =
 					context.compacted ||
 					baseline === "pending" ||
+					pendingUsage ||
 					missingBaseline ||
-					(baseline !== undefined && context.usage !== undefined && context.usage.percent < Number(baseline));
-				if (resend) core.metaSet(checkpointKey, `${scope}pending`);
+					(numericBaseline !== undefined && context.usage !== undefined && context.usage.percent < numericBaseline);
+				pendingUnknownUsage = (context.compacted || pendingUsage) && context.usage === undefined;
+				if (resend) core.metaSet(checkpointKey, `${scope}${pendingUnknownUsage ? "pending-usage" : "pending"}`);
 			}
 			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
 		} catch (error) {
@@ -3842,6 +3850,8 @@ class OriginActor {
 				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
 				if (context.usage !== undefined && (carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap))) {
 					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
+				} else if (carriesBootstrap && !pendingUnknownUsage) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage?.percent ?? 0}`);
 				}
 			});
 			this.#manager.recordSessionReady(this.originKey);

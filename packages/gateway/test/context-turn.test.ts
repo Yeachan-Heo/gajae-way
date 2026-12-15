@@ -486,7 +486,10 @@ test("a persisted epoch restores bootstrap on restart compaction and on context 
 	usage = { percent: 20, tokens: 50000 };
 	send(client, "baseline", "new baseline");
 	await waitUntil(() => preambles.length === 3);
-	expect(preambles[2]).not.toContain("## Session bootstrap");
+	// Post-compaction usage was unknown, so this send establishes the numeric
+	// baseline while still carrying the bootstrap once more.
+	expect(preambles[2]).toContain("## Session bootstrap");
+	expect(preambles[2]).toContain(`bootstrap-id: ${marker}`);
 
 	client.close();
 	await (server as GatewayServer | undefined)?.stop();
