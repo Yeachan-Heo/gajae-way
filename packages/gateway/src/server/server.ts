@@ -3071,14 +3071,16 @@ async function sendChat(
 	};
 	// Discord history returns the original ID even when only an edit triggered a turn.
 	// Both adapter paths render the same text, so match that revision, not every future edit.
+	// Older Discord adapters omit `recovery` during cursor replay; derive the
+	// completed edit identity unconditionally so a replayed edit still dedupes.
 	const recoveredEditId =
-		origin.platform === "discord" && params.recovery === true && inboundMessageId && params.text
+		origin.platform === "discord" && inboundMessageId && params.text
 			? messageEditId(inboundMessageId, params.text)
 			: undefined;
-	const discordDuplicate = (id: string): boolean =>
-		sweptDuplicate(id) || (params.recovery === true && options.database.inbox.discordCompleted(key, id));
+	const discordDuplicate = (id: string, edit = false): boolean =>
+		sweptDuplicate(id) || ((edit || params.recovery === true) && options.database.inbox.discordCompleted(key, id));
 	const duplicate = (id: string): boolean =>
-		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId));
+		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
 	if (origin.platform === "discord" && inboundMessageId) {
 		if (duplicate(inboundMessageId)) {
 			connection.write({

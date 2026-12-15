@@ -430,10 +430,18 @@ test("Discord recovery cannot replay a declined message answered through an edit
 	expect(await request("before-expiry", "chat.send", "hello @agent", true, true)).toMatchObject({
 		result: { engaged: true, turnId: null },
 	});
+	// A base Discord adapter's cursor replay omits `recovery`; the completed
+	// edit identity must still dedupe it before and after retention.
+	expect(await request("before-expiry-no-flag", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
 	const expiry = Date.parse(edit?.received_at ?? "") + 30 * 86400000;
 	database.sweep(new Date(expiry + 1));
 	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)).toBeUndefined();
 	expect(await request("recovery", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(await request("no-flag-recovery", "chat.send", "hello @agent", true, false)).toMatchObject({
 		result: { engaged: true, turnId: null },
 	});
 	expect(database.inbox.messageExists(messageId)).toBe(false);
