@@ -2292,7 +2292,7 @@ test("a timed-out drain names blocking holds without settling them (#859)", asyn
 			escalated: true,
 			wouldBlockDrain: true,
 		});
-		expect(blockers[0]!.heldSinceMs).toBeDefined();
+		expect(blockers[0]!.heldForMs).toBeDefined();
 
 		// The operator list shows the same hold, and a stale-status exemption is
 		// not reported as drain-blocking once its bound elapsed.

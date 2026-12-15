@@ -1025,7 +1025,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						if (holds.length > 0)
 							console.log("ORIGIN                                      OPREF  STATE     HELD      DRAIN");
 						for (const hold of holds) {
-							const held = hold.heldSinceMs === undefined ? "-" : `${Math.round(hold.heldSinceMs / 60_000)}m`;
+							const held = hold.heldForMs === undefined ? "-" : `${Math.round(hold.heldForMs / 60_000)}m`;
 							const drain = hold.wouldBlockDrain ? "blocks-drain" : "exempt";
 							console.log(
 								`${hold.originKey.padEnd(43)} ${hold.opRef.padEnd(30)} ${String(hold.turnState ?? "-").padEnd(9)} ${held.padEnd(9)} ${drain}${hold.parked ? " parked" : ""}`,

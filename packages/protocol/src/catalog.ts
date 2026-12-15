@@ -1316,12 +1316,12 @@ export interface GatewayHoldReport {
 	readonly sessionId: string | null;
 	readonly triggerState: "pending" | "done" | "other";
 	readonly turnState: string | null;
-	/** Epoch ms since the hold was first durably observed; undefined when unstampable. */
-	readonly heldSinceMs?: number;
+	/** Elapsed milliseconds since the hold was first durably observed; undefined when unstampable. */
+	readonly heldForMs?: number;
 	readonly escalated: boolean;
 	readonly parked: boolean;
-	/** Epoch ms since the hold's host was first read not live. */
-	readonly deadSinceMs?: number;
+	/** Elapsed milliseconds since the hold's host was first read not live. */
+	readonly deadForMs?: number;
 	/** The escalation notice was confirmed delivered: the user was told. */
 	readonly noticeConfirmed: boolean;
 	readonly wouldBlockDrain: boolean;

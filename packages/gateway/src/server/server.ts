@@ -1817,7 +1817,7 @@ async function handleRequest(
 							? `persona turn delivery was not confirmed before the restart drain deadline; blocking: ${blockers
 									.map(
 										(hold) =>
-											`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldSinceMs ?? "unknown"}`,
+											`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"}`,
 									)
 									.join("; ")}${blockers.some((hold) => hold.escalated) ? " (run: gajaeway ops holds)" : ""}`
 							: "persona turn delivery was not confirmed before the restart drain deadline";

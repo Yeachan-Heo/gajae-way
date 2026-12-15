@@ -1742,7 +1742,7 @@ export class PersonaSessionManager {
 		const database = this.database;
 		const trigger = database.inbox.turnRow(opRef);
 		const now = this.now();
-		const heldSinceMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		const heldForMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
 		const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(opRef)));
 		const parked = parseParkedMark(database.core.metaGet(retiredHoldParkedKey(opRef))) !== undefined;
 		return {
@@ -1752,10 +1752,10 @@ export class PersonaSessionManager {
 			sessionId,
 			triggerState: (trigger?.state ?? "other") as GatewayHoldReport["triggerState"],
 			turnState: trigger?.turn_state ?? null,
-			...(heldSinceMs === undefined ? {} : { heldSinceMs: now - heldSinceMs }),
+			...(heldForMs === undefined ? {} : { heldForMs: now - heldForMs }),
 			escalated: true,
 			parked,
-			...(deadMark === undefined ? {} : { deadSinceMs: now - deadMark.at }),
+			...(deadMark === undefined ? {} : { deadForMs: now - deadMark.at }),
 			noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(opRef)) !== undefined,
 		};
 	}
@@ -1768,7 +1768,7 @@ export class PersonaSessionManager {
 			this.#lastDrainBlockers
 				.map(
 					(hold) =>
-						`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldSinceMs ?? "unknown"} parked=${hold.parked}`,
+						`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"} parked=${hold.parked}`,
 				)
 				.join("; ") || "unsettled_turns"
 		);
