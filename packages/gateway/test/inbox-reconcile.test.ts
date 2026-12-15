@@ -348,6 +348,31 @@ for (const noticePosted of [false, true]) {
 	});
 }
 
+test("#951 a sealed trigger left pending across restart settles on sweep after every part confirms", async () => {
+	await seed("accepted");
+	db.transaction((tx) => {
+		for (const [part, deliveryId] of ["answer-0", "answer-1"].entries()) {
+			db.inbox.claimTerminal(tx, "op-old", part, deliveryId);
+			db.outbox.create(tx, { deliveryId, turnId: "op-old", originKey: ORIGIN, payloadJson: "{}" });
+		}
+		sealTerminalPlan(db, "op-old");
+	});
+	db.close();
+	db = await Store.open(join(home, "gateway.db"));
+	const notice = sweep().find((entry) => entry.payload?.text.startsWith("[inbox unresolved]"));
+	if (!notice) throw new Error("missing unresolved notice");
+	db.transaction((tx) => db.outbox.confirm(tx, "answer-0"));
+	expect(sweep()).toHaveLength(0);
+	expect(db.inbox.turnRow("op-old")?.state).toBe("pending");
+	expect(receipt()?.outcome).toBe("held");
+	db.transaction((tx) => db.outbox.confirm(tx, "answer-1"));
+	sweep();
+	expect(db.inbox.turnRow("op-old")?.state).toBe("done");
+	expect(db.inbox.reconciliationReceipts()).toHaveLength(1);
+	expect(receipt()).toMatchObject({ outcome: "delivered", evidence: { turnState: "done" } });
+	expect(db.outbox.get(notice.deliveryId)?.state).toBe("expired");
+});
+
 test("#951 late outbox confirmation repairs a completed turn's persisted hold only after every part", async () => {
 	await seed("accepted");
 	const notice = sweep().find((entry) => entry.payload?.text.startsWith("[inbox unresolved]"));

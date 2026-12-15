@@ -445,12 +445,9 @@ export class InboxGroup {
 			WHERE state = 'pending' AND turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')
 			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
 			AND ${REPLAYABLE_INBOUND}
-			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch)
-				AND json_extract(value, '$.opRef') = turn_op_ref)
-			AND NOT EXISTS (SELECT 1 FROM meta WHERE key = ? || json_array(message_id, turn_epoch, turn_op_ref))
 			ORDER BY (received_at, message_id) <= (json_extract(?, '$[0]'), json_extract(?, '$[1]')),
 				received_at, message_id LIMIT 100`)
-			.all(cutoff, INBOX_RECONCILIATION_PREFIX, INBOX_RECONCILIATION_PREFIX, cursor, cursor) as InboundMessageRow[];
+			.all(cutoff, cursor, cursor) as InboundMessageRow[];
 	}
 
 	/**

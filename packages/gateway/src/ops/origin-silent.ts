@@ -215,15 +215,23 @@ export class OriginSilentAlerter {
 				// The actor may be awaiting a control or terminal callback. Leave no
 				// receipt: a later sweep must still be able to recover an abandoned turn.
 				if (this.#ownsTurn?.(row.origin_key, row.turn_op_ref)) continue;
-				const muted = inMutedThread(database, row);
 				const key = inboxReconciliationKey(row.message_id, row.turn_epoch);
 				// The first receipt fences replay for the entire epoch, not settlement
 				// of a later operation. Keep that evidence when recording later checks.
-				const fenced = core.metaGet(key) !== undefined;
+				const first = core.metaGet(key);
+				const fenced = first !== undefined;
+				const receiptKey = fenced ? inboxReconciliationKey(row.message_id, row.turn_epoch, row.turn_op_ref) : key;
+				const ids = terminalDeliveryIds(row.terminal_delivery_id);
+				if (fenced && (JSON.parse(first).opRef === row.turn_op_ref || core.metaGet(receiptKey) !== undefined)) {
+					// A crash can leave a sealed plan pending. Completion updates the original
+					// hold and cancels its notice; never replay or notify again on a recheck.
+					if (confirmedTerminalPlan(database, row, ids)) completeInboundTurn(database, tx, row.turn_op_ref);
+					continue;
+				}
+				const muted = inMutedThread(database, row);
 				const binding = database.bindings.getSessionRecord(row.origin_key);
 				const sendAttempted = database.inbox.sendAttempted(row.turn_op_ref);
 				const promptJournalPresent = database.inbox.promptJournalPresent(row.turn_op_ref);
-				const ids = terminalDeliveryIds(row.terminal_delivery_id);
 				const delivered = confirmedTerminalPlan(database, row, ids);
 				const sameOwner = binding?.epoch === row.turn_epoch && binding?.sessionId === row.bound_session_id;
 				let outcome: InboxReconciliationReceipt["outcome"] = "held";
@@ -271,10 +279,7 @@ export class OriginSilentAlerter {
 						terminalDeliveryIds: ids,
 					},
 				};
-				core.metaSet(
-					fenced ? inboxReconciliationKey(row.message_id, row.turn_epoch, row.turn_op_ref) : key,
-					JSON.stringify(receipt),
-				);
+				core.metaSet(receiptKey, JSON.stringify(receipt));
 				if (outcome === "held" && !muted) {
 					const block = blockingTurn(database, row.origin_key);
 					queue(
