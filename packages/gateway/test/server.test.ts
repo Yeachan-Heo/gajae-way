@@ -485,7 +485,9 @@ test.each([
 	database.sweep(new Date(expiry + 1));
 	expect(database.inbox.messageExists(messageId)).toBe(false);
 	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
-	expect(await send("non-recovery", parent)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("non-recovery", parent)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
 	expect(await send("recovery", parent, true)).toMatchObject(
 		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
 	);
@@ -523,7 +525,7 @@ test("Discord parent recovery after retention preserves legacy thread starter id
 	database.sweep(new Date(Date.parse(original?.received_at ?? "") + 30 * 86400000 + 1));
 	expect(database.inbox.messageExists("962100")).toBe(false);
 	expect(await send("legacy-wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
-	expect(await send("legacy-non-recovery", parent)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("legacy-non-recovery", parent)).toMatchObject({ result: { engaged: true, turnId: null } });
 	expect(await send("legacy-recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
 	expect(sessionPort.sends).toHaveLength(1);
 	client.close();

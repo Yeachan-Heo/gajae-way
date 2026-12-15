@@ -3062,7 +3062,6 @@ async function sendChat(
 		if (sweptOrigin === undefined) return false;
 		if (sweptOrigin === key) return true;
 		if (
-			params.recovery === true &&
 			origin.kind === "channel" &&
 			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
 				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
