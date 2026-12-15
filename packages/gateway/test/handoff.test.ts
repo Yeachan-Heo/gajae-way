@@ -622,6 +622,25 @@ test("a watched human message wakes its waiting session without copying message 
 	expect(delivered(client, "chan-a").join("\n")).not.toContain(reasonSecret);
 });
 
+test("repeating a pending watch keeps the original watch and sends no failure notice", async () => {
+	const { client, database } = await gateway({
+		[KEY_A]: () => "계속 기다리겠습니다.\n[WATCH:gajae-way-dev] 30m waiting for the credential delivery",
+	});
+	say(client, A, "watch-first", "Please wait for the DM credential.");
+	await settle();
+	const [original] = database.inbox.watchRows();
+	expect(original?.state).toBe("pending");
+
+	say(client, A, "watch-again", "Keep waiting for it.");
+	await settle();
+	const text = delivered(client, "chan-a").join("\n");
+	expect(text).not.toContain("failed");
+	expect(text).not.toContain("No watch was registered");
+	expect(text).not.toContain("already watching");
+	expect(text.match(/계속 기다리겠습니다\./g)).toHaveLength(2);
+	expect(database.inbox.watchRows()).toEqual([original]);
+});
+
 test("a watch expires and fires at most once for its next accepted message", async () => {
 	const { database } = await gateway({});
 	const first = {
@@ -672,7 +691,12 @@ test("a watch cannot route back to an origin already in its handoff chain", asyn
 		[KEY_A]: () => "Waiting for the original room.\n[WATCH:gajae-way-dev] 30m wait for the reply",
 	});
 	say(client, B, "handoff-to-a", "Please take this work.");
-	await settle();
+	for (
+		let attempt = 0;
+		attempt < 400 && !delivered(client, "chan-a").join("\n").includes("already in this handoff chain");
+		attempt++
+	)
+		await Bun.sleep(5);
 	expect(turns.map((turn) => turn.originKey)).toEqual([KEY_B, KEY_A]);
 	expect(database.inbox.watchRows()).toEqual([]);
 	expect(delivered(client, "chan-a").join("\n")).toContain("already in this handoff chain");

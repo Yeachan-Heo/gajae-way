@@ -293,7 +293,7 @@ test("startup disables a persisted script monitor refused by the guard instead o
 			await runtime.start();
 			expect(registry.get(refused.monitorId)?.enabled).toBe(false);
 			expect(registry.get(valid.monitorId)?.enabled).toBe(true);
-			expect(logs).toContainEqual(expect.stringContaining(`monitor_start_refused monitor=${refused.monitorId}`));
+			expect(logs).toContainEqual(expect.stringContaining(`monitor_invalid id=${refused.monitorId}`));
 		} finally {
 			await runtime.stop();
 		}

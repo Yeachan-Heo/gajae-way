@@ -906,7 +906,7 @@ test("reply-token removals only release the matching custom emoji name", async (
 		"[REACT:custom_emoji_name@same][UNREACT:other_custom_emoji@same][UNREACT:custom_emoji_name@same][REACT:other_custom_emoji@same]",
 	);
 	sendMessage(client, "c1");
-	await settle();
+	for (let attempt = 0; attempt < 400 && reactionEvents(client.frames).length < 3; attempt++) await Bun.sleep(5);
 	const reactions = reactionEvents(client.frames);
 	expect(reactions.map((frame) => [frame.payload.reaction.emojiName, frame.payload.reaction.action])).toEqual([
 		["custom_emoji_name", undefined],

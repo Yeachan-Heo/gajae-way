@@ -1,12 +1,20 @@
 import { expect, spyOn, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatMessagePayload, EngagementContext, OriginRef } from "@gajae-gateway/protocol";
+import type { ImageFetch } from "@gajae-gateway/images";
+import {
+	type ChatMessagePayload,
+	type EngagementContext,
+	type OriginRef,
+	ProtocolError,
+} from "@gajae-gateway/protocol";
 import { SlackApiError, type SlackHistoryPage, SlackWebApi } from "../src/api";
+import { panelAction } from "../src/interactions";
 import {
 	decideInbound,
 	describeMessageEdit,
 	engagementForMessage,
+	extractBotCommand,
 	type GatewayClientLike,
 	LruSet,
 	monitorFailureDecision,
@@ -17,8 +25,10 @@ import {
 	type SlackInboundMessage,
 	settleSlackDelivery,
 	settleSlackReaction,
+	slackHeartbeatDetails,
 	startSlackAdapter,
 	subscribeSlackDeliveries,
+	subscribeSlackProgress,
 } from "../src/main";
 import { slackMessageOrigin } from "../src/origin";
 import { loadRecoveryCursors } from "../src/recovery";
@@ -30,6 +40,13 @@ stopLiveGatewaysAfterEach();
 // The adapter defaults its recovery store to $GAJAEWAY_HOME; a test must never
 // be able to reach a real operator home, whatever a fixture forgets to pass.
 process.env.GAJAEWAY_HOME = join(tmpdir(), `slack-test-home-${crypto.randomUUID()}`);
+
+const ONE_PIXEL_PNG = Uint8Array.from(
+	Buffer.from(
+		"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC",
+		"base64",
+	),
+);
 
 const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C1" };
 const engagement: EngagementContext = { mentioned: false, group: true, authorId: "U1" };
@@ -64,11 +81,12 @@ class Gateway implements GatewayClientLike {
 	readonly requests: { verb: string; params: unknown }[] = [];
 	readonly handlers = new Set<(message: ChatMessagePayload) => void>();
 	engaged = true;
+	turnId: string | null = "accepted-turn";
 	failure?: Error;
 	async request<T = unknown>(verb: string, params?: unknown): Promise<T> {
 		this.requests.push({ verb, params });
 		if (this.failure) throw this.failure;
-		return { engaged: this.engaged } as T;
+		return { engaged: this.engaged, turnId: this.engaged ? this.turnId : null } as T;
 	}
 	onChatMessage(handler: (message: ChatMessagePayload) => void) {
 		this.handlers.add(handler);
@@ -77,6 +95,329 @@ class Gateway implements GatewayClientLike {
 		};
 	}
 }
+test("Slack raw bot commands preserve arguments and author without creating a top-level thread", async () => {
+	const f = await fixture();
+	try {
+		for (const [index, command] of ["/new", "/reset", "/model provider/model", "/restart"].entries()) {
+			await f.event({ ...inbound({ ts: `170000000${index}.000001`, text: `<@UBOT> ${command}` }) });
+			expect(chatSends(f.client).at(-1)).toMatchObject({ origin, text: command, engagement: { authorId: "U1" } });
+		}
+		await f.event({
+			...inbound({ ts: "1700000010.000001", thread_ts: "1699999999.000001", text: "<@UBOT> /model x" }),
+		});
+		expect(chatSends(f.client).at(-1)).toMatchObject({
+			origin: { kind: "thread", conversationId: "C1:1699999999.000001" },
+			text: "/model x",
+		});
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack bot-addressed model commands normalize tabs before gateway dispatch", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	try {
+		await f.event({ ...inbound({ text: "<@UBOT>\t/model\tprovider/model" }) });
+		expect(chatSends(f.client)).toHaveLength(1);
+		expect(chatSends(f.client)[0]).toMatchObject({ origin, text: "/model provider/model" });
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack command extraction ignores quoted code, prose, attachments, and foreign mentions", () => {
+	for (const text of [
+		"`<@UBOT> /new`",
+		"> <@UBOT> /new",
+		"please <@UBOT> /new",
+		"<@OTHER> /new",
+		"<@UBOT> /unknown",
+		"<@UBOT> /new\nprose",
+		"<@UBOT> /new <@OTHER>",
+	]) {
+		expect(extractBotCommand(inbound({ text }), "UBOT")).toBeUndefined();
+	}
+	expect(extractBotCommand(inbound({ text: "<@UBOT> /new", files: [{ id: "F1" }] }), "UBOT")).toBeUndefined();
+	expect(extractBotCommand(inbound({ text: "<@UBOT> /model model_with_underscores" }), "UBOT")).toBe(
+		"/model model_with_underscores",
+	);
+});
+
+test("Slack live and recovered top-level mentions and bot commands choose identical origins", async () => {
+	for (const text of ["<@UBOT> hello", "<@UBOT> /new", "<@UBOT> /model provider/model"]) {
+		const live = await fixture({ C1: { engagement: "mention-open" } }, { autoRecover: false });
+		const recovered = await fixture({ C1: { engagement: "mention-open" } }, { autoRecover: false });
+		try {
+			const message = inbound({ text });
+			await live.event({ ...message });
+			recovered.api.history.C1 = [{ ...message }];
+			await recovered.recoverMissedMessages();
+			expect(chatSends(recovered.client)).toHaveLength(1);
+			expect(chatSends(recovered.client)[0]).toEqual(chatSends(live.client)[0]);
+		} finally {
+			live.socket.stop();
+			recovered.socket.stop();
+		}
+	}
+});
+
+test("Slack edits retain previous origin when mentions are added or removed", () => {
+	for (const [before, after, kind] of [
+		["hello", "<@UBOT> hello", "channel"],
+		["<@UBOT> hello", "hello", "thread"],
+	] as const) {
+		const edit = describeMessageEdit(
+			{
+				...inbound(),
+				subtype: "message_changed",
+				message: inbound({ text: after }),
+				previous_message: inbound({ text: before }),
+			},
+			identity,
+			names,
+			undefined,
+		);
+		expect(edit?.origin.kind).toBe(kind);
+		expect(edit?.engagement.explicitMention).toBe(after.includes("<@UBOT>"));
+	}
+});
+
+test("Slack successive mention edits retain the first observed conversation", async () => {
+	const f = await fixture();
+	try {
+		await f.event({ ...inbound({ text: "hello" }) });
+		let previous = inbound({ text: "hello" });
+		for (const text of ["<@UBOT> hello", "hello again", "<@UBOT> final"]) {
+			const message = inbound({ text });
+			await f.event({
+				type: "message",
+				subtype: "message_changed",
+				channel: "C1",
+				ts: "1700000002.000001",
+				message,
+				previous_message: previous,
+			});
+			previous = message;
+		}
+		const edits = f.client.requests.filter((request) => request.verb === "chat.edit");
+		expect(edits).toHaveLength(3);
+		for (const edit of edits) expect(edit.params).toMatchObject({ origin });
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack partial chunk success makes a later definitive failure uncertain", async () => {
+	const client = new Gateway();
+	const api = new Api();
+	let calls = 0;
+	api.postMessage = async (channel) => {
+		if (++calls === 2) throw new SlackApiError(200, "invalid_blocks");
+		return { channel, ts: "2.000" };
+	};
+	await settleSlackDelivery(client, api, delivery({ text: "x".repeat(9000) }));
+	expect(calls).toBe(2);
+	expect(client.requests).toEqual([
+		{ verb: "delivery.fail", params: { deliveryId: "delivery", reason: expect.any(String), ambiguous: true } },
+	]);
+});
+
+test("Slack reports every post, plain or panel, with its origin to the posted-message hook", async () => {
+	const client = new Gateway();
+	const api = new Api();
+	const remembered: unknown[][] = [];
+	const posted = { remember: (...args: unknown[]) => void remembered.push(args) };
+	let next = 0;
+	api.postMessage = async (channel) => ({ channel, ts: `${++next}.000` });
+	const settle = (message: ChatMessagePayload) =>
+		settleSlackDelivery(client, api, message, console, undefined, undefined, undefined, posted);
+	await settle(delivery({ text: "x".repeat(9000) }));
+	// Each chunk is recorded; the first, a possible thread root, carries the whole text.
+	expect(remembered[0]).toEqual([origin, "C1", "1.000", "x".repeat(9000), undefined]);
+	expect(remembered).toHaveLength(next);
+	expect(remembered.slice(1).every(([recorded, , , text]) => recorded === origin && text !== "x".repeat(9000))).toBe(
+		true,
+	);
+	const threaded = { platform: "slack" as const, kind: "thread" as const, conversationId: "C1:1.000", parentId: "C1" };
+	await settle(delivery({ origin: threaded, text: "in thread" }));
+	expect(remembered.at(-1)).toEqual([threaded, "C1", `${next}.000`, "in thread", "1.000"]);
+	await settle(
+		delivery({
+			askUserPanel: {
+				panelId: "q_1",
+				question: "Choose",
+				expiresAt: "2099-01-01T00:00:00Z",
+				options: [{ id: "a", label: "A" }],
+			},
+		}),
+	);
+	expect(remembered.at(-1)).toEqual([origin, "C1", `${next}.000`, expect.stringContaining("Choose"), undefined]);
+});
+
+test("Slack complete settlements serialize one origin while unrelated origins continue after failure", async () => {
+	const client = new Gateway();
+	const api = new Api();
+	const order: string[] = [];
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let first = true;
+	api.postMessage = async (channel, text) => {
+		order.push(`${channel}:${text[0]}`);
+		if (channel === "C1" && first) {
+			first = false;
+			await blocked;
+		}
+		if (text === "fail") throw new SlackApiError(200, "invalid_auth");
+		return { channel, ts: "2.000" };
+	};
+	const off = subscribeSlackDeliveries(client, api);
+	const emit = (message: ChatMessagePayload) => {
+		for (const handler of client.handlers) handler(message);
+	};
+	emit(delivery({ text: "A".repeat(9000), deliveryId: "A" }));
+	emit(delivery({ text: "fail", deliveryId: "fail" }));
+	emit(delivery({ text: "B", deliveryId: "B" }));
+	emit(delivery({ origin: { ...origin, conversationId: "C2" }, text: "other", deliveryId: "other" }));
+	await flush();
+	expect(order).toEqual(["C1:A", "C2:o"]);
+	release();
+	await flush();
+	expect(order.filter((entry) => entry.startsWith("C1:"))).toEqual(["C1:A", "C1:A", "C1:A", "C1:f", "C1:B"]);
+	expect(
+		client.requests.filter((request) => request.verb === "delivery.confirm").map((request) => request.params),
+	).toContainEqual({ deliveryId: "B" });
+	off();
+});
+
+test("Slack terminal progress waits for complete queued settlements before closing live replies", async () => {
+	let progressHandler!: Parameters<NonNullable<GatewayClientLike["onChatProgress"]>>[0];
+	const client = new Gateway() as Gateway & { onChatProgress: NonNullable<GatewayClientLike["onChatProgress"]> };
+	client.onChatProgress = (handler) => {
+		progressHandler = handler;
+		return () => {};
+	};
+	const api = new Api();
+	let release!: () => void;
+	const pending = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const order: string[] = [];
+	api.postMessage = async (channel) => {
+		order.push("post");
+		await pending;
+		return { channel, ts: "2.000" };
+	};
+	const off = subscribeSlackDeliveries(client, api);
+	const progressOff = subscribeSlackProgress(client, undefined, console, {
+		close: async () => {
+			order.push("close");
+		},
+	});
+	for (const handler of client.handlers) handler(delivery());
+	progressHandler({ turnId: "turn", origin, elapsedMs: 1, toolCalls: 0, outputTokens: 1, final: true });
+	await flush();
+	expect(order).toEqual(["post"]);
+	release();
+	await flush();
+	expect(order).toEqual(["post", "close"]);
+	off();
+	progressOff();
+});
+
+test("Slack settlement ordering survives gateway client replacement", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const order: string[] = [];
+	f.api.postMessage = async (channel, text) => {
+		order.push(text);
+		if (text === "first") await blocked;
+		return { channel, ts: "2.000" };
+	};
+	try {
+		for (const handler of f.client.handlers) handler(delivery({ text: "first", deliveryId: "first" }));
+		await flush();
+		const replacement = new Gateway();
+		f.gateway.adoptClient(replacement);
+		for (const handler of replacement.handlers) handler(delivery({ text: "second", deliveryId: "second" }));
+		await flush();
+		expect(order).toEqual(["first"]);
+		release();
+		await flush();
+		expect(order).toEqual(["first", "second"]);
+	} finally {
+		release();
+		f.socket.stop();
+	}
+});
+
+test("Slack file, reaction and panel deliveries share the complete settlement queue", async () => {
+	const { mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
+	const home = await mkdtemp(join(tmpdir(), "slack-settlement-"));
+	const path = join(home, "reply.txt");
+	await writeFile(path, "file");
+	const api = new Api();
+	const client = new Gateway();
+	const order: string[] = [];
+	let release!: () => void;
+	const blocked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	api.uploadFile = async () => {
+		order.push("file");
+		await blocked;
+	};
+	api.addReaction = async () => {
+		order.push("reaction");
+	};
+	api.postMessage = async (channel) => {
+		order.push("panel");
+		return { channel, ts: "2.000" };
+	};
+	const off = subscribeSlackDeliveries(client, api);
+	try {
+		const file = { path: await realpath(path), name: "reply.txt", size: 4 };
+		const messages = [
+			delivery({ deliveryId: "file", file }),
+			delivery({
+				deliveryId: "reaction",
+				reaction: { targetMessageId: "C1:1.000", emoji: "👍", emojiName: "thumbsup" },
+			}),
+			delivery({
+				deliveryId: "panel",
+				duplicateWarning: true,
+				askUserPanel: {
+					panelId: "q_1",
+					question: "Choose",
+					expiresAt: "2099-01-01T00:00:00Z",
+					options: [{ id: "opt_a", label: "A" }],
+				},
+			}),
+		];
+		for (const message of messages) for (const handler of client.handlers) handler(message);
+		// Wait for the asynchronous file read without relying on a fixed microtask count.
+		for (let i = 0; i < 100 && order.length === 0; i++) await Bun.sleep(1);
+		expect(order).toEqual(["file"]);
+		expect(client.requests).toEqual([]);
+		release();
+		await flush();
+		expect(order).toEqual(["file", "reaction", "panel"]);
+		expect(client.requests.map((request) => request.params)).toEqual([
+			{ deliveryId: "file" },
+			{ deliveryId: "reaction" },
+			{ deliveryId: "panel" },
+		]);
+	} finally {
+		release();
+		off();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 class Api extends SlackWebApi {
 	readonly posts: unknown[][] = [];
 	readonly reactions: unknown[][] = [];
@@ -138,15 +479,20 @@ class Socket implements WebSocketLike {
 }
 async function fixture(
 	channels?: Record<string, { engagement: "open" | "mention-open" | "closed" }>,
-	options: { readonly autoRecover?: boolean } = {},
+	options: {
+		readonly autoRecover?: boolean;
+		readonly now?: () => number;
+		readonly imageFetch?: ImageFetch;
+		readonly recoveryCursorPath?: string;
+	} = {},
 ) {
 	const api = new Api();
+	const sockets: Socket[] = [];
+	const logs: string[] = [];
 	const gateway = new Gateway();
-	const recoveryCursorPath = join(
-		tmpdir(),
-		`slack-recovery-${crypto.randomUUID()}`,
-		"adapters/slack/recovery-cursor.json",
-	);
+	const recoveryCursorPath =
+		options.recoveryCursorPath ??
+		join(tmpdir(), `slack-recovery-${crypto.randomUUID()}`, "adapters/slack/recovery-cursor.json");
 	const adapter = await startSlackAdapter(
 		{
 			botToken: "xoxb-test",
@@ -161,10 +507,12 @@ async function fixture(
 			api,
 			connectGateway: async () => {},
 			recoveryCursorPath,
-			now: () => 1_700_000_100_000,
-			log: { log() {}, error() {} },
+			now: options.now ?? (() => 1_700_000_100_000),
+			log: { log: (line) => logs.push(String(line)), error: (line) => logs.push(String(line)) },
+			...(options.imageFetch ? { imageFetch: options.imageFetch } : {}),
 			socketFactory: () => {
 				const socket = new Socket();
+				sockets.push(socket);
 				queueMicrotask(() => socket.onopen?.({}));
 				return socket;
 			},
@@ -187,6 +535,10 @@ async function fixture(
 		api,
 		client: gateway,
 		recoveryCursorPath,
+		sockets,
+		logs,
+		/** The real socket mode; `socket` above is a stop-wrapping copy without its getters. */
+		mode: adapter.socket,
 		async event(event: Record<string, unknown>) {
 			await adapter.handleEvent(event);
 			await adapter.ingress.drain();
@@ -194,6 +546,127 @@ async function fixture(
 		},
 	};
 }
+
+function panelClickEnvelope() {
+	return {
+		envelope_id: "panel-click",
+		type: "interactive",
+		payload: {
+			type: "block_actions",
+			user: { id: "U1", name: "Alice" },
+			channel: { id: "C1" },
+			message: { ts: "1700000000.000001" },
+			actions: [{ type: "button", ...panelAction("ask_user", "pending_panel", "choice_1", origin, "option_selected") }],
+		},
+	};
+}
+
+test.each([
+	["closed connection", new Error("gateway connection lost")],
+	["local request timeout", new ProtocolError("verb_failed", "request timed out after 30ms")],
+	[
+		"uncertain coordinator failure",
+		new ProtocolError("verb_failed", "Failed to submit panel response: response_error"),
+	],
+] as const)("Slack panel clicks retry %s without ACK until gateway acceptance", async (_reason, failure) => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const acknowledgements: string[] = [];
+	const socket = f.sockets[0] as WebSocketLike;
+	socket.send = (data) => {
+		acknowledgements.push(data);
+	};
+	const frame = panelClickEnvelope();
+	const click = async () => {
+		socket.onmessage?.({ data: JSON.stringify(frame) });
+		await flush();
+	};
+	const requests = () => f.client.requests.filter((request) => request.verb === "engagement.panel_response");
+	try {
+		f.client.failure = failure;
+		await click();
+		expect(requests()).toHaveLength(1);
+		expect(f.gateway.connected).toBe(false);
+		expect(acknowledgements).toEqual([]);
+		await click();
+		expect(requests()).toHaveLength(1);
+		expect(acknowledgements).toEqual([]);
+
+		f.client.failure = undefined;
+		f.gateway.adoptClient(f.client);
+		await click();
+		expect(requests()).toHaveLength(2);
+		expect(requests()[1]?.params).toMatchObject({
+			origin,
+			panelId: "pending_panel",
+			selectedOptionId: "choice_1",
+			responderId: "U1",
+		});
+		expect(acknowledgements).toEqual([JSON.stringify({ envelope_id: "panel-click" })]);
+		await click();
+		expect(requests()).toHaveLength(2);
+		expect(acknowledgements).toHaveLength(2);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test.each([
+	["unauthorized", "Failed to submit panel response: unauthorized_responder"],
+	["invalid_params", "Failed to submit panel response: panel_not_found"],
+] as const)("Slack %s panel rejection is ACKed without reconnect or replay", async (code, message) => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const acknowledgements: string[] = [];
+	const socket = f.sockets[0] as WebSocketLike;
+	socket.send = (data) => {
+		acknowledgements.push(data);
+	};
+	let disconnects = 0;
+	f.gateway.onDisconnected = () => {
+		disconnects++;
+	};
+	const frame = panelClickEnvelope();
+	const click = async () => {
+		socket.onmessage?.({ data: JSON.stringify(frame) });
+		await flush();
+	};
+	try {
+		f.client.failure = new ProtocolError(code, message);
+		await click();
+		expect(acknowledgements).toEqual([JSON.stringify({ envelope_id: "panel-click" })]);
+		expect(f.gateway.connected).toBe(true);
+		expect(disconnects).toBe(0);
+		f.client.failure = undefined;
+		await click();
+		expect(acknowledgements).toHaveLength(2);
+		expect(f.client.requests.filter((request) => request.verb === "engagement.panel_response")).toHaveLength(1);
+		await f.gateway.request("gateway.status");
+		expect(f.client.requests.at(-1)?.verb).toBe("gateway.status");
+		expect(disconnects).toBe(0);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack send and edit arm presence only for engaged responses with a real turn ID", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	try {
+		f.client.turnId = null;
+		const sent = await f.gateway.requestRecovered("C1:1.000", origin, "hello", engagement);
+		expect(sent.result).toEqual({ engaged: true, turnId: null });
+		f.gateway.sendEdit("C1:1.000", origin, "edited", engagement);
+		await flush();
+		expect(f.api.reactions).toEqual([]);
+		f.client.turnId = "real-turn";
+		await f.gateway.requestRecovered("C1:2.000", origin, "hello", engagement);
+		await flush();
+		expect(f.api.reactions).toEqual([["C1", "2.000", "hourglass_flowing_sand"]]);
+		f.gateway.sendEdit("C1:3.000", origin, "edited", engagement);
+		await flush();
+		expect(f.api.reactions).toContainEqual(["C1", "3.000", "hourglass_flowing_sand"]);
+	} finally {
+		f.socket.stop();
+	}
+});
 
 for (const shape of [
 	{ channel: "D1" },
@@ -208,9 +681,8 @@ for (const shape of [
 			await f.event({ ...inbound(shape) });
 			const dm = shape.channel === "D1";
 			const thread = "thread_ts" in shape;
-			// A thread rooted at the bot's own message routes to the channel session (see decideInbound),
-			// while replyTo still names the thread so the answer lands where the human wrote.
-			const threadSession = thread && shape.parent_user_id !== "UBOT";
+			// Every reply keeps its thread session, including one under the bot's own message.
+			const threadSession = thread;
 			expect(f.client.requests).toEqual([
 				{
 					verb: "chat.send",
@@ -231,6 +703,7 @@ for (const shape of [
 							authorName: "Alice",
 							authorHandle: "alice",
 							serverLabel: "Workspace",
+							trust: "member",
 							...(!dm ? { channelLabel: "#general" } : {}),
 							...(thread
 								? {
@@ -286,6 +759,145 @@ const appMention = (extra: Record<string, unknown> = {}) => ({
 });
 const chatSends = (gateway: Gateway) =>
 	gateway.requests.filter((r) => r.verb === "chat.send").map((r) => r.params as Record<string, unknown>);
+
+test("Slack forwards prepared native images without posting an extra message", async () => {
+	const f = await fixture(undefined, {
+		imageFetch: async () => new Response(ONE_PIXEL_PNG, { status: 200, headers: { "content-type": "image/png" } }),
+	});
+	const file = {
+		id: "F123456",
+		name: "photo.png",
+		mimetype: "image/png",
+		url_private: "https://files.slack.com/files-pri/T1-F123456/photo.png",
+	};
+	try {
+		f.client.engaged = false;
+		await f.event({
+			...inbound({
+				ts: "1700000000.123456",
+				thread_ts: "1699999999.000001",
+				parent_user_id: "UBOT",
+				files: [file],
+			}),
+		});
+		expect(f.api.posts).toEqual([]);
+
+		f.client.engaged = true;
+		await f.event({
+			...inbound({
+				ts: "1700000001.123456",
+				thread_ts: "1699999999.000001",
+				parent_user_id: "UBOT",
+				files: [file],
+			}),
+		});
+		const sends = chatSends(f.client);
+		expect(sends).toHaveLength(2);
+		expect(sends[0]?.images).toHaveLength(1);
+		expect(sends[1]?.images).toHaveLength(1);
+		expect(sends[0]?.text).not.toContain("files.slack.com");
+		expect(f.api.posts).toEqual([]);
+		await f.event({
+			...inbound({
+				ts: "1700000001.123456",
+				thread_ts: "1699999999.000001",
+				parent_user_id: "UBOT",
+				files: [file],
+			}),
+		});
+		expect(chatSends(f.client)).toHaveLength(2);
+		expect(f.api.posts).toEqual([]);
+		f.client.turnId = null;
+		await f.event({
+			...inbound({ ts: "1700000002.123456", thread_ts: "1699999999.000001", parent_user_id: "UBOT", files: [file] }),
+		});
+		expect(chatSends(f.client)).toHaveLength(3);
+		expect(f.api.posts).toEqual([]);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack image preparation failures skip chat.send and log no private URL", async () => {
+	const f = await fixture();
+	const privateUrl = "https://files.slack.com/files-pri/T1-F123456/private-image.png";
+	try {
+		await f.event({
+			...inbound({
+				files: [{ id: "F123456", name: "photo.png", mimetype: "image/png", permalink: privateUrl }],
+			}),
+		});
+		expect(chatSends(f.client)).toEqual([]);
+		expect(f.api.posts).toEqual([]);
+		expect(f.logs.join("\n")).toContain("Slack image input preparation failed; chat.send was not dispatched.");
+		expect(f.logs.join("\n")).not.toContain(privateUrl);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack message edits that add or remove native images are rejected without chat.edit", async () => {
+	const f = await fixture();
+	try {
+		for (const mimetype of ["image/png", "image/jpeg"]) {
+			const imageFile = { id: "F123456", mimetype, url_private: "https://files.slack.com/private" };
+			for (const [files, previousFiles] of [
+				[[], [imageFile]],
+				[[imageFile], []],
+			] as const) {
+				await f.event({
+					type: "message",
+					subtype: "message_changed",
+					channel: "C1",
+					ts: "1700000000.123456",
+					message: inbound({ text: "updated caption", files }),
+					previous_message: inbound({ text: "old caption", files: previousFiles }),
+				});
+			}
+		}
+		expect(f.client.requests.filter(({ verb }) => verb === "chat.edit" || verb === "chat.send")).toEqual([]);
+		expect(f.logs.filter((line) => line.includes("Slack image edit rejected"))).toHaveLength(4);
+		expect(f.logs.join("\n")).not.toContain("files.slack.com");
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack text edits retain unsupported GIF and WebP attachments", async () => {
+	const f = await fixture();
+	try {
+		for (const format of ["gif", "webp"]) {
+			const file = {
+				name: `image.${format}`,
+				mimetype: `image/${format}`,
+				url_private: `https://files.slack.com/image.${format}`,
+			};
+			for (const [files, previousFiles] of [
+				[[], [file]],
+				[[file], []],
+			] as const) {
+				await f.event({
+					type: "message",
+					subtype: "message_changed",
+					channel: "C1",
+					ts: "1700000000.123456",
+					message: inbound({ text: "updated caption", files }),
+					previous_message: inbound({ text: "old caption", files: previousFiles }),
+				});
+			}
+		}
+		const edits = f.client.requests.filter(({ verb }) => verb === "chat.edit");
+		expect(edits).toHaveLength(4);
+		expect(edits.map(({ params }) => (params as { text: string }).text)).toEqual([
+			"updated caption",
+			"updated caption\n[image · image.gif · https://files.slack.com/image.gif]",
+			"updated caption",
+			"updated caption\n[image · image.webp · https://files.slack.com/image.webp]",
+		]);
+	} finally {
+		f.socket.stop();
+	}
+});
 
 test("Slack app_mention alone (bot invited from the mention prompt) becomes exactly one threaded turn", async () => {
 	const f = await fixture();
@@ -402,16 +1014,21 @@ test("Slack mention, open-channel and parent-bot promotion; bot authors remain m
 	});
 });
 
-test("Slack thread reply under the bot's own message continues the channel session; a human-rooted thread stays isolated", () => {
-	// Reply threaded under the bot's answer: origin collapses to the channel (same session), while
-	// replyTo still names the thread so the answer lands where the human wrote.
+test("Slack thread replies keep their own thread session whoever posted the root", () => {
+	// Reply threaded under the bot's answer: its own thread session, never the channel's, and
+	// replyTo marks the root as ours.
 	const underBot = decideInbound(
 		inbound({ ts: "1700000002.000000", thread_ts: "1700000001.000000", parent_user_id: "UBOT", text: "and then?" }),
 		identity,
 		names,
 		undefined,
 	);
-	expect(underBot?.origin).toEqual({ platform: "slack", kind: "channel", conversationId: "C1" });
+	expect(underBot?.origin).toEqual({
+		platform: "slack",
+		kind: "thread",
+		conversationId: "C1:1700000001.000000",
+		parentId: "C1",
+	});
 	expect(underBot?.engagement.replyTo).toEqual({ messageId: "C1:1700000001.000000", authorId: "UBOT", fromSelf: true });
 	expect(underBot?.engagement.mentioned).toBe(true);
 	expect(underBot?.engagement.explicitMention).toBe(false);
@@ -478,6 +1095,7 @@ test("Slack edits use nested identity, edited timestamp and rendered body equali
 						authorHandle: "alice",
 						channelLabel: "#general",
 						serverLabel: "Workspace",
+						trust: "member",
 					},
 				},
 			},
@@ -490,7 +1108,7 @@ test("Slack edits use nested identity, edited timestamp and rendered body equali
 			names,
 			undefined,
 		);
-		expect(fallback?.receivedAt).toBe("2023-11-14T22:13:20.123Z");
+		expect(fallback).toBeUndefined();
 		expect(
 			describeMessageEdit(
 				{ ...inbound(), subtype: "message_changed", message: inbound({ text: "" }) },
@@ -824,6 +1442,109 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 	}
 });
 
+test("Slack reactions follow the session their target message was routed to", async () => {
+	const f = await fixture();
+	try {
+		const root = "1700000001.000000";
+		const thread = { platform: "slack", kind: "thread", conversationId: `C1:${root}`, parentId: "C1" };
+		await f.event({ ...inbound({ ts: "1700000002.000001", text: "reply", thread_ts: root, parent_user_id: "UBOT" }) });
+		const react = (ts: string) =>
+			f.event({
+				type: "reaction_added",
+				user: "U1",
+				reaction: "+1",
+				item: { type: "message", channel: "C1", ts },
+				event_ts: "1700000009.000000",
+			});
+		await react("1700000002.000001");
+		// A message the adapter never routed keeps the channel fallback.
+		await react("1700000003.000001");
+		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		expect(reactions.map((request) => (request.params as { origin: unknown }).origin)).toEqual([thread, origin]);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack reactions to the bot's own file share follow the delivery that uploaded it, matched by file id", async () => {
+	const { mkdir, mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
+	const home = await mkdtemp(join(tmpdir(), "slack-file-share-"));
+	const f = await fixture();
+	try {
+		// Same name and destination; only the bytes tell the two uploads apart.
+		const fileWith = async (dir: string, body: string) => {
+			await mkdir(join(home, dir));
+			const path = join(home, dir, "reply.txt");
+			await writeFile(path, body);
+			return { path: await realpath(path), name: "reply.txt", size: body.length };
+		};
+		const threadFile = await fileWith("t", "thread");
+		const channelFile = await fileWith("c", "channel");
+		const root = "1700000001.000000";
+		const thread = { platform: "slack", kind: "thread", conversationId: `C1:${root}`, parentId: "C1" } as const;
+		// Both uploads reserve an id and then hang: Slack's share events arrive before either HTTP response.
+		const pending: (() => void)[] = [];
+		const reservedOrder: string[] = [];
+		f.api.uploadFile = (
+			_channel: string,
+			upload: { readonly bytes: Uint8Array },
+			_threadTs?: string,
+			_comment?: string,
+			onReserved?: (fileId: string) => void,
+		) => {
+			const fileId = new TextDecoder().decode(upload.bytes) === "thread" ? "F1" : "F2";
+			reservedOrder.push(fileId);
+			onReserved?.(fileId);
+			const { promise, resolve } = Promise.withResolvers<void>();
+			pending.push(resolve);
+			return promise;
+		};
+		const push = (message: ChatMessagePayload) => {
+			for (const handler of f.client.handlers) handler(message);
+		};
+		// A thread-session upload, and a channel-session turn uploading the same name into that same thread.
+		push(delivery({ deliveryId: "thread-file", origin: thread, file: threadFile }));
+		push(delivery({ deliveryId: "channel-file", replyToMessageId: `C1:${root}`, file: channelFile }));
+		for (let i = 0; i < 200 && pending.length < 2; i++) await Bun.sleep(5);
+		expect(pending).toHaveLength(2);
+		const share = (ts: string, id: string) =>
+			f.event({
+				...inbound({ ts, text: "", thread_ts: root, user: "UBOT" }),
+				subtype: "file_share",
+				files: [{ id, name: "reply.txt" }],
+			});
+		// The events land in the reverse of upload order, and before either upload answers.
+		const [first = "", second = ""] = reservedOrder;
+		await share("1700000004.000001", second);
+		await share("1700000004.000002", first);
+		// An own share with no recorded upload stays unknown.
+		await share("1700000004.000003", "F9");
+		for (const resolve of pending) resolve();
+		const react = (ts: string) =>
+			f.event({
+				type: "reaction_added",
+				user: "U1",
+				reaction: "+1",
+				item: { type: "message", channel: "C1", ts },
+				event_ts: "1700000009.000000",
+			});
+		await react("1700000004.000001");
+		await react("1700000004.000002");
+		await react("1700000004.000003");
+		expect(chatSends(f.client)).toHaveLength(0);
+		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		const originOf = (fileId: string) => (fileId === "F1" ? thread : origin);
+		expect(reactions.map((request) => (request.params as { origin: unknown }).origin)).toEqual([
+			originOf(second),
+			originOf(first),
+			origin,
+		]);
+	} finally {
+		f.socket.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("Slack reaction request rejection does not reconnect the healthy client", async () => {
 	const log = spyOn(console, "error").mockImplementation(() => {});
 	try {
@@ -943,7 +1664,7 @@ for (const command of ["/new", "/reset", "/restart", "/model", "/unknown"])
 								messageId: `slash-${engaged}`,
 								origin: { platform: "slack", kind: "dm", conversationId: "D1", peerId: "U1" },
 								text: command,
-								engagement: { mentioned: true, group: false, authorId: "U1", authorHandle: "alice" },
+								engagement: { mentioned: true, group: false, authorId: "U1", authorHandle: "alice", trust: "member" },
 							},
 						})),
 			);
@@ -1101,6 +1822,377 @@ test("Slack recovery keeps the watermark when the gateway is unavailable and qua
 	}
 });
 
+test("Slack shares image admission between live conversations and recovery without blocking text", async () => {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started!: () => void;
+	const bothStarted = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			imageFetch: async () => {
+				downloads++;
+				if (downloads === 2) started();
+				if (downloads <= 2) await held;
+				return new Response(ONE_PIXEL_PNG, { headers: { "content-type": "image/png" } });
+			},
+		},
+	);
+	const file = { name: "photo.png", mimetype: "image/png", url_private: "https://files.slack.com/photo.png" };
+	try {
+		await f.handleEvent({ ...inbound({ channel: "C2", files: [file] }) });
+		await f.handleEvent({ ...inbound({ channel: "C3", files: [file] }) });
+		await bothStarted;
+		f.api.history.C1 = [{ type: "message", user: "U1", ts: "1700000040.000001", text: "recovered", files: [file] }];
+		for (let i = 0; i < 4; ++i) expect(await f.recoverMissedMessages()).toBe(false);
+		expect(downloads).toBe(2);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBeUndefined();
+		expect(chatSends(f.client)).toEqual([]);
+
+		await f.handleEvent({ ...inbound({ channel: "C4", text: "plain text" }) });
+		await f.handleEvent({
+			...inbound({ channel: "C5", text: "unsupported", files: [{ name: "image.gif", mimetype: "image/gif" }] }),
+		});
+		await f.handleEvent({ ...inbound({ channel: "C6", text: "rejected image", files: [file] }) });
+		await flush();
+		expect(
+			chatSends(f.client)
+				.map((send) => send.text)
+				.sort(),
+		).toEqual(["plain text", "unsupported\n[image · image.gif]"]);
+		expect(downloads).toBe(2);
+		expect(f.logs).toContain("Slack image input preparation failed; chat.send was not dispatched.");
+
+		release();
+		await f.ingress.drain();
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(downloads).toBe(3);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBe("1700000040.000001");
+		const recovered = chatSends(f.client).filter((send) => send.text === "recovered\n[image · photo.png]");
+		expect(recovered).toHaveLength(1);
+		expect(recovered[0]?.images).toHaveLength(1);
+		expect(f.api.posts).toEqual([]);
+	} finally {
+		release();
+		f.socket.stop();
+	}
+});
+
+test("Slack retains a failed image job's slot until its sibling download settles", async () => {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started!: () => void;
+	const bothStarted = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	let downloads = 0;
+	const f = await fixture(undefined, {
+		autoRecover: false,
+		imageFetch: async (input) => {
+			if (String(input).endsWith("/fail.png")) return new Response("unavailable", { status: 503 });
+			if (++downloads === 2) started();
+			await held;
+			return new Response(ONE_PIXEL_PNG);
+		},
+	});
+	const file = { name: "photo.png", mimetype: "image/png", url_private: "https://files.slack.com/photo.png" };
+	try {
+		await f.handleEvent({
+			...inbound({
+				channel: "C2",
+				files: [{ mimetype: "image/png", url_private: "https://files.slack.com/fail.png" }, file],
+			}),
+		});
+		await f.handleEvent({ ...inbound({ channel: "C3", files: [file] }) });
+		await bothStarted;
+		await flush();
+		await f.handleEvent({ ...inbound({ channel: "C4", files: [file] }) });
+		await flush();
+		expect(downloads).toBe(2);
+		expect(chatSends(f.client)).toEqual([]);
+		expect(f.logs).toContain("Slack image input preparation failed; chat.send was not dispatched.");
+	} finally {
+		release();
+		await f.ingress.drain();
+		f.socket.stop();
+	}
+});
+
+test("Slack recovery advances past a live-delivered image without downloading it again", async () => {
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			imageFetch: async () => {
+				downloads++;
+				return downloads === 1 ? new Response(ONE_PIXEL_PNG) : new Response("expired", { status: 404 });
+			},
+		},
+	);
+	const message = inbound({
+		ts: "1700000040.000001",
+		files: [{ name: "photo.png", mimetype: "image/png", url_private: "https://files.slack.com/photo.png" }],
+	});
+	try {
+		await f.event({ ...message });
+		f.api.history.C1 = [{ ...message }];
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(downloads).toBe(1);
+		expect(chatSends(f.client)).toHaveLength(1);
+		const cursors = await loadRecoveryCursors(f.recoveryCursorPath);
+		expect(cursors.recoveredThrough.C1).toBe(message.ts);
+		expect(cursors.deadLetters).toHaveLength(0);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack recovery skips acknowledged images when a budget-limited pass is retried", async () => {
+	let clock = 0;
+	const monotonic = spyOn(performance, "now").mockImplementation(() => clock);
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			imageFetch: async () => {
+				downloads++;
+				return new Response(ONE_PIXEL_PNG);
+			},
+		},
+	);
+	try {
+		f.client.engaged = false;
+		f.api.history.C1 = Array.from({ length: 9 }, (_, index) => ({
+			...inbound({ ts: `17000000${String(40 + index)}.000001` }),
+			files: [{ name: "photo.png", mimetype: "image/png", url_private: "https://files.slack.com/photo.png" }],
+		})).reverse();
+		expect(await f.recoverMissedMessages()).toBe(false);
+		expect(downloads).toBe(8);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBeUndefined();
+		expect(await f.recoverMissedMessages()).toBe(false);
+		expect(downloads).toBe(8);
+		clock = 60_001;
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(downloads).toBe(9);
+		expect(chatSends(f.client)).toHaveLength(9);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBe("1700000048.000001");
+	} finally {
+		f.socket.stop();
+		monotonic.mockRestore();
+	}
+});
+
+test.each([true, false])("Slack recovery joins live image preparation, success=%s", async (succeeds) => {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started!: () => void;
+	const downloading = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	let downloads = 0;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			imageFetch: async () => {
+				downloads++;
+				started();
+				await held;
+				return succeeds || downloads > 1 ? new Response(ONE_PIXEL_PNG) : new Response("unavailable", { status: 503 });
+			},
+		},
+	);
+	const message = inbound({
+		ts: "1700000040.000001",
+		files: [{ name: "photo.png", mimetype: "image/png", url_private: "https://files.slack.com/photo.png" }],
+	});
+	try {
+		await f.handleEvent({ ...message });
+		await downloading;
+		let joined!: () => void;
+		const joining = new Promise<void>((resolve) => {
+			joined = resolve;
+		});
+		const requestPrepared = f.gateway.requestPrepared.bind(f.gateway);
+		spyOn(f.gateway, "requestPrepared").mockImplementation((...args) => {
+			const result = requestPrepared(...args);
+			joined();
+			return result;
+		});
+		f.api.history.C1 = [{ ...message }];
+		const recovery = f.recoverMissedMessages();
+		await joining;
+		expect(downloads).toBe(1);
+		expect(chatSends(f.client)).toHaveLength(0);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBeUndefined();
+		release();
+		expect(await recovery).toBe(succeeds);
+		await f.ingress.drain();
+		if (!succeeds) {
+			expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBeUndefined();
+			expect(await f.recoverMissedMessages()).toBe(true);
+		}
+		expect(downloads).toBe(succeeds ? 1 : 2);
+		expect(chatSends(f.client)).toHaveLength(1);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBe(message.ts);
+	} finally {
+		release();
+		await f.ingress.drain();
+		f.socket.stop();
+	}
+});
+
+test.each([404, 503])("Slack live image survives recovery's failed snapshot, status=%s", async (status) => {
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started!: () => void;
+	const downloading = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	const urls: string[] = [];
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			imageFetch: async (input) => {
+				urls.push(String(input));
+				if (String(input).endsWith("/old.png")) {
+					started();
+					await held;
+					return new Response("unavailable", { status });
+				}
+				return new Response(ONE_PIXEL_PNG);
+			},
+		},
+	);
+	const image = { name: "photo.png", mimetype: "image/png" };
+	const message = inbound({
+		ts: "1700000040.000001",
+		files: [{ ...image, url_private: "https://files.slack.com/old.png" }],
+	});
+	try {
+		f.api.history.C1 = [{ ...message }];
+		const recovery = f.recoverMissedMessages();
+		await downloading;
+		let joined!: () => void;
+		const joining = new Promise<void>((resolve) => {
+			joined = resolve;
+		});
+		const requestPrepared = f.gateway.requestPrepared.bind(f.gateway);
+		spyOn(f.gateway, "requestPrepared").mockImplementation((...args) => {
+			const result = requestPrepared(...args);
+			joined();
+			return result;
+		});
+		await f.handleEvent({ ...message, files: [{ ...image, url_private: "https://files.slack.com/new.png" }] });
+		await joining;
+		release();
+		expect(await recovery).toBe(false);
+		await f.ingress.drain();
+		expect(urls).toEqual(["https://files.slack.com/old.png", "https://files.slack.com/new.png"]);
+		expect(chatSends(f.client)).toHaveLength(1);
+		expect(await f.recoverMissedMessages()).toBe(true);
+		const cursors = await loadRecoveryCursors(f.recoveryCursorPath);
+		expect(cursors.recoveredThrough.C1).toBe(message.ts);
+		expect(cursors.deadLetters).toHaveLength(0);
+	} finally {
+		release();
+		await f.ingress.drain();
+		f.socket.stop();
+	}
+});
+
+test("Slack recovery bounds terminal image failures before discarding", async () => {
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false });
+	try {
+		f.api.history.C1 = [
+			{
+				type: "message",
+				user: "U1",
+				ts: "1700000040.000001",
+				text: "bad image",
+				files: [{ name: "photo.png", mimetype: "image/png" }],
+			},
+		];
+		for (let i = 0; i < 2; ++i) {
+			expect(await f.recoverMissedMessages()).toBe(false);
+			expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBeUndefined();
+		}
+		expect(await f.recoverMissedMessages()).toBe(true);
+		const cursors = await loadRecoveryCursors(f.recoveryCursorPath);
+		expect(cursors.recoveredThrough.C1).toBe("1700000040.000001");
+		expect(cursors.deadLetters).toHaveLength(1);
+		expect(chatSends(f.client)).toEqual([]);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack recovery retains image messages and the watermark after a transient download failure", async () => {
+	let imageAvailable = false;
+	const f = await fixture(
+		{ C1: { engagement: "open" } },
+		{
+			autoRecover: false,
+			imageFetch: async () =>
+				imageAvailable
+					? new Response(ONE_PIXEL_PNG, { status: 200, headers: { "content-type": "image/png" } })
+					: new Response("unavailable", { status: 503 }),
+		},
+	);
+	try {
+		f.api.history.C1 = [
+			{
+				type: "message",
+				user: "U1",
+				ts: "1700000040.000001",
+				text: "inspect this",
+				files: [
+					{
+						id: "F123456",
+						name: "photo.png",
+						mimetype: "image/png",
+						url_private: "https://files.slack.com/files-pri/T1-F123456/photo.png",
+					},
+				],
+			},
+		];
+
+		expect(await f.recoverMissedMessages()).toBe(false);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBeUndefined();
+		expect(f.client.requests.filter(({ verb }) => verb === "chat.send")).toEqual([]);
+		expect(f.api.posts).toEqual([]);
+
+		imageAvailable = true;
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).recoveredThrough.C1).toBe("1700000040.000001");
+		const sends = f.client.requests.filter(({ verb }) => verb === "chat.send");
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.params).toMatchObject({
+			text: expect.stringContaining("inspect this"),
+			images: [{ mimeType: "image/jpeg" }],
+		});
+		expect(f.api.posts).toEqual([]);
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
+	}
+});
+
 test("Slack recovery revisits DMs seen live and a reconnect triggers a pass", async () => {
 	const f = await fixture();
 	try {
@@ -1163,6 +2255,117 @@ test("Slack recovery joins a still-pending live send instead of calling it a dup
 	}
 });
 
+test("Slack never looks up a cold root for a reply the gateway refused", async () => {
+	const f = await fixture();
+	try {
+		let lookups = 0;
+		f.api.conversationsReplies = async (_channel: string, _ts: string, options?: { oldest?: string }) => {
+			if (options?.oldest === undefined) lookups++;
+			return { messages: [], has_more: false };
+		};
+		f.client.engaged = false;
+		await f.event({
+			...inbound({ ts: "1700000002.000001", text: "hi", thread_ts: "1700000001.000000", parent_user_id: "UBOT" }),
+		});
+		await Bun.sleep(0);
+		expect(chatSends(f.client)).toHaveLength(1);
+		expect(lookups).toBe(0);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack bot-root replies never wait for the root text; later replies quote it once fetched", async () => {
+	const f = await fixture();
+	try {
+		const root = "1700000001.000000";
+		let lookups = 0;
+		const { promise: rootFetched, resolve: releaseRoot } = Promise.withResolvers<void>();
+		f.api.conversationsReplies = async (_channel: string, ts: string, options?: { oldest?: string }) => {
+			// Thread recovery reads the root too (from `oldest`); count only the header lookup.
+			if (options?.oldest === undefined) lookups++;
+			await rootFetched;
+			return {
+				messages: ts === root ? [{ type: "message", user: "UBOT", ts: root, text: "IOPS-1 work\nthread" }] : [],
+				has_more: false,
+			};
+		};
+		const reply = (ts: string, text: string) => inbound({ ts, text, thread_ts: root, parent_user_id: "UBOT" });
+		// The lookup is still pending: both replies are delivered at once, without a quote.
+		await f.event({ ...reply("1700000002.000001", "first") });
+		await f.event({ ...reply("1700000003.000001", "second") });
+		expect(chatSends(f.client).map((send) => (send.engagement as { replyTo?: unknown }).replyTo)).toEqual([
+			{ messageId: `C1:${root}`, authorId: "UBOT", fromSelf: true },
+			{ messageId: `C1:${root}`, authorId: "UBOT", fromSelf: true },
+		]);
+		expect(lookups).toBe(1);
+		releaseRoot();
+		await Bun.sleep(0);
+		await f.event({ ...reply("1700000004.000001", "third") });
+		expect((chatSends(f.client).at(-1)?.engagement as { replyTo?: unknown } | undefined)?.replyTo).toEqual({
+			messageId: `C1:${root}`,
+			authorId: "UBOT",
+			fromSelf: true,
+			excerpt: "IOPS-1 work thread",
+		});
+		expect(lookups).toBe(1);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack bot-root threads keep their thread session and stay recoverable after a restart", async () => {
+	for (const initial of ["live", "recovered"]) {
+		const channels = { C1: { engagement: "mention-open" as const } };
+		const f = await fixture(channels, { autoRecover: false });
+		let resumed: Awaited<ReturnType<typeof fixture>> | undefined;
+		const root = "1700000001.000000";
+		const threadOrigin = { platform: "slack", kind: "thread", conversationId: `C1:${root}`, parentId: "C1" };
+		const rootMessage = { type: "message", user: "UBOT", ts: root, text: "bot parent", reply_count: 1 };
+		const firstReply = inbound({
+			ts: "1700000030.000001",
+			text: "<@UBOT> first reply",
+			thread_ts: root,
+			parent_user_id: "UBOT",
+		});
+		try {
+			f.api.conversationsReplies = async (_channel, ts) => ({
+				messages: ts === root ? [rootMessage, { ...firstReply }] : [],
+				has_more: false,
+			});
+			if (initial === "live") await f.event({ ...firstReply });
+			f.api.history.C1 = [{ ...inbound({ ts: "1700000050.000001", text: "later channel context" }) }, rootMessage];
+			expect(await f.recoverMissedMessages()).toBe(true);
+			expect(chatSends(f.client).find((send) => send.text === "@UBOT first reply")).toMatchObject({
+				origin: threadOrigin,
+				engagement: { replyTo: { fromSelf: true } },
+			});
+			const saved = await loadRecoveryCursors(f.recoveryCursorPath);
+			expect(saved.recoveredThrough.C1).toBe("1700000050.000001");
+			expect(saved.participatedThreads[`C1:${root}`]).toBeDefined();
+			f.socket.stop();
+
+			resumed = await fixture(channels, { autoRecover: false, recoveryCursorPath: f.recoveryCursorPath });
+			resumed.api.history.C1 = [];
+			resumed.api.conversationsReplies = async (_channel, ts) => ({
+				messages:
+					ts === root
+						? [rootMessage, { ...firstReply }, { ...inbound({ ts: "1700000060.000001", text: "<@UBOT> late reply" }) }]
+						: [],
+				has_more: false,
+			});
+			expect(await resumed.recoverMissedMessages()).toBe(true);
+			expect(chatSends(resumed.client)).toHaveLength(1);
+			expect(chatSends(resumed.client)[0]).toMatchObject({ origin: threadOrigin, text: "@UBOT late reply" });
+			const recovered = await loadRecoveryCursors(resumed.recoveryCursorPath);
+			expect(recovered.participatedThreads[`C1:${root}`]?.through).toBe("1700000060.000001");
+		} finally {
+			f.socket.stop();
+			resumed?.socket.stop();
+		}
+	}
+});
+
 test("Slack recovery revisits a thread the persona joined after its parent fell behind the watermark", async () => {
 	// ARCH-03: history only lists parents; replies to an old parent are found per thread.
 	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false });
@@ -1178,7 +2381,7 @@ test("Slack recovery revisits a thread the persona joined after its parent fell 
 		expect(await f.recoverMissedMessages()).toBe(true);
 		let cursors = await loadRecoveryCursors(f.recoveryCursorPath);
 		expect(cursors.recoveredThrough.C1).toBe("1700000050.000001");
-		expect(Object.keys(cursors.participatedThreads)).toEqual(["C1:1700000001.000000"]);
+		expect(Object.keys(cursors.participatedThreads)).toEqual(["C1:1700000001.000000", "C1:1700000050.000001"]);
 		// A reply lands in that old thread while the adapter is down; history shows no parent.
 		replies["C1:1700000001.000000"] = [
 			{ type: "message", user: "U1", ts: "1700000001.000000", text: "root" },
@@ -1471,5 +2674,271 @@ test("Slack recovery gate times socket and gateway outages independently", async
 	} finally {
 		adapter.socket.stop();
 		adapter.recovery.stop();
+	}
+});
+
+test("#710: recovery that finds messages the connected socket never delivered flags deaf events and restarts the socket once", async () => {
+	let clock = 1_700_000_000_000;
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false, now: () => clock });
+	try {
+		f.sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "hello" }) });
+		expect(f.mode.connected).toBe(true);
+		// One message arrives live; two later ones never reach the socket.
+		f.sockets[0]!.onmessage?.({
+			data: JSON.stringify({
+				envelope_id: "env-live",
+				type: "events_api",
+				payload: { event_id: "ev-live", event: { ...inbound({ ts: "1700000010.000001", text: "live" }) } },
+			}),
+		});
+		await f.ingress.drain();
+		await flush();
+		clock = 1_700_000_600_000;
+		f.api.history.C1 = [
+			{ type: "message", user: "U1", ts: "1700000300.000002", text: "missed two" },
+			{ type: "message", user: "U1", ts: "1700000200.000001", text: "missed one" },
+			{ type: "message", user: "U1", ts: "1700000010.000001", text: "live" },
+		];
+		expect(f.eventsSuspect()).toBeUndefined();
+		expect(await f.recoverMissedMessages()).toBe(true);
+		const sends = () =>
+			f.client.requests
+				.filter((request) => request.verb === "chat.send")
+				.map((request) => (request.params as { text: string }).text);
+		expect(sends()).toEqual(["live", "missed one", "missed two"]);
+		const warnings = () => f.logs.filter((line) => line.startsWith("slack_events_possibly_disabled"));
+		expect(warnings()).toHaveLength(1);
+		expect(warnings()[0]).toContain("missed=2");
+		expect(warnings()[0]).toContain("Event Subscriptions");
+		expect(f.eventsSuspect()).toEqual({ since: 1_700_000_600_000, missed: 2 });
+		// The socket is replaced through the ordinary reconnect path.
+		expect(f.mode.connected).toBe(false);
+		expect(f.logs).toContain("Slack socket disconnected: Slack events possibly disabled");
+		// Nothing new: no second warning, no duplicate inbound.
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(warnings()).toHaveLength(1);
+		expect(sends()).toEqual(["live", "missed one", "missed two"]);
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
+	}
+});
+
+test("#710: recovered messages are not blamed on the socket when it was not yet greeted or the message is too fresh", async () => {
+	let clock = 1_700_000_000_000;
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false, now: () => clock });
+	try {
+		clock = 1_700_000_600_000;
+		f.api.history.C1 = [{ type: "message", user: "U1", ts: "1700000100.000001", text: "while not greeted" }];
+		// No hello yet: an ordinary outage backfill.
+		expect(await f.recoverMissedMessages()).toBe(true);
+		f.sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "hello" }) });
+		clock = 1_700_000_700_000;
+		// Posted 1 minute ago: may still be on its way.
+		f.api.history.C1 = [{ type: "message", user: "U1", ts: "1700000640.000001", text: "fresh" }];
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(f.logs.some((line) => line.startsWith("slack_events_possibly_disabled"))).toBe(false);
+		expect(f.eventsSuspect()).toBeUndefined();
+		expect(f.mode.connected).toBe(true);
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
+	}
+});
+
+test("#710: service_alive reports socket state, last envelope age and a deaf-events flag", () => {
+	expect(slackHeartbeatDetails({ connected: true, connections: 3, lastEnvelopeAt: 1_000 }, undefined, 61_000)).toBe(
+		"socket=connected connections=3 last_envelope_age=60s",
+	);
+	expect(
+		slackHeartbeatDetails(
+			{ connected: false, connections: 1, lastEnvelopeAt: undefined },
+			{ since: Date.parse("2026-10-27T07:16:00.000Z"), missed: 4 },
+			0,
+		),
+	).toBe(
+		"socket=disconnected connections=1 last_envelope_age=never events_possibly_disabled_since=2026-10-27T07:16:00.000Z",
+	);
+});
+
+test("#710: slash-command envelope after missed message still counts as a gap (Events API tracked separately)", async () => {
+	let clock = 1_700_000_000_000;
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false, now: () => clock });
+	try {
+		// Socket connects and receives hello
+		f.sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "hello" }) });
+		expect(f.mode.connected).toBe(true);
+
+		// One message arrives live via events_api
+		f.sockets[0]!.onmessage?.({
+			data: JSON.stringify({
+				envelope_id: "env-live",
+				type: "events_api",
+				payload: { event_id: "ev-live", event: { ...inbound({ ts: "1700000010.000001", text: "live" }) } },
+			}),
+		});
+		await f.ingress.drain();
+		await flush();
+
+		// Advance time past grace period
+		clock = 1_700_000_600_000;
+
+		// Another message arrives but we never receive its events_api envelope
+		// Instead, we receive a slash_command envelope (which should NOT update lastEnvelopeAt for deaf-socket detection)
+		f.sockets[0]!.onmessage?.({
+			data: JSON.stringify({
+				envelope_id: "env-slash",
+				type: "slash_commands",
+				payload: { response_url: "https://hooks.slack.com/test", trigger_id: "test" },
+			}),
+		});
+		await flush();
+
+		// Set up history with a message that arrived after the socket connected but never via events_api
+		f.api.history.C1 = [
+			{ type: "message", user: "U1", ts: "1700000200.000001", text: "missed" },
+			{ type: "message", user: "U1", ts: "1700000010.000001", text: "live" },
+		];
+
+		// Recovery should detect that the socket never delivered the message
+		// even though a slash_command came in (which shouldn't count as proof of delivery)
+		expect(f.eventsSuspect()).toBeUndefined();
+		expect(await f.recoverMissedMessages()).toBe(true);
+
+		const sends = () =>
+			f.client.requests
+				.filter((request) => request.verb === "chat.send")
+				.map((request) => (request.params as { text: string }).text);
+
+		expect(sends()).toEqual(["live", "missed"]);
+
+		const warnings = () => f.logs.filter((line) => line.startsWith("slack_events_possibly_disabled"));
+		expect(warnings()).toHaveLength(1);
+		expect(warnings()[0]).toContain("missed=1");
+		expect(f.eventsSuspect()).toBeDefined();
+		expect(f.eventsSuspect()?.missed).toBe(1);
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
+	}
+});
+
+test("#710: messages within grace period are not blamed on deaf socket", async () => {
+	let clock = 1_700_000_000_000;
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false, now: () => clock });
+	try {
+		// Socket connects but says hello (proves it's connected)
+		f.sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "hello" }) });
+		expect(f.mode.connected).toBe(true);
+
+		// Advance time to within grace period
+		clock = 1_700_000_130_000;
+
+		// A message is posted but never reaches the socket (within grace period, 60 seconds after posting)
+		f.api.history.C1 = [{ type: "message", user: "U1", ts: "1700000070.000001", text: "fresh" }];
+
+		// Recovery attempt within grace period should succeed but NOT flag as deaf
+		expect(f.eventsSuspect()).toBeUndefined();
+		const pass1 = await f.recoverMissedMessages();
+		expect(pass1).toBe(true);
+
+		const sends1 = () =>
+			f.client.requests
+				.filter((request) => request.verb === "chat.send")
+				.map((request) => (request.params as { text: string }).text);
+
+		// Message should be recovered
+		expect(sends1()).toContain("fresh");
+
+		// Should NOT flag as deaf (within grace period)
+		const warnings1 = () => f.logs.filter((line) => line.startsWith("slack_events_possibly_disabled"));
+		expect(warnings1()).toHaveLength(0);
+		expect(f.eventsSuspect()).toBeUndefined();
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
+	}
+});
+
+test("#710: Event Subscriptions stay off after forced reconnect; suspect flag clears only when events_api arrives", async () => {
+	let clock = 1_700_000_000_000;
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false, now: () => clock });
+	try {
+		// Socket connects and receives hello
+		f.sockets[0]!.onmessage?.({ data: JSON.stringify({ type: "hello" }) });
+		expect(f.mode.connected).toBe(true);
+
+		// One message arrives live via events_api to set initial lastEnvelopeAt
+		clock = 1_700_000_010_000;
+		f.sockets[0]!.onmessage?.({
+			data: JSON.stringify({
+				envelope_id: "env-live-1",
+				type: "events_api",
+				payload: { event_id: "ev-live-1", event: { ...inbound({ ts: "1700000010.000001", text: "live" }) } },
+			}),
+		});
+		await f.ingress.drain();
+		await flush();
+
+		// Advance time past grace period
+		clock = 1_700_000_600_000;
+
+		// Set up history with a message that arrived after the socket connected but never via events_api
+		f.api.history.C1 = [
+			{ type: "message", user: "U1", ts: "1700000200.000001", text: "missed" },
+			{ type: "message", user: "U1", ts: "1700000010.000001", text: "live" },
+		];
+
+		// Recovery detects that the socket never delivered the message
+		expect(f.eventsSuspect()).toBeUndefined();
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(f.eventsSuspect()).toBeDefined();
+		const suspectSince = f.eventsSuspect()!.since;
+		// Verify suspect was set due to missed message
+		expect(suspectSince).toBe(1_700_000_600_000);
+
+		// Socket is disconnected and will reconnect asynchronously
+		expect(f.mode.connected).toBe(false);
+
+		// Set up history: next pass is empty (message was already sent in recovery)
+		f.api.history.C1 = [];
+
+		// An empty recovery pass should NOT clear the suspect flag
+		expect(await f.recoverMissedMessages()).toBe(true);
+		expect(f.eventsSuspect()).toBeDefined();
+		expect(f.eventsSuspect()!.since).toBe(suspectSince);
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
+	}
+});
+
+test("Slack recovery states author trust: every author is classified, a failed lookup is unverified", async () => {
+	const f = await fixture({ C1: { engagement: "open" } }, { autoRecover: false });
+	try {
+		const usersInfo = f.api.usersInfo.bind(f.api);
+		f.api.usersInfo = async (id: string) => {
+			if (id === "UGUEST") return { ...(await usersInfo(id)), is_restricted: true };
+			if (id === "UFAIL") throw new Error("ratelimited");
+			return await usersInfo(id);
+		};
+		f.api.history.C1 = [
+			{ type: "message", user: "UFAIL", ts: "1700000050.000003", text: "unknown" },
+			{ type: "message", user: "UGUEST", ts: "1700000050.000002", text: "guest" },
+			{ type: "message", user: "U1", ts: "1700000040.000001", text: "member" },
+		];
+		expect(await f.recoverMissedMessages()).toBe(true);
+		const trust = Object.fromEntries(
+			f.client.requests
+				.filter((request) => request.verb === "chat.send")
+				.map((request) => {
+					const params = request.params as { text: string; engagement: { trust?: string } };
+					return [params.text, params.engagement.trust];
+				}),
+		);
+		expect(trust).toEqual({ member: "member", guest: "guest", unknown: "unverified" });
+	} finally {
+		f.socket.stop();
+		f.recovery.stop();
 	}
 });
