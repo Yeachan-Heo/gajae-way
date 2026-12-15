@@ -8,8 +8,10 @@ import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError, GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import { sanitizeDiagnostic } from "../src/orchestrator/rebind";
-import type { SessionBindInput, SessionPort } from "../src/orchestrator/session-port";
+import { BrokerSessionPort, type SessionBindInput, type SessionPort } from "../src/orchestrator/session-port";
+import { TailRunner } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
+import { initializeTestBrokerAuthority, noRelay } from "./session-port.fake";
 
 function eventIdsFromPrompt(text: string): string[] {
 	const match = text.match(/\[.*\]$/s);
@@ -109,6 +111,7 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-queue-timeout-"));
 	try {
 		const database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
 		const registry = new MonitorRegistry(database);
 		const monitor = registry.add({
 			name: "queue-timeout-test",
@@ -121,13 +124,23 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 		let bindAttempts = 0;
 		const readinessFailures: Array<{ code: string; detail: string; originKey: string; at: number }> = [];
 
+		const repo = join(home, "workspace");
+		const broker = new BrokerSessionPort({
+			authority,
+			database,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			cli: async (args) => {
+				if (!args.includes("session.create")) throw new Error(`unexpected command ${args.join(" ")}`);
+				throw new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000, "sdk request");
+			},
+		});
 		const failingPort: Partial<SessionPort> = {
 			bind: async (input: SessionBindInput) => {
 				bindAttempts++;
 				if (bindAttempts === 2) {
 					return { ...input, sessionId: "configure-timeout", startupModelApplied: false };
 				}
-				throw new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000, "sdk request");
+				return broker.bind(input);
 			},
 			setModel: async () => {
 				// A sanitized configuration timeout must continue the same bind streak.
@@ -145,7 +158,7 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 			delivery: new DeliveryService(database),
 			emit: () => {},
 			onReadinessFailure: (failure) => readinessFailures.push(failure),
-			repo: join(home, "workspace"),
+			repo,
 			model: undefined,
 			serviceTier: undefined,
 		});
