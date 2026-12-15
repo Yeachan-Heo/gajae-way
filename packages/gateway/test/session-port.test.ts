@@ -2344,6 +2344,53 @@ test("request deadline removes a saturated relay waiter before any prompt intent
 	expect(relay.requests).toHaveLength(0);
 });
 
+for (const stalled of ["session.last_assistant", "context.get"]) {
+	test(`request keeps the terminal operation when ${stalled} exceeds the remaining budget`, async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+		const target = { sessionId: "sdk-1", repo: join(home, "workspace") };
+		const opRef = "gw-final-1";
+		await createOwnedSessionFixture(database, authority, { ...target, originKey: "deadline", epoch: 0 });
+		let clock = 0;
+		const relay = scriptedRelay(({ operation }) => {
+			if (operation === "turn.prompt") return { ok: true, result: { accepted: true, clientRef: opRef } };
+			if (operation === "turn.result") {
+				clock = 4950;
+				return {
+					ok: true,
+					result: {
+						kind: "prompt",
+						status: "terminal_ok",
+						clientRef: opRef,
+						outcome: { kind: "stopped", reason: "end_turn", provenance: "agent_end" },
+					},
+				};
+			}
+			if (operation === stalled) return new Promise(() => {});
+			return { ok: true, page: { items: ["answer"], complete: true } };
+		});
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			now: () => clock,
+			cli: async () => ({ exitCode: 1, stdout: "", stderr: "unavailable" }),
+			tailRunner: new TailRunner({ stream: relay.spawn, repo: target.repo, requestTimeoutMs: 5000 }),
+		});
+		const started = Date.now();
+		const failure = await port
+			.request({ ...target, text: "go", opRef, maxWaitMs: 5000, sampleContext: true })
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+		expect(Date.now() - started).toBeLessThan(1000);
+		expect((failure as SessionRequestTimeoutError).lastStatus.status.status).toBe("terminal_ok");
+		expect(relay.requests.at(-1)?.operation).toBe(stalled);
+		expect(
+			database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify([target.sessionId, opRef]))?.state,
+		).toBe("complete");
+	});
+}
+
 for (const stalled of [
 	"expired-submission",
 	"submission",

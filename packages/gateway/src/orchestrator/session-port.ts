@@ -2497,18 +2497,18 @@ export class BrokerSessionPort implements SessionPort {
 			// projection before consuming an assistant response as this answer.
 			if (projectOpState(status.status) !== "completed")
 				throw markSessionRequestStep(new SessionTerminalError(status), "status");
-			const assistant = await this.fetchLastAssistant({ sessionId: input.sessionId, repo: input.repo, relay }).catch(
-				(error: unknown) => {
-					throw markSessionRequestStep(error, "last_assistant");
-				},
-			);
+			const resultTarget = { sessionId: input.sessionId, repo: input.repo, relay };
+			const assistant = await observe(() => this.fetchLastAssistant(resultTarget)).catch((error: unknown) => {
+				throw markSessionRequestStep(error, "last_assistant");
+			});
 			let contextUsage: SessionContextUsage | undefined;
 			// An empty answer cannot arm a size roll, so it never pays for a context read.
 			if (input.sampleContext && assistant.text.trim()) {
 				try {
-					contextUsage = await this.contextUsage({ sessionId: input.sessionId, repo: input.repo, relay });
+					contextUsage = await observe(() => this.contextUsage(resultTarget));
 				} catch (error) {
 					if (error instanceof BrokerAuthorityError) throw markSessionRequestStep(error, "authority");
+					if (error instanceof SessionRequestTimeoutError) throw markSessionRequestStep(error, "last_assistant");
 				}
 			}
 			result = {
