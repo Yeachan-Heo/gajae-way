@@ -63,7 +63,15 @@ async function setupTestGateway(existingMonitorId?: string) {
 			const match = text.match(/\[.*\]$/s);
 			if (!match) throw new Error("monitor prompt has no event array");
 			const events = JSON.parse(match[0]) as Array<{ eventId: string; payload: Fact }>;
-			return JSON.stringify(events.map(({ eventId, payload }) => ({ eventId, ...payload })));
+			// Only author facts when dispatch actually requests them, not merely
+			// because the input payload happens to contain both fields.
+			const contract = text.slice(0, match.index);
+			const requestsFacts = contract.includes("factKey") && contract.includes("revision");
+			return JSON.stringify(
+				events.map(({ eventId, payload }) =>
+					requestsFacts ? { eventId, ...payload } : { eventId, note: payload.note },
+				),
+			);
 		},
 	});
 	attachTestBrokerOwnership(db, sessionPort, config.gjc.agentDir);
@@ -275,6 +283,16 @@ test("restarted gateway suppresses every confirmed fact but delivers changed rev
 	for (const id of repeats) expect(restarted.db.monitors.eventGet(id)?.stage).toBe("authored_no_delivery");
 	await restarted.submit(fact("B", "v2"));
 	expect(restarted.deliveries()).toHaveLength(2);
+	const changed = restarted.deliveries().find((row) => row.state !== "confirmed");
+	if (!changed) throw new Error("expected B v2 delivery");
+	await restarted.confirm(changed.delivery_id);
+	// A stale reservation for the second fact would also suppress the repeats
+	// above, but would incorrectly block B from returning to v1 here.
+	await restarted.submit(fact("A"), fact("B"));
+	expect(restarted.deliveries()).toHaveLength(3);
+	const regression = restarted.deliveries().find((row) => row.state !== "confirmed");
+	if (!regression) throw new Error("expected B v1 regression delivery");
+	expect(JSON.parse(regression.payload_json).text).toBe(fact("B").note);
 });
 
 test("change-only policy defaults off and persists explicit updates across restarts", async () => {
