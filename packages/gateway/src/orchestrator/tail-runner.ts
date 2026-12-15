@@ -104,8 +104,8 @@ export interface TailAttachInput {
 	readonly originKey?: string;
 	/** Cancels attachment only; the returned handle remains owned by its caller. */
 	readonly signal?: AbortSignal;
-	/** Current tails may wait for capacity; parked retired holds must not consume it. */
-	priority?: "current" | "retired";
+	/** Only current tails may queue for capacity. */
+	priority?: "current" | "retired" | "immediate";
 	/** Lifecycle-only notification; no content stream capabilities required. */
 	onObserverLifecycle?: (
 		kind: "agent_start" | "agent_end" | "agent_failed",
@@ -440,7 +440,7 @@ export class TailRunner {
 		);
 	}
 
-	async #acquireSlot(priority: "current" | "retired", signal?: AbortSignal): Promise<void> {
+	async #acquireSlot(priority: NonNullable<TailAttachInput["priority"]>, signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
 		await this.reapIdle();
 		signal?.throwIfAborted();
@@ -456,7 +456,7 @@ export class TailRunner {
 				continue;
 			}
 			this.#logSaturation();
-			if (priority === "retired") throw new TailCapacityError();
+			if (priority !== "current") throw new TailCapacityError();
 			signal?.throwIfAborted();
 			await new Promise<void>((resolve, reject) => {
 				const wake = () => {

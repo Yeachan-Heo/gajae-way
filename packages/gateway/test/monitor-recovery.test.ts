@@ -1552,6 +1552,74 @@ describe("durable cron slot catch-up (#157)", () => {
 			expect(fixture.database.monitors.slotExists(fixture.monitor.monitorId, slot)).toBe(true);
 	});
 
+	test("restart before saving the authoring pointer recovers catch-up siblings as their original batch", async () => {
+		let clock = Math.floor(Date.now() / 60_000) * 60_000;
+		const prompts: string[][] = [];
+		const {
+			database: db,
+			registry,
+			propagator,
+		} = await harness(
+			async (_id, text) => {
+				const events = eventsFromPrompt(text);
+				prompts.push(events.map(({ eventId }) => eventId));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered catch-up slot" })));
+			},
+			{ now: () => clock },
+		);
+		const monitor = registry.add({
+			name: "interrupted-catch-up",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["memory.canonicalize"],
+			burstPolicy: "coalesce",
+			enabled: true,
+		});
+		const eventIds = Array.from({ length: 3 }, () => crypto.randomUUID());
+		const batchId = "interrupted-catch-up-batch";
+		// Persist exactly the crash window: membership is committed, but no
+		// authoring operation has been saved. No live in-process dispatch exists.
+		db.transaction((tx) => {
+			for (const [index, eventId] of eventIds.entries()) {
+				const slotAt = new Date(clock - (eventIds.length - index) * 60_000).toISOString();
+				expect(
+					db.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt,
+						eventId,
+						eventType: "memory.canonicalize",
+						payloadJson: JSON.stringify({ at: slotAt }),
+					}),
+				).toEqual({ admitted: true, skippedBy: undefined });
+				db.monitors.eventUpdate(tx, eventId, "batched", batchId);
+			}
+		});
+		for (const eventId of eventIds) expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		// A crash may leave per-event leases with different expiry times. Do not
+		// dispatch the free siblings individually while one old lease survives.
+		expect(acquireLease(db, eventIds[2]!, "dead-process", "old-lease", 1000, clock)).toBe(true);
+		await propagator.reconcile();
+		expect(prompts).toHaveLength(0);
+		for (const eventId of eventIds) {
+			expect(stage(db, eventId)).toBe("batched");
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(0);
+		}
+		clock += 1001;
+		await propagator.reconcile();
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]?.slice().sort()).toEqual(eventIds.slice().sort());
+		for (const eventId of eventIds) {
+			const row = db.monitors.eventGet(eventId);
+			expect(row?.stage).toBe("authored_no_delivery");
+			expect(row?.batch_id).toBe(batchId);
+			expect(row?.skipped_by).toBeNull();
+			expect(row?.dispatch_attempts).toBe(1);
+			expect(db.monitors.authoredOutput(eventId)).toBe("recovered catch-up slot");
+			expect(db.monitors.failure(eventId)).toBeUndefined();
+		}
+		await propagator.reconcile();
+		expect(prompts).toHaveLength(1);
+	});
+
 	test("duplicate startup and live sweeps admit each scheduled slot exactly once", async () => {
 		const fixture = await cronMonitor("*/30 * * * *", at(5, 45));
 		await incarnation(fixture, at(7, 30));

@@ -2304,7 +2304,48 @@ test("request keeps observing an accepted op on the CLI when its relay tears mid
 	expect(relay.requests.filter((request) => request.operation === "turn.prompt")).toHaveLength(1);
 });
 
+test("request deadline removes a saturated relay waiter before any prompt intent", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	const target = { sessionId: "sdk-1", repo };
+	await createOwnedSessionFixture(database, authority, { ...target, originKey: "deadline", epoch: 0 });
+	const relay = scriptedRelay(() => ({ ok: true }));
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected CLI");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo, maxTailProcesses: 1 }),
+	});
+	const holder = await port.attachTail({ ...target, brokerGeneration: 0 });
+	holder.setTurnRunning(true);
+	const opRef = "gw-saturated";
+	const release = setTimeout(() => void holder.close(), 1000);
+	try {
+		for (const maxWaitMs of [50, 0]) {
+			const started = Date.now();
+			await expect(port.request({ ...target, text: "go", opRef, maxWaitMs })).rejects.toBeInstanceOf(
+				SessionRequestTimeoutError,
+			);
+			expect(Date.now() - started).toBeLessThan(900);
+			expect(
+				database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", opRef])),
+			).toBeUndefined();
+		}
+	} finally {
+		clearTimeout(release);
+		await holder.close();
+	}
+	await Bun.sleep(20);
+	expect(relay.streams).toHaveLength(1);
+	expect(relay.requests).toHaveLength(0);
+});
+
 for (const stalled of [
+	"expired-submission",
 	"submission",
 	"status",
 	"status-fallback",
@@ -2343,7 +2384,7 @@ for (const stalled of [
 		});
 		const started = Date.now();
 		const failure = await port
-			.request({ sessionId: "sdk-1", repo, text: "go", opRef, maxWaitMs: 50 })
+			.request({ sessionId: "sdk-1", repo, text: "go", opRef, maxWaitMs: stalled === "expired-submission" ? 0 : 50 })
 			.catch((error: unknown) => error);
 		expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
 		expect(Date.now() - started).toBeLessThan(1_000);

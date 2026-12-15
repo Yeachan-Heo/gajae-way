@@ -52,13 +52,14 @@ import {
 	isUnwrittenRelayRequest,
 	type RelayResponse,
 	type TailAttachInput,
+	TailCapacityError,
 	type TailHandle,
 	type TailRunner,
 } from "./tail-runner";
 
 const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
-type RequestObservation = <T>(work: () => Promise<T>) => Promise<T>;
+type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
 
 /** `anthropic/claude-opus-5-5:xhigh` → model id + thinking level; a string without a known level suffix is returned whole. */
@@ -1682,9 +1683,11 @@ export class BrokerSessionPort implements SessionPort {
 		let progressAt = this.#now();
 		let nextSampleAt = 0;
 		for (;;) {
-			await observe(() => Promise.resolve());
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
 			if (retryingBusy) {
+				// Never rearm a refusal after expiry. Once armed, the journal
+				// requires a write attempt even if the observation budget runs out.
+				await observe(() => Promise.resolve());
 				submission = this.#database.transaction((tx) =>
 					this.#database.bindings.rearmBrokerPromptOperation(tx, this.#authority, submission),
 				);
@@ -1699,16 +1702,18 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			let response: RelayResponse;
 			try {
-				response = await observe(() =>
-					relay.control(
-						"turn.prompt",
-						{
-							text,
-							clientRef: input.opRef,
-							...(input.images?.length ? { images: input.images } : {}),
-						},
-						{ beforeWrite: input.beforeWrite, onPayloadTooLarge: input.onPayloadTooLarge },
-					),
+				response = await observe(
+					() =>
+						relay.control(
+							"turn.prompt",
+							{
+								text,
+								clientRef: input.opRef,
+								...(input.images?.length ? { images: input.images } : {}),
+							},
+							{ beforeWrite: input.beforeWrite, onPayloadTooLarge: input.onPayloadTooLarge },
+						),
+					"dispatch",
 				);
 			} catch (error) {
 				// The retry never reached the host (relay gone before the frame was
@@ -2351,20 +2356,25 @@ export class BrokerSessionPort implements SessionPort {
 		};
 		// This bounds observation, not execution: never abort the host or discard
 		// the journal identity when a relay response does not arrive in time.
-		const observe: RequestObservation = async (work) => {
+		const timeout = () => new SessionRequestTimeoutError(input.sessionId, input.opRef, lastStatus);
+		const observe: RequestObservation = async (work, mode) => {
 			if (waitUntil === Infinity) return work();
-			const timeout = () => new SessionRequestTimeoutError(input.sessionId, input.opRef, lastStatus);
 			const remaining = waitUntil - this.#now();
-			if (remaining <= 0) throw timeout();
-			// Monthly schedules can exceed the timer range; the relay's own
-			// per-call timeout is shorter than that remaining budget.
-			if (remaining > 2_147_483_647) return work();
+			if (remaining <= 0 && mode !== "dispatch") throw timeout();
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			try {
 				return await Promise.race([
 					work(),
 					new Promise<never>((_, reject) => {
-						timer = setTimeout(() => reject(timeout()), remaining);
+						// Monthly schedules can exceed the timer range. Capacity
+						// waits have no independent relay timeout to fall back on.
+						const arm = (ms: number) => {
+							timer =
+								ms > 2_147_483_647
+									? setTimeout(() => arm(waitUntil - this.#now()), 2_147_483_647)
+									: setTimeout(() => reject(timeout()), Math.max(0, ms));
+						};
+						arm(remaining);
 					}),
 				]);
 			} finally {
@@ -2372,22 +2382,32 @@ export class BrokerSessionPort implements SessionPort {
 			}
 		};
 		let relay: TailHandle;
+		const attachment = new AbortController();
 		try {
-			relay = await this.attachTail({
-				sessionId: input.sessionId,
-				brokerGeneration: 0,
-				repo: input.repo,
-				...(input.originKey ? { originKey: input.originKey } : {}),
-				// Same rule as the handle's stall clock: uncorrelated lifecycle/idle
-				// broadcasts reach every relay on the session and are only status
-				// hints, so they must not extend this turn's wait.
-				onFrame: (frame) => {
-					if (frame.commandId !== undefined || frame.turnId !== undefined) lastActivityAt = this.#now();
-				},
-				onStall: ({ elapsedMs }) =>
-					console.warn(`session stall sessionId=${input.sessionId} opRef=${input.opRef} silentMs=${elapsedMs}`),
-			});
+			// A stale slot may still submit once using available capacity, but
+			// cannot queue for a slot or start a new result observation period.
+			const stale = input.maxWaitMs === 0;
+			const attach = () =>
+				this.attachTail({
+					signal: attachment.signal,
+					priority: stale ? "immediate" : "current",
+					sessionId: input.sessionId,
+					brokerGeneration: 0,
+					repo: input.repo,
+					...(input.originKey ? { originKey: input.originKey } : {}),
+					// Same rule as the handle's stall clock: uncorrelated lifecycle/idle
+					// broadcasts reach every relay on the session and are only status
+					// hints, so they must not extend this turn's wait.
+					onFrame: (frame) => {
+						if (frame.commandId !== undefined || frame.turnId !== undefined) lastActivityAt = this.#now();
+					},
+					onStall: ({ elapsedMs }) =>
+						console.warn(`session stall sessionId=${input.sessionId} opRef=${input.opRef} silentMs=${elapsedMs}`),
+				});
+			relay = stale ? await attach() : await observe(attach);
 		} catch (error) {
+			attachment.abort(error);
+			if (error instanceof TailCapacityError) throw markSessionRequestStep(timeout(), "attach");
 			throw markSessionRequestStep(error, error instanceof BrokerAuthorityError ? "authority" : "attach");
 		}
 		// `turn.result` on the relay while it is up; on the CLI (the authoritative

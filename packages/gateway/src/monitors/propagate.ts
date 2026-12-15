@@ -3104,6 +3104,9 @@ function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase:
 		step === "last_assistant"
 	)
 		return "authoring_result_unreadable";
+	// Capacity expired before send() could create an intent. Only this step
+	// proves non-admission; later timeouts must preserve the operation.
+	if (step === "attach" && error instanceof SessionRequestTimeoutError) return "session_busy";
 	if (isSessionHostUnavailable(error)) return "session_host_unavailable";
 	if (isWedgedSubmissionError(error) || isPriorRunBusyTerminalFailure(error)) return "session_submission_wedged";
 	if (error instanceof BrokerAuthorityError) return "broker_authority_refused";
