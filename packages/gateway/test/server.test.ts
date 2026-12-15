@@ -1714,7 +1714,13 @@ test("a watch wake steered into a running turn never arms a human reply", async 
 	}
 });
 
-for (const terminal of ["different answer", "repeated directive", "[SILENT]", "[REACT:eyes]", "failure after stop"] as const) {
+for (const terminal of [
+	"different answer",
+	"repeated directive",
+	"[SILENT]",
+	"[REACT:eyes]",
+	"failure after stop",
+] as const) {
 	test(`held MEDIA survives ${terminal} without early or duplicate uploads`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-"));
 		const config: GatewayConfig = {
