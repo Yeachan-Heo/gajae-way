@@ -578,9 +578,13 @@ function describeFailure(error: unknown): RuntimeErrorDetail & { readonly text: 
 	const normalizedCode = error instanceof GjcRuntimeError ? normalizeCode(error.code) : undefined;
 	const code = normalizedCode ? redactSecrets(normalizedCode) : undefined;
 	const normalizedProvider = error instanceof GjcRuntimeError ? normalizeCode(error.providerCode) : undefined;
-	// A provider code equal to the runtime code adds nothing to the diagnosis.
+	// Only machine tokens belong in chat, never mention syntax or free-form provider text.
 	const providerCode =
-		normalizedProvider && normalizedProvider !== normalizedCode ? redactSecrets(normalizedProvider) : undefined;
+		normalizedProvider &&
+		normalizedProvider !== normalizedCode &&
+		/^[A-Za-z0-9][A-Za-z0-9_.-]*$/.test(normalizedProvider)
+			? redactSecrets(normalizedProvider)
+			: undefined;
 	const message =
 		firstDiagnosis(
 			error instanceof GjcRuntimeError ? error.runtimeMessage : undefined,
@@ -595,6 +599,9 @@ function describeFailure(error: unknown): RuntimeErrorDetail & { readonly text: 
 	};
 }
 
+const BROKER_REFRESH =
+	"For a broker-agent snapshot, update the original source profile, stop the broker and inspect private-copy drift. Only if overwriting those changes is acceptable, run `gajaeway setup --broker-agent --from DIR` with DIR set to that source, then restart the broker.";
+
 /**
  * What the owner can do about a provider failure the runtime reports under a
  * generic code. `agent_error provider_code=token_expired` used to be told to
@@ -604,11 +611,11 @@ function describeFailure(error: unknown): RuntimeErrorDetail & { readonly text: 
 const PROVIDER_CODE_REMEDIES = new Map<string, string>([
 	[
 		"token_expired",
-		"The model sign-in (e.g. ChatGPT) has expired. The owner needs to sign in again for the profile the gateway actually uses (for the broker-agent snapshot: sign in on the source profile, re-run `gajaeway setup --broker-agent` with the broker stopped, then restart the broker), then resend this message.",
+		`The model sign-in (e.g. ChatGPT) has expired. The owner needs to sign in again on the gateway's source profile. ${BROKER_REFRESH} Once restored, resend this message.`,
 	],
 	[
 		"usage_limit_reached",
-		"The model account's usage limit has been reached. Wait until the limit resets, or the owner can switch the model or account in the profile the gateway actually uses (for the broker-agent snapshot: re-run `gajaeway setup --broker-agent` with the broker stopped, then restart the broker), then resend this message.",
+		`The model account's usage limit has been reached. Wait until the limit resets, or the owner can switch the model or account in the gateway's source profile. ${BROKER_REFRESH} Once restored, resend this message.`,
 	],
 ]);
 

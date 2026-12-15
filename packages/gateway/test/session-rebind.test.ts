@@ -132,8 +132,9 @@ test("a provider code under a generic runtime code earns its own remedy and ride
 		providerCode: "token_expired",
 	});
 	const expiredNotice = formatFailureChatNotice(expired);
-	expect(expiredNotice).toBe(
-		"[turn failed] This message was not answered. The model sign-in (e.g. ChatGPT) has expired. The owner needs to sign in again for the profile the gateway actually uses (for the broker-agent snapshot: sign in on the source profile, re-run `gajaeway setup --broker-agent` with the broker stopped, then restart the broker), then resend this message.\n(diagnosis: agent_error [provider: token_expired]: Agent run failed after execution started.)",
+	expect(expiredNotice).toContain("sign in again on the gateway's source profile");
+	expect(expiredNotice).toContain(
+		"(diagnosis: agent_error [provider: token_expired]: Agent run failed after execution started.)",
 	);
 	expect(expiredNotice).not.toContain("send it again in a moment");
 	// The operator log line is unchanged; terminal_failure already carries provider_code.
@@ -147,9 +148,14 @@ test("a provider code under a generic runtime code earns its own remedy and ride
 		}),
 	);
 	expect(limited).toContain("usage limit has been reached. Wait until the limit resets");
-	expect(limited).toContain(
-		"switch the model or account in the profile the gateway actually uses (for the broker-agent snapshot: re-run `gajaeway setup --broker-agent` with the broker stopped, then restart the broker)",
-	);
+	expect(limited).toContain("switch the model or account in the gateway's source profile");
+	for (const notice of [expiredNotice, limited]) {
+		expect(notice).toContain("original source profile, stop the broker and inspect private-copy drift");
+		expect(notice).toContain("Only if overwriting those changes is acceptable");
+		expect(notice).toContain(
+			"`gajaeway setup --broker-agent --from DIR` with DIR set to that source, then restart the broker",
+		);
+	}
 	expect(limited).not.toContain("launcher");
 	expect(limited).not.toContain("send it again in a moment");
 	expect(limited).toContain("(diagnosis: agent_error [provider: usage_limit_reached]: Agent run failed.)");
@@ -186,6 +192,18 @@ test("a provider code under a generic runtime code earns its own remedy and ride
 	expect(hostile).not.toContain(secret);
 	expect(hostile).toContain("Please send it again in a moment.");
 });
+
+test("provider codes containing mentions or free text are omitted from chat", () => {
+	for (const providerCode of ["@everyone", "error@here", "<@123456789>", "error message"]) {
+		const notice = formatFailureChatNotice(
+			new GjcRuntimeError("wrapped", { code: "agent_error", message: "m", providerCode }),
+		);
+		expect(notice).toBe(
+			"[turn failed] This message was not answered. Please send it again in a moment.\n(diagnosis: agent_error: m)",
+		);
+	}
+});
+
 async function until(check: () => boolean): Promise<void> {
 	for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
 	expect(check()).toBe(true);

@@ -5299,6 +5299,9 @@ function terminalError(
 	openTool?: { readonly name: string; readonly elapsedMs: number },
 	evidence?: FailedTurnEvidence,
 ): GjcRuntimeError {
+	const outcome = status.status.outcome;
+	const providerCode = typeof outcome?.providerCode === "string" ? sanitizeDiagnostic(outcome.providerCode) : "";
+	const provider = providerCode ? { providerCode } : {};
 	if (evidence?.reason === "provider_rate_limited") {
 		// The reset instant rides the line so the owner is told when resending can work.
 		const terminalAt = status.status.terminalAt;
@@ -5307,12 +5310,17 @@ function terminalError(
 				? new Date(terminalAt + evidence.retryAfterMs).toISOString()
 				: undefined;
 		const message = `model provider rate limit reached${retryAt ? `; retry after ${retryAt}` : ""}`;
-		return new GjcRuntimeError(`provider_rate_limited: ${message}`, { code: "provider_rate_limited", message });
+		return new GjcRuntimeError(`provider_rate_limited: ${message}`, {
+			code: "provider_rate_limited",
+			...provider,
+			message,
+		});
 	}
 	if (evidence?.reason === "provider_quota_exhausted") {
 		const message = "model provider quota/billing is exhausted (HTTP 402); switch the model preset";
 		return new GjcRuntimeError(`provider_quota_exhausted: ${message}`, {
 			code: "provider_quota_exhausted",
+			...provider,
 			message,
 		});
 	}
@@ -5324,11 +5332,7 @@ function terminalError(
 		return new GjcRuntimeError(`provider_refusal: ${message}`, { code: "provider_refusal", message });
 	}
 	const failure = status.status.error;
-	const outcome = status.status.outcome;
 	const code = sanitizeDiagnostic(failure?.code ?? outcome?.code ?? "") || undefined;
-	// Under a generic `agent_error` the provider's code is the actionable cause
-	// (`token_expired` needs a fresh sign-in, not a resend).
-	const providerCode = sanitizeDiagnostic(outcome?.providerCode ?? "") || undefined;
 	const reported =
 		sanitizeDiagnostic(failure?.message ?? outcome?.message ?? "") ||
 		// Never empty: a code-only failure still reports the code as its diagnosis,
@@ -5342,7 +5346,7 @@ function terminalError(
 		: reported;
 	return new GjcRuntimeError(`${code ? `${code}: ` : ""}${message}`, {
 		...(code ? { code } : {}),
-		...(providerCode ? { providerCode } : {}),
+		...provider,
 		message,
 	});
 }
