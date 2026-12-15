@@ -284,6 +284,7 @@ test("a plain answer to a threaded DM stays in that DM thread without a [REPLY] 
 		mentioned: true,
 		group: false,
 		authorId: "U1",
+		trust: "member",
 		replyTo: { messageId: slackMessageId("D1", "1726543200.000001"), authorId: "UBOT", fromSelf: true },
 	});
 	await settle();

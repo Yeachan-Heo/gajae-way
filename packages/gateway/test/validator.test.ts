@@ -3,6 +3,7 @@ import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/pro
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { initializeMemory, memoryRoot, regenerateMap } from "../src/memory/doctrine";
+import { NAVIGATION_SOURCE_MAX_BYTES } from "../src/memory/registry";
 import { validateMemory } from "../src/memory/validator";
 
 let home = "";
@@ -132,4 +133,30 @@ test("a long index omission notice links once when the index sorts inside the re
 	expect(notice).not.toContain("](");
 	expect(section.split(`](${index})`)).toHaveLength(2);
 	expect((await validateMemory(memory)).filter((found) => found.code === "long_form_map")).toEqual([]);
+});
+test("validator reports a rules index the session bootstrap would drop", async () => {
+	const memory = await root();
+	await mkdir(join(memory, "ops", "rules"), { recursive: true });
+	const index = join(memory, "ops", "rules", "index.md");
+	await writeFile(index, "x".repeat(NAVIGATION_SOURCE_MAX_BYTES));
+	await regenerateMap(memory);
+	expect((await validateMemory(memory)).some((found) => found.code === "navigation_source_too_large")).toBe(false);
+	await appendFile(index, "x");
+	expect((await validateMemory(memory)).filter((found) => found.code === "navigation_source_too_large")).toEqual([
+		{
+			code: "navigation_source_too_large",
+			path: "ops/rules/index.md",
+			message: `${NAVIGATION_SOURCE_MAX_BYTES + 1} bytes exceeds the ${NAVIGATION_SOURCE_MAX_BYTES}-byte session bootstrap ceiling; new sessions start without it`,
+		},
+	]);
+});
+test("validator reports a map grown past the session bootstrap ceiling", async () => {
+	const memory = await root();
+	const pointer = "- [daily/index.md](daily/index.md)\n";
+	await appendFile(join(memory, "MEMORY.md"), pointer.repeat(Math.ceil(NAVIGATION_SOURCE_MAX_BYTES / pointer.length)));
+	expect(
+		(await validateMemory(memory))
+			.filter((found) => found.code === "navigation_source_too_large")
+			.map((found) => found.path),
+	).toEqual(["MEMORY.md"]);
 });

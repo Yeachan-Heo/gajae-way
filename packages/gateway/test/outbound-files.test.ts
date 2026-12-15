@@ -73,6 +73,20 @@ async function connect(socketPath: string): Promise<Client> {
 	return { send: (value) => socket.write(`${JSON.stringify(value)}\n`), frames };
 }
 
+async function waitForReply(client: Client): Promise<void> {
+	// Each client sends one turn. Final progress follows all text and file frames.
+	for (let attempt = 0; attempt < 400; attempt++) {
+		if (
+			client.frames.some(
+				({ event, payload }) => event === "chat.progress" && isRecord(payload) && payload.final === true,
+			)
+		)
+			return;
+		await Bun.sleep(5);
+	}
+	throw new Error("Timed out waiting for final chat.progress");
+}
+
 /** Home with a workspace file and a secret; `reply` gets the home so it can name real paths. */
 async function gateway(
 	reply: (home: string) => string | Promise<string>,
@@ -114,7 +128,7 @@ async function gateway(
 	return { client, database };
 }
 
-async function sendMessage(client: Client, origin: unknown, messageId: string): Promise<void> {
+function sendMessage(client: Client, origin: unknown, messageId: string): void {
 	client.send({
 		v: "0.1",
 		type: "request",
@@ -127,12 +141,6 @@ async function sendMessage(client: Client, origin: unknown, messageId: string): 
 			engagement: { mentioned: true, group: true, authorId: "human-1", authorName: "형님" },
 		},
 	});
-	// Each client runs one turn. Final progress follows all text, file and refusal frames.
-	const deadline = performance.now() + 4000;
-	while (!client.frames.some((f) => f.event === "chat.progress" && isRecord(f.payload) && f.payload.final === true)) {
-		if (performance.now() >= deadline) throw new Error(`Missing final chat.progress for ${messageId}`);
-		await Bun.sleep(5);
-	}
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -157,12 +165,11 @@ function fileMessages(frames: readonly ChatMessageFrame[]): FileMessageFrame[] {
 }
 
 test("a MEDIA: line becomes a file delivery in the reply's thread and leaves the text clean", async () => {
-	const { client, database } = await gateway(async (home) => {
-		// Exercise a reply slower than the old 300 ms settle window.
-		await Bun.sleep(600);
-		return `보고서 올립니다.\nMEDIA:${join(home, "workspace", "report.csv")}`;
-	});
-	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	const { client, database } = await gateway(
+		(home) => `보고서 올립니다.\nMEDIA:${join(home, "workspace", "report.csv")}`,
+	);
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	const text = delivered.filter((frame) => !frame.payload.file);
 	const files = fileMessages(delivered);
@@ -183,9 +190,24 @@ test("a MEDIA: line becomes a file delivery in the reply's thread and leaves the
 	expect(database.outbox.rows().some((row) => row.delivery_id === file.payload.deliveryId)).toBe(true);
 });
 
+test("a slow file-only reply delivers both files without an empty message", async () => {
+	const { client } = await gateway(async (home) => {
+		// Outlast the former 300 ms settle window before either delivery starts.
+		await Bun.sleep(500);
+		const second = join(home, "workspace", "notes.txt");
+		await writeFile(second, "notes");
+		return `MEDIA:${join(home, "workspace", "report.csv")}\nMEDIA:${second}`;
+	});
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
+	const delivered = messages(client.frames);
+	expect(delivered.map((frame) => frame.payload.file?.name)).toEqual(["report.csv", "notes.txt"]);
+});
+
 test("a file-only reply uploads the file and speaks no empty message", async () => {
 	const { client } = await gateway((home) => `MEDIA:${join(home, "workspace", "report.csv")}`);
-	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	expect(delivered).toHaveLength(1);
 	expect(fileMessages(delivered)[0]?.payload.file.name).toBe("report.csv");
@@ -200,7 +222,8 @@ test("a MEDIA file in a symlinked persona workspace uploads from the canonical w
 			await symlink(externalWorkspace, join(home, "workspace"));
 		},
 	);
-	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	expect(delivered.filter((frame) => !frame.payload.file).map((frame) => frame.payload.text)).toEqual(["보고서입니다"]);
 	expect(fileMessages(delivered).map((frame) => frame.payload.file.name)).toEqual(["report.csv"]);
@@ -209,7 +232,8 @@ test("a MEDIA file in a symlinked persona workspace uploads from the canonical w
 
 test("a file under the gateway home outside the workspace is refused with a visible note, never uploaded", async () => {
 	const { client } = await gateway((home) => `토큰입니다\nMEDIA:${join(home, "secrets", "slack-bot-token")}`);
-	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	expect(delivered.some((frame) => frame.payload.file)).toBe(false);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual([
@@ -220,7 +244,8 @@ test("a file under the gateway home outside the workspace is refused with a visi
 
 test("a readable file outside the workspace is refused with a visible note, never uploaded", async () => {
 	const { client } = await gateway(() => "호스트 파일입니다\nMEDIA:/etc/hosts");
-	await sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	sendMessage(client, SLACK_ORIGIN, SLACK_TRIGGER);
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	expect(delivered.some((frame) => frame.payload.file)).toBe(false);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual([
@@ -231,7 +256,8 @@ test("a readable file outside the workspace is refused with a visible note, neve
 
 test("a Telegram topic reply turns a MEDIA: line into its own file delivery in the same topic", async () => {
 	const { client } = await gateway((home) => `보고서입니다\nMEDIA:${join(home, "workspace", "report.csv")}`);
-	await sendMessage(client, TELEGRAM_TOPIC_ORIGIN, "tg-1");
+	sendMessage(client, TELEGRAM_TOPIC_ORIGIN, "tg-1");
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual(["보고서입니다", "📎 report.csv"]);
 	const [file] = fileMessages(delivered);
@@ -253,7 +279,8 @@ test("a Telegram topic reply turns a MEDIA: line into its own file delivery in t
 
 test("on a platform without ledger uploads the MEDIA: line is passed through for the adapter", async () => {
 	const { client } = await gateway((home) => `여기요\nMEDIA:${join(home, "workspace", "report.csv")}`);
-	await sendMessage(client, DISCORD_ORIGIN, "m1");
+	sendMessage(client, DISCORD_ORIGIN, "m1");
+	await waitForReply(client);
 	const delivered = messages(client.frames);
 	expect(delivered.map((frame) => frame.payload.text)).toEqual([
 		`여기요\nMEDIA:${join(directory, "workspace", "report.csv")}`,

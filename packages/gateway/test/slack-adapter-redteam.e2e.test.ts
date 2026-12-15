@@ -173,6 +173,7 @@ for (const explicit of [false, true]) {
 				await f.adapter.requestInbound("D1:2.0", dm, "threaded dm", {
 					...engagement,
 					group: false,
+					trust: "member",
 					replyTo: { messageId: "D1:1.0", fromSelf: true },
 				})
 			)?.engaged,
