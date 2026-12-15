@@ -101,6 +101,8 @@ async function heldOrigin(
 		hostExited?: boolean;
 		/** Seed the current-version bind provenance marker (default: true). */
 		provenance?: boolean;
+		/** Persist a send attempt (default: true). */
+		attempted?: boolean;
 	},
 ) {
 	if (!options.reuseHome) home = await mkdtemp(join(tmpdir(), "gajaeway-unresolved-hold-"));
@@ -132,7 +134,7 @@ async function heldOrigin(
 			dispatchedAt: sentAt,
 		});
 		if (options.provenance !== false) db.core.metaSet(`retired-hold-activity-provenance:${heldOpRef}`, "1");
-		expect(db.inbox.markSendAttempted(tx, heldOpRef, [], sentAt)).toBe(true);
+		if (options.attempted !== false) expect(db.inbox.markSendAttempted(tx, heldOpRef, [], sentAt)).toBe(true);
 	});
 	port.setSessionState(binding.sessionId, { live: options.live });
 	port.setHostIncarnation(binding.sessionId, "linux:1001");
@@ -2212,7 +2214,13 @@ test("a stale escalated retired hold past retiredHoldAbandonMs drains and its ma
 		const mark = f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`);
 		expect(mark).toBeDefined();
 		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
-		await expect(f.manager.drainForRestart("stale-aged-drain", 20)).resolves.toBe("drained");
+		// A send-attempted unknown hold still requires positive host-exit proof;
+		// only then may the aged drain pass.
+		await expect(f.manager.drainForRestart("stale-aged-drain", 20)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("stale-aged-drain")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("stale-aged-exit-drain", 20)).resolves.toBe("drained");
 		// The drain exempts, it never settles: recovery must still readopt the hold
 		// from its durable marker and pending trigger after the restart.
 		expect(f.db.inbox.turnRow(f.heldOpRef)).toMatchObject({ state: "pending", turn_state: "bound" });
@@ -2229,6 +2237,32 @@ test("a stale escalated retired hold past retiredHoldAbandonMs drains and its ma
 		} finally {
 			await restarted.stop();
 		}
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("an aged send-attempted unknown hold blocks drain until producer exit (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("restart-drain-send-attempted", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		await sweepMinutes(clock, f.manager, f.originKey, 121);
+		// A lost ACK may still have a live producer on a restart that kills its
+		// process mid-flight: the aged exemption must require positive host exit.
+		await expect(f.manager.drainForRestart("attempted-aged", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("attempted-aged")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("attempted-exit", 35)).resolves.toBe("drained");
 	} finally {
 		await f.manager.stop();
 	}
@@ -2266,7 +2300,8 @@ test("a timed-out drain names blocking holds without settling them (#859)", asyn
 		await expect(f.manager.cancelRestartDrain("reported-drain")).resolves.toBe(true);
 		const { holds } = await f.manager.listHoldPage(0, 20);
 		expect(holds).toHaveLength(1);
-		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, escalated: true, wouldBlockDrain: false });
+		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, escalated: true, wouldBlockDrain: true });
+		f.port.setHostExited(f.binding.sessionId, true);
 		await expect(f.manager.drainForRestart("aged-reported-drain", 20)).resolves.toBe("drained");
 
 		expect(f.db.inbox.turnRow(f.heldOpRef)?.turn_state).not.toBe("done");

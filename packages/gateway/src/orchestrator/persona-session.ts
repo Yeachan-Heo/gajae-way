@@ -2393,6 +2393,10 @@ class OriginActor {
 					aged &&
 					!bound.pendingRestartReads &&
 					db.inbox.turnRow(bound.turn.opRef)?.turn_state === "bound" &&
+					// Only an authenticated non-admission (no send attempt persisted)
+					// can never have a live producer; a send-attempted lost ACK must
+					// prove producer exit on a restart that may kill its process.
+					db.inbox.sendAttemptedAt(bound.turn.opRef) === undefined &&
 					db.core.metaGet(holdRequiresExitKey(bound.turn.opRef)) === undefined &&
 					db.core.metaGet(holdActivityProvenanceKey(bound.turn.opRef)) !== undefined
 				)
