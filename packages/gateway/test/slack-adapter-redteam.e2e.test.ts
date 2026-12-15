@@ -98,6 +98,9 @@ test("RT-SLACK-21 mention-open engages and persona markup is escaped at Slack bo
 	expect((await f.adapter.requestInbound("C1:1.0", origin, "addressed", engagement))?.engaged).toBe(true);
 	await waitFor(() => f.turns.length === 1);
 	expect(f.turns).toHaveLength(1);
+	// Slack delivery lags behind persona execution: wait for the adapter to post
+	// and confirm before asserting the visible message.
+	await waitFor(() => f.posts.length === 1);
 	// A channel mention is answered in a thread rooted at the triggering message.
 	expect(f.posts).toEqual([["C1", "&lt;script&gt;&amp;", "1.0"]]);
 	await waitFor(() => f.database.outbox.rows()[0]?.state === "confirmed");
