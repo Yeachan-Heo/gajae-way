@@ -199,6 +199,9 @@ export class MonitorRuntime {
 							? submitCheckpoint(this.#registry, this.#propagator, monitor, path)
 							: this.#propagator.submit(monitor.monitorId, eventType, { path }),
 					monitor.trigger.debounceMs,
+					monitor.continuousCoverage
+						? new Set(monitor.trigger.coverageCheckpoints?.map(({ source }) => source))
+						: undefined,
 				),
 			);
 		}

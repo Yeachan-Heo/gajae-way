@@ -256,8 +256,10 @@ exact source match is ignored, not admitted. Source identity is:
 - **Cron:** the scheduled slot's canonical UTC ISO timestamp, such as
   `2026-12-01T02:00:00.000Z`, not its local display time or the time of execution.
 - **Script:** the entire trimmed stdout token, and only when the script exits 0.
+  Configure the source without leading or trailing whitespace.
   Keep diagnostics out of stdout; a failed script does not establish coverage.
-- **Watcher:** the absolute path emitted by the watcher, resolved from the real
+- **Watcher:** each declared path is debounced independently. Use the absolute
+  path emitted by the watcher, resolved from the real
   watched root and the reported filename. Use that exact path, not a relative
   filename or a symlink alias of the root.
 

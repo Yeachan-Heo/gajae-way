@@ -76,6 +76,7 @@ test("native checkpoint validation rejects ambiguous sources and untrusted bound
 			trigger: { kind: "script", command: ["poll"], intervalMs: 60000, coverageCheckpoints },
 		});
 	expect(() => validate([checkpoint, checkpoint])).toThrow("unique");
+	expect(() => validate([{ ...checkpoint, source: " batch " }])).toThrow("trimmed");
 	expect(() => validate([{ ...checkpoint, to: at(1) }])).toThrow("increasing");
 	expect(() => validate([checkpoint], false)).toThrow("continuousCoverage");
 });

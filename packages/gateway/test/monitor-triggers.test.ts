@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATCH_ALL_EVENT_ORIGIN, originKey } from "@gajae-gateway/protocol";
@@ -234,6 +234,21 @@ test("script checkpoint requires complete stdout and successful exit", async () 
 			expect(results).toEqual([expected]);
 		}
 	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoints debounce independently and ignore unrelated writes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
+	const sources = new Set([join(root, "a"), join(root, "b")]);
+	const paths: string[] = [];
+	const stop = await startWatcher(root, [root], (path) => paths.push(path), 100, sources);
+	try {
+		await Promise.all([...sources, join(root, "other")].map((path) => writeFile(path, "ready")));
+		for (let i = 0; i < 100 && paths.length < 2; i++) await Bun.sleep(20);
+		expect(paths.sort()).toEqual([...sources]);
+	} finally {
+		stop();
 		await rm(root, { recursive: true, force: true });
 	}
 });

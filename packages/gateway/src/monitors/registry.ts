@@ -436,6 +436,8 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 		)
 			throw new Error("monitor coverage checkpoint source must be a non-empty string of at most 512 characters");
 		const source = checkpoint.source;
+		if (spec.trigger.kind === "script" && source !== source.trim())
+			throw new Error("monitor script coverage checkpoint source must be trimmed");
 		if (sources.has(source)) throw new Error("monitor coverage checkpoint source must be unique");
 		sources.add(source);
 		if (
