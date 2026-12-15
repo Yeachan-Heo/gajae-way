@@ -4979,11 +4979,14 @@ test("stdio stop detaches work.run before runtime request drain in an actual chi
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-work-stdio-"));
 	const code = `
 		import { join } from "node:path";
+		import { installStructuredLogging } from "./packages/log/src/index.ts";
 		import { startStdioServer } from "./packages/gateway/src/server/server.ts";
 		import { Store } from "./packages/gateway/src/store/index.ts";
 		import { attachTestBrokerOwnership, ScriptedSessionPort } from "./packages/gateway/test/session-port.fake.ts";
 		const home = process.env.WORK_TEST_HOME;
 		const config = { schemaVersion: 1, home, configPath: join(home, "config.json"), socketPath: join(home, "gateway.sock"), dbPath: join(home, "gateway.db"), logVerbosity: "info", gjc: { agentDir: join(home, "agent") } };
+		// The real stdio daemon installs this in main.ts before boot; info routes to stderr.
+		installStructuredLogging({ path: join(home, "gateway.log"), heartbeatIntervalMs: 0, stdio: true });
 		const database = await Store.open(config.dbPath);
 		const sessionIds = new Map();
 		const port = new ScriptedSessionPort({ onBind: (input) => {
