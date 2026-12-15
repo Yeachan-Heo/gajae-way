@@ -2363,7 +2363,7 @@ export class BrokerSessionPort implements SessionPort {
 				return await this.status({ ...target, relay });
 			} catch (error) {
 				if (!isRelayTransportFailure(error)) throw markSessionRequestStep(error, "status");
-				console.error(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
+				console.warn(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
 				try {
 					return await this.status(target);
 				} catch (fallbackError) {
