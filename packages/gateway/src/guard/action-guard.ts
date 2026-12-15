@@ -11,10 +11,9 @@ export type ActionGuardResult =
 	  };
 
 /**
- * Gateway-side command floors. P1 does not execute commands in the gateway;
- * gjc receives the same notice as a system clause. These predicates are kept
- * here for the P4 execution hook, where they remain unoverridable regardless
- * of configured guard mode.
+ * The monitor script launcher checks resolved argv before spawning in either
+ * guard mode. Persona turns receive ACTION_GUARD_SYSTEM_NOTICE as guidance;
+ * their tool commands do not pass through this checker.
  */
 export class ActionGuard {
 	readonly #home: string;

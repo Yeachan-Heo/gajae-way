@@ -247,7 +247,12 @@ test("watcher and script honor allowlists and ActionGuard", async () => {
 		await symlink(gjc, alias);
 		for (const path of [gjc, alias]) {
 			await expect(startScript([path, "-p"], 100_000, root, () => {})).rejects.toThrow("gjc sessions");
+			await expect(startScript([path, "sdk", "session", "create"], 100_000, root, () => {})).rejects.toThrow(
+				"gjc sessions",
+			);
 		}
+		const stopState = await startScript([alias, "state"], 100_000, root, () => {});
+		stopState();
 	} finally {
 		await rm(root, { recursive: true, force: true });
 		await rm(outside, { recursive: true, force: true });
