@@ -1574,6 +1574,9 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 		// other Discord gateways can log reconnects during the same test.
 		gateway.sendReaction(reaction, { id: "user-1" }, "remove", bot);
 		expect(reactions).toBe(2);
+		// scheduleReconnect clears this gateway's client synchronously. Other
+		// Discord instances can log reconnects while the rejection is pending.
+		expect(gateway.gatewayAvailable()).toBe(true);
 	} finally {
 		console.error = original;
 	}

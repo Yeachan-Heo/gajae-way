@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	CATCH_ALL_EVENT_ORIGIN,
 	type ChatMessagePayload,
@@ -33,6 +34,7 @@ import {
 	sessionRequestStep,
 	type WorkerOutputResult,
 } from "../orchestrator/session-port";
+import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import { RelayClosedError, RelayHelloError, RelayRefusedError } from "../orchestrator/tail-runner";
 import { BrokerAuthorityError, type Store } from "../store";
 import { isBrokerPromptBusyRefusal } from "../store/groups/bindings";
@@ -296,6 +298,9 @@ export class MonitorPropagator {
 	readonly #database: Store;
 	readonly #registry: MonitorRegistry;
 	readonly #sessionPort: SessionPort;
+	readonly #sweep: SweepLimiter;
+	/** Marks replay only; controls stay outside sweep scope, and concurrent live dispatch is unaffected. */
+	readonly #replaying = new AsyncLocalStorage<boolean>();
 	readonly #memory: MemoryClosureQueue;
 	readonly #delivery: DeliveryService;
 	readonly #emit: (event: MonitorEventRecord) => void;
@@ -400,8 +405,11 @@ export class MonitorPropagator {
 		 * MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD.
 		 */
 		protocolFailureRollThreshold?: number;
+		/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
+		sweep?: SweepLimiter;
 	}) {
 		this.#database = options.database;
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#model = options.model;
 		this.#serviceTier = options.serviceTier;
 		this.#registry = options.registry;
@@ -708,7 +716,8 @@ export class MonitorPropagator {
 						if (row.stage === "authored") this.#database.monitors.eventUpdate(tx, row.event_id, "delivered");
 				});
 			}
-			await this.#recoverUnresolvedTurns();
+			// The late-result scan only reads: its status/output reads share the sweep read bound.
+			await this.#sweep.run(() => this.#recoverUnresolvedTurns());
 			// Replay oldest-first: recovery must re-author events in the order they fired.
 			const resumedAuthoringEvents = new Set<string>();
 			for (const candidate of this.#database.monitors.eventsOpen()) {
@@ -737,7 +746,7 @@ export class MonitorPropagator {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
 					if (row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
 						// Exhausting dispatch attempts does not settle the turn they may have started.
-						const disposition = await this.#exhaustedTurnDisposition(row);
+						const disposition = await this.#sweep.run(() => this.#exhaustedTurnDisposition(row));
 						if (disposition.kind === "hold") {
 							// Bound the unresolved hold (#702). The authoring-turn pointer exempts this
 							// event from supersession and from the stale reaper, and overlap=skip counts
@@ -781,7 +790,7 @@ export class MonitorPropagator {
 						}
 						if (disposition.kind === "resume") {
 							for (const eventId of disposition.turn.eventIds) resumedAuthoringEvents.add(eventId);
-							await this.#dispatch([...disposition.turn.eventIds], disposition.turn);
+							await this.#replaying.run(true, () => this.#dispatch([...disposition.turn.eventIds], disposition.turn));
 							continue;
 						}
 						if (disposition.kind === "monitor_invalid") {
@@ -842,7 +851,7 @@ export class MonitorPropagator {
 					this.#database.transaction((tx) => {
 						for (const eventId of eventIds) this.#database.monitors.eventIncrementAttempts(tx, eventId);
 					});
-					await this.#dispatch(eventIds);
+					await this.#replaying.run(true, () => this.#dispatch(eventIds));
 				}
 			}
 		} finally {
@@ -916,7 +925,7 @@ export class MonitorPropagator {
 		// session from row.event_type (including catch-all) or the current binding.
 		let report: StatusReport;
 		try {
-			report = await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+			report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 		} catch {
 			// An unreadable status is not proof that the turn stopped running.
 			return { kind: "hold", reason: "unresolved" };
@@ -929,10 +938,13 @@ export class MonitorPropagator {
 		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
 			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
-		// A terminal transition that did not complete the turn (refusal, max_tokens,
-		// cancellation, missing/unknown receipt) has no result to recover: keep the
-		// pointer and leave the event held for operator judgement.
-		if (state === "terminal_ok" && projected !== "completed") return { kind: "hold", reason: "unresolved" };
+		if (state === "terminal_ok" && projected !== "completed") {
+			// An incomplete turn may have performed side effects before the size roll.
+			// Dropping its identity would allow a fresh prompt on the replacement session.
+			if (turn.sizeRolled || requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
+			// Retire a definitively incomplete turn in the event settlement transaction.
+			return { kind: "terminal", raw };
+		}
 		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
 			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
 			// are explicit evidence the operation was never sent. Forget the pointer and recover.
@@ -970,6 +982,12 @@ export class MonitorPropagator {
 		return { kind: "resume", turn };
 	}
 
+	/** Replay marks only these leaf reads as sweep work, never bind/request or other controls. */
+	#authoringStatus(input: Parameters<SessionPort["status"]>[0]): Promise<StatusReport> {
+		const read = () => this.#sessionPort.status(input);
+		return this.#replaying.getStore() ? this.#sweep.run(read) : read();
+	}
+
 	/**
 	 * The saved operation's own original output (`turn.result` by clientRef), never
 	 * the session's latest assistant message. The floor is the operation's reported
@@ -986,13 +1004,15 @@ export class MonitorPropagator {
 				? startedAt
 				: Math.min(...rows.map((row) => Date.parse(row.fired_at)));
 		try {
-			return await this.#sessionPort.fetchWorkerOutput({
-				sessionId: turn.sessionId,
-				repo: this.#repo,
-				opRef: turn.opRef,
-				notBeforeMs,
-				terminalIdentity: report.status,
-			});
+			const read = () =>
+				this.#sessionPort.fetchWorkerOutput({
+					sessionId: turn.sessionId,
+					repo: this.#repo,
+					opRef: turn.opRef,
+					notBeforeMs,
+					terminalIdentity: report.status,
+				});
+			return await (this.#replaying.getStore() ? this.#sweep.run(read) : read());
 		} catch {
 			return { status: "absent", code: "transport_error" };
 		}
@@ -1047,7 +1067,7 @@ export class MonitorPropagator {
 			}
 			let report: StatusReport;
 			try {
-				report = await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+				report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
 				continue;
 			}
@@ -1058,7 +1078,11 @@ export class MonitorPropagator {
 				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
-			if (state !== "terminal_ok" || !completedAuthoringTurn(report.status)) continue;
+			if (state !== "terminal_ok" || isUnaccountedTerminal(report.status)) continue;
+			if (!completedAuthoringTurn(report.status)) {
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				continue;
+			}
 			const output = await this.#readAuthoringResult(turn, members, report);
 			if (output.status === "unavailable" && (!turn.sizeRolled || output.definitiveLoss)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
@@ -1476,7 +1500,7 @@ export class MonitorPropagator {
 								// A proven failure permits fresh authoring; every unresolved end holds
 								// the pointer instead of resending a prompt (#742, #827).
 								try {
-									const report = await this.#sessionPort.status({
+									const report = await this.#authoringStatus({
 										sessionId,
 										repo: this.#repo,
 										opRef: prior.opRef,
@@ -1540,7 +1564,7 @@ export class MonitorPropagator {
 							// cross-session still follows the documented failure-roll path.
 							let heldUnresolvedStatus = false;
 							try {
-								const report = await this.#sessionPort.status({
+								const report = await this.#authoringStatus({
 									sessionId: prior.sessionId,
 									repo: this.#repo,
 									opRef: prior.opRef,
@@ -2049,7 +2073,7 @@ export class MonitorPropagator {
 		}
 		const readStatus = async () => {
 			try {
-				return await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+				return await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
 				// An unreadable status says nothing about the operation: the pointer stays.
 				throw new AuthoringResultUnavailableError("transport_error");
@@ -2106,7 +2130,7 @@ export class MonitorPropagator {
 				throw new AuthoringResultUnavailableError("output_pending");
 			let report: StatusReport;
 			try {
-				report = await this.#sessionPort.status({ sessionId: prior.sessionId, repo: this.#repo, opRef: prior.opRef });
+				report = await this.#authoringStatus({ sessionId: prior.sessionId, repo: this.#repo, opRef: prior.opRef });
 			} catch {
 				throw new AuthoringResultUnavailableError("transport_error");
 			}
@@ -2134,7 +2158,7 @@ export class MonitorPropagator {
 			return undefined;
 		}
 		try {
-			const report = await this.#sessionPort.status({ sessionId, repo: this.#repo, opRef: prior.opRef });
+			const report = await this.#authoringStatus({ sessionId, repo: this.#repo, opRef: prior.opRef });
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
 			if (state === "failed") {
@@ -2551,7 +2575,9 @@ export class MonitorPropagator {
 			for (const probe of ["turnRunning", "queueEmpty", "runningJobs"] as const) {
 				if (probe === "queueEmpty" && !this.#sessionPort.queueEmpty) continue;
 				try {
-					const result = await this.#sessionPort[probe]?.({ sessionId, repo: this.#repo });
+					const result = await this.#sweep.run(
+						async () => await this.#sessionPort[probe]?.({ sessionId, repo: this.#repo }),
+					);
 					const busy =
 						probe === "turnRunning"
 							? result === true

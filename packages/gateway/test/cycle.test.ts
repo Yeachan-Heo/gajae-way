@@ -2,9 +2,11 @@ import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { encodeFrame, MAX_FRAME_BYTES } from "@gajae-gateway/protocol";
 import {
 	AGENT_DISK_MIN_FREE_BYTES,
 	AGENT_DISK_MIN_FREE_RATIO,
+	cycleResponse,
 	INBOUND_STARVATION_MS,
 	MONITOR_TERMINAL_STREAK_THRESHOLD,
 	observeAgentDisk,
@@ -13,6 +15,7 @@ import {
 	type RuntimeCycleSources,
 } from "../src/ops/cycle";
 import { Store } from "../src/store";
+import { type InboxReconciliationReceipt, inboxReconciliationKey } from "../src/store/groups/inbox";
 
 const generatedAt = "2026-08-26T00:00:00.000Z";
 
@@ -43,6 +46,7 @@ function sources(overrides: Partial<RuntimeCycleSources> = {}): RuntimeCycleSour
 		monitorFailures: [],
 		monitorAuthoringLost: [],
 		silentOrigins: [],
+		inboxReconciliations: [],
 		memoryClosing: false,
 		instanceId: "test-instance",
 		activeLanes: 0,
@@ -79,6 +83,96 @@ const boundSession = {
 };
 
 describe("runtime cycle projection", () => {
+	test("large reconciliation ledger is compacted only in the bounded cycle projection", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-receipts-"));
+		const path = join(directory, "gateway.db");
+		const database = await Store.open(path);
+		const receipt = (index: number, outcome: InboxReconciliationReceipt["outcome"]): InboxReconciliationReceipt => ({
+			messageId: `message-${index.toString().padStart(5, "0")}`,
+			originKey: `discord/dm/channel-${index % 30}/peer=user-${index % 30}`,
+			opRef: `operation-${index}`,
+			sourceEpoch: 3,
+			checkedAt: new Date(Date.parse(generatedAt) + index * 1000).toISOString(),
+			outcome,
+			semanticCompletion: "unverified",
+			reason: outcome === "held" ? "admission_unknown" : "exact_terminal_deliveries_confirmed",
+			nextCheckAt: null,
+			intervention:
+				outcome === "held" ? "Inspect original operation; do not replay without non-admission proof." : null,
+			owner: null,
+			evidence: {
+				sessionId: `session-${index % 30}`,
+				turnState: "accepted",
+				sendAttempted: true,
+				promptJournalPresent: true,
+				terminalDeliveryIds: outcome === "held" ? [] : [`delivery-${index}`],
+			},
+		});
+		const save = (item: InboxReconciliationReceipt) =>
+			database.core.metaSet(inboxReconciliationKey(item.messageId, item.sourceEpoch), JSON.stringify(item));
+		try {
+			database.transaction(() => {
+				// Realistic multi-origin history, not an oversized synthetic single row.
+				for (let index = 0; index < 10_000; index++) save(receipt(index, "delivered"));
+				for (let index = 0; index < 120; index++) save(receipt(index, "held"));
+			});
+			const projector = new RuntimeCycleProjector(database, { queueDepth: 0 });
+			const first = projector.project().inboxReconciliations;
+			expect(first).toHaveLength(100);
+			expect(first.every((item) => item.outcome === "held")).toBe(true);
+			expect(first[0]).toEqual(receipt(119, "held"));
+			expect(first[99]).toEqual(receipt(20, "held"));
+			const cycle = projector.project();
+			const id = '한글"';
+			const single = cycleResponse(id, { ...cycle, inboxReconciliations: first.slice(0, 1) });
+			const framePadding = MAX_FRAME_BYTES - Buffer.byteLength(JSON.stringify(single));
+			const frame = cycleResponse(id + "x".repeat(framePadding), cycle);
+			expect(frame.result.inboxReconciliations).toEqual(first.slice(0, 1));
+			expect(Buffer.byteLength(encodeFrame(frame))).toBe(MAX_FRAME_BYTES + 1);
+			expect(projector.project().inboxReconciliations).toEqual(first);
+			database.transaction(() => {
+				for (let index = 0; index < 120; index++) {
+					save({ ...receipt(index, "held"), intervention: "증거 확인 ".repeat(200) });
+				}
+				// A single oversize unresolved item must not poison the projection or be deleted.
+				save({ ...receipt(10_000, "held"), intervention: "証".repeat(64 * 1024) });
+			});
+			const bounded = projector.project().inboxReconciliations;
+			expect(bounded.length).toBeGreaterThan(0);
+			expect(bounded.length).toBeLessThan(100);
+			expect(Buffer.byteLength(JSON.stringify(bounded))).toBeLessThanOrEqual(64 * 1024);
+			expect(bounded[0]?.messageId).toBe(receipt(119, "held").messageId);
+			expect(bounded.every((item) => item.intervention === "증거 확인 ".repeat(200))).toBe(true);
+			database.sweep(new Date("2027-08-26T00:00:00.000Z"));
+			expect(database.core.metaKeysInRange("inbox_reconciliation:", "inbox_reconciliation;")).toHaveLength(10_001);
+			expect(database.core.metaGet(inboxReconciliationKey("message-10000", 3))).toBe(
+				JSON.stringify({ ...receipt(10_000, "held"), intervention: "証".repeat(64 * 1024) }),
+			);
+			const reopened = await Store.openReadonly(path);
+			try {
+				expect(reopened.inbox.reconciliationReceipts()).toEqual([...bounded]);
+			} finally {
+				reopened.close();
+			}
+			// Include the array brackets in the cap; one extra byte omits the whole item.
+			database.transaction((tx) => database.core.metaDeleteRange(tx, "inbox_reconciliation:", "inbox_reconciliation;"));
+			const boundary = { ...receipt(0, "held"), intervention: "" };
+			const padding = 64 * 1024 - Buffer.byteLength(JSON.stringify([boundary]));
+			save({ ...boundary, intervention: "x".repeat(padding) });
+			expect(Buffer.byteLength(JSON.stringify(database.inbox.reconciliationReceipts()))).toBe(64 * 1024);
+			save({ ...boundary, intervention: "x".repeat(padding + 1) });
+			expect(database.inbox.reconciliationReceipts()).toEqual([]);
+			// Equal timestamps use stable keys; terminal history remains available after holds.
+			const tied = { ...receipt(2, "requeued"), checkedAt: receipt(1, "delivered").checkedAt };
+			save(tied);
+			save(receipt(1, "delivered"));
+			expect(database.inbox.reconciliationReceipts()).toEqual([receipt(1, "delivered"), tied]);
+		} finally {
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
 	test("a gjc newer than the verified contract is a gate; verified and unknown versions are not", () => {
 		expect(projectRuntimeCycle(sources({ gjcVersion: "0.23.0" }), generatedAt).gates).toContain(
 			"gjc_unverified_version",
