@@ -32,6 +32,7 @@ async function exercisePublication(options: {
 	silent: boolean;
 	reopen?: boolean;
 	legacyRecord?: boolean;
+	replaceLegacyTarget?: boolean;
 }) {
 	const { publication, hasOwner, hasReportTo, silent, reopen } = options;
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-publication-"));
@@ -45,11 +46,14 @@ async function exercisePublication(options: {
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["publication.completed"],
 			burstPolicy: "serialize",
-			...(options.legacyRecord && publication.kind === "target"
-				? { channelTarget: publication.target }
-				: { publication }),
+			...(options.replaceLegacyTarget
+				? { channelTarget: { origin: owner, mentionUserIds: ["345678901234567890"] } }
+				: options.legacyRecord && publication.kind === "target"
+					? { channelTarget: publication.target }
+					: { publication }),
 			...(hasReportTo ? { reportTo: internal } : {}),
 		});
+		if (options.replaceLegacyTarget) registry.update({ monitorId: monitor.monitorId, publication });
 		if (reopen) {
 			const schemaVersion = database.schemaVersion;
 			database.close();
@@ -149,6 +153,20 @@ for (const publication of publications) {
 		}
 	}
 }
+
+test("replacing a legacy target delivers only the new publication's mentions after reopen", async () => {
+	await exercisePublication({
+		publication: {
+			kind: "target",
+			target: { origin: external, mentionUserIds: ["123456789012345678", "234567890123456789"] },
+		},
+		hasOwner: true,
+		hasReportTo: true,
+		silent: false,
+		replaceLegacyTarget: true,
+		reopen: true,
+	});
+});
 
 test("records without publication use the channel and mentions instead of the owner", async () => {
 	await exercisePublication({
