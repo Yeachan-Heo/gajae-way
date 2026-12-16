@@ -307,6 +307,27 @@ test("a registered secret split across assistant messages or fields cannot be re
 	expect(joined).toContain("REDACTED");
 });
 
+test("an unregistered format-shaped credential split across assistant text blocks cannot be reconstructed", async () => {
+	const key = `sk-ant-${"A1b2C3d4".repeat(6)}`;
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "go"),
+			assistant(1000, text(`first ${key.slice(0, 10)}`), text(`${key.slice(10)} second`)),
+		]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: {} }, { log: () => {} });
+	const tail = await readTranscriptTail(path, { limit: 5, redact: (value) => guard.redact(value).text });
+	const serialized = JSON.stringify(tail);
+	expect(serialized).not.toContain(key);
+	expect(serialized).not.toContain(key.slice(0, 10));
+	expect(serialized).not.toContain(key.slice(10));
+	const joined = tail.assistantTexts.map((item) => item.text).join("");
+	expect(joined).not.toContain(key);
+	expect(joined).toContain("REDACTED");
+});
+
 test("a malformed newest user timestamp is not replaced by an older turn timestamp", async () => {
 	const newest = user(2000, "latest");
 	newest.timestamp = "not-a-timestamp";

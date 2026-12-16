@@ -82,9 +82,13 @@ type MutableToolCall = {
  * merged into one redacted value and the earlier fragments are cleared.
  */
 function redactAcrossFields(fields: readonly RedactField[], redact: (text: string) => string): void {
-	const changed = (values: readonly string[]): boolean => {
-		const joined = values.join("\n");
-		return redact(joined) !== values.map((value) => redact(value)).join("\n");
+	const changed = (values: readonly string[]): string | undefined => {
+		for (const separator of ["\n", ""]) {
+			const merged = redact(values.join(separator));
+			const individual = values.map((value) => redact(value)).join(separator);
+			if (merged !== individual) return merged;
+		}
+		return undefined;
 	};
 	// Merge consecutive fields until every window of adjacent fields is clean.
 	for (let guard = 0; guard <= fields.length; guard++) {
@@ -94,8 +98,9 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 			if (!values[0]) continue;
 			for (let end = start + 1; end < fields.length; end++) {
 				values.push(fields[end]!.get());
-				if (!changed(values)) continue;
-				fields[end]!.set(redact(values.join("\n")));
+				const replacement = changed(values);
+				if (replacement === undefined) continue;
+				fields[end]!.set(replacement);
 				for (let clear = start; clear < end; clear++) fields[clear]!.set("");
 				merged = true;
 				break;
@@ -111,8 +116,10 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 			if (!first) continue;
 			for (let j = i + 1; j < fields.length; j++) {
 				const second = fields[j]!.get();
-				if (!second || !changed([first, second])) continue;
-				fields[j]!.set(redact(`${first}\n${second}`));
+				if (!second) continue;
+				const replacement = changed([first, second]);
+				if (replacement === undefined) continue;
+				fields[j]!.set(replacement);
 				fields[i]!.set("");
 				merged = true;
 				break;

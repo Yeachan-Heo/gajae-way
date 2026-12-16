@@ -732,7 +732,9 @@ export function renderWorkProgress(result: WorkProgressResult): string[] {
 	lines.push(`turn started: ${result.turnStartedAt ?? "-"}`);
 	lines.push(
 		result.toolInFlight
-			? `now running: ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
+			? result.toolInFlight.status === "unknown"
+				? `now running: unknown (unproven) ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
+				: `now running: ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
 			: result.toolCalls.some((tool) => tool.status === "unknown")
 				? "now running: unknown (skipped transcript rows)"
 				: "now running: no tool call",

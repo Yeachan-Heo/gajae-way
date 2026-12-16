@@ -1959,6 +1959,22 @@ describe("work operator commands", () => {
 		expect(json.lines).toEqual([JSON.stringify(progressResult)]);
 	});
 
+	test("human progress marks an unconfirmed tool call unknown instead of running", async () => {
+		const unconfirmed: WorkProgressResult = {
+			...progressResult,
+			toolInFlight: {
+				name: "bash",
+				intent: "Running tests",
+				at: "2026-11-15T10:00:04.000Z",
+				status: "unknown",
+			},
+		};
+		const output = await run(["status", "fix", "--progress"], unconfirmed);
+		expect(output.lines.at(-1)).toBe(
+			'now running: unknown (unproven) bash "Running tests" since 2026-11-15T10:00:04.000Z',
+		);
+	});
+
 	test("human progress escapes transcript terminal controls while JSON retains encoded data", async () => {
 		const malicious = {
 			...progressResult,
