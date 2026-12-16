@@ -261,20 +261,22 @@ test("interrupted recovery before ack leaves the message retryable", async () =>
 	expect(retry.delivered).toBe(2);
 });
 
-test("gateway rejection is retried inside the pass and then persisted once", async () => {
+test("gateway rejection is retried inside the pass and a duplicate ack advances the cursor", async () => {
 	const cursorPath = join(home, "retry", "recovery-cursor.json");
 	const inbound = message(snowflakeFromTimestamp(Date.now()));
 	const channel = fakeChannel([inbound]);
 	const requests: string[] = [];
+	const requestParams: unknown[] = [];
 	let reject = true;
 	const client = {
-		request: async (verb: string) => {
+		request: async (verb: string, params: unknown) => {
 			requests.push(verb);
+			requestParams.push(params);
 			if (reject) {
 				reject = false;
 				throw new Error("gateway unavailable");
 			}
-			return {};
+			return { engaged: true, turnId: null };
 		},
 	};
 	const firstGateway = wiredGateway(channel, client, cursorPath);
@@ -283,6 +285,9 @@ test("gateway rejection is retried inside the pass and then persisted once", asy
 	// The rejected send burned one attempt and the in-pass retry acked it: two chat.sends,
 	// one watermark. A reconnect afterwards has nothing left to replay.
 	expect(requests).toEqual(["chat.send", "chat.send"]);
+	for (const params of requestParams) {
+		expect(params).toMatchObject({ messageId: inbound.id, recovery: true });
+	}
 	await settle();
 	const persisted = await loadRecoveryCursors(cursorPath);
 	expect(persisted.recoveredThrough).toEqual({ "channel-1": inbound.id });

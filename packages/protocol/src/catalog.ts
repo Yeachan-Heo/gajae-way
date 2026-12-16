@@ -223,6 +223,8 @@ export interface ChatSendParams {
 	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
+	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
+	readonly recovery?: boolean;
 	/** Platform event time, when available; ordering and age policy use this value. */
 	readonly receivedAt?: string;
 	/** Required for non-loopback origins; the gateway applies engagement policy. */

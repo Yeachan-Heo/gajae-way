@@ -2770,6 +2770,7 @@ async function sendChat(
 				text?: unknown;
 				images?: unknown;
 				messageId?: unknown;
+				recovery?: unknown;
 				receivedAt?: unknown;
 				voice?: unknown;
 				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown; replyTo?: { messageId?: unknown } };
@@ -3086,6 +3087,41 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
+	// Discord history returns the original ID even when only an edit triggered a turn.
+	// Both adapter paths render the same text, so match that revision, not every future edit.
+	// Older Discord adapters omit `recovery` during cursor replay; derive the
+	// completed edit identity unconditionally so a replayed edit still dedupes.
+	const recoveredEditId =
+		origin.platform === "discord" && inboundMessageId && params.text
+			? messageEditId(inboundMessageId, params.text)
+			: undefined;
+	const discordDuplicate = (id: string, edit = false): boolean =>
+		sweptDuplicate(id) || ((edit || params.recovery === true) && options.database.inbox.discordCompleted(key, id));
+	const duplicate = (id: string): boolean =>
+		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
+	if (origin.platform === "discord" && inboundMessageId) {
+		if (duplicate(inboundMessageId)) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -3193,6 +3229,9 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// A sweep can run while the speech gate is awaited.
+			if (origin.platform === "discord" && duplicate(messageId))
+				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
