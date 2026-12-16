@@ -3056,7 +3056,11 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 		client = await connect(config.socketPath);
-		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
 		await waitFor(client.frames, 1);
 		client.send({
 			v: "0.1",
@@ -3147,7 +3151,11 @@ test("hello replay marks a stale terminal delivery in flight before restart read
 	const firstClient = await connect(config.socketPath);
 	let client: Awaited<ReturnType<typeof connect>> | undefined;
 	try {
-		firstClient.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		firstClient.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
 		await waitFor(firstClient.frames, 1);
 		firstClient.send({
 			v: "0.1",
@@ -3198,7 +3206,11 @@ test("hello replay marks a stale terminal delivery in flight before restart read
 
 		client = await connect(config.socketPath);
 		const replayStartedAt = Date.now();
-		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
 		await waitFor(client.frames, 1);
 		for (
 			let attempt = 0;
@@ -3270,6 +3282,148 @@ test("hello replay marks a stale terminal delivery in flight before restart read
 	} finally {
 		firstClient.close();
 		client?.close();
+	}
+});
+
+test("hello replay filters by adapter platform and does not refresh another platform's ACK clock", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-hello-platform-filter-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "platform filtered reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		deliverySweepIntervalMs: 60_000,
+	});
+	const discord = await connect(config.socketPath);
+	let slack: Awaited<ReturnType<typeof connect>> | undefined;
+	let untyped: Awaited<ReturnType<typeof connect>> | undefined;
+	let replayed: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		discord.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(discord.frames, 1);
+		discord.send({
+			v: "0.1",
+			type: "request",
+			id: "create-platform-filtered",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "platform-filter", peerId: "p1" },
+				text: "persist a platform-scoped reply",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await discord.waitForFrame("create-platform-filtered");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!discord.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "platform filtered reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = discord.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "platform filtered reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("platform-scoped reply was not persisted");
+		const deliveryId = terminalReply.payload.deliveryId;
+		for (
+			let attempt = 0;
+			attempt < 400 && !database.outbox.unsettledTerminalDeliveryIds().includes(deliveryId);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		discord.close();
+		await Bun.sleep(30);
+		const staleAt = new Date(Date.now() - ACK_TIMEOUT_MS - 10_000).toISOString();
+		const ageDelivery = database.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?");
+		database.transaction((tx) => ageDelivery.run(tx, staleAt, deliveryId));
+		expect(database.outbox.get(deliveryId)).toMatchObject({ state: "inflight", updatedAt: staleAt });
+
+		slack = await connect(config.socketPath);
+		slack.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "slack" } },
+		});
+		await waitFor(slack.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			slack.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
+		untyped = await connect(config.socketPath);
+		untyped.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(untyped.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			untyped.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
+		replayed = await connect(config.socketPath);
+		replayed.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(replayed.frames, 1);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!replayed.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(replayed.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "platform filtered reply",
+					redelivered: true,
+				}),
+			}),
+		);
+		expect(Date.parse(database.outbox.get(deliveryId)?.updatedAt ?? "")).toBeGreaterThan(Date.parse(staleAt));
+	} finally {
+		discord.close();
+		slack?.close();
+		untyped?.close();
+		replayed?.close();
 	}
 });
 

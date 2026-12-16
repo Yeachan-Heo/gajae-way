@@ -238,6 +238,11 @@ interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
 	adapterDeclared?: boolean;
+	/**
+	 * Chat platform the adapter declared on hello. Used to route ledger replays
+	 * to the adapter that can actually deliver them; undefined for untyped clients.
+	 */
+	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -1614,6 +1619,8 @@ async function handleFrame(
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
 			connection.adapterDeclared = reportedAdapter !== undefined;
+			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.adapterPlatform = reportedAdapter.platform;
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1652,6 +1659,11 @@ async function handleFrame(
 			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads) {
+				// Only replay deliveries for the platform this connection verified on
+				// hello. Untyped and mismatched connections must not receive another
+				// platform's delivery or refresh its ACK/retry clock.
+				if (connection.adapterPlatform === undefined || payload.origin.platform !== connection.adapterPlatform)
+					continue;
 				// Refresh the ledger before writing: restart.prepare must treat this
 				// replayed reply as actively in flight until confirmed or ACK timeout.
 				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);

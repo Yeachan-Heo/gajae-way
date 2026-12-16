@@ -1947,6 +1947,7 @@ export class ReconnectingGateway {
 			}
 			const options = {
 				clientName: "adapter-discord",
+				adapterPlatform: "discord",
 				requiredCapabilities: ["chat.images"],
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
 				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
