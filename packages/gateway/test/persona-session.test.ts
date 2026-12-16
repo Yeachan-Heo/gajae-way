@@ -7353,16 +7353,34 @@ test("external epoch rotation fences the observer before it can enqueue a notice
 	expect(f.logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
 });
 
-test("a notice during a gateway turn steers its gateway framing without lane-report wording", async () => {
+test("a notice during a gateway turn queues for the next turn with gateway framing, not a steer", async () => {
 	const f = await agentObserverFixture();
 	enqueue("platform-successor", "current user question");
 	await manager!.notifyInbound(KEY);
+	const human = f.port.sends[1]!;
 	f.end();
 	await eventually(() => f.noticeTimers.size === 1, "no notice timer");
 	f.fireNotice();
-	await eventually(() => f.port.steers.length === 1, "notice was not steered");
-	expect(f.port.steers[0]!.text).toContain("[Gateway notice]");
-	expect(f.port.steers[0]!.text).not.toContain("Internal lane report");
+	await eventually(
+		() => f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"notice was not enqueued",
+	);
+	await Bun.sleep(20);
+	expect(f.port.steers).toHaveLength(0);
+	expect(database!.inbox.pendingOldest(KEY)).toMatchObject({ source: "lane_report", turn_state: null });
+	expect(f.logs.some((line) => line.startsWith("steer_delivered "))).toBe(false);
+	enqueue("platform-followup", "follow up");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => f.port.steers.length === 1, "follow-up was not steered");
+	expect(f.port.steers[0]!.text).toContain("follow up");
+	expect(database!.inbox.pendingOldest(KEY)).toMatchObject({ source: "lane_report", turn_state: null });
+	f.port.complete(human.opRef, "the current answer");
+	await eventually(() => f.port.sends.length === 3, "queued notice did not run as the next turn");
+	expect(f.port.sends[2]!.text).toContain("[Gateway notice]");
+	expect(f.port.sends[2]!.text).not.toContain("Internal lane report");
+	f.port.complete(f.port.sends[2]!.opRef, "[SILENT]");
+	await eventually(() => manager!.state(KEY) === "idle", "notice turn did not settle");
+	expect(f.port.steers).toHaveLength(1);
 });
 
 test("model selection cache distinguishes a preset object from its colliding string rendering on the next turn", async () => {

@@ -453,6 +453,20 @@ export class InboxGroup {
 		return row ?? undefined;
 	}
 
+	/**
+	 * Oldest pending row that may be steered into an in-flight turn. Agent-run
+	 * notices stay queued for their own turn: their often-silent reply would
+	 * otherwise land after the conversation's answer (#980).
+	 */
+	pendingOldestSteerable(originKey: string): InboundMessageRow | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY received_at, rowid LIMIT 1`,
+			)
+			.get(originKey) as InboundMessageRow | null;
+		return row ?? undefined;
+	}
+
 	/** Any prompt journal entry contradicts a missing send stamp; fail closed across authorities. */
 	promptJournalPresent(opRef: string): boolean {
 		return (
