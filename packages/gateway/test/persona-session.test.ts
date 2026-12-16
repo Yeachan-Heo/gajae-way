@@ -3521,6 +3521,26 @@ for (const workerAnswer of [undefined, "The complete worker answer."])
 		expect(f.port.sends).toHaveLength(1);
 	});
 
+test("terminal failed after confirmed stalled exit uses the saved stop answer when the transcript is unavailable after Store reopen", async () => {
+	const answer = "The replicas are ready.";
+	const f = await durableExitFixture("terminated", answer);
+	await f.reopen("terminal");
+	f.port.seedOperation(f.first.opRef, f.first.sessionId, "failed", "");
+	f.port.fetchAssistantSince = async () => {
+		throw new Error("endpoint_stale: session is not live");
+	};
+	const answerKey = `${f.proofKey}:answer`;
+	expect(database!.core.metaGet(answerKey)).toBeDefined();
+	await manager!.recover();
+	await manager!.tick(KEY);
+	expect(f.recovered).toEqual([answer]);
+	expect(f.failures).toHaveLength(1);
+	expect(f.terminal).toEqual([]);
+	expect(database!.inbox.turnRow(f.first.opRef)?.turn_state).toBe("done");
+	expect(database!.core.metaGet(answerKey)).toBeUndefined();
+	expect(database!.core.metaGet(f.proofKey)).toBeUndefined();
+});
+
 for (const outcome of ["terminated", "already_gone", "async"] as const)
 	for (const observation of ["unknown", "unavailable"] as const)
 		test(`durable stalled-host exit survives pre-settlement Store reopen (${outcome}, ${observation})`, async () => {

@@ -5329,7 +5329,16 @@ class OriginActor {
 					await this.#releaseForSubmissionRetry(bound);
 					return;
 				}
-				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
+				const owner = {
+					opRef: bound.turn.opRef,
+					originKey: this.originKey,
+					sessionId: bound.sessionId,
+					epoch: bound.epoch,
+					repo: this.#manager.repo,
+				};
+				const recoveredText =
+					(bound.stallHostTerminated ? stalledAnswer(this.#manager.database, owner) : undefined) ??
+					(await this.#recoverFailedTurnAnswer(bound));
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: terminalError(report, openTool, failedTurnEvidence),

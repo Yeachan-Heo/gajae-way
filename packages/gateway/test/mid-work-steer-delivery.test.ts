@@ -375,3 +375,29 @@ test("real tail: work narration with a POST does not consume the pending steer r
 		expect(h.messages("report-room")).toEqual(["Status update."]);
 	});
 });
+
+test("real tail: colon-linked result after a work-intent prefix is delivered as the steer answer", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		const answer = "I'll test the event: the actor drops it because the event ID was replayed.";
+		await h.message("assistant", "colon-result", answer);
+		await eventually(() => h.messages().includes(answer), "colon-linked result was not delivered");
+		await h.finish("Done.");
+		expect(h.messages()).toEqual([answer, "Done."]);
+	});
+});
+
+test("real tail: trace narration leaves the pending steer credit for the answer before a different terminal", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.message("assistant", "trace-narration", "I'll trace the call chain now.");
+		expect(h.messages()).toEqual([]);
+		const answer = "The duplicate is dropped at the actor.";
+		await h.message("assistant", "trace-answer", answer);
+		await eventually(() => h.messages().includes(answer), "trace narration consumed the steer credit");
+		await h.finish("Done.");
+		expect(h.messages()).toEqual([answer, "Done."]);
+	});
+});

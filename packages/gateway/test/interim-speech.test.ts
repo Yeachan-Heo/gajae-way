@@ -96,3 +96,19 @@ test("reaction-prefixed work narration leaves the pending steer credit for the n
 	expect(gate.admit("[REACT:eyes] I'm checking the logs.")).toEqual({ deliver: false, reason: "narration" });
 	expect(gate.admit("The certificate expired yesterday.")).toEqual({ deliver: true });
 });
+
+test("colon-linked results after a work-intent prefix are delivered, not suppressed", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	expect(gate.admit("I'll test the event: the actor drops it because the event ID was replayed.")).toEqual({
+		deliver: true,
+	});
+});
+
+test("trace and follow narration leave the pending steer credit for the next answer", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	expect(gate.admit("I'll trace the call chain now.")).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("Following the reference into the actor.")).toEqual({ deliver: false, reason: "narration" });
+	expect(gate.admit("The duplicate is dropped.")).toEqual({ deliver: true });
+});

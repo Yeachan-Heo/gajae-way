@@ -20,9 +20,9 @@ import { isSilenceToken, isSilentOutput, parseFileReply, parseReactionReply } fr
 // The host echoes the user row but doesn't tag subsequent prose with a
 // reply-to ID. Keep the procedural backstop even with a pending echo.
 const workIntent =
-	/^(?:(?:now|next|first|then|starting by)[,:]?\s+)?(?:let me |i(?:['’]ll| will| need to|['’]m going to) |going to |need to )?(?:check|look|read|inspect|review|scan|search|query|grep|open|examine|dig|pull up|verify|edit|update|patch|run|test|write|apply|build)\b/i;
+	/^(?:(?:now|next|first|then|starting by)[,:]?\s+)?(?:let me |i(?:['’]ll| will| need to|['’]m going to) |going to |need to )?(?:check|look|read|inspect|review|scan|search|query|grep|open|examine|dig|pull up|verify|edit|update|patch|run|test|write|apply|build|trace|follow|track|investigate|diagnose|reproduce|confirm|compare|measure|analyze|explore|locate|find|map|audit|validate)\b/i;
 const workProgress =
-	/^(?:(?:now|next|first|then)[,:]?\s+)?(?:i(?:['’]m| am) )?(?:still )?(?:checking|looking|reading|inspecting|reviewing|scanning|searching|querying|grepping|opening|examining|digging|pulling up|verifying|editing|updating|patching|running|testing|writing|applying|building|working)\b(?!\s+(?:good|great|fine|ok|okay|solid|clean|promising|bad|rough|off|weird|sane)\b)/i;
+	/^(?:(?:now|next|first|then)[,:]?\s+)?(?:i(?:['’]m| am) )?(?:still )?(?:checking|looking|reading|inspecting|reviewing|scanning|searching|querying|grepping|opening|examining|digging|pulling up|verifying|editing|updating|patching|running|testing|writing|applying|building|working|tracing|following|tracking|investigating|diagnosing|reproducing|confirming|comparing|measuring|analyzing|exploring|locating|finding|mapping|auditing|validating)\b(?!\s+(?:good|great|fine|ok|okay|solid|clean|promising|bad|rough|off|weird|sane)\b)/i;
 
 function isWorkStep(text: string): boolean {
 	const reactionReply = parseReactionReply(text);
@@ -31,7 +31,7 @@ function isWorkStep(text: string): boolean {
 	// Reaction-only output is a directive reply (the caller restores its credit);
 	// a file-only directive is held work output.
 	if (!body.trim()) return reactionReply === undefined;
-	return body.split(/[\n!?…]+|\.(?:\s+|$)/).every((part) => {
+	return body.split(/[\n!?…]+|\.(?:\s+|$)|:\s+/).every((part) => {
 		const sentence = part.trim();
 		return (
 			!sentence ||
