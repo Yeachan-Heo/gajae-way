@@ -2995,7 +2995,6 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		client = await connect(config.socketPath);
 		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 		await waitFor(client.frames, 1);
-		database.transaction((tx) => database.outbox.markInflight(tx, deliveryId));
 		client.send({
 			v: "0.1",
 			type: "request",
@@ -3054,6 +3053,160 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		client?.close();
 		await server?.stop();
 		server = undefined;
+	}
+});
+
+test("hello replay marks a stale terminal delivery in flight before restart readiness", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-hello-replay-restart-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "replayed terminal reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		deliverySweepIntervalMs: 60_000,
+	});
+	const firstClient = await connect(config.socketPath);
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		firstClient.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(firstClient.frames, 1);
+		firstClient.send({
+			v: "0.1",
+			type: "request",
+			id: "create-replay-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "hello-replay", peerId: "p1" },
+				text: "persist a terminal reply for reconnect replay",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await firstClient.waitForFrame("create-replay-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!firstClient.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "replayed terminal reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = firstClient.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "replayed terminal reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not persisted by the first gateway");
+		const deliveryId = terminalReply.payload.deliveryId;
+		for (
+			let attempt = 0;
+			attempt < 400 && !database.outbox.unsettledTerminalDeliveryIds().includes(deliveryId);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		firstClient.close();
+		await Bun.sleep(30);
+
+		// Simulate a long adapter outage: the unconfirmed delivery's ACK window elapsed.
+		const staleAt = new Date(Date.now() - ACK_TIMEOUT_MS - 10_000).toISOString();
+		const ageDelivery = database.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?");
+		database.transaction((tx) => ageDelivery.run(tx, staleAt, deliveryId));
+		expect(database.outbox.get(deliveryId)).toMatchObject({ state: "inflight", updatedAt: staleAt });
+
+		client = await connect(config.socketPath);
+		const replayStartedAt = Date.now();
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(client.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "replayed terminal reply",
+					redelivered: true,
+					duplicateWarning: true,
+				}),
+			}),
+		);
+		const replayedRow = database.outbox.get(deliveryId);
+		expect(replayedRow?.state).toBe("inflight");
+		expect(Date.parse(replayedRow?.updatedAt ?? "")).toBeGreaterThanOrEqual(replayStartedAt);
+
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-hello-replay",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "hello-replay-restart", waitMs: 60 },
+		});
+		await client.waitForFrame("prepare-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "prepare-hello-replay")?.error?.code).toBe("verb_failed");
+		expect(client.frames.some((frame) => frame.id === "prepare-hello-replay" && frame.result !== undefined)).toBe(
+			false,
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-hello-replay",
+			verb: "delivery.confirm",
+			params: { deliveryId },
+		});
+		await client.waitForFrame("confirm-hello-replay");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "recheck-hello-replay",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "hello-replay-restart", waitMs: 1_000 },
+		});
+		await client.waitForFrame("recheck-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "recheck-hello-replay")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-hello-replay",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "hello-replay-restart" },
+		});
+		await client.waitForFrame("cancel-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "cancel-hello-replay")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		firstClient.close();
+		client?.close();
 	}
 });
 

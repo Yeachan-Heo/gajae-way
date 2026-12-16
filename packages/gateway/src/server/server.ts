@@ -1626,8 +1626,12 @@ async function handleFrame(
 				}
 			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
-			for (const payload of sweep.payloads)
+			for (const payload of sweep.payloads) {
+				// Refresh the ledger before writing: restart.prepare must treat this
+				// replayed reply as actively in flight until confirmed or ACK timeout.
+				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+			}
 			return;
 		}
 		if (frame.type === "request") {
