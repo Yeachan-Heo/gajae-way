@@ -1439,7 +1439,7 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 					targetMessageId: "C1:1.000",
 					emoji: "👍",
 					action,
-					engagement: { ...engagement, authorName: "Alice" },
+					engagement,
 				},
 			})),
 		);
@@ -1448,7 +1448,7 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 	}
 });
 
-test("Slack cold-cache bot reactions resolve identity before forwarding", async () => {
+test("Slack cold-cache reactions forward unflagged without a users.info lookup", async () => {
 	const f = await fixture(undefined, { autoRecover: false });
 	const calls: string[] = [];
 	f.api.usersInfo = async (id) => {
@@ -1463,19 +1463,20 @@ test("Slack cold-cache bot reactions resolve identity before forwarding", async 
 			item: { type: "message", channel: "C1", ts: "1.000" },
 			event_ts: "2.000",
 		});
-		expect(calls).toEqual(["UOTHER"]);
+		expect(calls).toEqual([]);
 		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
 		expect(reactions).toHaveLength(1);
 		expect(reactions[0]?.params).toMatchObject({
 			action: "remove",
-			engagement: { authorId: "UOTHER", authorIsBot: true },
+			engagement: { authorId: "UOTHER" },
 		});
+		expect((reactions[0]?.params as { engagement: Record<string, unknown> }).engagement.authorIsBot).toBeUndefined();
 	} finally {
 		f.socket.stop();
 	}
 });
 
-test("Slack reactor identity lookup failure drops the reaction instead of forwarding an unknown actor", async () => {
+test("Slack uncached human reactions are not dropped when users.info would fail", async () => {
 	const f = await fixture(undefined, { autoRecover: false });
 	f.api.usersInfo = async () => {
 		throw new Error("Slack unavailable");
@@ -1488,8 +1489,10 @@ test("Slack reactor identity lookup failure drops the reaction instead of forwar
 			item: { type: "message", channel: "C1", ts: "1.000" },
 			event_ts: "2.000",
 		});
-		expect(f.client.requests.filter((request) => request.verb === "engagement.reaction")).toEqual([]);
-		expect(f.logs.some((line) => line.includes("reactor identity lookup failed"))).toBe(true);
+		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({ action: "add", engagement: { authorId: "UFAIL" } });
+		expect(f.logs.some((line) => line.includes("reactor identity lookup failed"))).toBe(false);
 	} finally {
 		f.socket.stop();
 	}

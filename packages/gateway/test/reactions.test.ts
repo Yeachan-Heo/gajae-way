@@ -1,12 +1,18 @@
+import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { OriginRef } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
-import { attachTestBrokerOwnership, sessionPortFromResponder, sessionPortFromScript } from "./session-port.fake";
+import {
+	attachTestBrokerOwnership,
+	initializeTestBrokerAuthority,
+	sessionPortFromResponder,
+	sessionPortFromScript,
+} from "./session-port.fake";
 
 const ORIGIN = { platform: "discord", kind: "channel", conversationId: "chan-1" } as const;
 const ORIGIN_KEY = "discord/channel/chan-1";
@@ -57,7 +63,12 @@ interface Harness {
 }
 
 /** An open channel, so every human message reaches a turn (same shape as silence.test.ts). */
-async function gateway(reply: string, hold?: Promise<void>, origin: OriginRef = ORIGIN): Promise<Harness> {
+async function gateway(
+	reply: string,
+	hold?: Promise<void>,
+	origin: OriginRef = ORIGIN,
+	prepare?: (dbPath: string) => Promise<void>,
+): Promise<Harness> {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-reactions-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -75,6 +86,7 @@ async function gateway(reply: string, hold?: Promise<void>, origin: OriginRef = 
 			"slack:C1": { engagement: "open" },
 		},
 	};
+	if (prepare) await prepare(config.dbPath);
 	const database = await Store.open(config.dbPath);
 	const turns: string[] = [];
 	// `hold` keeps the turn running (accepted, no terminal) so later messages are steered.
@@ -938,6 +950,41 @@ test("reply-token custom emoji are skipped in Discord DMs while the text is deli
 	expect(reactionEvents(client.frames)).toHaveLength(0);
 	expect(textEvents(client.frames).map((frame) => frame.payload.text)).toEqual(["still here"]);
 	expect(database.outbox.rows()).toHaveLength(1);
+});
+
+test("upgrade retires pending legacy bot reaction rows before the next unread prompt", async () => {
+	const legacyBody = "[reaction] reacted 👍 to message m-ours";
+	const h = await gateway("unused", undefined, ORIGIN, async (dbPath) => {
+		// Build an admitted-base schema-46 database with a recent unconsumed reaction
+		// whose pre-change row has no actor bot classification.
+		const base = await Store.open(dbPath);
+		initializeTestBrokerAuthority(base, join(dirname(dbPath), "agent"));
+		base.close();
+		const raw = new Database(dbPath);
+		try {
+			raw.exec("DELETE FROM schema_migrations WHERE version >= 47");
+			raw
+				.query(
+					"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?)",
+				)
+				.run(
+					`reaction/add/m-ours/bot-2/👍/${new Date().toISOString()}/legacy01`,
+					ORIGIN_KEY,
+					"bot-2",
+					"other-bot",
+					legacyBody,
+					new Date().toISOString(),
+				);
+		} finally {
+			raw.close();
+		}
+	});
+	expect(h.database.schemaVersion).toBe(47);
+	expect(h.database.inbox.contextUnread(ORIGIN_KEY).map((row) => row.body)).not.toContain(legacyBody);
+	sendMessage(h.client, "c1");
+	await settle();
+	expect(h.turns).toHaveLength(1);
+	expect(h.turns[0]).not.toContain(legacyBody);
 });
 
 test("inbound reactions keep human add/remove but drop bot (own and other) reactions from unread context", async () => {

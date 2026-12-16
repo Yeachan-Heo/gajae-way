@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 46;
+export const LATEST_SCHEMA_VERSION = 47;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1038,6 +1038,21 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(46, new Date().toISOString());
+		});
+	}
+	if (current < 47) {
+		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
+		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
+		// before unread selection; only post-migration human reactions enter context.
+		host.withTransaction(() => {
+			host.database
+				.statement(
+					"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND (message_id LIKE 'reaction/%' OR body LIKE '[reaction]%')",
+				)
+				.run(new Date().toISOString());
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(47, new Date().toISOString());
 		});
 	}
 }
