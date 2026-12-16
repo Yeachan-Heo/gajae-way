@@ -1574,6 +1574,7 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 			emoji: { name: "👍" },
 			message: { id: "154471973767270411", channel: { id: "channel-1", name: "general" } },
 		};
+		expect(gateway.gatewayAvailable()).toBe(true);
 		gateway.sendReaction(reaction, { id: "user-1" }, "add", bot);
 		// sendReaction is fire-and-forget; wait for the observable, not a fixed
 		// 20 ms (that lost the race on loaded CI runners - three PRs in a row).
