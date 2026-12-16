@@ -708,15 +708,26 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return !!this.#db
 			.prepare(
 				`SELECT 1 FROM monitor_events current
-				JOIN monitor_slots current_slot ON current_slot.event_id = current.event_id AND current_slot.monitor_id = current.monitor_id AND current_slot.slot_at = current.fired_at
 				JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
 				JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
-				WHERE current.event_id = ? AND newer_slot.slot_at > current_slot.slot_at
+				WHERE current.event_id = ? AND newer_slot.slot_at > current.fired_at
 				AND newer.stage IN ('admitted','batched')
 				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
 				AND newer.batch_id IS NOT ? LIMIT 1`,
 			)
 			.get(eventId, batchId);
+	}
+
+	newerOpenEvents(monitorId: string, eventType: string, firedAt: string, batchId: string): MonitorEventDbRow[] {
+		return this.#db
+			.prepare(
+				`SELECT * FROM monitor_events
+				WHERE monitor_id = ? AND event_type = ? AND fired_at > ?
+				AND stage IN ('admitted','batched') AND batch_id IS NOT ?
+				AND ${REPLAYABLE_MONITOR}
+				ORDER BY fired_at DESC, rowid DESC`,
+			)
+			.all(monitorId, eventType, firedAt, batchId) as MonitorEventDbRow[];
 	}
 
 	/** Supersede an unattempted scheduled slot only while its exact batch lease is live. */
@@ -726,16 +737,26 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		leaseId: string,
 		batchId: string,
 		now: number,
+		successorEventId?: string,
 	): string | undefined {
 		const nowIso = new Date(now).toISOString();
-		const changed = this.#db
-			.prepare(
-				`WITH successor AS (
+		const sql = successorEventId
+			? `UPDATE monitor_events SET stage = 'skipped', skipped_by = ?, updated_at = ?
+				WHERE event_id = ? AND stage = 'batched' AND batch_id = ?
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM monitor_events successor
+					WHERE successor.event_id = ? AND successor.monitor_id = monitor_events.monitor_id
+					AND successor.event_type = monitor_events.event_type AND successor.fired_at > monitor_events.fired_at
+					AND successor.stage IN ('admitted','batched')
+					AND NOT EXISTS (SELECT 1 FROM meta sm WHERE sm.key = 'monitor_authoring_turn:' || successor.event_id)
+					AND successor.batch_id IS NOT ?)
+				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
+				RETURNING skipped_by`
+			: `WITH successor AS (
 					SELECT newer.event_id FROM monitor_events current
-					JOIN monitor_slots current_slot ON current_slot.event_id = current.event_id AND current_slot.monitor_id = current.monitor_id AND current_slot.slot_at = current.fired_at
 					JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
 					JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
-					WHERE current.event_id = ? AND newer_slot.slot_at > current_slot.slot_at
+					WHERE current.event_id = ? AND newer_slot.slot_at > current.fired_at
 					AND newer.stage IN ('admitted','batched')
 					AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
 					AND newer.batch_id IS NOT ?
@@ -746,9 +767,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
 				AND EXISTS (SELECT 1 FROM successor)
 				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
-				RETURNING skipped_by`,
-			)
-			.getWithWrite(tx, eventId, batchId, nowIso, eventId, batchId, leaseId, nowIso) as {
+				RETURNING skipped_by`;
+		const params = successorEventId
+			? [successorEventId, nowIso, eventId, batchId, successorEventId, batchId, leaseId, nowIso]
+			: [eventId, batchId, nowIso, eventId, batchId, leaseId, nowIso];
+		const changed = this.#db.prepare(sql).getWithWrite(tx, ...(params as [string, ...string[]])) as {
 			skipped_by: string;
 		} | null;
 		return changed?.skipped_by ?? undefined;

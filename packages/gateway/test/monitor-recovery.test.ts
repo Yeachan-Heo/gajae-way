@@ -2874,6 +2874,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		firedAt?: string;
 		firedAts?: string[];
 		rejectUnboundedRequest?: boolean;
+		withoutPointer?: boolean;
 	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-prior-pointer-"));
 		database = await Store.open(join(home, "gateway.db"));
@@ -2918,7 +2919,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 						new Date(Math.floor(Date.now() / 60_000) * 60_000 + 30_000).toISOString(),
 				});
 				db.monitors.eventUpdate(tx, id, "admitted");
-				db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
+				if (!options.withoutPointer) db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
 			}
 		});
 
@@ -3049,6 +3050,22 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		expectOldPointerStatus(result);
 		expect(result.requests).toBe(0);
 		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);
+	});
+
+	test("a pointerless base-pruned scheduled event keeps its scheduled wait bound", async () => {
+		const nextMinute = new Date(Math.ceil(Date.now() / 60_000) * 60_000).toISOString();
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "in_flight",
+			withoutPointer: true,
+			firedAt: nextMinute,
+			rejectUnboundedRequest: true,
+		});
+		expect(result.requests).toBe(1);
+		expect(result.requestBudgets[0]).toBeGreaterThan(0);
+		expect(result.requestBudgets[0]).toBeLessThanOrEqual(120_000);
+		const pointerAtPrompt = result.pointerAtPrompt();
+		expect(pointerAtPrompt).toBeDefined();
+		expect(JSON.parse(pointerAtPrompt ?? "{}").manualCron).toBe(false);
 	});
 
 	test("a legacy mixed cron/manual pointer after slot retention keeps the scheduled wait bound", async () => {

@@ -1196,12 +1196,16 @@ export class MonitorPropagator {
 	#savedBatch(row: MonitorEventDbRow, skip: ReadonlySet<string>): string[] | undefined {
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 		const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
+		const monitor = this.#registry.get(row.monitor_id);
+		const isScheduledMember = (member: MonitorEventDbRow): boolean =>
+			this.#database.monitors.isScheduledSlot(member) ||
+			(monitor !== undefined && monitor.trigger.kind === "cron" && isCronSlotTimestamp(monitor, member.fired_at));
 		let rows: MonitorEventDbRow[];
-		if (raw === undefined && row.stage === "batched" && row.batch_id && this.#database.monitors.isScheduledSlot(row)) {
+		if (raw === undefined && row.stage === "batched" && row.batch_id && isScheduledMember(row)) {
 			// Legacy batches could also contain manual submissions. Recover those separately.
 			rows = this.#database.monitors
 				.eventsByBatch(row.batch_id)
-				.filter((member) => member.stage === "batched" && this.#database.monitors.isScheduledSlot(member));
+				.filter((member) => member.stage === "batched" && isScheduledMember(member));
 			if (rows.length < 2 || !rows.some((member) => member.event_id === row.event_id)) return undefined;
 			// Per-event leases can expire between sweeps. Defer instead of falling
 			// back to a singleton that its still-leased sibling could supersede.
@@ -1514,6 +1518,32 @@ export class MonitorPropagator {
 					readinessFailure = undefined;
 				};
 				try {
+					// Recover legacy scheduled provenance from the durable slot or the
+					// event's exact cron timestamp when the slot row and pointer were both
+					// lost to base retention. Explicit manual turns stay manual.
+					const isScheduled = (row: MonitorEventDbRow): boolean => {
+						if (this.#database.monitors.isScheduledSlot(row)) return true;
+						if (monitor.trigger.kind !== "cron") return false;
+						if (resumeTurn?.manualCron === true) return false;
+						const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+						if (raw !== undefined) {
+							const saved = parseAuthoringTurnPointer(raw);
+							if (!saved || saved.manualCron === true) return false;
+						}
+						return isCronSlotTimestamp(monitor, row.fired_at);
+					};
+					const newerScheduledSuccessor = (row: MonitorEventDbRow): string | undefined => {
+						for (const candidate of this.#database.monitors.newerOpenEvents(
+							row.monitor_id,
+							row.event_type,
+							row.fired_at,
+							batchId,
+						)) {
+							if (this.#database.core.metaGet(authoringTurnKey(candidate.event_id)) !== undefined) continue;
+							if (isScheduled(candidate)) return candidate.event_id;
+						}
+						return undefined;
+					};
 					// Recheck after waiting for the origin, not just at admission. Only
 					// the durable turn pointer proves possible submission: reconcile
 					// increments dispatch_attempts even before the first prompt.
@@ -1524,7 +1554,7 @@ export class MonitorPropagator {
 						monitor.overlap === "queue"
 					) {
 						for (const row of [...claimed]) {
-							if (!this.#database.monitors.isScheduledSlot(row)) continue;
+							if (!isScheduled(row)) continue;
 							const rowPeriod = cronPeriodMs(monitor, row.fired_at);
 							if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
 							// A saved pointer may come from a pre-send attach timeout. Resolve
@@ -1537,14 +1567,21 @@ export class MonitorPropagator {
 								if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
 									// Without exact no-send proof the saved operation stays authoritative;
 									// do not let this obsolete slot overwrite or resend it behind a successor.
-									if (this.#database.monitors.scheduledSlotHasNewerSuccessor(row.event_id, batchId))
-										throw new AuthoringResultUnavailableError("output_pending");
+									if (newerScheduledSuccessor(row)) throw new AuthoringResultUnavailableError("output_pending");
 									continue;
 								}
 								this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw));
 							}
+							const successorEventId = newerScheduledSuccessor(row);
 							const successor = this.#database.transaction((tx) =>
-								this.#database.monitors.eventSkipForNewerSlot(tx, row.event_id, leaseId, batchId, now()),
+								this.#database.monitors.eventSkipForNewerSlot(
+									tx,
+									row.event_id,
+									leaseId,
+									batchId,
+									now(),
+									successorEventId,
+								),
 							);
 							if (!successor) continue;
 							claimed.splice(claimed.indexOf(row), 1);
@@ -1552,27 +1589,6 @@ export class MonitorPropagator {
 						}
 						if (!claimed.length) return;
 					}
-					// Legacy coalescing could mix scheduled slots and manual submissions in
-					// one markerless pointer, and base retention could delete the slot row
-					// while its event and pointer remained. Recover scheduled provenance per
-					// event from the durable slot or the event's exact cron timestamp.
-					const legacyScheduledProvenance = (() => {
-						if (monitor.trigger.kind !== "cron") return false;
-						if (resumeTurn) return resumeTurn.manualCron === undefined;
-						let sawPointer = false;
-						for (const row of claimed) {
-							const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
-							if (raw === undefined) continue;
-							const saved = parseAuthoringTurnPointer(raw);
-							if (!saved) continue;
-							sawPointer = true;
-							if (saved.manualCron !== undefined) return false;
-						}
-						return sawPointer;
-					})();
-					const isScheduled = (row: MonitorEventDbRow): boolean =>
-						this.#database.monitors.isScheduledSlot(row) ||
-						(legacyScheduledProvenance && isCronSlotTimestamp(monitor, row.fired_at));
 					// A catch-up batch covers the window through its newest scheduled member.
 					// A saved mixed turn is indivisible; its scheduled members still bound the wait.
 					const scheduled = monitor.trigger.kind === "cron" ? claimed.filter(isScheduled) : [];

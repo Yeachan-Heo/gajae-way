@@ -83,11 +83,13 @@ test("hourly slots queued behind a stalled turn produce one newest-window report
 });
 
 test.each([
-	["skips a never-prompted stale slot for a newer queued slot", false, false, false],
-	["recovers both never-prompted slots from one catch-up batch", true, false, false],
-	["waits for the last catch-up lease before recovering the batch", true, true, false],
-	["keeps catch-up siblings together when a fence fails mid-claim", true, false, true],
-] as const)("restart %s", async (_, sameBatch, staggered, loseFence) => {
+	["skips a never-prompted stale slot for a newer queued slot", false, false, false, false],
+	["skips a base-pruned pointerless stale slot for a newer queued slot", false, false, false, true],
+	["recovers both never-prompted slots from one catch-up batch", true, false, false, false],
+	["recovers both base-pruned pointerless slots from one catch-up batch", true, false, false, true],
+	["waits for the last catch-up lease before recovering the batch", true, true, false, false],
+	["keeps catch-up siblings together when a fence fails mid-claim", true, false, true, false],
+] as const)("restart %s", async (_, sameBatch, staggered, loseFence, pruneSlots) => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
 	const databasePath = join(directory, "gateway.db");
 	let database: Store | undefined;
@@ -137,13 +139,15 @@ test.each([
 		database.close();
 		database = undefined;
 		database = await Store.open(databasePath);
-		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "batched", dispatch_attempts: 0 });
-		expect(database.monitors.eventLiveLeaseOwner(stale, now)).toBeUndefined();
-		expect(database.core.metaGet(`monitor_authoring_turn:${stale}`)).toBeUndefined();
-		expect(database.monitors.eventGet(newest)).toMatchObject({
+		const reopened = database;
+		expect(reopened.monitors.eventGet(stale)).toMatchObject({ stage: "batched", dispatch_attempts: 0 });
+		expect(reopened.monitors.eventLiveLeaseOwner(stale, now)).toBeUndefined();
+		expect(reopened.core.metaGet(`monitor_authoring_turn:${stale}`)).toBeUndefined();
+		expect(reopened.monitors.eventGet(newest)).toMatchObject({
 			stage: sameBatch ? "batched" : "admitted",
 			dispatch_attempts: 0,
 		});
+		if (pruneSlots) reopened.transaction((tx) => reopened.monitors.slotsDelete(tx, monitor.monitorId));
 		const submitted: string[][] = [];
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "event-session" }),
@@ -153,11 +157,10 @@ test.each([
 				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" })));
 			},
 		});
-		const reopened = database;
 		let claims = 0;
 		pipeline = new MonitorPropagator({
-			database,
-			registry: new MonitorRegistry(database),
+			database: reopened,
+			registry: new MonitorRegistry(reopened),
 			fencedUpdate: (tx, id, lease, batch, at) =>
 				!(loseFence && ++claims === 2) && reopened.monitors.eventFencedUpdate(tx, id, lease, "batched", batch, at),
 			sessionPort,
@@ -253,8 +256,9 @@ test("initial catch-up fences publish together and legacy mixed batches recover 
 				slotAt: new Date(now + 60000).toISOString(),
 				overlap: "queue",
 			});
-			database.monitors.eventCreate(tx, { ...event, eventId: manual, firedAt: new Date(now + 120000).toISOString() });
+			database.monitors.eventCreate(tx, { ...event, eventId: manual, firedAt: new Date(now + 120001).toISOString() });
 			for (const id of [manual, scheduled]) database.monitors.eventUpdate(tx, id, "batched", "legacy");
+			database.monitors.slotsDelete(tx, monitor.monitorId);
 		});
 		await pipeline.reconcile();
 		expect(calls.slice(1)).toContainEqual({ ids: [scheduled], budget: 120000 });
