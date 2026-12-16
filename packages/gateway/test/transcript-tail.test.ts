@@ -113,16 +113,18 @@ test("a tool call without a saved result and nothing newer is in flight; a super
 	]);
 });
 
-test("a partial last line (a row still being written) is ignored, not parsed or counted", async () => {
+test("a partial last line is tracked as skipped newer evidence and leaves the call unknown", async () => {
 	const complete = lines([header(), user(0, "go"), assistant(1000, call("c1", "bash", "Long job"))]);
 	const partial = JSON.stringify(result(2000, "c1")).slice(0, 40);
 	await writeFile(path, complete + partial);
 	const tail = await readTranscriptTail(path, { limit: 5, redact: noRedact });
-	expect(tail.toolInFlight?.intent).toBe("Long job");
-	expect(tail.skippedRows).toBe(0);
+	expect(tail.skippedRows).toBe(1);
+	expect(tail.toolInFlight).toBeNull();
+	expect(tail.toolCalls[0]).toMatchObject({ intent: "Long job", status: "unknown" });
 	// Once the row is finished, the same call reads as settled.
 	await writeFile(path, complete + lines([result(2000, "c1")]));
 	const settled = await readTranscriptTail(path, { limit: 5, redact: noRedact });
+	expect(settled.skippedRows).toBe(0);
 	expect(settled.toolInFlight).toBeNull();
 	expect(settled.toolCalls[0]?.status).toBe("ok");
 });

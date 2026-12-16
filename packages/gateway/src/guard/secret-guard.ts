@@ -638,7 +638,16 @@ export class SecretGuard {
 				}
 				continue;
 			}
-			for (const form of secretForms(value)) addWindows(windows, form);
+			for (const form of secretForms(value)) {
+				addWindows(windows, form);
+				// A 15-character prefix or suffix of a longer secret is one character
+				// shy of a window and would otherwise survive progress redaction.
+				const chars = Array.from(normalize(form));
+				if (chars.length >= WINDOW - 1) {
+					shortValues.add(chars.slice(0, WINDOW - 1).join(""));
+					shortValues.add(chars.slice(-(WINDOW - 1)).join(""));
+				}
+			}
 		}
 		const changed = values.size !== this.#known;
 		this.#windows = windows;
@@ -676,7 +685,7 @@ function addWindows(windows: Set<string>, form: string): void {
 	for (let i = 0; i + WINDOW <= chars.length; i++) windows.add(chars.slice(i, i + WINDOW).join(""));
 }
 
-/** Exact full-value forms used for secrets below the window size. */
+/** Exact full-value forms for short secrets and boundary fragments for longer secrets. */
 function shortSecretForms(value: string): string[] {
 	const bytes = Buffer.from(value, "utf8");
 	const base64 = bytes.toString("base64");

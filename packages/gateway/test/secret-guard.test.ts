@@ -183,6 +183,15 @@ describe("exact values", () => {
 		expect(JSON.stringify(encodedSplit.fields)).not.toContain("MnA5");
 	});
 
+	test("progress redaction matches long-secret prefixes and suffixes", () => {
+		const secret = "Z9y8X7w6V5u4T3s2";
+		const g = guard({ env: { PARTIAL_TOKEN: secret } });
+		const prefix = secret.slice(0, 15);
+		const suffix = secret.slice(1);
+		expect(g.redactProgress(`prefix ${prefix} done`).text).toBe("prefix [REDACTED:known_secret] done");
+		expect(g.redactProgress(`suffix ${suffix} done`).text).toBe("suffix [REDACTED:known_secret] done");
+	});
+
 	test("cross-field redaction handles fragments emitted out of order", () => {
 		const secret = "Zq9vW3xY7tP2mK5nR8sL";
 		const g = guard({ env: { DEPLOY_TOKEN: secret } });

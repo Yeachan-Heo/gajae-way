@@ -230,8 +230,10 @@ async function scanBackward(
 		let index = end === 0 ? -1 : chunk.lastIndexOf(0x0a, end - 1);
 		while (index !== -1) {
 			const piece = chunk.subarray(index + 1, end);
-			if (tail) tail = false;
-			else if (oversized) skip();
+			if (tail) {
+				tail = false;
+				if (piece.length > 0) skip();
+			} else if (oversized) skip();
 			else {
 				const row = pending.length === 0 ? piece : Buffer.concat([piece, ...pending]);
 				if (row.length > maxRowBytes) skip();
@@ -251,6 +253,7 @@ async function scanBackward(
 			} else pending.unshift(chunk.subarray(0, end));
 		}
 	}
+	if (tail && pendingBytes > 0) skip();
 	// Only a window that reaches offset 0 holds the first row whole.
 	if (floor === 0 && !tail) {
 		if (oversized) skip();

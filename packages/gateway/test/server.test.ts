@@ -5567,9 +5567,14 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	// The same outbound guard chat uses; a known env value stands in for a host credential.
 	const hostSecret = "Hq4Lm8Np2Rs6Tv0Wx3Yz";
 	const shortSecret = "s7K2p9";
+	const partialSecret = "Z9y8X7w6V5u4T3s2";
 	const f = await workSocketFixture({
 		secretGuard: new SecretGuard(
-			{ files: [], envNames: [], env: { DEPLOY_TOKEN: hostSecret, SHORT_TOKEN: shortSecret } },
+			{
+				files: [],
+				envNames: [],
+				env: { DEPLOY_TOKEN: hostSecret, SHORT_TOKEN: shortSecret, PARTIAL_TOKEN: partialSecret },
+			},
 			{ log: () => {} },
 		),
 	});
@@ -5756,6 +5761,24 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	expect(splitJson).not.toContain(splitKey);
 	for (const part of parts) expect(splitJson).not.toContain(part);
 	expect(splitJson).toContain("REDACTED");
+
+	const partialPrefix = partialSecret.slice(0, 15);
+	await appendFile(
+		transcript,
+		`${row(11_500, "assistant", {
+			content: [
+				{ type: "text", text: `assistant leaked ${partialPrefix} here` },
+				{ type: "toolCall", id: "partial-secret", name: "bash", arguments: { _i: `intent leaked ${partialPrefix} here` } },
+			],
+		})}\n`,
+	);
+	const partialProgress = await progress("partial-secret-progress", { name: "a", limit: 10 });
+	expect(partialProgress.frame.type).toBe("response");
+	const partialJson = JSON.stringify(partialProgress.frame);
+	expect(partialJson).not.toContain(partialPrefix);
+	expect(partialJson).toContain("REDACTED");
+	expect(partialProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
+	expect(partialProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
 
 	for (const [errorId, params] of [
 		["bad-limit", { name: "a", limit: 21 }],
