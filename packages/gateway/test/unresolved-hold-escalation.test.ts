@@ -2396,8 +2396,17 @@ test("a lost ACK escalated in flight still requires exit after restart and aging
 		await restarted.recover();
 		await clock.advance(121 * MINUTE);
 		await expect(restarted.drainForRestart("lost-ack", 35)).resolves.toBe("timed_out");
+		await expect(restarted.cancelRestartDrain("lost-ack")).resolves.toBe(true);
 		f.port.setHostExited(f.binding.sessionId, true);
-		await expect(restarted.drainForRestart("lost-ack", 35)).resolves.toBe("drained");
+		// The persisted active fence survives host exit until a matching terminal report.
+		await expect(restarted.drainForRestart("lost-ack-hot-exit", 35)).resolves.toBe("timed_out");
+		await expect(restarted.cancelRestartDrain("lost-ack-hot-exit")).resolves.toBe(true);
+		f.port.status = async () => ({
+			operationRef: opRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		await expect(restarted.drainForRestart("lost-ack-terminal", 35)).resolves.toBe("drained");
 	} finally {
 		await restarted.stop();
 	}
@@ -2598,8 +2607,16 @@ for (const active of ["accepted", "in_flight"] as const) {
 			await sweepMinutes(clock, f.manager, f.originKey, 121);
 			await expect(f.manager.drainForRestart("declined-hold", 35)).resolves.toBe("timed_out");
 			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			await expect(f.manager.cancelRestartDrain("declined-hold")).resolves.toBe(true);
 			f.port.setHostExited(f.binding.sessionId, true);
-			await expect(f.manager.drainForRestart("declined-hold", 35)).resolves.toBe("drained");
+			await expect(f.manager.drainForRestart("declined-hold-exit", 35)).resolves.toBe("timed_out");
+			await expect(f.manager.cancelRestartDrain("declined-hold-exit")).resolves.toBe(true);
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "terminal_ok" },
+				summaryCompleted: false,
+			});
+			await expect(f.manager.drainForRestart("declined-hold-terminal", 35)).resolves.toBe("drained");
 		} finally {
 			await f.manager.stop();
 		}
@@ -2859,7 +2876,9 @@ for (const observed of ["accepted", "in_flight", "terminal_ok"] as const) {
 			// operation's evidence and declines to rotate. That evidence must persist.
 			await f.manager.recover();
 			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeUndefined();
-			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("1");
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe(
+				observed === "terminal_ok" ? "terminal" : "active",
+			);
 			f.port.status = async () => ({
 				operationRef: f.heldOpRef,
 				status: { status: "unknown" },
@@ -2872,9 +2891,80 @@ for (const observed of ["accepted", "in_flight", "terminal_ok"] as const) {
 			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
 			await expect(f.manager.cancelRestartDrain("fresh-probe")).resolves.toBe(true);
 			f.port.setHostExited(f.binding.sessionId, true);
-			await expect(f.manager.drainForRestart("fresh-probe-exit", 35)).resolves.toBe("drained");
+			if (observed === "terminal_ok") {
+				await expect(f.manager.drainForRestart("fresh-probe-exit", 35)).resolves.toBe("drained");
+			} else {
+				await expect(f.manager.drainForRestart("fresh-probe-active-fence", 35)).resolves.toBe("timed_out");
+				expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+				await expect(f.manager.cancelRestartDrain("fresh-probe-active-fence")).resolves.toBe(true);
+				f.port.status = async () => ({
+					operationRef: f.heldOpRef,
+					status: { status: "terminal_ok" },
+					summaryCompleted: false,
+				});
+				await expect(f.manager.drainForRestart("fresh-probe-terminal", 35)).resolves.toBe("drained");
+				expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+			}
 		} finally {
 			await f.manager.stop();
 		}
 	});
 }
+
+test("recovered hold restores the durable active fence until matching terminal evidence (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("recovered-active-fence", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "in_flight" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("persist-active", 35)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("persist-active")).resolves.toBe(true);
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		await f.manager.stop();
+		const restarted = f.startManager();
+		try {
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "unknown" },
+				summaryCompleted: false,
+			});
+			await restarted.recover();
+			await clock.advance(121 * MINUTE);
+			f.port.setHostExited(f.binding.sessionId, true);
+			await expect(restarted.drainForRestart("recovered-active-unknown", 35)).resolves.toBe("timed_out");
+			expect(restarted.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			await expect(restarted.cancelRestartDrain("recovered-active-unknown")).resolves.toBe(true);
+			f.port.status = async () => ({
+				operationRef: "another-op",
+				status: { status: "terminal_ok" },
+				summaryCompleted: false,
+			});
+			await expect(restarted.drainForRestart("recovered-active-mismatch", 35)).resolves.toBe("timed_out");
+			await expect(restarted.cancelRestartDrain("recovered-active-mismatch")).resolves.toBe(true);
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "terminal_ok" },
+				summaryCompleted: false,
+			});
+			await expect(restarted.drainForRestart("recovered-active-terminal", 35)).resolves.toBe("drained");
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+		} finally {
+			await restarted.stop();
+		}
+	} finally {
+		await f.manager.stop();
+	}
+});

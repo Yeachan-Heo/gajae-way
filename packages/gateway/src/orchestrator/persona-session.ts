@@ -2355,16 +2355,17 @@ class OriginActor {
 
 	/**
 	 * Neither losing the endpoint nor restarting turns positive evidence into
-	 * a never-confirmed send. Persist it for every matching active or terminal
-	 * observation, including legacy holds and unadopted recovery probes (#860).
+	 * a never-confirmed send. Persist the matching producer state for legacy
+	 * holds and unadopted recovery probes: `active` keeps blocking until a
+	 * matching terminal report, which records `terminal` (#860).
 	 */
 	#recordProducerEvidence(opRef: string, report: StatusReport): void {
 		if (report.operationRef !== opRef) return;
 		const status = report.status.status;
-		if (status !== "accepted" && status !== "in_flight" && !isTerminalStatus(status)) return;
 		const core = this.#manager.database.core;
 		const key = holdRequiresExitKey(opRef);
-		if (core.metaGet(key) === undefined) core.metaSet(key, "1");
+		if (status === "accepted" || status === "in_flight") core.metaSet(key, "active");
+		else if (isTerminalStatus(status)) core.metaSet(key, "terminal");
 	}
 
 	/** Age and inconclusive reads cannot erase evidence of a running producer. */
@@ -2395,7 +2396,9 @@ class OriginActor {
 			if (this.#stopped || this.#manager.stopped) return true;
 			const port = this.#manager.port;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
-			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal) return true;
+			const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(bound.turn.opRef));
+			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal === true || persistedFence === "active")
+				return true;
 			if (report.status.status === "accepted" || report.status.status === "in_flight") return true;
 			if (!port.hostExited) return true;
 			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) !== true;
@@ -2914,7 +2917,8 @@ class OriginActor {
 			database.core.metaSet(escalatedHoldKey(turn.opRef), "1");
 			// A lost ACK can leave a confirmed producer bound. Persist its evidence
 			// before adoption: the endpoint may never answer another probe.
-			if (bound?.activeUntilTerminal !== undefined) database.core.metaSet(holdRequiresExitKey(turn.opRef), "1");
+			if (bound?.activeUntilTerminal === true) database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
+			else if (bound?.activeUntilTerminal === false) database.core.metaSet(holdRequiresExitKey(turn.opRef), "terminal");
 			database.core.metaSet(retiredHoldFirstSeenKey(turn.opRef), String(this.#manager.now()));
 			database.core.metaSet(escalationNoticeKey(this.originKey, turn.opRef), "1");
 			const claimed = database.inbox.sentContextIds(turn.opRef);
@@ -3321,6 +3325,11 @@ class OriginActor {
 			providerRetryAttempt,
 			...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
 		};
+		// Restore the durable producer fence before any recovery drain can consume
+		// the hold; unknown or mismatched status cannot clear an active fence.
+		const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(turn.opRef));
+		if (persistedFence === "active") bound.activeUntilTerminal = true;
+		else if (persistedFence === "terminal") bound.activeUntilTerminal = false;
 		// Both ordinary active recovery and detached adoption can restore legacy holds.
 		if (bound.answerWanted) {
 			const key = retiredHoldFirstSeenKey(turn.opRef);
