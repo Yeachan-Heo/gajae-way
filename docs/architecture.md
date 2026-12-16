@@ -72,7 +72,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 46, fencing binaries without monitor coverage accounting. Context row IDs survive VACUUM, the broker operation journal admits the idle-fenced `session.close_if_idle` kind, and the schema still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 47, fencing binaries without monitor coverage accounting. Context row IDs survive VACUUM, the broker operation journal admits the idle-fenced `session.close_if_idle` kind, and the schema still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
 
 ### Transaction boundary
 
