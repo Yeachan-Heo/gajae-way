@@ -5768,7 +5768,12 @@ test("work.progress answers from the transcript tail without reaching the lane (
 		`${row(11_500, "assistant", {
 			content: [
 				{ type: "text", text: `assistant leaked ${partialPrefix} here` },
-				{ type: "toolCall", id: "partial-secret", name: "bash", arguments: { _i: `intent leaked ${partialPrefix} here` } },
+				{
+					type: "toolCall",
+					id: "partial-secret",
+					name: "bash",
+					arguments: { _i: `intent leaked ${partialPrefix} here` },
+				},
 			],
 		})}\n`,
 	);
