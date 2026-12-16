@@ -384,22 +384,101 @@ export class SecretGuard {
 		return spans;
 	}
 
+	#normalizedFieldChars(fields: readonly string[]): Array<string[] | undefined> {
+		return fields.map((field) => {
+			const normalized = normalize(stripRedactionMarkers(field ?? ""));
+			return normalized ? Array.from(normalized) : undefined;
+		});
+	}
+
+	#characterCounts(fieldChars: readonly (readonly string[] | undefined)[]): Map<string, number> {
+		const counts = new Map<string, number>();
+		for (const chars of fieldChars) if (chars) for (const char of chars) counts.set(char, (counts.get(char) ?? 0) + 1);
+		return counts;
+	}
+
+	/**
+	 * Finds a path across fields in any order. Field-order reconstruction is a fast
+	 * path, but a transcript can split a secret with the fragments returned in a
+	 * different order; a registered secret must never be reconstructable from the
+	 * returned fragments regardless of their order. When the search budget is
+	 * exhausted, fails closed on every candidate field.
+	 */
+	#unorderedFieldPath(
+		fieldChars: readonly (readonly string[] | undefined)[],
+		available: ReadonlyMap<string, number>,
+		target: string,
+	): number[] | undefined {
+		const targetChars = Array.from(target);
+		if (targetChars.length === 0) return undefined;
+		const needed = new Map<string, number>();
+		for (const char of targetChars) needed.set(char, (needed.get(char) ?? 0) + 1);
+		for (const [char, count] of needed) if ((available.get(char) ?? 0) < count) return undefined;
+		const targetSet = new Set(targetChars);
+		const candidates: number[] = [];
+		for (let index = 0; index < fieldChars.length; index++) {
+			const chars = fieldChars[index];
+			if (chars?.some((char) => targetSet.has(char))) candidates.push(index);
+		}
+		if (candidates.length === 0) return undefined;
+		let budget = 50_000;
+		const failed = new Set<string>();
+		const used = new Set<number>();
+		const search = (position: number, path: number[]): number[] | undefined => {
+			if (position === targetChars.length) return [...path];
+			if (budget-- <= 0) return undefined;
+			const key = `${position}|${[...used].sort((a, b) => a - b).join(",")}`;
+			if (failed.has(key)) return undefined;
+			for (const index of candidates) {
+				if (used.has(index)) continue;
+				const chars = fieldChars[index]!;
+				let longest = 0;
+				for (let start = 0; start < chars.length; start++) {
+					if (chars[start] !== targetChars[position]) continue;
+					let length = 0;
+					while (
+						start + length < chars.length &&
+						position + length < targetChars.length &&
+						chars[start + length] === targetChars[position + length]
+					)
+						length++;
+					if (length > longest) longest = length;
+				}
+				if (longest === 0) continue;
+				used.add(index);
+				path.push(index);
+				for (let length = longest; length >= 1; length--) {
+					const found = search(position + length, path);
+					if (found) return found;
+				}
+				path.pop();
+				used.delete(index);
+			}
+			failed.add(key);
+			return undefined;
+		};
+		const found = search(0, []);
+		if (found) return found;
+		return budget <= 0 ? candidates : undefined;
+	}
+
 	#reconstructingShortFields(fields: readonly string[]): number[] | undefined {
+		const fieldChars = this.#normalizedFieldChars(fields);
+		const available = this.#characterCounts(fieldChars);
 		for (const needle of this.#shortValues) {
 			if (!needle) continue;
 			const chars = Array.from(needle);
 			let states = new Map<number, number[]>();
 			states.set(0, []);
-			for (let index = 0; index < fields.length; index++) {
-				const normalized = normalize(stripRedactionMarkers(fields[index] ?? ""));
-				if (!normalized) continue;
-				const fieldChars = Array.from(normalized);
+			for (let index = 0; index < fieldChars.length; index++) {
+				const charsInField = fieldChars[index];
+				if (!charsInField) continue;
 				const next = new Map(states);
 				for (const [matched, path] of states) {
-					for (let start = 0; start < fieldChars.length; start++) {
+					for (let start = 0; start < charsInField.length; start++) {
 						let chunk = "";
-						for (let end = start; end < fieldChars.length && end - start < chars.length; end++) {
-							chunk += fieldChars[end];
+						for (let end = start; end < charsInField.length && end - start < chars.length; end++) {
+							chunk += charsInField[end];
 							if (!needle.startsWith(chunk, matched)) break;
 							const nextMatched = matched + chunk.length;
 							if (nextMatched === chars.length) return [...path, index];
@@ -409,6 +488,8 @@ export class SecretGuard {
 				}
 				states = next;
 			}
+			const unordered = this.#unorderedFieldPath(fieldChars, available, needle);
+			if (unordered) return unordered;
 		}
 		return undefined;
 	}
@@ -456,12 +537,12 @@ export class SecretGuard {
 
 	#reconstructingFields(fields: readonly string[]): number[] | undefined {
 		const nodes = this.#ensureWindowTrie();
+		const fieldChars = this.#normalizedFieldChars(fields);
 		let states = new Map<number, number[]>();
 		states.set(0, []);
-		for (let index = 0; index < fields.length; index++) {
-			const normalized = normalize(stripRedactionMarkers(fields[index] ?? ""));
-			if (!normalized) continue;
-			const chars = Array.from(normalized);
+		for (let index = 0; index < fieldChars.length; index++) {
+			const chars = fieldChars[index];
+			if (!chars) continue;
 			const substrings = new Set<string>();
 			for (let start = 0; start < chars.length; start++) {
 				let value = "";
@@ -485,6 +566,11 @@ export class SecretGuard {
 				}
 			}
 			states = next;
+		}
+		const available = this.#characterCounts(fieldChars);
+		for (const window of this.#windows) {
+			const unordered = this.#unorderedFieldPath(fieldChars, available, window);
+			if (unordered) return unordered;
 		}
 		return undefined;
 	}

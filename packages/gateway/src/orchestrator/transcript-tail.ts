@@ -268,7 +268,7 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 		const stat = await handle.stat();
 		if (!stat.isFile()) throw new Error("transcript is not a regular file");
 		const results = new Map<string, boolean>();
-		const texts: Array<{ at: string | null; text: string; truncated: boolean }> = [];
+		const texts: Array<{ at: string | null; text: string }> = [];
 		const tools: MutableToolCall[] = [];
 		const fields: RedactField[] = [];
 		let toolInFlight: MutableToolCall | null = null;
@@ -316,11 +316,11 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 									? "error"
 									: "ok";
 						const intent = record(block.arguments)?._i;
+						// Keep complete redacted fields until cross-field detection has run; clipping here
+						// would drop a secret fragment before the matcher could see it.
 						const call: MutableToolCall = {
-							name: bounded(block.name, TOOL_NAME_MAX_CHARS, redact).text,
-							...(typeof intent === "string" && intent.trim()
-								? { intent: bounded(intent.trim(), WORK_PROGRESS_INTENT_MAX_CHARS, redact).text }
-								: {}),
+							name: redact(block.name),
+							...(typeof intent === "string" && intent.trim() ? { intent: redact(intent.trim()) } : {}),
 							at,
 							status,
 						};
@@ -334,7 +334,7 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 						}
 					} else if (block?.type === "text" && typeof block.text === "string" && block.text.trim()) {
 						if (texts.length < limit) {
-							const item = { at, ...bounded(block.text.trim(), WORK_PROGRESS_TEXT_MAX_CHARS, redact) };
+							const item = { at, text: redact(block.text.trim()) };
 							texts.push(item);
 							fields.push({ get: () => item.text, set: (value) => (item.text = value) });
 						}
@@ -363,7 +363,6 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 			if (inflight.intent !== undefined)
 				fields.push({ get: () => inflight.intent ?? "", set: (value) => (inflight.intent = value) });
 		}
-		redactAcrossFields(fields, redact);
 		if (options.redactFields && fields.length > 1) {
 			const cross = options.redactFields(fields.map((field) => field.get()));
 			if (cross.fields.length === fields.length)
@@ -372,12 +371,13 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 					if (value !== fields[index]!.get()) fields[index]!.set(value);
 				}
 		}
+		redactAcrossFields(fields, redact);
 		const assistantTexts: WorkProgressText[] = texts.reverse().flatMap((item) => {
 			if (!item.text) return [];
 			const clipped = bounded(item.text, WORK_PROGRESS_TEXT_MAX_CHARS, redact);
-			return [{ at: item.at, text: clipped.text, truncated: item.truncated || clipped.truncated }];
+			return [{ at: item.at, text: clipped.text, truncated: clipped.truncated }];
 		});
-		const toolCalls: WorkProgressToolCall[] = tools.reverse().map((call) => {
+		const boundedTool = (call: MutableToolCall): WorkProgressToolCall => {
 			const intent = call.intent ? bounded(call.intent, WORK_PROGRESS_INTENT_MAX_CHARS, redact).text : undefined;
 			return {
 				name: bounded(call.name, TOOL_NAME_MAX_CHARS, redact).text,
@@ -385,14 +385,16 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 				at: call.at,
 				status: call.status,
 			};
-		});
+		};
+		const toolCalls: WorkProgressToolCall[] = tools.reverse().map(boundedTool);
+		const toolInFlightResult = toolInFlight ? boundedTool(toolInFlight) : null;
 		return {
 			bytes: stat.size,
 			scannedBytes: scan.scannedBytes,
 			complete: scan.stopped || scan.scannedBytes === stat.size,
 			skippedRows,
 			turnStartedAt,
-			toolInFlight,
+			toolInFlight: toolInFlightResult,
 			assistantTexts,
 			toolCalls,
 		};

@@ -1698,7 +1698,8 @@ export class WorkLaneManager {
 	): Promise<WorkProgressResult> {
 		const { name, limit } = parseProgressParams(params);
 		const empty = { turnStartedAt: null, toolInFlight: null, assistantTexts: [], toolCalls: [] } as const;
-		const admission = this.#job(name) ? undefined : this.#admissions.get(name);
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
 		if (admission)
 			return {
 				name,
@@ -1710,7 +1711,7 @@ export class WorkLaneManager {
 				transcript: { status: "unavailable", reason: "no_session" },
 				...empty,
 			};
-		const job = this.#job(name, true)!;
+		const job = existing ?? this.#job(name, true)!;
 		const key = workSessionKey(name);
 		const attempt = job.attempts.at(-1);
 		// A retired lane has no binding, but its last attempt's transcript still tells how it went.

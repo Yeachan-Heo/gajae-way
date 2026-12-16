@@ -9637,3 +9637,29 @@ test("work.progress keeps an unconfirmed ended attempt's pending tool call unkno
 	expect(result.toolInFlight).toMatchObject({ name: "bash", status: "unknown" });
 	expect(result.toolCalls.map((call) => call.status)).toEqual(["unknown"]);
 });
+
+test("work.progress reports admitting during a repo lane bind before an attempt exists", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("progress-admission");
+	const operatorToken = "ef".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		const f = await fixture();
+		const gate = gateBind(f);
+		const start = f.manager.start({ name: "repo-slow", text: "work", repo: bareRepo });
+		await pollUntil(f, gate.entered);
+		const progress = await f.manager.progress({ name: "repo-slow", limit: 5, operatorToken }, (text) => text);
+		expect(progress).toMatchObject({
+			state: "admitting",
+			sessionId: "",
+			attempt: null,
+			transcript: { status: "unavailable", reason: "no_session" },
+		});
+		gate.release();
+		expect((await start).started).toBe(true);
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+		await cleanup();
+	}
+});

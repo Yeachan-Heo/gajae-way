@@ -183,6 +183,27 @@ describe("exact values", () => {
 		expect(JSON.stringify(encodedSplit.fields)).not.toContain("MnA5");
 	});
 
+	test("cross-field redaction handles fragments emitted out of order", () => {
+		const secret = "Zq9vW3xY7tP2mK5nR8sL";
+		const g = guard({ env: { DEPLOY_TOKEN: secret } });
+		const outOfOrder = g.redactFields([
+			`suffix ${secret.slice(10)}`,
+			"ordinary filler",
+			`prefix ${secret.slice(0, 10)}`,
+		]);
+		const joined = JSON.stringify(outOfOrder.fields);
+		expect(joined).not.toContain(secret);
+		expect(joined).not.toContain(secret.slice(0, 10));
+		expect(joined).not.toContain(secret.slice(10));
+		expect(joined).toContain("REDACTED");
+		const shortSecret = "s7K2p9";
+		const short = guard({ env: { SHORT_TOKEN: shortSecret } });
+		const shortOrder = short.redactFields(["start K7s", "ordinary filler", "9p2 end"]);
+		const shortJoined = JSON.stringify(shortOrder.fields);
+		expect(shortJoined).not.toContain("K7s");
+		expect(shortJoined).not.toContain("9p2");
+	});
+
 	test("env names: secret-named values and explicit names count, pointer names do not", () => {
 		const g = guard({
 			env: {

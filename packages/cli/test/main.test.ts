@@ -2075,8 +2075,25 @@ describe("work operator commands", () => {
 		expect(output.lines.slice(1)).toEqual([
 			"transcript: unavailable (not_found)",
 			"turn started: -",
-			"now running: no tool call",
+			"now running: unknown (transcript unavailable)",
 		]);
+	});
+
+	test("human progress reports unknown when transcript evidence is incomplete or skipped", async () => {
+		const incomplete = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: false, skippedRows: 0 },
+			toolInFlight: null,
+			toolCalls: [],
+		});
+		expect(incomplete.lines.at(-1)).toBe("now running: unknown (transcript scan incomplete)");
+		const skipped = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: true, skippedRows: 2 },
+			toolInFlight: null,
+			toolCalls: [],
+		});
+		expect(skipped.lines.at(-1)).toBe("now running: unknown (skipped transcript rows)");
 	});
 
 	for (const args of [

@@ -737,9 +737,13 @@ export function renderWorkProgress(result: WorkProgressResult): string[] {
 			? result.toolInFlight.status === "unknown"
 				? `now running: unknown (unproven) ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
 				: `now running: ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
-			: result.toolCalls.some((tool) => tool.status === "unknown")
-				? "now running: unknown (skipped transcript rows)"
-				: "now running: no tool call",
+			: transcript.status !== "ok"
+				? "now running: unknown (transcript unavailable)"
+				: !transcript.complete
+					? "now running: unknown (transcript scan incomplete)"
+					: transcript.skippedRows > 0 || result.toolCalls.some((tool) => tool.status === "unknown")
+						? "now running: unknown (skipped transcript rows)"
+						: "now running: no tool call",
 	);
 	return lines;
 }

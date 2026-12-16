@@ -388,6 +388,29 @@ test("a registered secret split 5/5/6 across interleaved text fields cannot be r
 	expect(tail.assistantTexts.map((item) => item.text).join("")).toContain("REDACTED");
 });
 
+test("clipping transcript fields does not hide a registered secret split across the cutoff", async () => {
+	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "go"),
+			assistant(1000, text(`${"x".repeat(595)}${envSecret.slice(0, 10)}`), text(envSecret.slice(10))),
+		]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: { DEPLOY_TOKEN: envSecret } }, { log: () => {} });
+	const tail = await readTranscriptTail(path, {
+		limit: 5,
+		redact: (value) => guard.redactProgress(value).text,
+		redactFields: (fields) => guard.redactFields(fields),
+	});
+	const all = JSON.stringify(tail);
+	expect(all).not.toContain(envSecret);
+	expect(all).not.toContain(envSecret.slice(0, 10));
+	expect(all).not.toContain(envSecret.slice(10));
+	expect(all).toContain("REDACTED");
+});
+
 test("the generic interleaved fallback also redacts a 5/5/6 split across short fields", async () => {
 	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
 	await writeFile(
