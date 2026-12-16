@@ -1042,3 +1042,70 @@ test("a row claimed with persisted output recovers without a fresh authoring tur
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("a throwing claim-time recovery callback releases every batch lease and preserves committed output", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-claim-recovery-throw-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let pipeline: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "claim-recovery-throw-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.changed"],
+			burstPolicy: "coalesce",
+			channelTarget: { origin: target },
+			reportTo: target,
+		});
+		const answer = "Rollback finished: replica restored from snapshot 7.";
+		const prompts: string[][] = [];
+		let deliveries = 0;
+		pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "monitor-session" }),
+				respond: async (_sessionId, text) => {
+					prompts.push(eventsFromPrompt(text).map(({ eventId }) => eventId));
+					return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "[SILENT]" })));
+				},
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: () => {
+				deliveries++;
+				if (deliveries === 1) throw new Error("adapter unavailable after admission");
+			},
+		});
+		const recoveredId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 1 });
+		const freshId = pipeline.submit(monitor.monitorId, "rollback.changed", { run: 2 });
+		database.transaction((tx) => {
+			database.monitors.authoredOutputCreate(tx, recoveredId, answer);
+			database.monitors.eventUpdate(tx, recoveredId, "failed");
+		});
+		for (let attempt = 0; attempt < 400; attempt++) {
+			if (
+				database.monitors.eventLiveLeaseOwner(recoveredId) === undefined &&
+				database.monitors.eventLiveLeaseOwner(freshId) === undefined &&
+				database.monitors.eventGet(recoveredId)?.stage === "authored"
+			)
+				break;
+			await Bun.sleep(5);
+		}
+		expect(deliveries).toBe(1);
+		expect(database.monitors.eventGet(recoveredId)?.stage).toBe("authored");
+		expect(database.monitors.authoredOutput(recoveredId)).toBe(answer);
+		expect(database.outbox.rows()).toHaveLength(1);
+		expect(database.monitors.eventLiveLeaseOwner(recoveredId)).toBeUndefined();
+		expect(database.monitors.eventLiveLeaseOwner(freshId)).toBeUndefined();
+		await pipeline.reconcile();
+		await pipeline.reconcile();
+		expect(prompts).toEqual([[freshId]]);
+	} finally {
+		pipeline?.dispose();
+		await pipeline?.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
