@@ -285,6 +285,82 @@ describe("runUpdate", () => {
 		}
 	});
 
+	test("reclaims stale update staging directories left by interrupted updates", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		const legacy = await mkdtemp(join(dir, ".update-"));
+		await writeFile(join(legacy, "gajaeway"), "partial");
+		const legacyEmpty = await mkdtemp(join(dir, ".update-"));
+		const staleMarked = await mkdtemp(join(dir, ".update-swap-"));
+		await writeFile(
+			join(staleMarked, ".gajaeway-update-staging"),
+			JSON.stringify({ home: await realpath(home), token: "previous-update-token" }),
+		);
+		await writeFile(join(staleMarked, "gajaeway"), "partial");
+		const unrelated = join(dir, ".update-notes");
+		await mkdir(unrelated);
+		await writeFile(join(unrelated, "keep.txt"), "operator notes");
+		try {
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: true, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+					downloadAsset: noBytes,
+					extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` }))),
+					gjcInstallRunner,
+					serviceOptions: serviceOptions(home),
+					platform: "darwin",
+					arch: "arm64",
+				},
+			});
+			expect(result.restartSkipped).toBe(true);
+			for (const removed of [legacy, legacyEmpty, staleMarked])
+				await expect(stat(removed)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(join(unrelated, "keep.txt"), "utf8")).toBe("operator notes");
+			expect((await readdir(dir)).filter((name) => name.startsWith(".update-swap-"))).toEqual([]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("preserves an active update staging directory owned by another home's held lease", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		const otherHome = await homeWithConfig();
+		const holder = await acquireLease(otherHome, "update");
+		let released = false;
+		const active = await mkdtemp(join(dir, ".update-swap-"));
+		await writeFile(
+			join(active, ".gajaeway-update-staging"),
+			JSON.stringify({ home: await realpath(otherHome), token: holder.token }),
+		);
+		await writeFile(join(active, "gajaeway"), "in-flight");
+		const deps: UpdateDeps = {
+			fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+			downloadAsset: noBytes,
+			extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` }))),
+			gjcInstallRunner,
+			serviceOptions: serviceOptions(home),
+			platform: "darwin",
+			arch: "arm64",
+		};
+		try {
+			await runUpdate({ args: { check: false, force: false, noRestart: true, binDir: dir }, home, deps });
+			expect(await readFile(join(active, "gajaeway"), "utf8")).toBe("in-flight");
+			await holder.release();
+			released = true;
+			await runUpdate({ args: { check: false, force: true, noRestart: true, binDir: dir }, home, deps });
+			await expect(stat(active)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			if (!released) await holder.release();
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+			await rm(otherHome, { recursive: true, force: true });
+		}
+	});
+
 	test("an install replaces installed binaries, backs them up, marks the release, and queues the restart", async () => {
 		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway", "gajaeway-slack"]);
 		const previousManifest = JSON.stringify({ gjc: { version: "0.18.8" } });
@@ -729,6 +805,11 @@ describe("runUpdate", () => {
 		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-update-held-"));
 		const holder = await acquireLease(home, "update");
+		const active = await mkdtemp(join(dir, ".update-swap-"));
+		await writeFile(
+			join(active, ".gajaeway-update-staging"),
+			JSON.stringify({ home: await realpath(home), token: holder.token }),
+		);
 		try {
 			await expect(
 				runUpdate({
@@ -745,6 +826,7 @@ describe("runUpdate", () => {
 				}),
 			).rejects.toThrow("another gajaeway update is running (lease_held name=update");
 			expect((await readFile(join(dir, "gajaeway"), "utf8")).startsWith("old-")).toBe(true);
+			expect((await stat(active)).isDirectory()).toBe(true);
 		} finally {
 			await holder.release();
 			await rm(dir, { recursive: true, force: true });
