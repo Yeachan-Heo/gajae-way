@@ -931,6 +931,7 @@ test("retrying a pre-upgrade repo lane canonicalizes its persisted symlink-spell
 			detail: { reasonCode: "bind_failed", cause: "broker_unavailable" },
 		});
 		expect(f.job(name).lane.worktreePath).toBe(canonicalWorktreePath);
+		expect(f.job(name)).toMatchObject({ state: "awaiting_operator", attempts: [] });
 		const persisted = f.job(name);
 		const legacy = parseLaneJobRecord(
 			JSON.stringify({ ...persisted, lane: { ...persisted.lane, worktreePath: legacyWorktreePath } }),
@@ -948,7 +949,7 @@ test("retrying a pre-upgrade repo lane canonicalizes its persisted symlink-spell
 		);
 		expect(f.job(name).lane.worktreePath).toBe(legacyWorktreePath);
 
-		const retried = await f.manager.start({ name, text: "work", repo: bareRepo });
+		const retried = await f.manager.start({ name, text: "work", repo: bareRepo, resume: true });
 		expect(retried.started).toBe(true);
 		expect(f.port.binds[0]?.repo).toBe(canonicalWorktreePath);
 		expect(f.job(name).lane.worktreePath).toBe(canonicalWorktreePath);
