@@ -1424,7 +1424,13 @@ export class MonitorPropagator {
 						const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 						const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
 						if (prior) {
-							if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) continue;
+							if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
+								// Without exact no-send proof the saved operation stays authoritative;
+								// do not let this obsolete slot overwrite or resend it behind a successor.
+								if (this.#database.monitors.scheduledSlotHasNewerSuccessor(row.event_id, batchId))
+									throw new AuthoringResultUnavailableError("output_pending");
+								continue;
+							}
 							this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw));
 						}
 						const successor = this.#database.transaction((tx) =>

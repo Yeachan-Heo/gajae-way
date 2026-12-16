@@ -703,6 +703,22 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.get(row.monitor_id, row.fired_at, row.event_id);
 	}
 
+	/** Whether an admitted or batched newer scheduled slot would supersede this row. */
+	scheduledSlotHasNewerSuccessor(eventId: string, batchId: string): boolean {
+		return !!this.#db
+			.prepare(
+				`SELECT 1 FROM monitor_events current
+				JOIN monitor_slots current_slot ON current_slot.event_id = current.event_id AND current_slot.monitor_id = current.monitor_id AND current_slot.slot_at = current.fired_at
+				JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
+				JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
+				WHERE current.event_id = ? AND newer_slot.slot_at > current_slot.slot_at
+				AND newer.stage IN ('admitted','batched')
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
+				AND newer.batch_id IS NOT ? LIMIT 1`,
+			)
+			.get(eventId, batchId);
+	}
+
 	/** Supersede an unattempted scheduled slot only while its exact batch lease is live. */
 	eventSkipForNewerSlot(
 		tx: WriteTx,
