@@ -4292,7 +4292,7 @@ class OriginActor {
 		for (const held of this.#manager.database.inbox.steersHeld(current.turn.opRef))
 			if (!(await this.#steerRow(current, held))) return;
 		for (;;) {
-			const row = this.#manager.database.inbox.pendingOldest(this.originKey);
+			const row = this.#manager.database.inbox.pendingOldestSteerable(this.originKey);
 			if (!row) return;
 			if (!(await this.#steerRow(current, row))) return;
 		}
