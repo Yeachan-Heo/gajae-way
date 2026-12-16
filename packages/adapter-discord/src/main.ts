@@ -2546,18 +2546,32 @@ export class ReconnectingGateway {
 				console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored: no fetch available`);
 				return;
 			}
-			try {
-				reactor = await reactor.fetch();
-			} catch (error) {
-				console.error(
-					`Discord reaction from partial user ${reactor.id} ignored: user fetch failed: ${error instanceof Error ? error.message : String(error)}`,
-				);
-				return;
+			let hydrated: DiscordReactingUser | undefined;
+			for (let attempt = 0; attempt < 5; attempt++) {
+				try {
+					hydrated = await reactor.fetch();
+				} catch (error) {
+					const detail = error instanceof Error ? error.message : String(error);
+					if (attempt === 4) {
+						console.error(`Discord reaction from partial user ${reactor.id} ignored: user fetch failed: ${detail}`);
+						return;
+					}
+					console.error(`Discord reaction from partial user ${reactor.id} deferred: user fetch failed: ${detail}`);
+					await this.sleep(100 * 2 ** attempt);
+					continue;
+				}
+				if (hydrated.partial === true || typeof hydrated.bot !== "boolean") {
+					if (attempt === 4) {
+						console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored`);
+						return;
+					}
+					await this.sleep(100 * 2 ** attempt);
+					continue;
+				}
+				break;
 			}
-			if (reactor.partial === true || typeof reactor.bot !== "boolean") {
-				console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored`);
-				return;
-			}
+			if (!hydrated || hydrated.partial === true || typeof hydrated.bot !== "boolean") return;
+			reactor = hydrated;
 		}
 		const described = describeInboundReaction(reaction, reactor, botUser, action);
 		if (!described) return;

@@ -1439,7 +1439,7 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 					targetMessageId: "C1:1.000",
 					emoji: "👍",
 					action,
-					engagement,
+					engagement: { ...engagement, authorIsBot: false, authorName: "Alice" },
 				},
 			})),
 		);
@@ -1448,7 +1448,7 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 	}
 });
 
-test("Slack cold-cache reactions forward unflagged without a users.info lookup", async () => {
+test("Slack cold-cache bot reactions resolve classification before forwarding", async () => {
 	const f = await fixture(undefined, { autoRecover: false });
 	const calls: string[] = [];
 	f.api.usersInfo = async (id) => {
@@ -1463,20 +1463,51 @@ test("Slack cold-cache reactions forward unflagged without a users.info lookup",
 			item: { type: "message", channel: "C1", ts: "1.000" },
 			event_ts: "2.000",
 		});
-		expect(calls).toEqual([]);
+		expect(calls).toEqual(["UOTHER"]);
 		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
 		expect(reactions).toHaveLength(1);
 		expect(reactions[0]?.params).toMatchObject({
 			action: "remove",
-			engagement: { authorId: "UOTHER" },
+			engagement: { authorId: "UOTHER", authorIsBot: true },
 		});
-		expect((reactions[0]?.params as { engagement: Record<string, unknown> }).engagement.authorIsBot).toBeUndefined();
 	} finally {
 		f.socket.stop();
 	}
 });
 
-test("Slack uncached human reactions are not dropped when users.info would fail", async () => {
+test("Slack uncached human reactions are retained and retried after transient users.info failure", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	let calls = 0;
+	f.api.usersInfo = async (id) => {
+		calls++;
+		if (calls === 1) throw new Error("Slack unavailable");
+		return { id, name: "human", profile: { display_name: "Human" } };
+	};
+	try {
+		await f.event({
+			type: "reaction_added",
+			user: "UFAIL",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: "1.000" },
+			event_ts: "2.000",
+		});
+		let reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		for (let attempt = 0; attempt < 100 && reactions.length === 0; attempt++) {
+			await Bun.sleep(10);
+			reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		}
+		expect(calls).toBe(2);
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			action: "add",
+			engagement: { authorId: "UFAIL", authorIsBot: false },
+		});
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack permanently unclassified reactor is logged and not forwarded as human", async () => {
 	const f = await fixture(undefined, { autoRecover: false });
 	f.api.usersInfo = async () => {
 		throw new Error("Slack unavailable");
@@ -1489,10 +1520,12 @@ test("Slack uncached human reactions are not dropped when users.info would fail"
 			item: { type: "message", channel: "C1", ts: "1.000" },
 			event_ts: "2.000",
 		});
-		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
-		expect(reactions).toHaveLength(1);
-		expect(reactions[0]?.params).toMatchObject({ action: "add", engagement: { authorId: "UFAIL" } });
-		expect(f.logs.some((line) => line.includes("reactor identity lookup failed"))).toBe(false);
+		for (let attempt = 0; attempt < 100; attempt++) {
+			if (f.logs.some((line) => line.includes("reactor identity lookup failed"))) break;
+			await Bun.sleep(10);
+		}
+		expect(f.client.requests.filter((request) => request.verb === "engagement.reaction")).toHaveLength(0);
+		expect(f.logs.some((line) => line.includes("reactor identity lookup failed"))).toBe(true);
 	} finally {
 		f.socket.stop();
 	}

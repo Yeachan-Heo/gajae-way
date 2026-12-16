@@ -104,7 +104,7 @@ export function describeSlackReaction(
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: event.user,
-			...(authorIsBot ? { authorIsBot: true } : {}),
+			authorIsBot,
 			...(authorName ? { authorName } : {}),
 			...(channelLabel ? { channelLabel } : {}),
 		},

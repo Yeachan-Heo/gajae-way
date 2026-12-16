@@ -2585,7 +2585,7 @@ async function handleRequest(
 						targetMessageId?: unknown;
 						emoji?: unknown;
 						action?: unknown;
-						engagement?: { authorId?: unknown; authorName?: unknown };
+						engagement?: { authorId?: unknown; authorName?: unknown; authorIsBot?: unknown };
 				  }
 				| undefined;
 			let origin: ReturnType<typeof validateOriginRef>;
@@ -2616,12 +2616,15 @@ async function handleRequest(
 			const targetMessageId = params.targetMessageId.trim();
 			const authorId = params.engagement.authorId;
 			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			// Adapters must state whether the reactor is a bot. A legacy adapter that
+			// omits classification is rejected rather than treating an unclassified bot
+			// as a person after the schema migration has already run.
+			if (typeof params.engagement?.authorIsBot !== "boolean")
+				throw new ProtocolError("invalid_params", "engagement.reaction requires engagement.authorIsBot classification");
 			// Bot reactions (our own progress markers and other bots' automation) are not
 			// conversation input: recording them buries human messages under reaction
-			// add/remove noise in the next turn's unread block. The adapter marks a reactor
-			// as a bot in engagement.authorIsBot when the platform tells it; people's
-			// reactions keep their full add/remove history.
-			const reactorIsBot = (params.engagement as { authorIsBot?: unknown }).authorIsBot === true;
+			// add/remove noise in the next turn's unread block.
+			const reactorIsBot = params.engagement.authorIsBot;
 			if (reactorIsBot) {
 				connection.write({
 					v: PROFILE_VERSION,

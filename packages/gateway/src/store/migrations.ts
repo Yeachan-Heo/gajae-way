@@ -1044,10 +1044,12 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Pre-fix reaction rows persisted only author id/name, never whether the reactor
 		// was a bot. They are unclassifiable, so retire pending legacy reaction rows
 		// before unread selection; only post-migration human reactions enter context.
+		// The base reaction producer used the synthetic `reaction/...` message-id
+		// namespace; never match ordinary message text that merely starts `[reaction]`.
 		host.withTransaction(() => {
 			host.database
 				.statement(
-					"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND (message_id LIKE 'reaction/%' OR body LIKE '[reaction]%')",
+					"UPDATE conversation_context SET consumed_at = ? WHERE consumed_at IS NULL AND message_id LIKE 'reaction/%'",
 				)
 				.run(new Date().toISOString());
 			host.database

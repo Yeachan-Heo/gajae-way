@@ -1235,6 +1235,32 @@ export async function startSlackAdapter(
 				.map((id) => directory.user(id)),
 		]);
 	};
+	const deliverSlackReaction = (reaction: SlackReactionEvent, attempt = 0): void => {
+		if (directory.isBot(reaction.user) !== undefined) {
+			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
+				messageOrigins.get(id),
+			);
+			if (description) gateway.sendReaction(description);
+			return;
+		}
+		if (attempt >= 4) {
+			log.error(`Slack reaction from ${reaction.user} ignored: reactor identity lookup failed`);
+			return;
+		}
+		void directory.user(reaction.user).then(async () => {
+			if (directory.isBot(reaction.user) === undefined) {
+				directory.forgetUser(reaction.user);
+				if (attempt >= 4) {
+					log.error(`Slack reaction from ${reaction.user} ignored: reactor identity lookup failed`);
+					return;
+				}
+				await new Promise((resolve) => setTimeout(resolve, 50 * (attempt + 1)));
+				deliverSlackReaction(reaction, attempt + 1);
+				return;
+			}
+			deliverSlackReaction(reaction, attempt);
+		});
+	};
 	const handleEvent = async (event: Record<string, unknown>): Promise<void> => {
 		// A mention in a channel the bot has not joined yet arrives ONLY as app_mention
 		// (Slack sends no message.channels event for it, even after the user accepts the
@@ -1330,15 +1356,12 @@ export async function startSlackAdapter(
 			});
 		} else if (event.type === "reaction_added" || event.type === "reaction_removed") {
 			const reaction = event as unknown as SlackReactionEvent;
-			// Our own reactions are never conversation input. Classification uses the
-			// existing bounded SlackDirectory cache without spending a users.info call:
-			// cached bots stay marked, while unanswered cache misses forward unflagged
-			// so a transient lookup failure cannot lose a human reaction.
+			// Our own reactions are never conversation input. Cached reactors are
+			// classified immediately; an unclassified cache miss is withheld and
+			// retried through the bounded directory cache rather than forwarded as a
+			// confirmed human or dropped on the first transient users.info failure.
 			if (reaction.user === identity.botUserId) return;
-			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
-				messageOrigins.get(id),
-			);
-			if (description) gateway.sendReaction(description);
+			deliverSlackReaction(reaction);
 		} else if (event.type === "block_actions") {
 			const blockAction = event as unknown as SlackBlockAction;
 			const response = describePanelResponse(blockAction);

@@ -1592,6 +1592,52 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 	}
 });
 
+test("partial reactor hydration retries transient failures and dispatches once", async () => {
+	const requests: Array<{ verb: string; params: unknown }> = [];
+	const gateway = wiredGateway(
+		fakeChannel([]),
+		{
+			request: async (verb: string, params?: unknown) => {
+				requests.push({ verb, params });
+				return {};
+			},
+		},
+		join(home, "reaction-retry", "recovery-cursor.json"),
+	);
+	const original = console.error;
+	console.error = () => {};
+	try {
+		let fetched = 0;
+		await gateway.sendReaction(
+			{
+				emoji: { name: "👍" },
+				message: { id: "target-2", channel: { id: "channel-1", name: "general" } },
+			},
+			{
+				id: "transient-user",
+				bot: null,
+				partial: true,
+				fetch: async () => {
+					fetched++;
+					if (fetched === 1) throw new Error("Discord 500");
+					return { id: "transient-user", username: "human", bot: false };
+				},
+			},
+			"add",
+			bot,
+		);
+		expect(fetched).toBe(2);
+		const reactions = requests.filter((entry) => entry.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			action: "add",
+			engagement: { authorId: "transient-user", authorIsBot: false },
+		});
+	} finally {
+		console.error = original;
+	}
+});
+
 test("partial reaction removers are hydrated before bot classification and unresolved identities are dropped", async () => {
 	const cursorPath = join(home, "reaction-partial", "recovery-cursor.json");
 	const cursorStatePath = cursorPath;

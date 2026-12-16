@@ -361,7 +361,7 @@ export function describeInboundReaction(
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: user.id,
-			...(user.bot === true ? { authorIsBot: true } : {}),
+			authorIsBot: user.bot === true,
 			...(displayName ? { authorName: displayName } : {}),
 			...(user.username ? { authorHandle: user.username } : {}),
 			...(serverTag ? { authorServerTag: serverTag } : {}),

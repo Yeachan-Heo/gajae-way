@@ -402,7 +402,14 @@ test("describes an added reaction, a removed reaction, and ignores our own bot",
 		targetMessageId: "-100123:77",
 		emoji: "👍",
 		action: "add",
-		engagement: { mentioned: false, group: true, authorId: "42", authorName: "reader", channelLabel: "war room" },
+		engagement: {
+			mentioned: false,
+			group: true,
+			authorId: "42",
+			authorIsBot: false,
+			authorName: "reader",
+			channelLabel: "war room",
+		},
 	});
 	const before = [
 		{ type: "emoji", emoji: "👍" },
@@ -440,7 +447,14 @@ test("handleUpdate reports an inbound reaction as engagement and never as a turn
 			targetMessageId: "-100123:77",
 			emoji: "🫡",
 			action: "add",
-			engagement: { mentioned: false, group: true, authorId: "42", authorName: "reader", channelLabel: "war room" },
+			engagement: {
+				mentioned: false,
+				group: true,
+				authorId: "42",
+				authorIsBot: false,
+				authorName: "reader",
+				channelLabel: "war room",
+			},
 		});
 	} finally {
 		await rm(home, { recursive: true, force: true });
