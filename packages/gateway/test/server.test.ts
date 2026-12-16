@@ -5629,3 +5629,63 @@ test("routine retention sweep result is logged at info level, not error", async 
 		database.close();
 	}
 });
+
+test("a silent Discord terminal delivers held native MEDIA once without the SILENT marker", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-held-media-discord-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	await mkdir(join(directory, "workspace"), { recursive: true });
+	const attachment = join(directory, "workspace", "discord-report.txt");
+	await writeFile(attachment, "discord report contents");
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const origin = { platform: "discord", kind: "dm", conversationId: "held-media-discord", peerId: "p1" } as const;
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "discord-media-start",
+			verb: "chat.send",
+			params: {
+				origin,
+				text: "Prepare a report",
+				messageId: "discord-media-start",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await waitFrame(client.frames, "discord-media-start");
+		for (let attempt = 0; attempt < 200 && sessionPort.sends.length === 0; attempt++) await Bun.sleep(5);
+		expect(sessionPort.sends).toHaveLength(1);
+		const send = sessionPort.sends[0]!;
+		const messages = () =>
+			client.frames.filter(
+				(frame) => frame.event === "chat.message" && frame.payload.origin.conversationId === origin.conversationId,
+			);
+		sessionPort.emitAssistant(send.sessionId, `MEDIA:${attachment}`, "discord-media-intermediate", send.opRef);
+		await Bun.sleep(100);
+		expect(messages()).toEqual([]);
+		expect(JSON.parse(database.core.metaGet(`held-media:${send.opRef}`) ?? "[]")).toEqual([attachment]);
+		sessionPort.complete(send.opRef, "[SILENT]");
+		await waitForCompletedSend(database, sessionPort, 0);
+		for (let attempt = 0; attempt < 200 && messages().length === 0; attempt++) await Bun.sleep(5);
+		expect(messages()).toHaveLength(1);
+		expect(messages()[0]!.payload.text).toBe(`MEDIA:${attachment}`);
+		expect(messages()[0]!.payload.text).not.toContain("[SILENT]");
+		expect(database.core.metaGet(`held-media:${send.opRef}`)).toBeUndefined();
+	} finally {
+		client.close();
+	}
+});

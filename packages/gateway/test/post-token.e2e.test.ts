@@ -391,3 +391,43 @@ test("the post survives a gateway restart exactly once: held before the crash, p
 	// The recovered final answer delivers the previously suppressed local part.
 	expect(rows(HERE)).toHaveLength(1);
 }, 20_000);
+
+test("a refused mid-work POST body is delivered at the terminal", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "r1");
+	port.emitAssistant(send.sessionId, "[POST:discord/channel/unlisted] 거부된 중간 보고", "refused-mid", send.opRef);
+	await Bun.sleep(100);
+	expect(messages(client)).toHaveLength(0);
+	expect(rows(HERE)).toHaveLength(0);
+	port.complete(send.opRef, "A different terminal answer.");
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "turn never settled");
+	const localTexts = messages(client)
+		.filter((frame) => frame.payload.origin.conversationId === "chan-1" && !frame.payload.reaction)
+		.map((frame) => frame.payload.text);
+	expect(localTexts).toEqual(["A different terminal answer.", "거부된 중간 보고"]);
+	expect(rows(HERE).some((row) => JSON.parse(row.payload_json).text === "거부된 중간 보고")).toBe(true);
+});
+
+test("a unique held mid-work POST omitted by the recovered terminal is posted once after restart", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const bind = port.bind.bind(port);
+	const resume = port.resume.bind(port);
+	const client = await startGateway(port);
+	const send = await startTurn(port, client, "s3");
+	port.emitTool(send.sessionId);
+	port.emitAssistant(send.sessionId, `[POST:${REPORT}] 고유 재시작 보고`, "evt-held-s3", send.opRef);
+	await Bun.sleep(100);
+	expect(rows(REPORT)).toHaveLength(0);
+	expect(JSON.parse(database!.core.metaGet(`held-posts:${send.opRef}`) ?? "[]")).toHaveLength(1);
+	await server!.stop();
+	server = undefined;
+	port.seedOperation(send.opRef, send.sessionId, "terminal_ok", "최종 답만");
+	port.bind = bind;
+	port.resume = resume;
+	await startGateway(port);
+	await eventually(() => database!.inbox.nonterminalTurns(HERE).length === 0, "recovered turn never completed", 2_000);
+	expect(rows(REPORT).map((row) => JSON.parse(row.payload_json).text)).toEqual(["고유 재시작 보고"]);
+	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toContain("최종 답만");
+	expect(database!.core.metaGet(`held-posts:${send.opRef}`)).toBeUndefined();
+}, 20_000);

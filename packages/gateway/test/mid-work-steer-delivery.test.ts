@@ -20,7 +20,7 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
 type WireFrame = {
 	type: string;
 	event?: string;
-	payload?: { text?: string; final?: boolean; reaction?: unknown };
+	payload?: { text?: string; final?: boolean; reaction?: unknown; origin?: { conversationId?: string } };
 };
 
 async function withRunningTurn(
@@ -31,7 +31,7 @@ async function withRunningTurn(
 		/** The host's user-row echo of the steer exactly as the gateway injected it. */
 		echoSteer(id?: string, index?: number): Promise<TailFrame>;
 		finish(text: string): Promise<void>;
-		messages(): string[];
+		messages(conversationId?: string): string[];
 		notifications(): number;
 		decisions(): unknown[];
 	}) => Promise<void>,
@@ -46,7 +46,7 @@ async function withRunningTurn(
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
 		dmPolicy: "open",
-		channels: { "mid-work": { engagement: "open" } },
+		channels: { "mid-work": { engagement: "open" }, "report-room": { engagement: "open" } },
 	};
 	const database = await Store.open(config.dbPath);
 	const relay = scriptedRelay(async () => ({ ok: true, result: {} }));
@@ -113,9 +113,14 @@ async function withRunningTurn(
 			await eventually(() => processed.length > count, `tail did not process ${kind}`);
 			return processed[count]!;
 		};
-		const messages = () =>
+		const messages = (conversationId = "mid-work") =>
 			received
-				.filter((frame) => frame.event === "chat.message" && !frame.payload?.reaction)
+				.filter(
+					(frame) =>
+						frame.event === "chat.message" &&
+						!frame.payload?.reaction &&
+						frame.payload?.origin?.conversationId === conversationId,
+				)
 				.map((frame) => frame.payload?.text ?? "");
 		await run({
 			message: (role, id, text) => emit("message_end", { message: { role, id, content: [{ type: "text", text }] } }),
@@ -264,7 +269,7 @@ test("real tail: multiple steers retain replies across directive-only and reacti
 		await h.message("assistant", "second-answer", "The second fix preserves retries.");
 		await h.message("assistant", "narration", "Now edit write.ts.");
 		expect(h.decisions()).toEqual([
-			{ deliver: true },
+			{ deliver: false, reason: "empty" },
 			{ deliver: true },
 			{ deliver: true },
 			{ deliver: true },
@@ -346,5 +351,27 @@ test("real tail: final answer is unconditional even when no steer unlocked inter
 		expect(h.decisions()).toEqual([{ deliver: false, reason: "narration" }]);
 		await h.finish("Final answer without a steer.");
 		expect(h.messages()).toEqual(["Final answer without a steer."]);
+	});
+});
+
+test("real tail: work narration with a POST does not consume the pending steer reply", async () => {
+	await withRunningTurn(async (h) => {
+		await h.steer();
+		await h.echoSteer();
+		await h.message("assistant", "mixed-post", "Now edit write.ts. [POST:report-room] Status update.");
+		expect(h.messages("mid-work")).toEqual([]);
+		expect(h.messages("report-room")).toEqual([]);
+		await h.message("assistant", "steer-reply", "The fix preserves ordering.");
+		await eventually(
+			() => h.messages("mid-work").includes("The fix preserves ordering."),
+			"steer reply was consumed by work narration with a POST",
+		);
+		await h.finish("Finished.");
+		expect(h.messages("mid-work")).toEqual(["The fix preserves ordering.", "Finished."]);
+		await eventually(
+			() => h.messages("report-room").includes("Status update."),
+			"held POST was not delivered at turn end",
+		);
+		expect(h.messages("report-room")).toEqual(["Status update."]);
 	});
 });

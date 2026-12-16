@@ -122,6 +122,7 @@ import {
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
 import {
+	deterministicHeldLocalDeliveryId,
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
@@ -3869,8 +3870,6 @@ async function createInboundTurnLifecycle(
 			deliveredParts.length,
 		);
 	};
-	/** [POST:] parts seen in mid-work speech, keyed `<target key>\n<body>`, posted at the turn's end. */
-	const heldPosts = new Map<string, { body: string; post: NonNullable<PlannedPart["post"]> }>();
 	/** [POST:] parts the final answer itself carried; a held copy of one is not posted twice. */
 	const terminalPosts = new Set<string>();
 	/** A refused [POST:] part is logged once, not on every pass over the same text. */
@@ -3880,6 +3879,8 @@ async function createInboundTurnLifecycle(
 	/** Held attachment requests are validated and delivered through the normal terminal file path. */
 	const heldFilesMetaKey = `held-files:${input.turn.opRef}`;
 	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
+	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
+	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
 	const readMetaList = (metaKey: string): string[] => {
 		const raw = options.database.core.metaGet(metaKey);
 		if (!raw) return [];
@@ -3897,6 +3898,61 @@ async function createInboundTurnLifecycle(
 	};
 	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
 	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+	const readHeldPosts = (): Map<string, HeldPostRecord> => {
+		const records = new Map<string, HeldPostRecord>();
+		const raw = options.database.core.metaGet(heldPostsMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, post } = entry as { body?: unknown; post?: unknown };
+				if (typeof body !== "string" || !body || !post || typeof post !== "object") continue;
+				const { origin, key: targetKey } = post as { origin?: unknown; key?: unknown };
+				if (!origin || typeof origin !== "object" || typeof targetKey !== "string" || !targetKey) continue;
+				records.set(`${targetKey}\n${body}`, {
+					body,
+					post: { origin: origin as NonNullable<PlannedPart["post"]>["origin"], key: targetKey },
+				});
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldPosts = readHeldPosts();
+	const writeHeldPosts = () => {
+		if (heldPosts.size === 0) options.database.core.metaDelete(heldPostsMetaKey);
+		else options.database.core.metaSet(heldPostsMetaKey, JSON.stringify([...heldPosts.values()]));
+	};
+	const readHeldLocal = (): Map<string, HeldLocalRecord> => {
+		const records = new Map<string, HeldLocalRecord>();
+		const raw = options.database.core.metaGet(heldLocalMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, replyTo } = entry as { body?: unknown; replyTo?: unknown };
+				if (typeof body !== "string" || !body) continue;
+				const record: HeldLocalRecord = {
+					body,
+					...(typeof replyTo === "string" && replyTo ? { replyTo } : {}),
+				};
+				records.set(`${record.replyTo ?? ""}\n${body}`, record);
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldLocal = readHeldLocal();
+	const writeHeldLocal = () => {
+		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
+		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
+	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -3983,11 +4039,13 @@ async function createInboundTurnLifecycle(
 		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
 		let message = routed.text;
 		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
-			const already = new Set(parseFileReply(message)?.paths ?? []);
+			const parsed = parseFileReply(message);
+			const already = new Set(parsed?.paths ?? []);
 			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
-			if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
-			heldNativeMedia.clear();
-			writeMetaList(heldMediaMetaKey, []);
+			const body = parsed?.body ?? message;
+			const allPaths = [...new Set([...already, ...missing])];
+			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
+			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
 		}
 		if (!message) {
 			await flushHeldFilesAtTurnEnd();
@@ -4122,6 +4180,7 @@ async function createInboundTurnLifecycle(
 			// (token stripped) so its content is never lost.
 			let part = rawPart;
 			let post: PlannedPart["post"];
+			let refusedPost = false;
 			const refused = (target: string, reason: string) => {
 				if (reason === "current_conversation" || postRefusalsLogged.has(rawPart)) return;
 				postRefusalsLogged.add(rawPart);
@@ -4134,7 +4193,10 @@ async function createInboundTurnLifecycle(
 				part = rawPart.slice(postMatch[0].length);
 				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
 				if (resolved.ok) post = { origin: resolved.target, key: resolved.key };
-				else refused(postMatch[1] ?? "", resolved.reason);
+				else {
+					refusedPost = true;
+					refused(postMatch[1] ?? "", resolved.reason);
+				}
 			}
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
@@ -4167,7 +4229,7 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
-			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
+			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
@@ -4186,6 +4248,7 @@ async function createInboundTurnLifecycle(
 				const postKey = `${step.post.key}\n${step.body}`;
 				if (source !== "terminal") {
 					heldPosts.set(postKey, { body: step.body, post: step.post });
+					writeHeldPosts();
 					continue;
 				}
 				terminalPosts.add(postKey);
@@ -4197,7 +4260,17 @@ async function createInboundTurnLifecycle(
 				postElsewhere(step.body, step.post, postId);
 				continue;
 			}
-			if (source === "held") continue;
+			if (source === "held") {
+				if (step.refusedPost) {
+					const localKey = `${step.replyTo ?? ""}\n${step.body}`;
+					heldLocal.set(localKey, {
+						body: step.body,
+						...(step.replyTo ? { replyTo: step.replyTo } : {}),
+					});
+					writeHeldLocal();
+				}
+				continue;
+			}
 			// Interim parts are keyed on (trigger, text, part): distinct findings get
 			// distinct rows, a replayed finding (stream backfill, id-less frame after
 			// restart) collides. The terminal reply owns ONE slot per part keyed on
@@ -4298,6 +4371,34 @@ async function createInboundTurnLifecycle(
 				deterministicHeldPostDeliveryId(key, held.post.key, input.turn.triggerMessageId, held.body),
 			);
 		}
+		if (heldPosts.size > 0) {
+			heldPosts.clear();
+			writeHeldPosts();
+		}
+		for (const held of heldLocal.values()) {
+			if (deliveredParts.includes(held.body)) continue;
+			const payload = runtime.delivery.prepare(
+				turnId,
+				origin,
+				held.body,
+				held.replyTo,
+				deterministicHeldLocalDeliveryId(key, input.turn.triggerMessageId, held.body),
+				false,
+			);
+			if (!payload) continue;
+			deliveredParts.push(held.body);
+			deliveredIds.push(payload.deliveryId as string);
+			assistantDeliveryStarted = true;
+			broadcastDelivery(runtime, payload);
+		}
+		if (heldLocal.size > 0) {
+			heldLocal.clear();
+			writeHeldLocal();
+		}
+		if (!platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			heldNativeMedia.clear();
+			writeMetaList(heldMediaMetaKey, []);
+		}
 	};
 
 	const startedAt = Date.now();
@@ -4364,6 +4465,18 @@ async function createInboundTurnLifecycle(
 		emitProgress(lastKnown, true);
 	};
 
+	// Classify only the local text of a streamed frame: routing blocks ([POST:],
+	// [SEND:], [HANDOFF:], wake/watch directives) are processed separately and
+	// must not turn work narration into a steer reply or consume its credit.
+	const localReplyText = (raw: string): string => {
+		const withoutWake = extractWakeLines(raw).text;
+		const withoutWatch = extractWatchLines(withoutWake).text;
+		return extractRoutingBlocks(withoutWatch)
+			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
+			.join("\n");
+	};
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
@@ -4380,7 +4493,8 @@ async function createInboundTurnLifecycle(
 				outputTokens: lastKnown.outputTokens + Math.ceil(frame.assistantText.length / 4),
 			};
 			try {
-				const decision = interimSpeech.admit(frame.assistantText, frame.payload.content);
+				const localText = localReplyText(frame.assistantText);
+				const decision = interimSpeech.admit(localText, frame.payload.content);
 				if (decision.deliver) {
 					const before = deliveredParts.length;
 					try {
@@ -4388,8 +4502,7 @@ async function createInboundTurnLifecycle(
 					} finally {
 						// Reactions, held posts and duplicate frames aren't replies.
 						// A closing SILENT marker after prose also declines the steer.
-						if (deliveredParts.length === before && !isSilentOutput(frame.assistantText))
-							interimSpeech.restoreAdmission();
+						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
 					}
 				} else {
 					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
@@ -4487,7 +4600,15 @@ async function createInboundTurnLifecycle(
 				);
 			});
 			applyShutup(text);
-			if (deliveredParts.length === 0 && heldPosts.size === 0 && heldFiles.size === 0 && isSilentOutput(text)) return;
+			if (
+				deliveredParts.length === 0 &&
+				heldPosts.size === 0 &&
+				heldFiles.size === 0 &&
+				heldLocal.size === 0 &&
+				heldNativeMedia.size === 0 &&
+				isSilentOutput(text)
+			)
+				return;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) return;
@@ -4994,6 +5115,17 @@ interface PlannedPart {
 	readonly body: string;
 	readonly replyTo?: string;
 	readonly post?: { readonly origin: OriginRef; readonly key: string };
+	readonly refusedPost?: boolean;
+}
+
+interface HeldPostRecord {
+	readonly body: string;
+	readonly post: NonNullable<PlannedPart["post"]>;
+}
+
+interface HeldLocalRecord {
+	readonly body: string;
+	readonly replyTo?: string;
 }
 
 /** A part that opens with `[POST:<origin key>]` is meant for that conversation. */
