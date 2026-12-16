@@ -2412,7 +2412,7 @@ test("a lost ACK escalated in flight still requires exit after restart and aging
 	}
 });
 
-test("legacy accepted hold requires exit proof after readoption and aging", async () => {
+test("legacy accepted hold restores the active fence and requires matching terminal evidence", async () => {
 	const clock = new VirtualClock();
 	const f = await heldOrigin("legacy-accepted", {
 		heldForMs: 11 * MINUTE,
@@ -2421,6 +2421,8 @@ test("legacy accepted hold requires exit proof after readoption and aging", asyn
 		clock,
 		retiredHoldAbandonMs: 120 * MINUTE,
 	});
+	// Legacy recovery persisted accepted after observing a nonterminal producer
+	// status, without recording the newer durable fence metadata.
 	f.db.transaction((tx) => {
 		expect(f.db.inbox.turnAccept(tx, f.heldOpRef)).toBe(true);
 		f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
@@ -2432,10 +2434,24 @@ test("legacy accepted hold requires exit proof after readoption and aging", asyn
 			{ opRef: f.heldOpRef, turnState: "accepted", wouldBlockDrain: true },
 		]);
 		await f.manager.recover();
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
 		await clock.advance(121 * MINUTE);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
 		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("timed_out");
 		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("legacy")).resolves.toBe(true);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
 		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("drained");
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
 	} finally {
 		await f.manager.stop();
 	}

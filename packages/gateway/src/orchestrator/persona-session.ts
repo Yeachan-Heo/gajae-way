@@ -3343,6 +3343,13 @@ class OriginActor {
 		const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(turn.opRef));
 		if (persistedFence === "active") bound.activeUntilTerminal = true;
 		else if (persistedFence === "terminal") bound.activeUntilTerminal = false;
+		else if (trigger.turn_state === "accepted") {
+			// Legacy recovery could persist turn_state=accepted after observing a
+			// nonterminal producer status without recording a fence. Conservatively
+			// restore the active fence; only a matching terminal report clears it.
+			bound.activeUntilTerminal = true;
+			this.#manager.database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
+		}
 		// Both ordinary active recovery and detached adoption can restore legacy holds.
 		if (bound.answerWanted) {
 			const key = retiredHoldFirstSeenKey(turn.opRef);
