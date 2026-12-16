@@ -2396,7 +2396,16 @@ class OriginActor {
 		bound.pendingRestartReads = (bound.pendingRestartReads ?? 0) + 1;
 		try {
 			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
-			if (!observeOnly && !this.#stopped && !this.#manager.stopped) this.#recordActivity(bound, report);
+			if (!this.#stopped && !this.#manager.stopped) {
+				// A diagnostic probe must not discard the only matching active-status
+				// observation: preserve active evidence in the durable fence so a later
+				// unknown status cannot be exempted by host exit alone. Terminal evidence
+				// remains observational and is not persisted by ops.holds.
+				const active =
+					report.operationRef === bound.turn.opRef &&
+					(report.status.status === "accepted" || report.status.status === "in_flight");
+				if (!observeOnly || active) this.#recordActivity(bound, report);
+			}
 			return report;
 		} finally {
 			bound.pendingRestartReads--;
@@ -2410,7 +2419,13 @@ class OriginActor {
 			const port = this.#manager.port;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
 			const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(bound.turn.opRef));
-			if (report.operationRef !== bound.turn.opRef || bound.activeUntilTerminal === true || persistedFence === "active")
+			const matchingTerminal = report.operationRef === bound.turn.opRef && isTerminalStatus(report.status.status);
+			// A matching terminal observation overrides an active fence for this
+			// decision even when ops.holds is observational and does not persist it.
+			if (
+				report.operationRef !== bound.turn.opRef ||
+				((bound.activeUntilTerminal === true || persistedFence === "active") && !matchingTerminal)
+			)
 				return true;
 			if (report.status.status === "accepted" || report.status.status === "in_flight") return true;
 			if (!port.hostExited) return true;
@@ -3343,10 +3358,15 @@ class OriginActor {
 		const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(turn.opRef));
 		if (persistedFence === "active") bound.activeUntilTerminal = true;
 		else if (persistedFence === "terminal") bound.activeUntilTerminal = false;
-		else if (trigger.turn_state === "accepted") {
-			// Legacy recovery could persist turn_state=accepted after observing a
-			// nonterminal producer status without recording a fence. Conservatively
-			// restore the active fence; only a matching terminal report clears it.
+		else if (
+			trigger.turn_state === "accepted" ||
+			(trigger.turn_state === "bound" &&
+				this.#manager.database.core.metaGet(holdActivityProvenanceKey(turn.opRef)) === undefined)
+		) {
+			// Legacy recovery could persist turn_state=bound or accepted after
+			// observing a nonterminal producer status without recording a fence.
+			// Conservatively restore the active fence; only a matching terminal
+			// report clears it.
 			bound.activeUntilTerminal = true;
 			this.#manager.database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
 		}

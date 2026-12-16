@@ -2435,6 +2435,20 @@ test("legacy accepted hold restores the active fence and requires matching termi
 		]);
 		await f.manager.recover();
 		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		// A matching terminal observation plus host-exit proof is reflected in the
+		// diagnostic result without clearing the durable active fence.
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		f.port.setHostExited(f.binding.sessionId, true);
+		expect((await f.manager.listHoldPage(0, 20)).holds[0]).toMatchObject({
+			opRef: f.heldOpRef,
+			wouldBlockDrain: false,
+		});
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		f.port.setHostExited(f.binding.sessionId, false);
 		await clock.advance(121 * MINUTE);
 		f.port.status = async () => ({
 			operationRef: f.heldOpRef,
@@ -2691,7 +2705,18 @@ test("ops.holds diagnostics do not persist producer evidence that later blocks d
 		});
 		const { holds } = await f.manager.listHoldPage(0, 20);
 		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
-		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBeUndefined();
+		// The diagnostic probe must preserve the only matching active observation:
+		// later unknown status plus host exit cannot drain without terminal evidence.
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("observational-held-after-unknown", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("observational-held-after-unknown")).resolves.toBe(true);
 	} finally {
 		await f.manager.stop();
 	}
@@ -2837,7 +2862,7 @@ test("an aged escalated hold whose status is in_flight still blocks the drain (#
 	}
 });
 
-test("legacy bound hold without activity provenance requires host exit after aging (#860)", async () => {
+test("legacy bound hold restores the active fence and requires matching terminal evidence (#860)", async () => {
 	const clock = new VirtualClock();
 	const f = await heldOrigin("legacy-bound-provenance", {
 		heldForMs: 11 * MINUTE,
@@ -2852,14 +2877,28 @@ test("legacy bound hold without activity provenance requires host exit after agi
 		await f.manager.recover();
 		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
 		expect(f.db.core.metaGet(`retired-hold-activity-provenance:${f.heldOpRef}`)).toBeUndefined();
-		await sweepMinutes(clock, f.manager, f.originKey, 121);
-		// A base-version recovery could have observed activity without persisting it;
-		// absence of the head provenance marker must stay fail-closed.
+		// Base drain probes observed accepted/in-flight status without persisting
+		// evidence; a legacy bound trigger must restore the active fence.
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		await clock.advance(121 * MINUTE);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
 		await expect(f.manager.drainForRestart("legacy-bound-aged", 35)).resolves.toBe("timed_out");
 		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
 		await expect(f.manager.cancelRestartDrain("legacy-bound-aged")).resolves.toBe(true);
 		f.port.setHostExited(f.binding.sessionId, true);
-		await expect(f.manager.drainForRestart("legacy-bound-exit", 35)).resolves.toBe("drained");
+		await expect(f.manager.drainForRestart("legacy-bound-exit", 35)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("legacy-bound-exit")).resolves.toBe(true);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("legacy-bound-terminal", 35)).resolves.toBe("drained");
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
 	} finally {
 		await f.manager.stop();
 	}

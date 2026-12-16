@@ -22,7 +22,7 @@ import { MonitorRegistry } from "../src/monitors/registry";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
@@ -5691,4 +5691,21 @@ test("routine retention sweep result is logged at info level, not error", async 
 	} finally {
 		database.close();
 	}
+});
+
+test("restart drain timeout diagnostics bound large blocker lists", () => {
+	const blockers = Array.from({ length: 10_000 }, (_, index) => ({
+		originKey: `loopback/loopback/origin-${index}-${"x".repeat(80)}`,
+		opRef: `op-${index}`,
+		sessionId: index % 2 === 0 ? `session-${index}` : null,
+		escalated: index === 0,
+		heldForMs: index,
+	}));
+	const detail = formatRestartDrainBlockerDetail(blockers);
+	expect(detail.length).toBeLessThan(2_048);
+	expect(detail).toContain("blocking 10000 hold(s)");
+	expect(detail).toContain("+9995 more hold(s)");
+	expect(detail).toContain("gajaeway ops holds for the full list");
+	expect(detail).toContain("origin=loopback/loopback/origin-0-");
+	expect(detail).not.toContain("origin-9999");
 });

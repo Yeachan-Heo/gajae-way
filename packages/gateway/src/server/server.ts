@@ -994,6 +994,29 @@ const idleResetMismatchesLogged = new Set<string>();
  * it ends only the host and preserves the session history. Loopback and monitor
  * origins, active turns, and rows with no bound GJC session are never reset.
  */
+/** Bound restart timeout diagnostics well below the protocol frame limit. */
+export function formatRestartDrainBlockerDetail(
+	blockers: readonly {
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sessionId: string | null;
+		readonly escalated: boolean;
+		readonly heldForMs?: number;
+	}[],
+): string {
+	if (blockers.length === 0) return "persona turn delivery was not confirmed before the restart drain deadline";
+	const samples = blockers
+		.slice(0, 5)
+		.map(
+			(hold) =>
+				`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"}`,
+		);
+	let sample = samples.join("; ");
+	if (sample.length > 1200) sample = `${sample.slice(0, 1200)}...`;
+	const omitted = blockers.length - samples.length;
+	return `persona turn delivery was not confirmed before the restart drain deadline; blocking ${blockers.length} hold(s): ${sample}${omitted > 0 ? `; +${omitted} more hold(s)` : ""}${blockers.some((hold) => hold.escalated) ? " (run: gajaeway ops holds for the full list)" : ""}`;
+}
+
 export async function sweepIdleSessions(
 	runtime: Pick<Runtime, "config" | "personaSessions">,
 	database: Pick<Store, "bindings">,
@@ -1819,16 +1842,7 @@ async function handleRequest(
 					// receipt carries the blocker category; `ops holds` only lists
 					// escalated holds, not ordinary unsettled turns.
 					const blockers = runtime.personaSessions.lastDrainBlockers;
-					const detail =
-						blockers.length > 0
-							? `persona turn delivery was not confirmed before the restart drain deadline; blocking: ${blockers
-									.map(
-										(hold) =>
-											`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"}`,
-									)
-									.join("; ")}${blockers.some((hold) => hold.escalated) ? " (run: gajaeway ops holds)" : ""}`
-							: "persona turn delivery was not confirmed before the restart drain deadline";
-					throw new ProtocolError("verb_failed", detail);
+					throw new ProtocolError("verb_failed", formatRestartDrainBlockerDetail(blockers));
 				}
 				connection.write({
 					v: PROFILE_VERSION,
