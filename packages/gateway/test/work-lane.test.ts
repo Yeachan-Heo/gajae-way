@@ -9638,6 +9638,33 @@ test("work.progress keeps an unconfirmed ended attempt's pending tool call unkno
 	expect(result.toolCalls.map((call) => call.status)).toEqual(["unknown"]);
 });
 
+test("work.progress waits for the lane execution lock used by start transitions", async () => {
+	const f = await fixture();
+	await started(f);
+	const operatorToken = "cd".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		const release = deferred<void>();
+		const held = f.port.runExclusive(workSessionKey("a"), () => release.promise);
+		let settled = false;
+		const progress = f.manager
+			.progress({ name: "a", limit: 5, operatorToken }, (text) => text)
+			.then((result) => {
+				settled = true;
+				return result;
+			});
+		await Bun.sleep(10);
+		expect(settled).toBe(false);
+		release.resolve();
+		await held;
+		expect((await progress).name).toBe("a");
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
+});
+
 test("work.progress reports admitting during a repo lane bind before an attempt exists", async () => {
 	const { bareRepo, cleanup } = await bareRepoFixture("progress-admission");
 	const operatorToken = "ef".repeat(32);

@@ -9,6 +9,7 @@ import {
 	type Frame,
 	type GatewayReadinessResult,
 	MAX_FRAME_BYTES,
+	MAX_REQUEST_ID_BYTES,
 	type MemoryOperationStatusResult,
 	OrderedFrameWriter,
 	originKey,
@@ -5563,6 +5564,41 @@ test("session.list accepts a protocol-valid canonical origin key longer than 512
 	f.client.close();
 });
 
+test("session.list bounds near-limit and overlong request ids to encodable frames", async () => {
+	const f = await workSocketFixture();
+	const accepted = "r".repeat(MAX_REQUEST_ID_BYTES);
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: accepted,
+		verb: "session.list",
+		params: { limit: 1 },
+	});
+	await f.client.waitForFrame(accepted);
+	expect(f.client.frames.find((frame) => frame.id === accepted)?.type).toBe("response");
+
+	const line = JSON.stringify({
+		v: "0.1",
+		type: "request",
+		id: "r".repeat(MAX_FRAME_BYTES - 200),
+		verb: "session.list",
+		params: { limit: 1 },
+	});
+	expect(Buffer.byteLength(line)).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+	const before = f.client.frames.length;
+	f.client.send(JSON.parse(line));
+	await waitFor(f.client.frames, before + 1);
+	const error = f.client.frames.at(-1);
+	expect(error.type).toBe("error");
+	expect(error.error.code).toBe("invalid_params");
+	expect(error.id).toBeUndefined();
+	expect(Buffer.byteLength(f.client.wireLines.at(-1) ?? "")).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+	f.client.send({ v: "0.1", type: "request", id: "after", verb: "session.list", params: { limit: 1 } });
+	await f.client.waitForFrame("after");
+	expect(f.client.frames.find((frame) => frame.id === "after")?.result.total).toBe(0);
+	f.client.close();
+});
+
 test("work.progress answers from the transcript tail without reaching the lane (#814)", async () => {
 	// The same outbound guard chat uses; a known env value stands in for a host credential.
 	const hostSecret = "Hq4Lm8Np2Rs6Tv0Wx3Yz";
@@ -5784,6 +5820,27 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	expect(partialJson).toContain("REDACTED");
 	expect(partialProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
 	expect(partialProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
+
+	await appendFile(
+		transcript,
+		`${row(11_750, "assistant", {
+			content: [
+				{ type: "text", text: `marker-shaped [REDACTED:${shortSecret}] text` },
+				{
+					type: "toolCall",
+					id: "marker-secret",
+					name: "bash",
+					arguments: { _i: `intent [REDACTED:${shortSecret}]` },
+				},
+			],
+		})}\n`,
+	);
+	const markerProgress = await progress("marker-secret-progress", { name: "a", limit: 10 });
+	expect(markerProgress.frame.type).toBe("response");
+	const markerJson = JSON.stringify(markerProgress.frame);
+	expect(markerJson).not.toContain(shortSecret);
+	expect(markerProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
+	expect(markerProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
 
 	for (const [errorId, params] of [
 		["bad-limit", { name: "a", limit: 21 }],

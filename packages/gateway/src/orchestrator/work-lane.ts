@@ -1697,6 +1697,36 @@ export class WorkLaneManager {
 		},
 	): Promise<WorkProgressResult> {
 		const { name, limit } = parseProgressParams(params);
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				turnStartedAt: null,
+				toolInFlight: null,
+				assistantTexts: [],
+				toolCalls: [],
+			};
+		return this.#port.runExclusive(workSessionKey(name), () => this.#progressLocked(name, limit, redact, redactFields));
+	}
+
+	async #progressLocked(
+		name: string,
+		limit: number,
+		redact: (text: string) => string,
+		redactFields:
+			| ((fields: readonly string[]) => {
+					readonly fields: readonly string[];
+					readonly counts: Readonly<Record<string, number>>;
+			  })
+			| undefined,
+	): Promise<WorkProgressResult> {
 		const empty = { turnStartedAt: null, toolInFlight: null, assistantTexts: [], toolCalls: [] } as const;
 		const existing = this.#job(name);
 		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;

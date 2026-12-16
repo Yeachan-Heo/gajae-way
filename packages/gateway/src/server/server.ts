@@ -2311,8 +2311,9 @@ async function handleRequest(
 				id: request.id,
 				result: { total: page.total, offset, sessions },
 			} as const;
-			// Unpaged requests opt into the full frame budget, including the envelope.
-			let bytes = Buffer.byteLength(JSON.stringify(paged ? sessions : response));
+			// Include the response envelope and echoed request ID in both paged and
+			// unpaged sizing so a near-limit ID cannot produce an unencodable page.
+			let bytes = Buffer.byteLength(JSON.stringify(response));
 			do {
 				for (const row of page.rows) {
 					const session = {

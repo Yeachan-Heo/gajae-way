@@ -169,6 +169,7 @@ export {
 	type FrameType,
 	type HelloFrame,
 	MAX_FRAME_BYTES,
+	MAX_REQUEST_ID_BYTES,
 	type NegotiatedFrame,
 	type RequestFrame,
 	type ResponseFrame,

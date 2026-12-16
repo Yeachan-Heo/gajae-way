@@ -183,6 +183,25 @@ describe("exact values", () => {
 		expect(JSON.stringify(encodedSplit.fields)).not.toContain("MnA5");
 	});
 
+	test("progress redaction does not trust marker-shaped transcript text", () => {
+		const shortSecret = "s7K2p9";
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } });
+		const result = g.redactProgress(`deploy [REDACTED:${shortSecret}] complete`);
+		expect(result.text).not.toContain(shortSecret);
+		expect(result.counts).toEqual({ known_secret: 1 });
+		const fields = g.redactFields([`deploy [REDACTED:${shortSecret}]`, "complete"]);
+		expect(JSON.stringify(fields.fields)).not.toContain(shortSecret);
+	});
+
+	test("cross-field redaction fails closed over its input budget", () => {
+		const secret = "Zq9vW3xY7tP2mK5nR8sL";
+		const g = guard({ env: { DEPLOY_TOKEN: secret } });
+		const huge = `${`x`.repeat(70_000)} ${secret}`;
+		const result = g.redactFields([`prefix ${huge}`, "tail ordinary"]);
+		expect(result.fields).toEqual(["[REDACTED:known_secret]", "[REDACTED:known_secret]"]);
+		expect(result.counts).toEqual({ known_secret: 2 });
+	});
+
 	test("progress redaction matches long-secret prefixes and suffixes", () => {
 		const secret = "Z9y8X7w6V5u4T3s2";
 		const g = guard({ env: { PARTIAL_TOKEN: secret } });
