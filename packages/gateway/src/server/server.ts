@@ -3715,7 +3715,6 @@ async function createInboundTurnLifecycle(
 	// Stable per origin: the persona actor sends it only when the session's
 	// context may not hold it. The bootstrap and a changed-AGENTS.md section are
 	// one-shot and ride their own send.
-	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
 		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
@@ -4705,7 +4704,25 @@ async function createInboundTurnLifecycle(
 		text: turnText,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
-		...(sessionBootstrap ? { sessionBootstrap } : {}),
+		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),
+		...(agentsMdSection ? { agentsMdSection } : {}),
+		// The epoch's bootstrap went in once. If the session compacts before this
+		// send, the actor asks for it again so the summary is not all that is left
+		// of the origin's channel record and rules index.
+		...(bootstrap
+			? {}
+			: {
+					rebuildSessionBootstrap: async () =>
+						(
+							await buildSessionBootstrap({
+								home: runtime.config.home,
+								origin,
+								epoch: input.epoch,
+								engagement,
+								config: runtime.config,
+							})
+						).text,
+				}),
 		...(effectiveModel ? { effectiveModel } : {}),
 		...(runtime.config.serviceTier ? { effectiveServiceTier: runtime.config.serviceTier } : {}),
 		contextMessageIds: new Set(contextMessageIds),

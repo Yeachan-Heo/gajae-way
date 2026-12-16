@@ -867,6 +867,17 @@ export interface PersonaTurnLifecycle {
 	readonly systemPreamble?: string;
 	/** One-shot trusted context for this send only (the per-epoch session bootstrap). */
 	readonly sessionBootstrap?: string;
+	/** A changed AGENTS.md rides this send independently of the epoch bootstrap. */
+	readonly agentsMdSection?: string;
+	/**
+	 * Rebuilds the per-epoch session bootstrap for a send whose session just lost
+	 * history (a compaction, or a context reading lower than at the previous
+	 * send). The one-shot copy rode the epoch's first send and a summary need not
+	 * keep it, so the origin's channel record and rules index would be gone for
+	 * the rest of the epoch. Absent, failing or resolving to nothing, the send
+	 * retains its other trusted context.
+	 */
+	readonly rebuildSessionBootstrap?: () => Promise<string | undefined>;
 	/** The selection applied by `model.set` before this session's first send. */
 	readonly effectiveModel?: GjcModelSelection;
 	/** GJC request tier; `priority` enables provider fast mode where supported. */
@@ -1983,6 +1994,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	providerRetryAttempt: number;
 	/** A bounded provider retry is already scheduled for this failed turn. */
 	agentErrorRetryScheduled: boolean;
+	/** Bootstrap baseline committed only after the provider operation reaches terminal_ok. */
+	bootstrapBaseline?: { readonly key: string; readonly value: string };
 };
 
 class OriginActor {
@@ -3590,8 +3603,38 @@ class OriginActor {
 		// Before the turn starts: the stall clock is not running yet and the
 		// actor queue holds every steer and later send until the context is ready.
 		let context: PreparedContext;
+		const checkpointKey = `bootstrap-context:${this.originKey}`;
+		const scope = `${epoch}:${binding.sessionId}:`;
+		let resend = false;
+		let pendingUnknownUsage = false;
 		try {
 			context = await this.#prepareContext(binding.sessionId, epoch, opRef, tail);
+			// Keep the unresolved fence until the resend intent is durable. A
+			// crash before this handoff still recovers via the below-line read.
+			const core = this.#manager.database.core;
+			if (lifecycle.rebuildSessionBootstrap || lifecycle.sessionBootstrap) {
+				const saved = core.metaGet(checkpointKey);
+				const baseline = saved?.startsWith(scope) ? saved.slice(scope.length) : undefined;
+				const pendingUsage = baseline === "pending-usage";
+				const missingBaseline =
+					baseline === undefined && !lifecycle.sessionBootstrap && lifecycle.rebuildSessionBootstrap !== undefined;
+				const numericBaseline =
+					baseline !== undefined &&
+					baseline !== "pending" &&
+					baseline !== "pending-usage" &&
+					baseline !== "sent-unknown"
+						? Number(baseline)
+						: undefined;
+				resend =
+					context.compacted ||
+					baseline === "pending" ||
+					pendingUsage ||
+					missingBaseline ||
+					(numericBaseline !== undefined && context.usage !== undefined && context.usage.percent < numericBaseline);
+				pendingUnknownUsage = (context.compacted || pendingUsage || missingBaseline) && context.usage === undefined;
+				if (resend) core.metaSet(checkpointKey, `${scope}${pendingUnknownUsage ? "pending-usage" : "pending"}`);
+			}
+			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
 		} catch (error) {
 			try {
 				await tail.close();
@@ -3771,7 +3814,12 @@ class OriginActor {
 			);
 			return;
 		}
-		const preamble = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context);
+		const base = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context, resend);
+		const preamble = await this.#withRebuiltBootstrap(base, binding.sessionId, epoch, lifecycle);
+		const systemPreamble = [preamble.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n");
+		let carriesBootstrap = !!lifecycle.sessionBootstrap || base.text !== preamble.text;
+		const expectedRebuild =
+			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
@@ -3781,7 +3829,15 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
-				...(preamble.text ? { systemPreamble: preamble.text } : {}),
+				...(systemPreamble ? { systemPreamble } : {}),
+				...(base.text !== preamble.text
+					? {
+							systemPreambleWithoutRebuild: [base.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n"),
+							onRebuildOmitted: () => {
+								carriesBootstrap = false;
+							},
+						}
+					: {}),
 				...(lifecycle.sendModelFallback ? { model: lifecycle.sendModelFallback } : {}),
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
@@ -3797,9 +3853,29 @@ class OriginActor {
 				},
 			});
 			tail.correlate(opRef, receipt);
-			this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, opRef));
+			// An accepted fallback that omitted the rebuilt bootstrap must keep the
+			// resend pending and must not consume the refresh retry state.
+			const omittedRebuild = expectedRebuild && !carriesBootstrap;
+			this.#manager.database.transaction((tx) => {
+				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
+				if (omittedRebuild) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}pending`);
+					return;
+				}
+				if (carriesBootstrap) {
+					// The provider may still fail before committing a bootstrap-bearing
+					// prompt. Keep the pending checkpoint until terminal_ok, then consume
+					// it even when usage is unavailable.
+					current.bootstrapBaseline = {
+						key: checkpointKey,
+						value: `${scope}${context.usage !== undefined ? context.usage.percent : "sent-unknown"}`,
+					};
+				} else if (context.usage !== undefined && !resend && lifecycle.rebuildSessionBootstrap) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
+				}
+			});
 			this.#manager.recordSessionReady(this.originKey);
-			if (preamble.next) this.#personaPreamble.set(binding.sessionId, preamble.next);
+			if (preamble.next && !omittedRebuild) this.#personaPreamble.set(binding.sessionId, preamble.next);
 			this.#bindFailures = 0;
 			this.#bindEpochPoisoned = false;
 			this.#clearBindWedgeProbe();
@@ -5412,6 +5488,9 @@ class OriginActor {
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
 		try {
+			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
+				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
 				// for this correlation is the answer. Original operation output is
@@ -5687,25 +5766,31 @@ class OriginActor {
 		epoch: number,
 		lifecycle: PersonaTurnLifecycle,
 		context: PreparedContext,
-	): { readonly text?: string; readonly next?: PersonaPreambleState } {
+		resend: boolean,
+	): { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string } {
 		const persona = lifecycle.systemPreamble;
 		if (!persona) return lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {};
 		const signature = createHash("sha256").update(persona).digest("hex");
 		const contextPercent = context.usage?.percent;
 		const previous = this.#personaPreamble.get(sessionId);
+		// A restart loses the local baseline, not the persisted bootstrap completion.
+		// A persona change can also coincide with evidence of history loss.
+		const contextLoss = context.compacted
+			? "compacted"
+			: resend || (previous && contextPercent !== undefined && contextPercent < previous.contextPercent)
+				? "context_shrank"
+				: undefined;
 		const reason = !previous
 			? "first"
 			: previous.signature !== signature
 				? "changed"
-				: context.compacted
-					? "compacted"
+				: contextLoss
+					? contextLoss
 					: contextPercent === undefined
 						? "usage_unknown"
-						: contextPercent < previous.contextPercent
-							? "context_shrank"
-							: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
-								? "refresh"
-								: undefined;
+						: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
+							? "refresh"
+							: undefined;
 		if (reason === undefined && previous && contextPercent !== undefined)
 			return {
 				...(lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {}),
@@ -5717,7 +5802,32 @@ class OriginActor {
 		return {
 			text: lifecycle.sessionBootstrap ? `${persona}\n\n${lifecycle.sessionBootstrap}` : persona,
 			next: { signature, contextPercent: contextPercent ?? 0, sendsSince: 0 },
+			contextLoss,
 		};
+	}
+
+	async #withRebuiltBootstrap(
+		preamble: { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string },
+		sessionId: string,
+		epoch: number,
+		lifecycle: PersonaTurnLifecycle,
+	): Promise<{ readonly text?: string; readonly next?: PersonaPreambleState }> {
+		if (!preamble.contextLoss) return preamble;
+		if (!preamble.text || lifecycle.sessionBootstrap || !lifecycle.rebuildSessionBootstrap) return preamble;
+		try {
+			const bootstrap = await lifecycle.rebuildSessionBootstrap();
+			if (!bootstrap) return preamble;
+			this.#manager.log(
+				`persona_bootstrap_resent origin=${this.originKey} epoch=${epoch} session=${sessionId} reason=${preamble.contextLoss} bytes=${Buffer.byteLength(bootstrap, "utf8")}`,
+			);
+			return { ...preamble, text: `${preamble.text}\n\n${bootstrap}` };
+		} catch (error) {
+			this.#manager.log(
+				`persona_bootstrap_resend_failed origin=${this.originKey} epoch=${epoch} session=${sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+			return preamble;
+		}
 	}
 
 	/**
@@ -5768,7 +5878,6 @@ class OriginActor {
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
 		if (unresolved && belowLine) {
 			// The earlier run landed: the context is compacted and the persona goes back in.
-			database.core.metaDelete(unresolvedKey);
 			this.#manager.log(
 				`persona_compaction_resolved origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage!.tokens} evidence=context_below_line`,
 			);
@@ -5820,11 +5929,14 @@ class OriginActor {
 			);
 		// Answered, or a first run that never reached the host (refused before
 		// dispatch, frame never written): nothing is left compacting.
-		database.core.metaDelete(unresolvedKey);
-		// A barrier that compacted put the persona out of the context whatever its size.
-		if (unresolved && status !== "succeeded") return await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
-		if (unresolved) return { compacted: true };
+		// For compacted results the caller releases the fence after recording intent.
 		if (status === "succeeded") return { compacted: true };
+		if (unresolved) {
+			const result = await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
+			if (!result.compacted) database.core.metaDelete(unresolvedKey);
+			return result;
+		}
+		database.core.metaDelete(unresolvedKey);
 		return { ...(usage ? { usage } : {}), compacted: false };
 	}
 

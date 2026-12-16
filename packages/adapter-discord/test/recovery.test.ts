@@ -1558,28 +1558,32 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 	const logs: string[] = [];
 	const original = console.error;
 	console.error = (line: unknown) => void logs.push(String(line));
+	let reactions = 0;
 	try {
 		const gateway = wiredGateway(
 			fakeChannel([]),
 			{
 				request: async (verb: string) => {
-					if (verb === "engagement.reaction") throw new Error("unhealthy_failed_closed");
+					if (verb === "engagement.reaction" && ++reactions === 1) throw new Error("unhealthy_failed_closed");
 					return {};
 				},
 			},
 			cursorPath,
 		);
-		gateway.sendReaction(
-			{ emoji: { name: "👍" }, message: { id: "154471973767270411", channel: { id: "channel-1", name: "general" } } },
-			{ id: "user-1" },
-			"add",
-			bot,
-		);
+		const reaction = {
+			emoji: { name: "👍" },
+			message: { id: "154471973767270411", channel: { id: "channel-1", name: "general" } },
+		};
+		gateway.sendReaction(reaction, { id: "user-1" }, "add", bot);
 		// sendReaction is fire-and-forget; wait for the observable, not a fixed
 		// 20 ms (that lost the race on loaded CI runners - three PRs in a row).
 		const failed = () => logs.some((line) => line.includes("engagement.reaction failed: unhealthy_failed_closed"));
 		for (let attempt = 0; attempt < 200 && !failed(); attempt++) await settle(5);
 		expect(failed()).toBe(true);
+		// Scheduling a reconnect drops this client immediately. Probe it directly:
+		// other Discord gateways can log reconnects during the same test.
+		gateway.sendReaction(reaction, { id: "user-1" }, "remove", bot);
+		expect(reactions).toBe(2);
 		// scheduleReconnect clears this gateway's client synchronously. Other
 		// Discord instances can log reconnects while the rejection is pending.
 		expect(gateway.gatewayAvailable()).toBe(true);
