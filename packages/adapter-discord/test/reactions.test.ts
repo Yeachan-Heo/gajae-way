@@ -376,6 +376,10 @@ test("inbound reactions ignore our own bot and describe human adds and removes i
 	const otherBot = describeInboundReaction(inboundReaction("👍"), { id: "bot-2", bot: true }, bot, "add");
 	expect(otherBot?.engagement.authorIsBot).toBe(true);
 	expect(describeInboundReaction(inboundReaction("👍"), human, bot, "add")?.engagement.authorIsBot).toBeUndefined();
+	// A partial reactor must be hydrated by the adapter before classification.
+	expect(
+		describeInboundReaction(inboundReaction("👍"), { id: "partial-1", bot: null, partial: true }, bot, "remove"),
+	).toBeUndefined();
 });
 
 test("inbound reactions report a custom emoji as custom:name and drop unplaceable ones", () => {

@@ -1312,10 +1312,15 @@ export async function startSlackAdapter(
 			});
 		} else if (event.type === "reaction_added" || event.type === "reaction_removed") {
 			const reaction = event as unknown as SlackReactionEvent;
-			// Our own reactions are never conversation input. Other bots are flagged via
-			// the existing SlackDirectory users.info cache (is_bot); no new API call per
-			// reaction, and a reactor not yet in the cache stays unflagged.
+			// Our own reactions are never conversation input. Resolve uncached reactors
+			// through the bounded, coalesced SlackDirectory cache before classification;
+			// a failed lookup is dropped instead of forwarding an unmarked actor.
 			if (reaction.user === identity.botUserId) return;
+			const reactor = await directory.user(reaction.user);
+			if (!reactor) {
+				log.error(`Slack reaction from ${reaction.user} ignored: reactor identity lookup failed`);
+				return;
+			}
 			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
 				messageOrigins.get(id),
 			);

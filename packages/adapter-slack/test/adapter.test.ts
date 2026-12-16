@@ -1432,9 +1432,62 @@ test("Slack inbound reactions carry action metadata and ignore the bot", async (
 		expect(f.client.requests).toEqual(
 			["add", "remove"].map((action) => ({
 				verb: "engagement.reaction",
-				params: { origin, targetMessageId: "C1:1.000", emoji: "👍", action, engagement },
+				params: {
+					origin,
+					targetMessageId: "C1:1.000",
+					emoji: "👍",
+					action,
+					engagement: { ...engagement, authorName: "Alice" },
+				},
 			})),
 		);
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack cold-cache bot reactions resolve identity before forwarding", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	const calls: string[] = [];
+	f.api.usersInfo = async (id) => {
+		calls.push(id);
+		return { id, name: "otherbot", is_bot: true, profile: { display_name: "otherbot" } };
+	};
+	try {
+		await f.event({
+			type: "reaction_removed",
+			user: "UOTHER",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: "1.000" },
+			event_ts: "2.000",
+		});
+		expect(calls).toEqual(["UOTHER"]);
+		const reactions = f.client.requests.filter((request) => request.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			action: "remove",
+			engagement: { authorId: "UOTHER", authorIsBot: true },
+		});
+	} finally {
+		f.socket.stop();
+	}
+});
+
+test("Slack reactor identity lookup failure drops the reaction instead of forwarding an unknown actor", async () => {
+	const f = await fixture(undefined, { autoRecover: false });
+	f.api.usersInfo = async () => {
+		throw new Error("Slack unavailable");
+	};
+	try {
+		await f.event({
+			type: "reaction_added",
+			user: "UFAIL",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: "1.000" },
+			event_ts: "2.000",
+		});
+		expect(f.client.requests.filter((request) => request.verb === "engagement.reaction")).toEqual([]);
+		expect(f.logs.some((line) => line.includes("reactor identity lookup failed"))).toBe(true);
 	} finally {
 		f.socket.stop();
 	}

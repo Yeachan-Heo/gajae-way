@@ -1530,14 +1530,14 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	});
 	// A reaction is engagement metadata, never a turn: it goes out on its own verb.
 	discord.on("messageReactionAdd", (reaction, user) => {
-		gateway.sendReaction(reaction, user, "add", discord.user);
+		void gateway.sendReaction(reaction, user, "add", discord.user);
 	});
 	// A REMOVAL means the reactor retracted the signal. It is recorded as its own
 	// metadata event rather than erasing the add, because the persona may already
 	// have read the add — rewriting history behind it would make its memory of the
 	// conversation disagree with what it was told.
 	discord.on("messageReactionRemove", (reaction, user) => {
-		gateway.sendReaction(reaction, user, "remove", discord.user);
+		void gateway.sendReaction(reaction, user, "remove", discord.user);
 	});
 	// Where dev has it: registered with the other listeners, before login, so an
 	// interaction arriving during login/owner-resolution/connect is answered with
@@ -2528,19 +2528,38 @@ export class ReconnectingGateway {
 	 * reaction on a message would be swallowed as a duplicate) and it starts the
 	 * typing indicator, which promises a reply that metadata never produces.
 	 */
-	sendReaction(
+	async sendReaction(
 		reaction: DiscordInboundReaction,
 		user: DiscordReactingUser,
 		action: ReactionAction,
 		botUser: unknown,
-	): void {
+	): Promise<void> {
 		// Our own presence markers are never engagement, even when the identity
 		// check that filters our reactions is not yet available on a cold start.
 		if (isPresenceReaction(String(reaction.emoji?.name ?? ""))) {
 			const botId = typeof botUser === "object" && botUser !== null && "id" in botUser ? String(botUser.id) : "";
 			if (!botId || String(user.id) === botId) return;
 		}
-		const described = describeInboundReaction(reaction, user, botUser, action);
+		let reactor = user;
+		if (reactor.partial === true || reactor.bot === null) {
+			if (typeof reactor.fetch !== "function") {
+				console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored: no fetch available`);
+				return;
+			}
+			try {
+				reactor = await reactor.fetch();
+			} catch (error) {
+				console.error(
+					`Discord reaction from partial user ${reactor.id} ignored: user fetch failed: ${error instanceof Error ? error.message : String(error)}`,
+				);
+				return;
+			}
+			if (reactor.partial === true || typeof reactor.bot !== "boolean") {
+				console.error(`Discord reaction from unresolved partial user ${reactor.id} ignored`);
+				return;
+			}
+		}
+		const described = describeInboundReaction(reaction, reactor, botUser, action);
 		if (!described) return;
 		const client = this.#client;
 		if (!client) return;
