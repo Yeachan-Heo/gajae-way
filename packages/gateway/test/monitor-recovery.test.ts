@@ -2872,13 +2872,17 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		batchSize?: number;
 		withoutAuthority?: boolean;
 		firedAt?: string;
+		firedAts?: string[];
+		rejectUnboundedRequest?: boolean;
 	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-prior-pointer-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
 		const priorSessionId = options.priorSessionId ?? "s1";
 		const currentSessionId = options.currentSessionId ?? priorSessionId;
-		const eventIds = Array.from({ length: options.batchSize ?? 1 }, () => crypto.randomUUID());
+		const eventIds = Array.from({ length: options.batchSize ?? options.firedAts?.length ?? 1 }, () =>
+			crypto.randomUUID(),
+		);
 		const eventId = eventIds[0] as string;
 		const priorOpRef = crypto.randomUUID();
 		let prompts = 0;
@@ -2902,13 +2906,16 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 				eventIds,
 				manualCron: options.manualCron,
 			});
-			for (const id of eventIds) {
+			for (const [index, id] of eventIds.entries()) {
 				db.monitors.eventCreate(tx, {
 					eventId: id,
 					monitorId: monitor.monitorId,
 					eventType: "test.event",
 					payloadJson: JSON.stringify({}),
-					firedAt: options.firedAt ?? new Date(Math.floor(Date.now() / 60_000) * 60_000 + 30_000).toISOString(),
+					firedAt:
+						options.firedAts?.[index] ??
+						options.firedAt ??
+						new Date(Math.floor(Date.now() / 60_000) * 60_000 + 30_000).toISOString(),
 				});
 				db.monitors.eventUpdate(tx, id, "admitted");
 				db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
@@ -2965,8 +2972,11 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 
 		const request = sessionPort.request.bind(sessionPort);
 		let requests = 0;
+		const requestBudgets: (number | undefined)[] = [];
 		sessionPort.request = (input) => {
 			requests++;
+			requestBudgets.push(input.maxWaitMs);
+			if (options.rejectUnboundedRequest && input.maxWaitMs === undefined) throw new Error("unbounded session request");
 			return request(input);
 		};
 		const originalStatus = sessionPort.status.bind(sessionPort);
@@ -3005,6 +3015,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			priorSessionId,
 			statusCalls,
 			requests,
+			requestBudgets,
 			sessionPort,
 			prompts: () => prompts,
 			pointerAtPrompt: () => pointerAtPrompt,
@@ -3038,6 +3049,26 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		expectOldPointerStatus(result);
 		expect(result.requests).toBe(0);
 		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);
+	});
+
+	test("a legacy mixed cron/manual pointer after slot retention keeps the scheduled wait bound", async () => {
+		const minute = Math.floor(Date.now() / 60_000) * 60_000;
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "in_flight",
+			firedAts: [
+				new Date(minute - 60_000).toISOString(), // scheduled slot pruned by base retention
+				new Date(minute - 30_000).toISOString(), // manual submission off the slot minute
+			],
+			rejectUnboundedRequest: true,
+		});
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(0);
+		expect(result.requestBudgets).toEqual([]);
+		const pointerRaw = result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`);
+		expect(pointerRaw).toBeDefined();
+		const pointer = JSON.parse(pointerRaw ?? "{}");
+		expect(pointer.opRef).toBe(result.priorOpRef);
+		expect(pointer.manualCron).toBe(false);
 	});
 
 	test("dispatch does not author fresh when existing pointer status is unknown", async () => {

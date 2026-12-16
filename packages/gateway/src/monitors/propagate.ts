@@ -1552,12 +1552,30 @@ export class MonitorPropagator {
 						}
 						if (!claimed.length) return;
 					}
-					// A catch-up batch covers the window through its newest surviving slot.
+					// Legacy coalescing could mix scheduled slots and manual submissions in
+					// one markerless pointer, and base retention could delete the slot row
+					// while its event and pointer remained. Recover scheduled provenance per
+					// event from the durable slot or the event's exact cron timestamp.
+					const legacyScheduledProvenance = (() => {
+						if (monitor.trigger.kind !== "cron") return false;
+						if (resumeTurn) return resumeTurn.manualCron === undefined;
+						let sawPointer = false;
+						for (const row of claimed) {
+							const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							if (raw === undefined) continue;
+							const saved = parseAuthoringTurnPointer(raw);
+							if (!saved) continue;
+							sawPointer = true;
+							if (saved.manualCron !== undefined) return false;
+						}
+						return sawPointer;
+					})();
+					const isScheduled = (row: MonitorEventDbRow): boolean =>
+						this.#database.monitors.isScheduledSlot(row) ||
+						(legacyScheduledProvenance && isCronSlotTimestamp(monitor, row.fired_at));
+					// A catch-up batch covers the window through its newest scheduled member.
 					// A saved mixed turn is indivisible; its scheduled members still bound the wait.
-					const scheduled =
-						monitor.trigger.kind === "cron"
-							? claimed.filter((row) => this.#database.monitors.isScheduledSlot(row))
-							: [];
+					const scheduled = monitor.trigger.kind === "cron" ? claimed.filter(isScheduled) : [];
 					const slot = scheduled.length
 						? scheduled.reduce((latest, row) => (row.fired_at > latest.fired_at ? row : latest))
 						: undefined;
@@ -1863,15 +1881,6 @@ export class MonitorPropagator {
 					const savedRaw = this.#database.core.metaGet(authoringTurnKey(authoringEventIds[0] ?? ""));
 					const savedTurn = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
 					const priorManualCron = (resumeTurn ?? savedTurn)?.manualCron;
-					// Base pointers predate manualCron. Once a base retention sweep deleted
-					// the slot row, a slotless pointer is indistinguishable from a manual
-					// one; bound markerless recovery without mutating its stored identity.
-					const markerlessCronRecovery =
-						monitor.trigger.kind === "cron" &&
-						slot === undefined &&
-						priorManualCron === undefined &&
-						(resumeTurn !== undefined || savedTurn !== undefined || reusedOpRef !== undefined) &&
-						claimed.every((row) => isCronSlotTimestamp(monitor, row.fired_at));
 					const turn: AuthoringTurnPointer = {
 						sessionId,
 						opRef,
@@ -1911,11 +1920,10 @@ export class MonitorPropagator {
 						opRef,
 						...(deadline !== undefined
 							? { maxWaitMs: Math.max(0, deadline - now()) }
-							: (monitor.trigger.kind === "cron" &&
-										turn.manualCron === false &&
-										(resumeTurn || replayedBatch || reusedOpRef !== undefined)) ||
-									markerlessCronRecovery
-								? { maxWaitMs: 0 } // Scheduled and markerless upgrades are probe-only after slot retention.
+							: monitor.trigger.kind === "cron" &&
+									turn.manualCron === false &&
+									(resumeTurn || replayedBatch || reusedOpRef !== undefined)
+								? { maxWaitMs: 0 } // Scheduled turns after slot retention are probe-only.
 								: {}),
 						// Bind the answer to this operation (#809): request() reads the
 						// op-owned turn.result over its own relay before closing it.
