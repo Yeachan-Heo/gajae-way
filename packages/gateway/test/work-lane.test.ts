@@ -891,6 +891,58 @@ test("repo lanes canonicalize a symlinked lanes directory for session bind", asy
 	}
 });
 
+test("retrying a pre-upgrade repo lane canonicalizes its persisted symlink-spelled worktree path", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("legacy-symlink-lane");
+	try {
+		const f = await fixture();
+		const realLanes = join(f.directory, "real-lanes");
+		await mkdir(realLanes, { recursive: true });
+		await symlink(realLanes, join(f.gajaewayHome, "lanes"));
+		const canonicalLanes = await realpath(realLanes);
+		const name = "legacy-symlink-lane";
+		const canonicalWorktreePath = join(canonicalLanes, Buffer.from(name, "utf8").toString("hex"));
+		const legacyWorktreePath = join(f.gajaewayHome, "lanes", Buffer.from(name, "utf8").toString("hex"));
+		const bind = f.port.bind.bind(f.port);
+		let failFirstBind = true;
+		f.port.bind = async (input) => {
+			if (failFirstBind) {
+				failFirstBind = false;
+				throw new GjcCliUnavailableError("broker unavailable");
+			}
+			return await bind(input);
+		};
+
+		await expect(f.manager.start({ name, text: "work", repo: bareRepo })).rejects.toMatchObject({
+			code: "verb_failed",
+			detail: { reasonCode: "bind_failed", cause: "broker_unavailable" },
+		});
+		expect(f.job(name).lane.worktreePath).toBe(canonicalWorktreePath);
+		const persisted = f.job(name);
+		const legacy = parseLaneJobRecord(
+			JSON.stringify({ ...persisted, lane: { ...persisted.lane, worktreePath: legacyWorktreePath } }),
+		);
+		f.db.transaction((tx) =>
+			f.db.work.putLaneJob(tx, {
+				jobId: legacy.jobId,
+				laneKey: laneJobIdentity(name).laneKey,
+				state: legacy.state,
+				createdAt: legacy.createdAt,
+				updatedAt: legacy.updatedAt,
+				lane: { branch: legacy.lane.branch, worktreePath: legacy.lane.worktreePath },
+				json: JSON.stringify(legacy),
+			}),
+		);
+		expect(f.job(name).lane.worktreePath).toBe(legacyWorktreePath);
+
+		const retried = await f.manager.start({ name, text: "work", repo: bareRepo });
+		expect(retried.started).toBe(true);
+		expect(f.port.binds[0]?.repo).toBe(canonicalWorktreePath);
+		expect(f.job(name).lane.worktreePath).toBe(canonicalWorktreePath);
+	} finally {
+		await cleanup();
+	}
+});
+
 for (const model of ["startup-model", { preset: "startup-preset" }]) {
 	test(`proven startup model skips only the newly bound session's duplicate send model: ${JSON.stringify(model)}`, async () => {
 		const f = await fixture();

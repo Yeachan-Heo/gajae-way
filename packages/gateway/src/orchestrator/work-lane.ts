@@ -1131,6 +1131,19 @@ export class WorkLaneManager {
 				reasonCode: "lane_base_already_bound",
 				name: input.name,
 			});
+		if (job?.lane.repository !== undefined) {
+			// Base-version repo lanes could persist a lexical path through a symlinked
+			// lanes directory before the host rejected that cwd. Canonicalize the
+			// stored path before binding or retrying so the host receives the real path.
+			const canonicalWorktreePath = canonicalPathIncludingMissing(job.lane.worktreePath);
+			if (canonicalWorktreePath !== job.lane.worktreePath) {
+				assertOutsideServiceDirectory(this.#options.serviceDirectory, canonicalWorktreePath, input.name);
+				job = Object.freeze({
+					...job,
+					lane: Object.freeze({ ...job.lane, worktreePath: canonicalWorktreePath }),
+				});
+			}
+		}
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",
