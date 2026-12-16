@@ -16,7 +16,7 @@ import {
 	RETIRED_HOLD_PARKED_PROBE_MS,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../src/orchestrator/persona-session";
-import { RelayClosedError } from "../src/orchestrator/tail-runner";
+import { RelayClosedError, RelayRequestTimeoutError } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 import { ScriptedSessionPort, type ScriptedTailHandle } from "./session-port.fake";
 
@@ -1837,6 +1837,156 @@ test("relay unavailable escalation measures time from the first failure, not the
 		}
 
 		expect(f.notices.length).toBe(noticesAfterEscalation);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a torn relay is not retried for status until it reconnects, and the outage logs once (#969)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("relay-down-epoch", { heldForMs: MINUTE, live: true, clock });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		const handle = [...f.port.getTailHandles(f.binding.sessionId)][0] as ScriptedTailHandle | undefined;
+		expect(handle).toBeDefined();
+		const status = f.port.status.bind(f.port);
+		let relayReads = 0;
+		let cliReads = 0;
+		f.port.status = async (input) => {
+			if (input.opRef !== f.heldOpRef) return await status(input);
+			if (input.relay) {
+				relayReads++;
+				throw new RelayClosedError(f.binding.sessionId, "relay unavailable", false);
+			}
+			cliReads++;
+			return await status(input);
+		};
+		const unavailableLogs = () =>
+			f.logs.filter((line) => line.startsWith("status_relay_unavailable ") && line.includes(`opRef=${f.heldOpRef}`));
+		for (let i = 0; i < 5; i++) {
+			await clock.advance(30_000);
+			await f.manager.reconcile(f.originKey);
+		}
+		expect(relayReads).toBe(1);
+		expect(cliReads).toBeGreaterThanOrEqual(5);
+		expect(unavailableLogs()).toHaveLength(1);
+		// The relay evidence streak (#766) still starts at the first failure.
+		expect(f.db.core.metaGet(`relay_unavailable:${f.heldOpRef}`)).toBeDefined();
+
+		// A reconnect under a new epoch earns exactly one more relay attempt.
+		handle!.reconnect();
+		for (let i = 0; i < 3; i++) {
+			await clock.advance(30_000);
+			await f.manager.reconcile(f.originKey);
+		}
+		expect(relayReads).toBe(2);
+		// Same streak: the tracker was never cleared, so no second log line.
+		expect(unavailableLogs()).toHaveLength(1);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a timed-out relay status read is retried on the next sweep instead of skipping the epoch (#969)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("relay-down-timeout", { heldForMs: MINUTE, live: true, clock });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		const status = f.port.status.bind(f.port);
+		let relayReads = 0;
+		let cliReads = 0;
+		let relayMode: "timeout" | "ok" = "timeout";
+		f.port.status = async (input) => {
+			if (input.opRef !== f.heldOpRef) return await status(input);
+			if (input.relay) {
+				relayReads++;
+				// A slow reply leaves the stream open: this is not a closure.
+				if (relayMode === "timeout")
+					throw new RelayRequestTimeoutError(f.binding.sessionId, `gw-${relayReads}`, 300_000);
+				return await status(input);
+			}
+			cliReads++;
+			return await status(input);
+		};
+		const trackerKey = `relay_unavailable:${f.heldOpRef}`;
+		const unavailableLogs = () =>
+			f.logs.filter((line) => line.startsWith("status_relay_unavailable ") && line.includes(`opRef=${f.heldOpRef}`));
+
+		await clock.advance(30_000);
+		await f.manager.reconcile(f.originKey);
+		expect(relayReads).toBeGreaterThan(0);
+		expect(cliReads).toBeGreaterThanOrEqual(1);
+		const firstTs = f.db.core.metaGet(trackerKey);
+		expect(firstTs).toBeDefined();
+		expect(unavailableLogs()).toHaveLength(1);
+
+		// A successful relay read clears the outage evidence; the next sweep probes the relay again.
+		relayMode = "ok";
+		const readsBeforeSuccess = relayReads;
+		await clock.advance(30_000);
+		await f.manager.reconcile(f.originKey);
+		expect(relayReads).toBeGreaterThan(readsBeforeSuccess);
+		expect(f.db.core.metaGet(trackerKey)).toBeUndefined();
+		expect(unavailableLogs()).toHaveLength(1);
+
+		// A second outage starts a fresh streak with a new timestamp and a second warning.
+		relayMode = "timeout";
+		const readsBeforeSecondOutage = relayReads;
+		await clock.advance(30_000);
+		await f.manager.reconcile(f.originKey);
+		expect(relayReads).toBeGreaterThan(readsBeforeSecondOutage);
+		const secondTs = f.db.core.metaGet(trackerKey);
+		expect(secondTs).toBeDefined();
+		expect(Number.parseInt(secondTs!, 10)).toBeGreaterThan(Number.parseInt(firstTs!, 10));
+		expect(unavailableLogs()).toHaveLength(2);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a bound turn whose stream is lost without a dead notice still records relay outage evidence (#969)", async () => {
+	const clock = new VirtualClock();
+	const heldMs = 10 * MINUTE;
+	const f = await heldOrigin("relay-stream-lost", { heldForMs: heldMs, live: true, clock });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		const trackerKey = `relay_unavailable:${f.heldOpRef}`;
+		expect(f.db.core.metaGet(trackerKey)).toBeUndefined();
+		const handle = [...f.port.getTailHandles(f.binding.sessionId)][0] as ScriptedTailHandle | undefined;
+		expect(handle).toBeDefined();
+		// The stream is gone and no reopen, lost, or dead notice arrives: the epoch is undefined.
+		handle!.disconnect();
+		const status = f.port.status.bind(f.port);
+		let relayReads = 0;
+		f.port.status = async (input) => {
+			if (input.opRef !== f.heldOpRef) return await status(input);
+			if (input.relay) {
+				relayReads++;
+				throw new Error("relay probe without a stream");
+			}
+			return await status(input);
+		};
+		await clock.advance(30_000);
+		const lostAt = clock.managerOptions().now();
+		await f.manager.reconcile(f.originKey);
+		// A scheduled recheck may observe the loss first; either way the streak starts before this sweep.
+		const recorded = f.db.core.metaGet(trackerKey);
+		expect(recorded).toBeDefined();
+		expect(Number.parseInt(recorded!, 10)).toBeLessThanOrEqual(lostAt);
+		expect(relayReads).toBe(0);
+		expect(f.logs.filter((line) => line.startsWith("status_relay_unavailable "))).toHaveLength(1);
+		// CLI in_flight alone would suppress the hold forever; the loss evidence escalates it.
+		for (let i = 0; i < 11; i++) {
+			for (let j = 0; j < 2; j++) {
+				await clock.advance(30_000);
+				await f.manager.reconcile(f.originKey);
+			}
+		}
+		expect(f.notices).toHaveLength(1);
+		expect(f.notices[0]?.reason).toBe(UNRESOLVED_HOLD_ESCALATED);
 	} finally {
 		await f.manager.stop();
 	}

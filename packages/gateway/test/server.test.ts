@@ -343,6 +343,202 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 	client.close();
 });
 
+test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
+	const key = originKey(origin);
+	const engagement = { mentioned: true, group: false, authorId: "owner" };
+	const image = await makePromptImage();
+	const send = async (id: string, messageId: string, images?: PromptImage[], recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, images, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", "100")).toMatchObject({ result: { engaged: true } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("100", key);
+	expect(original).toMatchObject({ state: "done", images_json: null });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry - 1));
+	expect(database.inbox.messageExists("100")).toBe(true);
+	expect(await send("conflict", "100", [image])).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("backfill", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(await send("recovery", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(await send("unseen", "101", [image], true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test("Discord recovery cannot replay a declined message answered through an edit after retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "962-edit" } as const;
+	const key = originKey(origin);
+	const messageId = "962-edit-original";
+	const request = async (
+		id: string,
+		verb: "chat.send" | "chat.edit",
+		text: string,
+		mentioned: boolean,
+		recovery = false,
+	) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb,
+			params: {
+				origin,
+				messageId,
+				text,
+				engagement: { mentioned, group: true, authorId: "owner" },
+				...(recovery ? { recovery: true } : {}),
+			},
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("declined", "chat.send", "not addressed to the persona", false)).toMatchObject({
+		result: { engaged: false, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(database.inbox.recentInbound(key, 10, new Date(0).toISOString())).toContainEqual(
+		expect.objectContaining({ id: messageId, body: "not addressed to the persona" }),
+	);
+	expect(sessionPort.sends).toHaveLength(0);
+	expect(await request("mentioned-edit", "chat.edit", "hello @agent", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const edit = database.inbox.turnRow(sessionPort.sends[0]!.opRef);
+	expect(edit).toMatchObject({ state: "done" });
+	expect(edit?.message_id).toStartWith(`edit:${messageId}:`);
+	expect(await request("before-expiry", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	// A base Discord adapter's cursor replay omits `recovery`; the completed
+	// edit identity must still dedupe it before and after retention.
+	expect(await request("before-expiry-no-flag", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	const expiry = Date.parse(edit?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)).toBeUndefined();
+	expect(await request("recovery", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(await request("no-flag-recovery", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(database.inbox.knownMessage(key, messageId)).toBe(true);
+	expect(await request("distinct-edit", "chat.edit", "hello @agent, another question", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test.each([
+	["public", "962100", true],
+	["private", "962100", false],
+	["public", "962101", false],
+] as const)("Discord parent recovery after retention: %s thread 962100, message %s, eligible %s (#962)", async (visibility, messageId, eligible) => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "962100",
+		parentId: "962200",
+		threadVisibility: visibility,
+	} as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" };
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", thread)).toMatchObject({ result: { engaged: true, turnId: expect.any(String) } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow(messageId, key);
+	expect(original).toMatchObject({ state: "done" });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("non-recovery", parent)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(await send("recovery", parent, true)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
+test("Discord parent recovery after retention preserves legacy thread starter identity without public visibility (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = { platform: "discord", kind: "thread", conversationId: "962100", parentId: "962200" } as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" } as const;
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId: "962100", engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("legacy-original", thread)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("962100", key);
+	expect(original).toMatchObject({ state: "done" });
+	database.sweep(new Date(Date.parse(original?.received_at ?? "") + 30 * 86400000 + 1));
+	expect(database.inbox.messageExists("962100")).toBe(false);
+	expect(await send("legacy-wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("legacy-non-recovery", parent)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(await send("legacy-recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
 test("chat.send persists and rehydrates only trigger images, supports image-only turns, and guards duplicates and edits", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer();
 	const image = await makePromptImage();
@@ -5038,11 +5234,14 @@ test("stdio stop detaches work.run before runtime request drain in an actual chi
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-work-stdio-"));
 	const code = `
 		import { join } from "node:path";
+		import { installStructuredLogging } from "./packages/log/src/index.ts";
 		import { startStdioServer } from "./packages/gateway/src/server/server.ts";
 		import { Store } from "./packages/gateway/src/store/index.ts";
 		import { attachTestBrokerOwnership, ScriptedSessionPort } from "./packages/gateway/test/session-port.fake.ts";
 		const home = process.env.WORK_TEST_HOME;
 		const config = { schemaVersion: 1, home, configPath: join(home, "config.json"), socketPath: join(home, "gateway.sock"), dbPath: join(home, "gateway.db"), logVerbosity: "info", gjc: { agentDir: join(home, "agent") } };
+		// The real stdio daemon installs this in main.ts before boot; info routes to stderr.
+		installStructuredLogging({ path: join(home, "gateway.log"), heartbeatIntervalMs: 0, stdio: true });
 		const database = await Store.open(config.dbPath);
 		const sessionIds = new Map();
 		const port = new ScriptedSessionPort({ onBind: (input) => {

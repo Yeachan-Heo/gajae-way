@@ -31,6 +31,8 @@ import {
 	editedOriginalId,
 	type InboundMessageRow,
 	type InboundTurn,
+	type InboxReconciliationReceipt,
+	inboxReconciliationKey,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -65,6 +67,7 @@ import {
 	deterministicInterimDeliveryId,
 	isRelayTransportFailure,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
+	RelayClosedError,
 	TailCapacityError,
 	type TailFrame,
 	type TailHandle,
@@ -332,6 +335,12 @@ function openHoldTrigger(trigger: InboundMessageRow): boolean {
  * Returns how many links were added. Already pruned rows are not inferred.
  */
 export function linkOpenEscalatedHoldNotices(store: Store): number {
+	const links = escalationNoticeDeliveryKey("");
+	for (const key of store.core.metaKeysInRange(links, `${links}\uffff`)) {
+		const opRef = store.core.metaGet(key);
+		const trigger = opRef ? store.inbox.turnRow(opRef) : undefined;
+		if (!trigger || !openHoldTrigger(trigger)) store.core.metaDelete(key);
+	}
 	const prefix = escalatedHoldKey("");
 	let linked = 0;
 	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -596,8 +605,81 @@ function ownedTurnPrompt(store: Store, opRef: string) {
 	}
 }
 
+function terminalPlanKey(opRef: string): string {
+	return `terminal-plan-complete:${opRef}`;
+}
+
+/** Seal the exact claim map only after the entire terminal callback returned. */
+export function sealTerminalPlan(store: Store, opRef: string): void {
+	const trigger = store.inbox.turnRow(opRef);
+	if (trigger?.state === "pending" && trigger.terminal_delivery_id)
+		store.core.metaSet(terminalPlanKey(opRef), trigger.terminal_delivery_id);
+}
+
+export function terminalPlanMatches(store: Store, opRef: string, claims: string): boolean {
+	return store.core.metaGet(terminalPlanKey(opRef)) === claims;
+}
+
+function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	if (
+		row.turn_role !== "trigger" ||
+		!row.turn_op_ref ||
+		!row.terminal_delivery_id ||
+		!ids.length ||
+		!terminalPlanMatches(store, row.turn_op_ref, row.terminal_delivery_id)
+	)
+		return false;
+	try {
+		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (
+			!claims ||
+			typeof claims !== "object" ||
+			Array.isArray(claims) ||
+			Object.keys(claims).length !== ids.length ||
+			new Set(ids).size !== ids.length ||
+			!ids.every((_, index) => Object.hasOwn(claims, index))
+		)
+			return false;
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+/** Only a sealed, contiguous plan with every part confirmed proves delivery. */
+export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	return (
+		sealedTerminalPlan(store, row, ids) &&
+		ids.every((id) => {
+			const delivery = store.outbox.get(id);
+			return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
+		})
+	);
+}
+
+/** A sweep may have held legacy claims before recovery finished the terminal callback. */
+function resolveHeldReconciliation(store: Store, tx: WriteTx, row: InboundMessageRow, opRef: string): void {
+	if (row.turn_epoch === null || !row.terminal_delivery_id) return;
+	for (const key of [
+		inboxReconciliationKey(row.message_id, row.turn_epoch),
+		inboxReconciliationKey(row.message_id, row.turn_epoch, opRef),
+	]) {
+		const raw = store.core.metaGet(key);
+		if (!raw) continue;
+		const receipt = JSON.parse(raw) as InboxReconciliationReceipt;
+		if (receipt.opRef !== opRef || receipt.outcome !== "held") continue;
+		const ids = terminalDeliveryIds(row.terminal_delivery_id);
+		if (!sealedTerminalPlan(store, row, ids) || receipt.originKey !== row.origin_key) return;
+		store.trackHeldDeliveries(tx, key, {
+			...receipt,
+			evidence: { ...receipt.evidence, turnState: "done", terminalDeliveryIds: ids },
+		});
+		return;
+	}
+}
+
 /** Release refusal evidence only after this captured owner completes durably. */
-function completeInboundTurn(
+export function completeInboundTurn(
 	store: Store,
 	tx: WriteTx,
 	opRef: string,
@@ -607,6 +689,8 @@ function completeInboundTurn(
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
 	const trigger = store.inbox.turnRow(opRef);
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
+	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
+	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
@@ -642,6 +726,8 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
+	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
 }
 
@@ -784,6 +870,17 @@ export interface PersonaTurnLifecycle {
 	readonly systemPreamble?: string;
 	/** One-shot trusted context for this send only (the per-epoch session bootstrap). */
 	readonly sessionBootstrap?: string;
+	/** A changed AGENTS.md rides this send independently of the epoch bootstrap. */
+	readonly agentsMdSection?: string;
+	/**
+	 * Rebuilds the per-epoch session bootstrap for a send whose session just lost
+	 * history (a compaction, or a context reading lower than at the previous
+	 * send). The one-shot copy rode the epoch's first send and a summary need not
+	 * keep it, so the origin's channel record and rules index would be gone for
+	 * the rest of the epoch. Absent, failing or resolving to nothing, the send
+	 * retains its other trusted context.
+	 */
+	readonly rebuildSessionBootstrap?: () => Promise<string | undefined>;
 	/** The selection applied by `model.set` before this session's first send. */
 	readonly effectiveModel?: GjcModelSelection;
 	/** GJC request tier; `priority` enables provider fast mode where supported. */
@@ -1162,6 +1259,11 @@ export class PersonaSessionManager {
 	/** Current durable/in-memory admission hold for lane-report decisions. */
 	admissionHold(originKey: string): string | undefined {
 		return this.#actor(originKey).admissionHold();
+	}
+
+	/** Synchronous sweep fence: live actor work must finish before durable recovery can requeue its turn. */
+	ownsTurn(originKey: string, opRef: string): boolean {
+		return this.#actors.get(originKey)?.ownsTurn(opRef) ?? false;
 	}
 
 	/** Running-server heartbeat for tail-stall detection and bounded status reconciliation. */
@@ -1830,6 +1932,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	lifecycle: PersonaTurnLifecycle;
 	retired: boolean;
 	detached: boolean;
+	/** Relay handle and connection epoch confirmed closed on a status read; status skips that relay until it reconnects (#969). */
+	relayDown?: { readonly tail: TailHandle; readonly epoch: number };
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
 	tailTerminalObserved: boolean;
 	/** A consumer-visible reply closed this turn's steer window, even if terminal settlement is still arriving. */
@@ -1895,6 +1999,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	providerRetryAttempt: number;
 	/** A bounded provider retry is already scheduled for this failed turn. */
 	agentErrorRetryScheduled: boolean;
+	/** Bootstrap baseline committed only after the provider operation reaches terminal_ok. */
+	bootstrapBaseline?: { readonly key: string; readonly value: string };
 };
 
 class OriginActor {
@@ -1936,6 +2042,21 @@ class OriginActor {
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
 		this.originKey = originKey;
+	}
+
+	ownsTurn(opRef: string): boolean {
+		if (this.#current?.turn.opRef === opRef) return true;
+		for (const bound of this.#retired.values()) if (bound.turn.opRef === opRef) return true;
+		// Dispatch binds durably before startTurn, attach and context preparation await.
+		// Startup recovery can also settle accepted legacy turns before #current
+		// exists. Fence queued and active work, but not idle crash leftovers.
+		if (!this.mailboxBusy) return false;
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return (
+			row?.origin_key === this.originKey &&
+			row.state === "pending" &&
+			(row.turn_state === "bound" || row.turn_state === "accepted")
+		);
 	}
 
 	/** Active turns count; idle session IDs count only while the broker can manage them. */
@@ -3487,8 +3608,38 @@ class OriginActor {
 		// Before the turn starts: the stall clock is not running yet and the
 		// actor queue holds every steer and later send until the context is ready.
 		let context: PreparedContext;
+		const checkpointKey = `bootstrap-context:${this.originKey}`;
+		const scope = `${epoch}:${binding.sessionId}:`;
+		let resend = false;
+		let pendingUnknownUsage = false;
 		try {
 			context = await this.#prepareContext(binding.sessionId, epoch, opRef, tail);
+			// Keep the unresolved fence until the resend intent is durable. A
+			// crash before this handoff still recovers via the below-line read.
+			const core = this.#manager.database.core;
+			if (lifecycle.rebuildSessionBootstrap || lifecycle.sessionBootstrap) {
+				const saved = core.metaGet(checkpointKey);
+				const baseline = saved?.startsWith(scope) ? saved.slice(scope.length) : undefined;
+				const pendingUsage = baseline === "pending-usage";
+				const missingBaseline =
+					baseline === undefined && !lifecycle.sessionBootstrap && lifecycle.rebuildSessionBootstrap !== undefined;
+				const numericBaseline =
+					baseline !== undefined &&
+					baseline !== "pending" &&
+					baseline !== "pending-usage" &&
+					baseline !== "sent-unknown"
+						? Number(baseline)
+						: undefined;
+				resend =
+					context.compacted ||
+					baseline === "pending" ||
+					pendingUsage ||
+					missingBaseline ||
+					(numericBaseline !== undefined && context.usage !== undefined && context.usage.percent < numericBaseline);
+				pendingUnknownUsage = (context.compacted || pendingUsage || missingBaseline) && context.usage === undefined;
+				if (resend) core.metaSet(checkpointKey, `${scope}${pendingUnknownUsage ? "pending-usage" : "pending"}`);
+			}
+			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
 		} catch (error) {
 			try {
 				await tail.close();
@@ -3668,7 +3819,12 @@ class OriginActor {
 			);
 			return;
 		}
-		const preamble = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context);
+		const base = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context, resend);
+		const preamble = await this.#withRebuiltBootstrap(base, binding.sessionId, epoch, lifecycle);
+		const systemPreamble = [preamble.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n");
+		let carriesBootstrap = !!lifecycle.sessionBootstrap || base.text !== preamble.text;
+		const expectedRebuild =
+			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
@@ -3678,7 +3834,15 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
-				...(preamble.text ? { systemPreamble: preamble.text } : {}),
+				...(systemPreamble ? { systemPreamble } : {}),
+				...(base.text !== preamble.text
+					? {
+							systemPreambleWithoutRebuild: [base.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n"),
+							onRebuildOmitted: () => {
+								carriesBootstrap = false;
+							},
+						}
+					: {}),
 				...(lifecycle.sendModelFallback ? { model: lifecycle.sendModelFallback } : {}),
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
@@ -3694,9 +3858,29 @@ class OriginActor {
 				},
 			});
 			tail.correlate(opRef, receipt);
-			this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, opRef));
+			// An accepted fallback that omitted the rebuilt bootstrap must keep the
+			// resend pending and must not consume the refresh retry state.
+			const omittedRebuild = expectedRebuild && !carriesBootstrap;
+			this.#manager.database.transaction((tx) => {
+				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
+				if (omittedRebuild) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}pending`);
+					return;
+				}
+				if (carriesBootstrap) {
+					// The provider may still fail before committing a bootstrap-bearing
+					// prompt. Keep the pending checkpoint until terminal_ok, then consume
+					// it even when usage is unavailable.
+					current.bootstrapBaseline = {
+						key: checkpointKey,
+						value: `${scope}${context.usage !== undefined ? context.usage.percent : "sent-unknown"}`,
+					};
+				} else if (context.usage !== undefined && !resend && lifecycle.rebuildSessionBootstrap) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
+				}
+			});
 			this.#manager.recordSessionReady(this.originKey);
-			if (preamble.next) this.#personaPreamble.set(binding.sessionId, preamble.next);
+			if (preamble.next && !omittedRebuild) this.#personaPreamble.set(binding.sessionId, preamble.next);
 			this.#bindFailures = 0;
 			this.#bindEpochPoisoned = false;
 			this.#clearBindWedgeProbe();
@@ -5142,27 +5326,43 @@ class OriginActor {
 
 	async #statusOf(bound: BoundTurn): Promise<StatusReport> {
 		const base = { sessionId: bound.sessionId, repo: this.#manager.repo, opRef: bound.turn.opRef };
-		if (!bound.tail || bound.detached) return await this.#manager.port.status(base);
+		const tail = bound.tail && !bound.detached ? bound.tail : undefined;
+		if (!tail) return await this.#manager.port.status(base);
+		const epoch = tail.connectionEpoch;
+		// An attached relay with no connection lost its stream: the outage streak starts now (#969).
+		if (epoch === undefined) {
+			this.#recordRelayUnavailable(bound, "stream_lost");
+			return await this.#manager.port.status(base);
+		}
+		// A closed relay is not retried until this handle reconnects under a new epoch (#969).
+		if (bound.relayDown?.tail === tail && bound.relayDown.epoch === epoch) return await this.#manager.port.status(base);
 		try {
-			const report = await this.#manager.port.status({ ...base, relay: bound.tail });
+			const report = await this.#manager.port.status({ ...base, relay: tail });
 			// Clear relay unavailable tracker on successful relay/status answer (#766)
 			this.#manager.database.core.metaDelete(relayUnavailableTrackerKey(bound.turn.opRef));
 			return report;
 		} catch (error) {
 			if (!isRelayTransportFailure(error)) throw error;
-			this.#manager.log(
-				`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-				"error",
-			);
-			// Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
-			// Record only the first unavailable timestamp for the current unavailability streak;
-			// it is cleared on successful relay/status answer and scoped per op so it cannot leak.
-			const trackerKey = relayUnavailableTrackerKey(bound.turn.opRef);
-			if (this.#manager.database.core.metaGet(trackerKey) === undefined) {
-				this.#manager.database.core.metaSet(trackerKey, this.#manager.now().toString());
-			}
+			// Only a confirmed closure skips the epoch; a timed-out read leaves the stream open, so the next read re-probes.
+			if (error instanceof RelayClosedError) bound.relayDown = { tail, epoch };
+			this.#recordRelayUnavailable(bound, safeDiagnostic(error));
 			return await this.#manager.port.status(base);
 		}
+	}
+
+	/**
+	 * Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
+	 * Records only the first unavailable timestamp of the streak; it is cleared on a
+	 * successful relay/status answer and scoped per op so it cannot leak.
+	 */
+	#recordRelayUnavailable(bound: BoundTurn, detail: string): void {
+		const trackerKey = relayUnavailableTrackerKey(bound.turn.opRef);
+		if (this.#manager.database.core.metaGet(trackerKey) !== undefined) return;
+		this.#manager.database.core.metaSet(trackerKey, this.#manager.now().toString());
+		this.#manager.log(
+			`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${detail}`,
+			"warn",
+		);
 	}
 
 	async #reconcileBound(bound: BoundTurn, knownReport?: StatusReport): Promise<void> {
@@ -5309,6 +5509,9 @@ class OriginActor {
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
 		try {
+			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
+				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
 				// for this correlation is the answer. Original operation output is
@@ -5389,7 +5592,13 @@ class OriginActor {
 					// trigger with one notice instead of holding the turn forever.
 					text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
 				}
-				await bound.lifecycle.onTerminal?.({ ...bound, text, status: report });
+				if (bound.lifecycle.onTerminal) {
+					// A recovered callback may still be awaiting files or handoffs. Never
+					// let the sweep use an earlier attempt's seal during that interval.
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			} else if (!bound.retired || bound.answerWanted) {
 				if (bound.agentErrorRetryScheduled) return;
 				const openTool = bound.openTool && {
@@ -5437,12 +5646,18 @@ class OriginActor {
 				}
 				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
 				if (!this.#stillTracked(bound)) return;
-				await bound.lifecycle.onFailure?.({
-					...bound,
-					error: terminalError(report, openTool, failedTurnEvidence),
-					status: report,
-					...(recoveredText ? { recoveredText } : {}),
-				});
+				if (bound.lifecycle.onFailure) {
+					// A recovered answer is delivered through the terminal slot like
+					// onTerminal's plan; seal it before completing the trigger (#951).
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onFailure({
+						...bound,
+						error: terminalError(report, openTool, failedTurnEvidence),
+						status: report,
+						...(recoveredText ? { recoveredText } : {}),
+					});
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			}
 		} catch (error) {
 			this.#manager.log(
@@ -5496,7 +5711,11 @@ class OriginActor {
 		// failure diagnostic may have been delivered under another turn identity;
 		// only this row's claim satisfies the trigger's answer slot.
 		await this.#notifySettled(bound);
-		if (completed === 0) return;
+		if (completed === 0) {
+			// Another store may have reconciled a sealed plan during recovery.
+			if (this.#manager.database.inbox.turnRow(bound.turn.opRef)?.state === "done") await this.#forgetClosed(bound);
+			return;
+		}
 		// A steer issued into this turn whose answer tore: try the clientRef one
 		// more time now that the turn is over (the runtime still holds the
 		// recorded outcome). What stays unresolved is held on this op-ref for
@@ -5568,25 +5787,31 @@ class OriginActor {
 		epoch: number,
 		lifecycle: PersonaTurnLifecycle,
 		context: PreparedContext,
-	): { readonly text?: string; readonly next?: PersonaPreambleState } {
+		resend: boolean,
+	): { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string } {
 		const persona = lifecycle.systemPreamble;
 		if (!persona) return lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {};
 		const signature = createHash("sha256").update(persona).digest("hex");
 		const contextPercent = context.usage?.percent;
 		const previous = this.#personaPreamble.get(sessionId);
+		// A restart loses the local baseline, not the persisted bootstrap completion.
+		// A persona change can also coincide with evidence of history loss.
+		const contextLoss = context.compacted
+			? "compacted"
+			: resend || (previous && contextPercent !== undefined && contextPercent < previous.contextPercent)
+				? "context_shrank"
+				: undefined;
 		const reason = !previous
 			? "first"
 			: previous.signature !== signature
 				? "changed"
-				: context.compacted
-					? "compacted"
+				: contextLoss
+					? contextLoss
 					: contextPercent === undefined
 						? "usage_unknown"
-						: contextPercent < previous.contextPercent
-							? "context_shrank"
-							: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
-								? "refresh"
-								: undefined;
+						: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
+							? "refresh"
+							: undefined;
 		if (reason === undefined && previous && contextPercent !== undefined)
 			return {
 				...(lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {}),
@@ -5598,7 +5823,32 @@ class OriginActor {
 		return {
 			text: lifecycle.sessionBootstrap ? `${persona}\n\n${lifecycle.sessionBootstrap}` : persona,
 			next: { signature, contextPercent: contextPercent ?? 0, sendsSince: 0 },
+			contextLoss,
 		};
+	}
+
+	async #withRebuiltBootstrap(
+		preamble: { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string },
+		sessionId: string,
+		epoch: number,
+		lifecycle: PersonaTurnLifecycle,
+	): Promise<{ readonly text?: string; readonly next?: PersonaPreambleState }> {
+		if (!preamble.contextLoss) return preamble;
+		if (!preamble.text || lifecycle.sessionBootstrap || !lifecycle.rebuildSessionBootstrap) return preamble;
+		try {
+			const bootstrap = await lifecycle.rebuildSessionBootstrap();
+			if (!bootstrap) return preamble;
+			this.#manager.log(
+				`persona_bootstrap_resent origin=${this.originKey} epoch=${epoch} session=${sessionId} reason=${preamble.contextLoss} bytes=${Buffer.byteLength(bootstrap, "utf8")}`,
+			);
+			return { ...preamble, text: `${preamble.text}\n\n${bootstrap}` };
+		} catch (error) {
+			this.#manager.log(
+				`persona_bootstrap_resend_failed origin=${this.originKey} epoch=${epoch} session=${sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+			return preamble;
+		}
 	}
 
 	/**
@@ -5649,7 +5899,6 @@ class OriginActor {
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
 		if (unresolved && belowLine) {
 			// The earlier run landed: the context is compacted and the persona goes back in.
-			database.core.metaDelete(unresolvedKey);
 			this.#manager.log(
 				`persona_compaction_resolved origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage!.tokens} evidence=context_below_line`,
 			);
@@ -5701,11 +5950,14 @@ class OriginActor {
 			);
 		// Answered, or a first run that never reached the host (refused before
 		// dispatch, frame never written): nothing is left compacting.
-		database.core.metaDelete(unresolvedKey);
-		// A barrier that compacted put the persona out of the context whatever its size.
-		if (unresolved && status !== "succeeded") return await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
-		if (unresolved) return { compacted: true };
+		// For compacted results the caller releases the fence after recording intent.
 		if (status === "succeeded") return { compacted: true };
+		if (unresolved) {
+			const result = await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
+			if (!result.compacted) database.core.metaDelete(unresolvedKey);
+			return result;
+		}
+		database.core.metaDelete(unresolvedKey);
 		return { ...(usage ? { usage } : {}), compacted: false };
 	}
 
