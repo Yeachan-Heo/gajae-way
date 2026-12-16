@@ -1131,6 +1131,19 @@ export class WorkLaneManager {
 				reasonCode: "lane_base_already_bound",
 				name: input.name,
 			});
+		if (job?.lane.repository !== undefined) {
+			// Base-version repo lanes could persist a lexical path through a symlinked
+			// lanes directory before the host rejected that cwd. Canonicalize the
+			// stored path before binding or retrying so the host receives the real path.
+			const canonicalWorktreePath = canonicalPathIncludingMissing(job.lane.worktreePath);
+			if (canonicalWorktreePath !== job.lane.worktreePath) {
+				assertOutsideServiceDirectory(this.#options.serviceDirectory, canonicalWorktreePath, input.name);
+				job = Object.freeze({
+					...job,
+					lane: Object.freeze({ ...job.lane, worktreePath: canonicalWorktreePath }),
+				});
+			}
+		}
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",
@@ -4294,14 +4307,14 @@ async function createWorktreeFromRepo(
 ): Promise<CreatedRepoWorktree> {
 	const absoluteLaneRoot = resolve(laneRoot);
 	const lanesDir = join(absoluteLaneRoot, "lanes");
-	const worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
+	let worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, repositoryPath, laneName);
-	const { mkdir, rm } = await import("node:fs/promises");
+	const { mkdir, realpath, rm } = await import("node:fs/promises");
 	let ownsRepositoryPath = false;
 	let ownsWorktreePath = false;
 	let worktreeAddAttempted = false;
@@ -4309,6 +4322,11 @@ async function createWorktreeFromRepo(
 
 	try {
 		await mkdir(lanesDir, { recursive: true });
+		// Follow a symlinked lanes directory so the bound cwd is the host's
+		// canonical path instead of a path the session host silently rewrites (#975).
+		const canonicalLanesDir = await realpath(lanesDir);
+		worktreePath = join(canonicalLanesDir, Buffer.from(laneName, "utf8").toString("hex"));
+		assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 		try {
 			await mkdir(worktreePath);
 		} catch (error) {

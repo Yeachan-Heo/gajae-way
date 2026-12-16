@@ -67,6 +67,7 @@ import {
 	deterministicInterimDeliveryId,
 	isRelayTransportFailure,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
+	RelayClosedError,
 	TailCapacityError,
 	type TailFrame,
 	type TailHandle,
@@ -725,6 +726,8 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
+	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
 }
 
@@ -1929,6 +1932,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	lifecycle: PersonaTurnLifecycle;
 	retired: boolean;
 	detached: boolean;
+	/** Relay handle and connection epoch confirmed closed on a status read; status skips that relay until it reconnects (#969). */
+	relayDown?: { readonly tail: TailHandle; readonly epoch: number };
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
 	tailTerminalObserved: boolean;
 	/** A consumer-visible reply closed this turn's steer window, even if terminal settlement is still arriving. */
@@ -5321,27 +5326,43 @@ class OriginActor {
 
 	async #statusOf(bound: BoundTurn): Promise<StatusReport> {
 		const base = { sessionId: bound.sessionId, repo: this.#manager.repo, opRef: bound.turn.opRef };
-		if (!bound.tail || bound.detached) return await this.#manager.port.status(base);
+		const tail = bound.tail && !bound.detached ? bound.tail : undefined;
+		if (!tail) return await this.#manager.port.status(base);
+		const epoch = tail.connectionEpoch;
+		// An attached relay with no connection lost its stream: the outage streak starts now (#969).
+		if (epoch === undefined) {
+			this.#recordRelayUnavailable(bound, "stream_lost");
+			return await this.#manager.port.status(base);
+		}
+		// A closed relay is not retried until this handle reconnects under a new epoch (#969).
+		if (bound.relayDown?.tail === tail && bound.relayDown.epoch === epoch) return await this.#manager.port.status(base);
 		try {
-			const report = await this.#manager.port.status({ ...base, relay: bound.tail });
+			const report = await this.#manager.port.status({ ...base, relay: tail });
 			// Clear relay unavailable tracker on successful relay/status answer (#766)
 			this.#manager.database.core.metaDelete(relayUnavailableTrackerKey(bound.turn.opRef));
 			return report;
 		} catch (error) {
 			if (!isRelayTransportFailure(error)) throw error;
-			this.#manager.log(
-				`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-				"warn",
-			);
-			// Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
-			// Record only the first unavailable timestamp for the current unavailability streak;
-			// it is cleared on successful relay/status answer and scoped per op so it cannot leak.
-			const trackerKey = relayUnavailableTrackerKey(bound.turn.opRef);
-			if (this.#manager.database.core.metaGet(trackerKey) === undefined) {
-				this.#manager.database.core.metaSet(trackerKey, this.#manager.now().toString());
-			}
+			// Only a confirmed closure skips the epoch; a timed-out read leaves the stream open, so the next read re-probes.
+			if (error instanceof RelayClosedError) bound.relayDown = { tail, epoch };
+			this.#recordRelayUnavailable(bound, safeDiagnostic(error));
 			return await this.#manager.port.status(base);
 		}
+	}
+
+	/**
+	 * Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
+	 * Records only the first unavailable timestamp of the streak; it is cleared on a
+	 * successful relay/status answer and scoped per op so it cannot leak.
+	 */
+	#recordRelayUnavailable(bound: BoundTurn, detail: string): void {
+		const trackerKey = relayUnavailableTrackerKey(bound.turn.opRef);
+		if (this.#manager.database.core.metaGet(trackerKey) !== undefined) return;
+		this.#manager.database.core.metaSet(trackerKey, this.#manager.now().toString());
+		this.#manager.log(
+			`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${detail}`,
+			"warn",
+		);
 	}
 
 	async #reconcileBound(bound: BoundTurn, knownReport?: StatusReport): Promise<void> {

@@ -34,6 +34,7 @@ import {
 	initializeTestBrokerAuthority,
 	noRelay,
 	ScriptedSessionPort,
+	ScriptedTailHandle,
 	scriptedRelay,
 } from "./session-port.fake";
 
@@ -2451,6 +2452,161 @@ for (const stalled of [
 		expect(submissions).toBe(stalled === "busy-retry" ? 2 : 1);
 	});
 }
+
+test("request warns once per relay outage and resets the warning only after a relay read succeeds (#969)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, { sessionId: "sdk-1", repo, originKey: "warn-once", epoch: 0 });
+	let cliReports = 0;
+	const run: CliRunner = async (args) => {
+		if (args.includes("status")) {
+			cliReports += 1;
+			const terminal = cliReports >= 6;
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						operationRef: "gw-warn-1",
+						status: terminal
+							? {
+									status: "terminal_ok",
+									clientRef: "gw-warn-1",
+									outcome: { kind: "stopped", reason: "end_turn", provenance: "agent_end" },
+								}
+							: { status: "in_flight", clientRef: "gw-warn-1" },
+						summary: { completed: terminal },
+					},
+				}),
+				stderr: "",
+			};
+		}
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const handle = new ScriptedTailHandle({ sessionId: "sdk-1", brokerGeneration: 0, repo }, () => {});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const status = port.status.bind(port);
+	port.attachTail = async () => handle;
+	port.send = async (input) => ({
+		sessionId: input.sessionId,
+		operationRef: input.opRef,
+		acceptedAt: new Date().toISOString(),
+		taskKey: input.opRef,
+	});
+	port.fetchLastAssistant = async () => ({ text: "landed", pages: 1, complete: true });
+	let relayReads = 0;
+	port.status = async (input) => {
+		if (!input.relay) return await status(input);
+		relayReads++;
+		// Three closures, one successful read, then another closure: exactly two warnings.
+		if (relayReads === 4) {
+			handle.reconnect();
+			return { operationRef: "gw-warn-1", status: { status: "in_flight" }, summaryCompleted: false };
+		}
+		if (relayReads < 4) {
+			handle.reconnect();
+			throw new RelayClosedError("sdk-1", "relay unavailable", false);
+		}
+		// The last failure leaves the epoch alone: that epoch is now skipped.
+		throw new RelayClosedError("sdk-1", "relay unavailable", false);
+	};
+	const warnings: string[] = [];
+	const originalWarn = console.warn;
+	console.warn = (...args: unknown[]) => {
+		const line = args.map(String).join(" ");
+		if (line.startsWith("status_relay_unavailable ")) warnings.push(line);
+	};
+	try {
+		const result = await port.request({ sessionId: "sdk-1", repo, text: "go", opRef: "gw-warn-1", pollMs: 0 });
+		expect(result.status.status.status).toBe("terminal_ok");
+	} finally {
+		console.warn = originalWarn;
+	}
+	expect(relayReads).toBe(5);
+	expect(warnings).toHaveLength(2);
+});
+
+test("a relay stream with no epoch logs one outage warning while falling back to the CLI (#969)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, { sessionId: "sdk-1", repo, originKey: "no-epoch", epoch: 0 });
+	let cliReports = 0;
+	const run: CliRunner = async (args) => {
+		if (args.includes("status")) {
+			cliReports += 1;
+			const terminal = cliReports >= 4;
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						operationRef: "gw-noepoch-1",
+						status: terminal
+							? {
+									status: "terminal_ok",
+									clientRef: "gw-noepoch-1",
+									outcome: { kind: "stopped", reason: "end_turn", provenance: "agent_end" },
+								}
+							: { status: "in_flight", clientRef: "gw-noepoch-1" },
+						summary: { completed: terminal },
+					},
+				}),
+				stderr: "",
+			};
+		}
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const handle = new ScriptedTailHandle({ sessionId: "sdk-1", brokerGeneration: 0, repo }, () => {});
+	handle.disconnect();
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: run,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const status = port.status.bind(port);
+	port.attachTail = async () => handle;
+	port.send = async (input) => ({
+		sessionId: input.sessionId,
+		operationRef: input.opRef,
+		acceptedAt: new Date().toISOString(),
+		taskKey: input.opRef,
+	});
+	port.fetchLastAssistant = async () => ({ text: "landed", pages: 1, complete: true });
+	let relayReads = 0;
+	port.status = async (input) => {
+		if (input.relay) {
+			relayReads++;
+			throw new Error("relay probe without an epoch");
+		}
+		return await status(input);
+	};
+	const warnings: string[] = [];
+	const originalWarn = console.warn;
+	console.warn = (...args: unknown[]) => {
+		const line = args.map(String).join(" ");
+		if (line.startsWith("status_relay_unavailable ")) warnings.push(line);
+	};
+	let result: Awaited<ReturnType<typeof port.request>>;
+	try {
+		result = await port.request({ sessionId: "sdk-1", repo, text: "go", opRef: "gw-noepoch-1", pollMs: 0 });
+	} finally {
+		console.warn = originalWarn;
+	}
+	expect(result.status.status.status).toBe("terminal_ok");
+	expect(relayReads).toBe(0);
+	expect(cliReports).toBeGreaterThanOrEqual(4);
+	expect(warnings).toHaveLength(1);
+});
 
 // Issue #9: the bounded request wait was a fixed wall-clock cap. Long monitor
 // turns (canonicalize, townhall) legitimately run 25-40 minutes while emitting
