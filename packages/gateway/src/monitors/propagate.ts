@@ -1417,6 +1417,16 @@ export class MonitorPropagator {
 						if (!this.#database.monitors.isScheduledSlot(row)) continue;
 						const rowPeriod = cronPeriodMs(monitor, row.fired_at);
 						if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
+						// A saved pointer may come from a pre-send attach timeout. Resolve
+						// the exact operation before fencing: only authoritative no-send
+						// evidence retires the pointer and lets the stale slot be skipped;
+						// otherwise keep the pointer and recovery identity.
+						const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+						const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
+						if (prior) {
+							if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) continue;
+							this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw));
+						}
 						const successor = this.#database.transaction((tx) =>
 							this.#database.monitors.eventSkipForNewerSlot(tx, row.event_id, leaseId, batchId, now()),
 						);
@@ -1435,13 +1445,23 @@ export class MonitorPropagator {
 					: undefined;
 				const period = slot && cronPeriodMs(monitor, slot.fired_at);
 				const deadline = slot && period ? Date.parse(slot.fired_at) + period : undefined;
-				if (period && period <= 2_147_483_647) {
-					periodAlarm = setTimeout(() => {
-						console.warn(
-							`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
-						);
-					}, period);
-					periodAlarm.unref();
+				if (period) {
+					let remaining = period;
+					const armPeriodAlarm = () => {
+						const delay = Math.min(remaining, 2_147_483_647);
+						periodAlarm = setTimeout(() => {
+							remaining -= delay;
+							if (remaining > 0) {
+								if (!this.#closing) armPeriodAlarm();
+								return;
+							}
+							console.warn(
+								`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
+							);
+						}, delay);
+						periodAlarm.unref();
+					};
+					armPeriodAlarm();
 				}
 				if (!resumeTurn) {
 					const liveSessionId = this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId;
@@ -1724,12 +1744,21 @@ export class MonitorPropagator {
 				// Build turn with sizeRolled tracking from #738
 				const savedRaw = this.#database.core.metaGet(authoringTurnKey(authoringEventIds[0] ?? ""));
 				const savedTurn = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
+				const priorManualCron = (resumeTurn ?? savedTurn)?.manualCron;
+				// Base pointers predate manualCron. Once a base retention sweep deleted
+				// the slot row, a slotless pointer is indistinguishable from a manual
+				// one; bound markerless recovery without mutating its stored identity.
+				const markerlessCronRecovery =
+					monitor.trigger.kind === "cron" &&
+					slot === undefined &&
+					priorManualCron === undefined &&
+					(resumeTurn !== undefined || savedTurn !== undefined || reusedOpRef !== undefined);
 				const turn: AuthoringTurnPointer = {
 					sessionId,
 					opRef,
 					eventIds: authoringEventIds,
 					...(monitor.trigger.kind === "cron"
-						? { manualCron: reusedOpRef === undefined || slot ? !slot : (resumeTurn ?? savedTurn)?.manualCron }
+						? { manualCron: reusedOpRef === undefined || slot ? !slot : priorManualCron }
 						: {}),
 					...(resumeTurn?.sizeRolled || (reusedOpRef !== undefined && savedTurn?.sizeRolled)
 						? { sizeRolled: true }
@@ -1763,8 +1792,11 @@ export class MonitorPropagator {
 					opRef,
 					...(deadline !== undefined
 						? { maxWaitMs: Math.max(0, deadline - now()) }
-						: turn.manualCron === false && (resumeTurn || replayedBatch)
-							? { maxWaitMs: 0 } // Only known scheduled turns are probe-only after slot retention.
+						: (monitor.trigger.kind === "cron" &&
+									turn.manualCron === false &&
+									(resumeTurn || replayedBatch || reusedOpRef !== undefined)) ||
+								markerlessCronRecovery
+							? { maxWaitMs: 0 } // Scheduled and markerless upgrades are probe-only after slot retention.
 							: {}),
 					...(reusedOpRef === undefined && this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined
 						? { sampleContext: true }

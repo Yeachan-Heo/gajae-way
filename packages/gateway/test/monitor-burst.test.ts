@@ -6,7 +6,7 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { Store } from "../src/store";
-import { sessionPortFromScript } from "./session-port.fake";
+import { attachTestBrokerOwnership, sessionPortFromScript } from "./session-port.fake";
 
 test("hourly slots queued behind a stalled turn produce one newest-window report", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
@@ -320,6 +320,158 @@ test("coalesce preserves every event identity while using one authoring turn", a
 	} finally {
 		await pipeline?.drain();
 		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a pre-send attach timeout pointer is retired so a newer admitted slot supersedes it", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	const prompts: string[] = [];
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_, text) => {
+			prompts.push(text);
+			return JSON.stringify(
+				(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
+					eventId,
+					note: "recorded",
+				})),
+			);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "attach-timeout",
+		trigger: { kind: "cron", schedule: "15 * * * *", timezone: "UTC" },
+		eventTypes: ["changed"],
+		burstPolicy: "coalesce",
+		overlap: "queue",
+	});
+	const hour = 3_600_000;
+	const staleAt = Math.ceil(Date.now() / hour) * hour + 900_000;
+	const now = staleAt + hour;
+	const stale = crypto.randomUUID();
+	const newest = crypto.randomUUID();
+	const priorOpRef = crypto.randomUUID();
+	database.transaction((tx) => {
+		for (const [eventId, slotAt] of [
+			[stale, staleAt],
+			[newest, now],
+		] as const) {
+			expect(
+				database.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: new Date(slotAt).toISOString(),
+					eventId,
+					eventType: "changed",
+					payloadJson: "{}",
+					overlap: "queue",
+				}),
+			).toMatchObject({ admitted: true, skippedBy: undefined });
+		}
+		database.core.metaSet(
+			`monitor_authoring_turn:${stale}`,
+			JSON.stringify({ sessionId: "event-session", opRef: priorOpRef, eventIds: [stale] }),
+		);
+		database.monitors.failureRecord(tx, stale, "session_busy", "attach timeout before prompt send", {
+			sessionId: "event-session",
+			opRef: priorOpRef,
+		});
+		database.monitors.eventUpdate(tx, stale, "failed", "attach-timeout");
+	});
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+		now: () => now,
+	});
+	try {
+		await pipeline.reconcile();
+		await pipeline.drain();
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain(newest);
+		expect(prompts[0]).not.toContain(stale);
+		expect(database.monitors.eventGet(stale)).toMatchObject({ stage: "skipped", skipped_by: newest });
+		expect(database.monitors.eventGet(newest)?.stage).toBe("authored_no_delivery");
+		expect(database.core.metaGet(`monitor_authoring_turn:${stale}`)).toBeUndefined();
+	} finally {
+		await pipeline.drain();
+		database.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a cron period longer than the timer limit warns once in bounded chunks", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "yearly",
+		trigger: { kind: "cron", schedule: "0 0 1 1 *", timezone: "UTC" },
+		eventTypes: ["changed"],
+	});
+	const now = Date.parse("2027-01-01T00:00:00Z") + 1_000;
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<void>();
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_, text) => {
+			started.resolve();
+			await release.promise;
+			return JSON.stringify(
+				(JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>).map(({ eventId }) => ({
+					eventId,
+					note: "recorded",
+				})),
+			);
+		},
+	});
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+		now: () => now,
+	});
+	const callbacks: Array<() => void> = [];
+	const delays: number[] = [];
+	const fakeTimer = { unref: () => fakeTimer, ref: () => fakeTimer } as unknown as ReturnType<typeof setTimeout>;
+	const originalSetTimeout = globalThis.setTimeout;
+	const originalWarn = console.warn;
+	const warnings: string[] = [];
+	try {
+		console.warn = (...args: unknown[]) => warnings.push(args.map(String).join(" "));
+		globalThis.setTimeout = ((handler: Parameters<typeof setTimeout>[0], delay?: number, ...args: unknown[]) => {
+			if (delay !== undefined && delay > 1_000_000) {
+				delays.push(delay);
+				callbacks.push(() => {
+					if (typeof handler === "function") handler(...args);
+				});
+				return fakeTimer;
+			}
+			return originalSetTimeout(handler, delay, ...args);
+		}) as typeof setTimeout;
+		pipeline.submitSlot(monitor.monitorId, "changed", {}, new Date(now));
+		await started.promise;
+		let guard = 0;
+		while (callbacks.length && guard++ < 30) callbacks.shift()!();
+		expect(guard).toBeGreaterThan(1);
+		expect(delays[0]).toBe(2_147_483_647);
+		expect(delays.every((delay) => delay <= 2_147_483_647)).toBe(true);
+		expect(warnings.filter((warning) => warning.includes("monitor_origin_blocked"))).toHaveLength(1);
+	} finally {
+		console.warn = originalWarn;
+		globalThis.setTimeout = originalSetTimeout;
+		release.resolve();
+		await pipeline.drain();
+		database.close();
 		await rm(directory, { recursive: true, force: true });
 	}
 });

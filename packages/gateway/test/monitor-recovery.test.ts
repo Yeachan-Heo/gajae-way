@@ -3004,11 +3004,19 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		expect(result.statusCalls).toContainEqual({ sessionId: result.priorSessionId, opRef: result.priorOpRef });
 	}
 
-	test("a legacy slotless manual cron pointer keeps waiting on the same operation", async () => {
-		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight" });
+	test("a manual cron pointer keeps waiting on the same operation", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight", manualCron: true });
 		expectOldPointerStatus(result);
 		expect(result.requests).toBe(1);
 		expect(result.pointerAtPrompt()).toContain(result.priorOpRef);
+	});
+
+	test("a base scheduled pointer after slot retention is probe-only and keeps its operation identity", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight" });
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(0);
+		expect(result.pointerAtPrompt()).toBeUndefined();
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);
 	});
 
 	test("a known scheduled turn without a retained slot is probed without restarting a wait", async () => {
