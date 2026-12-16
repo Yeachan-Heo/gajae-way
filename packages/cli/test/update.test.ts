@@ -22,6 +22,7 @@ import { main } from "../src/main";
 import {
 	type AssetDownloader,
 	CORE_BINARIES,
+	defaultFetchLatestRelease,
 	isNewer,
 	KNOWN_BINARIES,
 	parseUpdateArgs,
@@ -29,6 +30,7 @@ import {
 	type ReleaseInfo,
 	type RunUpdateOptions,
 	releaseAssetName,
+	releaseLookupHeaders,
 	releaseRepo,
 	releaseVersion,
 	renderUpdate,
@@ -158,6 +160,61 @@ describe("update release metadata", () => {
 		expect(releaseRepo({})).toBe("Yeachan-Heo/gajae-way");
 		expect(releaseRepo({ GAJAEWAY_UPDATE_REPO: "VC-Kyeongmin/gajae-way" })).toBe("VC-Kyeongmin/gajae-way");
 		expect(releaseRepo({ GAJAEWAY_UPDATE_REPO: "  " })).toBe("Yeachan-Heo/gajae-way");
+	});
+
+	test("release lookup headers use GH_TOKEN first, then GITHUB_TOKEN", () => {
+		expect(releaseLookupHeaders({})).toEqual({
+			Accept: "application/vnd.github+json",
+			"X-GitHub-Api-Version": "2022-11-28",
+		});
+		expect(releaseLookupHeaders({ GH_TOKEN: "  " })).not.toHaveProperty("Authorization");
+		expect(releaseLookupHeaders({ GH_TOKEN: "ghu_primary", GITHUB_TOKEN: "ghu_fallback" })).toMatchObject({
+			Authorization: "Bearer ghu_primary",
+		});
+		expect(releaseLookupHeaders({ GITHUB_TOKEN: "ghu_fallback" })).toMatchObject({
+			Authorization: "Bearer ghu_fallback",
+		});
+	});
+
+	test("default release lookup sends auth and API headers and parses the release", async () => {
+		let seenUrl: string | undefined;
+		let seenHeaders: Record<string, string> | undefined;
+		const fetchFn = (async (url: string, init?: RequestInit) => {
+			seenUrl = url;
+			seenHeaders = init?.headers as Record<string, string>;
+			return new Response(
+				JSON.stringify({
+					tag_name: "v1.2.3",
+					assets: [{ name: DARWIN_ASSET, browser_download_url: "https://example.com/asset" }],
+				}),
+				{ status: 200 },
+			);
+		}) as unknown as typeof fetch;
+		const info = await defaultFetchLatestRelease("Yeachan-Heo/gajae-way", { GITHUB_TOKEN: "ghu_secret" }, fetchFn);
+		expect(seenUrl).toBe("https://api.github.com/repos/Yeachan-Heo/gajae-way/releases/latest");
+		expect(seenHeaders).toMatchObject({
+			Accept: "application/vnd.github+json",
+			Authorization: "Bearer ghu_secret",
+			"X-GitHub-Api-Version": "2022-11-28",
+		});
+		expect(info).toEqual({ tag: "v1.2.3", assets: [{ name: DARWIN_ASSET, url: "https://example.com/asset" }] });
+	});
+
+	test("rate-limited release lookup explains the token env vars without leaking the token", async () => {
+		for (const status of [403, 429]) {
+			const fetchFn = (async () => new Response(null, { status })) as unknown as typeof fetch;
+			let message = "";
+			try {
+				await defaultFetchLatestRelease("Yeachan-Heo/gajae-way", { GH_TOKEN: "ghu_top_secret" }, fetchFn);
+			} catch (error) {
+				message = error instanceof Error ? error.message : String(error);
+			}
+			expect(message).toContain(`HTTP ${status}`);
+			expect(message).toContain("rate limit");
+			expect(message).toContain("GH_TOKEN");
+			expect(message).toContain("GITHUB_TOKEN");
+			expect(message).not.toContain("ghu_top_secret");
+		}
 	});
 });
 

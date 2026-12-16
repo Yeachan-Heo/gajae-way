@@ -332,7 +332,9 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 	if (platform !== "darwin" && platform !== "linux")
 		throw new Error(`update supports darwin and linux release assets, not ${platform}`);
 	const repo = releaseRepo(deps.env ?? process.env);
-	const release = await (deps.fetchLatestRelease ?? defaultFetchLatestRelease)(repo);
+	const fetchLatestRelease: ReleaseFetcher =
+		deps.fetchLatestRelease ?? ((target) => defaultFetchLatestRelease(target, deps.env ?? process.env));
+	const release = await fetchLatestRelease(repo);
 	const latest = releaseVersion(release.tag);
 	if (latest === undefined) throw new Error(`latest release tag is not a version: ${release.tag}`);
 	const binDir = await resolveBinDir(options.args.binDir, deps.execPath ?? process.execPath);
@@ -584,11 +586,32 @@ async function stageRelease(asset: ReleaseAsset, deps: UpdateDeps): Promise<Stag
 	return { dir, names };
 }
 
-async function defaultFetchLatestRelease(repo: string): Promise<ReleaseInfo> {
-	const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-		headers: { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+export function releaseLookupHeaders(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
+	const headers: Record<string, string> = {
+		Accept: "application/vnd.github+json",
+		"X-GitHub-Api-Version": "2022-11-28",
+	};
+	const token = env.GH_TOKEN?.trim() || env.GITHUB_TOKEN?.trim();
+	if (token) headers.Authorization = `Bearer ${token}`;
+	return headers;
+}
+
+export async function defaultFetchLatestRelease(
+	repo: string,
+	env: NodeJS.ProcessEnv = process.env,
+	fetchFn: typeof fetch = fetch,
+): Promise<ReleaseInfo> {
+	const response = await fetchFn(`https://api.github.com/repos/${repo}/releases/latest`, {
+		headers: releaseLookupHeaders(env),
 	});
-	if (!response.ok) throw new Error(`release lookup failed: HTTP ${response.status} for ${repo}/releases/latest`);
+	if (!response.ok) {
+		const rateLimited = response.status === 403 || response.status === 429;
+		throw new Error(
+			`release lookup failed: HTTP ${response.status} for ${repo}/releases/latest${
+				rateLimited ? "; GitHub API rate limit exceeded — set GH_TOKEN or GITHUB_TOKEN to authenticate" : ""
+			}`,
+		);
+	}
 	const body = (await response.json()) as {
 		tag_name?: unknown;
 		assets?: Array<{ name?: unknown; browser_download_url?: unknown }>;
