@@ -71,7 +71,7 @@ import {
 } from "./compaction";
 import { readMonitorProcedure } from "./procedure";
 import type { MonitorRegistry } from "./registry";
-import { nextCronFire } from "./triggers/cron";
+import { cronMatches, nextCronFire } from "./triggers/cron";
 
 function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefined {
 	const trigger = monitor.trigger;
@@ -83,6 +83,23 @@ function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefin
 		trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
 	);
 	return next ? next.getTime() - from.getTime() : undefined;
+}
+
+/**
+ * Legacy scheduled slots carried exact cron-minute timestamps even after an
+ * older retention sweep deleted their monitor_slots row. Manual submissions
+ * carry ordinary arrival timestamps. This is only used for pre-marker pointers.
+ */
+function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
+	const trigger = monitor.trigger;
+	if (trigger.kind !== "cron") return false;
+	const at = new Date(firedAt);
+	if (!Number.isFinite(at.getTime()) || at.getUTCSeconds() !== 0 || at.getUTCMilliseconds() !== 0) return false;
+	try {
+		return cronMatches(trigger.schedule, at, trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+	} catch {
+		return false;
+	}
 }
 
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
@@ -1758,7 +1775,8 @@ export class MonitorPropagator {
 					monitor.trigger.kind === "cron" &&
 					slot === undefined &&
 					priorManualCron === undefined &&
-					(resumeTurn !== undefined || savedTurn !== undefined || reusedOpRef !== undefined);
+					(resumeTurn !== undefined || savedTurn !== undefined || reusedOpRef !== undefined) &&
+					claimed.every((row) => isCronSlotTimestamp(monitor, row.fired_at));
 				const turn: AuthoringTurnPointer = {
 					sessionId,
 					opRef,

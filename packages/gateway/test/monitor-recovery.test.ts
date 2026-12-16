@@ -2861,6 +2861,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		};
 		batchSize?: number;
 		withoutAuthority?: boolean;
+		firedAt?: string;
 	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-prior-pointer-"));
 		database = await Store.open(join(home, "gateway.db"));
@@ -2897,7 +2898,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 					monitorId: monitor.monitorId,
 					eventType: "test.event",
 					payloadJson: JSON.stringify({}),
-					firedAt: new Date().toISOString(),
+					firedAt: options.firedAt ?? new Date(Math.floor(Date.now() / 60_000) * 60_000 + 30_000).toISOString(),
 				});
 				db.monitors.eventUpdate(tx, id, "admitted");
 				db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
@@ -3012,7 +3013,10 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 	});
 
 	test("a base scheduled pointer after slot retention is probe-only and keeps its operation identity", async () => {
-		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight" });
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "in_flight",
+			firedAt: new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString(),
+		});
 		expectOldPointerStatus(result);
 		expect(result.requests).toBe(0);
 		expect(result.pointerAtPrompt()).toBeUndefined();
