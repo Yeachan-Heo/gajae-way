@@ -1154,9 +1154,14 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
-					if (command === "add" && args[0] === "--json" && args[1])
-						console.log(JSON.stringify(await client.request("monitor.add", JSON.parse(args[1]))));
-					else if (command === "update" && update)
+					if (command === "add" && args[0] === "--json" && args[1]) {
+						const spec = JSON.parse(args[1]) as { continuousCoverage?: unknown };
+						if (spec?.continuousCoverage === true && !client.negotiatedCapabilities.includes("monitor.coverage"))
+							throw new Error(
+								"gateway does not support continuousCoverage (missing capability monitor.coverage); restart it on a newer build first",
+							);
+						console.log(JSON.stringify(await client.request("monitor.add", spec)));
+					} else if (command === "update" && update)
 						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", update.params)));
 					else if (command === "list") {
 						const options = listOptions as ListOptions;

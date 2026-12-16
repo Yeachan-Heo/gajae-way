@@ -266,6 +266,8 @@ export class GajaewayClient {
 	 */
 	readonly #undelivered = new Map<string, Array<{ payload: unknown; frame: Frame }>>();
 	#negotiated?: Promise<void>;
+	/** Capabilities advertised by the gateway in the negotiated hello; empty before connect. */
+	negotiatedCapabilities: readonly string[] = [];
 	#requestTimeoutMs: number;
 	#negotiationTimeoutMs: number;
 	#clientName: string;
@@ -465,6 +467,10 @@ export class GajaewayClient {
 		for (const frame of frames) {
 			if (this.#disconnectError) break;
 			if (frame.type === "negotiated") {
+				const capabilities = (frame.payload as { capabilities?: unknown } | null)?.capabilities;
+				this.negotiatedCapabilities = Array.isArray(capabilities)
+					? capabilities.filter((capability): capability is string => typeof capability === "string")
+					: [];
 				this.#emit("__negotiated", frame.payload, frame);
 				continue;
 			}

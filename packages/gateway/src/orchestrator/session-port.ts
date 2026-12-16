@@ -318,6 +318,10 @@ export interface SessionSendInput {
 	readonly opRef: string;
 	/** Trusted bootstrap/policy material attached to this exact turn. */
 	readonly systemPreamble?: string;
+	/** The same preamble with only rebuilt context removed, used when the exact prompt frame is too large. */
+	readonly systemPreambleWithoutRebuild?: string;
+	/** Called after rebuilt context is omitted and before the prompt write fence. */
+	readonly onRebuildOmitted?: () => void;
 	readonly model?: GjcModelSelection;
 	readonly codingRegister?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
@@ -1699,7 +1703,14 @@ export class BrokerSessionPort implements SessionPort {
 						clientRef: input.opRef,
 						...(input.images?.length ? { images: input.images } : {}),
 					},
-					{ beforeWrite: input.beforeWrite, onPayloadTooLarge: input.onPayloadTooLarge },
+					{
+						beforeWrite: input.beforeWrite,
+						onPayloadTooLarge: input.onPayloadTooLarge,
+						...(input.systemPreambleWithoutRebuild !== undefined
+							? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
+							: {}),
+						onRebuildOmitted: input.onRebuildOmitted,
+					},
 				);
 			} catch (error) {
 				// The retry never reached the host (relay gone before the frame was
@@ -2363,7 +2374,7 @@ export class BrokerSessionPort implements SessionPort {
 				return await this.status({ ...target, relay });
 			} catch (error) {
 				if (!isRelayTransportFailure(error)) throw markSessionRequestStep(error, "status");
-				console.error(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
+				console.warn(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
 				try {
 					return await this.status(target);
 				} catch (fallbackError) {

@@ -223,6 +223,8 @@ export interface ChatSendParams {
 	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
+	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
+	readonly recovery?: boolean;
 	/** Platform event time, when available; ordering and age policy use this value. */
 	readonly receivedAt?: string;
 	/** Required for non-loopback origins; the gateway applies engagement policy. */
@@ -580,7 +582,34 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+export interface MonitorCoverageInterval {
+	from: string;
+	to: string;
+}
+export interface MonitorCoverageClaim extends MonitorCoverageInterval {
+	claimId: string;
+	evidence: string;
+	actor: "socket-peer" | "monitor";
+	eventType?: string;
+}
+export interface MonitorCoverageState {
+	pending: Array<{ eventId: string; eventType: string; interval: MonitorCoverageInterval }>;
+	gaps: Array<{
+		eventId: string;
+		eventType: string;
+		interval: MonitorCoverageInterval;
+		remaining: MonitorCoverageInterval[];
+		reason: string;
+		openedAt: string;
+		escalated: boolean;
+		claims: MonitorCoverageClaim[];
+	}>;
+	claims: MonitorCoverageClaim[];
+}
+
 export interface MonitorSpec {
+	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
 	/** Declared event types this monitor may emit (spec fact 19). */
@@ -1518,16 +1547,28 @@ export interface VerbCatalogV01 {
 		};
 	};
 	"monitor.inspect": {
-		params: { readonly monitorId: string };
+		params: { readonly monitorId: string; readonly coverageOffset?: number };
 		result: {
 			readonly monitor: MonitorRecord;
 			readonly schedule: MonitorScheduleProjection;
 			readonly recentEvents: readonly MonitorEventRecord[];
+			/** Optional for compatible gateways predating coverage support. */
+			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
+	"monitor.coverage.resolve": {
+		params: {
+			readonly monitorId: string;
+			readonly claimId: string;
+			readonly from: string;
+			readonly to: string;
+			readonly evidence: string;
+		};
+		result: { readonly done: true };
+	};
 	"monitor.settle": {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
@@ -1592,6 +1633,7 @@ export const VERBS_V01 = [
 	"monitor.update",
 	"monitor.list",
 	"monitor.inspect",
+	"monitor.coverage.resolve",
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",

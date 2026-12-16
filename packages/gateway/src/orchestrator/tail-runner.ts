@@ -144,6 +144,10 @@ export interface RelayRequestOptions {
 	readonly beforeWrite?: () => void;
 	/** Called synchronously when exact-envelope validation proves the request was not written. */
 	readonly onPayloadTooLarge?: (error: RelayPayloadTooLargeError) => void;
+	/** Alternative turn.prompt text with only rebuilt context removed. */
+	readonly promptTextWithoutRebuild?: string;
+	/** Called after the alternative frame passes validation, before beforeWrite. */
+	readonly onRebuildOmitted?: () => void;
 }
 
 export type RelayResponse = {
@@ -690,12 +694,32 @@ class ManagedTailHandle implements TailHandle {
 		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open", false);
 		const id = `gw-${this.brokerGeneration}-${++this.#requestSeq}`;
 		let serialized: string;
+		let rebuildOmitted = false;
 		try {
-			serialized = serializeRelayRequestFrame(this.sessionId, { type, id, connectionId, ...body });
+			try {
+				serialized = serializeRelayRequestFrame(this.sessionId, { type, id, connectionId, ...body });
+			} catch (error) {
+				if (
+					!(error instanceof RelayPayloadTooLargeError) ||
+					type !== "control_request" ||
+					body.operation !== "turn.prompt" ||
+					options?.promptTextWithoutRebuild === undefined
+				)
+					throw error;
+				serialized = serializeRelayRequestFrame(this.sessionId, {
+					type,
+					id,
+					connectionId,
+					...body,
+					input: { ...(body.input as Record<string, unknown>), text: options.promptTextWithoutRebuild },
+				});
+				rebuildOmitted = true;
+			}
 		} catch (error) {
 			if (error instanceof RelayPayloadTooLargeError) options?.onPayloadTooLarge?.(error);
 			throw error;
 		}
+		if (rebuildOmitted) options?.onRebuildOmitted?.();
 		options?.beforeWrite?.();
 		const timeoutMs = options?.timeoutMs ?? this.#runner.requestTimeoutMs;
 		return await new Promise<RelayResponse>((resolve, reject) => {
