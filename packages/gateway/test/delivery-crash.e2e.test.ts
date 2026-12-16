@@ -61,7 +61,11 @@ async function client(socketPath: string) {
 		},
 	});
 	const send = (value: unknown) => socket.write(`${JSON.stringify(value)}\n`);
-	send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	return { frames, send, close: () => socket.end() };
 }
 async function waitFor(frames: any[], predicate: (frame: any) => boolean) {

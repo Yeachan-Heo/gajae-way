@@ -61,7 +61,7 @@ import {
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { DeliveryService } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, DeliveryService } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -141,7 +141,7 @@ import {
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
-import type { ExpiredDeliveryRow } from "../store/groups/outbox";
+import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
@@ -238,6 +238,11 @@ interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
 	adapterDeclared?: boolean;
+	/**
+	 * Chat platform the adapter declared on hello. Used to route ledger replays
+	 * to the adapter that can actually deliver them; undefined for untyped clients.
+	 */
+	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -633,29 +638,24 @@ async function releaseOrTransferRestartDrain(runtime: Runtime, restartId: string
 	return (await runtime.personaSessions.cancelRestartDrain(restartId)) ? "cancelled" : "not_active";
 }
 
-async function waitForRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): Promise<void> {
+// Reconnect replays the durable outbox. Only a live dispatch needs time to ACK;
+// neither the age of the original reply nor a drain is evidence of failure.
+function awaitingRestartAck(delivery: DeliveryRow, now: number): boolean {
+	return delivery.state === "inflight" && now - Date.parse(delivery.updatedAt) < ACK_TIMEOUT_MS;
+}
+
+// Register before actor settlement, but wait only in the aggregate drain so
+// live replies reach the same deadline diagnostics as pre-drain deliveries.
+function trackRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): void {
 	const deliveryIds = terminalDeliveryId === null ? [] : terminalDeliveryIds(terminalDeliveryId);
 	if (deliveryIds.length === 0) return;
 	for (const id of deliveryIds) runtime.restartTerminalDeliveryIds.add(id);
-	let probeFailureLogged = false;
-	while (!runtime.stopping) {
-		try {
-			const deliveries = runtime.delivery.getMany(deliveryIds);
-			const settled =
-				deliveries.length === deliveryIds.length &&
-				deliveries.every((delivery) => delivery.state === "confirmed" || delivery.state === "expired");
-			for (const delivery of deliveries)
-				if (delivery.state === "confirmed" || delivery.state === "expired")
-					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-			if (settled) return;
-		} catch (error) {
-			if (!probeFailureLogged) {
-				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
-				probeFailureLogged = true;
-			}
-		}
-		if (!runtime.personaSessions.restartDrainActive) return;
-		await Bun.sleep(25);
+	try {
+		for (const delivery of runtime.delivery.getMany(deliveryIds))
+			if (delivery.state === "confirmed" || delivery.state === "expired")
+				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
+	} catch (error) {
+		console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
 	}
 }
 
@@ -664,10 +664,6 @@ async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Stor
 	let probeFailureLogged = false;
 	try {
 		for (const id of database.outbox.unsettledTerminalDeliveryIds()) runtime.restartTerminalDeliveryIds.add(id);
-		const deliveries = runtime.delivery.getMany([...runtime.restartTerminalDeliveryIds]);
-		for (const delivery of deliveries)
-			if (delivery.state === "confirmed" || delivery.state === "expired")
-				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
 	} catch (error) {
 		console.error(`restart terminal delivery index failed: ${diagnostic(error)}`);
 		return false;
@@ -676,12 +672,22 @@ async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Stor
 		const deliveryIds = [...runtime.restartTerminalDeliveryIds];
 		if (deliveryIds.length === 0) return true;
 		try {
+			const now = Date.now();
 			const deliveries = runtime.delivery.getMany(deliveryIds);
 			for (const delivery of deliveries)
 				if (delivery.state === "confirmed" || delivery.state === "expired")
 					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-			if (deliveries.length === deliveryIds.length && deliveries.every((delivery) => delivery.state === "confirmed"))
-				return true;
+			const ready =
+				deliveries.length === deliveryIds.length && !deliveries.some((delivery) => awaitingRestartAck(delivery, now));
+			if (ready || Date.now() >= deadline) {
+				for (const delivery of deliveries) {
+					if (!runtime.restartTerminalDeliveryIds.has(delivery.deliveryId)) continue;
+					console.warn(
+						`restart terminal delivery ${ready ? "deferred" : "unsettled"}: deliveryId=${safeDiagnosticField(delivery.deliveryId)} state=${delivery.state} adapter=${safeDiagnosticField(delivery.originKey.split("/")[0] ?? "unknown")} attempts=${delivery.attempts}`,
+					);
+				}
+				return ready;
+			}
 		} catch (error) {
 			if (!probeFailureLogged) {
 				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
@@ -1613,6 +1619,8 @@ async function handleFrame(
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
 			connection.adapterDeclared = reportedAdapter !== undefined;
+			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.adapterPlatform = reportedAdapter.platform;
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1650,8 +1658,17 @@ async function handleFrame(
 				}
 			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
-			for (const payload of sweep.payloads)
+			for (const payload of sweep.payloads) {
+				// Only replay deliveries for the platform this connection verified on
+				// hello. Untyped and mismatched connections must not receive another
+				// platform's delivery or refresh its ACK/retry clock.
+				if (connection.adapterPlatform === undefined || payload.origin.platform !== connection.adapterPlatform)
+					continue;
+				// Refresh the ledger before writing: restart.prepare must treat this
+				// replayed reply as actively in flight until confirmed or ACK timeout.
+				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+			}
 			return;
 		}
 		if (frame.type === "request") {
@@ -4731,7 +4748,7 @@ async function createInboundTurnLifecycle(
 	};
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
-		if (nonLoopback) await waitForRestartTerminalDelivery(runtime, terminalDeliveryId);
+		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
 		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does
