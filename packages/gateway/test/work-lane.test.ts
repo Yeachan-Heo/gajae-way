@@ -864,6 +864,33 @@ test("bind failures map causes and emit one redacted diagnostic each", async () 
 		if (label === "unknown fallback") expect(line).not.toContain("sk_live_123456789abcdef");
 	}
 });
+test("repo lanes canonicalize a symlinked lanes directory for session bind", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("symlink-lanes");
+	try {
+		const f = await fixture();
+		const realLanes = join(f.directory, "real-lanes");
+		await mkdir(realLanes, { recursive: true });
+		await symlink(realLanes, join(f.gajaewayHome, "lanes"));
+		const canonicalLanes = await realpath(realLanes);
+		const name = "symlinked-lane";
+		const canonicalWorktreePath = join(canonicalLanes, Buffer.from(name, "utf8").toString("hex"));
+		expect(managedLaneWorktreePath(f.gajaewayHome, name)).toBe(canonicalWorktreePath);
+
+		const result = await f.manager.start({ name, text: "work", repo: bareRepo });
+		expect(result.started).toBe(true);
+		expect(f.port.binds[0]?.repo).toBe(canonicalWorktreePath);
+		expect(f.job(name).lane.worktreePath).toBe(canonicalWorktreePath);
+		const toplevel = Bun.spawnSync(["git", "-C", canonicalWorktreePath, "rev-parse", "--show-toplevel"], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		expect(toplevel.exitCode).toBe(0);
+		expect(toplevel.stdout?.toString().trim()).toBe(canonicalWorktreePath);
+	} finally {
+		await cleanup();
+	}
+});
+
 for (const model of ["startup-model", { preset: "startup-preset" }]) {
 	test(`proven startup model skips only the newly bound session's duplicate send model: ${JSON.stringify(model)}`, async () => {
 		const f = await fixture();

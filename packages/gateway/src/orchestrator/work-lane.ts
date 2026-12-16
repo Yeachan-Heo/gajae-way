@@ -4294,14 +4294,14 @@ async function createWorktreeFromRepo(
 ): Promise<CreatedRepoWorktree> {
 	const absoluteLaneRoot = resolve(laneRoot);
 	const lanesDir = join(absoluteLaneRoot, "lanes");
-	const worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
+	let worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, repositoryPath, laneName);
-	const { mkdir, rm } = await import("node:fs/promises");
+	const { mkdir, realpath, rm } = await import("node:fs/promises");
 	let ownsRepositoryPath = false;
 	let ownsWorktreePath = false;
 	let worktreeAddAttempted = false;
@@ -4309,6 +4309,11 @@ async function createWorktreeFromRepo(
 
 	try {
 		await mkdir(lanesDir, { recursive: true });
+		// Follow a symlinked lanes directory so the bound cwd is the host's
+		// canonical path instead of a path the session host silently rewrites (#975).
+		const canonicalLanesDir = await realpath(lanesDir);
+		worktreePath = join(canonicalLanesDir, Buffer.from(laneName, "utf8").toString("hex"));
+		assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 		try {
 			await mkdir(worktreePath);
 		} catch (error) {
