@@ -1,11 +1,23 @@
 import { createHash } from "node:crypto";
 import {
+	isSilentOutput,
 	type MonitorEventRecovery,
 	type MonitorProtocolFailureRecord,
 	PROTOCOL_FAILURE_REASONS,
 	type ProtocolFailureReason,
 } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
+import {
+	applyCoverage,
+	type CoverageClaim,
+	CoverageInputError,
+	type CoverageState,
+	coverageEnabledKey,
+	coverageInterval,
+	readCoverage,
+	saveCoverage,
+	subtractClaim,
+} from "../monitor-coverage";
 import type { WriteTx } from "../tx";
 
 export interface WebhookAdmissionReceipt {
@@ -175,6 +187,122 @@ export class MonitorsGroup {
 	constructor(core: StoreCore) {
 		this.#core = core;
 		this.#db = core.groupDb("monitors");
+	}
+
+	coverage(monitorId: string): CoverageState {
+		return readCoverage(this.#core, monitorId);
+	}
+
+	resolveCoverage(_tx: WriteTx, monitorId: string, input: Omit<CoverageClaim, "actor">): void {
+		const interval = coverageInterval(input);
+		if (
+			typeof input.claimId !== "string" ||
+			!input.claimId.trim() ||
+			input.claimId.length > 200 ||
+			typeof input.evidence !== "string" ||
+			!input.evidence.trim() ||
+			input.evidence.length > 1000
+		)
+			throw new CoverageInputError("coverage claim requires bounded identity and evidence");
+		const state = this.coverage(monitorId);
+		applyCoverage(state, {
+			...interval,
+			claimId: `socket:${input.claimId}`,
+			evidence: input.evidence,
+			actor: "socket-peer",
+		});
+		saveCoverage(this.#core, monitorId, state);
+	}
+
+	/** No dispatch or publication: only durable successful event evidence can subtract ranges. */
+	reconcileCoverage(_tx: WriteTx, monitorId: string): void {
+		const state = this.coverage(monitorId);
+		if (!state.pending.length) return;
+		const recorded = new Set(state.gaps.map((gap) => gap.eventId));
+		state.pending = state.pending.filter((entry) => {
+			const event = this.eventGet(entry.eventId);
+			// Once terminal, the gap alone tracks outstanding work. A retryable
+			// failure must stay pending so its eventual success can supply evidence.
+			if (
+				recorded.has(entry.eventId) &&
+				(!event || ["failed_no_retry", "skipped", "contract_unmet"].includes(event.stage))
+			)
+				return false;
+			// Quarantined rows are invisible to replay. Keep the obligation, not
+			// a pending reference that can never settle. Never mutate frozen history.
+			if (!event) {
+				this.#openCoverageGap(state, entry, this.eventGet(entry.eventId, true) ? "quarantined" : "history_expired");
+				return false;
+			}
+			if (event.stage !== "delivered" && event.stage !== "authored_no_delivery") return true;
+			if (event.stage === "authored_no_delivery") {
+				// Both silence and a completed poll without a delivery target settle here.
+				const note = this.authoredOutput(entry.eventId);
+				if (!note?.trim() || isSilentOutput(note)) {
+					this.#openCoverageGap(state, entry, "unverified_output");
+					return false;
+				}
+			}
+			applyCoverage(state, {
+				...entry.interval,
+				claimId: `event:${entry.eventId}`,
+				evidence: `monitor-event:${entry.eventId}`,
+				actor: "monitor",
+				eventType: entry.eventType,
+			});
+			return false;
+		});
+		saveCoverage(this.#core, monitorId, state);
+	}
+
+	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {
+		const state = this.coverage(monitorId);
+		const gap = state.gaps.find((gap) => gap.eventId === eventId);
+		if (!gap || gap.escalated || !gap.remaining.length) return false;
+		// Only a live, replayable event can still recover after quarantine or retention.
+		const event = this.eventGet(eventId);
+		if (event && !["failed_no_retry", "skipped", "contract_unmet", "authored_no_delivery"].includes(event.stage))
+			return false;
+		gap.escalated = true;
+		saveCoverage(this.#core, monitorId, state);
+		return true;
+	}
+
+	// Terminal reconciliation retires pending entries. Recovery needs the original
+	// admission interval, not just the fragments still outstanding in the gap.
+	#restoreCoveragePending(eventId: string): void {
+		const event = this.eventGet(eventId);
+		if (!event) return;
+		const state = this.coverage(event.monitor_id);
+		if (state.pending.some((entry) => entry.eventId === eventId)) return;
+		const gap = state.gaps.find((entry) => entry.eventId === eventId);
+		if (!gap) return;
+		state.pending.push({ eventId, eventType: gap.eventType, interval: gap.interval });
+		saveCoverage(this.#core, event.monitor_id, state);
+	}
+
+	#recordCoverageFailure(eventId: string, reason: string): void {
+		const event = this.eventGet(eventId);
+		if (!event || !["failed", "failed_no_retry", "skipped", "contract_unmet"].includes(event.stage)) return;
+		const state = this.coverage(event.monitor_id);
+		const entry = state.pending.find((entry) => entry.eventId === eventId);
+		if (!entry || !this.#openCoverageGap(state, entry, reason)) return;
+		saveCoverage(this.#core, event.monitor_id, state);
+	}
+
+	#openCoverageGap(state: CoverageState, entry: CoverageState["pending"][number], reason: string): boolean {
+		if (state.gaps.some((gap) => gap.eventId === entry.eventId)) return false;
+		const gap: CoverageState["gaps"][number] = {
+			...entry,
+			remaining: [entry.interval],
+			reason,
+			openedAt: new Date().toISOString(),
+			escalated: false,
+			claims: [],
+		};
+		for (const claim of state.claims) subtractClaim(gap, claim);
+		state.gaps.push(gap);
+		return true;
 	}
 
 	openCount(): number {
@@ -370,6 +498,11 @@ export class MonitorsGroup {
 	}
 
 	delete(tx: WriteTx, id: string): boolean {
+		this.reconcileCoverage(tx, id);
+		const state = this.coverage(id);
+		const discharged = new Set(state.gaps.filter((gap) => !gap.remaining.length).map((gap) => gap.eventId));
+		if (state.gaps.some((gap) => gap.remaining.length) || state.pending.some((entry) => !discharged.has(entry.eventId)))
+			throw new CoverageInputError("monitor coverage must finish or be resolved with evidence before removal");
 		return this.#db.prepare("DELETE FROM monitors WHERE monitor_id = ?").run(tx, id).changes > 0;
 	}
 
@@ -414,6 +547,13 @@ export class MonitorsGroup {
 			overlap?: "queue" | "skip";
 		},
 	): string | undefined {
+		const continuous =
+			this.#core.metaGet(coverageEnabledKey(row.monitorId)) === "true"
+				? (this.#db.prepare("SELECT enabled FROM monitors WHERE monitor_id = ?").get(row.monitorId) as
+						| { enabled: number }
+						| undefined)
+				: undefined;
+		const interval = continuous?.enabled ? coverageInterval(JSON.parse(row.payloadJson)?.coverage) : undefined;
 		if (row.overlap === "skip") this.#supersedeFailedPredecessors(tx, row.monitorId, row.eventId);
 		const predecessor =
 			row.overlap === "skip"
@@ -433,6 +573,12 @@ export class MonitorsGroup {
 				new Date().toISOString(),
 				...(row.overlap === "skip" ? [row.monitorId] : []),
 			) as { skipped_by: string | null } | null;
+		if (interval) {
+			const state = this.coverage(row.monitorId);
+			state.pending.push({ eventId: row.eventId, eventType: row.eventType, interval });
+			saveCoverage(this.#core, row.monitorId, state);
+			if (inserted?.skipped_by) this.#recordCoverageFailure(row.eventId, "overlap_skip");
+		}
 		return inserted?.skipped_by ?? undefined;
 	}
 
@@ -725,6 +871,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				"UPDATE monitor_events SET stage = ?, batch_id = COALESCE(?, batch_id), updated_at = ? WHERE event_id = ? AND stage <> 'contract_unmet'",
 			)
 			.run(tx, stage, batchId, new Date().toISOString(), eventId);
+		this.#recordCoverageFailure(eventId, stage);
 	}
 
 	settleForTurn(tx: WriteTx, turnId: string, stage: "delivered" | "authored"): void {
@@ -746,6 +893,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			(row.stage === "authored" || (row.stage === "failed_no_retry" && this.authoredOutput(eventId) !== undefined))
 		) {
 			this.eventUpdate(tx, eventId, "delivered");
+			if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 			return true;
 		}
 		if (stage === "authored" && row.stage === "authored") return false;
@@ -841,6 +989,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 			return { retried: false, reason: "dispatch_in_flight" };
 		}
+		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
 	}
 
@@ -851,13 +1000,13 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 */
 	eventReopenGivenUp(tx: WriteTx, eventId: string, now = Date.now()): boolean {
 		const nowIso = new Date(now).toISOString();
-		return (
-			this.#db
-				.prepare(
-					"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
-				)
-				.run(tx, nowIso, eventId, nowIso).changes > 0
-		);
+		const changed = this.#db
+			.prepare(
+				"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+			)
+			.run(tx, nowIso, eventId, nowIso).changes;
+		if (changed) this.#restoreCoveragePending(eventId);
+		return changed > 0;
 	}
 
 	eventsFailExpiredDelivery(
@@ -987,7 +1136,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	eventsAwaitingDispatch(monitorId: string): MonitorEventDbRow[] {
 		return this.#db
 			.prepare(
-				"SELECT * FROM monitor_events WHERE monitor_id = ? AND stage IN ('admitted','failed') ORDER BY fired_at, rowid",
+				`SELECT * FROM monitor_events WHERE monitor_id = ? AND stage IN ('admitted','failed') AND ${REPLAYABLE_MONITOR} ORDER BY fired_at, rowid`,
 			)
 			.all(monitorId) as MonitorEventDbRow[];
 	}
@@ -1091,6 +1240,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		options?: MonitorFailureOptions & { sessionId?: string; opRef?: string },
 	): void {
 		const protocolFailure = options?.protocolFailure;
+		this.#recordCoverageFailure(eventId, code);
 		if (protocolFailure) {
 			if (!(PROTOCOL_FAILURE_REASONS as readonly string[]).includes(protocolFailure.reason))
 				throw new Error("invalid monitor protocol failure reason");
@@ -1241,9 +1391,11 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): { events: number; slots: number } {
 		const events = this.#db
 			.prepare(
-				`SELECT event_id FROM monitor_events WHERE ${TERMINAL_MONITOR_EVENT} AND updated_at < ? AND ${REPLAYABLE_MONITOR} ORDER BY updated_at LIMIT ?`,
+				`SELECT event_id, monitor_id FROM monitor_events WHERE ${TERMINAL_MONITOR_EVENT} AND updated_at < ? AND ${REPLAYABLE_MONITOR} ORDER BY updated_at LIMIT ?`,
 			)
-			.all(cutoffs.historyCutoff, cutoffs.batch) as Array<{ event_id: string }>;
+			.all(cutoffs.historyCutoff, cutoffs.batch) as Array<{ event_id: string; monitor_id: string }>;
+		// Preserve success evidence even when retention runs before startup reconciliation.
+		for (const id of new Set(events.map((event) => event.monitor_id))) this.reconcileCoverage(tx, id);
 		for (const { event_id } of events) {
 			this.#db.prepare("DELETE FROM authored_outputs WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);

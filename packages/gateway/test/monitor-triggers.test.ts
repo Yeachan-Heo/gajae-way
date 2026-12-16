@@ -307,9 +307,66 @@ test("watcher and script honor allowlists and ActionGuard", async () => {
 		stopScript();
 		expect(output[0]).toContain("payload");
 		await expect(startScript([script, "rm -rf /"], 1, root, () => {})).rejects.toThrow();
+		const gjc = join(root, "gjc");
+		await writeFile(gjc, "#!/bin/sh\nexit 0\n");
+		await chmod(gjc, 0o755);
+		const alias = join(root, "alias");
+		await symlink(gjc, alias);
+		for (const path of [gjc, alias]) {
+			await expect(startScript([path, "-p"], 100_000, root, () => {})).rejects.toThrow("gjc sessions");
+			await expect(startScript([path, "sdk", "session", "create"], 100_000, root, () => {})).rejects.toThrow(
+				"gjc sessions",
+			);
+		}
+		const stopState = await startScript([alias, "state"], 100_000, root, () => {});
+		stopState();
 	} finally {
 		await rm(root, { recursive: true, force: true });
 		await rm(outside, { recursive: true, force: true });
+	}
+});
+
+test("startup disables a persisted script monitor refused by the guard instead of failing", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-runtime-refused-"));
+	const originalError = console.error;
+	const logs: string[] = [];
+	console.error = (line: unknown) => void logs.push(String(line));
+	let database: Store | undefined;
+	try {
+		const gjc = join(root, "gjc");
+		await writeFile(gjc, "#!/bin/sh\nexit 0\n");
+		await chmod(gjc, 0o755);
+		const validScript = join(root, "echo.sh");
+		await writeFile(validScript, "#!/bin/sh\necho payload\n");
+		await chmod(validScript, 0o755);
+		database = await Store.open(join(root, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const refused = registry.add({
+			name: "refused",
+			trigger: { kind: "script", command: [gjc, "-p"], intervalMs: 100_000 },
+			eventTypes: ["backlog.watch"],
+		});
+		const valid = registry.add({
+			name: "valid",
+			trigger: { kind: "script", command: [validScript], intervalMs: 100_000 },
+			eventTypes: ["backlog.watch"],
+		});
+		const runtime = new MonitorRuntime({ scriptRoot: root } as never, registry, {
+			submit: () => "event",
+			submitSlot: () => "event",
+		} as never);
+		try {
+			await runtime.start();
+			expect(registry.get(refused.monitorId)?.enabled).toBe(false);
+			expect(registry.get(valid.monitorId)?.enabled).toBe(true);
+			expect(logs).toContainEqual(expect.stringContaining(`monitor_invalid id=${refused.monitorId}`));
+		} finally {
+			await runtime.stop();
+		}
+	} finally {
+		console.error = originalError;
+		database?.close();
+		await rm(root, { recursive: true, force: true });
 	}
 });
 

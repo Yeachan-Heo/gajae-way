@@ -825,7 +825,7 @@ export class WorkLaneManager {
 				origin: callerPersona,
 				...(triggerMessageId ? { triggerMessageId } : {}),
 			};
-			console.error(
+			console.info(
 				`work_parent_resolved verb=${mode} name=${input.name} source=session kind=${mode === "start" ? "persona" : "none"}`,
 			);
 			return parent;
@@ -837,7 +837,7 @@ export class WorkLaneManager {
 			const resolved = this.#monitorTargetParent(callerMonitor);
 			const monitorLabel = callerMonitor.parentId ? ` monitor=${callerMonitor.parentId}` : "";
 			if ("parent" in resolved) {
-				console.error(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
+				console.info(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
 				return resolved.parent;
 			}
 			fallback = ` fallback=monitor_${resolved.reason}${monitorLabel}`;
@@ -860,7 +860,7 @@ export class WorkLaneManager {
 						origin: structuredClone(owner),
 						...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
 					};
-					console.error(
+					console.info(
 						`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
 					);
 					return parent;
@@ -869,7 +869,7 @@ export class WorkLaneManager {
 				/* Invalid owner origins cannot become report targets. */
 			}
 		}
-		console.error(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
+		console.info(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
 		return null;
 	}
 	#monitorTargetParent(monitorOrigin: OriginRef): { readonly parent: WorkParent } | { readonly reason: string } {
@@ -2582,7 +2582,7 @@ export class WorkLaneManager {
 					: settled.parent?.kind === "lane"
 						? `lane:${settled.parent.name}`
 						: "none";
-			console.error(`work_report decision=${settled.decision} parent=${parentLabel} reportId=${settled.reportId}`);
+			console.info(`work_report decision=${settled.decision} parent=${parentLabel} reportId=${settled.reportId}`);
 			if (settled.parent?.kind === "lane" && settled.decision === "reported")
 				console.error(
 					`lane_report_transition id=${settled.reportId} parent=${settled.parent.name} from=none to=pending reason=admitted`,
