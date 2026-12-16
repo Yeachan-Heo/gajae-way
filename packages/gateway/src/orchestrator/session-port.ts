@@ -50,6 +50,7 @@ import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn
 import {
 	isRelayTransportFailure,
 	isUnwrittenRelayRequest,
+	RelayClosedError,
 	type RelayResponse,
 	type TailAttachInput,
 	type TailHandle,
@@ -2379,17 +2380,37 @@ export class BrokerSessionPort implements SessionPort {
 		// about the operation: the accepted op keeps being observed under the SAME
 		// clientRef, so a monitor event is not re-authored under a fresh one.
 		const target = { sessionId: input.sessionId, repo: input.repo, opRef: input.opRef };
-		const readStatus = async (): Promise<StatusReport> => {
+		// A torn relay is not retried until it reconnects under a new epoch (#969).
+		let relayDownEpoch: number | undefined;
+		let relayDownWarned = false;
+		const readCliStatus = async (): Promise<StatusReport> => {
 			try {
-				return await this.status({ ...target, relay });
+				return await this.status(target);
+			} catch (error) {
+				throw markSessionRequestStep(error, "status");
+			}
+		};
+		const warnRelayUnavailable = (): void => {
+			if (relayDownWarned) return;
+			relayDownWarned = true;
+			console.warn(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
+		};
+		const readStatus = async (): Promise<StatusReport> => {
+			const epoch = relay.connectionEpoch;
+			if (epoch === undefined || epoch === relayDownEpoch) {
+				warnRelayUnavailable();
+				return await readCliStatus();
+			}
+			try {
+				const report = await this.status({ ...target, relay });
+				relayDownWarned = false;
+				return report;
 			} catch (error) {
 				if (!isRelayTransportFailure(error)) throw markSessionRequestStep(error, "status");
-				console.warn(`status_relay_unavailable session=${input.sessionId} opRef=${input.opRef}`);
-				try {
-					return await this.status(target);
-				} catch (fallbackError) {
-					throw markSessionRequestStep(fallbackError, "status");
-				}
+				// Only a confirmed closure skips the epoch; a timed-out read leaves the stream open, so the next read re-probes.
+				if (error instanceof RelayClosedError) relayDownEpoch = epoch;
+				warnRelayUnavailable();
+				return await readCliStatus();
 			}
 		};
 		let result: SessionRequestResult | undefined;
