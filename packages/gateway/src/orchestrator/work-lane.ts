@@ -1194,7 +1194,7 @@ export class WorkLaneManager {
 						? "the obligation was explicitly disposed; use a new lane name for new work"
 						: "the lane is complete; retire it before creating another lane with this name",
 			};
-		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
+		if (job && job.attempts.length > 0 && (job.state === "awaiting_operator" || job.state === "stalled")) {
 			if (!input.resume)
 				return {
 					started: false,
@@ -1244,6 +1244,7 @@ export class WorkLaneManager {
 		input = { ...input, cwd: worktreePath };
 		let bindAttemptStarted = false;
 		let worktreePersisted = false;
+		let bindCause: WorkBindFailureCause | undefined;
 		let binding: Awaited<ReturnType<SessionPort["bind"]>>;
 		try {
 			// Each try re-takes the admission lock and re-checks capacity, so a
@@ -1251,6 +1252,7 @@ export class WorkLaneManager {
 			// Only an unavailable broker is retried; every other bind failure is final.
 			const bindFailed = (error: unknown): ProtocolError => {
 				const cause = workBindFailureCause(error);
+				bindCause = cause;
 				console.error(
 					`work_bind_failed name=${input.name} origin=${sessionKey} cwd=${worktreePath} cause=${cause} error=${workBindFailureMessage(error)}`,
 				);
@@ -1297,6 +1299,13 @@ export class WorkLaneManager {
 					console.error(
 						`worktree_creation_cleanup_failed name=${input.name} reason=${sanitizeDiagnostic(cleanupError instanceof Error ? cleanupError.message : String(cleanupError))}`,
 					);
+				}
+			}
+			if (bindCause !== undefined) {
+				try {
+					this.#settleBindFailure(input.name, bindCause);
+				} catch (settleError) {
+					console.error(`work_bind_failure_settle_failed name=${input.name} reason=${failureReason(settleError)}`);
 				}
 			}
 			throw error;
@@ -2864,6 +2873,26 @@ export class WorkLaneManager {
 		if (tx) write(tx);
 		else this.#db.transaction(write);
 	}
+	/** A persisted record created before bind must not stay `running` when bind never produced an attempt (#974). */
+	#settleBindFailure(name: string, cause: WorkBindFailureCause): void {
+		const current = this.#job(name);
+		if (
+			!current ||
+			current.attempts.length > 0 ||
+			current.state === "done" ||
+			current.state === "disposed" ||
+			current.state === "aborted"
+		)
+			return;
+		const at = this.#at();
+		const escalation = `${at} work lane bind failed (cause: ${cause}); no attempt was recorded`;
+		this.#putJob(name, {
+			...current,
+			state: "awaiting_operator",
+			updatedAt: at,
+			escalations: [...current.escalations, escalation].slice(-32),
+		});
+	}
 	async #drainLaneReports(parentName: string): Promise<void> {
 		if (this.#stopped) return;
 		await this.#port.runExclusive(workSessionKey(parentName), async () => {
@@ -3208,6 +3237,19 @@ export class WorkLaneManager {
 					job = this.#job(name);
 				} catch {
 					return;
+				}
+				if (job && job.state === "running" && job.attempts.length === 0) {
+					const at = this.#at();
+					this.#putJob(name, {
+						...job,
+						state: "awaiting_operator",
+						updatedAt: at,
+						escalations: [
+							...job.escalations,
+							`${at} recovered zero-attempt running lane after an interrupted bind; no attempt was recorded`,
+						].slice(-32),
+					});
+					job = this.#job(name);
 				}
 				const open = job?.attempts.find((attempt) => attempt.endedAt === undefined);
 				if (!job || !open || this.#db.work.workAttemptGet(open.opRef)) return;

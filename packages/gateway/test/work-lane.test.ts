@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -8216,6 +8217,71 @@ test("repo-bound work.start retains its created worktree after bind failure so r
 		await rm(repoDir, { recursive: true, force: true });
 		await rm(bareRepo, { recursive: true, force: true });
 	}
+});
+
+test("issue #974: repo-backed bind failure settles the persisted lane job instead of leaving it running", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("issue-974-bind-failure");
+	try {
+		const errors = spyOn(console, "error").mockImplementation(() => {});
+		cleanups.push(async () => errors.mockRestore());
+		const f = await fixture();
+		f.port.bind = async () => {
+			throw new GjcCliUnavailableError("broker unavailable");
+		};
+		const name = "bind-fail-settled";
+		const input = { name, text: "work", repo: bareRepo };
+
+		await expect(f.manager.start(input)).rejects.toMatchObject({
+			code: "verb_failed",
+			detail: { reasonCode: "bind_failed", cause: "broker_unavailable" },
+		});
+		const job = f.job(name);
+		expect(job.state).toBe("awaiting_operator");
+		expect(job.attempts).toEqual([]);
+		expect(job.escalations.at(-1)).toContain("bind failed");
+		expect((await f.manager.status({ name })).state).toBe("awaiting_operator");
+		const raw = new Database(join(f.directory, "gateway.db"));
+		try {
+			expect(
+				raw
+					.query<{ event_type: string }, [string]>(
+						"SELECT event_type FROM work_journal WHERE entity = 'lane_job' AND entity_key = ? ORDER BY seq",
+					)
+					.all(job.jobId),
+			).toEqual([{ event_type: "lane_job_running" }, { event_type: "lane_job_awaiting_operator" }]);
+		} finally {
+			raw.close();
+		}
+		const worktreePath = job.lane.worktreePath;
+		expect(existsSync(worktreePath)).toBe(true);
+
+		const retired = await f.lanes.retire(name, "operator");
+		expect(retired).toMatchObject({ retired: true, sessionKey: workSessionKey(name), closed: false });
+		expect(existsSync(worktreePath)).toBe(false);
+		expect(f.job(name).state).toBe("aborted");
+	} finally {
+		await cleanup();
+	}
+});
+
+test("issue #974: recovery settles legacy running lane jobs with zero attempts", async () => {
+	const f = await fixture();
+	const name = "legacy-zero-attempt";
+	const identity = laneJobIdentity(name);
+	const legacy = createLaneJobRecord({
+		jobId: identity.jobId,
+		branch: managedLaneBranchName(name),
+		worktreePath: f.directory,
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...legacy, laneKey: identity.laneKey, json: JSON.stringify(legacy) }),
+	);
+
+	await f.manager.recover();
+	const job = f.job(name);
+	expect(job.state).toBe("awaiting_operator");
+	expect(job.attempts).toEqual([]);
+	expect(job.escalations.at(-1)).toContain("no attempt was recorded");
 });
 
 test("work.start with repo and base parameter creates worktree from specified base", async () => {

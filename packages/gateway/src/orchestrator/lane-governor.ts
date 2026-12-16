@@ -267,7 +267,53 @@ export class LaneGovernor {
 			const lane = this.activeLanes(expected ? Math.max(expected.now, this.#now()) : undefined).find(
 				(candidate) => candidate.name === name,
 			);
-			if (!lane) return { retired: false, sessionKey, reason: "no bound lane for that name" };
+			if (!lane) {
+				if (expected) return { retired: false, sessionKey, reason: "no bound lane for that name" };
+				const job = this.#job(name);
+				const record = job === "corrupt" ? undefined : job;
+				if (
+					!record ||
+					record.attempts.length > 0 ||
+					(record.state !== "awaiting_operator" && record.state !== "running" && record.state !== "attempt_ended")
+				)
+					return { retired: false, sessionKey, reason: "no bound lane for that name" };
+				const repositoryPath = record.lane.repositoryPath ?? record.lane.repository;
+				if (record.lane.worktreePath && repositoryPath) {
+					try {
+						await this.#cleanupWorktree(
+							name,
+							"",
+							record.lane.worktreePath,
+							repositoryPath,
+							record.lane.repositoryPath !== undefined,
+						);
+					} catch (error) {
+						const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error));
+						this.#log(`lane_worktree_cleanup_failed name=${name} reason=${detail}`, "error");
+						return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
+					}
+				}
+				const at = new Date(this.#now()).toISOString();
+				const updated: LaneJobRecord = {
+					...record,
+					state: "aborted",
+					updatedAt: at,
+					escalations: [
+						...record.escalations,
+						`${at} operator retired unbound lane (${reason}) before any attempt`,
+					].slice(-32),
+				};
+				this.#database.transaction((tx) => {
+					this.#database.work.putLaneJob(tx, {
+						...updated,
+						laneKey: laneJobIdentity(name).laneKey,
+						json: JSON.stringify(updated),
+					});
+					this.#database.bindings.rotateEpoch(tx, sessionKey);
+				});
+				this.#log(`lane_retired name=${name} session= reason=${reason} closed=false`, "info");
+				return { retired: true, sessionKey, sessionId: "", closed: false };
+			}
 			if (expected && lane.sessionId !== expected.sessionId)
 				return { retired: false, sessionKey, reason: `lane was rebound to ${lane.sessionId} since it was selected` };
 			if (lane.attemptOpen) return unsettled(sessionKey, lane);
