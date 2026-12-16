@@ -2414,9 +2414,15 @@ class OriginActor {
 
 	async #restartDrainProbe(bound: BoundTurn, observeOnly = false): Promise<boolean> {
 		try {
+			// Do not start another probe behind one that can still record active evidence.
+			if ((bound.pendingRestartReads ?? 0) > 0) return true;
 			const report = await this.#restartDrainStatus(bound, observeOnly);
 			if (this.#stopped || this.#manager.stopped) return true;
 			const port = this.#manager.port;
+			// A diagnostic probe that outlived its caller can still observe and persist
+			// active producer evidence. Keep restart readiness fenced until every
+			// matching status read has quiesced.
+			if ((bound.pendingRestartReads ?? 0) > 0) return true;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
 			const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(bound.turn.opRef));
 			const matchingTerminal = report.operationRef === bound.turn.opRef && isTerminalStatus(report.status.status);

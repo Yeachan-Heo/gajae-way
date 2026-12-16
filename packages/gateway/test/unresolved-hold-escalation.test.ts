@@ -689,6 +689,16 @@ for (const probe of ["status", "hostExited"] as const) {
 			).resolves.toBe("ran");
 			// Nothing was cached from the unfinished probe: the next drain probes again.
 			const before = probe === "status" ? statusReads : exitReads;
+			if (probe === "status") {
+				// A still-pending status read may yet record active producer evidence,
+				// so restart readiness remains fenced until it settles.
+				await expect(f.manager.drainForRestart("deadline-drain", 50)).resolves.toBe("timed_out");
+				expect(statusReads).toBe(before);
+				release.resolve();
+				await Bun.sleep(0);
+				// Let the blocked verdict cache expire before retrying.
+				await clock.advance(MINUTE);
+			}
 			await expect(f.manager.drainForRestart("deadline-drain", 1_000)).resolves.toBe("drained");
 			expect(probe === "status" ? statusReads : exitReads).toBe(before + 1);
 		} finally {
@@ -2542,10 +2552,11 @@ test("late active evidence on an aged hold blocks an unreadable drain retry (#86
 		expect(probes).toBe(1);
 		expect(completed).toBe(false);
 		await expect(f.manager.cancelRestartDrain("late-active-first")).resolves.toBe(true);
-		// An unreadable retry must not overtake the still-pending active response.
+		// An unreadable retry must not overtake the still-pending active response;
+		// while it is outstanding, restarts stay fenced without a second status read.
 		await expect(f.manager.drainForRestart("late-active-overlap", 35)).resolves.toBe("timed_out");
 		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
-		expect(probes).toBeGreaterThan(1);
+		expect(probes).toBe(1);
 		await expect(f.manager.cancelRestartDrain("late-active-overlap")).resolves.toBe(true);
 		resolve();
 		await until(() => completed);
@@ -2554,6 +2565,53 @@ test("late active evidence on an aged hold blocks an unreadable drain retry (#86
 		expect(probes).toBeGreaterThan(beforeRetry);
 		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
 		expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a timed-out ops.holds probe keeps restart readiness fenced until it settles (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("hold-probe-pending", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		await clock.advance(121 * MINUTE);
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let statusCalls = 0;
+		f.port.status = async () => {
+			statusCalls++;
+			if (statusCalls === 1) {
+				await promise;
+				return { operationRef: f.heldOpRef, status: { status: "in_flight" }, summaryCompleted: false };
+			}
+			return { operationRef: f.heldOpRef, status: { status: "unknown" }, summaryCompleted: false };
+		};
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
+		expect(statusCalls).toBe(1);
+		// The diagnostic probe is still pending: a quick unknown report plus host exit
+		// must not declare readiness while active evidence may still arrive.
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("hold-probe-pending", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("hold-probe-pending")).resolves.toBe(true);
+		resolve();
+		await until(() => f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`) === "active");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("hold-probe-settled", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("hold-probe-settled")).resolves.toBe(true);
 	} finally {
 		await f.manager.stop();
 	}
