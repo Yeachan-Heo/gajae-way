@@ -739,20 +739,34 @@ test("managed repo cold binding retains its worktree across a broker readiness t
 		expect(f.job(name)).toMatchObject({
 			lane: { repositoryPath: managedLaneRepositoryPath(f.gajaewayHome, name), worktreePath },
 			attempts: [],
+			state: "awaiting_operator",
 		});
+		expect(f.job(name).escalations.at(-1)).toContain("bind hold");
+		expect(f.job(name).escalations.at(-1)).toContain("cause: broker_unavailable");
 		const retainedWorktree = Bun.spawnSync(["git", "-C", worktreePath, "rev-parse", "--show-toplevel"], {
 			stdout: "pipe",
 			stderr: "pipe",
 		});
 		expect(retainedWorktree.exitCode).toBe(0);
 		expect(retainedWorktree.stdout?.toString().trim()).toBe(worktreePath);
+		expect(await f.manager.status({ name })).toMatchObject({
+			state: "awaiting_operator",
+			attempt: null,
+			op: null,
+		});
+		const held = await f.manager.start(input);
+		expect(held).toMatchObject({ started: false, held: true, state: "awaiting_operator" });
+		expect(held.started === false && held.reason).toContain("resume explicitly");
+		expect(createKeys).toHaveLength(1);
+		expect(createInputs).toHaveLength(1);
+		expect(f.port.sends).toHaveLength(0);
 
 		brokerAvailable = true;
-		const retried = await f.manager.start(input);
+		const retried = await f.manager.start({ ...input, resume: true });
 		expect(retried.started).toBe(true);
 		expect(createKeys).toHaveLength(1);
 		expect(createInputs).toHaveLength(1);
-		expect(f.job(name)).toMatchObject({ lane: { worktreePath }, attempts: [{ sessionId }] });
+		expect(f.job(name)).toMatchObject({ lane: { worktreePath }, attempts: [{ sessionId }], state: "running" });
 		expect(f.port.sends).toHaveLength(1);
 		expect(f.port.sends[0]?.sessionId).toBe(sessionId);
 		expect(inspectCount).toBe(5);
@@ -934,6 +948,8 @@ test("retrying a pre-upgrade repo lane canonicalizes its persisted symlink-spell
 		);
 		expect(f.job(name).lane.worktreePath).toBe(legacyWorktreePath);
 
+		const held = await f.manager.start({ name, text: "work", repo: bareRepo });
+		expect(held).toMatchObject({ started: false, held: true, state: "awaiting_operator" });
 		const retried = await f.manager.start({ name, text: "work", repo: bareRepo, resume: true });
 		expect(retried.started).toBe(true);
 		expect(f.port.binds[0]?.repo).toBe(canonicalWorktreePath);
@@ -8207,15 +8223,195 @@ test("repo-bound work.start retains its created worktree after bind failure so r
 		});
 		expect(retainedWorktree.exitCode).toBe(0);
 		expect(retainedWorktree.stdout?.toString().trim()).toBe(worktreePath);
-		expect(f.job("bind-retry")).toMatchObject({ lane: { worktreePath }, attempts: [] });
+		expect(f.job("bind-retry")).toMatchObject({ lane: { worktreePath }, attempts: [], state: "awaiting_operator" });
+		expect(f.job("bind-retry").escalations.at(-1)).toContain("bind hold");
+		expect(await f.manager.start(input)).toMatchObject({ started: false, held: true, state: "awaiting_operator" });
 
-		const retried = await f.manager.start(input);
+		const retried = await f.manager.start({ ...input, resume: true });
 		expect(retried.started).toBe(true);
 		expect(f.job("bind-retry").lane.worktreePath).toBe(worktreePath);
+		expect(f.job("bind-retry")).toMatchObject({ state: "running", attempts: [{ sessionId: expect.any(String) }] });
 	} finally {
 		await rm(repoDir, { recursive: true, force: true });
 		await rm(bareRepo, { recursive: true, force: true });
 	}
+});
+
+test("repo-backed session.create timeout persists a failed-bind hold and explicit resume reuses the worktree", async () => {
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const { bareRepo, cleanup } = await bareRepoFixture("bind-timeout-hold");
+	try {
+		const f = await fixture();
+		const bind = f.port.bind.bind(f.port);
+		let bindCalls = 0;
+		f.port.bind = async () => {
+			bindCalls++;
+			throw new Error("gjc session.create did not complete within 60000ms");
+		};
+		const name = "bind-timeout";
+		const input = { name, text: "work", repo: bareRepo };
+		await expect(f.manager.start(input)).rejects.toMatchObject({
+			code: "verb_failed",
+			detail: { reasonCode: "bind_failed", cause: "timeout" },
+		});
+		const worktreePath = managedLaneWorktreePath(f.gajaewayHome, name);
+		expect(f.job(name)).toMatchObject({
+			lane: { worktreePath, repository: bareRepo },
+			attempts: [],
+			state: "awaiting_operator",
+		});
+		expect(f.job(name).escalations.at(-1)).toContain("bind hold");
+		expect(f.job(name).escalations.at(-1)).toContain("cause: timeout");
+		expect((await lstat(worktreePath)).isDirectory()).toBe(true);
+		expect(await f.manager.status({ name })).toMatchObject({
+			state: "awaiting_operator",
+			attempt: null,
+			op: null,
+		});
+		expect(await f.manager.start(input)).toMatchObject({ started: false, held: true, state: "awaiting_operator" });
+		expect(bindCalls).toBe(1);
+		f.port.bind = bind;
+		const resumed = await f.manager.start({ ...input, resume: true });
+		expect(resumed.started).toBe(true);
+		expect(f.job(name)).toMatchObject({
+			lane: { worktreePath, repository: bareRepo },
+			attempts: [{ sessionId: resumed.started ? resumed.sessionId : "" }],
+			state: "running",
+		});
+	} finally {
+		await cleanup();
+	}
+});
+
+test("repo-backed non-unavailable bind failure holds without a binding and releases admission for another lane", async () => {
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const { bareRepo, cleanup } = await bareRepoFixture("bind-rejected-hold");
+	try {
+		const f = await fixture();
+		const bind = f.port.bind.bind(f.port);
+		const name = "bind-rejected";
+		const input = { name, text: "work", repo: bareRepo };
+		f.port.bind = async (request) => {
+			if (request.originKey === workSessionKey(name)) throw new BrokerAuthorityError("unowned_session");
+			return await bind(request);
+		};
+		await expect(f.manager.start(input)).rejects.toMatchObject({
+			code: "verb_failed",
+			detail: { reasonCode: "bind_failed", cause: "cwd_rejected" },
+		});
+		const worktreePath = managedLaneWorktreePath(f.gajaewayHome, name);
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "").toBe("");
+		expect(f.job(name)).toMatchObject({
+			lane: { worktreePath, repository: bareRepo },
+			attempts: [],
+			state: "awaiting_operator",
+		});
+		expect(f.job(name).escalations.at(-1)).toContain("cause: cwd_rejected");
+		expect((await lstat(worktreePath)).isDirectory()).toBe(true);
+		expect(await f.manager.status({ name })).toMatchObject({
+			state: "awaiting_operator",
+			attempt: null,
+			op: null,
+		});
+		// The failed bind released work/admission: another lane can still admit under the cap.
+		expect(await f.manager.start({ name: "other", text: "work", cwd: f.directory })).toMatchObject({ started: true });
+		f.port.bind = bind;
+		expect(await f.manager.start({ ...input, resume: true })).toMatchObject({ started: true });
+		expect(f.job(name)).toMatchObject({
+			lane: { worktreePath, repository: bareRepo },
+			attempts: [{ sessionId: expect.any(String) }],
+			state: "running",
+		});
+	} finally {
+		await cleanup();
+	}
+});
+
+test("a failed retry against a persisted running job with no attempts records the bind hold and resumes", async () => {
+	const errors = spyOn(console, "error").mockImplementation(() => {});
+	cleanups.push(async () => errors.mockRestore());
+	const f = await fixture();
+	const name = "legacy-retry";
+	const identity = laneJobIdentity(name);
+	const worktreePath = join(f.directory, "legacy-retry-worktree");
+	await mkdir(worktreePath);
+	const legacy = createLaneJobRecord({
+		jobId: identity.jobId,
+		branch: managedLaneBranchName(name),
+		worktreePath,
+	});
+	expect(legacy).toMatchObject({ state: "running", attempts: [] });
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...legacy, laneKey: identity.laneKey, json: JSON.stringify(legacy) }),
+	);
+	const bind = f.port.bind.bind(f.port);
+	f.port.bind = async () => {
+		throw new BrokerAuthorityError("unowned_session");
+	};
+	const input = { name, text: "work", cwd: worktreePath };
+	await expect(f.manager.start(input)).rejects.toMatchObject({
+		detail: { reasonCode: "bind_failed", cause: "cwd_rejected" },
+	});
+	expect(f.job(name)).toMatchObject({ state: "awaiting_operator", attempts: [] });
+	expect(f.job(name).escalations.at(-1)).toContain("cause: cwd_rejected");
+	f.port.bind = bind;
+	expect(await f.manager.start({ ...input, resume: true })).toMatchObject({ started: true });
+	expect(f.job(name)).toMatchObject({
+		lane: { worktreePath },
+		attempts: [{ sessionId: expect.any(String) }],
+		state: "running",
+	});
+});
+
+// Existing running+attempts:[] records have no prompt attempt and recover
+// safely on the same lane through explicit work.start resume; retire/dispose
+// are intentionally unchanged.
+test("a legacy running job with no attempts recovers safely through explicit resume because no prompt attempt exists", async () => {
+	const f = await fixture();
+	const name = "legacy-resume";
+	const identity = laneJobIdentity(name);
+	const worktreePath = join(f.directory, "legacy-resume-worktree");
+	await mkdir(worktreePath);
+	const legacy = createLaneJobRecord({ jobId: identity.jobId, branch: managedLaneBranchName(name), worktreePath });
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...legacy, laneKey: identity.laneKey, json: JSON.stringify(legacy) }),
+	);
+	expect(f.job(name)).toMatchObject({ state: "running", attempts: [] });
+	const resumed = await f.manager.start({ name, text: "work", cwd: worktreePath, resume: true });
+	expect(resumed.started).toBe(true);
+	expect(f.job(name)).toMatchObject({
+		lane: { worktreePath },
+		state: "running",
+		attempts: [{ sessionId: resumed.started ? resumed.sessionId : "" }],
+	});
+});
+
+test("dispose rejects a zero-attempt legacy job without fabricating an attempt or opRef", async () => {
+	const f = await fixture();
+	const name = "zero-attempt";
+	const identity = laneJobIdentity(name);
+	const legacy = createLaneJobRecord({
+		jobId: identity.jobId,
+		branch: managedLaneBranchName(name),
+		worktreePath: f.directory,
+	});
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...legacy, laneKey: identity.laneKey, json: JSON.stringify(legacy) }),
+	);
+	const before = f.db.work.projectionRows();
+	await expect(
+		f.manager.dispose({
+			name,
+			opRef: "op-not-an-attempt",
+			reason: "cleanup",
+			evidence: "review:zero-attempt",
+			key: "decision:zero-attempt",
+		}),
+	).rejects.toThrow("dispose attempt changed");
+	expect(f.job(name)).toMatchObject({ state: "running", attempts: [] });
+	expect(f.db.work.projectionRows()).toEqual(before);
 });
 
 test("work.start with repo and base parameter creates worktree from specified base", async () => {

@@ -106,6 +106,12 @@ export type CommandRunner = (
 export type ServiceProbe = (label: string) => Promise<ServiceProcess | undefined>;
 export type IsServiceInstalled = (label: string) => Promise<boolean>;
 
+interface RestartDrainOptions {
+	readonly mode?: "prepare" | "reattach";
+	onIndeterminate?: () => Promise<void>;
+	onSocketUnavailable?: (code: string) => void;
+}
+
 /** The trigger is explicit so only update receipts synchronize provisioned agent state. */
 export interface RunRestartOptions {
 	readonly home: string;
@@ -119,10 +125,7 @@ export interface RunRestartOptions {
 		socketPath: string,
 		restartId: string,
 		trigger: RestartTrigger,
-		options?: {
-			readonly mode?: "prepare" | "reattach";
-			onIndeterminate?: () => Promise<void>;
-		},
+		options?: RestartDrainOptions,
 	) => Promise<RestartDrainLease | undefined>;
 	readonly trigger?: RestartTrigger;
 	readonly platform?: ServicePlatform;
@@ -389,7 +392,7 @@ async function prepareGatewayRestartDrain(
 	socketPath: string,
 	restartId: string,
 	_trigger: RestartTrigger,
-	options?: { readonly mode?: "prepare" | "reattach"; onIndeterminate?: () => Promise<void> },
+	options?: RestartDrainOptions,
 ): Promise<RestartDrainLease | undefined> {
 	let client: GajaewayClient;
 	try {
@@ -399,7 +402,10 @@ async function prepareGatewayRestartDrain(
 		});
 	} catch (error) {
 		const code = error instanceof Error ? (error as NodeJS.ErrnoException).code : undefined;
-		if (code === "ENOENT" || code === "ECONNREFUSED" || code === "ENOTSOCK") return undefined;
+		if (code === "ENOENT" || code === "ECONNREFUSED" || code === "ENOTSOCK") {
+			options?.onSocketUnavailable?.(code);
+			return undefined;
+		}
 		throw new Error(
 			`gateway restart drain connection failed: ${error instanceof Error ? error.message : String(error)}`,
 		);
@@ -1203,12 +1209,19 @@ async function releaseRestartDrain(
 		const now = options.now ?? Date.now;
 		const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
 		const retryDelayMs = Math.max(1, Math.floor(options.pollMs ?? POLL_MS));
-		const reattachDeadline = now() + Math.max(0, options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS);
+		const startedAt = now();
+		const reattachDeadline = startedAt + Math.max(0, options.verifyTimeoutMs ?? VERIFY_TIMEOUT_MS);
+		let attempts = 0;
+		let lastSocketError = "unknown";
 		let reattached: RestartDrainLease | undefined;
 		try {
 			for (;;) {
+				attempts++;
 				reattached = await prepare(socketPath, restartId, receipt.trigger, {
 					mode: "reattach",
+					onSocketUnavailable: (code) => {
+						lastSocketError = code;
+					},
 					onIndeterminate: async () => {
 						receipt.state = "indeterminate";
 						receipt.finishedAt = new Date().toISOString();
@@ -1217,9 +1230,12 @@ async function releaseRestartDrain(
 					},
 				});
 				if (reattached !== undefined) break;
-				const remainingMs = reattachDeadline - now();
+				const checkedAt = now();
+				const remainingMs = reattachDeadline - checkedAt;
 				if (remainingMs <= 0)
-					throw new Error("replacement gateway socket did not become ready before the reattach deadline");
+					throw new Error(
+						`replacement gateway socket did not become ready before the reattach deadline: elapsedMs=${checkedAt - startedAt} attempts=${attempts} lastSocketError=${lastSocketError}`,
+					);
 				await sleep(Math.min(retryDelayMs, remainingMs));
 			}
 			await reattached.cancel();

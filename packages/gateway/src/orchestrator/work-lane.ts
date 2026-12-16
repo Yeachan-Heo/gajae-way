@@ -1244,6 +1244,7 @@ export class WorkLaneManager {
 		input = { ...input, cwd: worktreePath };
 		let bindAttemptStarted = false;
 		let worktreePersisted = false;
+		let bindFailureCause: string | undefined;
 		let binding: Awaited<ReturnType<SessionPort["bind"]>>;
 		try {
 			// Each try re-takes the admission lock and re-checks capacity, so a
@@ -1251,6 +1252,7 @@ export class WorkLaneManager {
 			// Only an unavailable broker is retried; every other bind failure is final.
 			const bindFailed = (error: unknown): ProtocolError => {
 				const cause = workBindFailureCause(error);
+				bindFailureCause = cause;
 				console.error(
 					`work_bind_failed name=${input.name} origin=${sessionKey} cwd=${worktreePath} cause=${cause} error=${workBindFailureMessage(error)}`,
 				);
@@ -1288,6 +1290,7 @@ export class WorkLaneManager {
 				throw isBrokerUnavailable(error) ? bindFailed(error) : error;
 			});
 		} catch (error) {
+			if (bindAttemptStarted) this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error));
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -2863,6 +2866,28 @@ export class WorkLaneManager {
 			this.#db.work.putLaneJob(inner, { ...job, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(job) });
 		if (tx) write(tx);
 		else this.#db.transaction(write);
+	}
+	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
+	#holdFailedBind(name: string, cause: string): void {
+		try {
+			const current = this.#job(name);
+			if (!current || current.attempts.length > 0) return;
+			if (current.state === "done" || current.state === "aborted" || current.state === "disposed") return;
+			const at = this.#at();
+			this.#putJob(name, {
+				...current,
+				state: "awaiting_operator",
+				updatedAt: at,
+				escalations: [
+					...current.escalations,
+					`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
+				].slice(-32),
+			});
+		} catch (error) {
+			console.error(
+				`work_bind_hold_write_failed name=${name} reason=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+			);
+		}
 	}
 	async #drainLaneReports(parentName: string): Promise<void> {
 		if (this.#stopped) return;
