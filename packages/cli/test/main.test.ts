@@ -207,6 +207,19 @@ describe("ops cycle paging CLI", () => {
 		expect(() => renderCycle(legacy)).toThrow("paging is unsupported by the running gateway");
 	});
 
+	test("rejects gateways without inbox reconciliation diagnostics in text and JSON modes", async () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		for (const args of [[], ["--json"]]) {
+			const output = await runOpsCycleCli(olderGatewayResult as OpsCycleResult, args);
+			expect(output.requests).toEqual([{ verb: "ops.cycle", params: {} }]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain(
+				"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+			);
+			expect(output.exitCode).toBe(1);
+		}
+	});
+
 	test("rejects malformed paging options before connecting", async () => {
 		for (const args of [
 			["--limit"],
@@ -225,6 +238,16 @@ describe("ops cycle paging CLI", () => {
 	});
 });
 describe("ops cycle wait CLI", () => {
+	test("rejects a later poll missing inbox diagnostics before printing JSON", async () => {
+		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
+		const { inboxReconciliations: _, ...older } = cycleResult();
+		const output = await runOpsCycleCli([degraded, older as OpsCycleResult], ["--wait", "1", "--json"]);
+		expect(output.requests).toHaveLength(2);
+		expect(output.lines).toEqual([]);
+		expect(output.errors[0]).toContain("ops.cycle inbox reconciliation diagnostics are unsupported");
+		expect(output.exitCode).toBe(1);
+	});
+
 	test("waits through monitor settlement degradation and prints only the healthy final JSON", async () => {
 		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
 		const healthy = cycleResult({ generatedAt: "2026-08-26T00:00:00.500Z" });
@@ -968,6 +991,61 @@ describe("monitor update", () => {
 		});
 });
 
+describe("monitor add coverage capability", () => {
+	async function run(capabilities: readonly string[], spec: unknown) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { monitorId: "monitor-42" } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main(["--socket", "/test/monitor-add.sock", "monitors", "add", "--json", JSON.stringify(spec)]);
+			return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	const coverageSpec = {
+		name: "coverage",
+		eventTypes: ["webhook"],
+		trigger: { kind: "webhook" },
+		continuousCoverage: true,
+	};
+
+	test("refuses continuousCoverage when the gateway did not negotiate monitor.coverage", async () => {
+		const result = await run(["gateway.core"], coverageSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.coverage");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends continuousCoverage after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], coverageSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: coverageSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+});
+
 function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",
@@ -984,6 +1062,7 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 		monitorFailures: [],
 		monitorAuthoringLost: [],
 		silentOrigins: [],
+		inboxReconciliations: [],
 		deliveries: { pending: 0, inflight: 0, confirmed: 0, failedAmbiguous: 0, expired: 0 },
 		inFlightInbound: 0,
 		pendingInbound: 0,
@@ -1172,6 +1251,7 @@ describe("cycle rendering", () => {
 			}),
 		);
 		expect(lines).toContain("gates: origin_silent");
+		expect(cycleExitCode(cycleResult({ gates: ["origin_silent"] }))).toBe(1);
 		expect(lines).toContain(
 			"origin silent: discord/channel/1508659103637966858 unanswered=18 oldest=41m reason=operation_state_unknown op=gw-p-held",
 		);
@@ -1179,6 +1259,47 @@ describe("cycle rendering", () => {
 		expect(renderCycle(cycleResult())).toContain("origin silence: none");
 		const older = { ...cycleResult(), silentOrigins: undefined } as unknown as OpsCycleResult;
 		expect(renderCycle(older)).toContain("origin silence: not reported by the running gateway");
+	});
+
+	test("cycle renderer exposes no-owner per-item intervention metadata (#935)", () => {
+		const lines = renderCycle(
+			cycleResult({
+				inboxReconciliations: [
+					{
+						messageId: "old",
+						originKey: "discord/channel/source",
+						opRef: "op-old",
+						sourceEpoch: 0,
+						checkedAt: "2026-12-01T12:00:00.000Z",
+						outcome: "held",
+						semanticCompletion: "unverified",
+						reason: "admission_unknown",
+						nextCheckAt: null,
+						intervention: "Inspect original operation; do not replay.",
+						owner: null,
+						evidence: {
+							sessionId: "session",
+							turnState: "accepted",
+							sendAttempted: true,
+							promptJournalPresent: false,
+							terminalDeliveryIds: [],
+						},
+					},
+				],
+			}),
+		);
+		expect(lines.join("\n")).toContain("message=old epoch=0 op=op-old outcome=held reason=admission_unknown");
+		expect(lines.join("\n")).toContain(
+			"owner=unconfigured semanticCompletion=unverified next=Inspect original operation; do not replay.",
+		);
+	});
+
+	test("cycle renderer explicitly rejects gateways without inbox reconciliation diagnostics", () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		expect(() => renderCycle(olderGatewayResult as OpsCycleResult)).toThrow(
+			"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+		);
+		expect(() => renderCycle(cycleResult())).not.toThrow();
 	});
 
 	test("cycle renderer explicitly rejects gateways without monitor failure diagnostics", () => {
