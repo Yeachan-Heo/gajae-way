@@ -2316,7 +2316,42 @@ class OriginActor {
 			if (!snapshot.blocker.escalated || (await this.#blocksDrain(bound, deadlineMs))) return true;
 			snapshot.blocker = undefined;
 		}
+		// Recovery can leave a durable nonterminal turn unadopted (operator_hold
+		// without escalation). Its persisted producer fence still blocks restart
+		// until a matching terminal report removes it.
+		for (const turn of this.#manager.database.inbox.nonterminalTurns(this.originKey)) {
+			if (this.#retired.has(retiredKey({ epoch: turn.epoch, turn }))) continue;
+			if (await this.#durableActiveTurnBlocksDrain(turn, deadlineMs)) {
+				snapshot.blocker = {
+					...this.#blocker(undefined),
+					opRef: turn.opRef,
+					sessionId: turn.sessionId,
+					turnState: turn.state,
+				};
+				return true;
+			}
+		}
 		return false;
+	}
+
+	async #durableActiveTurnBlocksDrain(turn: InboundTurn, deadlineMs: number): Promise<boolean> {
+		const core = this.#manager.database.core;
+		const fence = core.metaGet(holdRequiresExitKey(turn.opRef));
+		const legacyActive =
+			fence === undefined &&
+			(turn.state === "accepted" ||
+				(turn.state === "bound" && core.metaGet(holdActivityProvenanceKey(turn.opRef)) === undefined));
+		if (fence !== "active" && !legacyActive) return false;
+		if (!turn.sessionId) return true;
+		const report = await beforeDeadline(
+			this.#statusForRecovery(turn.sessionId, turn.opRef).then((result) => {
+				if (!this.#stopped && !this.#manager.stopped) this.#recordProducerEvidence(turn.opRef, result);
+				return result;
+			}),
+			deadlineMs,
+		);
+		if (!report) return true;
+		return core.metaGet(holdRequiresExitKey(turn.opRef)) !== "terminal";
 	}
 
 	#blocker(bound?: BoundTurn): GatewayHoldReport {

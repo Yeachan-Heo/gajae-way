@@ -2617,6 +2617,40 @@ test("a timed-out ops.holds probe keeps restart readiness fenced until it settle
 	}
 });
 
+test("restart drain blocks a durable active fence left by an unadopted recovery hold (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("unadopted-active-fence", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "in_flight" },
+			summaryCompleted: false,
+		});
+		await f.manager.recover();
+		expect(f.db.inbox.nonterminalTurns(f.originKey)).toHaveLength(1);
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		await expect(f.manager.drainForRestart("unadopted-active", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("unadopted-active")).resolves.toBe(true);
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: true,
+		});
+		await expect(f.manager.drainForRestart("unadopted-terminal", 35)).resolves.toBe("drained");
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("ordinary active recovery stamps legacy escalated holds (#860)", async () => {
 	const f = await heldOrigin("legacy-active", { heldForMs: 11 * MINUTE, live: true, newerMessage: false });
 	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
