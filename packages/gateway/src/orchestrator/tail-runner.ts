@@ -670,9 +670,12 @@ class ManagedTailHandle implements TailHandle {
 				frame.result = input.result;
 			}
 		}
+		// Serialize first: a bad result is the caller's error and must not retire a healthy stream.
+		const serialized = JSON.stringify(frame);
 		try {
-			stream.write(JSON.stringify(frame));
+			stream.write(serialized);
 		} catch (error) {
+			this.#retireStream(stream);
 			throw new RelayClosedError(
 				this.sessionId,
 				sanitizeDiagnostic(messageOf(error)) || "write_failed",
@@ -733,6 +736,7 @@ class ManagedTailHandle implements TailHandle {
 			} catch (error) {
 				clearTimeout(timer);
 				this.#pending.delete(id);
+				this.#retireStream(stream);
 				// Only the stream's own pre-write refusal proves the host never saw the
 				// frame; a throw after stdin.write (e.g. its flush) may follow delivery.
 				reject(
@@ -744,6 +748,18 @@ class ManagedTailHandle implements TailHandle {
 				);
 			}
 		});
+	}
+
+	/**
+	 * A failed write leaves the transport in an unknown state, so the stream is
+	 * retired: its epoch ends now and the run loop reopens a fresh connection.
+	 * This keeps RelayClosedError an honest "this epoch is dead" signal.
+	 */
+	#retireStream(stream: TailStream): void {
+		if (this.#stream !== stream) return;
+		this.#stream = undefined;
+		this.#connectionId = undefined;
+		stream.close();
 	}
 
 	#failPending(detail: string): void {

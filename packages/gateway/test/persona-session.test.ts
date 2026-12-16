@@ -35,6 +35,7 @@ import {
 } from "../src/orchestrator/session-port";
 import {
 	MAX_RELAY_REQUEST_FRAME_BYTES,
+	RelayClosedError,
 	RelayPayloadTooLargeError,
 	serializeRelayRequestFrame,
 	type TailAttachInput,
@@ -5418,6 +5419,32 @@ test("notifyInbound immediately starts a turn while idle", async () => {
 
 	expect(manager?.state(KEY)).toBe("turn-running");
 	expect(port.sends).toEqual([expect.objectContaining({ text: "live policy", opRef: latestOpRef })]);
+});
+
+test("a replacement relay handle is probed at its own epoch 1 after the previous handle closed (#969)", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port);
+	enqueue("relay-replaced", "keep working");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "live turn did not start");
+	const opRef = latestOpRef;
+	const status = port.status.bind(port);
+	const probed = new Set<unknown>();
+	port.status = async (input) => {
+		if (input.opRef !== opRef) return await status(input);
+		if (input.relay) {
+			probed.add(input.relay);
+			throw new RelayClosedError(input.sessionId, "relay unavailable", false);
+		}
+		return await status(input);
+	};
+	await manager!.reconcile(KEY);
+	expect(probed.size).toBe(1);
+
+	// Fencing closes the failed handle; the replacement starts a fresh connection at
+	// epoch 1, which must not inherit the closed handle's skip.
+	await manager!.onBrokerGeneration(1);
+	expect(probed.size).toBe(2);
 });
 
 test("lane_report steer uses lane framing, not user framing", async () => {
