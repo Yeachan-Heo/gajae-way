@@ -1994,6 +1994,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	providerRetryAttempt: number;
 	/** A bounded provider retry is already scheduled for this failed turn. */
 	agentErrorRetryScheduled: boolean;
+	/** Bootstrap baseline committed only after the provider operation reaches terminal_ok. */
+	bootstrapBaseline?: { readonly key: string; readonly value: string };
 };
 
 class OriginActor {
@@ -3617,7 +3619,10 @@ class OriginActor {
 				const missingBaseline =
 					baseline === undefined && !lifecycle.sessionBootstrap && lifecycle.rebuildSessionBootstrap !== undefined;
 				const numericBaseline =
-					baseline !== undefined && baseline !== "pending" && baseline !== "pending-usage"
+					baseline !== undefined &&
+					baseline !== "pending" &&
+					baseline !== "pending-usage" &&
+					baseline !== "sent-unknown"
 						? Number(baseline)
 						: undefined;
 				resend =
@@ -3855,13 +3860,18 @@ class OriginActor {
 				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
 				if (omittedRebuild) {
 					this.#manager.database.core.metaSet(checkpointKey, `${scope}pending`);
-				} else if (
-					context.usage !== undefined &&
-					(carriesBootstrap || (!resend && lifecycle.rebuildSessionBootstrap))
-				) {
+					return;
+				}
+				if (carriesBootstrap) {
+					// The provider may still fail before committing a bootstrap-bearing
+					// prompt. Keep the pending checkpoint until terminal_ok, then consume
+					// it even when usage is unavailable.
+					current.bootstrapBaseline = {
+						key: checkpointKey,
+						value: `${scope}${context.usage !== undefined ? context.usage.percent : "sent-unknown"}`,
+					};
+				} else if (context.usage !== undefined && !resend && lifecycle.rebuildSessionBootstrap) {
 					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
-				} else if (carriesBootstrap && !pendingUnknownUsage) {
-					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage?.percent ?? 0}`);
 				}
 			});
 			this.#manager.recordSessionReady(this.originKey);
@@ -5478,6 +5488,9 @@ class OriginActor {
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
 		try {
+			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
+				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
 				// for this correlation is the answer. Original operation output is
@@ -5789,9 +5802,7 @@ class OriginActor {
 		return {
 			text: lifecycle.sessionBootstrap ? `${persona}\n\n${lifecycle.sessionBootstrap}` : persona,
 			next: { signature, contextPercent: contextPercent ?? 0, sendsSince: 0 },
-			// A bounded refresh also carries the bootstrap: an in-turn compaction
-			// that regrew before sampling leaves no usage drop to detect.
-			contextLoss: contextLoss ?? (reason === "refresh" ? "refresh" : undefined),
+			contextLoss,
 		};
 	}
 
