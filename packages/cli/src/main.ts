@@ -88,7 +88,7 @@ function stripControlCharacters(value: string): string {
 
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number } = {},
+	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
 ): Promise<GajaewayClient> {
 	return GajaewayClient.connectSocketWithBackoff(path, { ...options, deadlineMs: 30_000 });
 }
@@ -148,7 +148,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID|--owner ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -382,6 +382,8 @@ const OPS_CYCLE_PAGING_UNSUPPORTED =
 	"ops.cycle paging is unsupported by the running gateway; restart the gateway after updating it";
 const OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED =
 	"ops.cycle monitor failure diagnostics are unsupported by the running gateway; restart the gateway after updating it";
+const OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED =
+	"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it";
 
 function hasCyclePagingMetadata(cycle: OpsCycleResult): boolean {
 	return (
@@ -396,9 +398,14 @@ function requireCycleMonitorFailureDiagnostics(cycle: OpsCycleResult): void {
 	if (!Array.isArray(cycle.monitorFailures)) throw new Error(OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED);
 }
 
+function requireCycleInboxReconciliationDiagnostics(cycle: OpsCycleResult): void {
+	if (!Array.isArray(cycle.inboxReconciliations)) throw new Error(OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED);
+}
+
 export function renderCycle(cycle: OpsCycleResult): string[] {
 	if (!hasCyclePagingMetadata(cycle)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 	requireCycleMonitorFailureDiagnostics(cycle);
+	requireCycleInboxReconciliationDiagnostics(cycle);
 	const lines: string[] = [];
 	lines.push(`phase: ${cycle.phase}`);
 	if (cycle.gates.length > 0) lines.push(`gates: ${cycle.gates.join(", ")}`);
@@ -464,6 +471,10 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 		}
 		lines.push(silentLine);
 	}
+	for (const item of cycle.inboxReconciliations)
+		lines.push(
+			`inbox reconciliation: ${item.originKey} message=${item.messageId} epoch=${item.sourceEpoch} op=${item.opRef} outcome=${item.outcome} reason=${item.reason} checked=${item.checkedAt} owner=${item.owner ?? "unconfigured"} semanticCompletion=${item.semanticCompletion}${item.intervention ? ` next=${item.intervention}` : ""}`,
+		);
 	if (cycle.monitorAuthoringLost.length > 0)
 		lines.push(
 			`monitor authoring lost: ${cycle.monitorAuthoringLost.map((m) => `${m.eventType}=${m.consecutive} (last ${m.lastFiredAt})`).join(" ")}`,
@@ -521,12 +532,13 @@ export function sloExitCode(result: OpsSloResult): number {
 }
 
 const OPS_USAGE =
-	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
+	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
 
-const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--json]";
+const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json] (1-300 seconds)";
 
-function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; json: boolean } {
+function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; json: boolean; waitMs: number } {
 	const params: { limit?: number; offset?: number } = {};
+	let waitMs = 0;
 	const seen = new Set<string>();
 	let json = false;
 	for (let index = 0; index < args.length; index++) {
@@ -536,7 +548,7 @@ function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; j
 			json = true;
 			continue;
 		}
-		if (flag !== "--limit" && flag !== "--offset") throw new Error(OPS_CYCLE_USAGE);
+		if (flag !== "--limit" && flag !== "--offset" && flag !== "--wait") throw new Error(OPS_CYCLE_USAGE);
 		if (seen.has(flag)) throw new Error(OPS_CYCLE_USAGE);
 		seen.add(flag);
 		const value = args[++index];
@@ -546,9 +558,49 @@ function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; j
 		if (flag === "--limit") {
 			if (number < 1 || number > OPS_CYCLE_MAX_LIMIT) throw new Error(OPS_CYCLE_USAGE);
 			params.limit = number;
+		} else if (flag === "--wait") {
+			if (number < 1 || number > 300) throw new Error(OPS_CYCLE_USAGE);
+			waitMs = number * 1000;
 		} else params.offset = number;
 	}
-	return { params, json };
+	return { params, json, waitMs };
+}
+
+async function readCycle(client: GajaewayClient, params: OpsCycleParams, waitMs: number): Promise<OpsCycleResult> {
+	async function snapshot() {
+		const result = await client.opsCycle(params);
+		if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
+		requireCycleMonitorFailureDiagnostics(result);
+		requireCycleInboxReconciliationDiagnostics(result);
+		return result;
+	}
+	let result = await snapshot();
+	if (!waitMs || !cycleExitCode(result)) return result;
+
+	// Boot reconciliation runs asynchronously. Bound even a stalled follow-up
+	// request; on expiry report the last gated snapshot, never a synthetic pass.
+	const deadline = performance.now() + waitMs;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), waitMs);
+	});
+	try {
+		while (cycleExitCode(result)) {
+			// A fractional final sleep can round down and spin requests until expiry.
+			if (deadline - performance.now() <= 500) {
+				await expired;
+				break;
+			}
+			await Bun.sleep(500);
+			if (performance.now() >= deadline) break;
+			const next = await Promise.race([snapshot(), expired]);
+			if (!next || performance.now() >= deadline) break;
+			result = next;
+		}
+		return result;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 function parseOpsSloArgs(args: readonly string[]): { params: OpsSloParams; json: boolean } {
@@ -758,7 +810,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 	try {
 		switch (parsed.command) {
 			case "status": {
-				const client = await connectGatewaySocket(parsed.socket);
+				// A socket accepted during restart can go silent before hello completes.
+				// Leave room to reconnect without retrying or shortening gateway.status.
+				const client = await connectGatewaySocket(parsed.socket, { negotiationTimeoutMs: 10_000 });
 				try {
 					console.log(JSON.stringify(await client.status()));
 				} finally {
@@ -939,9 +993,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						console.log(JSON.stringify(await client.request("ops.redeliver", redeliverParams)));
 					else if (command === "integrity") console.log(JSON.stringify(await client.request("ops.integrity")));
 					else if (cycle) {
-						const result = await client.opsCycle(cycle.params);
-						if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
-						requireCycleMonitorFailureDiagnostics(result);
+						const result = await readCycle(client, cycle.params, cycle.waitMs);
 						if (cycle.json) console.log(JSON.stringify(result));
 						else for (const line of renderCycle(result)) console.log(line);
 						// Fail-closed: a gated/degraded cycle exits non-zero even though the
@@ -1032,9 +1084,14 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
-					if (command === "add" && args[0] === "--json" && args[1])
-						console.log(JSON.stringify(await client.request("monitor.add", JSON.parse(args[1]))));
-					else if (command === "update" && update)
+					if (command === "add" && args[0] === "--json" && args[1]) {
+						const spec = JSON.parse(args[1]) as { continuousCoverage?: unknown };
+						if (spec?.continuousCoverage === true && !client.negotiatedCapabilities.includes("monitor.coverage"))
+							throw new Error(
+								"gateway does not support continuousCoverage (missing capability monitor.coverage); restart it on a newer build first",
+							);
+						console.log(JSON.stringify(await client.request("monitor.add", spec)));
+					} else if (command === "update" && update)
 						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", update.params)));
 					else if (command === "list") {
 						const options = listOptions as ListOptions;

@@ -13,6 +13,7 @@ import {
 } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
+import { coverageEnabledKey } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
 import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
 
@@ -23,6 +24,7 @@ const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
 const SERVICE_TIERS = new Set(["none", "auto", "default", "flex", "scale", "priority", "openai-only", "claude-only"]);
 const MONITOR_UPDATE_FIELDS = new Set([
+	"continuousCoverage",
 	"name",
 	"trigger",
 	"eventTypes",
@@ -67,6 +69,7 @@ export class MonitorRegistry {
 			createdAt: new Date().toISOString(),
 		};
 		this.#database.transaction((tx) => {
+			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
 				name: record.name,
@@ -119,7 +122,7 @@ export class MonitorRegistry {
 		for (const row of this.#database.monitors.rows()) {
 			let record: MonitorRecord;
 			try {
-				record = rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+				record = this.#record(row);
 			} catch (error) {
 				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable: false });
 				continue;
@@ -143,11 +146,17 @@ export class MonitorRegistry {
 		}
 		return { records, invalid };
 	}
+	#record(row: ReturnType<Store["monitors"]["rows"]>[number]): MonitorRecord {
+		return {
+			...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
+			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
+		};
+	}
 	get(monitorId: string): MonitorRecord | undefined {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
 		try {
-			return rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+			return this.#record(row);
 		} catch {
 			return undefined;
 		}
@@ -216,6 +225,9 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
 			if (!persisted) return undefined;
+			const coverageKey = coverageEnabledKey(current.monitorId);
+			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
+			else this.#database.core.metaDelete(coverageKey);
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
 			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
 			else this.#database.core.metaDelete(reportToKey);
@@ -249,6 +261,7 @@ export class MonitorRegistry {
 				}
 			}
 			if (!deleted) return false;
+			this.#database.core.metaDelete(coverageEnabledKey(monitorId));
 			for (const event of this.#database.monitors.eventsAwaitingDispatch(monitorId)) {
 				this.#database.monitors.eventTerminalFail(
 					tx,
@@ -318,6 +331,8 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 }
 
 export function validateSpec(spec: MonitorSpec): void {
+	if (spec.continuousCoverage !== undefined && typeof spec.continuousCoverage !== "boolean")
+		throw new Error("monitor continuousCoverage must be a boolean");
 	if (!spec || typeof spec.name !== "string" || !spec.name.trim()) throw new Error("monitor name is required");
 	if (
 		!Array.isArray(spec.eventTypes) ||
@@ -344,6 +359,10 @@ export function validateSpec(spec: MonitorSpec): void {
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
+	if (spec.continuousCoverage && spec.trigger.kind !== "webhook")
+		throw new Error(
+			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds (webhook or manual admission); cron, script and watcher bounds are not supported",
+		);
 	if (spec.channelTarget) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);

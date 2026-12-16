@@ -2665,6 +2665,7 @@ export class ReconnectingGateway {
 					text,
 					engagement,
 					messageId,
+					recovery: true,
 					...(images?.length ? { images } : {}),
 				});
 				return "acked";
