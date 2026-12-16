@@ -30,6 +30,11 @@ export interface TranscriptTailOptions {
 	readonly limit: number;
 	/** Applied to every returned string before it is cut to size. */
 	readonly redact: (text: string) => string;
+	/** Optional cross-field redaction for secrets split across arbitrary fields. */
+	readonly redactFields?: (fields: readonly string[]) => {
+		readonly fields: readonly string[];
+		readonly counts: Readonly<Record<string, number>>;
+	};
 	readonly maxScanBytes?: number;
 	readonly maxRowBytes?: number;
 }
@@ -126,6 +131,39 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 			}
 		}
 		if (!merged) break;
+	}
+	// Last-resort fallback for arbitrary interleaved fragments when no richer
+	// cross-field redactor was supplied: try small subsets of short fields.
+	const candidates = fields
+		.map((_, index) => index)
+		.filter((index) => {
+			const value = fields[index]!.get().trim();
+			return value.length > 0 && value.length <= 32;
+		});
+	if (candidates.length > 2 && candidates.length <= 10) {
+		for (let guard = 0; guard <= fields.length; guard++) {
+			let merged = false;
+			const search = (start: number, chosen: number[]): boolean => {
+				if (chosen.length >= 3) {
+					const values = chosen.map((index) => fields[index]!.get());
+					const replacement = changed(values);
+					if (replacement !== undefined) {
+						fields[chosen.at(-1)!]!.set(replacement);
+						for (const index of chosen.slice(0, -1)) fields[index]!.set("");
+						return true;
+					}
+				}
+				if (chosen.length >= 4) return false;
+				for (let position = start; position < candidates.length; position++) {
+					chosen.push(candidates[position]!);
+					if (search(position + 1, chosen)) return true;
+					chosen.pop();
+				}
+				return false;
+			};
+			merged = search(0, []);
+			if (!merged) break;
+		}
 	}
 }
 
@@ -298,6 +336,14 @@ export async function readTranscriptTail(path: string, options: TranscriptTailOp
 				fields.push({ get: () => inflight.intent ?? "", set: (value) => (inflight.intent = value) });
 		}
 		redactAcrossFields(fields, redact);
+		if (options.redactFields && fields.length > 1) {
+			const cross = options.redactFields(fields.map((field) => field.get()));
+			if (cross.fields.length === fields.length)
+				for (let index = 0; index < fields.length; index++) {
+					const value = cross.fields[index] ?? "";
+					if (value !== fields[index]!.get()) fields[index]!.set(value);
+				}
+		}
 		const assistantTexts: WorkProgressText[] = texts.reverse().flatMap((item) => {
 			if (!item.text) return [];
 			const clipped = bounded(item.text, WORK_PROGRESS_TEXT_MAX_CHARS, redact);

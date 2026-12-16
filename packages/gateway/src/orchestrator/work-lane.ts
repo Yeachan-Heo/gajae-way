@@ -1672,7 +1672,14 @@ export class WorkLaneManager {
 	 * {@link steer} it never reaches the lane: no prompt, no steer, no activity
 	 * touch, no write of any kind. Every returned string has passed `redact`.
 	 */
-	async progress(params: unknown, redact: (text: string) => string): Promise<WorkProgressResult> {
+	async progress(
+		params: unknown,
+		redact: (text: string) => string,
+		redactFields?: (fields: readonly string[]) => {
+			readonly fields: readonly string[];
+			readonly counts: Readonly<Record<string, number>>;
+		},
+	): Promise<WorkProgressResult> {
 		const { name, limit } = parseProgressParams(params);
 		const empty = { turnStartedAt: null, toolInFlight: null, assistantTexts: [], toolCalls: [] } as const;
 		const admission = this.#job(name) ? undefined : this.#admissions.get(name);
@@ -1714,7 +1721,7 @@ export class WorkLaneManager {
 			return { ...snapshot, transcript: { status: "unavailable", reason: "not_found" }, ...empty };
 		let tail: Awaited<ReturnType<typeof readTranscriptTail>>;
 		try {
-			tail = await readTranscriptTail(path, { limit, redact });
+			tail = await readTranscriptTail(path, { limit, redact, ...(redactFields ? { redactFields } : {}) });
 		} catch {
 			return { ...snapshot, transcript: { status: "unavailable", reason: "unreadable" }, ...empty };
 		}

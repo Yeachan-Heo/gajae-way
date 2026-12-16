@@ -328,6 +328,61 @@ test("an unregistered format-shaped credential split across assistant text block
 	expect(joined).toContain("REDACTED");
 });
 
+test("a registered secret split 5/5/6 across interleaved text fields cannot be reconstructed", async () => {
+	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "go"),
+			assistant(
+				1000,
+				text(envSecret.slice(0, 5)),
+				text("ordinary filler one"),
+				text(envSecret.slice(5, 10)),
+				text("ordinary filler two"),
+				text(envSecret.slice(10)),
+			),
+		]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: { DEPLOY_TOKEN: envSecret } }, { log: () => {} });
+	const tail = await readTranscriptTail(path, {
+		limit: 5,
+		redact: (value) => guard.redact(value).text,
+		redactFields: (fields) => guard.redactFields(fields),
+	});
+	const all = JSON.stringify(tail);
+	expect(all).not.toContain(envSecret);
+	for (const fragment of [envSecret.slice(0, 5), envSecret.slice(5, 10), envSecret.slice(10)])
+		expect(all).not.toContain(fragment);
+	expect(tail.assistantTexts.map((item) => item.text).join("")).toContain("REDACTED");
+});
+
+test("the generic interleaved fallback also redacts a 5/5/6 split across short fields", async () => {
+	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "go"),
+			assistant(
+				1000,
+				text(envSecret.slice(0, 5)),
+				text("ordinary filler one"),
+				text(envSecret.slice(5, 10)),
+				text("ordinary filler two"),
+				text(envSecret.slice(10)),
+			),
+		]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: { DEPLOY_TOKEN: envSecret } }, { log: () => {} });
+	const tail = await readTranscriptTail(path, { limit: 5, redact: (value) => guard.redact(value).text });
+	const all = JSON.stringify(tail);
+	expect(all).not.toContain(envSecret);
+	for (const fragment of [envSecret.slice(0, 5), envSecret.slice(5, 10), envSecret.slice(10)])
+		expect(all).not.toContain(fragment);
+});
+
 test("a malformed newest user timestamp is not replaced by an older turn timestamp", async () => {
 	const newest = user(2000, "latest");
 	newest.timestamp = "not-a-timestamp";

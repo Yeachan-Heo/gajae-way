@@ -109,6 +109,16 @@ export interface Redaction {
 	readonly counts: Readonly<Record<string, number>>;
 }
 
+export interface CrossFieldRedaction {
+	readonly fields: readonly string[];
+	readonly counts: Readonly<Record<string, number>>;
+}
+
+interface WindowTrieNode {
+	readonly children: Map<string, number>;
+	readonly depth: number;
+}
+
 interface Span {
 	start: number;
 	end: number;
@@ -121,6 +131,7 @@ export class SecretGuard {
 	readonly #now: () => number;
 	readonly #log: (line: string) => void;
 	#windows = new Set<string>();
+	#windowTrie: WindowTrieNode[] | undefined;
 	#known = 0;
 	#loadedAt = Number.NEGATIVE_INFINITY;
 
@@ -261,6 +272,83 @@ export class SecretGuard {
 		return result.text;
 	}
 
+	/**
+	 * Redacts separate returned strings as arbitrary interleaved fragments.
+	 * A registered secret can be split across non-adjacent fields (5/5/6 with
+	 * ordinary filler fields between them); joining adjacent pairs cannot see it.
+	 * The normalized characters of the fields are run through the trie of known
+	 * 16-character secret windows, allowing any substring of a field as a chunk.
+	 * Participating fields are replaced with a marker until no window can be
+	 * reconstructed.
+	 */
+	redactFields(fields: readonly string[]): CrossFieldRedaction {
+		this.#refresh();
+		if (this.#windows.size === 0 || fields.length < 2) return { fields, counts: {} };
+		const working = [...fields];
+		let redacted = 0;
+		for (let pass = 0; pass <= fields.length; pass++) {
+			const path = this.#reconstructingFields(working);
+			if (!path) break;
+			for (const index of path) working[index] = "[REDACTED:known_secret]";
+			redacted++;
+		}
+		return redacted > 0 ? { fields: working, counts: { known_secret: redacted } } : { fields, counts: {} };
+	}
+
+	#ensureWindowTrie(): WindowTrieNode[] {
+		if (this.#windowTrie) return this.#windowTrie;
+		const nodes: WindowTrieNode[] = [{ children: new Map(), depth: 0 }];
+		for (const window of this.#windows) {
+			let id = 0;
+			for (const char of window) {
+				let next = nodes[id]!.children.get(char);
+				if (next === undefined) {
+					nodes.push({ children: new Map(), depth: nodes[id]!.depth + 1 });
+					next = nodes.length - 1;
+					nodes[id]!.children.set(char, next);
+				}
+				id = next;
+			}
+		}
+		this.#windowTrie = nodes;
+		return nodes;
+	}
+
+	#reconstructingFields(fields: readonly string[]): number[] | undefined {
+		const nodes = this.#ensureWindowTrie();
+		let states = new Map<number, number[]>();
+		states.set(0, []);
+		for (let index = 0; index < fields.length; index++) {
+			const normalized = normalize(fields[index] ?? "");
+			if (!normalized) continue;
+			const chars = Array.from(normalized);
+			const substrings = new Set<string>();
+			for (let start = 0; start < chars.length; start++) {
+				let value = "";
+				for (let end = start; end < chars.length && end - start < WINDOW; end++) {
+					value += chars[end];
+					substrings.add(value);
+				}
+			}
+			const next = new Map(states);
+			for (const [nodeId, path] of states) {
+				const stack: Array<{ id: number; chunk: string }> = [{ id: nodeId, chunk: "" }];
+				while (stack.length > 0) {
+					const { id, chunk } = stack.pop()!;
+					for (const [char, child] of nodes[id]!.children) {
+						const extended = chunk + char;
+						if (!substrings.has(extended)) continue;
+						if (nodes[child]!.depth === WINDOW) return [...path, index];
+						if (!next.has(child)) next.set(child, [...path, index]);
+						stack.push({ id: child, chunk: extended });
+					}
+				}
+			}
+			states = next;
+		}
+		return undefined;
+	}
+
 	#patternSpans(text: string): Span[] {
 		const spans: Span[] = [];
 		for (const pattern of PATTERNS) {
@@ -317,6 +405,7 @@ export class SecretGuard {
 		for (const value of values) for (const form of secretForms(value)) addWindows(windows, form);
 		const changed = values.size !== this.#known;
 		this.#windows = windows;
+		this.#windowTrie = undefined;
 		this.#known = values.size;
 		if (changed) this.#log(`secret_guard_loaded known=${values.size}`);
 	}

@@ -2009,11 +2009,19 @@ async function handleRequest(
 			// Read-only: never routed through work.status's broker query or work.steer.
 			// Transcript text is lane output, so it gets the same redaction as chat.
 			const counts: Record<string, number> = {};
-			const result = await runtime.work.progress(request.params, (text) => {
-				const redaction = runtime.secretGuard.redact(text);
-				for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
-				return redaction.text;
-			});
+			const result = await runtime.work.progress(
+				request.params,
+				(text) => {
+					const redaction = runtime.secretGuard.redact(text);
+					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+					return redaction.text;
+				},
+				(fields) => {
+					const redaction = runtime.secretGuard.redactFields(fields);
+					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+					return redaction;
+				},
+			);
 			if (Object.keys(counts).length > 0) console.warn(redactionLine("work.progress", counts));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
