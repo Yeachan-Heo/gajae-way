@@ -1,16 +1,82 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATCH_ALL_EVENT_ORIGIN, originKey } from "@gajae-gateway/protocol";
+import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { MonitorRuntime } from "../src/monitors/runtime";
 import { cronMatches, cronSlotsBetween, nextCronFire, startCron } from "../src/monitors/triggers/cron";
 import { startScript } from "../src/monitors/triggers/script";
 import { startWatcher } from "../src/monitors/triggers/watcher";
 import { startWebhook } from "../src/monitors/triggers/webhook";
+import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import { sessionPortFromScript } from "./session-port.fake";
+
+test("startup waits for initial cron admissions but not recovery authoring", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-cron-startup-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "startup-catch-up",
+		trigger: { kind: "cron", schedule: "* * * * *", timezone: "Etc/UTC" },
+		eventTypes: ["startup.tick"],
+	});
+	const now = new Date(Math.floor(Date.parse(monitor.createdAt) / 60_000) * 60_000 + 180_000);
+	const admissions: { monitorId: string; eventType: string; payload: unknown; slot: string }[] = [];
+	let recovered: typeof admissions | undefined;
+	const originalStart = MonitorRuntime.prototype.start;
+	let catchUpRuntime: MonitorRuntime | undefined;
+	// Keep the real runtime/cron path, but inject a deterministic startup clock.
+	const start = spyOn(MonitorRuntime.prototype, "start").mockImplementation(() => {
+		catchUpRuntime = new MonitorRuntime({} as never, registry, thisPropagator, { now: () => now });
+		return originalStart.call(catchUpRuntime);
+	});
+	const thisPropagator = {
+		submitSlot: (monitorId: string, eventType: string, payload: unknown, slotAt: Date) => {
+			admissions.push({ monitorId, eventType, payload, slot: slotAt.toISOString() });
+			return crypto.randomUUID();
+		},
+	} as unknown as MonitorPropagator;
+	const pendingRecovery = Promise.withResolvers<void>();
+	const reconcile = spyOn(MonitorPropagator.prototype, "reconcile").mockImplementation(() => {
+		recovered = [...admissions];
+		return pendingRecovery.promise;
+	});
+	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+	try {
+		server = await startUnixServer({
+			config: {
+				schemaVersion: 1,
+				home,
+				gjc: { agentDir: join(home, "agent") },
+				configPath: join(home, "config.json"),
+				socketPath: join(home, "gateway.sock"),
+				dbPath: join(home, "gateway.db"),
+				logVerbosity: "info",
+			},
+			database,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			onStop: () => {},
+		});
+		expect(recovered).toEqual(
+			[120_000, 60_000, 0].map((offset) => {
+				const slot = new Date(now.getTime() - offset).toISOString();
+				return { monitorId: monitor.monitorId, eventType: "startup.tick", payload: { at: slot }, slot };
+			}),
+		);
+	} finally {
+		pendingRecovery.resolve();
+		await catchUpRuntime?.stop();
+		await server?.stop();
+		start.mockRestore();
+		reconcile.mockRestore();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("cron supports steps, lists, ranges, dow and injected clock", () => {
 	const monday = new Date(2026, 0, 5, 10, 15);

@@ -735,8 +735,9 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 	}
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitors.reconcile();
 	await runtime.monitorRuntime.start();
+	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
+	void runtime.monitors.reconcile();
 	let stopping = false;
 	let stopPromise: Promise<void> | undefined;
 	let listener: ReturnType<typeof Bun.listen>;
@@ -860,8 +861,10 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitors.reconcile();
-	void runtime.monitorRuntime.start();
+	void runtime.monitorRuntime
+		.start()
+		.then(() => runtime.monitors.reconcile())
+		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
 		decoder: new FrameDecoder(),

@@ -114,9 +114,9 @@ export interface MonitorFailureOptions {
  * - failed: the last dispatch attempt failed; reconcile redispatches.
  * - failed_no_retry: dispatch failed and reconcile will not retry it again
  *   (reclaim budget exhausted); operator-visible terminal state.
- * - skipped: terminal — the monitor's overlap policy is `skip` and an earlier
- *   event of the same monitor was still awaiting authoring when this one
- *   fired (`skipped_by` names it). A scheduling outcome, never a failure.
+ * - skipped: terminal — overlap policy kept an earlier event, or a newer
+ *   scheduled slot superseded this slot before its first dispatch.
+ *   `skipped_by` names the retained event. A scheduling outcome, never a failure.
  * - contract_unmet: terminal — the authored note only restated the contract
  *   and provided no new evidence of work.
  */
@@ -695,6 +695,107 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.run(tx, stage, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes > 0
 		);
+	}
+
+	isScheduledSlot(row: MonitorEventDbRow): boolean {
+		return !!this.#db
+			.prepare("SELECT 1 FROM monitor_slots WHERE monitor_id = ? AND slot_at = ? AND event_id = ?")
+			.get(row.monitor_id, row.fired_at, row.event_id);
+	}
+
+	/** Whether an admitted or batched newer scheduled slot would supersede this row. */
+	scheduledSlotHasNewerSuccessor(eventId: string, batchId: string): boolean {
+		return !!this.#db
+			.prepare(
+				`SELECT 1 FROM monitor_events current
+				JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
+				JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
+				WHERE current.event_id = ? AND newer_slot.slot_at > current.fired_at
+				AND newer.stage IN ('admitted','batched')
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
+				AND newer.batch_id IS NOT ? LIMIT 1`,
+			)
+			.get(eventId, batchId);
+	}
+
+	newerOpenEvents(monitorId: string, eventType: string, firedAt: string, batchId: string): MonitorEventDbRow[] {
+		return this.#db
+			.prepare(
+				`SELECT * FROM monitor_events
+				WHERE monitor_id = ? AND event_type = ? AND fired_at > ?
+				AND stage IN ('admitted','batched') AND batch_id IS NOT ?
+				AND ${REPLAYABLE_MONITOR}
+				ORDER BY fired_at DESC, rowid DESC`,
+			)
+			.all(monitorId, eventType, firedAt, batchId) as MonitorEventDbRow[];
+	}
+
+	/** Supersede an unattempted scheduled slot only while its exact batch lease is live. */
+	eventSkipForNewerSlot(
+		tx: WriteTx,
+		eventId: string,
+		leaseId: string,
+		batchId: string,
+		now: number,
+		successorEventId?: string,
+	): string | undefined {
+		const nowIso = new Date(now).toISOString();
+		const sql = successorEventId
+			? `UPDATE monitor_events SET stage = 'skipped', skipped_by = ?, updated_at = ?
+				WHERE event_id = ? AND stage = 'batched' AND batch_id = ?
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM monitor_events successor
+					WHERE successor.event_id = ? AND successor.monitor_id = monitor_events.monitor_id
+					AND successor.event_type = monitor_events.event_type AND successor.fired_at > monitor_events.fired_at
+					AND successor.stage IN ('admitted','batched')
+					AND NOT EXISTS (SELECT 1 FROM meta sm WHERE sm.key = 'monitor_authoring_turn:' || successor.event_id)
+					AND successor.batch_id IS NOT ?)
+				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
+				RETURNING skipped_by`
+			: `WITH successor AS (
+					SELECT newer.event_id FROM monitor_events current
+					JOIN monitor_events newer ON newer.monitor_id = current.monitor_id AND newer.event_type = current.event_type
+					JOIN monitor_slots newer_slot ON newer_slot.event_id = newer.event_id AND newer_slot.monitor_id = newer.monitor_id AND newer_slot.slot_at = newer.fired_at
+					WHERE current.event_id = ? AND newer_slot.slot_at > current.fired_at
+					AND newer.stage IN ('admitted','batched')
+					AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || newer.event_id)
+					AND newer.batch_id IS NOT ?
+					ORDER BY newer_slot.slot_at DESC, newer.rowid DESC LIMIT 1
+				)
+				UPDATE monitor_events SET stage = 'skipped', skipped_by = (SELECT event_id FROM successor), updated_at = ?
+				WHERE event_id = ? AND stage = 'batched' AND batch_id = ?
+				AND NOT EXISTS (SELECT 1 FROM meta WHERE key = 'monitor_authoring_turn:' || monitor_events.event_id)
+				AND EXISTS (SELECT 1 FROM successor)
+				AND EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?)
+				RETURNING skipped_by`;
+		const params = successorEventId
+			? [successorEventId, nowIso, eventId, batchId, successorEventId, batchId, leaseId, nowIso]
+			: [eventId, batchId, nowIso, eventId, batchId, leaseId, nowIso];
+		const changed = this.#db.prepare(sql).getWithWrite(tx, ...(params as [string, ...string[]])) as {
+			skipped_by: string;
+		} | null;
+		return changed?.skipped_by ?? undefined;
+	}
+
+	/** Earlier scheduled slots superseded by this event, including transitive links but not overlap skips. */
+	skippedSlotWindow(eventId: string): { oldest: string; count: number } | undefined {
+		const window = this.#db
+			.prepare(
+				`WITH RECURSIVE slots(event_id, monitor_id, event_type, fired_at, slot_at) AS (
+					SELECT e.event_id, e.monitor_id, e.event_type, e.fired_at, s.slot_at
+					FROM monitor_events e JOIN monitor_slots s ON s.event_id = e.event_id AND s.monitor_id = e.monitor_id AND s.slot_at = e.fired_at
+					WHERE e.event_id = ?
+					UNION
+					SELECT e.event_id, e.monitor_id, e.event_type, e.fired_at, s.slot_at
+					FROM slots newer JOIN monitor_events e ON e.skipped_by = newer.event_id
+					JOIN monitor_slots s ON s.event_id = e.event_id AND s.monitor_id = e.monitor_id AND s.slot_at = e.fired_at
+					WHERE e.stage = 'skipped' AND e.monitor_id = newer.monitor_id AND e.event_type = newer.event_type
+					AND s.slot_at < newer.slot_at
+				)
+				SELECT MIN(fired_at) AS oldest, COUNT(*) AS count FROM slots WHERE event_id != ?`,
+			)
+			.get(eventId, eventId) as { oldest: string | null; count: number } | null;
+		return window?.oldest != null ? { oldest: window.oldest, count: window.count } : undefined;
 	}
 
 	/** Fenced authored-output upsert; callers compose memory-intent writes in the same transaction. */
@@ -1351,7 +1452,11 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		}
 		const slots = this.#db
 			.prepare(
-				"DELETE FROM monitor_slots WHERE rowid IN (SELECT t.rowid FROM monitor_slots t WHERE t.slot_at < ? AND t.slot_at < (SELECT MAX(m.slot_at) FROM monitor_slots m WHERE m.monitor_id = t.monitor_id) LIMIT ?)",
+				`DELETE FROM monitor_slots WHERE rowid IN (
+					SELECT t.rowid FROM monitor_slots t WHERE t.slot_at < ?
+					AND t.slot_at < (SELECT MAX(m.slot_at) FROM monitor_slots m WHERE m.monitor_id = t.monitor_id)
+					AND NOT EXISTS (SELECT 1 FROM monitor_events e WHERE e.event_id = t.event_id)
+					LIMIT ?)`,
 			)
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 		return { events: events.length, slots };

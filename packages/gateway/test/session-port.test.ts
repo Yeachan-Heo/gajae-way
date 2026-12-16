@@ -2305,6 +2305,154 @@ test("request keeps observing an accepted op on the CLI when its relay tears mid
 	expect(relay.requests.filter((request) => request.operation === "turn.prompt")).toHaveLength(1);
 });
 
+test("request deadline removes a saturated relay waiter before any prompt intent", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	const target = { sessionId: "sdk-1", repo };
+	await createOwnedSessionFixture(database, authority, { ...target, originKey: "deadline", epoch: 0 });
+	const relay = scriptedRelay(() => ({ ok: true }));
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected CLI");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo, maxTailProcesses: 1 }),
+	});
+	const holder = await port.attachTail({ ...target, brokerGeneration: 0 });
+	holder.setTurnRunning(true);
+	const opRef = "gw-saturated";
+	const release = setTimeout(() => void holder.close(), 1000);
+	try {
+		for (const maxWaitMs of [50, 0]) {
+			const started = Date.now();
+			await expect(port.request({ ...target, text: "go", opRef, maxWaitMs })).rejects.toBeInstanceOf(
+				SessionRequestTimeoutError,
+			);
+			expect(Date.now() - started).toBeLessThan(900);
+			expect(
+				database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", opRef])),
+			).toBeUndefined();
+		}
+	} finally {
+		clearTimeout(release);
+		await holder.close();
+	}
+	await Bun.sleep(20);
+	expect(relay.streams).toHaveLength(1);
+	expect(relay.requests).toHaveLength(0);
+});
+
+for (const stalled of ["session.last_assistant", "context.get"]) {
+	test(`request keeps the terminal operation when ${stalled} exceeds the remaining budget`, async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+		const target = { sessionId: "sdk-1", repo: join(home, "workspace") };
+		const opRef = "gw-final-1";
+		await createOwnedSessionFixture(database, authority, { ...target, originKey: "deadline", epoch: 0 });
+		let clock = 0;
+		const relay = scriptedRelay(({ operation }) => {
+			if (operation === "turn.prompt") return { ok: true, result: { accepted: true, clientRef: opRef } };
+			if (operation === "turn.result") {
+				clock = 4950;
+				return {
+					ok: true,
+					result: {
+						kind: "prompt",
+						status: "terminal_ok",
+						clientRef: opRef,
+						outcome: { kind: "stopped", reason: "end_turn", provenance: "agent_end" },
+					},
+				};
+			}
+			if (operation === stalled) return new Promise(() => {});
+			return { ok: true, page: { items: ["answer"], complete: true } };
+		});
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			now: () => clock,
+			cli: async () => ({ exitCode: 1, stdout: "", stderr: "unavailable" }),
+			tailRunner: new TailRunner({ stream: relay.spawn, repo: target.repo, requestTimeoutMs: 5000 }),
+		});
+		const started = Date.now();
+		const failure = await port
+			.request({ ...target, text: "go", opRef, maxWaitMs: 5000, sampleContext: true })
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+		expect(Date.now() - started).toBeLessThan(1000);
+		expect((failure as SessionRequestTimeoutError).lastStatus.status.status).toBe("terminal_ok");
+		expect(relay.requests.at(-1)?.operation).toBe(stalled);
+		expect(
+			database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify([target.sessionId, opRef]))?.state,
+		).toBe("complete");
+	});
+}
+
+for (const stalled of [
+	"expired-submission",
+	"submission",
+	"status",
+	"status-fallback",
+	"send-recovery",
+	"busy-retry",
+	"busy-probe",
+	"busy-sleep",
+] as const) {
+	test(`request maxWaitMs bounds a stalled ${stalled} without cancelling or replacing the operation`, async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+		database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+		const repo = join(home, "workspace");
+		const opRef = "gw-deadline-1";
+		await createOwnedSessionFixture(database, authority, { sessionId: "sdk-1", repo, originKey: "deadline", epoch: 0 });
+		let submissions = 0;
+		const relay = scriptedRelay((request) => {
+			if (request.operation === "turn.prompt") {
+				submissions++;
+				if (stalled.startsWith("busy") && submissions === 1) return { ok: false, error: { code: "busy" } };
+				if (stalled.startsWith("status")) return { ok: true, result: { accepted: true, clientRef: opRef } };
+				if (stalled === "send-recovery") return { ok: false, error: { code: "client_ref_conflict" } };
+			}
+			if (stalled === "status-fallback") relay.streams[0]!.close();
+			return new Promise(() => {});
+		});
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			cli: async () =>
+				stalled === "busy-probe" || stalled === "status-fallback"
+					? await new Promise(() => {})
+					: { exitCode: 1, stdout: "", stderr: "unavailable" },
+			tailRunner: new TailRunner({ stream: relay.spawn, repo, requestTimeoutMs: 5_000 }),
+			...(stalled === "busy-retry" ? { sleep: async () => {} } : {}),
+		});
+		const started = Date.now();
+		const failure = await port
+			.request({ sessionId: "sdk-1", repo, text: "go", opRef, maxWaitMs: stalled === "expired-submission" ? 0 : 50 })
+			.catch((error: unknown) => error);
+		expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
+		expect(Date.now() - started).toBeLessThan(1_000);
+		expect((failure as SessionRequestTimeoutError).sessionId).toBe("sdk-1");
+		expect((failure as SessionRequestTimeoutError).opRef).toBe(opRef);
+		expect((failure as SessionRequestTimeoutError).lastStatus.operationRef).toBe(opRef);
+		expect(submissions).toBe(stalled === "busy-retry" ? 2 : 1);
+		const intent = database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", opRef]));
+		expect(intent?.operationRef).toBe(opRef);
+		expect(intent?.state).toBe(
+			stalled === "busy-probe" || stalled === "busy-sleep" || stalled.startsWith("status") ? "complete" : "pending",
+		);
+		expect(
+			relay.requests.every((request) => request.operation === "turn.prompt" || request.operation === "turn.result"),
+		).toBe(true);
+		await Bun.sleep(60);
+		expect(submissions).toBe(stalled === "busy-retry" ? 2 : 1);
+	});
+}
+
 test("request warns once per relay outage and resets the warning only after a relay read succeeds (#969)", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
 	database = await Store.open(join(home, "gateway.db"));
@@ -2467,7 +2615,7 @@ test("a relay stream with no epoch logs one outage warning while falling back to
 // lease: frames attributed to the turn refresh it; silence still ends it.
 // Uncorrelated session broadcasts (lifecycle/idle hints that reach every relay)
 // are not the turn's activity and must not extend it.
-for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
+for (const traffic of ["correlated", "silent", "uncorrelated", "capped"] as const) {
 	const progressing = traffic === "correlated";
 	test(`request wait is an activity lease: a turn with ${traffic} traffic ${progressing ? "survives past" : "is not spared past"} waitTimeoutMs`, async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
@@ -2506,7 +2654,7 @@ for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
 			now: () => clock,
 			sleep: async (ms) => {
 				clock += ms;
-				if (traffic === "correlated")
+				if (traffic === "correlated" || traffic === "capped")
 					relay.streams[0]!.host({ type: "event", kind: "tool_execution_update", ...ids, payload: { event: {} } });
 				else if (traffic === "uncorrelated") {
 					relay.streams[0]!.host({ type: "agent_end" });
@@ -2523,6 +2671,7 @@ for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
 			opRef: "gw-lease-1",
 			pollMs: 1000,
 			waitTimeoutMs: 2500,
+			maxWaitMs: traffic === "capped" ? 3500 : undefined,
 		});
 		if (progressing) {
 			const result = await attempt;
@@ -2533,7 +2682,7 @@ for (const traffic of ["correlated", "silent", "uncorrelated"] as const) {
 			const failure = await attempt.catch((error: unknown) => error);
 			expect(failure).toBeInstanceOf(SessionRequestTimeoutError);
 			expect((failure as SessionRequestTimeoutError).lastStatus.status.status).toBe("in_flight");
-			expect(clock).toBe(3000);
+			expect(clock).toBe(traffic === "capped" ? 3500 : 3000);
 		}
 	});
 }

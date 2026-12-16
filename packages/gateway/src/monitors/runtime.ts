@@ -41,6 +41,8 @@ export class MonitorRuntime {
 	 * while one is in flight queues exactly one more restart, and calls made while that restart is still
 	 * queued share it. The queued restart reads the registry when it begins, so it sees every mutation
 	 * made before it starts.
+	 * Resolves after initial cron catch-up admissions, not after host authoring. Startup recovery
+	 * must wait for this boundary so newer slots can supersede stale unattempted slots first.
 	 */
 	start(): Promise<void> {
 		if (this.#queuedRestart) return this.#queuedRestart;
@@ -124,6 +126,7 @@ export class MonitorRuntime {
 							const stored = this.#registry.cronCursor(monitor.monitorId);
 							return new Date(stored === undefined ? created : Math.max(created, Date.parse(stored)));
 						},
+						// Synchronous admission only: never wait for host authoring here.
 						// submitSlot returns an id for both admitted and overlap-skipped
 						// outcomes; only an already-claimed slot returns null.
 						fire: (slotAt) =>
