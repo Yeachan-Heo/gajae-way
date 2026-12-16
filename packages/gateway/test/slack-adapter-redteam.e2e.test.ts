@@ -29,6 +29,13 @@ const engagement = { mentioned: true, group: true, authorId: "U1" };
 async function settle() {
 	for (let i = 0; i < 60; i++) await Bun.sleep(5);
 }
+async function waitFor(condition: () => boolean, timeoutMs = 3000) {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (condition()) return;
+		await Bun.sleep(5);
+	}
+}
 async function fixture(channels: GatewayConfig["channels"], reply = "<script>&") {
 	home = await mkdtemp(join(tmpdir(), "slack-rt-e2e-"));
 	const config: GatewayConfig = {
@@ -89,10 +96,14 @@ test("RT-SLACK-20 unconfigured unmentioned Slack channel is context only", async
 test("RT-SLACK-21 mention-open engages and persona markup is escaped at Slack boundary", async () => {
 	const f = await fixture({ "slack:C1": { engagement: "mention-open" } });
 	expect((await f.adapter.requestInbound("C1:1.0", origin, "addressed", engagement))?.engaged).toBe(true);
-	await settle();
+	await waitFor(() => f.turns.length === 1);
 	expect(f.turns).toHaveLength(1);
+	// Slack delivery lags behind persona execution: wait for the adapter to post
+	// and confirm before asserting the visible message.
+	await waitFor(() => f.posts.length === 1);
 	// A channel mention is answered in a thread rooted at the triggering message.
 	expect(f.posts).toEqual([["C1", "&lt;script&gt;&amp;", "1.0"]]);
+	await waitFor(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
 });
 
@@ -173,6 +184,7 @@ for (const explicit of [false, true]) {
 				await f.adapter.requestInbound("D1:2.0", dm, "threaded dm", {
 					...engagement,
 					group: false,
+					trust: "member",
 					replyTo: { messageId: "D1:1.0", fromSelf: true },
 				})
 			)?.engaged,
