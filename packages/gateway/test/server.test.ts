@@ -5331,7 +5331,10 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	rows.push(
 		row(10_001, "assistant", {
 			content: [
-				{ type: "text", text: `Deploying with ${secret} now (token ${hostSecret}, short ${shortSecret}).` },
+				{
+					type: "text",
+					text: `Deploying with ${secret} now (token ${hostSecret}, short ${shortSecret}, reversed ${Array.from(shortSecret).reverse().join("")}).`,
+				},
 				{
 					type: "toolCall",
 					id: "live",
@@ -5370,6 +5373,7 @@ test("work.progress answers from the transcript tail without reaching the lane (
 		expect(JSON.stringify(frame)).not.toContain(secret);
 		expect(JSON.stringify(frame)).not.toContain(hostSecret);
 		expect(JSON.stringify(frame)).not.toContain(shortSecret);
+		expect(JSON.stringify(frame)).not.toContain(Array.from(shortSecret).reverse().join(""));
 		expect(frame.result).toMatchObject({
 			name: "a",
 			state: "running",
@@ -5389,7 +5393,7 @@ test("work.progress answers from the transcript tail without reaching the lane (
 			{ at: at(591), text: "old step 59", truncated: false },
 			{
 				at: at(10_001),
-				text: "Deploying with [REDACTED:anthropic_key] now (token [REDACTED:known_secret], short [REDACTED:known_secret]).",
+				text: "Deploying with [REDACTED:anthropic_key] now (token [REDACTED:known_secret], short [REDACTED:known_secret], reversed [REDACTED:known_secret]).",
 				truncated: false,
 			},
 		]);

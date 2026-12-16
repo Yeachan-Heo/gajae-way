@@ -546,7 +546,10 @@ export class SecretGuard {
 		for (const value of values) {
 			const normalized = normalize(value);
 			if (normalized.length < WINDOW) {
-				if (normalized.length > 0) shortValues.add(normalized);
+				for (const form of shortSecretForms(value)) {
+					const normalizedForm = normalize(form);
+					if (normalizedForm.length > 0) shortValues.add(normalizedForm);
+				}
 				continue;
 			}
 			for (const form of secretForms(value)) addWindows(windows, form);
@@ -585,6 +588,23 @@ function stripRedactionMarkers(value: string): string {
 function addWindows(windows: Set<string>, form: string): void {
 	const chars = Array.from(normalize(form));
 	for (let i = 0; i + WINDOW <= chars.length; i++) windows.add(chars.slice(i, i + WINDOW).join(""));
+}
+
+/** Exact full-value forms used for secrets below the window size. */
+function shortSecretForms(value: string): string[] {
+	const bytes = Buffer.from(value, "utf8");
+	const base64 = bytes.toString("base64");
+	const base64url = base64.replaceAll("+", "-").replaceAll("/", "_");
+	return [
+		value,
+		Array.from(value).reverse().join(""),
+		bytes.toString("hex"),
+		bytes.toString("hex").toUpperCase(),
+		base64,
+		base64.replace(/=+$/, ""),
+		base64url,
+		base64url.replace(/=+$/, ""),
+	];
 }
 
 /** The value plus the encodings an agent would reach for. */
