@@ -1,6 +1,7 @@
 import {
 	chmod,
 	copyFile,
+	lstat,
 	mkdir,
 	mkdtemp,
 	readdir,
@@ -12,8 +13,8 @@ import {
 	writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join } from "node:path";
-import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { basename, dirname, join, resolve } from "node:path";
+import { acquireLease, homeLayout, type Lease, LeaseHeldError, leaseHeld, readLeaseOwner } from "@gajae-gateway/home";
 import pkg from "../package.json";
 import { flipGjcPin, type GjcInstallRunner, installPinnedGjcWithoutFlip } from "./gjc-install";
 import { launchRestartStack } from "./restart-stack";
@@ -135,6 +136,10 @@ const MIN_BINARY_BYTES = 1_048_576;
 const MAX_ASSET_BYTES = 512 * 1024 * 1024;
 
 const RELEASE_MARKER = ".gajaeway-release";
+const UPDATE_SWAP_PREFIX = ".update-swap-";
+const UPDATE_STAGING_MARKER = ".gajaeway-update-staging";
+/** Interrupted updates from before swap dirs carried an owner marker used mkdtemp directly in binDir. */
+const LEGACY_SWAP_DIR = /^\.update-[A-Za-z0-9]{6}$/;
 
 export function releaseMarkerPath(binDir: string): string {
 	return join(binDir, RELEASE_MARKER);
@@ -359,9 +364,11 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 		throw error;
 	}
 
+	const stagingOwnerHome = await realpath(options.home).catch(() => resolve(options.home));
 	const installed = await (async () => {
 		let staged: StagedRelease | undefined;
 		try {
+			await reclaimStaleUpdateStaging(binDir);
 			staged = await stageRelease(asset, deps);
 			const installedNames = await knownBinariesIn(binDir);
 			const toInstall = binariesToInstall(staged.names, installedNames);
@@ -386,16 +393,21 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 			}
 			const packagePath = join(binDir, "package.json");
 			if (await exists(packagePath)) await copyFile(packagePath, join(backupDir, "package.json"));
-			for (const name of toInstall) {
-				const stagedPath = join(staged.dir, name);
-				const tempPath = join(binDir, `.update-${name}`);
-				await copyFile(stagedPath, tempPath);
-				await chmod(tempPath, 0o755);
-				await rename(tempPath, join(binDir, name));
+			// Never open a reusable staging path for writing: it may link to a live
+			// executable (ETXTBSY). Rename fresh inodes without disrupting the stack.
+			const swapDir = await mkdtemp(join(binDir, UPDATE_SWAP_PREFIX));
+			try {
+				await writeUpdateStagingOwner(swapDir, { home: stagingOwnerHome, token: lease.token });
+				const files = [...toInstall, "package.json"];
+				for (const name of files) {
+					const tempPath = join(swapDir, name);
+					await copyFile(join(staged.dir, name), tempPath);
+					if (name !== "package.json") await chmod(tempPath, 0o755);
+				}
+				for (const name of files) await rename(join(swapDir, name), join(binDir, name));
+			} finally {
+				await rm(swapDir, { recursive: true, force: true });
 			}
-			const packageTempPath = join(binDir, ".update-package.json");
-			await copyFile(join(staged.dir, "package.json"), packageTempPath);
-			await rename(packageTempPath, packagePath);
 			await writeFile(releaseMarkerPath(binDir), `${latest}\n`, "utf8");
 			const brokerNotEnabled = await installUpdatedServices({
 				home: options.home,
@@ -449,6 +461,79 @@ export async function runUpdate(options: RunUpdateOptions): Promise<UpdateResult
 		brokerNotEnabled: installed.brokerNotEnabled,
 		restartQueued: receipt.receiptId,
 	};
+}
+
+interface UpdateStagingOwner {
+	readonly home: string;
+	readonly token: string;
+}
+
+function parseUpdateStagingOwner(raw: string): UpdateStagingOwner | undefined {
+	try {
+		const parsed = JSON.parse(raw) as Partial<UpdateStagingOwner>;
+		if (
+			typeof parsed.home === "string" &&
+			parsed.home.length > 0 &&
+			typeof parsed.token === "string" &&
+			parsed.token.length > 0
+		)
+			return { home: parsed.home, token: parsed.token };
+	} catch {}
+	return undefined;
+}
+
+async function writeUpdateStagingOwner(dir: string, owner: UpdateStagingOwner): Promise<void> {
+	await writeFile(join(dir, UPDATE_STAGING_MARKER), `${JSON.stringify(owner)}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+async function updateStagingOwnerIsActive(owner: UpdateStagingOwner): Promise<boolean> {
+	try {
+		if (!(await leaseHeld(owner.home, "update"))) return false;
+		const holder = await readLeaseOwner(owner.home, "update");
+		// Conservatively preserve the directory when the owner record cannot be read.
+		return holder === undefined || holder.token === owner.token;
+	} catch {
+		// Preserve anything whose owner cannot be checked rather than risk deleting a live update.
+		return true;
+	}
+}
+
+async function legacyUpdateStagingDirectory(dir: string): Promise<boolean> {
+	const entries = await readdir(dir).catch(() => undefined);
+	if (entries === undefined) return false;
+	return entries.every((name) => name === "package.json" || (KNOWN_BINARIES as readonly string[]).includes(name));
+}
+
+/**
+ * Reclaim swap directories left by interrupted updates (SIGKILL/power loss).
+ * Current-format directories carry the owning home and update-lease token, so a
+ * live update's directory is preserved. Runs only while the caller holds the
+ * update lease; unmarked legacy mkdtemp directories are reclaimed only when
+ * they contain recognisable staged files.
+ */
+async function reclaimStaleUpdateStaging(binDir: string): Promise<void> {
+	const entries = await readdir(binDir).catch(() => [] as string[]);
+	for (const name of entries) {
+		if (!name.startsWith(".update-")) continue;
+		const dir = join(binDir, name);
+		const info = await lstat(dir).catch(() => undefined);
+		if (info === undefined || !info.isDirectory()) continue;
+		const markerPath = join(dir, UPDATE_STAGING_MARKER);
+		const markerInfo = await lstat(markerPath).catch(() => undefined);
+		if (markerInfo !== undefined) {
+			if (!markerInfo.isFile()) continue;
+			const raw = await readFile(markerPath, "utf8").catch(() => undefined);
+			const owner = raw === undefined ? undefined : parseUpdateStagingOwner(raw);
+			if (owner === undefined || (await updateStagingOwnerIsActive(owner))) continue;
+		} else if (!LEGACY_SWAP_DIR.test(name) || !(await legacyUpdateStagingDirectory(dir))) {
+			continue;
+		}
+		await rm(dir, { recursive: true, force: true }).catch((error) => {
+			console.warn(
+				`warning: could not remove stale update staging dir ${dir}: ${error instanceof Error ? error.message : String(error)}`,
+			);
+		});
+	}
 }
 
 function binariesToInstall(stagedNames: readonly string[], installedNames: readonly string[]): string[] {

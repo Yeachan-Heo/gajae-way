@@ -27,6 +27,8 @@ import {
 	negotiate,
 	OPS_CYCLE_DEFAULT_LIMIT,
 	OPS_CYCLE_MAX_LIMIT,
+	OPS_HOLDS_DEFAULT_LIMIT,
+	OPS_HOLDS_MAX_LIMIT,
 	OrderedFrameWriter,
 	type OriginPlatform,
 	type OriginRef,
@@ -995,6 +997,29 @@ const idleResetMismatchesLogged = new Set<string>();
  * it ends only the host and preserves the session history. Loopback and monitor
  * origins, active turns, and rows with no bound GJC session are never reset.
  */
+/** Bound restart timeout diagnostics well below the protocol frame limit. */
+export function formatRestartDrainBlockerDetail(
+	blockers: readonly {
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sessionId: string | null;
+		readonly escalated: boolean;
+		readonly heldForMs?: number;
+	}[],
+): string {
+	if (blockers.length === 0) return "persona turn delivery was not confirmed before the restart drain deadline";
+	const samples = blockers
+		.slice(0, 5)
+		.map(
+			(hold) =>
+				`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"}`,
+		);
+	let sample = samples.join("; ");
+	if (sample.length > 1200) sample = `${sample.slice(0, 1200)}...`;
+	const omitted = blockers.length - samples.length;
+	return `persona turn delivery was not confirmed before the restart drain deadline; blocking ${blockers.length} hold(s): ${sample}${omitted > 0 ? `; +${omitted} more hold(s)` : ""}${blockers.some((hold) => hold.escalated) ? " (run: gajaeway ops holds for the full list)" : ""}`;
+}
+
 export async function sweepIdleSessions(
 	runtime: Pick<Runtime, "config" | "personaSessions">,
 	database: Pick<Store, "bindings">,
@@ -1815,11 +1840,13 @@ async function handleRequest(
 					runtime.restartDrainOwners.delete(restartId);
 					throw new ProtocolError("gateway_shutting_down", "gateway stopped before persona turns drained");
 				}
-				if (outcome === "timed_out")
-					throw new ProtocolError(
-						"verb_failed",
-						"persona turn delivery was not confirmed before the restart drain deadline",
-					);
+				if (outcome === "timed_out") {
+					// The cancel status must say WHAT refused the drain (#859): the
+					// receipt carries the blocker category; `ops holds` only lists
+					// escalated holds, not ordinary unsettled turns.
+					const blockers = runtime.personaSessions.lastDrainBlockers;
+					throw new ProtocolError("verb_failed", formatRestartDrainBlockerDetail(blockers));
+				}
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -2216,6 +2243,19 @@ async function handleRequest(
 				result: integrityDatabase(options.database.core),
 			});
 			return;
+		case "ops.holds": {
+			const value = request.params === undefined ? {} : request.params;
+			if (typeof value !== "object" || value === null || Array.isArray(value))
+				throw new ProtocolError("invalid_params", "ops.holds parameters must be an object");
+			const { limit = OPS_HOLDS_DEFAULT_LIMIT, offset = 0 } = value as { limit?: unknown; offset?: unknown };
+			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > OPS_HOLDS_MAX_LIMIT)
+				throw new ProtocolError("invalid_params", `limit must be an integer from 1 to ${OPS_HOLDS_MAX_LIMIT}`);
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
+			const result = await runtime.personaSessions.listHoldPage(offset, limit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "session.list": {
 			const sessions = options.database.bindings.sessionRows().map((row) => ({
 				origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
