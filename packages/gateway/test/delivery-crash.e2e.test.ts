@@ -14,7 +14,7 @@ afterEach(async () => {
 	if (home) await rm(home, { recursive: true, force: true });
 	home = "";
 });
-async function start(): Promise<string> {
+async function start() {
 	const socket = join(home, "gateway.sock");
 	// Channels are `closed` by default now, so this fixture has to say which gate it
 	// is testing: the subject here is crash recovery, not engagement.
@@ -29,22 +29,21 @@ async function start(): Promise<string> {
 		stdout: "ignore",
 		stderr: "inherit",
 	});
-	// The daemon listens ~200ms after spawn (db open + recovery), and after a
-	// SIGKILL the previous socket FILE survives until the new daemon replaces
-	// it. A fixed sleep made this fixture "load-flaky"; a stat would pass on
-	// the stale file. Only a successful connect proves the daemon is up.
-	for (let attempt = 0; attempt < 300; attempt++) {
-		const listening = await Bun.connect({ unix: socket, socket: { data() {} } }).then(
-			(probe) => {
-				probe.end();
-				return true;
-			},
-			() => false,
-		);
-		if (listening) return socket;
-		await Bun.sleep(10);
+	return connectWhenReady(() => client(socket));
+}
+
+// SIGKILL can leave a stale socket. Keep the actual connection instead of
+// closing a probe and racing the daemon's socket replacement on reconnect.
+async function connectWhenReady<T>(connect: () => Promise<T>): Promise<T> {
+	for (let attempt = 1; ; attempt++) {
+		try {
+			return await connect();
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (attempt >= 300 || (code !== "ENOENT" && code !== "ECONNREFUSED")) throw error;
+			await Bun.sleep(10);
+		}
 	}
-	throw new Error("daemon never started listening");
 }
 async function client(socketPath: string) {
 	const frames: any[] = [];
@@ -76,11 +75,24 @@ async function waitFor(frames: any[], predicate: (frame: any) => boolean) {
 	}
 	throw new Error("timed out waiting for frame");
 }
+test("daemon restart retains the first connected client after stale and missing socket errors", async () => {
+	const errors = ["ECONNREFUSED", "ENOENT"];
+	const connected = {};
+	let attempts = 0;
+	const result = await connectWhenReady(async () => {
+		const code = errors[attempts++];
+		if (code) throw Object.assign(new Error(code), { code });
+		return connected;
+	});
+	expect(result).toBe(connected);
+	expect(attempts).toBe(3);
+});
+
 test("inflight platform delivery is duplicate-labeled after a process crash", async () => {
 	// The gateway resolves the persona workspace to its canonical path (#396); on
 	// macOS tmpdir() sits behind the /var -> /private/var symlink.
 	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-crash-")));
-	const first = await client(await start());
+	const first = await start();
 	first.send({
 		v: "0.1",
 		type: "request",
@@ -118,7 +130,7 @@ test("inflight platform delivery is duplicate-labeled after a process crash", as
 	} finally {
 		database.close();
 	}
-	const second = await client(await start());
+	const second = await start();
 	const redelivery = await waitFor(second.frames, (frame) => frame.type === "event" && frame.event === "chat.message");
 	expect(redelivery.payload).toMatchObject({ deliveryId, redelivered: true, duplicateWarning: true });
 	second.send({ v: "0.1", type: "request", id: "confirm", verb: "delivery.confirm", params: { deliveryId } });

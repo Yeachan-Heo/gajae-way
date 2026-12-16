@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
@@ -13,9 +13,12 @@ import {
 	parseOriginKey,
 	WORK_REFUSAL_CODES as refusalCodes,
 	validateOriginRef,
+	WORK_PROGRESS_DEFAULT_LIMIT,
+	WORK_PROGRESS_MAX_LIMIT,
 	type WorkDirective,
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
+	type WorkProgressResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -66,7 +69,7 @@ import {
 import type { WriteTx } from "../store/tx";
 import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./broker";
 import { isEmbeddedModuleDir } from "./embedded-module";
-import { readFailedTransportCause } from "./failed-turn-evidence";
+import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
 import { GIT_COMMAND_TIMEOUT_MS, runGit } from "./git-command";
 import {
 	type LaneForceRetireReason,
@@ -81,9 +84,17 @@ import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
 import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
+import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
 /** Consecutive failed reconciliations between authority re-checks through recovery. */
+/** Attempt end states recorded without broker-confirmed terminality (mirrors LaneGovernor). */
+const UNPROVEN_ATTEMPT_END_STATES = new Set([
+	"attempt_ended",
+	"terminal_uncertain",
+	"terminal_missing_receipt",
+	"failed",
+]);
 const FAILURES_PER_READOPTION = 8;
 /** Ceiling for the failure backoff between reconciliation polls. */
 const MAX_FAILURE_BACKOFF_MS = 30_000;
@@ -1668,6 +1679,128 @@ export class WorkLaneManager {
 						},
 					}
 				: {}),
+		};
+	}
+	/**
+	 * Read-only lane progress (#814): durable job state plus the tail of the
+	 * lane's saved session transcript. It is the answer to "how is the lane
+	 * going". Unlike {@link status} it makes no broker call, and unlike
+	 * {@link steer} it never reaches the lane: no prompt, no steer, no activity
+	 * touch, no write of any kind. Every returned string has passed `redact`.
+	 */
+	async progress(
+		params: unknown,
+		redact: (text: string) => string,
+		redactFields?: (fields: readonly string[]) => {
+			readonly fields: readonly string[];
+			readonly counts: Readonly<Record<string, number>>;
+		},
+	): Promise<WorkProgressResult> {
+		const { name, limit } = parseProgressParams(params);
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				turnStartedAt: null,
+				toolInFlight: null,
+				assistantTexts: [],
+				toolCalls: [],
+			};
+		return this.#port.runExclusive(workSessionKey(name), () => this.#progressLocked(name, limit, redact, redactFields));
+	}
+
+	async #progressLocked(
+		name: string,
+		limit: number,
+		redact: (text: string) => string,
+		redactFields:
+			| ((fields: readonly string[]) => {
+					readonly fields: readonly string[];
+					readonly counts: Readonly<Record<string, number>>;
+			  })
+			| undefined,
+	): Promise<WorkProgressResult> {
+		const empty = { turnStartedAt: null, toolInFlight: null, assistantTexts: [], toolCalls: [] } as const;
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				...empty,
+			};
+		const job = existing ?? this.#job(name, true)!;
+		const key = workSessionKey(name);
+		const attempt = job.attempts.at(-1);
+		// A retired lane has no binding, but its last attempt's transcript still tells how it went.
+		const sessionId = this.#db.bindings.getSessionRecord(key)?.sessionId || attempt?.sessionId || "";
+		const snapshot = {
+			name,
+			jobId: job.jobId,
+			state: job.state,
+			sessionId,
+			lastActivityAt: this.#db.bindings.workLaneRows().find((row) => row.origin_key === key)?.last_activity_at ?? null,
+			attempt: attempt
+				? {
+						opRef: attempt.opRef,
+						startedAt: attempt.startedAt,
+						...(attempt.endedAt ? { endedAt: attempt.endedAt } : {}),
+						...(attempt.endState ? { endState: attempt.endState } : {}),
+					}
+				: null,
+		};
+		if (!sessionId) return { ...snapshot, transcript: { status: "unavailable", reason: "no_session" }, ...empty };
+		// The transcript lives under the broker authority's agent dir, the same one failed-turn evidence reads.
+		const path = await locateSavedTranscript(this.#db.bindings.authority?.canonicalAgentDir, sessionId);
+		if (path === undefined)
+			return { ...snapshot, transcript: { status: "unavailable", reason: "not_found" }, ...empty };
+		let tail: Awaited<ReturnType<typeof readTranscriptTail>>;
+		try {
+			tail = await readTranscriptTail(path, { limit, redact, ...(redactFields ? { redactFields } : {}) });
+		} catch {
+			return { ...snapshot, transcript: { status: "unavailable", reason: "unreadable" }, ...empty };
+		}
+		// `attempt.endedAt` is the gateway observation, not broker-confirmed
+		// termination: an attempt that ended without a terminal receipt may still
+		// have an operation running on the broker. Without making a broker call,
+		// expose that uncertainty instead of labeling the call settled.
+		const ended = attempt !== undefined && attempt.endedAt !== undefined;
+		const confirmed = ended && attempt.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(attempt.endState);
+		const settled = attempt === undefined || confirmed;
+		const unconfirmed = ended && !confirmed;
+		return {
+			...snapshot,
+			transcript: {
+				status: "ok",
+				bytes: tail.bytes,
+				scannedBytes: tail.scannedBytes,
+				complete: tail.complete,
+				skippedRows: tail.skippedRows,
+			},
+			turnStartedAt: tail.turnStartedAt,
+			toolInFlight: settled
+				? null
+				: tail.toolInFlight && unconfirmed
+					? { ...tail.toolInFlight, status: "unknown" }
+					: tail.toolInFlight,
+			assistantTexts: tail.assistantTexts,
+			toolCalls: settled
+				? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "no_result" } : call))
+				: unconfirmed
+					? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "unknown" } : call))
+					: tail.toolCalls,
 		};
 	}
 	/**
@@ -3605,6 +3738,28 @@ function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;
 	if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) invalid("name");
 	return name;
+}
+function parseProgressParams(params: unknown): { name: string; limit: number } {
+	if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
+	// Socket access and callerSessionId do not distinguish a persona from an
+	// operator. Keep only the verifier on the gateway (and in its children).
+	const verifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	const { operatorToken } = params as { operatorToken?: unknown };
+	if (
+		!verifier ||
+		!/^[a-f0-9]{64}$/i.test(verifier) ||
+		typeof operatorToken !== "string" ||
+		!/^[a-f0-9]{64}$/i.test(operatorToken) ||
+		!timingSafeEqual(createHash("sha256").update(operatorToken).digest(), Buffer.from(verifier, "hex"))
+	)
+		throw new ProtocolError("unauthorized", "work.progress requires a valid operator token");
+	for (const field of Object.keys(params))
+		if (field !== "name" && field !== "limit" && field !== "operatorToken") invalid(field);
+	const name = parseName(params);
+	const { limit = WORK_PROGRESS_DEFAULT_LIMIT } = params as { limit?: unknown };
+	if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > WORK_PROGRESS_MAX_LIMIT)
+		invalid("limit");
+	return { name, limit };
 }
 
 function laneReportClaimHash(reportId: string, claimSeq: number): string {

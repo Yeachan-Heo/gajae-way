@@ -20,6 +20,7 @@ import {
 	isShutupToken,
 	isSilentOutput,
 	LOOPBACK_ORIGIN,
+	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -49,6 +50,10 @@ import {
 	type RequestFrame,
 	reactionAllowlistDescription,
 	resolveReactionEmoji,
+	SESSION_LIST_DEFAULT_LIMIT,
+	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
+	SESSION_LIST_MAX_LIMIT,
+	SESSION_LIST_MAX_RESPONSE_BYTES,
 	validateOriginRef,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
@@ -82,7 +87,7 @@ import {
 	FunctionalReadiness,
 } from "../functional-readiness";
 import { ACTION_GUARD_SYSTEM_NOTICE } from "../guard/action-guard";
-import { SECRET_GUARD_SYSTEM_NOTICE, SecretGuard, secretSourcesFromEnv } from "../guard/secret-guard";
+import { redactionLine, SECRET_GUARD_SYSTEM_NOTICE, SecretGuard, secretSourcesFromEnv } from "../guard/secret-guard";
 import { autolinkCorpus } from "../memory/autolink";
 import { MemoryClosureQueue } from "../memory/closure";
 import { DEFAULT_DEBLOAT_BYTE_THRESHOLD } from "../memory/debloat";
@@ -2054,6 +2059,27 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.progress": {
+			// Read-only: never routed through work.status's broker query or work.steer.
+			// Transcript text is lane output, so it gets the same redaction as chat.
+			const counts: Record<string, number> = {};
+			const result = await runtime.work.progress(
+				request.params,
+				(text) => {
+					const redaction = runtime.secretGuard.redactProgress(text);
+					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+					return redaction.text;
+				},
+				(fields) => {
+					const redaction = runtime.secretGuard.redactFields(fields);
+					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+					return redaction;
+				},
+			);
+			if (Object.keys(counts).length > 0) console.warn(redactionLine("work.progress", counts));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.dispose": {
 			const result = await runtime.work.dispose(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -2274,14 +2300,59 @@ async function handleRequest(
 			return;
 		}
 		case "session.list": {
-			const sessions = options.database.bindings.sessionRows().map((row) => ({
-				origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
-				createdAt: row.created_at,
-				lastActivityAt: row.last_activity_at,
-				epoch: row.epoch,
-				bootstrap: bootstrapProjection(row),
-			}));
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { sessions } });
+			// Paged and filtered in SQL before serialization (#814): the unpaged list
+			// outgrew the 1 MiB frame, so even `sessions list --limit 5` failed.
+			const value = request.params ?? {};
+			if (typeof value !== "object" || value === null || Array.isArray(value))
+				throw new ProtocolError("invalid_params", "session.list parameters must be an object");
+			const {
+				limit = SESSION_LIST_DEFAULT_LIMIT,
+				offset = 0,
+				originKey: key,
+			} = value as { limit?: unknown; offset?: unknown; originKey?: unknown };
+			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > SESSION_LIST_MAX_LIMIT)
+				throw new ProtocolError("invalid_params", `limit must be an integer from 1 to ${SESSION_LIST_MAX_LIMIT}`);
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
+			if (key !== undefined && (typeof key !== "string" || !key))
+				throw new ProtocolError("invalid_params", "originKey must be a non-empty string");
+			const paged = "limit" in value || "offset" in value;
+			const readPage = (offset: number) =>
+				options.database.bindings.sessionPage({
+					limit,
+					offset,
+					...(key === undefined ? {} : { originKey: key as string }),
+				});
+			let page = readPage(offset);
+			const sessions: unknown[] = [];
+			const response = {
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { total: page.total, offset, sessions },
+			} as const;
+			// Include the response envelope and echoed request ID in both paged and
+			// unpaged sizing so a near-limit ID cannot produce an unencodable page.
+			let bytes = Buffer.byteLength(JSON.stringify(response));
+			do {
+				for (const row of page.rows) {
+					const session = {
+						origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
+						createdAt: row.created_at,
+						lastActivityAt: row.last_activity_at,
+						epoch: row.epoch,
+						bootstrap: bootstrapProjection(row),
+					};
+					bytes += Buffer.byteLength(JSON.stringify(session)) + (sessions.length ? 1 : 0);
+					if (paged && sessions.length > 0 && bytes > SESSION_LIST_MAX_RESPONSE_BYTES) break;
+					if (bytes > MAX_FRAME_BYTES)
+						throw new ProtocolError("invalid_params", "session.list exceeds one frame; specify limit and offset");
+					sessions.push(session);
+				}
+				if (paged || sessions.length >= page.total) break;
+				page = readPage(sessions.length);
+			} while (page.rows.length);
+			connection.write(response);
 			return;
 		}
 		case "session.modelChoices": {
@@ -4876,9 +4947,10 @@ function bootstrapProjection(row: {
 	const strings = (value: string): readonly string[] => {
 		try {
 			const parsed = JSON.parse(value);
-			return Array.isArray(parsed) && parsed.every((item) => typeof item === "string")
-				? parsed
-				: ["projection_corrupt"];
+			if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return ["projection_corrupt"];
+			// One row must stay small whatever a bootstrap recorded: count the rest, do not send it.
+			const kept = parsed.slice(0, SESSION_LIST_MAX_BOOTSTRAP_ITEMS).map((item) => utf8Prefix(item, 256));
+			return parsed.length > kept.length ? [...kept, `(${parsed.length - kept.length} more omitted)`] : kept;
 		} catch {
 			return ["projection_corrupt"];
 		}
