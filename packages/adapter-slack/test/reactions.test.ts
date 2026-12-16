@@ -101,6 +101,20 @@ test("Slack reactions describe routing, unknown emoji, engagement, and removal",
 		{ ...event.item, ts: "" },
 	])
 		expect(describeSlackReaction({ ...event, item }, "BOT")).toBeUndefined();
+	// Another bot's reaction is carried with authorIsBot when the user directory knows it;
+	// unknown users stay unflagged rather than spending an API call per reaction.
+	const bot = describeSlackReaction(event, "BOT", {
+		userName: () => "other-bot",
+		channelName: () => "general",
+		isBot: (id) => id === "U1",
+	});
+	expect(bot?.engagement.authorIsBot).toBe(true);
+	expect(
+		describeSlackReaction(event, "BOT", { userName: () => "a", channelName: () => "c" })?.engagement.authorIsBot,
+	).toBeUndefined();
+	// Our own bot user id is ignored in both add and remove.
+	expect(describeSlackReaction(event, "U1")).toBeUndefined();
+	expect(describeSlackReaction({ ...event, type: "reaction_removed" }, "U1")).toBeUndefined();
 });
 
 test("settleSlackReaction with action 'add' calls api.addReaction", async () => {

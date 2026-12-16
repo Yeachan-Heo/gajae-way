@@ -372,6 +372,10 @@ test("inbound reactions ignore our own bot and describe human adds and removes i
 	});
 	expect(describeInboundReaction(inboundReaction("👍"), { id: "bot-1" }, bot, "add")).toBeUndefined();
 	expect(describeInboundReaction(inboundReaction("👍"), { id: "bot-1" }, bot, "remove")).toBeUndefined();
+	// Another bot's reaction is described but marked authorIsBot so the gateway excludes it.
+	const otherBot = describeInboundReaction(inboundReaction("👍"), { id: "bot-2", bot: true }, bot, "add");
+	expect(otherBot?.engagement.authorIsBot).toBe(true);
+	expect(describeInboundReaction(inboundReaction("👍"), human, bot, "add")?.engagement.authorIsBot).toBeUndefined();
 });
 
 test("inbound reactions report a custom emoji as custom:name and drop unplaceable ones", () => {

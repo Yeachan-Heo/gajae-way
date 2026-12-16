@@ -70,7 +70,7 @@ import {
 } from "./recovery";
 import { SlackRootTexts } from "./root-text";
 import { type SlackSlashCommand, SlackSocketMode, type SocketModeOptions } from "./socket";
-import { isPresenceReaction, WorkingStatus } from "./status";
+import { WorkingStatus } from "./status";
 import { mentionedUserIds, normalizeSlackText } from "./text";
 
 export interface GatewayClientLike {
@@ -1312,9 +1312,10 @@ export async function startSlackAdapter(
 			});
 		} else if (event.type === "reaction_added" || event.type === "reaction_removed") {
 			const reaction = event as unknown as SlackReactionEvent;
-			// Our own presence markers are not engagement, even if the identity check
-			// ever misses (e.g. a legacy bot user id): never report them inbound.
-			if (reaction.user === identity.botUserId && isPresenceReaction(reaction.reaction)) return;
+			// Our own reactions are never conversation input. Other bots are flagged via
+			// the existing SlackDirectory users.info cache (is_bot); no new API call per
+			// reaction, and a reactor not yet in the cache stays unflagged.
+			if (reaction.user === identity.botUserId) return;
 			const description = describeSlackReaction(reaction, identity.botUserId, directory, (id) =>
 				messageOrigins.get(id),
 			);

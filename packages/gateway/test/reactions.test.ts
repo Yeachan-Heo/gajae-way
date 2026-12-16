@@ -939,3 +939,48 @@ test("reply-token custom emoji are skipped in Discord DMs while the text is deli
 	expect(textEvents(client.frames).map((frame) => frame.payload.text)).toEqual(["still here"]);
 	expect(database.outbox.rows()).toHaveLength(1);
 });
+
+test("inbound reactions keep human add/remove but drop bot (own and other) reactions from unread context", async () => {
+	const { client, database, turns } = await gateway("unused");
+	const send = (id: string, engagement: Record<string, unknown>, action: "add" | "remove" = "add", emoji = "👍") =>
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "engagement.reaction",
+			params: { origin: ORIGIN, targetMessageId: "m-ours", emoji, action, engagement },
+		});
+	// (a) a human's reaction add and removal stay in the unread context.
+	send("h1", { authorId: "human-1", authorName: "형님" }, "add", "👍");
+	send("h2", { authorId: "human-1", authorName: "형님" }, "remove", "👍");
+	// (b) another bot's reaction is dropped in both directions.
+	send("b1", { authorId: "bot-2", authorName: "other-bot", authorIsBot: true }, "add", "🔧");
+	send("b2", { authorId: "bot-2", authorName: "other-bot", authorIsBot: true }, "remove", "🔧");
+	// (c) this gateway's own bot's reaction is dropped too.
+	send("s1", { authorId: "UBOT", authorName: "yun-gajae", authorIsBot: true }, "add", "custom:hourglass_flowing_sand");
+	send(
+		"s2",
+		{ authorId: "UBOT", authorName: "yun-gajae", authorIsBot: true },
+		"remove",
+		"custom:hourglass_flowing_sand",
+	);
+	await settle();
+	for (const id of ["h1", "h2"]) {
+		expect(client.frames.find((frame) => frame.type === "response" && frame.id === id).result).toEqual({
+			recorded: true,
+			engaged: false,
+		});
+	}
+	for (const id of ["b1", "b2", "s1", "s2"]) {
+		expect(client.frames.find((frame) => frame.type === "response" && frame.id === id).result).toEqual({
+			recorded: false,
+			engaged: false,
+		});
+	}
+	expect(turns).toEqual([]);
+	// Only the human's two reactions reach the unread block.
+	expect(database.inbox.contextUnread(ORIGIN_KEY, 100).map((row) => row.body)).toEqual([
+		"[reaction] reacted 👍 to message m-ours",
+		"[reaction] removed their 👍 reaction from message m-ours",
+	]);
+});

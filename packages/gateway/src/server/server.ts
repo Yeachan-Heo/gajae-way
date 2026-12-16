@@ -2558,6 +2558,21 @@ async function handleRequest(
 			const targetMessageId = params.targetMessageId.trim();
 			const authorId = params.engagement.authorId;
 			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			// Bot reactions (our own progress markers and other bots' automation) are not
+			// conversation input: recording them buries human messages under reaction
+			// add/remove noise in the next turn's unread block. The adapter marks a reactor
+			// as a bot in engagement.authorIsBot when the platform tells it; people's
+			// reactions keep their full add/remove history.
+			const reactorIsBot = (params.engagement as { authorIsBot?: unknown }).authorIsBot === true;
+			if (reactorIsBot) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { recorded: false, engaged: false },
+				});
+				return;
+			}
 			// A REMOVAL means the reactor took the signal back. It is recorded as its own
 			// entry instead of erasing the add, because the persona may already have read
 			// the add: the honest record is "reacted, then un-reacted", not "never reacted".

@@ -57,6 +57,11 @@ export class SlackDirectory {
 		return (this.get(`user:${id}`)?.value as SlackUserLike | undefined)?.name ?? undefined;
 	}
 
+	/** Cached Slack bot flag for a user; undefined while the user has not been looked up. */
+	isBot(id: string): boolean | undefined {
+		return (this.get(`user:${id}`)?.value as SlackUserLike | undefined)?.is_bot;
+	}
+
 	channelName(id: string): string | undefined {
 		const channel = this.get(`channel:${id}`)?.value as SlackConversationLike | undefined;
 		if (id.startsWith("D") || channel?.is_im) return undefined;
