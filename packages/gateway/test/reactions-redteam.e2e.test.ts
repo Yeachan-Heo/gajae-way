@@ -837,7 +837,13 @@ test("RT-CAP-01 the caps hold across separate turns and every rejection is logge
 		const { client, database } = await gateway(["[REACT:👍@same]", "[REACT:👍@same]", "[REACT:🔥@same]"]);
 		for (let index = 0; index < 3; index++) {
 			await humanMessage(client, `c${index}`, `m${index}`);
-			await Bun.sleep(150);
+			// Wait for the turn to finish before the next message: on a slow runner a
+			// fixed sleep let the next message steer the running turn and earn its 👀
+			// acknowledgement, which is a different frame than the reply reaction here.
+			for (let attempt = 0; attempt < 600; attempt++) {
+				if (database.inbox.messageRow(`m${index}`, ORIGIN_KEY)?.state === "done") break;
+				await Bun.sleep(5);
+			}
 		}
 		await settle();
 		// Exactly one reaction ever lands on `same`, across three separate turns.

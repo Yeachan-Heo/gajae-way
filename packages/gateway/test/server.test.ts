@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -25,9 +25,10 @@ import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
@@ -346,6 +347,202 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 	expect(sessionPort.sends).toHaveLength(0);
 	expect(database.inbox.messageImagesJson("invalid-image-0", originKey(origin))).toBeUndefined();
 	expect(database.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	client.close();
+});
+
+test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
+	const key = originKey(origin);
+	const engagement = { mentioned: true, group: false, authorId: "owner" };
+	const image = await makePromptImage();
+	const send = async (id: string, messageId: string, images?: PromptImage[], recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, images, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", "100")).toMatchObject({ result: { engaged: true } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("100", key);
+	expect(original).toMatchObject({ state: "done", images_json: null });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry - 1));
+	expect(database.inbox.messageExists("100")).toBe(true);
+	expect(await send("conflict", "100", [image])).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("backfill", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(await send("recovery", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(await send("unseen", "101", [image], true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test("Discord recovery cannot replay a declined message answered through an edit after retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "962-edit" } as const;
+	const key = originKey(origin);
+	const messageId = "962-edit-original";
+	const request = async (
+		id: string,
+		verb: "chat.send" | "chat.edit",
+		text: string,
+		mentioned: boolean,
+		recovery = false,
+	) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb,
+			params: {
+				origin,
+				messageId,
+				text,
+				engagement: { mentioned, group: true, authorId: "owner" },
+				...(recovery ? { recovery: true } : {}),
+			},
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("declined", "chat.send", "not addressed to the persona", false)).toMatchObject({
+		result: { engaged: false, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(database.inbox.recentInbound(key, 10, new Date(0).toISOString())).toContainEqual(
+		expect.objectContaining({ id: messageId, body: "not addressed to the persona" }),
+	);
+	expect(sessionPort.sends).toHaveLength(0);
+	expect(await request("mentioned-edit", "chat.edit", "hello @agent", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const edit = database.inbox.turnRow(sessionPort.sends[0]!.opRef);
+	expect(edit).toMatchObject({ state: "done" });
+	expect(edit?.message_id).toStartWith(`edit:${messageId}:`);
+	expect(await request("before-expiry", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	// A base Discord adapter's cursor replay omits `recovery`; the completed
+	// edit identity must still dedupe it before and after retention.
+	expect(await request("before-expiry-no-flag", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	const expiry = Date.parse(edit?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)).toBeUndefined();
+	expect(await request("recovery", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(await request("no-flag-recovery", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(database.inbox.knownMessage(key, messageId)).toBe(true);
+	expect(await request("distinct-edit", "chat.edit", "hello @agent, another question", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test.each([
+	["public", "962100", true],
+	["private", "962100", false],
+	["public", "962101", false],
+] as const)("Discord parent recovery after retention: %s thread 962100, message %s, eligible %s (#962)", async (visibility, messageId, eligible) => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "962100",
+		parentId: "962200",
+		threadVisibility: visibility,
+	} as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" };
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", thread)).toMatchObject({ result: { engaged: true, turnId: expect.any(String) } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow(messageId, key);
+	expect(original).toMatchObject({ state: "done" });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("non-recovery", parent)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(await send("recovery", parent, true)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
+test("Discord parent recovery after retention preserves legacy thread starter identity without public visibility (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = { platform: "discord", kind: "thread", conversationId: "962100", parentId: "962200" } as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" } as const;
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId: "962100", engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("legacy-original", thread)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("962100", key);
+	expect(original).toMatchObject({ state: "done" });
+	database.sweep(new Date(Date.parse(original?.received_at ?? "") + 30 * 86400000 + 1));
+	expect(database.inbox.messageExists("962100")).toBe(false);
+	expect(await send("legacy-wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("legacy-non-recovery", parent)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(await send("legacy-recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(sessionPort.sends).toHaveLength(1);
 	client.close();
 });
 
@@ -2222,6 +2419,68 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	for (let attempt = 0; attempt < 400 && responses < 2; attempt++) await Bun.sleep(5);
 	expect(responses).toBe(2);
 	client.close();
+});
+
+test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "finished";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "still working",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-timeout",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ordinary-active-turn", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-timeout");
+		const error = client.frames.find((frame) => frame.id === "prepare-timeout")?.error;
+		expect(error?.code).toBe("verb_failed");
+		expect(error?.message).toContain("reason=unsettled_turn");
+		expect(error?.message).not.toContain("stale_escalated_retired_hold");
+		expect(error?.message).not.toContain("gajaeway ops holds");
+	} finally {
+		releaseTurn();
+		client.close();
+	}
 });
 
 test("restart prepare fails closed until an unconfirmed terminal reply is delivered", async () => {
@@ -4104,6 +4363,66 @@ test("work.run records a durable lane job and work.jobs projects it (issue #10)"
 	client.close();
 });
 
+test("ops.holds validates paging and forwards bounded pages and continuation", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-holds-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: async () => ({ sessionId: "unused" }),
+		respond: async () => "",
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const page = spyOn(PersonaSessionManager.prototype, "listHoldPage").mockResolvedValue({ holds: [], nextOffset: 37 });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		let sequence = 0;
+		const request = async (params?: unknown) => {
+			const id = `holds-${sequence++}`;
+			client.send({ v: "0.1", type: "request", id, verb: "ops.holds", ...(params === undefined ? {} : { params }) });
+			await waitFrame(client.frames, id);
+			return client.frames.find((frame) => frame.id === id);
+		};
+		expect((await request()).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(0, 20);
+		expect((await request({ offset: 37, limit: 1 })).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(37, 1);
+		page.mockResolvedValue({ holds: [] });
+		expect((await request({ offset: 99, limit: 20 })).result).toEqual({ holds: [] });
+		for (const params of [
+			null,
+			[],
+			"bad",
+			1,
+			{ limit: null },
+			{ offset: null },
+			{ limit: 0 },
+			{ limit: 21 },
+			{ limit: 1.5 },
+			{ offset: -1 },
+			{ offset: 0.5 },
+			{ offset: "1" },
+			{ limit: "1" },
+			{ offset: Number.MAX_SAFE_INTEGER + 1 },
+		]) {
+			expect(await request(params)).toMatchObject({ type: "error", error: { code: "invalid_params" } });
+		}
+		expect(page).toHaveBeenCalledTimes(3);
+	} finally {
+		page.mockRestore();
+		client.close();
+	}
+});
+
 test("work.jobs pages newest-first so a home with many jobs stays under the frame cap", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
 	const config: GatewayConfig = {
@@ -5718,4 +6037,21 @@ test("routine retention sweep result is logged at info level, not error", async 
 	} finally {
 		database.close();
 	}
+});
+
+test("restart drain timeout diagnostics bound large blocker lists", () => {
+	const blockers = Array.from({ length: 10_000 }, (_, index) => ({
+		originKey: `loopback/loopback/origin-${index}-${"x".repeat(80)}`,
+		opRef: `op-${index}`,
+		sessionId: index % 2 === 0 ? `session-${index}` : null,
+		escalated: index === 0,
+		heldForMs: index,
+	}));
+	const detail = formatRestartDrainBlockerDetail(blockers);
+	expect(detail.length).toBeLessThan(2_048);
+	expect(detail).toContain("blocking 10000 hold(s)");
+	expect(detail).toContain("+9995 more hold(s)");
+	expect(detail).toContain("gajaeway ops holds for the full list");
+	expect(detail).toContain("origin=loopback/loopback/origin-0-");
+	expect(detail).not.toContain("origin-9999");
 });

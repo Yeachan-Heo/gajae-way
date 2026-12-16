@@ -1103,6 +1103,61 @@ describe("monitor update", () => {
 		});
 });
 
+describe("monitor add coverage capability", () => {
+	async function run(capabilities: readonly string[], spec: unknown) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { monitorId: "monitor-42" } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main(["--socket", "/test/monitor-add.sock", "monitors", "add", "--json", JSON.stringify(spec)]);
+			return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	const coverageSpec = {
+		name: "coverage",
+		eventTypes: ["webhook"],
+		trigger: { kind: "webhook" },
+		continuousCoverage: true,
+	};
+
+	test("refuses continuousCoverage when the gateway did not negotiate monitor.coverage", async () => {
+		const result = await run(["gateway.core"], coverageSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.coverage");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends continuousCoverage after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], coverageSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: coverageSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+});
+
 function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",

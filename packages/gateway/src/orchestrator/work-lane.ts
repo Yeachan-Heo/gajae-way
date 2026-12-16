@@ -1142,6 +1142,19 @@ export class WorkLaneManager {
 				reasonCode: "lane_base_already_bound",
 				name: input.name,
 			});
+		if (job?.lane.repository !== undefined) {
+			// Base-version repo lanes could persist a lexical path through a symlinked
+			// lanes directory before the host rejected that cwd. Canonicalize the
+			// stored path before binding or retrying so the host receives the real path.
+			const canonicalWorktreePath = canonicalPathIncludingMissing(job.lane.worktreePath);
+			if (canonicalWorktreePath !== job.lane.worktreePath) {
+				assertOutsideServiceDirectory(this.#options.serviceDirectory, canonicalWorktreePath, input.name);
+				job = Object.freeze({
+					...job,
+					lane: Object.freeze({ ...job.lane, worktreePath: canonicalWorktreePath }),
+				});
+			}
+		}
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",
@@ -1242,6 +1255,7 @@ export class WorkLaneManager {
 		input = { ...input, cwd: worktreePath };
 		let bindAttemptStarted = false;
 		let worktreePersisted = false;
+		let bindFailureCause: string | undefined;
 		let binding: Awaited<ReturnType<SessionPort["bind"]>>;
 		try {
 			// Each try re-takes the admission lock and re-checks capacity, so a
@@ -1249,6 +1263,7 @@ export class WorkLaneManager {
 			// Only an unavailable broker is retried; every other bind failure is final.
 			const bindFailed = (error: unknown): ProtocolError => {
 				const cause = workBindFailureCause(error);
+				bindFailureCause = cause;
 				console.error(
 					`work_bind_failed name=${input.name} origin=${sessionKey} cwd=${worktreePath} cause=${cause} error=${workBindFailureMessage(error)}`,
 				);
@@ -1286,6 +1301,7 @@ export class WorkLaneManager {
 				throw isBrokerUnavailable(error) ? bindFailed(error) : error;
 			});
 		} catch (error) {
+			if (bindAttemptStarted) this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error));
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -2953,6 +2969,28 @@ export class WorkLaneManager {
 		if (tx) write(tx);
 		else this.#db.transaction(write);
 	}
+	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
+	#holdFailedBind(name: string, cause: string): void {
+		try {
+			const current = this.#job(name);
+			if (!current || current.attempts.length > 0) return;
+			if (current.state === "done" || current.state === "aborted" || current.state === "disposed") return;
+			const at = this.#at();
+			this.#putJob(name, {
+				...current,
+				state: "awaiting_operator",
+				updatedAt: at,
+				escalations: [
+					...current.escalations,
+					`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
+				].slice(-32),
+			});
+		} catch (error) {
+			console.error(
+				`work_bind_hold_write_failed name=${name} reason=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+			);
+		}
+	}
 	async #drainLaneReports(parentName: string): Promise<void> {
 		if (this.#stopped) return;
 		await this.#port.runExclusive(workSessionKey(parentName), async () => {
@@ -4418,14 +4456,14 @@ async function createWorktreeFromRepo(
 ): Promise<CreatedRepoWorktree> {
 	const absoluteLaneRoot = resolve(laneRoot);
 	const lanesDir = join(absoluteLaneRoot, "lanes");
-	const worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
+	let worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, repositoryPath, laneName);
-	const { mkdir, rm } = await import("node:fs/promises");
+	const { mkdir, realpath, rm } = await import("node:fs/promises");
 	let ownsRepositoryPath = false;
 	let ownsWorktreePath = false;
 	let worktreeAddAttempted = false;
@@ -4433,6 +4471,11 @@ async function createWorktreeFromRepo(
 
 	try {
 		await mkdir(lanesDir, { recursive: true });
+		// Follow a symlinked lanes directory so the bound cwd is the host's
+		// canonical path instead of a path the session host silently rewrites (#975).
+		const canonicalLanesDir = await realpath(lanesDir);
+		worktreePath = join(canonicalLanesDir, Buffer.from(laneName, "utf8").toString("hex"));
+		assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 		try {
 			await mkdir(worktreePath);
 		} catch (error) {

@@ -223,6 +223,8 @@ export interface ChatSendParams {
 	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
+	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
+	readonly recovery?: boolean;
 	/** Platform event time, when available; ordering and age policy use this value. */
 	readonly receivedAt?: string;
 	/** Required for non-loopback origins; the gateway applies engagement policy. */
@@ -610,7 +612,34 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+export interface MonitorCoverageInterval {
+	from: string;
+	to: string;
+}
+export interface MonitorCoverageClaim extends MonitorCoverageInterval {
+	claimId: string;
+	evidence: string;
+	actor: "socket-peer" | "monitor";
+	eventType?: string;
+}
+export interface MonitorCoverageState {
+	pending: Array<{ eventId: string; eventType: string; interval: MonitorCoverageInterval }>;
+	gaps: Array<{
+		eventId: string;
+		eventType: string;
+		interval: MonitorCoverageInterval;
+		remaining: MonitorCoverageInterval[];
+		reason: string;
+		openedAt: string;
+		escalated: boolean;
+		claims: MonitorCoverageClaim[];
+	}>;
+	claims: MonitorCoverageClaim[];
+}
+
 export interface MonitorSpec {
+	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
 	/** Declared event types this monitor may emit (spec fact 19). */
@@ -1407,6 +1436,48 @@ export interface OpsCycleParams {
 export const OPS_CYCLE_DEFAULT_LIMIT = 100;
 export const OPS_CYCLE_MAX_LIMIT = 500;
 
+/**
+ * One durable escalated hold an operator can inspect (`ops.holds`) (#859).
+ * Mirrors the gateway's drain-blocking analysis: `wouldBlockDrain` holds are
+ * the ones refusing `ops restart-stack`; the others are exempt by proven host
+ * exit and recover after a restart. The probe preserves matching accepted or
+ * in-flight producer evidence in durable restart-safety state so a later
+ * unknown-status drain stays fenced until a matching terminal report, while
+ * terminal observations are computed for display without clearing the fence.
+ */
+export interface GatewayHoldReport {
+	readonly originKey: string;
+	readonly opRef: string;
+	readonly sessionId: string | null;
+	readonly triggerState: "pending" | "done" | "other";
+	readonly turnState: string | null;
+	/** Elapsed milliseconds since the hold was first durably observed; undefined when unstampable. */
+	readonly heldForMs?: number;
+	readonly escalated: boolean;
+	readonly parked: boolean;
+	/** Elapsed milliseconds since the hold's host was first read not live. */
+	readonly deadForMs?: number;
+	/** The escalation notice was confirmed delivered: the user was told. */
+	readonly noticeConfirmed: boolean;
+	readonly wouldBlockDrain: boolean;
+}
+
+export const OPS_HOLDS_DEFAULT_LIMIT = 20;
+export const OPS_HOLDS_MAX_LIMIT = 20;
+
+export interface OpsHoldsParams {
+	/** 1..OPS_HOLDS_MAX_LIMIT; defaults to OPS_HOLDS_DEFAULT_LIMIT. */
+	readonly limit?: number;
+	/** Scan offset to resume; defaults to 0. */
+	readonly offset?: number;
+}
+
+export interface OpsHoldsResult {
+	readonly holds: readonly GatewayHoldReport[];
+	/** Resume here when present, including after an empty budget-limited page. */
+	readonly nextOffset?: number;
+}
+
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1582,16 +1653,28 @@ export interface VerbCatalogV01 {
 		};
 	};
 	"monitor.inspect": {
-		params: { readonly monitorId: string };
+		params: { readonly monitorId: string; readonly coverageOffset?: number };
 		result: {
 			readonly monitor: MonitorRecord;
 			readonly schedule: MonitorScheduleProjection;
 			readonly recentEvents: readonly MonitorEventRecord[];
+			/** Optional for compatible gateways predating coverage support. */
+			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
+	"monitor.coverage.resolve": {
+		params: {
+			readonly monitorId: string;
+			readonly claimId: string;
+			readonly from: string;
+			readonly to: string;
+			readonly evidence: string;
+		};
+		result: { readonly done: true };
+	};
 	"monitor.settle": {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
@@ -1622,6 +1705,7 @@ export interface VerbCatalogV01 {
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
+	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
 
 	"ops.cycle": { params: OpsCycleParams | undefined; result: OpsCycleResult };
 }
@@ -1656,6 +1740,7 @@ export const VERBS_V01 = [
 	"monitor.update",
 	"monitor.list",
 	"monitor.inspect",
+	"monitor.coverage.resolve",
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
@@ -1679,6 +1764,7 @@ export const VERBS_V01 = [
 	"gateway.reloadConfig",
 	"ops.slo",
 	"ops.cycle",
+	"ops.holds",
 ] as const;
 export const EVENTS_V01 = [
 	"chat.message",

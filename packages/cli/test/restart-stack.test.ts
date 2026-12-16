@@ -509,6 +509,38 @@ test("restart-stack keeps the receipt indeterminate when the replacement socket 
 	}
 });
 
+test("restart-stack reports failed replacement socket probes after 90 seconds without a timeout override", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const { verifyTimeoutMs: _, ...options } = host.options;
+	const probes: number[] = [];
+	try {
+		const receipt = await runRestartStack({
+			...options,
+			id: "gateway-reattach-missing",
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					probes.push(options.now());
+					prepareOptions.onSocketUnavailable?.("ENOENT");
+					return undefined;
+				}
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {},
+					close: async () => {},
+				};
+			},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(probes).toHaveLength(91);
+		expect(receipt.detail).toContain("elapsedMs=90000 attempts=91 lastSocketError=ENOENT");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
 test("restart-stack waits for an in-flight service command before releasing a superseded drain", async () => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home });
