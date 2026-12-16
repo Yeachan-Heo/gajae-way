@@ -1333,6 +1333,48 @@ export interface OpsCycleParams {
 export const OPS_CYCLE_DEFAULT_LIMIT = 100;
 export const OPS_CYCLE_MAX_LIMIT = 500;
 
+/**
+ * One durable escalated hold an operator can inspect (`ops.holds`) (#859).
+ * Mirrors the gateway's drain-blocking analysis: `wouldBlockDrain` holds are
+ * the ones refusing `ops restart-stack`; the others are exempt by proven host
+ * exit and recover after a restart. The probe preserves matching accepted or
+ * in-flight producer evidence in durable restart-safety state so a later
+ * unknown-status drain stays fenced until a matching terminal report, while
+ * terminal observations are computed for display without clearing the fence.
+ */
+export interface GatewayHoldReport {
+	readonly originKey: string;
+	readonly opRef: string;
+	readonly sessionId: string | null;
+	readonly triggerState: "pending" | "done" | "other";
+	readonly turnState: string | null;
+	/** Elapsed milliseconds since the hold was first durably observed; undefined when unstampable. */
+	readonly heldForMs?: number;
+	readonly escalated: boolean;
+	readonly parked: boolean;
+	/** Elapsed milliseconds since the hold's host was first read not live. */
+	readonly deadForMs?: number;
+	/** The escalation notice was confirmed delivered: the user was told. */
+	readonly noticeConfirmed: boolean;
+	readonly wouldBlockDrain: boolean;
+}
+
+export const OPS_HOLDS_DEFAULT_LIMIT = 20;
+export const OPS_HOLDS_MAX_LIMIT = 20;
+
+export interface OpsHoldsParams {
+	/** 1..OPS_HOLDS_MAX_LIMIT; defaults to OPS_HOLDS_DEFAULT_LIMIT. */
+	readonly limit?: number;
+	/** Scan offset to resume; defaults to 0. */
+	readonly offset?: number;
+}
+
+export interface OpsHoldsResult {
+	readonly holds: readonly GatewayHoldReport[];
+	/** Resume here when present, including after an empty budget-limited page. */
+	readonly nextOffset?: number;
+}
+
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1559,6 +1601,7 @@ export interface VerbCatalogV01 {
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
+	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
 
 	"ops.cycle": { params: OpsCycleParams | undefined; result: OpsCycleResult };
 }
@@ -1616,6 +1659,7 @@ export const VERBS_V01 = [
 	"gateway.reloadConfig",
 	"ops.slo",
 	"ops.cycle",
+	"ops.holds",
 ] as const;
 export const EVENTS_V01 = [
 	"chat.message",

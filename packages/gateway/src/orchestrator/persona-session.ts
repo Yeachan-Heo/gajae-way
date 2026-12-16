@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import type { PromptImage } from "@gajae-gateway/protocol";
+import type { GatewayHoldReport, PromptImage } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -264,6 +264,37 @@ async function beforeDeadline<T>(work: Promise<T>, deadlineMs: number): Promise<
 function escalatedHoldKey(opRef: string): string {
 	return `escalated-hold:${opRef}`;
 }
+
+function holdRequiresExitKey(opRef: string): string {
+	return `retired-hold-requires-exit:${opRef}`;
+}
+
+/** Written when this version bound the turn, so the aged exemption excludes legacy rows. */
+function holdActivityProvenanceKey(opRef: string): string {
+	return `retired-hold-activity-provenance:${opRef}`;
+}
+
+/**
+ * When a hold was first durably observed (epoch ms, decimal string). The
+ * restart drain's bounded exemption and `ops holds` read it: a hold whose
+ * operator bound long elapsed while its status stayed unreadable is recoverable
+ * after a restart - recovery re-adopts it from this marker, the escalated-hold
+ * marker and the pending trigger - so it must not refuse every restart forever.
+ * Written once at escalation or adoption; never rewritten, so a restarted
+ * actor inherits the original window.
+ */
+function retiredHoldFirstSeenKey(opRef: string): string {
+	return `retired-hold-first-seen:${opRef}`;
+}
+
+/** Parses a first-seen stamp; garbage never exempts anything. */
+function parseRetiredHoldFirstSeen(value: string | undefined): number | undefined {
+	if (value === undefined) return undefined;
+	const parsed = Number.parseInt(value, 10);
+	return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+export type { GatewayHoldReport };
 
 /**
  * When an escalated retired hold was first seen with its host provably not live,
@@ -694,10 +725,13 @@ export function completeInboundTurn(
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
+	if (changed === 1) store.core.metaDelete(holdRequiresExitKey(opRef));
+	if (changed === 1) store.core.metaDelete(holdActivityProvenanceKey(opRef));
 	// Clean up relay unavailability tracker when turn completes (#766)
 	if (changed === 1) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	if (changed === 1) store.core.metaDelete(retiredHoldDeadSinceKey(opRef));
 	if (changed === 1) store.core.metaDelete(retiredHoldParkedKey(opRef));
+	if (changed === 1) store.core.metaDelete(retiredHoldFirstSeenKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalationNoticeConfirmedKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalationNoticeReissuedKey(opRef));
 	if (changed === 1 && trigger) {
@@ -1690,7 +1724,76 @@ export class PersonaSessionManager {
 		}
 	}
 
+	/** Durable rows precede actor recovery; absent or busy actors fail closed. */
+	async listHoldPage(offset: number, limit: number) {
+		const deadline = Date.now() + 2000;
+		const rows = this.database.inbox.openHoldPage(escalatedHoldKey(""), offset, limit + 1);
+		const holds: GatewayHoldReport[] = [];
+		let bytes = 0;
+		for (const row of rows.slice(0, limit)) {
+			const actor = this.#actors.get(row.origin_key);
+			const probeDeadline = Math.min(deadline, Date.now() + STATUS_RECHECK_MIN_MS);
+			const report = this.holdReport(row.origin_key, row.turn_op_ref, row.bound_session_id, true);
+			// Reserve ample space for the response envelope and separators.
+			bytes += Buffer.byteLength(JSON.stringify(report)) + 2;
+			if (bytes > 512 * 1024) {
+				if (!holds.length) throw new Error("hold exceeds response budget");
+				break;
+			}
+			const blocked =
+				actor && Date.now() < probeDeadline
+					? await beforeDeadline(
+							actor.enqueue(() => actor.holdBlocksDrain(row.turn_epoch, row.turn_op_ref, probeDeadline)),
+							probeDeadline,
+						)
+					: true;
+			holds.push({ ...report, wouldBlockDrain: blocked !== false });
+		}
+		return { holds, ...(rows.length > holds.length ? { nextOffset: offset + holds.length } : {}) };
+	}
+
+	holdReport(originKey: string, opRef: string, sessionId: string | null, wouldBlockDrain: boolean): GatewayHoldReport {
+		const database = this.database;
+		const trigger = database.inbox.turnRow(opRef);
+		const now = this.now();
+		const heldForMs = parseRetiredHoldFirstSeen(database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		const deadMark = parseDeadHostMark(database.core.metaGet(retiredHoldDeadSinceKey(opRef)));
+		const parked = parseParkedMark(database.core.metaGet(retiredHoldParkedKey(opRef))) !== undefined;
+		return {
+			wouldBlockDrain,
+			originKey,
+			opRef,
+			sessionId,
+			triggerState: (trigger?.state ?? "other") as GatewayHoldReport["triggerState"],
+			turnState: trigger?.turn_state ?? null,
+			...(heldForMs === undefined ? {} : { heldForMs: now - heldForMs }),
+			escalated: true,
+			parked,
+			...(deadMark === undefined ? {} : { deadForMs: now - deadMark.at }),
+			noticeConfirmed: database.core.metaGet(escalationNoticeConfirmedKey(opRef)) !== undefined,
+		};
+	}
+
+	/** Blocking holds recorded by the last timed-out drainForRestart (#859). */
+	#lastDrainBlockers: GatewayHoldReport[] = [];
+
+	#describeBlockers(): string {
+		return (
+			this.#lastDrainBlockers
+				.map(
+					(hold) =>
+						`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"} parked=${hold.parked}`,
+				)
+				.join("; ") || "unsettled_turns"
+		);
+	}
+
 	/** Pause new dispatches and wait a bounded interval for accepted turns to deliver. */
+	/** Blocking holds recorded by the last timed-out drainForRestart (#859). */
+	get lastDrainBlockers(): GatewayHoldReport[] {
+		return [...this.#lastDrainBlockers];
+	}
+
 	async drainForRestart(
 		restartId: string,
 		waitMs = PERSONA_RESTART_DRAIN_WAIT_MS,
@@ -1704,13 +1807,15 @@ export class PersonaSessionManager {
 		const firstEntry = this.#restartDrainId === undefined;
 		this.#restartDrainId = restartId;
 		const deadline = Date.now() + waitMs;
+		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
 		if (firstEntry) this.#observeRestartDrain("start", () => this.#onRestartDrainStarted?.(restartId));
 		for (;;) {
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
 			const actors = [...this.#actors.values()];
+			const snapshots: { blocker?: GatewayHoldReport }[] = actors.map(() => ({}));
 			const checks = Promise.all(
-				actors.map((actor) => actor.enqueue(async () => await actor.hasUnsettledTurns(deadline))),
+				actors.map((actor, index) => actor.enqueue(() => actor.hasUnsettledTurns(deadline, snapshots[index]!))),
 			);
 			let timer: ReturnType<typeof setTimeout> | undefined;
 			const timedOut = Symbol("restart drain timed out");
@@ -1727,16 +1832,16 @@ export class PersonaSessionManager {
 				if (timer !== undefined) clearTimeout(timer);
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
-			if (unsettled === timedOut) {
-				this.#log(`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs}`, "warn");
-				return "timed_out";
-			}
-			if (!unsettled.some(Boolean)) {
+			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
 				this.#log(`persona_restart_drain_ready id=${restartId}`);
 				return "drained";
 			}
-			if (Date.now() >= deadline) {
-				this.#log(`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs}`, "warn");
+			if (unsettled === timedOut || Date.now() >= deadline) {
+				this.#lastDrainBlockers = snapshots.flatMap(({ blocker }) => (blocker ? [blocker] : []));
+				this.#log(
+					`persona_restart_drain_timed_out id=${restartId} waitMs=${waitMs} blockers=${this.#describeBlockers()}`,
+					"warn",
+				);
 				return "timed_out";
 			}
 			await Bun.sleep(10);
@@ -1946,6 +2051,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	answerWanted: boolean;
 	/** Only blocked restart probes are shared across the drain loop's short polling interval. */
 	restartDrainVerdict?: { checkedAtMs: number; blocked: true };
+	pendingRestartReads?: number;
+	activeUntilTerminal?: boolean;
 	/**
 	 * The relay that owned this turn is gone (died mid-turn, or the turn was
 	 * adopted after a restart): its content will never arrive on a stream, so
@@ -2202,55 +2309,172 @@ class OriginActor {
 		return this.#state;
 	}
 
-	/**
-	 * Restart-drain check. `deadlineMs` (epoch ms) is the drain's own deadline: a
-	 * host probe still running then counts as blocked and releases this actor's
-	 * queue, so a hung status read or inspect cannot hold up the origin after
-	 * the drain has given up.
-	 */
-	async hasUnsettledTurns(deadlineMs = Number.POSITIVE_INFINITY): Promise<boolean> {
-		if (this.#state !== "idle" || this.#current !== undefined) return true;
+	/** Record the candidate before awaiting its probe: the manager deadline
+	 * can win the race while the actor queue is still occupied. */
+	async hasUnsettledTurns(deadlineMs: number, snapshot: { blocker?: GatewayHoldReport }): Promise<boolean> {
+		if (this.#state !== "idle" || this.#current !== undefined) {
+			snapshot.blocker = this.#blocker(this.#current);
+			return true;
+		}
 		for (const bound of this.#retired.values()) {
-			// Only a detached escalated hold whose operation is not reported active and
-			// whose host process is proven exited by OS `ps` can be skipped: recovery
-			// readopts it from the durable marker and pending trigger, and no producer
-			// can be lost. Registry liveness alone is not process-exit evidence.
-			if (
-				bound.answerWanted !== true ||
-				bound.detached !== true ||
-				this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) === undefined
-			) {
-				bound.restartDrainVerdict = undefined;
+			snapshot.blocker = this.#blocker(bound);
+			if (!snapshot.blocker.escalated || (await this.#blocksDrain(bound, deadlineMs))) return true;
+			snapshot.blocker = undefined;
+		}
+		// Recovery can leave a durable nonterminal turn unadopted (operator_hold
+		// without escalation). Its persisted producer fence still blocks restart
+		// until a matching terminal report removes it.
+		for (const turn of this.#manager.database.inbox.nonterminalTurns(this.originKey)) {
+			if (this.#retired.has(retiredKey({ epoch: turn.epoch, turn }))) continue;
+			if (await this.#durableActiveTurnBlocksDrain(turn, deadlineMs)) {
+				snapshot.blocker = {
+					...this.#blocker(undefined),
+					opRef: turn.opRef,
+					sessionId: turn.sessionId,
+					turnState: turn.state,
+				};
 				return true;
 			}
-			// Only a blocked verdict is cached. An exemption is re-proven on every
-			// drain poll, because it lets the restart go ahead while this turn's
-			// producer would be lost if the host were in fact still running.
-			const verdict = bound.restartDrainVerdict;
-			if (verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
-			const blocked = await beforeDeadline(this.#restartDrainProbe(bound), deadlineMs);
-			if (blocked === undefined) return true;
-			if (this.#stopped || this.#manager.stopped) return true;
-			bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
-			if (blocked) return true;
 		}
 		return false;
 	}
 
-	/** True unless the held operation is reported settled and its host process is proven exited. */
-	async #restartDrainProbe(bound: BoundTurn): Promise<boolean> {
+	async #durableActiveTurnBlocksDrain(turn: InboundTurn, deadlineMs: number): Promise<boolean> {
+		const core = this.#manager.database.core;
+		const fence = core.metaGet(holdRequiresExitKey(turn.opRef));
+		const legacyActive =
+			fence === undefined &&
+			(turn.state === "accepted" ||
+				(turn.state === "bound" && core.metaGet(holdActivityProvenanceKey(turn.opRef)) === undefined));
+		if (fence !== "active" && !legacyActive) return false;
+		if (!turn.sessionId) return true;
+		const report = await beforeDeadline(
+			this.#statusForRecovery(turn.sessionId, turn.opRef).then((result) => {
+				if (!this.#stopped && !this.#manager.stopped) this.#recordProducerEvidence(turn.opRef, result);
+				return result;
+			}),
+			deadlineMs,
+		);
+		if (!report) return true;
+		return core.metaGet(holdRequiresExitKey(turn.opRef)) !== "terminal";
+	}
+
+	#blocker(bound?: BoundTurn): GatewayHoldReport {
+		if (bound && this.#manager.database.core.metaGet(escalatedHoldKey(bound.turn.opRef)) !== undefined)
+			return this.#manager.holdReport(this.originKey, bound.turn.opRef, bound.sessionId, true);
+		return {
+			originKey: this.originKey,
+			opRef: bound?.turn.opRef ?? "current",
+			sessionId: bound?.sessionId ?? null,
+			triggerState: "other",
+			turnState: bound?.retired ? "retired" : "running",
+			escalated: false,
+			parked: false,
+			noticeConfirmed: false,
+			wouldBlockDrain: true,
+		};
+	}
+
+	/**
+	 * Only detached escalated holds qualify, and only with a matching operation
+	 * status plus host-exit proof: the age bound never substitutes for proof
+	 * that the producer cannot still run. Recheck exemptions on every poll.
+	 */
+	async #blocksDrain(bound: BoundTurn, deadlineMs: number, observeOnly = false): Promise<boolean> {
+		if (!bound.retired || !bound.answerWanted || !bound.detached) return true;
+		const opRef = bound.turn.opRef;
+		const firstSeen = parseRetiredHoldFirstSeen(this.#manager.database.core.metaGet(retiredHoldFirstSeenKey(opRef)));
+		const aged = firstSeen !== undefined && this.#manager.now() - firstSeen >= this.#manager.retiredHoldAbandonMs;
+		// An aged hold re-probes on every poll: its status or host exit may be
+		// observed after the age bound without waiting out a cached verdict.
+		if (aged) {
+			const blocked = await beforeDeadline(this.#restartDrainProbe(bound, observeOnly), deadlineMs);
+			return blocked !== false || this.#stopped || this.#manager.stopped;
+		}
+		const verdict = bound.restartDrainVerdict;
+		if (!observeOnly && verdict && this.#manager.now() - verdict.checkedAtMs < STATUS_RECHECK_MIN_MS) return true;
+		const blocked = await beforeDeadline(this.#restartDrainProbe(bound, observeOnly), deadlineMs);
+		if (blocked === undefined || this.#stopped || this.#manager.stopped) return true;
+		if (!observeOnly)
+			bound.restartDrainVerdict = blocked ? { checkedAtMs: this.#manager.now(), blocked: true } : undefined;
+		return blocked;
+	}
+
+	/** `ops.holds` is diagnostic: its probe must not persist producer evidence. */
+	async holdBlocksDrain(epoch: number, opRef: string, deadline: number): Promise<boolean> {
+		const bound = this.#retired.get(`${epoch}:${opRef}`);
+		return !bound || Date.now() >= deadline || (await this.#blocksDrain(bound, deadline, true));
+	}
+
+	/**
+	 * Neither losing the endpoint nor restarting turns positive evidence into
+	 * a never-confirmed send. Persist the matching producer state for legacy
+	 * holds and unadopted recovery probes: `active` keeps blocking until a
+	 * matching terminal report, which records `terminal` (#860).
+	 */
+	#recordProducerEvidence(opRef: string, report: StatusReport): void {
+		if (report.operationRef !== opRef) return;
+		const status = report.status.status;
+		const core = this.#manager.database.core;
+		const key = holdRequiresExitKey(opRef);
+		if (status === "accepted" || status === "in_flight") core.metaSet(key, "active");
+		else if (isTerminalStatus(status)) core.metaSet(key, "terminal");
+	}
+
+	/** Age and inconclusive reads cannot erase evidence of a running producer. */
+	#recordActivity(bound: BoundTurn, report: StatusReport): void {
+		if (report.operationRef !== bound.turn.opRef) return;
+		const status = report.status.status;
+		if (status === "accepted" || status === "in_flight") bound.activeUntilTerminal = true;
+		else if (isTerminalStatus(status)) bound.activeUntilTerminal = false;
+		else return;
+		this.#recordProducerEvidence(bound.turn.opRef, report);
+	}
+
+	/** The deadline bounds waiting, not recording evidence that arrives after a timeout. */
+	async #restartDrainStatus(bound: BoundTurn, observeOnly = false): Promise<StatusReport> {
+		bound.pendingRestartReads = (bound.pendingRestartReads ?? 0) + 1;
 		try {
 			const report = await this.#statusForRecovery(bound.sessionId, bound.turn.opRef);
+			if (!this.#stopped && !this.#manager.stopped) {
+				// A diagnostic probe must not discard the only matching active-status
+				// observation: preserve active evidence in the durable fence so a later
+				// unknown status cannot be exempted by host exit alone. Terminal evidence
+				// remains observational and is not persisted by ops.holds.
+				const active =
+					report.operationRef === bound.turn.opRef &&
+					(report.status.status === "accepted" || report.status.status === "in_flight");
+				if (!observeOnly || active) this.#recordActivity(bound, report);
+			}
+			return report;
+		} finally {
+			bound.pendingRestartReads--;
+		}
+	}
+
+	async #restartDrainProbe(bound: BoundTurn, observeOnly = false): Promise<boolean> {
+		try {
+			// Do not start another probe behind one that can still record active evidence.
+			if ((bound.pendingRestartReads ?? 0) > 0) return true;
+			const report = await this.#restartDrainStatus(bound, observeOnly);
 			if (this.#stopped || this.#manager.stopped) return true;
 			const port = this.#manager.port;
+			// A diagnostic probe that outlived its caller can still observe and persist
+			// active producer evidence. Keep restart readiness fenced until every
+			// matching status read has quiesced.
+			if ((bound.pendingRestartReads ?? 0) > 0) return true;
 			// A report for another (or no) operation says nothing about this one, as in recovery.
+			const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(bound.turn.opRef));
+			const matchingTerminal = report.operationRef === bound.turn.opRef && isTerminalStatus(report.status.status);
+			// A matching terminal observation overrides an active fence for this
+			// decision even when ops.holds is observational and does not persist it.
 			if (
 				report.operationRef !== bound.turn.opRef ||
-				report.status.status === "accepted" ||
-				report.status.status === "in_flight" ||
-				port.hostExited === undefined
+				((bound.activeUntilTerminal === true || persistedFence === "active") && !matchingTerminal)
 			)
 				return true;
+			if (report.status.status === "accepted" || report.status.status === "in_flight") return true;
+			if (!port.hostExited) return true;
 			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) !== true;
 		} catch {
 			// Unreadable host evidence keeps the producer fence.
@@ -2686,7 +2910,11 @@ class OriginActor {
 	async #escalateUnresolvedHold(
 		turn: InboundTurn,
 		bound: BoundTurn | undefined,
-		evidence: { readonly status?: PromptStatus | "unavailable"; readonly holdKind?: HoldKind } = {},
+		evidence: {
+			readonly status?: PromptStatus | "unavailable";
+			readonly holdKind?: HoldKind;
+			readonly recoveryReport?: StatusReport;
+		} = {},
 	): Promise<boolean> {
 		if (this.#stopped || this.#manager.stopped || bound?.retired) return false;
 		if (bound && this.#current !== bound) return false;
@@ -2701,7 +2929,7 @@ class OriginActor {
 			if (bound || !heldSession) return false;
 			if (this.#current?.turn.opRef === turn.opRef || this.#retired.has(retiredKey({ epoch: turn.epoch, turn })))
 				return false;
-			if (!(await this.#adoptEscalatedHold(turn, heldSession))) return false;
+			if (!(await this.#adoptEscalatedHold(turn, heldSession, evidence.recoveryReport))) return false;
 			this.#manager.log(
 				`retired_hold originKey=${this.originKey} epoch=${turn.epoch} opRef=${turn.opRef} reason=unresolved_hold_readopted`,
 				"warn",
@@ -2737,6 +2965,7 @@ class OriginActor {
 		if (!bound) {
 			// A turn recovery never adopted carries no status verdict yet: read it fresh.
 			const report = await this.#statusForRecovery(sessionId, turn.opRef);
+			this.#recordProducerEvidence(turn.opRef, report);
 			status = report.status.status;
 			// An accepted or in-flight op may still be mutating the workspace; no hold
 			// kind lifts that fence, whatever the broker liveness says (#772).
@@ -2760,6 +2989,11 @@ class OriginActor {
 		const { nextEpoch, closedInputs } = database.transaction((tx) => {
 			const epoch = retiredEpoch ? this.#epoch() : database.bindings.rotateEpoch(tx, this.originKey);
 			database.core.metaSet(escalatedHoldKey(turn.opRef), "1");
+			// A lost ACK can leave a confirmed producer bound. Persist its evidence
+			// before adoption: the endpoint may never answer another probe.
+			if (bound?.activeUntilTerminal === true) database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
+			else if (bound?.activeUntilTerminal === false) database.core.metaSet(holdRequiresExitKey(turn.opRef), "terminal");
+			database.core.metaSet(retiredHoldFirstSeenKey(turn.opRef), String(this.#manager.now()));
 			database.core.metaSet(escalationNoticeKey(this.originKey, turn.opRef), "1");
 			const claimed = database.inbox.sentContextIds(turn.opRef);
 			database.inbox.contextConsume(tx, claimed);
@@ -2808,7 +3042,7 @@ class OriginActor {
 			this.#scheduleRetiredReattach(bound);
 		} else {
 			// On failure the escalation marker stays durable: the next recovery scan re-adopts it.
-			await this.#adoptEscalatedHold(turn, sessionId);
+			await this.#adoptEscalatedHold(turn, sessionId, evidence.recoveryReport);
 		}
 		this.#manager.log(
 			`retired_hold originKey=${this.originKey} epoch=${turn.epoch} opRef=${turn.opRef} reason=unresolved_hold_escalated`,
@@ -2823,11 +3057,13 @@ class OriginActor {
 	 * periodic sweep reads its status and a late answer is still delivered. Used
 	 * by the escalation itself and by recovery after a restart that lost it.
 	 */
-	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string): Promise<boolean> {
+	async #adoptEscalatedHold(turn: InboundTurn, sessionId: string, recoveryReport?: StatusReport): Promise<boolean> {
 		try {
 			// Adopted without a relay: the host is gone. Periodic reconcile reads
 			// its status; a reattach is tried on the bounded retired schedule.
 			const adopted = await this.#adoptRecoveredTurn(turn, sessionId, true, true);
+			// Ambiguous broker authority does not negate matching producer activity.
+			if (recoveryReport) this.#recordActivity(adopted, recoveryReport);
 			// No bounded-cadence rechecks for an escalated hold: the sweep reads it (#715).
 			adopted.tailEvidenceUnavailable = false;
 			this.#clearStallReconciliation(adopted);
@@ -2950,6 +3186,7 @@ class OriginActor {
 			})
 		) {
 			const status = await this.#statusForRecovery(sessionId, turn.opRef);
+			this.#recordProducerEvidence(turn.opRef, status);
 			const bound = await this.#adoptRecoveredTurn(turn, sessionId, retired, true);
 			bound.stallHostTerminated = true;
 			await this.#reconcileBound(bound, status);
@@ -2960,6 +3197,7 @@ class OriginActor {
 		// reason to resend an accepted operation.
 		const first = await this.#inspectForRecovery(sessionId);
 		const status = await this.#statusForRecovery(sessionId, turn.opRef);
+		this.#recordProducerEvidence(turn.opRef, status);
 		const second = await this.#inspectForRecovery(sessionId);
 		// Registry liveness describes broker ownership, not producer-process exit.
 		// Unavailable status cannot close or replay an accepted operation.
@@ -3021,6 +3259,7 @@ class OriginActor {
 				if (turn.state === "bound")
 					this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, turn.opRef));
 				const bound = await this.#adoptRecoveredTurn(turn, sessionId, retired, knownTerminal);
+				this.#recordActivity(bound, status);
 				await this.#reconcileBound(bound);
 				if (!bound.retired && this.#current === bound) await this.#steerPending();
 				return;
@@ -3063,7 +3302,11 @@ class OriginActor {
 			case "operator_hold": {
 				// Unknown status and an empty queue do not authenticate non-admission.
 				// Also escalate terminal_uncertain and ambiguous authority holds after unresolvedHoldMs (#772).
-				if (await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind })) return;
+				if (
+					await this.#escalateUnresolvedHold(turn, undefined, { holdKind: decision.holdKind, recoveryReport: status })
+				)
+					return;
+				this.#recordProducerEvidence(turn.opRef, status);
 				this.#logRecoveryHoldOnce(turn, decision.reason);
 				return;
 			}
@@ -3156,6 +3399,31 @@ class OriginActor {
 			providerRetryAttempt,
 			...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
 		};
+		// Restore the durable producer fence before any recovery drain can consume
+		// the hold; unknown or mismatched status cannot clear an active fence.
+		const persistedFence = this.#manager.database.core.metaGet(holdRequiresExitKey(turn.opRef));
+		if (persistedFence === "active") bound.activeUntilTerminal = true;
+		else if (persistedFence === "terminal") bound.activeUntilTerminal = false;
+		else if (
+			trigger.turn_state === "accepted" ||
+			(trigger.turn_state === "bound" &&
+				this.#manager.database.core.metaGet(holdActivityProvenanceKey(turn.opRef)) === undefined)
+		) {
+			// Legacy recovery could persist turn_state=bound or accepted after
+			// observing a nonterminal producer status without recording a fence.
+			// Conservatively restore the active fence; only a matching terminal
+			// report clears it.
+			bound.activeUntilTerminal = true;
+			this.#manager.database.core.metaSet(holdRequiresExitKey(turn.opRef), "active");
+		}
+		// Both ordinary active recovery and detached adoption can restore legacy holds.
+		if (bound.answerWanted) {
+			const key = retiredHoldFirstSeenKey(turn.opRef);
+			this.#manager.database.transaction(() => {
+				const core = this.#manager.database.core;
+				if (core.metaGet(key) === undefined) core.metaSet(key, String(this.#manager.now()));
+			});
+		}
 		tail?.beginTurn(turn.opRef);
 		tail?.setTurnRunning(true);
 		if (retired) {
@@ -3557,15 +3825,17 @@ class OriginActor {
 		}
 		let bound: InboundMessageRow;
 		try {
-			bound = this.#manager.database.transaction((tx) =>
-				this.#manager.database.inbox.bindTurn(tx, {
+			bound = this.#manager.database.transaction((tx) => {
+				const row = this.#manager.database.inbox.bindTurn(tx, {
 					messageId: trigger.message_id,
 					originKey: this.originKey,
 					epoch,
 					opRef,
 					sessionId: binding.sessionId,
-				}),
-			);
+				});
+				this.#manager.database.core.metaSet(holdActivityProvenanceKey(opRef), "1");
+				return row;
+			});
 		} catch (error) {
 			this.#manager.releaseHostAdmission(this);
 			throw error;
@@ -5386,6 +5656,7 @@ class OriginActor {
 		let report: StatusReport;
 		try {
 			report = knownReport ?? (await this.#statusOf(bound));
+			this.#recordActivity(bound, report);
 		} catch (error) {
 			if (this.#stopped || this.#manager.stopped) return;
 			// Endpoint/registry loss cannot prove producer exit. Only the separately

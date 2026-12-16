@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -19,9 +19,10 @@ import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
@@ -2414,6 +2415,68 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	client.close();
 });
 
+test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "finished";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "still working",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-timeout",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ordinary-active-turn", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-timeout");
+		const error = client.frames.find((frame) => frame.id === "prepare-timeout")?.error;
+		expect(error?.code).toBe("verb_failed");
+		expect(error?.message).toContain("reason=unsettled_turn");
+		expect(error?.message).not.toContain("stale_escalated_retired_hold");
+		expect(error?.message).not.toContain("gajaeway ops holds");
+	} finally {
+		releaseTurn();
+		client.close();
+	}
+});
+
 test("restart prepare fails closed until an unconfirmed terminal reply is delivered", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-delivery-timeout-"));
 	const config: GatewayConfig = {
@@ -4294,6 +4357,66 @@ test("work.run records a durable lane job and work.jobs projects it (issue #10)"
 	client.close();
 });
 
+test("ops.holds validates paging and forwards bounded pages and continuation", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-holds-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: async () => ({ sessionId: "unused" }),
+		respond: async () => "",
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const page = spyOn(PersonaSessionManager.prototype, "listHoldPage").mockResolvedValue({ holds: [], nextOffset: 37 });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		let sequence = 0;
+		const request = async (params?: unknown) => {
+			const id = `holds-${sequence++}`;
+			client.send({ v: "0.1", type: "request", id, verb: "ops.holds", ...(params === undefined ? {} : { params }) });
+			await waitFrame(client.frames, id);
+			return client.frames.find((frame) => frame.id === id);
+		};
+		expect((await request()).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(0, 20);
+		expect((await request({ offset: 37, limit: 1 })).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(37, 1);
+		page.mockResolvedValue({ holds: [] });
+		expect((await request({ offset: 99, limit: 20 })).result).toEqual({ holds: [] });
+		for (const params of [
+			null,
+			[],
+			"bad",
+			1,
+			{ limit: null },
+			{ offset: null },
+			{ limit: 0 },
+			{ limit: 21 },
+			{ limit: 1.5 },
+			{ offset: -1 },
+			{ offset: 0.5 },
+			{ offset: "1" },
+			{ limit: "1" },
+			{ offset: Number.MAX_SAFE_INTEGER + 1 },
+		]) {
+			expect(await request(params)).toMatchObject({ type: "error", error: { code: "invalid_params" } });
+		}
+		expect(page).toHaveBeenCalledTimes(3);
+	} finally {
+		page.mockRestore();
+		client.close();
+	}
+});
+
 test("work.jobs pages newest-first so a home with many jobs stays under the frame cap", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
 	const config: GatewayConfig = {
@@ -5568,4 +5691,21 @@ test("routine retention sweep result is logged at info level, not error", async 
 	} finally {
 		database.close();
 	}
+});
+
+test("restart drain timeout diagnostics bound large blocker lists", () => {
+	const blockers = Array.from({ length: 10_000 }, (_, index) => ({
+		originKey: `loopback/loopback/origin-${index}-${"x".repeat(80)}`,
+		opRef: `op-${index}`,
+		sessionId: index % 2 === 0 ? `session-${index}` : null,
+		escalated: index === 0,
+		heldForMs: index,
+	}));
+	const detail = formatRestartDrainBlockerDetail(blockers);
+	expect(detail.length).toBeLessThan(2_048);
+	expect(detail).toContain("blocking 10000 hold(s)");
+	expect(detail).toContain("+9995 more hold(s)");
+	expect(detail).toContain("gajaeway ops holds for the full list");
+	expect(detail).toContain("origin=loopback/loopback/origin-0-");
+	expect(detail).not.toContain("origin-9999");
 });

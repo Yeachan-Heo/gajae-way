@@ -839,6 +839,21 @@ export class InboxGroup {
 			.all(opRef) as InboundMessageRow[];
 	}
 
+	openHoldPage(prefix: string, offset: number, limit: number) {
+		return this.#db
+			.prepare(`SELECT i.origin_key, i.turn_epoch, i.turn_op_ref, i.bound_session_id
+			FROM meta m JOIN inbound_messages i ON i.turn_op_ref = substr(m.key, length(?) + 1)
+			WHERE m.key >= ? AND m.key < ? AND i.turn_role = 'trigger'
+				AND i.state = 'pending' AND i.turn_state IN ('bound','accepted')
+			ORDER BY m.key LIMIT ? OFFSET ?`)
+			.all(prefix, prefix, `${prefix}\uffff`, limit, offset) as Array<{
+			origin_key: string;
+			turn_epoch: number;
+			turn_op_ref: string;
+			bound_session_id: string | null;
+		}>;
+	}
+
 	turnRow(opRef: string): InboundMessageRow | undefined {
 		const row = this.#db
 			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE turn_op_ref = ? AND turn_role = 'trigger'`)
