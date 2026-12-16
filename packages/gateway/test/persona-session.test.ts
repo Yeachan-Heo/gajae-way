@@ -1725,17 +1725,35 @@ test("#424: a prompt that failed in its submission phase is re-sent once and ans
 	expect(logs.filter((line) => line.startsWith("submission_retry "))).toHaveLength(1);
 });
 
-test("#424: a prompt that fails its submission phase twice gets exactly one failure notice", async () => {
+test("#968: submission-phase failures retry with bounded backoff before one failure notice", async () => {
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
 	});
 	const failures: string[] = [];
-	await harness(port, { failure: (message) => failures.push(message) });
+	const logs: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line));
 	const last = await settleFailedInbound(port, "busy-twice");
 
-	expect(port.sends.map((send) => send.text)).toEqual(["busy-twice", "busy-twice"]);
+	expect(port.sends.map((send) => send.text)).toEqual(Array(5).fill("busy-twice"));
 	expect(failures).toHaveLength(1);
+	expect(logs.filter((line) => line.startsWith("submission_retry "))).toHaveLength(4);
 	expect(database!.inbox.turnRow(last.opRef)).toMatchObject({ state: "done", turn_state: "done" });
+});
+
+test("#968: submission retries stop at the deadline and report one failure notice", async () => {
+	const clock = { now: 1_000 };
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => {
+			clock.now += 31_000;
+			scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY);
+		},
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, { now: () => clock.now });
+	await settleFailedInbound(port, "busy-deadline");
+
+	expect(port.sends).toHaveLength(3);
+	expect(failures).toHaveLength(1);
 });
 
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {
@@ -1863,15 +1881,18 @@ test("a wedged submission resets the next binding once without transcript eviden
 	await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line));
 	enqueue("wedged", "first");
 	await manager!.notifyInbound(KEY);
-	const first = port.sends[0]!;
-	port.fail(first.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
-	// #424 re-sends a never-started prompt once on the same session; only a wedge that survives it resets.
-	await eventually(() => port.sends.length === 2, "wedged submission was not re-sent");
-	const retry = port.sends[1]!;
-	expect(retry).toMatchObject({ text: "first", sessionId: "session-e0" });
-	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
-	expect(failures).toEqual([]);
-	port.fail(retry.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	port.fail(port.sends[0]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	// Bounded retries re-send on the same session until exhausted; only then may a wedge reset.
+	for (let attempt = 1; attempt < 5; attempt++) {
+		await eventually(() => port.sends.length === attempt + 1, "wedged submission was not re-sent");
+		expect(port.sends[attempt]).toMatchObject({ text: "first", sessionId: "session-e0" });
+		expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
+		expect(failures).toEqual([]);
+		port.fail(port.sends[attempt]!.opRef, "Prompt submission failed.", {
+			code: "internal",
+			outcome: WEDGED_SUBMISSION,
+		});
+	}
 	await eventually(() => manager!.state(KEY) === "idle", "wedged submission did not settle");
 	expect(port.failureEvidenceProbes).toEqual([]);
 	expect(failures).toEqual(["internal: Prompt submission failed."]);
@@ -1879,12 +1900,18 @@ test("a wedged submission resets the next binding once without transcript eviden
 	expect(logs.some((line) => line.includes("reason=submission_wedged"))).toBe(true);
 	enqueue("next", "second");
 	await manager!.notifyInbound(KEY);
-	expect(port.sends.map((send) => send.text)).toEqual(["first", "first", "second"]);
-	expect(port.sends[2]!.sessionId).toBe("session-e1");
+	expect(port.sends).toHaveLength(6);
+	expect(port.sends.slice(0, 5).map((send) => send.text)).toEqual(Array(5).fill("first"));
+	expect(port.sends[5]).toMatchObject({ text: "second", sessionId: "session-e1" });
 	// The cap holds until a healthy turn: a second wedge on the fresh session stays put.
-	port.fail(port.sends[2]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
-	await eventually(() => port.sends.length === 4, "capped wedge was not re-sent");
-	port.fail(port.sends[3]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	port.fail(port.sends[5]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	for (let attempt = 6; attempt < 10; attempt++) {
+		await eventually(() => port.sends.length === attempt + 1, "capped wedge was not re-sent");
+		port.fail(port.sends[attempt]!.opRef, "Prompt submission failed.", {
+			code: "internal",
+			outcome: WEDGED_SUBMISSION,
+		});
+	}
 	await eventually(() => manager!.state(KEY) === "idle", "capped wedge did not settle");
 	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
 });
@@ -1903,10 +1930,12 @@ for (const [label, detail] of [
 		enqueue("kept", "original");
 		await manager!.notifyInbound(KEY);
 		port.fail(port.sends[0]!.opRef, "failed", detail);
-		// A submission-phase failure is re-sent once (#424); fail the re-send the same way.
+		// A submission-phase failure is re-sent with bounded retries (#424/#968).
 		if (detail.outcome.phase === "submission") {
-			await eventually(() => port.sends.length === 2, "submission failure was not re-sent");
-			port.fail(port.sends[1]!.opRef, "failed", detail);
+			for (let attempt = 1; attempt < 5; attempt++) {
+				await eventually(() => port.sends.length === attempt + 1, "submission failure was not re-sent");
+				port.fail(port.sends[attempt]!.opRef, "failed", detail);
+			}
 		}
 		await eventually(() => manager!.state(KEY) === "idle", "failure did not settle");
 		expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
