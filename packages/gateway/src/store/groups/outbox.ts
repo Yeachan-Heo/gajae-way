@@ -92,7 +92,10 @@ export class OutboxGroup {
 	readonly #db: GroupDb;
 	readonly #journal: JournalGroup;
 
-	constructor(core: StoreCore) {
+	constructor(
+		core: StoreCore,
+		private readonly onConfirmed?: (tx: WriteTx, id: string) => void,
+	) {
 		this.#db = core.groupDb("outbox");
 		this.#journal = new JournalGroup(core);
 	}
@@ -158,12 +161,19 @@ export class OutboxGroup {
 		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts);
 	}
 
+	/** Cancel a queued notice whose obligation has resolved; never rewrite a posted or in-flight delivery. */
+	expirePending(tx: WriteTx, deliveryId: string): void {
+		if (this.get(deliveryId)?.state !== "pending") return;
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+	}
+
 	/** Terminal states are monotonic: late duplicate confirms/fails cannot rewrite them. */
 	confirm(tx: WriteTx, deliveryId: string): LedgerOutcome {
 		const row = this.get(deliveryId);
 		if (!row) return "unknown";
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
+		this.onConfirmed?.(tx, deliveryId);
 		return "transitioned";
 	}
 
@@ -376,16 +386,17 @@ export class OutboxGroup {
 			.all(Math.floor(nowMs / 1000)) as Array<{ origin_key: string; n: number; oldest_ms: number }>;
 	}
 
+	/** Confirmed non-reaction replies for one canonical origin, excluding deliveries already represented in context. */
 	confirmedConversation(
-		conversationId: string,
+		originKey: string,
 		floorAt: string,
 		limit: number,
 	): Array<{ created_at: string; payload_json: string }> {
 		return this.#db
 			.prepare(
-				"SELECT created_at, payload_json FROM deliveries WHERE state = 'confirmed' AND json_extract(payload_json, '$.origin.conversationId') = ? AND json_extract(payload_json, '$.reaction') IS NULL AND created_at >= ? AND NOT EXISTS (SELECT 1 FROM conversation_context WHERE conversation_context.message_id = 'post/' || deliveries.delivery_id) ORDER BY created_at DESC LIMIT ?",
+				"SELECT created_at, payload_json FROM deliveries WHERE origin_key = ? AND state = 'confirmed' AND json_extract(payload_json, '$.reaction') IS NULL AND created_at >= ? AND NOT EXISTS (SELECT 1 FROM conversation_context WHERE conversation_context.message_id = 'post/' || deliveries.delivery_id) ORDER BY created_at DESC LIMIT ?",
 			)
-			.all(conversationId, floorAt, limit) as Array<{ created_at: string; payload_json: string }>;
+			.all(originKey, floorAt, limit) as Array<{ created_at: string; payload_json: string }>;
 	}
 
 	unsettledTerminalDeliveryIds(): string[] {
@@ -395,6 +406,10 @@ export class OutboxGroup {
 			)
 			.all() as Array<{ delivery_id: string }>;
 		return rows.map((row) => row.delivery_id);
+	}
+
+	hasForTurn(turnId: string): boolean {
+		return this.#db.prepare("SELECT 1 FROM deliveries WHERE turn_id = ? LIMIT 1").get(turnId) != null;
 	}
 
 	terminalForTurns(turnIds: readonly string[]): Array<{ delivery_id: string; turn_id: string; state: string }> {

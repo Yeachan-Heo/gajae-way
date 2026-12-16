@@ -34,7 +34,7 @@ Chat frontends are easy. What is hard is everything that happens when a real bot
 - **It acts without being asked.** Cron and event monitors give the persona its own turns, so it can canonicalize memory on a schedule or audit itself each morning while you sleep.
 - **Delivery is ledgered, not hoped for.** Replies get a durable record before they go out. After a crash, a send whose outcome was uncertain is reissued and *visibly labeled a duplicate* instead of quietly pretending nothing happened.
 - **It knows when to shut up.** A `dmPolicy`-accepted DM engages without needing a mention. Group traffic is mention-gated unless you explicitly open a channel — and an opened channel still lets the persona choose silence over noise.
-- **Safety floors gjc always sees.** Every persona turn carries non-configurable ActionGuard system guidance forbidding unrecoverable commands (recursive removal of `/`, filesystem formatting, raw device writes, fork bombs) and recursive deletion of `$HOME` itself or absolute paths outside `$HOME` and `$GAJAEWAY_HOME`; the gateway does not execute or intercept persona commands itself. A configured monitor script is separately checked against the same floors before it runs.
+- **Persona guidance and monitor checks.** Every persona turn carries non-configurable ActionGuard guidance forbidding unrecoverable commands (recursive removal of `/`, filesystem formatting, raw device writes, fork bombs) and recursive deletion of `$HOME` itself or absolute paths outside `$HOME` and `$GAJAEWAY_HOME`. It directs personas to use `work.start` instead of launching gjc sessions directly. The gateway does not intercept persona commands. It enforces these checks only on configured monitor script commands, refusing recognized session launches such as `gjc -p` and `gjc sdk session create` before spawn. It does not inspect script contents.
 - **Standalone binaries, not a stack.** `bun run build` emits compiled executables. Production hosts run those under launchd/systemd; the source checkout stays on your laptop.
 
 ## What it feels like
@@ -78,7 +78,7 @@ For how memory, monitors, and the gateway work end to end, see [the documentatio
 
 **Local installation from source**
 
-Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.21.0, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
+Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.22.0, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
 
 ```sh
 # Clone and enter the repository
@@ -105,7 +105,7 @@ bun -e 'import { installPinnedGjc } from "./packages/cli/src/gjc-install.ts"; co
 ./dist/gajaeway-gateway config check
 ```
 
-Setup asks which adapters to configure and for your platform user ID(s). The default `dmPolicy` is `allowlist`: without any owner/allowlist IDs, all DMs are declined. Discord setup can infer the application owner; Slack and Telegram users should supply their own IDs. Complete each platform's app installation and permissions before chatting.
+Setup asks which adapters to configure and for your platform user ID(s). The default `dmPolicy` is `allowlist`: without any owner/allowlist IDs, all DMs are declined. Discord setup can infer the application owner — for a user-owned app it allows DMs from that owner; for a Team-owned app the members are authorized at runtime by the adapter instead, refreshed every 10 minutes so removing someone from the Team revokes their access without a restart (issue #862); Slack and Telegram users should supply their own IDs. Complete each platform's app installation and permissions before chatting.
 
 Start the broker, gateway, and each configured adapter in separate terminals, in that order. Set the same `GAJAEWAY_HOME` in every terminal and run from the checkout:
 

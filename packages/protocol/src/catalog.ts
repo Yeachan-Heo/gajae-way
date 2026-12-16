@@ -44,6 +44,24 @@ export interface GatewayReadinessResult {
 	readonly failure: FunctionalReadinessFailure | null;
 }
 
+/**
+ * `gateway.adapterOwners` (#862 finding 3): an authenticated adapter's live
+ * replacement for the owner set it announced on hello. Sent only by the
+ * adapter that reported those owners; the gateway keeps it per connection.
+ */
+export interface AdapterOwnersParams {
+	/** Platform the ids belong to; must match the connection's declared platform. */
+	readonly platform: string;
+	/** The replacement owner ids. Omitted (or empty) clears the set: revocation fails closed. */
+	readonly ownerIds?: readonly string[];
+}
+
+export interface AdapterOwnersResult {
+	readonly recorded: true;
+	/** The set the gateway now holds: the filtered ids, or undefined when cleared. */
+	readonly ownerIds?: readonly string[];
+}
+
 export interface GatewayStatusResult {
 	readonly profileVersion: string;
 	readonly capabilities: readonly string[];
@@ -185,6 +203,12 @@ export interface EngagementContext {
 	 * real mention; the gateway still applies the configured mode and audience.
 	 */
 	readonly replyTo?: ReplyContext;
+	/**
+	 * Author trust set by the Slack adapter and honored only for Slack origins: "guest"
+	 * for Slack guests and Slack Connect strangers, "unverified" when the author lookup
+	 * failed. Subject to the gateway's `slack.guestPolicy`.
+	 */
+	readonly trust?: "member" | "guest" | "unverified";
 }
 
 export interface PromptImage {
@@ -199,6 +223,8 @@ export interface ChatSendParams {
 	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
+	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
+	readonly recovery?: boolean;
 	/** Platform event time, when available; ordering and age policy use this value. */
 	readonly receivedAt?: string;
 	/** Required for non-loopback origins; the gateway applies engagement policy. */
@@ -438,11 +464,18 @@ export interface SessionListResult {
  * then the `provider/model` ids gjc lists (`gjc --list-models`). Fails soft: an
  * unreadable catalog yields fewer (or no) choices, never an error. Preset names
  * are private to the owner: the result is empty unless `authorId` is the
- * configured owner (`ownerTarget.origin.peerId`).
+ * configured owner (`ownerTarget.origin.peerId`) or an owner the Discord
+ * adapter resolved from the application (`adapter.ownerIds`, issue #862).
  */
 export interface SessionModelChoicesParams {
 	/** Platform user id of whoever is typing the `/model set` choice. */
 	readonly authorId?: string;
+	/**
+	 * Platform the typing user speaks on, when the caller is an adapter
+	 * (#862). Adapter-reported application owners are authority only for this
+	 * platform; omitting it still matches the configured `ownerTarget`.
+	 */
+	readonly originPlatform?: "discord";
 }
 
 export interface SessionModelChoicesResult {
@@ -514,7 +547,11 @@ export interface MemorySearchResult {
  */
 export type TriggerSpec =
 	| { readonly kind: "cron"; readonly schedule: string; readonly timezone?: string }
-	| { readonly kind: "webhook"; readonly route: string }
+	| {
+			readonly kind: "webhook";
+			readonly route: string;
+			readonly auth?: { readonly kind: "hmac" | "bearer"; readonly credentialFile: string };
+	  }
 	| { readonly kind: "watcher"; readonly root: string; readonly debounceMs?: number }
 	| { readonly kind: "script"; readonly command: readonly string[]; readonly intervalMs: number };
 
@@ -545,7 +582,34 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+export interface MonitorCoverageInterval {
+	from: string;
+	to: string;
+}
+export interface MonitorCoverageClaim extends MonitorCoverageInterval {
+	claimId: string;
+	evidence: string;
+	actor: "socket-peer" | "monitor";
+	eventType?: string;
+}
+export interface MonitorCoverageState {
+	pending: Array<{ eventId: string; eventType: string; interval: MonitorCoverageInterval }>;
+	gaps: Array<{
+		eventId: string;
+		eventType: string;
+		interval: MonitorCoverageInterval;
+		remaining: MonitorCoverageInterval[];
+		reason: string;
+		openedAt: string;
+		escalated: boolean;
+		claims: MonitorCoverageClaim[];
+	}>;
+	claims: MonitorCoverageClaim[];
+}
+
 export interface MonitorSpec {
+	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
 	/** Declared event types this monitor may emit (spec fact 19). */
@@ -597,6 +661,18 @@ export interface MonitorRecord extends MonitorSpec {
 	readonly burstPolicy: BurstPolicyKind;
 	readonly overlap: MonitorOverlapPolicy;
 	readonly enabled: boolean;
+}
+
+/**
+ * A stored monitor that has an invalid cron schedule or does not load at all.
+ * The `loadable` flag indicates whether the monitor can be repaired (true) or must be removed (false).
+ */
+export interface MonitorInvalidRecord {
+	readonly monitorId: string;
+	readonly name: string;
+	readonly reason: string;
+	/** True when the row still loads (repair with `update`); false when it can only be removed. */
+	readonly loadable: boolean;
 }
 
 export interface MonitorUpdateParams extends Partial<Omit<MonitorSpec, "trigger" | "contextRollTokens">> {
@@ -792,6 +868,7 @@ export interface WorkStatusParams {
 
 /** Read-only durable snapshot plus a matching-binding live operation query. */
 export interface WorkStatusResult {
+	readonly disposition?: WorkDisposition;
 	readonly jobId: string;
 	readonly state: string;
 	readonly sessionId: string;
@@ -884,6 +961,31 @@ export interface WorkRetireParams {
 	readonly allDead?: boolean;
 }
 
+export interface WorkDisposition {
+	readonly key: string;
+	readonly opRef: string;
+	readonly actor: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly at: string;
+	readonly priorState: "awaiting_operator";
+}
+export interface WorkDisposeParams {
+	readonly name: string;
+	readonly opRef: string;
+	readonly reason: string;
+	readonly evidence: string;
+	readonly key: string;
+	readonly callerSessionId?: string;
+	readonly dryRun?: boolean;
+}
+export interface WorkDisposeResult {
+	readonly jobId: string;
+	readonly eligible: true;
+	readonly dryRun: boolean;
+	readonly disposition: WorkDisposition;
+}
+
 /**
  * Retirement closes the worker's gjc session and clears the gateway binding,
  * so the next `work.run` for that name creates a fresh session. A lane with an
@@ -953,6 +1055,7 @@ export interface WorkJobsResult {
 	readonly total: number;
 	readonly offset: number;
 	readonly jobs: Array<{
+		readonly disposition?: WorkDisposition;
 		readonly job_id: string;
 		readonly lane_key: string;
 		readonly state: string;
@@ -1273,6 +1376,32 @@ export interface OpsCycleResult {
 	}[];
 	/** Origins with user messages unanswered past the silence threshold; non-empty raises `origin_silent`. */
 	readonly silentOrigins: readonly SilentOriginView[];
+	/**
+	 * Metadata-only bounded snapshot, not a complete ledger or semantic completion proof.
+	 * At most 100 receipts / 64 KiB JSON; held first, then newest checkedAt, then stable key.
+	 * Oversized items are omitted whole. Projection compaction never deletes durable evidence
+	 * or replay-suppression keys; omitted receipts remain retained, including unresolved holds.
+	 */
+	readonly inboxReconciliations: readonly {
+		readonly messageId: string;
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sourceEpoch: number;
+		readonly checkedAt: string;
+		readonly outcome: "delivered" | "requeued" | "held";
+		readonly semanticCompletion: "unverified";
+		readonly reason: string;
+		readonly nextCheckAt: null;
+		readonly intervention: string | null;
+		readonly owner: string | null;
+		readonly evidence: {
+			readonly sessionId: string | null;
+			readonly turnState: string | null;
+			readonly sendAttempted: boolean;
+			readonly promptJournalPresent: boolean;
+			readonly terminalDeliveryIds: readonly string[];
+		};
+	}[];
 	/** Delivery ledger census across all states. */
 	readonly deliveries: {
 		readonly pending: number;
@@ -1347,6 +1476,14 @@ export interface VerbCatalogV01 {
 		params: { readonly restartId: string };
 		result: { readonly cancelled: boolean; readonly transferred?: boolean };
 	};
+	/**
+	 * An authenticated adapter replaces the application-owner set it reported on
+	 * its hello (#862 finding 3). Same authority rules as `hello.adapter`: the
+	 * platform must match the connection's declared platform, an explicit
+	 * `ownerTarget` still supersedes the set, and omitting `ownerIds` clears it
+	 * (revocation; lookup failures resolve undefined, never a stale set).
+	 */
+	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
 	"chat.edit": { params: ChatEditParams; result: ChatEditResult };
@@ -1366,19 +1503,33 @@ export interface VerbCatalogV01 {
 		result: {
 			readonly monitors: readonly MonitorRecord[];
 			readonly schedules: Readonly<Record<string, MonitorScheduleProjection>>;
+			/** Stored monitors with invalid cron schedules or that fail to load; see MonitorInvalidRecord. */
+			readonly invalid?: readonly MonitorInvalidRecord[];
 		};
 	};
 	"monitor.inspect": {
-		params: { readonly monitorId: string };
+		params: { readonly monitorId: string; readonly coverageOffset?: number };
 		result: {
 			readonly monitor: MonitorRecord;
 			readonly schedule: MonitorScheduleProjection;
 			readonly recentEvents: readonly MonitorEventRecord[];
+			/** Optional for compatible gateways predating coverage support. */
+			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
+	"monitor.coverage.resolve": {
+		params: {
+			readonly monitorId: string;
+			readonly claimId: string;
+			readonly from: string;
+			readonly to: string;
+			readonly evidence: string;
+		};
+		result: { readonly done: true };
+	};
 	"monitor.settle": {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
@@ -1402,6 +1553,7 @@ export interface VerbCatalogV01 {
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
+	"work.dispose": { params: WorkDisposeParams; result: WorkDisposeResult };
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
@@ -1425,6 +1577,7 @@ export const VERBS_V01 = [
 	"gateway.shutdown",
 	"gateway.restart.prepare",
 	"gateway.restart.cancel",
+	"gateway.adapterOwners",
 	"chat.send",
 	"chat.edit",
 	"delivery.confirm",
@@ -1440,6 +1593,7 @@ export const VERBS_V01 = [
 	"monitor.update",
 	"monitor.list",
 	"monitor.inspect",
+	"monitor.coverage.resolve",
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
@@ -1454,6 +1608,7 @@ export const VERBS_V01 = [
 	"work.steer",
 	"work.jobs",
 	"work.retire",
+	"work.dispose",
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
