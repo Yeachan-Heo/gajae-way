@@ -92,7 +92,7 @@ import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
-import { RuntimeCycleProjector } from "../ops/cycle";
+import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
@@ -121,6 +121,7 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
@@ -139,6 +140,7 @@ import {
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { ExpiredDeliveryRow } from "../store/groups/outbox";
+import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -233,6 +235,7 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	adapterDeclared?: boolean;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -349,6 +352,8 @@ export interface GatewayServerOptions {
 	readonly personaNow?: () => number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
+	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
+	readonly reconcileIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
@@ -1028,6 +1033,9 @@ export async function sweepIdleSessions(
 
 function createRuntime(options: GatewayServerOptions): Runtime {
 	const sessionPort = options.sessionPort;
+	// One sweep read bound for every periodic sweep in this process (persona,
+	// observers, work lanes, lane retirement, monitors).
+	const sweep = new SweepLimiter();
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
@@ -1069,6 +1077,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const personaSessions = new PersonaSessionManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		instanceId: options.database.instanceId,
 		repo: workspace,
 		brokerAgentDir: options.broker?.agentDir,
@@ -1193,6 +1202,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		database: options.database,
 		registry,
 		sessionPort,
+		sweep,
 		memory,
 		delivery,
 		ownerTarget: options.config.ownerTarget,
@@ -1239,6 +1249,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const lanes = new LaneGovernor({
 		database: options.database,
 		sessionPort,
+		sweep,
 		laneRoot: options.config.home,
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
@@ -1246,6 +1257,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		lanes,
 		gajaewayHome: options.config.home,
 		serviceDirectory: getServiceDirectory(),
@@ -1259,25 +1271,26 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 	});
-	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
-	// The persona sweep and the lane sweep are independent: each skips a tick only
-	// while its own previous run is unsettled, so a slow one never holds the other.
+	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
+		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
+	});
+	// Each chain runs at most once at a time: a sweep still in flight when the
+	// next tick fires is not started a second time (the slow sweep is the load).
 	const personaReconcile = skipWhileInFlight(
 		async () => {
 			await personaSessions.recover();
 			await personaSessions.sweepIdleHosts();
-			await sweepIdleSessions(runtime, options.database);
+			await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
 		},
-		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+		() => console.info("reconcile_sweep_skipped subsystem=persona reason=in_flight"),
 	);
 	const laneReconcile = skipWhileInFlight(
 		async () => {
 			await work.recover();
 			await lanes.sweep();
-			// Also release dead/disowned lanes via reconciliation
-			await lanes.retireAllDead();
+			await sweep.run(async () => await lanes.retireAllDead());
 		},
-		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
@@ -1286,7 +1299,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
 		);
 		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
-	}, 60_000);
+	}, options.reconcileIntervalMs ?? 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
 			// The age TTL runs with or without an adapter: an unsettled row must reach
@@ -1533,6 +1546,11 @@ function confirmAndSettleMonitorDelivery(
 	});
 }
 
+function reportSlowHandler(phase: "hello" | "hello.delivery_sweep" | "gateway.status", startedAt: number): void {
+	const elapsedMs = performance.now() - startedAt;
+	if (elapsedMs > 1_000) console.warn(`gateway slow handler: phase=${phase} elapsedMs=${elapsedMs.toFixed(1)}`);
+}
+
 async function handleFrame(
 	connection: Connection,
 	frame: Frame,
@@ -1541,6 +1559,13 @@ async function handleFrame(
 	stop: (reason?: string) => Promise<void>,
 	isStopping: () => boolean,
 ): Promise<void> {
+	const diagnosticPhase =
+		!connection.negotiated && frame.type === "hello"
+			? "hello"
+			: connection.negotiated && frame.type === "request" && frame.verb === "gateway.status"
+				? "gateway.status"
+				: undefined;
+	const handlerStartedAt = diagnosticPhase === undefined ? undefined : performance.now();
 	try {
 		if (!connection.negotiated) {
 			if (frame.type !== "hello") throw new ProtocolError("negotiation_required", "send hello before requests");
@@ -1562,6 +1587,7 @@ async function handleFrame(
 			// as its own application's owners (issue #862). Kept per connection:
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
+			connection.adapterDeclared = reportedAdapter !== undefined;
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1590,7 +1616,14 @@ async function handleFrame(
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
-			const sweep = runtime.delivery.sweep(Date.now(), true);
+			const sweepStartedAt = performance.now();
+			const sweep = (() => {
+				try {
+					return runtime.delivery.sweep(Date.now(), true);
+				} finally {
+					reportSlowHandler("hello.delivery_sweep", sweepStartedAt);
+				}
+			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads)
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
@@ -1601,6 +1634,10 @@ async function handleFrame(
 			await handleRequest(connection, frame, options, runtime, stop);
 		}
 	} catch (error) {
+		if (error instanceof CoverageInputError && frame.type === "request") {
+			writeError(connection, new ProtocolError("invalid_params", error.message), frame.id);
+			return;
+		}
 		// Non-protocol failures are sanitized on the wire and in daemon logs: SDK
 		// envelopes can carry provider text containing credentials.
 		if (!(error instanceof ProtocolError))
@@ -1608,6 +1645,9 @@ async function handleFrame(
 				`gateway request failed${frame.type === "request" ? ` (${frame.verb})` : ""}: ${diagnostic(error)}`,
 			);
 		writeError(connection, error, frame.type === "request" ? frame.id : undefined);
+	} finally {
+		if (diagnosticPhase !== undefined && handlerStartedAt !== undefined)
+			reportSlowHandler(diagnosticPhase, handlerStartedAt);
 	}
 }
 
@@ -2162,12 +2202,7 @@ async function handleRequest(
 					"invalid_params",
 					`ops.cycle has ${result.sessionsTotal} sessions; request limit/offset paging to retrieve a complete session list`,
 				);
-			connection.write({
-				v: PROFILE_VERSION,
-				type: "response",
-				id: request.id,
-				result,
-			});
+			connection.write(cycleResponse(request.id, result));
 			return;
 		}
 		case "ops.integrity":
@@ -2351,6 +2386,9 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.inspect": {
+			const offset = (request.params as { coverageOffset?: unknown } | undefined)?.coverageOffset ?? 0;
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "invalid coverageOffset");
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
@@ -2380,9 +2418,22 @@ async function handleRequest(
 					monitor,
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
+					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
 				},
 			});
+			return;
+		}
+		case "monitor.coverage.resolve": {
+			if (connection.adapterDeclared)
+				throw new ProtocolError("unauthorized", "monitor.coverage.resolve is not available to adapter connections");
+			const params = request.params as
+				| { monitorId: string; claimId: string; from: string; to: string; evidence: string }
+				| undefined;
+			if (!params || typeof params.monitorId !== "string" || !runtime.registry.get(params.monitorId))
+				throw new ProtocolError("invalid_params", "unknown monitorId");
+			options.database.transaction((tx) => options.database.monitors.resolveCoverage(tx, params.monitorId, params));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { done: true } });
 			return;
 		}
 		case "monitor.test": {
@@ -2391,6 +2442,13 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "monitor.test requires monitorId");
 			const monitor = runtime.registry.get(params.monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
+			// Test submissions are synthetic evidence: a declared adapter must not be
+			// able to mint coverage claims that subtract real gaps.
+			if (connection.adapterDeclared && monitor.continuousCoverage)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.test is not available to adapter connections for continuous-coverage monitors",
+				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
 				// biome-ignore lint/style/noNonNullAssertion: monitor.eventTypes is guaranteed to be non-empty when monitor exists
@@ -2727,6 +2785,7 @@ async function sendChat(
 				text?: unknown;
 				images?: unknown;
 				messageId?: unknown;
+				recovery?: unknown;
 				receivedAt?: unknown;
 				voice?: unknown;
 				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown; replyTo?: { messageId?: unknown } };
@@ -3043,6 +3102,41 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
+	// Discord history returns the original ID even when only an edit triggered a turn.
+	// Both adapter paths render the same text, so match that revision, not every future edit.
+	// Older Discord adapters omit `recovery` during cursor replay; derive the
+	// completed edit identity unconditionally so a replayed edit still dedupes.
+	const recoveredEditId =
+		origin.platform === "discord" && inboundMessageId && params.text
+			? messageEditId(inboundMessageId, params.text)
+			: undefined;
+	const discordDuplicate = (id: string, edit = false): boolean =>
+		sweptDuplicate(id) || ((edit || params.recovery === true) && options.database.inbox.discordCompleted(key, id));
+	const duplicate = (id: string): boolean =>
+		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
+	if (origin.platform === "discord" && inboundMessageId) {
+		if (duplicate(inboundMessageId)) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -3150,6 +3244,9 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// A sweep can run while the speech gate is awaited.
+			if (origin.platform === "discord" && duplicate(messageId))
+				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
@@ -3633,7 +3730,6 @@ async function createInboundTurnLifecycle(
 	// Stable per origin: the persona actor sends it only when the session's
 	// context may not hold it. The bootstrap and a changed-AGENTS.md section are
 	// one-shot and ride their own send.
-	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
 		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
@@ -4623,7 +4719,25 @@ async function createInboundTurnLifecycle(
 		text: turnText,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
-		...(sessionBootstrap ? { sessionBootstrap } : {}),
+		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),
+		...(agentsMdSection ? { agentsMdSection } : {}),
+		// The epoch's bootstrap went in once. If the session compacts before this
+		// send, the actor asks for it again so the summary is not all that is left
+		// of the origin's channel record and rules index.
+		...(bootstrap
+			? {}
+			: {
+					rebuildSessionBootstrap: async () =>
+						(
+							await buildSessionBootstrap({
+								home: runtime.config.home,
+								origin,
+								epoch: input.epoch,
+								engagement,
+								config: runtime.config,
+							})
+						).text,
+				}),
 		...(effectiveModel ? { effectiveModel } : {}),
 		...(runtime.config.serviceTier ? { effectiveServiceTier: runtime.config.serviceTier } : {}),
 		contextMessageIds: new Set(contextMessageIds),

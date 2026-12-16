@@ -8,6 +8,50 @@ import {
 } from "../src/orchestrator/tail-runner";
 import { scriptedRelay } from "./session-port.fake";
 
+test("oversized prompts omit only rebuilt context before the write fence", async () => {
+	const relay = scriptedRelay(async () => ({ ok: true }));
+	const runner = new TailRunner({ stream: relay.spawn, repo: "/tmp" });
+	const handle = await runner.attach({ sessionId: "sdk-rebuild-limit", brokerGeneration: 0, repo: "/tmp" });
+	const events: string[] = [];
+	const images = [{ data: "aW1hZ2U=", mimeType: "image/jpeg" }];
+	const textWithoutRebuild = "trusted bootstrap\n\noriginal user text";
+	// JSON escaping, not raw text length, pushes this prompt over the wire limit.
+	const text = `${'"'.repeat(MAX_RELAY_REQUEST_FRAME_BYTES / 2)}\n\n${textWithoutRebuild}`;
+	expect(Buffer.byteLength(text, "utf8")).toBeLessThan(MAX_RELAY_REQUEST_FRAME_BYTES);
+	const options = {
+		promptTextWithoutRebuild: textWithoutRebuild,
+		onRebuildOmitted: () => {
+			expect(relay.requests).toHaveLength(0);
+			events.push("omitted");
+		},
+		beforeWrite: () => events.push("write"),
+		onPayloadTooLarge: () => events.push("rejected"),
+	};
+	await handle.control("turn.prompt", { text, clientRef: "original-ref", images }, options);
+	expect(events).toEqual(["omitted", "write"]);
+	expect(relay.requests[0]!.input).toEqual({ text: textWithoutRebuild, clientRef: "original-ref", images });
+
+	events.length = 0;
+	await handle.control("turn.prompt", { text: "small", clientRef: "small-ref" }, options);
+	expect(events).toEqual(["write"]);
+	expect(relay.requests[1]!.input).toEqual({ text: "small", clientRef: "small-ref" });
+
+	events.length = 0;
+	await expect(
+		handle.control(
+			"turn.prompt",
+			{ text, clientRef: "still-large", images },
+			{
+				...options,
+				promptTextWithoutRebuild: "x".repeat(MAX_RELAY_REQUEST_FRAME_BYTES),
+			},
+		),
+	).rejects.toBeInstanceOf(RelayPayloadTooLargeError);
+	expect(events).toEqual(["rejected"]);
+	expect(relay.requests).toHaveLength(2);
+	await handle.close();
+});
+
 test("request frames enforce the UTF-8 byte limit before writing and keep the relay usable", async () => {
 	expect(MAX_RELAY_REQUEST_FRAME_BYTES).toBe(262_144);
 	const relay = scriptedRelay(async (request) => ({ ok: true, result: { operation: request.operation } }));

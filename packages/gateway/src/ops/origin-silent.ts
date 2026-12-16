@@ -9,8 +9,15 @@ import {
 } from "@gajae-gateway/protocol";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { threadMuteKey } from "../engagement/policy";
+import { completeInboundTurn, confirmedTerminalPlan, retryInboundTurn } from "../orchestrator/persona-session";
 import { sanitizeDiagnostic } from "../orchestrator/rebind";
 import type { Store } from "../store";
+import {
+	type InboxReconciliationReceipt,
+	inboxReconciliationKey,
+	inboxReconciliationNoticeId,
+	terminalDeliveryIds,
+} from "../store/groups/inbox";
 
 /**
  * Origin liveness, not process liveness (#688). On 2026-10-26 two Discord
@@ -158,22 +165,26 @@ export class OriginSilentAlerter {
 	readonly #owner: () => OriginRef | undefined;
 	readonly #thresholdMs: number;
 	readonly #log: (line: string) => void;
+	readonly #ownsTurn?: (originKey: string, opRef: string) => boolean;
 
 	constructor(
 		database: Store,
 		owner: () => OriginRef | undefined,
-		options: { readonly thresholdMs?: number; readonly log?: (line: string) => void } = {},
+		options: {
+			readonly thresholdMs?: number;
+			readonly log?: (line: string) => void;
+			readonly ownsTurn?: (originKey: string, opRef: string) => boolean;
+		} = {},
 	) {
 		this.#database = database;
 		this.#owner = owner;
 		this.#thresholdMs = options.thresholdMs ?? ORIGIN_SILENT_MS;
+		this.#ownsTurn = options.ownsTurn;
 		this.#log = options.log ?? ((line) => console.warn(line));
 	}
 
 	/** Records incident transitions with their owner DMs and returns them for broadcast. */
 	sweep(nowMs: number): OriginSilentTransition[] {
-		const silent = findSilentOrigins(this.#database, nowMs, this.#thresholdMs);
-		const silentKeys = new Set(silent.map((origin) => origin.originKey));
 		const owner = this.#owner();
 		const transitions: OriginSilentTransition[] = [];
 		const database = this.#database;
@@ -190,11 +201,104 @@ export class OriginSilentAlerter {
 					});
 				transitions.push({ kind, originKey, deliveryId, payload });
 			};
+			const itemNotices = new Set<string>();
+			// Rotate past even a full batch of deferred turns, including across restarts.
+			const cursorKey = "inbox_reconciliation_cursor";
+			const candidates = database.inbox.reconciliationCandidates(
+				new Date(nowMs - this.#thresholdMs).toISOString(),
+				core.metaGet(cursorKey) ?? "[]",
+			);
+			const last = candidates.at(-1);
+			if (last) core.metaSet(cursorKey, JSON.stringify([last.received_at, last.message_id]));
+			for (const row of candidates) {
+				if (row.turn_epoch === null || row.turn_op_ref === null) continue;
+				// The actor may be awaiting a control or terminal callback. Leave no
+				// receipt: a later sweep must still be able to recover an abandoned turn.
+				if (this.#ownsTurn?.(row.origin_key, row.turn_op_ref)) continue;
+				const key = inboxReconciliationKey(row.message_id, row.turn_epoch);
+				// The first receipt fences replay for the entire epoch, not settlement
+				// of a later operation. Keep that evidence when recording later checks.
+				const first = core.metaGet(key);
+				const fenced = first !== undefined;
+				const receiptKey = fenced ? inboxReconciliationKey(row.message_id, row.turn_epoch, row.turn_op_ref) : key;
+				const ids = terminalDeliveryIds(row.terminal_delivery_id);
+				if (fenced && (JSON.parse(first).opRef === row.turn_op_ref || core.metaGet(receiptKey) !== undefined)) {
+					// A crash can leave a sealed plan pending. Completion updates the original
+					// hold and cancels its notice; never replay or notify again on a recheck.
+					if (confirmedTerminalPlan(database, row, ids)) completeInboundTurn(database, tx, row.turn_op_ref);
+					continue;
+				}
+				const muted = inMutedThread(database, row);
+				const binding = database.bindings.getSessionRecord(row.origin_key);
+				const sendAttempted = database.inbox.sendAttempted(row.turn_op_ref);
+				const promptJournalPresent = database.inbox.promptJournalPresent(row.turn_op_ref);
+				const delivered = confirmedTerminalPlan(database, row, ids);
+				const sameOwner = binding?.epoch === row.turn_epoch && binding?.sessionId === row.bound_session_id;
+				let outcome: InboxReconciliationReceipt["outcome"] = "held";
+				let reason = muted ? "thread_muted" : sameOwner ? "admission_unknown" : "ownership_changed";
+				if (delivered) {
+					completeInboundTurn(database, tx, row.turn_op_ref);
+					outcome = "delivered";
+					reason = "exact_terminal_deliveries_confirmed";
+				} else if (
+					!fenced &&
+					sameOwner &&
+					!muted &&
+					row.turn_role === "trigger" &&
+					row.turn_state === "bound" &&
+					!sendAttempted &&
+					!promptJournalPresent &&
+					row.terminal_delivery_id === null &&
+					core.metaGet(`persona-local-preflight-rejection:${row.turn_op_ref}`) === undefined
+				) {
+					retryInboundTurn(database, tx, row.turn_op_ref);
+					outcome = "requeued";
+					reason = "send_not_attempted";
+				}
+				const intervention =
+					outcome === "held"
+						? "Inspect the original operation and terminal delivery evidence; do not replay without proven non-admission."
+						: null;
+				const receipt: InboxReconciliationReceipt = {
+					messageId: row.message_id,
+					originKey: row.origin_key,
+					opRef: row.turn_op_ref,
+					semanticCompletion: "unverified",
+					sourceEpoch: row.turn_epoch,
+					checkedAt: new Date(nowMs).toISOString(),
+					outcome,
+					reason,
+					nextCheckAt: null,
+					intervention,
+					owner: owner ? originKeyOf(owner) : null,
+					evidence: {
+						sessionId: row.bound_session_id,
+						turnState: row.turn_state,
+						sendAttempted,
+						promptJournalPresent,
+						terminalDeliveryIds: ids,
+					},
+				};
+				core.metaSet(receiptKey, JSON.stringify(receipt));
+				if (outcome === "held" && !muted) {
+					const block = blockingTurn(database, row.origin_key);
+					queue(
+						"silent",
+						row.origin_key,
+						inboxReconciliationNoticeId(row.message_id, row.turn_epoch),
+						`[inbox unresolved] ${displayKey(row.origin_key)} message=${displayKey(row.message_id)} op=${displayKey(row.turn_op_ref)} epoch=${row.turn_epoch} checked=${receipt.checkedAt} outcome=${reason} reason=${block.reason}. ${intervention}`,
+					);
+					itemNotices.add(row.origin_key);
+				}
+			}
+			const silent = findSilentOrigins(database, nowMs, this.#thresholdMs);
+			const silentKeys = new Set(silent.map((origin) => origin.originKey));
 			for (const origin of silent) {
 				const key = `${INCIDENT_PREFIX}${origin.originKey}`;
 				if (core.metaGet(key) !== undefined) continue;
 				const incident: Incident = { messageId: origin.oldestMessageId, alertedAt: new Date(nowMs).toISOString() };
 				core.metaSet(key, JSON.stringify(incident));
+				if (itemNotices.has(origin.originKey)) continue;
 				queue(
 					"silent",
 					origin.originKey,

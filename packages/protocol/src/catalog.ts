@@ -203,6 +203,12 @@ export interface EngagementContext {
 	 * real mention; the gateway still applies the configured mode and audience.
 	 */
 	readonly replyTo?: ReplyContext;
+	/**
+	 * Author trust set by the Slack adapter and honored only for Slack origins: "guest"
+	 * for Slack guests and Slack Connect strangers, "unverified" when the author lookup
+	 * failed. Subject to the gateway's `slack.guestPolicy`.
+	 */
+	readonly trust?: "member" | "guest" | "unverified";
 }
 
 export interface PromptImage {
@@ -217,6 +223,8 @@ export interface ChatSendParams {
 	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
+	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
+	readonly recovery?: boolean;
 	/** Platform event time, when available; ordering and age policy use this value. */
 	readonly receivedAt?: string;
 	/** Required for non-loopback origins; the gateway applies engagement policy. */
@@ -574,7 +582,34 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+export interface MonitorCoverageInterval {
+	from: string;
+	to: string;
+}
+export interface MonitorCoverageClaim extends MonitorCoverageInterval {
+	claimId: string;
+	evidence: string;
+	actor: "socket-peer" | "monitor";
+	eventType?: string;
+}
+export interface MonitorCoverageState {
+	pending: Array<{ eventId: string; eventType: string; interval: MonitorCoverageInterval }>;
+	gaps: Array<{
+		eventId: string;
+		eventType: string;
+		interval: MonitorCoverageInterval;
+		remaining: MonitorCoverageInterval[];
+		reason: string;
+		openedAt: string;
+		escalated: boolean;
+		claims: MonitorCoverageClaim[];
+	}>;
+	claims: MonitorCoverageClaim[];
+}
+
 export interface MonitorSpec {
+	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
 	/** Declared event types this monitor may emit (spec fact 19). */
@@ -1343,6 +1378,32 @@ export interface OpsCycleResult {
 	}[];
 	/** Origins with user messages unanswered past the silence threshold; non-empty raises `origin_silent`. */
 	readonly silentOrigins: readonly SilentOriginView[];
+	/**
+	 * Metadata-only bounded snapshot, not a complete ledger or semantic completion proof.
+	 * At most 100 receipts / 64 KiB JSON; held first, then newest checkedAt, then stable key.
+	 * Oversized items are omitted whole. Projection compaction never deletes durable evidence
+	 * or replay-suppression keys; omitted receipts remain retained, including unresolved holds.
+	 */
+	readonly inboxReconciliations: readonly {
+		readonly messageId: string;
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sourceEpoch: number;
+		readonly checkedAt: string;
+		readonly outcome: "delivered" | "requeued" | "held";
+		readonly semanticCompletion: "unverified";
+		readonly reason: string;
+		readonly nextCheckAt: null;
+		readonly intervention: string | null;
+		readonly owner: string | null;
+		readonly evidence: {
+			readonly sessionId: string | null;
+			readonly turnState: string | null;
+			readonly sendAttempted: boolean;
+			readonly promptJournalPresent: boolean;
+			readonly terminalDeliveryIds: readonly string[];
+		};
+	}[];
 	/** Delivery ledger census across all states. */
 	readonly deliveries: {
 		readonly pending: number;
@@ -1449,16 +1510,28 @@ export interface VerbCatalogV01 {
 		};
 	};
 	"monitor.inspect": {
-		params: { readonly monitorId: string };
+		params: { readonly monitorId: string; readonly coverageOffset?: number };
 		result: {
 			readonly monitor: MonitorRecord;
 			readonly schedule: MonitorScheduleProjection;
 			readonly recentEvents: readonly MonitorEventRecord[];
+			/** Optional for compatible gateways predating coverage support. */
+			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
+	"monitor.coverage.resolve": {
+		params: {
+			readonly monitorId: string;
+			readonly claimId: string;
+			readonly from: string;
+			readonly to: string;
+			readonly evidence: string;
+		};
+		result: { readonly done: true };
+	};
 	"monitor.settle": {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
@@ -1522,6 +1595,7 @@ export const VERBS_V01 = [
 	"monitor.update",
 	"monitor.list",
 	"monitor.inspect",
+	"monitor.coverage.resolve",
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",

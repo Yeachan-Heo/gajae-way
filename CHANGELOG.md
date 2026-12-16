@@ -1,5 +1,39 @@
 # Changelog
 
+## [0.5.5] - 2026-12-16
+
+### Features
+- **console**: TUI core library with ANSI rendering, keyboard and secret input, text and select inputs, progress bar, table, and secret redaction utilities (#683)
+- **gateway**: Block direct `gjc` session spawns from gateway sessions through an ActionGuard floor that steers agents to `gajaeway work start`, isolate refused monitors on startup, and block `--tmux` launches (#681)
+- **gateway**: Enforce Slack guest account policy at the gateway with `drop`/`allow` decisions from `slack.guestPolicy`, adapter-reported `member`/`guest`/`unverified` trust, owner exemption, and allow/deny lists (#897, #898)
+- **monitors**: Opt-in `continuousCoverage` for webhook monitors records explicit producer-declared coverage intervals, persists and reconciles coverage gaps without replaying effects, exposes them through `monitor.inspect.coverage`, and accepts bounded local-operator evidence through `monitor.coverage.resolve`; migrates the database to schema 46 (#938, #950)
+
+### Fixes
+- **work**: After a final session bind failure, a repository-backed work lane with no attempts enters a durable `awaiting_operator` hold with the failure cause instead of staying `running`; the worktree and idempotency key are retained, and `work start <name> --resume "<task text>"` records the first real attempt only after binding succeeds (#974, #978)
+- **gateway**: Bound sweep CLI reads to one process-wide read slot at background priority and serialize persona and lane reconcile sweeps, so background probes no longer compete with live turns or exhaust the command pool (#812)
+- **gateway**: Send the session bootstrap again after a compaction or context shrink instead of only on the first send of an origin epoch (#963)
+- **gateway**: Stop retrying a torn relay for status reads after a confirmed `RelayClosedError`, probe replacement handles again, and clear the unavailable state after a successful read; a relay timeout falls back to the CLI without disabling the relay (#969, #979)
+- **gateway**: Log routine `work_report`, `work_parent_resolved`, and relay-unavailable fallbacks at info/warn instead of error (#971, #972)
+- **gateway**: Treat a missing `origin` remote as not pushed instead of unknown push status, so work lanes without an origin do not sit in `awaiting_checks` (#794, #795)
+- **work**: Canonicalize the managed lanes directory with `realpath` after creation and make `managedLaneWorktreePath` symlink-aware so the session bind cwd matches the host canonical path (#975, #977)
+- **monitors**: Require the completion projection before authoring a late recovered operation, so cancelled, `max_tokens`, or refusal turns are not authored and delivered (#704, #760)
+- **monitors**: Never let a late `[SILENT]` replace an already-authored monitor answer (#809, #842)
+- **inbox**: Reconcile aged bound/accepted dispatch-pending inbox items with durable admission receipts, one private owner notice on held items, and fail-closed binding and epoch checks, without blind replay (#935, #951)
+- **discord**: Preserve completed inbound message identity across retention so a later duplicate or backfill does not create a fresh recovery turn (#962, #965)
+- **memory**: Hold the rules index to the session bootstrap byte ceiling in memory audit and de-bloat (#961)
+- **cli**: Add `gajaeway ops cycle --wait SECONDS --json` for post-restart callers to wait for gate recovery without suppressing gates (#867, #960)
+- **cli**: Restore the old broker when an update drain fails after the broker was stopped (#929, #931)
+- **cli**: Retry silent status handshakes within the existing deadline, cap hello attempts by remaining backoff, and never replay `status` (#865, #967)
+
+### Deps
+- **gateway**: Pin GJC 0.23.0 and raise the verified contract ceiling to 0.23; the 0.23.0 pin includes upstream session/broker performance and idle-host release changes (#978)
+
+### Tests
+- **discord**: Await gateway negotiation before signaling shutdown in the CLI test fixture (#955)
+
+### Chores
+- Back-merge main (0.5.4) into dev (#959)
+
 ## [0.5.4] - 2026-12-13
 
 ### Features

@@ -31,6 +31,8 @@ import {
 	editedOriginalId,
 	type InboundMessageRow,
 	type InboundTurn,
+	type InboxReconciliationReceipt,
+	inboxReconciliationKey,
 	type TerminalUnlinkedReason,
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
@@ -52,9 +54,20 @@ import {
 	type TerminateHostOutcome,
 } from "./session-port";
 import {
+	currentSweep,
+	outsideSweep,
+	SWEEP_MAILBOX_WAIT_MS,
+	SWEEP_UNIT_SLOW_MS,
+	SweepLimiter,
+	type SweepTurn,
+	SweepTurns,
+	sweepControl,
+} from "./sweep-limiter";
+import {
 	deterministicInterimDeliveryId,
 	isRelayTransportFailure,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
+	RelayClosedError,
 	TailCapacityError,
 	type TailFrame,
 	type TailHandle,
@@ -322,6 +335,12 @@ function openHoldTrigger(trigger: InboundMessageRow): boolean {
  * Returns how many links were added. Already pruned rows are not inferred.
  */
 export function linkOpenEscalatedHoldNotices(store: Store): number {
+	const links = escalationNoticeDeliveryKey("");
+	for (const key of store.core.metaKeysInRange(links, `${links}\uffff`)) {
+		const opRef = store.core.metaGet(key);
+		const trigger = opRef ? store.inbox.turnRow(opRef) : undefined;
+		if (!trigger || !openHoldTrigger(trigger)) store.core.metaDelete(key);
+	}
 	const prefix = escalatedHoldKey("");
 	let linked = 0;
 	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -586,8 +605,81 @@ function ownedTurnPrompt(store: Store, opRef: string) {
 	}
 }
 
+function terminalPlanKey(opRef: string): string {
+	return `terminal-plan-complete:${opRef}`;
+}
+
+/** Seal the exact claim map only after the entire terminal callback returned. */
+export function sealTerminalPlan(store: Store, opRef: string): void {
+	const trigger = store.inbox.turnRow(opRef);
+	if (trigger?.state === "pending" && trigger.terminal_delivery_id)
+		store.core.metaSet(terminalPlanKey(opRef), trigger.terminal_delivery_id);
+}
+
+export function terminalPlanMatches(store: Store, opRef: string, claims: string): boolean {
+	return store.core.metaGet(terminalPlanKey(opRef)) === claims;
+}
+
+function sealedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	if (
+		row.turn_role !== "trigger" ||
+		!row.turn_op_ref ||
+		!row.terminal_delivery_id ||
+		!ids.length ||
+		!terminalPlanMatches(store, row.turn_op_ref, row.terminal_delivery_id)
+	)
+		return false;
+	try {
+		const claims: unknown = JSON.parse(row.terminal_delivery_id);
+		if (
+			!claims ||
+			typeof claims !== "object" ||
+			Array.isArray(claims) ||
+			Object.keys(claims).length !== ids.length ||
+			new Set(ids).size !== ids.length ||
+			!ids.every((_, index) => Object.hasOwn(claims, index))
+		)
+			return false;
+	} catch {
+		return false;
+	}
+	return true;
+}
+
+/** Only a sealed, contiguous plan with every part confirmed proves delivery. */
+export function confirmedTerminalPlan(store: Store, row: InboundMessageRow, ids: readonly string[]): boolean {
+	return (
+		sealedTerminalPlan(store, row, ids) &&
+		ids.every((id) => {
+			const delivery = store.outbox.get(id);
+			return delivery?.state === "confirmed" && delivery.originKey === row.origin_key;
+		})
+	);
+}
+
+/** A sweep may have held legacy claims before recovery finished the terminal callback. */
+function resolveHeldReconciliation(store: Store, tx: WriteTx, row: InboundMessageRow, opRef: string): void {
+	if (row.turn_epoch === null || !row.terminal_delivery_id) return;
+	for (const key of [
+		inboxReconciliationKey(row.message_id, row.turn_epoch),
+		inboxReconciliationKey(row.message_id, row.turn_epoch, opRef),
+	]) {
+		const raw = store.core.metaGet(key);
+		if (!raw) continue;
+		const receipt = JSON.parse(raw) as InboxReconciliationReceipt;
+		if (receipt.opRef !== opRef || receipt.outcome !== "held") continue;
+		const ids = terminalDeliveryIds(row.terminal_delivery_id);
+		if (!sealedTerminalPlan(store, row, ids) || receipt.originKey !== row.origin_key) return;
+		store.trackHeldDeliveries(tx, key, {
+			...receipt,
+			evidence: { ...receipt.evidence, turnState: "done", terminalDeliveryIds: ids },
+		});
+		return;
+	}
+}
+
 /** Release refusal evidence only after this captured owner completes durably. */
-function completeInboundTurn(
+export function completeInboundTurn(
 	store: Store,
 	tx: WriteTx,
 	opRef: string,
@@ -597,6 +689,8 @@ function completeInboundTurn(
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
 	const trigger = store.inbox.turnRow(opRef);
 	const changed = store.inbox.turnComplete(tx, opRef, unlinkedReason);
+	if (changed === 1 && trigger) resolveHeldReconciliation(store, tx, trigger, opRef);
+	if (changed === 1) store.core.metaDelete(terminalPlanKey(opRef));
 	if (changed === 1 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed === 1 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
 	if (changed === 1) store.core.metaDelete(escalatedHoldKey(opRef));
@@ -632,6 +726,8 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
+	// The requeued turn gets a fresh opRef, so nothing else would clear this one's outage evidence.
+	if (changed > 0) store.core.metaDelete(relayUnavailableTrackerKey(opRef));
 	return attempt;
 }
 
@@ -774,6 +870,17 @@ export interface PersonaTurnLifecycle {
 	readonly systemPreamble?: string;
 	/** One-shot trusted context for this send only (the per-epoch session bootstrap). */
 	readonly sessionBootstrap?: string;
+	/** A changed AGENTS.md rides this send independently of the epoch bootstrap. */
+	readonly agentsMdSection?: string;
+	/**
+	 * Rebuilds the per-epoch session bootstrap for a send whose session just lost
+	 * history (a compaction, or a context reading lower than at the previous
+	 * send). The one-shot copy rode the epoch's first send and a summary need not
+	 * keep it, so the origin's channel record and rules index would be gone for
+	 * the rest of the epoch. Absent, failing or resolving to nothing, the send
+	 * retains its other trusted context.
+	 */
+	readonly rebuildSessionBootstrap?: () => Promise<string | undefined>;
 	/** The selection applied by `model.set` before this session's first send. */
 	readonly effectiveModel?: GjcModelSelection;
 	/** GJC request tier; `priority` enables provider fast mode where supported. */
@@ -921,6 +1028,8 @@ export interface PersonaSessionManagerOptions {
 	readonly now?: () => number;
 	readonly setTimeout?: (work: () => void, delayMs: number) => unknown;
 	readonly clearTimeout?: (timer: unknown) => void;
+	/** Process-wide sweep admission shared with the other sweep drivers; a private one when omitted. */
+	readonly sweep?: SweepLimiter;
 	/** Pause before the single re-send of a turn that failed in its submission phase. */
 	readonly submissionRetryDelayMs?: number;
 	/** Builds the server delivery/bootstrap lifecycle before an accepted SDK send. */
@@ -1041,6 +1150,10 @@ export class PersonaSessionManager {
 	readonly #now: () => number;
 	readonly #setTimeout: (work: () => void, delayMs: number) => unknown;
 	readonly #clearTimeout: (timer: unknown) => void;
+	readonly #sweep: SweepLimiter;
+	readonly #sweepTurns = new SweepTurns();
+	/** The one in-flight recovery sweep; a second caller joins it instead of fanning out again. */
+	#recovering: Promise<void> | undefined;
 	readonly #submissionRetryDelayMs: number;
 	readonly #onTurnStart: PersonaSessionManagerOptions["onTurnStart"];
 	readonly #onInboundDiscard: PersonaSessionManagerOptions["onInboundDiscard"];
@@ -1089,6 +1202,7 @@ export class PersonaSessionManager {
 		this.#setTimeout = options.setTimeout ?? ((work: () => void, delayMs: number) => setTimeout(work, delayMs));
 		this.#clearTimeout =
 			options.clearTimeout ?? ((timer: unknown) => clearTimeout(timer as ReturnType<typeof setTimeout>));
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#submissionRetryDelayMs = options.submissionRetryDelayMs ?? SUBMISSION_RETRY_DELAY_MS;
 		this.#onTurnStart = options.onTurnStart;
 		this.#onInboundDiscard = options.onInboundDiscard;
@@ -1147,6 +1261,11 @@ export class PersonaSessionManager {
 		return this.#actor(originKey).admissionHold();
 	}
 
+	/** Synchronous sweep fence: live actor work must finish before durable recovery can requeue its turn. */
+	ownsTurn(originKey: string, opRef: string): boolean {
+		return this.#actors.get(originKey)?.ownsTurn(opRef) ?? false;
+	}
+
 	/** Running-server heartbeat for tail-stall detection and bounded status reconciliation. */
 	checkStalls(): void {
 		if (this.#stopped) return;
@@ -1155,6 +1274,10 @@ export class PersonaSessionManager {
 
 	get stopped(): boolean {
 		return this.#stopped;
+	}
+
+	get sweepLimiter(): SweepLimiter {
+		return this.#sweep;
 	}
 
 	get draining(): boolean {
@@ -1178,7 +1301,109 @@ export class PersonaSessionManager {
 		if (this.#stopped) return Promise.resolve();
 		this.#port.checkStalls(this.#now());
 		const actors = originKey ? [this.#actor(originKey)] : [...this.#actors.values()];
-		return Promise.all(actors.map((actor) => actor.enqueue(async () => await actor.tick()))).then(() => undefined);
+		return this.#sweepActors("tick", actors, async (actor) => await actor.tick()).then(() => undefined);
+	}
+
+	/**
+	 * Runs one sweep unit per actor, one origin at a time: each unit holds the
+	 * driver's sweep turn (taken outside the mailboxes), so the next origin
+	 * starts only when the current unit finished or is inside a control
+	 * operation. A unit whose busy mailbox does not start it within
+	 * SWEEP_MAILBOX_WAIT_MS is deferred: it reads and applies nothing, and the
+	 * next sweep visits the origin again. Resolves with the actors whose unit
+	 * ran once every started unit finished; rejects like the former fan-out
+	 * when a unit fails.
+	 */
+	async #sweepActors(
+		driver: string,
+		actors: readonly OriginActor[],
+		work: (actor: OriginActor) => Promise<void>,
+	): Promise<OriginActor[]> {
+		const startedAt = this.#now();
+		const turns: SweepTurn[] = [];
+		let deferred = 0;
+		const started: Array<Promise<OriginActor>> = [];
+		for (const actor of actors) {
+			if (this.#stopped) {
+				break;
+			}
+			const turn = this.#sweepTurns.tryTake() ?? (await this.#sweepTurns.take());
+			turns.push(turn);
+			// An idle mailbox starts the unit on its next turn; only a busy one can defer it.
+			const unit = actor.mailboxBusy
+				? await this.#startBusySweepUnit(driver, actor, turn, work)
+				: {
+						done: actor.enqueueSweep(
+							turn,
+							() => true,
+							async () => await work(actor),
+						),
+					};
+			if (!unit) {
+				deferred++;
+				continue;
+			}
+			const finished = unit.done.then(() => actor);
+			// Observed by Promise.all below; the loop keeps starting other units meanwhile.
+			finished.catch(() => {});
+			started.push(finished);
+		}
+		try {
+			const results = await Promise.allSettled(started);
+			const failure = results.find((result) => result.status === "rejected");
+			if (failure?.status === "rejected") throw failure.reason;
+			return results.flatMap((result) => (result.status === "fulfilled" ? [result.value] : []));
+		} finally {
+			if (actors.length > 0)
+				this.#log(
+					`persona_recovery_sweep driver=${driver} origins=${actors.length} started=${started.length} deferred=${deferred} probes=${turns.reduce((sum, turn) => sum + turn.readCount, 0)} handed_on=${turns.filter((turn) => turn.handedOn).length} duration_ms=${this.#now() - startedAt}`,
+				);
+		}
+	}
+
+	/**
+	 * A busy mailbox gets SWEEP_MAILBOX_WAIT_MS to reach the unit; otherwise the
+	 * origin is deferred and the turn goes to the next origin. Returns the
+	 * started unit (wrapped: awaiting it must not wait for the unit to finish),
+	 * or undefined when deferred.
+	 */
+	async #startBusySweepUnit(
+		driver: string,
+		actor: OriginActor,
+		turn: SweepTurn,
+		work: (actor: OriginActor) => Promise<void>,
+	): Promise<{ readonly done: Promise<unknown> } | undefined> {
+		let abandoned = false;
+		let started = false;
+		let signal!: () => void;
+		const decided = new Promise<void>((resolve) => {
+			signal = resolve;
+		});
+		const timer = this.#setTimeout(signal, SWEEP_MAILBOX_WAIT_MS);
+		const unit = actor.enqueueSweep(
+			turn,
+			() => {
+				if (abandoned) return false;
+				started = true;
+				signal();
+				return true;
+			},
+			async () => await work(actor),
+		);
+		// A stopped actor never runs the task: its settled promise decides too.
+		void unit.then(signal, signal);
+		await decided;
+		this.#clearTimeout(timer);
+		if (started) return { done: unit };
+		abandoned = true;
+		turn.release();
+		if (!this.#stopped && !actor.stopped)
+			this.#log(
+				`sweep_origin_deferred origin=${actor.originKey} driver=${driver} reason=mailbox_busy wait_ms=${SWEEP_MAILBOX_WAIT_MS}`,
+				"warn",
+			);
+		void unit.catch(() => {});
+		return undefined;
 	}
 
 	setStallTimeoutMs(timeoutMs: number | undefined): void {
@@ -1239,7 +1464,12 @@ export class PersonaSessionManager {
 	 * caller holds its trigger instead of spawning a process the machine
 	 * cannot afford.
 	 */
-	async admitHost(requester: OriginActor): Promise<HostAdmission> {
+	admitHost(requester: OriginActor): Promise<HostAdmission> {
+		// Retiring a candidate waits on another origin's mailbox: never with a sweep slot held.
+		return sweepControl(() => this.#admitHost(requester));
+	}
+
+	async #admitHost(requester: OriginActor): Promise<HostAdmission> {
 		const reservation = this.#hostAdmissionReservations.get(requester);
 		if (reservation === "free") return { admitted: true };
 		const live = [...this.#actors.values()].filter((actor) => actor !== requester && actor.hostLive);
@@ -1304,14 +1534,15 @@ export class PersonaSessionManager {
 	/** Ends hosts that have sat idle past `hostIdleRetireMs`; returns how many were ended. */
 	async sweepIdleHosts(now = this.#now()): Promise<number> {
 		if (this.#stopped) return 0;
-		for (const actor of this.#actors.values()) await actor.enqueue(async () => await actor.sweepObserver(now));
+		await this.#sweepActors("observer", [...this.#actors.values()], async (actor) => await actor.sweepObserver(now));
 		const stale = [...this.#actors.values()].filter(
 			(actor) => actor.hostIdle && now - actor.hostLastActiveAt >= this.#hostIdleRetireMs,
 		);
+		// Idle retirement reads the host's running jobs before ending it: sweep reads too.
 		let retired = 0;
-		for (const actor of stale) {
-			if (await actor.enqueue(async () => await actor.retireIdleHost("host_idle"))) retired++;
-		}
+		await this.#sweepActors("host_idle", stale, async (actor) => {
+			if (await actor.retireIdleHost("host_idle")) retired++;
+		});
 		return retired;
 	}
 
@@ -1322,7 +1553,10 @@ export class PersonaSessionManager {
 	 */
 	reset(originKey: string, originRefJson: string, floorAt = new Date(this.#now()).toISOString()): Promise<void> {
 		if (this.#stopped) return Promise.resolve();
-		return this.#actor(originKey).enqueue(async () => await this.#actor(originKey).reset(originRefJson, floorAt));
+		const sweep = currentSweep();
+		return this.#actor(originKey).enqueue(
+			async () => await this.#actor(originKey).reset(originRefJson, floorAt, sweep),
+		);
 	}
 
 	/** Publish the default for future binds and resume inherited model-refusal holds. */
@@ -1360,6 +1594,15 @@ export class PersonaSessionManager {
 	 */
 	recover(): Promise<void> {
 		if (this.#stopped) return Promise.resolve();
+		if (this.#recovering) return this.#recovering;
+		const recovery = this.#recoverOrigins().finally(() => {
+			if (this.#recovering === recovery) this.#recovering = undefined;
+		});
+		this.#recovering = recovery;
+		return recovery;
+	}
+
+	async #recoverOrigins(): Promise<void> {
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
@@ -1377,18 +1620,18 @@ export class PersonaSessionManager {
 				)
 				.map((row) => row.origin_key),
 		]);
-		return Promise.all(
-			[...origins].map((originKey) =>
-				this.#actor(originKey).enqueue(async () => {
-					await this.#actor(originKey).recover();
-					await this.#actor(originKey).reconcile();
-					await this.#actor(originKey).recoverObserver();
-					// Pending rows outside a turn (released before the restart, or
-					// arrived while down) are dispatched now; nothing is expired.
-					await this.#actor(originKey).admit();
-				}),
-			),
-		).then(() => undefined);
+		await this.#sweepActors(
+			"recover",
+			[...origins].map((originKey) => this.#actor(originKey)),
+			async (actor) => {
+				await actor.recover();
+				await actor.reconcile();
+				await actor.recoverObserver();
+				// Admission is ordinary mailbox work and must proceed even if another origin fails.
+				await sweepControl(async () => await actor.admit());
+			},
+		);
+		// Deferred origins are admitted by their next inbound message or the next sweep.
 	}
 
 	/** Tail gaps and broker replacements reconcile status; tail is never terminal authority. */
@@ -1399,9 +1642,14 @@ export class PersonaSessionManager {
 
 	onBrokerGeneration(generation: number): Promise<void> {
 		if (this.#stopped) return Promise.resolve();
-		return Promise.all(
-			[...this.#actors.values()].map((actor) => actor.enqueue(async () => await actor.onBrokerGeneration(generation))),
-		).then(() => undefined);
+		const actors = [...this.#actors.values()];
+		// The fence is local (no CLI child) and never deferred; only the status
+		// reconciliation that follows it takes the sweep slot. A deferred origin's
+		// fenced turns are reconciled by the next recovery sweep.
+		const fences = actors.map((actor) => actor.enqueue(async () => await actor.fenceBrokerGeneration(generation)));
+		return this.#sweepActors("broker_generation", actors, async (actor) => await actor.reconcileFenced(generation))
+			.then(async () => await Promise.all(fences))
+			.then(() => undefined);
 	}
 
 	state(originKey: string): PersonaActorState {
@@ -1684,6 +1932,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	lifecycle: PersonaTurnLifecycle;
 	retired: boolean;
 	detached: boolean;
+	/** Relay handle and connection epoch confirmed closed on a status read; status skips that relay until it reconnects (#969). */
+	relayDown?: { readonly tail: TailHandle; readonly epoch: number };
 	/** The owned relay delivered this turn's agent_end/agent_failed. */
 	tailTerminalObserved: boolean;
 	/** A consumer-visible reply closed this turn's steer window, even if terminal settlement is still arriving. */
@@ -1749,6 +1999,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	providerRetryAttempt: number;
 	/** A bounded provider retry is already scheduled for this failed turn. */
 	agentErrorRetryScheduled: boolean;
+	/** Bootstrap baseline committed only after the provider operation reaches terminal_ok. */
+	bootstrapBaseline?: { readonly key: string; readonly value: string };
 };
 
 class OriginActor {
@@ -1790,6 +2042,21 @@ class OriginActor {
 	constructor(manager: PersonaSessionManager, originKey: string) {
 		this.#manager = manager;
 		this.originKey = originKey;
+	}
+
+	ownsTurn(opRef: string): boolean {
+		if (this.#current?.turn.opRef === opRef) return true;
+		for (const bound of this.#retired.values()) if (bound.turn.opRef === opRef) return true;
+		// Dispatch binds durably before startTurn, attach and context preparation await.
+		// Startup recovery can also settle accepted legacy turns before #current
+		// exists. Fence queued and active work, but not idle crash leftovers.
+		if (!this.mailboxBusy) return false;
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return (
+			row?.origin_key === this.originKey &&
+			row.state === "pending" &&
+			(row.turn_state === "bound" || row.turn_state === "accepted")
+		);
 	}
 
 	/** Active turns count; idle session IDs count only while the broker can manage them. */
@@ -1991,15 +2258,60 @@ class OriginActor {
 		}
 	}
 
+	/**
+	 * Mailbox work never inherits a sweep scope: a task a sweep unit merely
+	 * schedules (a timer, a tail callback, a later admit) is ordinary work.
+	 */
 	enqueue<T>(work: () => Promise<T>): Promise<T | undefined> {
+		return this.#enqueueTask(() => outsideSweep(work));
+	}
+
+	/**
+	 * One sweep unit: `begin` runs when the mailbox reaches the task and returns
+	 * false when the driver already gave up (the unit then reads and applies
+	 * nothing). Otherwise `work` runs in sweep scope holding the driver's turn,
+	 * which is released when it ends.
+	 */
+	enqueueSweep(turn: SweepTurn, begin: () => boolean, work: () => Promise<void>): Promise<unknown> {
+		const unit = this.#enqueueTask(async () => {
+			if (!begin() || !turn.held) {
+				this.#manager.log(`sweep_closure_abandoned origin=${this.originKey}`, "warn");
+				return;
+			}
+			const startedAt = this.#manager.now();
+			await this.#manager.sweepLimiter.runTurn(turn, work);
+			const heldMs = this.#manager.now() - startedAt;
+			if (heldMs >= SWEEP_UNIT_SLOW_MS)
+				this.#manager.log(`sweep_unit_slow origin=${this.originKey} held_ms=${heldMs}`, "warn");
+		});
+		// A unit that never runs (a stopped actor or manager) must not keep the turn.
+		return unit.finally(() => turn.release());
+	}
+
+	get stopped(): boolean {
+		return this.#stopped || this.#manager.stopped;
+	}
+
+	/** True while earlier mailbox tasks are queued or running. */
+	get mailboxBusy(): boolean {
+		return this.#queuedTasks > 0;
+	}
+
+	#queuedTasks = 0;
+
+	#enqueueTask<T>(work: () => Promise<T>): Promise<T | undefined> {
 		if (this.#stopped || this.#manager.stopped) return Promise.resolve(undefined);
+		this.#queuedTasks++;
 		const task = this.#queue.then(() => {
 			if (this.#stopped || this.#manager.stopped) return undefined;
 			return work();
 		});
 		this.#queue = task.then(
-			() => undefined,
+			() => {
+				this.#queuedTasks--;
+			},
 			(error) => {
+				this.#queuedTasks--;
 				this.#manager.log(`persona actor ${this.originKey} failed: ${safeDiagnostic(error)}`, "error");
 			},
 		);
@@ -2029,7 +2341,7 @@ class OriginActor {
 		for (const retired of [...this.#retired.values()]) await this.#reconcileBound(retired);
 	}
 
-	async reset(originRefJson: string, floorAt: string): Promise<void> {
+	async reset(originRefJson: string, floorAt: string, sweep?: SweepLimiter): Promise<void> {
 		await this.#closeObserver("reset");
 		const previous = this.#current;
 		// The binding being rotated away from. Read before bumpEpoch clears it: if
@@ -2075,7 +2387,11 @@ class OriginActor {
 		// With a retired turn still pending, its reconcile ends the host once the
 		// answer is settled; #terminateRetiredSession sees it in #retired and waits.
 		// With nothing in flight, this is the only place that will ever do it.
-		if (previousSessionId) await this.#terminateRetiredSession(previousSessionId, "reset");
+		if (previousSessionId) {
+			const terminate = async () => await this.#terminateRetiredSession(previousSessionId, "reset");
+			if (sweep) await sweep.run(terminate);
+			else await terminate();
+		}
 		await this.#dispatchNext();
 	}
 
@@ -2924,7 +3240,13 @@ class OriginActor {
 		}
 	}
 
-	async onBrokerGeneration(generation: number): Promise<void> {
+	/**
+	 * Local half of a broker replacement: closes the observer and every relay of
+	 * an older generation and marks those turns detached. It spawns no CLI child
+	 * and never waits for the sweep slot. `bound.brokerGeneration` is left as is:
+	 * it changes only on reattach, and the settlement gates rely on that.
+	 */
+	async fenceBrokerGeneration(generation: number): Promise<void> {
 		await this.#closeObserver("broker_generation");
 		this.#recoveryScanned = false;
 		for (const bound of [this.#current, ...this.#retired.values()]) {
@@ -2936,6 +3258,14 @@ class OriginActor {
 				`broker_generation_fenced originKey=${this.originKey} epoch=${bound.epoch} oldGeneration=${bound.brokerGeneration} generation=${generation}`,
 				"warn",
 			);
+		}
+	}
+
+	/** Status reconciliation of the turns a broker replacement fenced and nothing has reattached yet. */
+	async reconcileFenced(generation: number): Promise<void> {
+		for (const bound of [this.#current, ...this.#retired.values()]) {
+			if (!bound || bound.brokerGeneration === generation || !bound.detached) continue;
+			if (this.#stopped || this.#manager.stopped) return;
 			await this.#reconcileBound(bound);
 		}
 	}
@@ -3278,8 +3608,38 @@ class OriginActor {
 		// Before the turn starts: the stall clock is not running yet and the
 		// actor queue holds every steer and later send until the context is ready.
 		let context: PreparedContext;
+		const checkpointKey = `bootstrap-context:${this.originKey}`;
+		const scope = `${epoch}:${binding.sessionId}:`;
+		let resend = false;
+		let pendingUnknownUsage = false;
 		try {
 			context = await this.#prepareContext(binding.sessionId, epoch, opRef, tail);
+			// Keep the unresolved fence until the resend intent is durable. A
+			// crash before this handoff still recovers via the below-line read.
+			const core = this.#manager.database.core;
+			if (lifecycle.rebuildSessionBootstrap || lifecycle.sessionBootstrap) {
+				const saved = core.metaGet(checkpointKey);
+				const baseline = saved?.startsWith(scope) ? saved.slice(scope.length) : undefined;
+				const pendingUsage = baseline === "pending-usage";
+				const missingBaseline =
+					baseline === undefined && !lifecycle.sessionBootstrap && lifecycle.rebuildSessionBootstrap !== undefined;
+				const numericBaseline =
+					baseline !== undefined &&
+					baseline !== "pending" &&
+					baseline !== "pending-usage" &&
+					baseline !== "sent-unknown"
+						? Number(baseline)
+						: undefined;
+				resend =
+					context.compacted ||
+					baseline === "pending" ||
+					pendingUsage ||
+					missingBaseline ||
+					(numericBaseline !== undefined && context.usage !== undefined && context.usage.percent < numericBaseline);
+				pendingUnknownUsage = (context.compacted || pendingUsage || missingBaseline) && context.usage === undefined;
+				if (resend) core.metaSet(checkpointKey, `${scope}${pendingUnknownUsage ? "pending-usage" : "pending"}`);
+			}
+			if (context.compacted) core.metaDelete(unresolvedCompactionKey(this.originKey));
 		} catch (error) {
 			try {
 				await tail.close();
@@ -3459,7 +3819,12 @@ class OriginActor {
 			);
 			return;
 		}
-		const preamble = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context);
+		const base = this.#preambleForSend(binding.sessionId, epoch, lifecycle, context, resend);
+		const preamble = await this.#withRebuiltBootstrap(base, binding.sessionId, epoch, lifecycle);
+		const systemPreamble = [preamble.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n");
+		let carriesBootstrap = !!lifecycle.sessionBootstrap || base.text !== preamble.text;
+		const expectedRebuild =
+			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
@@ -3469,7 +3834,15 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
-				...(preamble.text ? { systemPreamble: preamble.text } : {}),
+				...(systemPreamble ? { systemPreamble } : {}),
+				...(base.text !== preamble.text
+					? {
+							systemPreambleWithoutRebuild: [base.text, lifecycle.agentsMdSection].filter(Boolean).join("\n\n"),
+							onRebuildOmitted: () => {
+								carriesBootstrap = false;
+							},
+						}
+					: {}),
 				...(lifecycle.sendModelFallback ? { model: lifecycle.sendModelFallback } : {}),
 				beforeWrite: () => {
 					// The exact frame is already validated; persist intent and context before it can land.
@@ -3485,9 +3858,29 @@ class OriginActor {
 				},
 			});
 			tail.correlate(opRef, receipt);
-			this.#manager.database.transaction((tx) => this.#manager.database.inbox.turnAccept(tx, opRef));
+			// An accepted fallback that omitted the rebuilt bootstrap must keep the
+			// resend pending and must not consume the refresh retry state.
+			const omittedRebuild = expectedRebuild && !carriesBootstrap;
+			this.#manager.database.transaction((tx) => {
+				if (!this.#manager.database.inbox.turnAccept(tx, opRef)) return;
+				if (omittedRebuild) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}pending`);
+					return;
+				}
+				if (carriesBootstrap) {
+					// The provider may still fail before committing a bootstrap-bearing
+					// prompt. Keep the pending checkpoint until terminal_ok, then consume
+					// it even when usage is unavailable.
+					current.bootstrapBaseline = {
+						key: checkpointKey,
+						value: `${scope}${context.usage !== undefined ? context.usage.percent : "sent-unknown"}`,
+					};
+				} else if (context.usage !== undefined && !resend && lifecycle.rebuildSessionBootstrap) {
+					this.#manager.database.core.metaSet(checkpointKey, `${scope}${context.usage.percent}`);
+				}
+			});
 			this.#manager.recordSessionReady(this.originKey);
-			if (preamble.next) this.#personaPreamble.set(binding.sessionId, preamble.next);
+			if (preamble.next && !omittedRebuild) this.#personaPreamble.set(binding.sessionId, preamble.next);
 			this.#bindFailures = 0;
 			this.#bindEpochPoisoned = false;
 			this.#clearBindWedgeProbe();
@@ -4933,27 +5326,43 @@ class OriginActor {
 
 	async #statusOf(bound: BoundTurn): Promise<StatusReport> {
 		const base = { sessionId: bound.sessionId, repo: this.#manager.repo, opRef: bound.turn.opRef };
-		if (!bound.tail || bound.detached) return await this.#manager.port.status(base);
+		const tail = bound.tail && !bound.detached ? bound.tail : undefined;
+		if (!tail) return await this.#manager.port.status(base);
+		const epoch = tail.connectionEpoch;
+		// An attached relay with no connection lost its stream: the outage streak starts now (#969).
+		if (epoch === undefined) {
+			this.#recordRelayUnavailable(bound, "stream_lost");
+			return await this.#manager.port.status(base);
+		}
+		// A closed relay is not retried until this handle reconnects under a new epoch (#969).
+		if (bound.relayDown?.tail === tail && bound.relayDown.epoch === epoch) return await this.#manager.port.status(base);
 		try {
-			const report = await this.#manager.port.status({ ...base, relay: bound.tail });
+			const report = await this.#manager.port.status({ ...base, relay: tail });
 			// Clear relay unavailable tracker on successful relay/status answer (#766)
 			this.#manager.database.core.metaDelete(relayUnavailableTrackerKey(bound.turn.opRef));
 			return report;
 		} catch (error) {
 			if (!isRelayTransportFailure(error)) throw error;
-			this.#manager.log(
-				`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${safeDiagnostic(error)}`,
-				"error",
-			);
-			// Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
-			// Record only the first unavailable timestamp for the current unavailability streak;
-			// it is cleared on successful relay/status answer and scoped per op so it cannot leak.
-			const trackerKey = relayUnavailableTrackerKey(bound.turn.opRef);
-			if (this.#manager.database.core.metaGet(trackerKey) === undefined) {
-				this.#manager.database.core.metaSet(trackerKey, this.#manager.now().toString());
-			}
+			// Only a confirmed closure skips the epoch; a timed-out read leaves the stream open, so the next read re-probes.
+			if (error instanceof RelayClosedError) bound.relayDown = { tail, epoch };
+			this.#recordRelayUnavailable(bound, safeDiagnostic(error));
 			return await this.#manager.port.status(base);
 		}
+	}
+
+	/**
+	 * Track relay unavailable evidence to detect unresponsive relays on live hosts (#766).
+	 * Records only the first unavailable timestamp of the streak; it is cleared on a
+	 * successful relay/status answer and scoped per op so it cannot leak.
+	 */
+	#recordRelayUnavailable(bound: BoundTurn, detail: string): void {
+		const trackerKey = relayUnavailableTrackerKey(bound.turn.opRef);
+		if (this.#manager.database.core.metaGet(trackerKey) !== undefined) return;
+		this.#manager.database.core.metaSet(trackerKey, this.#manager.now().toString());
+		this.#manager.log(
+			`status_relay_unavailable origin=${this.originKey} opRef=${bound.turn.opRef} detail=${detail}`,
+			"warn",
+		);
 	}
 
 	async #reconcileBound(bound: BoundTurn, knownReport?: StatusReport): Promise<void> {
@@ -5100,6 +5509,9 @@ class OriginActor {
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
 		try {
+			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
+				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
+			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
 				// The owned relay is the live authority: its last assistant message
 				// for this correlation is the answer. Original operation output is
@@ -5180,7 +5592,13 @@ class OriginActor {
 					// trigger with one notice instead of holding the turn forever.
 					text = TERMINAL_TEXT_UNRECOVERABLE_NOTICE;
 				}
-				await bound.lifecycle.onTerminal?.({ ...bound, text, status: report });
+				if (bound.lifecycle.onTerminal) {
+					// A recovered callback may still be awaiting files or handoffs. Never
+					// let the sweep use an earlier attempt's seal during that interval.
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			} else if (!bound.retired || bound.answerWanted) {
 				if (bound.agentErrorRetryScheduled) return;
 				const openTool = bound.openTool && {
@@ -5227,12 +5645,19 @@ class OriginActor {
 					return;
 				}
 				const recoveredText = await this.#recoverFailedTurnAnswer(bound);
-				await bound.lifecycle.onFailure?.({
-					...bound,
-					error: terminalError(report, openTool, failedTurnEvidence),
-					status: report,
-					...(recoveredText ? { recoveredText } : {}),
-				});
+				if (!this.#stillTracked(bound)) return;
+				if (bound.lifecycle.onFailure) {
+					// A recovered answer is delivered through the terminal slot like
+					// onTerminal's plan; seal it before completing the trigger (#951).
+					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					await bound.lifecycle.onFailure({
+						...bound,
+						error: terminalError(report, openTool, failedTurnEvidence),
+						status: report,
+						...(recoveredText ? { recoveredText } : {}),
+					});
+					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
+				}
 			}
 		} catch (error) {
 			this.#manager.log(
@@ -5286,7 +5711,11 @@ class OriginActor {
 		// failure diagnostic may have been delivered under another turn identity;
 		// only this row's claim satisfies the trigger's answer slot.
 		await this.#notifySettled(bound);
-		if (completed === 0) return;
+		if (completed === 0) {
+			// Another store may have reconciled a sealed plan during recovery.
+			if (this.#manager.database.inbox.turnRow(bound.turn.opRef)?.state === "done") await this.#forgetClosed(bound);
+			return;
+		}
 		// A steer issued into this turn whose answer tore: try the clientRef one
 		// more time now that the turn is over (the runtime still holds the
 		// recorded outcome). What stays unresolved is held on this op-ref for
@@ -5358,25 +5787,31 @@ class OriginActor {
 		epoch: number,
 		lifecycle: PersonaTurnLifecycle,
 		context: PreparedContext,
-	): { readonly text?: string; readonly next?: PersonaPreambleState } {
+		resend: boolean,
+	): { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string } {
 		const persona = lifecycle.systemPreamble;
 		if (!persona) return lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {};
 		const signature = createHash("sha256").update(persona).digest("hex");
 		const contextPercent = context.usage?.percent;
 		const previous = this.#personaPreamble.get(sessionId);
+		// A restart loses the local baseline, not the persisted bootstrap completion.
+		// A persona change can also coincide with evidence of history loss.
+		const contextLoss = context.compacted
+			? "compacted"
+			: resend || (previous && contextPercent !== undefined && contextPercent < previous.contextPercent)
+				? "context_shrank"
+				: undefined;
 		const reason = !previous
 			? "first"
 			: previous.signature !== signature
 				? "changed"
-				: context.compacted
-					? "compacted"
+				: contextLoss
+					? contextLoss
 					: contextPercent === undefined
 						? "usage_unknown"
-						: contextPercent < previous.contextPercent
-							? "context_shrank"
-							: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
-								? "refresh"
-								: undefined;
+						: previous.sendsSince + 1 >= PERSONA_PREAMBLE_REFRESH_SENDS
+							? "refresh"
+							: undefined;
 		if (reason === undefined && previous && contextPercent !== undefined)
 			return {
 				...(lifecycle.sessionBootstrap ? { text: lifecycle.sessionBootstrap } : {}),
@@ -5388,7 +5823,32 @@ class OriginActor {
 		return {
 			text: lifecycle.sessionBootstrap ? `${persona}\n\n${lifecycle.sessionBootstrap}` : persona,
 			next: { signature, contextPercent: contextPercent ?? 0, sendsSince: 0 },
+			contextLoss,
 		};
+	}
+
+	async #withRebuiltBootstrap(
+		preamble: { readonly text?: string; readonly next?: PersonaPreambleState; readonly contextLoss?: string },
+		sessionId: string,
+		epoch: number,
+		lifecycle: PersonaTurnLifecycle,
+	): Promise<{ readonly text?: string; readonly next?: PersonaPreambleState }> {
+		if (!preamble.contextLoss) return preamble;
+		if (!preamble.text || lifecycle.sessionBootstrap || !lifecycle.rebuildSessionBootstrap) return preamble;
+		try {
+			const bootstrap = await lifecycle.rebuildSessionBootstrap();
+			if (!bootstrap) return preamble;
+			this.#manager.log(
+				`persona_bootstrap_resent origin=${this.originKey} epoch=${epoch} session=${sessionId} reason=${preamble.contextLoss} bytes=${Buffer.byteLength(bootstrap, "utf8")}`,
+			);
+			return { ...preamble, text: `${preamble.text}\n\n${bootstrap}` };
+		} catch (error) {
+			this.#manager.log(
+				`persona_bootstrap_resend_failed origin=${this.originKey} epoch=${epoch} session=${sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+			return preamble;
+		}
 	}
 
 	/**
@@ -5439,7 +5899,6 @@ class OriginActor {
 		const belowLine = usage !== undefined && usage.tokens < PERSONA_COMPACTION_TOKENS;
 		if (unresolved && belowLine) {
 			// The earlier run landed: the context is compacted and the persona goes back in.
-			database.core.metaDelete(unresolvedKey);
 			this.#manager.log(
 				`persona_compaction_resolved origin=${this.originKey} epoch=${epoch} session=${sessionId} opRef=${opRef} tokens=${usage!.tokens} evidence=context_below_line`,
 			);
@@ -5491,11 +5950,14 @@ class OriginActor {
 			);
 		// Answered, or a first run that never reached the host (refused before
 		// dispatch, frame never written): nothing is left compacting.
-		database.core.metaDelete(unresolvedKey);
-		// A barrier that compacted put the persona out of the context whatever its size.
-		if (unresolved && status !== "succeeded") return await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
-		if (unresolved) return { compacted: true };
+		// For compacted results the caller releases the fence after recording intent.
 		if (status === "succeeded") return { compacted: true };
+		if (unresolved) {
+			const result = await this.#contextAfterBarrier(sessionId, epoch, opRef, tail);
+			if (!result.compacted) database.core.metaDelete(unresolvedKey);
+			return result;
+		}
+		database.core.metaDelete(unresolvedKey);
 		return { ...(usage ? { usage } : {}), compacted: false };
 	}
 
@@ -5992,8 +6454,9 @@ class OriginActor {
 					return;
 				}
 				// A reopened relay never carries the retired turn's content; its
-				// terminal is read from status, starting now.
-				await this.#reconcileBound(bound);
+				// terminal is read from status, starting now. Any cold reads of this
+				// retired hold share the periodic sweep bound, not interactive capacity.
+				await this.#manager.sweepLimiter.run(() => this.#reconcileBound(bound));
 			}).catch(() => {});
 		}, RETIRED_REATTACH_DELAY_MS);
 		this.#retiredReattachTimers.set(key, timer);

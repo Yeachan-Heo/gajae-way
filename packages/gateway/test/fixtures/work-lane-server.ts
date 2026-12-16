@@ -236,13 +236,11 @@ class PersistentPort extends ScriptedSessionPort {
 
 export function readCalls(home: string): Call[] {
 	const path = join(home, "calls.jsonl");
-	return existsSync(path)
-		? readFileSync(path, "utf8")
-				.trim()
-				.split("\n")
-				.filter(Boolean)
-				.map((line) => JSON.parse(line))
-		: [];
+	if (!existsSync(path)) return [];
+	const lines = readFileSync(path, "utf8").split("\n");
+	// A concurrent append may expose a partial last record. Its newline commits it.
+	lines.pop();
+	return lines.filter(Boolean).map((line) => JSON.parse(line));
 }
 
 async function serve(home: string, barrier?: Barrier) {
