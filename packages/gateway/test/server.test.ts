@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
@@ -5247,8 +5247,12 @@ test("session.list accepts a protocol-valid canonical origin key longer than 512
 test("work.progress answers from the transcript tail without reaching the lane (#814)", async () => {
 	// The same outbound guard chat uses; a known env value stands in for a host credential.
 	const hostSecret = "Hq4Lm8Np2Rs6Tv0Wx3Yz";
+	const shortSecret = "s7K2p9";
 	const f = await workSocketFixture({
-		secretGuard: new SecretGuard({ files: [], envNames: [], env: { DEPLOY_TOKEN: hostSecret } }, { log: () => {} }),
+		secretGuard: new SecretGuard(
+			{ files: [], envNames: [], env: { DEPLOY_TOKEN: hostSecret, SHORT_TOKEN: shortSecret } },
+			{ log: () => {} },
+		),
 	});
 	f.client.send({
 		v: "0.1",
@@ -5327,7 +5331,7 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	rows.push(
 		row(10_001, "assistant", {
 			content: [
-				{ type: "text", text: `Deploying with ${secret} now (token ${hostSecret}).` },
+				{ type: "text", text: `Deploying with ${secret} now (token ${hostSecret}, short ${shortSecret}).` },
 				{
 					type: "toolCall",
 					id: "live",
@@ -5365,6 +5369,7 @@ test("work.progress answers from the transcript tail without reaching the lane (
 		expect(bytes).toBeLessThan(16 * 1024);
 		expect(JSON.stringify(frame)).not.toContain(secret);
 		expect(JSON.stringify(frame)).not.toContain(hostSecret);
+		expect(JSON.stringify(frame)).not.toContain(shortSecret);
 		expect(frame.result).toMatchObject({
 			name: "a",
 			state: "running",
@@ -5384,7 +5389,7 @@ test("work.progress answers from the transcript tail without reaching the lane (
 			{ at: at(591), text: "old step 59", truncated: false },
 			{
 				at: at(10_001),
-				text: "Deploying with [REDACTED:anthropic_key] now (token [REDACTED:known_secret]).",
+				text: "Deploying with [REDACTED:anthropic_key] now (token [REDACTED:known_secret], short [REDACTED:known_secret]).",
 				truncated: false,
 			},
 		]);
@@ -5402,6 +5407,32 @@ test("work.progress answers from the transcript tail without reaching the lane (
 	expect(after.mtimeMs).toBe(before.stat.mtimeMs);
 	expect(after.size).toBe(before.stat.size);
 	expect(f.database.work.workAttemptGet(receipt.opRef)?.settledAt).toBeNull();
+
+	// A format-shaped key split across five punctuated assistant blocks and an
+	// unregistered short secret are redacted from the progress response.
+	const splitKey = `sk-ant-${"M3n4P5q6".repeat(4)}`;
+	const parts = [
+		splitKey.slice(0, 7),
+		splitKey.slice(7, 13),
+		splitKey.slice(13, 19),
+		splitKey.slice(19, 25),
+		splitKey.slice(25),
+	];
+	await appendFile(
+		transcript,
+		`${row(11_000, "assistant", {
+			content: parts.map((part, index) => ({
+				type: "text",
+				text: `${index + 1}) ${part}${[",", ";", ".", ":", "!"][index]}`,
+			})),
+		})}\n`,
+	);
+	const split = await progress("split-key", { name: "a", limit: 10 });
+	expect(split.frame.type).toBe("response");
+	const splitJson = JSON.stringify(split.frame);
+	expect(splitJson).not.toContain(splitKey);
+	for (const part of parts) expect(splitJson).not.toContain(part);
+	expect(splitJson).toContain("REDACTED");
 
 	for (const [errorId, params] of [
 		["bad-limit", { name: "a", limit: 21 }],

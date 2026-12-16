@@ -328,6 +328,36 @@ test("an unregistered format-shaped credential split across assistant text block
 	expect(joined).toContain("REDACTED");
 });
 
+test("an unregistered format-shaped credential split across five punctuated assistant text blocks cannot be reconstructed", async () => {
+	const key = `sk-ant-${"M3n4P5q6".repeat(4)}`;
+	const parts = [key.slice(0, 7), key.slice(7, 13), key.slice(13, 19), key.slice(19, 25), key.slice(25)];
+	await writeFile(
+		path,
+		lines([
+			header(),
+			user(0, "go"),
+			assistant(
+				1000,
+				text(`1) ${parts[0]},`),
+				text(`2) ${parts[1]};`),
+				text(`3) ${parts[2]}.`),
+				text(`4) ${parts[3]}:`),
+				text(`5) ${parts[4]}!`),
+			),
+		]),
+	);
+	const guard = new SecretGuard({ files: [], envNames: [], env: {} }, { log: () => {} });
+	const tail = await readTranscriptTail(path, {
+		limit: 10,
+		redact: (value) => guard.redactProgress(value).text,
+		redactFields: (fields) => guard.redactFields(fields),
+	});
+	const all = JSON.stringify(tail);
+	expect(all).not.toContain(key);
+	for (const part of parts) expect(all).not.toContain(part);
+	expect(all).toContain("REDACTED");
+});
+
 test("a registered secret split 5/5/6 across interleaved text fields cannot be reconstructed", async () => {
 	const envSecret = "Zq9vW3xY7tP2mK5nR8sL";
 	await writeFile(

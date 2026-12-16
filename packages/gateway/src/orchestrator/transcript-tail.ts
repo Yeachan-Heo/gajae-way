@@ -138,7 +138,7 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 		.map((_, index) => index)
 		.filter((index) => {
 			const value = fields[index]!.get().trim();
-			return value.length > 0 && value.length <= 32;
+			return value.length > 0 && value.length <= 64;
 		});
 	if (candidates.length > 2 && candidates.length <= 10) {
 		for (let guard = 0; guard <= fields.length; guard++) {
@@ -153,7 +153,7 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 						return true;
 					}
 				}
-				if (chosen.length >= 4) return false;
+				if (chosen.length >= 6) return false;
 				for (let position = start; position < candidates.length; position++) {
 					chosen.push(candidates[position]!);
 					if (search(position + 1, chosen)) return true;
@@ -163,6 +163,34 @@ function redactAcrossFields(fields: readonly RedactField[], redact: (text: strin
 			};
 			merged = search(0, []);
 			if (!merged) break;
+		}
+	}
+	// Format-shaped credentials can be split across more fields than the subset
+	// search above, with punctuation inserted between the fragments. Compact the
+	// fields to the credential alphabet and probe from each field's early offsets;
+	// a format match means every non-empty field belongs to the leaked sequence,
+	// so fail closed on all of them.
+	const compactFields = fields.map((field) =>
+		field
+			.get()
+			.replace(/\[REDACTED:[^\]]+\]/g, "")
+			.replace(/[^A-Za-z0-9_-]/g, ""),
+	);
+	const compacted = compactFields.join("");
+	if (compacted.length > 0 && compacted.length <= 4096) {
+		const starts = new Set<number>();
+		let offset = 0;
+		for (const compact of compactFields) {
+			for (let index = 0; index < Math.min(compact.length, 32); index++) starts.add(offset + index);
+			offset += compact.length;
+		}
+		for (const start of starts) {
+			const candidate = compacted.slice(start);
+			const redacted = redact(candidate);
+			if (redacted === candidate) continue;
+			const marker = redacted.match(/\[REDACTED:[^\]]+\]/)?.[0] ?? "[REDACTED:known_secret]";
+			for (const field of fields) if (field.get().trim()) field.set(marker);
+			break;
 		}
 	}
 }

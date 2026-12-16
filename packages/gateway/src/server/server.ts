@@ -2012,7 +2012,7 @@ async function handleRequest(
 			const result = await runtime.work.progress(
 				request.params,
 				(text) => {
-					const redaction = runtime.secretGuard.redact(text);
+					const redaction = runtime.secretGuard.redactProgress(text);
 					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
 					return redaction.text;
 				},

@@ -158,6 +158,15 @@ describe("exact values", () => {
 		expect(g.redact(`last four ${fake.opaque.slice(-4)}`).counts).toEqual({});
 	});
 
+	test("progress redaction matches configured short secrets by full value and across fields", () => {
+		const shortSecret = "s7K2p9";
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } });
+		expect(g.redactProgress(`value ${shortSecret} done`).text).toBe("value [REDACTED:known_secret] done");
+		const split = g.redactFields(["prefix s7K", "ordinary filler", "2p9 suffix"]);
+		expect(JSON.stringify(split.fields)).not.toContain("s7K");
+		expect(JSON.stringify(split.fields)).not.toContain("2p9");
+	});
+
 	test("env names: secret-named values and explicit names count, pointer names do not", () => {
 		const g = guard({
 			env: {
