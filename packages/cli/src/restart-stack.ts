@@ -1564,11 +1564,16 @@ export async function launchRestartStack(
 	options: LaunchRestartOptions,
 ): Promise<{ readonly receipt: RestartReceipt; readonly supervisorPid: number }> {
 	const platform = options.platform ?? currentPlatform();
-	if (await leaseHeld(options.home, "update"))
-		throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
-	assertBrokerRecoveryNotPending(await readRestartReceipt(options.home));
-	const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
-	await writeReceipt(options.home, receipt);
+	// Fence the recovery check and publication against workers, but release before spawning one.
+	const lease = await acquireLease(options.home, "update");
+	let receipt: RestartReceipt;
+	try {
+		assertBrokerRecoveryNotPending(await readRestartReceipt(options.home));
+		receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
+		await writeReceipt(options.home, receipt);
+	} finally {
+		await lease.release();
+	}
 	const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
 	const workerEnv = options.env ?? process.env;
 	const gatewaySocketPath = options.gatewaySocketPath ?? workerEnv.GAJAEWAY_SOCKET_PATH;

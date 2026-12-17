@@ -4,7 +4,7 @@ import { chmod, mkdir, mkdtemp, readdir, readlink, rm, symlink, writeFile } from
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, type Lease, type LeaseName, leaseHeld } from "@gajae-gateway/home";
+import { acquireLease, homeLayout, type Lease, LeaseHeldError, type LeaseName, leaseHeld } from "@gajae-gateway/home";
 import { encodeFrame, FrameDecoder, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
 
 import { main } from "../src/main";
@@ -1674,6 +1674,368 @@ test("launchRestartStack queues a detached worker and preserves the home", async
 		expect(update.receipt.trigger).toBe("update");
 		expect((await readRestartReceipt(home))?.trigger).toBe("update");
 	} finally {
+		await cleanup();
+	}
+});
+
+test("launchRestartStack holds the update lease through queued receipt publication", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	const receiptPath = restartReceiptPath(home);
+	await writeFile(
+		receiptPath,
+		`${JSON.stringify({
+			id: "stale-completed",
+			trigger: "manual",
+			state: "ok",
+			drainPrepared: false,
+			platform: "darwin",
+			requestedAt: new Date().toISOString(),
+			steps: [],
+		})}\n`,
+	);
+	const readFile = fs.readFile;
+	let enterReceiptRead!: () => void;
+	const receiptReadEntered = new Promise<void>((resolve) => {
+		enterReceiptRead = resolve;
+	});
+	let releaseReceiptRead!: () => void;
+	const receiptReadGate = new Promise<void>((resolve) => {
+		releaseReceiptRead = resolve;
+	});
+	let captured = false;
+	const callReadFile = readFile as unknown as (...args: unknown[]) => Promise<unknown>;
+	const read = spyOn(fs, "readFile").mockImplementation((async (...args: unknown[]) => {
+		const bytes = await callReadFile(...args);
+		if (!captured && String(args[0]) === receiptPath) {
+			captured = true;
+			enterReceiptRead();
+			await receiptReadGate;
+		}
+		return bytes;
+	}) as unknown as typeof fs.readFile);
+	const prepareRestartDrain = async () => ({
+		superseded: new AbortController().signal,
+		assertActive: async () => {},
+		cancel: async () => {},
+		close: async () => {},
+	});
+	const launcher = launchRestartStack({
+		home,
+		platform: "darwin",
+		trigger: "update",
+		worker: [process.execPath, "-e", "process.exit(0)"],
+	});
+	try {
+		await Promise.race([
+			receiptReadEntered,
+			launcher.then(() => {
+				throw new Error("launcher completed before reading the receipt");
+			}),
+		]);
+		const contention = await runRestartStack({
+			...host.options,
+			id: "contending-worker",
+			trigger: "update",
+			prepareRestartDrain,
+		}).then(
+			(receipt) => ({ kind: "committed" as const, receipt }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
+		releaseReceiptRead();
+		const queued = await launcher;
+		if (contention.kind !== "error") {
+			expect(contention.receipt.state).toBe("indeterminate");
+			expect(contention.receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+				"recovery_required",
+			);
+			expect(await readRestartReceipt(home)).toEqual(contention.receipt);
+			throw new Error("contending worker must observe the launcher's held update lease");
+		}
+		expect(contention.error).toBeInstanceOf(LeaseHeldError);
+		expect((contention.error as LeaseHeldError).name).toBe("update");
+		expect((contention.error as LeaseHeldError).owner?.pid).toBe(process.pid);
+		expect(queued.receipt.state).toBe("queued");
+		const committed = await runRestartStack({
+			...host.options,
+			id: queued.receipt.id,
+			trigger: "update",
+			prepareRestartDrain,
+		});
+		expect(committed.state).toBe("indeterminate");
+		expect(committed.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(committed);
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		releaseReceiptRead();
+		await launcher.catch(() => undefined);
+		read.mockRestore();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("queued receipt publication cannot overwrite a concurrently committed broker recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	const receiptPath = restartReceiptPath(home);
+	await writeFile(
+		receiptPath,
+		`${JSON.stringify({
+			id: "stale-completed",
+			trigger: "manual",
+			state: "ok",
+			drainPrepared: false,
+			platform: "darwin",
+			requestedAt: new Date().toISOString(),
+			steps: [],
+		})}\n`,
+	);
+	const rename = fs.rename;
+	let enterPublication!: () => void;
+	const publicationEntered = new Promise<void>((resolve) => {
+		enterPublication = resolve;
+	});
+	let releasePublication!: () => void;
+	const publicationGate = new Promise<void>((resolve) => {
+		releasePublication = resolve;
+	});
+	let publicationPaused = false;
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		if (!publicationPaused && destination === receiptPath) {
+			publicationPaused = true;
+			enterPublication();
+			await publicationGate;
+		}
+		await rename(source, destination);
+	});
+	const prepareRestartDrain = async () => ({
+		superseded: new AbortController().signal,
+		assertActive: async () => {},
+		cancel: async () => {},
+		close: async () => {},
+	});
+	const launcher = launchRestartStack({
+		home,
+		platform: "darwin",
+		trigger: "update",
+		worker: [process.execPath, "-e", "process.exit(0)"],
+	});
+	let queuedWorker: ReturnType<typeof runRestartStack> | undefined;
+	try {
+		await Promise.race([
+			publicationEntered,
+			launcher.then(() => {
+				throw new Error("launcher completed before pausing queued receipt publication");
+			}),
+		]);
+		const contention = await runRestartStack({
+			...host.options,
+			id: "contending-worker",
+			trigger: "update",
+			prepareRestartDrain,
+		}).then(
+			(receipt) => ({ kind: "committed" as const, receipt }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
+		if (contention.kind !== "error") {
+			releasePublication();
+			await launcher.catch(() => undefined);
+			throw new Error("contending worker must observe the launcher's held update lease");
+		}
+		expect(contention.error).toBeInstanceOf(LeaseHeldError);
+		expect((contention.error as LeaseHeldError).name).toBe("update");
+		expect((contention.error as LeaseHeldError).owner?.pid).toBe(process.pid);
+		releasePublication();
+		const queued = await launcher;
+		expect(queued.receipt.state).toBe("queued");
+		queuedWorker = runRestartStack({
+			...host.options,
+			id: queued.receipt.id,
+			trigger: "update",
+			prepareRestartDrain,
+		});
+		const committed = await queuedWorker;
+		expect(committed.state).toBe("indeterminate");
+		expect(committed.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(committed);
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		releasePublication();
+		await launcher.catch(() => undefined);
+		await queuedWorker?.catch(() => undefined);
+		persist.mockRestore();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a launcher delayed before acquisition re-reads a committed broker recovery receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	const receiptPath = restartReceiptPath(home);
+	const leasePath = homeLayout(home).lease("update");
+	const rename = fs.rename;
+	const open = fs.open;
+	let enterWorkerCommit!: () => void;
+	const workerCommitEntered = new Promise<void>((resolve) => {
+		enterWorkerCommit = resolve;
+	});
+	let releaseWorker!: () => void;
+	const workerGate = new Promise<void>((resolve) => {
+		releaseWorker = resolve;
+	});
+	let workerPaused = false;
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		await rename(source, destination);
+		if (workerPaused || destination !== receiptPath) return;
+		const receipt = await readRestartReceipt(home);
+		const broker = receipt?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		if (receipt?.state === "indeterminate" && broker?.brokerRecoveryState === "recovery_required") {
+			workerPaused = true;
+			enterWorkerCommit();
+			await workerGate;
+		}
+	});
+	let restoreOpen: (() => void) | undefined;
+	let launcherGateRelease: (() => void) | undefined;
+	const worker = runRestartStack({
+		...host.options,
+		id: "committed-recovery-worker",
+		trigger: "update",
+		prepareRestartDrain: async () => ({
+			superseded: new AbortController().signal,
+			assertActive: async () => {},
+			cancel: async () => {},
+			close: async () => {},
+		}),
+	});
+	let launcher: ReturnType<typeof launchRestartStack> | undefined;
+	try {
+		await Promise.race([
+			workerCommitEntered,
+			worker.then((receipt) => {
+				throw new Error(`worker returned state=${receipt.state} before committing broker recovery`);
+			}),
+		]);
+		expect(await leaseHeld(home, "update")).toBe(true);
+		let enterLauncherOpen!: () => void;
+		const launcherOpenEntered = new Promise<void>((resolve) => {
+			enterLauncherOpen = resolve;
+		});
+		let releaseLauncherOpen!: () => void;
+		const launcherOpenGate = new Promise<void>((resolve) => {
+			releaseLauncherOpen = resolve;
+		});
+		launcherGateRelease = releaseLauncherOpen;
+		let launcherPaused = false;
+		const openSpy = spyOn(fs, "open").mockImplementation(async (path, flags, mode) => {
+			if (!launcherPaused && String(path) === leasePath) {
+				launcherPaused = true;
+				enterLauncherOpen();
+				await launcherOpenGate;
+			}
+			return open(path as never, flags as never, mode as never);
+		});
+		restoreOpen = () => openSpy.mockRestore();
+		const pendingLauncher = launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] });
+		launcher = pendingLauncher;
+		await Promise.race([
+			launcherOpenEntered,
+			pendingLauncher.then(() => {
+				throw new Error("launcher completed before pausing at lease acquisition");
+			}),
+		]);
+		expect(await leaseHeld(home, "update")).toBe(true);
+		releaseWorker();
+		const committed = await worker;
+		expect(committed.state).toBe("indeterminate");
+		expect(committed.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		expect(await leaseHeld(home, "update")).toBe(false);
+		releaseLauncherOpen();
+		await expect(pendingLauncher).rejects.toThrow("full-stack broker recovery is required before another restart");
+		expect(await readRestartReceipt(home)).toEqual(committed);
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		releaseWorker();
+		launcherGateRelease?.();
+		await worker.catch(() => undefined);
+		await launcher?.catch(() => undefined);
+		restoreOpen?.();
+		persist.mockRestore();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("launchRestartStack releases the update lease before the systemdRun boundary", async () => {
+	const { home, cleanup } = await tempHome();
+	let supervisor: Bun.Subprocess | undefined;
+	let acquiredLease: Lease | undefined;
+	let boundaryAcquisition: Promise<Lease> | undefined;
+	try {
+		const launched = await launchRestartStack({
+			home,
+			platform: "linux",
+			systemdRun: () => {
+				const child = Bun.spawn(
+					[process.execPath, "-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));"],
+					{ stdin: "pipe", stdout: "ignore", stderr: "ignore" },
+				);
+				supervisor = child;
+				const acquisition = acquireLease(home, "update").finally(() => {
+					child.stdin?.end();
+				});
+				void acquisition.catch(() => undefined);
+				boundaryAcquisition = acquisition;
+				return child;
+			},
+		});
+		expect(launched.receipt.state).toBe("queued");
+		if (boundaryAcquisition === undefined) throw new Error("systemdRun did not start the supervisor");
+		const acquired = await boundaryAcquisition;
+		acquiredLease = acquired;
+		expect(acquired.name).toBe("update");
+		expect(await leaseHeld(home, "update")).toBe(true);
+		await acquired.release();
+		acquiredLease = undefined;
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		await acquiredLease?.release();
+		supervisor?.kill();
+		await supervisor?.exited.catch(() => undefined);
+		await cleanup();
+	}
+});
+
+test("launchRestartStack releases the update lease when receipt publication fails", async () => {
+	const { home, cleanup } = await tempHome();
+	const rename = fs.rename;
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		if (destination === restartReceiptPath(home)) throw new Error("simulated receipt persist failure");
+		await rename(source, destination);
+	});
+	try {
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"simulated receipt persist failure",
+		);
+		expect(await leaseHeld(home, "update")).toBe(false);
+		const acquired = await acquireLease(home, "update");
+		await acquired.release();
+	} finally {
+		persist.mockRestore();
 		await cleanup();
 	}
 });
