@@ -179,6 +179,7 @@ import {
 	modelChangeRefusedText,
 	ProviderModelCatalog,
 } from "./model-command";
+import { applyMonitorModelCommand } from "./monitor-model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
@@ -2801,7 +2802,9 @@ async function sendChat(
 			userText === "/reset" ||
 			userText === "/restart" ||
 			userText === "/model" ||
-			userText.startsWith("/model "))
+			userText.startsWith("/model ") ||
+			userText === "/monitor" ||
+			userText.startsWith("/monitor "))
 	)
 		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
@@ -2854,6 +2857,56 @@ async function sendChat(
 			origin,
 			role: "assistant" as const,
 			text: replyText,
+			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: payload.turnId, engaged: true },
+		});
+		if (origin.platform === "loopback")
+			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
+		else {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
+			if (delivery) {
+				runtime.delivery.markInflight(delivery.deliveryId as string);
+				for (const recipient of runtime.connections)
+					if (recipient.negotiated)
+						recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload: delivery });
+			}
+		}
+		return;
+	}
+	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+		// `/monitor model` changes a scheduled monitor's model, the same authority
+		// as `/model`: engagement authorization first, then the owner gate.
+		if (
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false },
+			});
+			return;
+		}
+		const providerModels = await (runtime.providerModels?.list() ?? []);
+		const outcome = await applyMonitorModelCommand(userText, {
+			registry: runtime.registry,
+			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
+			configModel: runtime.config.model,
+			providerModels,
+		});
+		if (outcome.changed) void runtime.monitorRuntime.refresh();
+		const payload = {
+			turnId: crypto.randomUUID(),
+			origin,
+			role: "assistant" as const,
+			text: outcome.text,
 			final: true,
 			...(replyToMessageId ? { replyToMessageId } : {}),
 		};

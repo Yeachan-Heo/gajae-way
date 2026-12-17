@@ -1,0 +1,369 @@
+import { describe, expect, test } from "bun:test";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { preparePromptImages } from "@gajae-gateway/images";
+import type { MonitorRecord } from "@gajae-gateway/protocol";
+import type { GatewayConfig } from "../src/config";
+import { MonitorRegistry } from "../src/monitors/registry";
+import { applyMonitorModelCommand } from "../src/server/monitor-model-command";
+import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { Store } from "../src/store";
+import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
+
+const OWNER_ID = "UOWNER";
+const OWNER_DM = { platform: "slack", kind: "dm", conversationId: "D-owner", peerId: OWNER_ID } as const;
+
+async function withRegistry<T>(
+	records: Array<{ name: string; model?: string | { preset: string } }>,
+	body: (context: { registry: MonitorRegistry; monitors: MonitorRecord[]; agentDir: string }) => Promise<T>,
+): Promise<T> {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-command-unit-"));
+	let database: Store | undefined;
+	try {
+		database = await Store.open(join(home, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const monitors: MonitorRecord[] = [];
+		for (const record of records) {
+			monitors.push(
+				registry.add({
+					name: record.name,
+					trigger: { kind: "cron", schedule: "0 9 * * *" },
+					eventTypes: [`event.${record.name.replace(/[^A-Za-z0-9_.:-]/g, "-")}`],
+					enabled: false,
+					...(record.model ? { model: record.model } : {}),
+				}),
+			);
+		}
+		const agentDir = join(home, "agent");
+		await Bun.write(join(agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n  frontier-heavy: {}\n");
+		return await body({ registry, monitors, agentDir });
+	} finally {
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+}
+
+describe("applyMonitorModelCommand", () => {
+	test("shows the monitor's model (or default model) and the available choices", async () => {
+		await withRegistry([{ name: "hourly-digest", model: "z-ai/glm-5.3" }, { name: "plain" }], async (ctx) => {
+			const overridden = await applyMonitorModelCommand("/monitor model hourly-digest", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+			});
+			expect(overridden.text).toContain("hourly-digest");
+			expect(overridden.text).toContain("z-ai/glm-5.3");
+			expect(overridden.text).toContain("cheap-fast");
+			expect(overridden.text).toContain("frontier-heavy");
+			expect(overridden.text).toContain("base");
+			expect(overridden.changed).toBeUndefined();
+
+			const plain = await applyMonitorModelCommand(`/monitor model ${ctx.monitors[1]?.monitorId}`, {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+			});
+			expect(plain.text).toContain("default model");
+		});
+	});
+
+	test("sets a preset using the registry update path", async () => {
+		await withRegistry([{ name: "hourly-digest" }], async (ctx) => {
+			const monitorId = ctx.monitors[0]?.monitorId;
+			const outcome = await applyMonitorModelCommand("/monitor model hourly-digest cheap-fast", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+			});
+			expect(outcome.text).toContain("hourly-digest");
+			expect(outcome.text).toContain("default model");
+			expect(outcome.text).toContain("preset cheap-fast");
+			expect(outcome.changed?.monitorId).toBe(monitorId);
+			expect(ctx.registry.get(monitorId as string)?.model).toEqual({ preset: "cheap-fast" });
+
+			const toSelector = await applyMonitorModelCommand("/monitor model hourly-digest z-ai/glm-5.3", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(toSelector.text).toContain("preset cheap-fast");
+			expect(toSelector.text).toContain("z-ai/glm-5.3");
+			expect(ctx.registry.get(monitorId as string)?.model).toBe("z-ai/glm-5.3");
+		});
+	});
+
+	test("default clears the model override and returns to the default model", async () => {
+		await withRegistry([{ name: "hourly-digest", model: { preset: "frontier-heavy" } }], async (ctx) => {
+			const outcome = await applyMonitorModelCommand("/monitor model hourly-digest default", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(outcome.text).toContain("preset frontier-heavy");
+			expect(outcome.text).toContain("default model");
+			expect(ctx.registry.get(ctx.monitors[0]?.monitorId as string)?.model).toBeUndefined();
+		});
+	});
+
+	test("an ambiguous name changes nothing and lists candidate ids", async () => {
+		await withRegistry([{ name: "digest" }, { name: "digest" }], async (ctx) => {
+			const before = ctx.registry.list();
+			const show = await applyMonitorModelCommand("/monitor model digest", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(show.changed).toBeUndefined();
+			for (const monitor of ctx.monitors) expect(show.text).toContain(monitor.monitorId);
+			const set = await applyMonitorModelCommand("/monitor model digest cheap-fast", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(set.changed).toBeUndefined();
+			for (const monitor of ctx.monitors) expect(set.text).toContain(monitor.monitorId);
+			expect(ctx.registry.list()).toEqual(before);
+		});
+	});
+
+	test("an unknown monitor name or id is reported without changing anything", async () => {
+		await withRegistry([{ name: "hourly-digest" }], async (ctx) => {
+			const show = await applyMonitorModelCommand("/monitor model missing-monitor", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(show.text).toContain("monitor not found");
+			expect(show.changed).toBeUndefined();
+			const set = await applyMonitorModelCommand("/monitor model missing-monitor cheap-fast", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(set.text).toContain("monitor not found");
+			expect(ctx.registry.get(ctx.monitors[0]?.monitorId as string)?.model).toBeUndefined();
+		});
+	});
+
+	test("an invalid selector is rejected with usage and leaves the model untouched", async () => {
+		await withRegistry([{ name: "hourly-digest", model: "z-ai/glm-5.3" }], async (ctx) => {
+			const outcome = await applyMonitorModelCommand("/monitor model hourly-digest @gajae_way_bot", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(outcome.changed).toBeUndefined();
+			expect(outcome.text).toContain("a mention is not a model selection");
+			expect(outcome.text).toContain("/monitor model");
+			expect(ctx.registry.get(ctx.monitors[0]?.monitorId as string)?.model).toBe("z-ai/glm-5.3");
+		});
+	});
+
+	test("non-model usage returns the command usage", async () => {
+		await withRegistry([{ name: "hourly-digest" }], async (ctx) => {
+			const outcome = await applyMonitorModelCommand("/monitor", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(outcome.text).toContain("usage: `/monitor model");
+			expect(outcome.changed).toBeUndefined();
+		});
+	});
+});
+
+async function connect(
+	socketPath: string,
+): Promise<{ send(value: unknown): void; close(): void; frames: Array<Record<string, unknown>> }> {
+	const frames: Array<Record<string, unknown>> = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: socketPath,
+		socket: {
+			data(_socket, chunk) {
+				buffered += chunk.toString();
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line.trim()) frames.push(JSON.parse(line));
+			},
+		},
+	});
+	return { send: (value) => socket.write(`${JSON.stringify(value)}\n`), close: () => socket.end(), frames };
+}
+
+async function waitFor(predicate: () => boolean, message: string): Promise<void> {
+	for (let attempt = 0; attempt < 400; attempt++) {
+		if (predicate()) return;
+		await Bun.sleep(5);
+	}
+	expect(predicate(), message).toBe(true);
+}
+
+async function withMonitorGateway<T>(
+	body: (context: {
+		client: Awaited<ReturnType<typeof connect>>;
+		database: Store;
+		monitors: MonitorRecord[];
+		request: (id: string, verb: string, params?: unknown) => Promise<Record<string, unknown>>;
+		replyText: (id: string) => Promise<string>;
+	}) => Promise<T>,
+): Promise<T> {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-command-server-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		model: { preset: "base" },
+		ownerTarget: { origin: OWNER_DM },
+		channels: { "slack:C1": { engagement: "mention-open" } },
+	};
+	await Bun.write(join(config.gjc.agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n");
+	const database = await Store.open(config.dbPath);
+	const port = new ScriptedSessionPort();
+	attachTestBrokerOwnership(database, port, config.gjc.agentDir);
+	const registry = new MonitorRegistry(database);
+	const monitors = [
+		registry.add({
+			name: "hourly-digest",
+			trigger: { kind: "cron", schedule: "0 9 * * *" },
+			eventTypes: ["digest.hourly"],
+			enabled: false,
+		}),
+	];
+	monitors.push(
+		registry.add({
+			name: "dup",
+			trigger: { kind: "cron", schedule: "0 10 * * *" },
+			eventTypes: ["dup.one"],
+			enabled: false,
+		}),
+		registry.add({
+			name: "dup",
+			trigger: { kind: "cron", schedule: "0 11 * * *" },
+			eventTypes: ["dup.two"],
+			enabled: false,
+		}),
+	);
+	let server: GatewayServer | undefined;
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: port,
+			onStop: () => database.close(),
+		});
+		client = await connect(config.socketPath);
+		const connected = client;
+		connected.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await Bun.sleep(5);
+		const request = async (id: string, verb: string, params?: unknown) => {
+			connected.send({ v: "0.1", type: "request", id, verb, ...(params === undefined ? {} : { params }) });
+			await waitFor(
+				() => connected.frames.some((frame) => frame.id === id && frame.type !== "event"),
+				`${verb} ${id} did not answer`,
+			);
+			return connected.frames.find((frame) => frame.id === id && frame.type !== "event") as Record<string, unknown>;
+		};
+		let repliesSeen = 0;
+		const replyText = async (id: string) => {
+			await waitFor(
+				() =>
+					connected.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message").length >
+					repliesSeen,
+				`chat.message ${id} did not arrive`,
+			);
+			const frames = connected.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message");
+			repliesSeen = frames.length;
+			const frame = frames.at(-1) as { payload?: { text?: string } } | undefined;
+			return String(frame?.payload?.text ?? "");
+		};
+		return await body({ client: connected, database, monitors, request, replyText });
+	} finally {
+		client?.close();
+		try {
+			await server?.stop();
+		} finally {
+			if (!server) database.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}
+}
+
+const SLACK_ORIGIN = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+const as = (authorId: string) => ({ mentioned: true, group: true, authorId });
+
+test("/monitor model over chat.send shows, updates and clears a monitor's model for the owner", async () => {
+	await withMonitorGateway(async ({ request, replyText, database, monitors }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		expect(
+			await request("show", "chat.send", {
+				origin: SLACK_ORIGIN,
+				text: `/monitor model ${target.name}`,
+				engagement: as(OWNER_ID),
+			}),
+		).toMatchObject({ type: "response", result: { engaged: true } });
+		const shown = await replyText("show");
+		expect(shown).toContain("default model");
+		expect(shown).toContain("cheap-fast");
+		expect(shown).toContain("base");
+
+		expect(
+			await request("set", "chat.send", {
+				origin: SLACK_ORIGIN,
+				text: `/monitor model ${target.name} cheap-fast`,
+				engagement: as(OWNER_ID),
+			}),
+		).toMatchObject({ type: "response", result: { engaged: true } });
+		expect(await replyText("set")).toContain("default model → preset cheap-fast");
+		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+
+		expect(
+			await request("clear", "chat.send", {
+				origin: SLACK_ORIGIN,
+				text: `/monitor model ${target.monitorId} default`,
+				engagement: as(OWNER_ID),
+			}),
+		).toMatchObject({ type: "response", result: { engaged: true } });
+		expect(await replyText("clear")).toContain("preset cheap-fast → default model");
+		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+	});
+});
+
+test("/monitor from an unauthorized user is refused and changes nothing", async () => {
+	await withMonitorGateway(async ({ request, database, monitors }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		for (const [id, text] of [
+			["member-show", `/monitor model ${target.name}`],
+			["member-set", `/monitor model ${target.name} cheap-fast`],
+			["member-default", `/monitor model ${target.name} default`],
+		] as const) {
+			const response = await request(id, "chat.send", {
+				origin: SLACK_ORIGIN,
+				text,
+				engagement: as("U-MEMBER"),
+			});
+			expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: false } });
+		}
+		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+	});
+});
+
+test("prompt images cannot be combined with /monitor", async () => {
+	const validPng = Uint8Array.from(
+		Buffer.from(
+			"iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGP4z8DAAMIM/4EAAB/uBfsL2WiLAAAAAElFTkSuQmCC",
+			"base64",
+		),
+	);
+	const { images } = await preparePromptImages([validPng]);
+	await withMonitorGateway(async ({ request }) => {
+		await expect(
+			request("image", "chat.send", {
+				origin: SLACK_ORIGIN,
+				text: "/monitor model hourly-digest cheap-fast",
+				images,
+				engagement: as(OWNER_ID),
+			}),
+		).resolves.toMatchObject({ type: "error", error: { code: "invalid_params" } });
+	});
+});

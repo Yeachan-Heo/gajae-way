@@ -7,6 +7,7 @@ import { type SlackInboundMessage, startSlackAdapter } from "../../adapter-slack
 import type { WebSocketLike } from "../../adapter-slack/src/socket";
 import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
+import { MonitorRegistry } from "../src/monitors/registry";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -293,6 +294,111 @@ test("real Slack envelopes reset only the addressed gateway session and retain a
 			expect(JSON.parse(row.payloadJson).replyToMessageId).toBeUndefined();
 		}
 		expect(port.sends).toHaveLength(3);
+	} finally {
+		adapter?.socket.stop();
+		adapter?.recovery.stop();
+		adapter?.gateway.stop();
+		await client?.close();
+		await server.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("Slack passes /monitor model through as a text command and honors owner authorization", async () => {
+	const home = await mkdtemp(join(tmpdir(), "slack-monitor-command-gateway-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		ownerTarget: { origin: { platform: "slack", kind: "dm", conversationId: "D1", peerId: "U1" } },
+		channels: { "slack:C1": { engagement: "mention-open" } },
+	};
+	await Bun.write(join(config.gjc.agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n");
+	const database = await Store.open(config.dbPath);
+	const port = new ScriptedSessionPort({ onSend: (input, scripted) => scripted.complete(input.opRef, "answer") });
+	attachTestBrokerOwnership(database, port, config.gjc.agentDir);
+	const monitor = new MonitorRegistry(database).add({
+		name: "hourly-digest",
+		trigger: { kind: "cron", schedule: "0 9 * * *" },
+		eventTypes: ["digest.hourly"],
+		enabled: false,
+	});
+	const server = await startUnixServer({
+		config,
+		database,
+		sessionPort: port,
+		onStop: () => database.close(),
+	});
+	const api = new CommandApi();
+	const socket = new CommandSocket();
+	let adapter: Awaited<ReturnType<typeof startSlackAdapter>> | undefined;
+	let client: GajaewayClient | undefined;
+	try {
+		adapter = await startSlackAdapter(
+			{
+				botToken: "xoxb-test",
+				appToken: "xapp-test",
+				botTokenFile: "bot",
+				appTokenFile: "app",
+				configPath: join(home, "adapter-slack.json"),
+				gatewaySocket: config.socketPath,
+			},
+			{
+				api,
+				connectGateway: async () => {},
+				recoveryCursorPath: join(home, "recovery.json"),
+				socketFactory: () => {
+					queueMicrotask(() => socket.onopen?.({}));
+					return socket;
+				},
+			},
+		);
+		adapter.gateway.onConnected = undefined;
+		client = await GajaewayClient.connectSocket(config.socketPath);
+		adapter.gateway.adoptClient(client);
+		const active = adapter;
+		let sequence = 0;
+		const event = async (message: SlackInboundMessage) => {
+			const id = `event-${++sequence}`;
+			socket.onmessage?.({
+				data: JSON.stringify({ type: "events_api", envelope_id: id, payload: { event_id: id, event: message } }),
+			});
+			await active.ingress.drain();
+			expect(socket.acknowledgements.at(-1)).toBe(JSON.stringify({ envelope_id: id }));
+		};
+		const message = (ts: string, text: string, user = "U1"): SlackInboundMessage => ({
+			type: "app_mention",
+			channel: "C1",
+			user,
+			ts,
+			text,
+		});
+
+		await event(message("1.0", "<@UBOT> /monitor model hourly-digest cheap-fast"));
+		await eventually(() => api.posts.length === 1);
+		expect(api.posts[0]).toEqual({
+			channel: "C1",
+			text: "🦞 monitor *hourly-digest*: default model → preset cheap-fast",
+		});
+		expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+
+		await event(message("2.0", "<@UBOT> /monitor model hourly-digest default", "U2"));
+		await Bun.sleep(20);
+		expect(api.posts).toHaveLength(1);
+		expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+
+		await event(message("3.0", "<@UBOT> /monitor model hourly-digest default"));
+		await eventually(() => api.posts.length === 2);
+		expect(api.posts[1]).toEqual({
+			channel: "C1",
+			text: "🦞 monitor *hourly-digest*: preset cheap-fast → default model",
+		});
+		expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toBeUndefined();
+		expect(port.sends).toHaveLength(0);
 	} finally {
 		adapter?.socket.stop();
 		adapter?.recovery.stop();
