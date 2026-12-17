@@ -434,6 +434,19 @@ export class WorkLaneManager {
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches);
+			if (runtime.mode !== "historical") {
+				// Delivery intent is committed with the attempt record: a crash before the
+				// send must not leave an open attempt with applicable directives but no
+				// provenance, which recovery would otherwise classify as legacy.
+				const delivery: DirectiveDeliveryRecord = {
+					state: "pending",
+					provenance: "initial",
+					clientRef: runtime.opRef,
+				};
+				const value = JSON.stringify(delivery);
+				for (const { id } of this.#activeDirectives(runtime))
+					this.#db.core.metaSet(this.#deliveryKey(runtime.opRef, id), value);
+			}
 			if (runtime.successorOf) {
 				const source = this.#job(runtime.successorOf.name, true)!;
 				this.#putJob(
@@ -1857,19 +1870,24 @@ export class WorkLaneManager {
 					reasonCode: "directive_limit",
 				},
 			);
-		const directive = this.#insertDirective(scope, text.trim());
-		const attempts = new Map<string, string>();
-		for (const runtime of this.#db.work.workAttemptOpen(1000)) {
-			if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
-			if (!directiveApplies(directive, laneDirectiveScope(runtime))) continue;
-			attempts.set(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length), runtime.opRef);
-			if (!this.#readDelivery(runtime.opRef, directive.id))
-				this.#writeDelivery(runtime.opRef, [directive], {
+		// Persist the directive and every matching open attempt's steer intent in one
+		// transaction. A crash cannot leave a persisted directive without delivery
+		// metadata that recovery would conservatively skip forever.
+		const { directive, attempts } = this.#db.transaction(() => {
+			const inserted = this.#insertDirective(scope, text.trim());
+			const targets = new Map<string, string>();
+			for (const runtime of this.#db.work.workAttemptOpen(1000)) {
+				if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
+				if (!directiveApplies(inserted, laneDirectiveScope(runtime))) continue;
+				targets.set(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length), runtime.opRef);
+				this.#writeDelivery(runtime.opRef, [inserted], {
 					state: "pending",
 					provenance: "steer",
-					clientRef: newOpRef("work-steer"),
+					clientRef: stableDirectiveSteerRef(runtime.opRef, inserted.id),
 				});
-		}
+			}
+			return { directive: inserted, attempts: targets };
+		});
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
 		for (const [name, opRef] of attempts) {
 			try {
@@ -1895,7 +1913,9 @@ export class WorkLaneManager {
 	}
 	#insertDirective(scope: string, text: string): WorkDirective {
 		for (let attempt = 0; attempt < 10; attempt++) {
-			const id = `wd-${randomUUID().replaceAll("-", "")}`;
+			// Keep newly persisted IDs within the base binary's 8-hex removal validator
+			// so a rollback can still remove them; collisions retry under metaInsert.
+			const id = `wd-${randomUUID().slice(0, 8)}`;
 			const directive = { id, scope, text, createdAt: this.#at() };
 			if (this.#db.core.metaInsert(`${DIRECTIVE_KEY_PREFIX}${id}`, JSON.stringify(directive))) return directive;
 		}
@@ -1979,7 +1999,21 @@ export class WorkLaneManager {
 			let delivery = this.#readDelivery(opRef, directive.id);
 			if (!delivery) {
 				if (mode === "new") {
-					delivery = { state: "pending", provenance: "steer", clientRef: newOpRef("work-steer") };
+					delivery = {
+						state: "pending",
+						provenance: "steer",
+						clientRef: stableDirectiveSteerRef(opRef, directive.id),
+					};
+					this.#writeDelivery(opRef, [directive], delivery);
+				} else if (legacyDirectiveCouldNotHaveReceived(runtime, directive)) {
+					// Upgrade recovery: base work.run persisted no parent and scoped
+					// directives by parent only, so a scoped directive matching the
+					// persisted conversation authorization provably never reached it.
+					delivery = {
+						state: "pending",
+						provenance: "steer",
+						clientRef: stableDirectiveSteerRef(opRef, directive.id),
+					};
 					this.#writeDelivery(opRef, [directive], delivery);
 				} else {
 					// Legacy attempts predate delivery provenance. Their directives may already
@@ -3896,6 +3930,8 @@ const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
 const DELIVERY_KEY_PREFIX = "work_delivery:";
 const DIRECTIVE_RETRY_MS = 250;
+// New IDs stay 8-hex for rollback compatibility with the base removal validator;
+// 32-hex remains accepted so intermediate persisted IDs can still be removed.
 const DIRECTIVE_ID = /^wd-(?:[0-9a-f]{8}|[0-9a-f]{32})$/;
 const MAX_DIRECTIVE_CHARS = 2_000;
 const MAX_DIRECTIVES_PER_SCOPE = 50;
@@ -3908,6 +3944,23 @@ function laneDirectiveScope(runtime: WorkAttemptRuntime): string {
 
 function directiveApplies(directive: WorkDirective, laneScope: string): boolean {
 	return directive.scope === OWNER_DIRECTIVE_SCOPE || directive.scope === laneScope;
+}
+
+function stableDirectiveSteerRef(opRef: string, directiveId: string): string {
+	const digest = createHash("sha256").update(`${opRef}\0${directiveId}`).digest("hex").slice(0, 32);
+	return `gw-work-steer-${digest}`;
+}
+
+/**
+ * Upgrade proof: the base binary derived directive scope from the persisted
+ * parent only. work.run persisted no parent but kept its conversation owner in
+ * authorizationOwner, so scoped directives that now match the owner could not
+ * have been delivered in its initial prompt or by a base steer.
+ */
+function legacyDirectiveCouldNotHaveReceived(runtime: WorkAttemptRuntime, directive: WorkDirective): boolean {
+	if (runtime.mode !== "run" || runtimeAuthorizationOwner(runtime) === null) return false;
+	const scope = laneDirectiveScope(runtime);
+	return scope !== OWNER_DIRECTIVE_SCOPE && directive.scope === scope;
 }
 
 function directiveText(

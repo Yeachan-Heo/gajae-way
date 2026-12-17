@@ -9520,7 +9520,7 @@ test("#604: an operator directive reaches a running lane before its next step an
 	expect(added.directives).toHaveLength(1);
 	const [directive] = added.directives;
 	expect(directive).toMatchObject({ scope: "owner", text: "Do not render video or run TTS on this host." });
-	expect(directive!.id).toMatch(/^wd-[0-9a-f]{32}$/);
+	expect(directive!.id).toMatch(/^wd-[0-9a-f]{8}$/);
 	expect(f.port.steers).toHaveLength(1);
 	expect(f.port.steers[0]!.text).toContain("New standing directive from your operator");
 	expect(f.port.steers[0]!.text).toContain(`- (${directive!.id}) Do not render video or run TTS on this host.`);
@@ -9698,6 +9698,89 @@ test("#712 review: legacy attempts without delivery provenance never receive a d
 	expect(f.port.sends).toHaveLength(1);
 });
 
+test("#761 review: directive add commits the directive and per-attempt delivery intent atomically", async () => {
+	const f = await fixture();
+	await started(f, "active");
+	const set = f.db.core.metaSet.bind(f.db.core);
+	f.db.core.metaSet = (key, value) => {
+		if (key.startsWith("work_delivery:")) throw new Error("delivery write failed");
+		set(key, value);
+	};
+	try {
+		await expect(f.manager.directive({ action: "add", text: "Atomic directive." })).rejects.toThrow(
+			"delivery write failed",
+		);
+	} finally {
+		f.db.core.metaSet = set;
+	}
+	expect((await f.manager.directive({ action: "list" })).directives).toEqual([]);
+	expect(f.db.core.metaKeysInRange("work_delivery:", "work_delivery:\uffff")).toEqual([]);
+	expect(f.port.steers).toHaveLength(0);
+	await f.restart();
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(1);
+});
+
+test("#761 review: upgrade recovery retries provably undelivered scoped directives on base work.run only", async () => {
+	const f = await fixture();
+	const personaKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bindAtEpoch(tx, personaKey, "persona-session", 0));
+	const run = f.manager.run(
+		{ name: "conversation-work", text: "run task", cwd: f.directory, callerSessionId: "persona-session" },
+		{},
+	);
+	run.catch(() => {});
+	await until(() => f.port.sends.length === 1);
+	const runSend = f.port.sends[0]!;
+	const startedLane = await f.manager.start({
+		name: "started-work",
+		text: "start task",
+		cwd: f.directory,
+		callerSessionId: "persona-session",
+	});
+	if (!startedLane.started) throw new Error("unexpected hold");
+	const scoped = {
+		id: "wd-12345678",
+		scope: personaKey,
+		text: "Scoped legacy directive.",
+		createdAt: new Date().toISOString(),
+	};
+	const owner = { ...scoped, id: "wd-87654321", scope: "owner", text: "Owner legacy directive." };
+	for (const directive of [scoped, owner])
+		f.db.core.metaSet(`work_directive:${directive.id}`, JSON.stringify(directive));
+	const steer = f.port.steer.bind(f.port);
+	const refs: string[] = [];
+	let failing = true;
+	f.port.steer = async (input) => {
+		refs.push(input.clientRef);
+		if (failing) throw new Error("lost steer receipt");
+		await steer(input);
+	};
+	await f.restart();
+	await until(() => refs.length > 0);
+	const runScopedRecord = JSON.parse(f.db.core.metaGet(`work_delivery:${runSend.opRef}:${scoped.id}`) ?? "{}");
+	expect(runScopedRecord).toMatchObject({ state: "uncertain", provenance: "steer", clientRef: refs[0] });
+	expect(refs.every((ref) => ref === refs[0])).toBe(true);
+	const runOwnerRecord = JSON.parse(f.db.core.metaGet(`work_delivery:${runSend.opRef}:${owner.id}`) ?? "{}");
+	expect(runOwnerRecord).toMatchObject({ state: "uncertain", provenance: "legacy", clientRef: "" });
+	const startScopedRecord = JSON.parse(f.db.core.metaGet(`work_delivery:${startedLane.opRef}:${scoped.id}`) ?? "{}");
+	expect(startScopedRecord).toMatchObject({ state: "uncertain", provenance: "legacy", clientRef: "" });
+	failing = false;
+	await until(() => {
+		const raw = f.db.core.metaGet(`work_delivery:${runSend.opRef}:${scoped.id}`);
+		return raw !== undefined && JSON.parse(raw).state === "confirmed";
+	});
+	expect(f.port.steers).toHaveLength(1);
+	expect(f.port.steers[0]).toMatchObject({ sessionId: runSend.sessionId, clientRef: refs[0] });
+	expect(f.port.steers[0]!.text).toContain("Scoped legacy directive.");
+	expect(f.port.steers[0]!.text).not.toContain("Owner legacy directive.");
+	await f.restart();
+	expect(f.port.steers).toHaveLength(1);
+	f.port.complete(runSend.opRef, "run done");
+	f.port.complete(startedLane.opRef, "start done");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+});
+
 test("#712 review: accepted hold-open attempt reconciles directives with unknown liveness and retries when it clears", async () => {
 	const f = await fixture();
 	const result = await started(f, "active");
@@ -9766,12 +9849,12 @@ test("#712 Finding 3: racing insert cannot overwrite a directive", async () => {
 	expect(added.directives.map((d) => d.text).sort()).toEqual(["new", "other writer"]);
 });
 
-test("#712 Finding 3: new directives have unique 32-hex IDs and survive restart", async () => {
+test("#712 Finding 3: new directives have unique rollback-compatible 8-hex IDs and survive restart", async () => {
 	const f = await fixture();
 	for (const text of ["first", "second", "third"]) await f.manager.directive({ action: "add", text });
 	const { directives } = await f.manager.directive({ action: "list" });
 	expect(directives).toHaveLength(3);
-	for (const { id } of directives) expect(id).toMatch(/^wd-[0-9a-f]{32}$/);
+	for (const { id } of directives) expect(id).toMatch(/^wd-[0-9a-f]{8}$/);
 	expect(new Set(directives.map(({ id }) => id)).size).toBe(3);
 	expect(directives.map(({ text }) => text).sort()).toEqual(["first", "second", "third"]);
 	await f.restart();
