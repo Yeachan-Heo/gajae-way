@@ -1903,6 +1903,27 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "gateway.restart.transfer": {
+			const restartId = (request.params as { restartId?: unknown } | undefined)?.restartId;
+			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
+				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+			const owner = runtime.restartDrainOwners.get(restartId);
+			if (owner !== undefined && owner !== connection)
+				throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+			const ownerRestartId = runtime.pendingOwnerRestartId;
+			const transferred =
+				ownerRestartId !== undefined &&
+				ownerRestartId !== restartId &&
+				runtime.personaSessions.transferRestartDrain(restartId, ownerRestartId);
+			if (transferred && owner === connection) runtime.restartDrainOwners.delete(restartId);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { transferred },
+			});
+			return;
+		}
 		case "gateway.reloadConfig": {
 			// Same implementation as SIGHUP; the console gets it without signals.
 			const result = await applyConfigReload(runtime, options, `verb ${request.id}`);

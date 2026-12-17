@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { acquireLease, type Lease } from "@gajae-gateway/home";
 import { preparePromptImages } from "@gajae-gateway/images";
 import {
 	type Frame,
@@ -21,6 +22,8 @@ import {
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
 import { createLaneJobRecord, MAX_STALLED_CONTINUATIONS, parseLaneJobRecord } from "@gajae-gateway/subsession";
+import { readRestartReceipt, runRestartStack } from "../../cli/src/restart-stack";
+import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
 import { SecretGuard } from "../src/guard/secret-guard";
@@ -4026,6 +4029,288 @@ test("owner /restart fails closed when a superseded stack supervisor does not se
 			cancelled: true,
 		});
 	} finally {
+		client.close();
+	}
+});
+
+test("gateway.restart.transfer without a pending owner leaves the drain and its owner fenced", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-transfer-only-failed-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "unused",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const owner = await connect(config.socketPath);
+	const other = await connect(config.socketPath);
+	try {
+		owner.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(owner.frames, 1);
+		other.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(other.frames, 1);
+		owner.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-transfer-owner",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "transfer-without-owner", waitMs: 0 },
+		});
+		await owner.waitForFrame("prepare-transfer-owner");
+		expect(owner.frames.find((frame) => frame.id === "prepare-transfer-owner")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		owner.send({
+			v: "0.1",
+			type: "request",
+			id: "failed-transfer",
+			verb: "gateway.restart.transfer",
+			params: { restartId: "transfer-without-owner" },
+		});
+		await owner.waitForFrame("failed-transfer");
+		expect(owner.frames.find((frame) => frame.id === "failed-transfer")?.result).toEqual({ transferred: false });
+		owner.send({ v: "0.1", type: "request", id: "still-held", verb: "gateway.status" });
+		await owner.waitForFrame("still-held");
+		const held = owner.frames.find((frame) => frame.id === "still-held")?.result.readiness;
+		expect(held.ready).toBe(false);
+		expect(held.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(held.failure.detail).toContain("transfer-without-owner");
+		other.send({
+			v: "0.1",
+			type: "request",
+			id: "other-owner-cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "transfer-without-owner" },
+		});
+		await other.waitForFrame("other-owner-cancel");
+		expect(other.frames.find((frame) => frame.id === "other-owner-cancel")?.error?.code).toBe("verb_failed");
+		owner.send({
+			v: "0.1",
+			type: "request",
+			id: "normal-cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "transfer-without-owner" },
+		});
+		await owner.waitForFrame("normal-cancel");
+		expect(owner.frames.find((frame) => frame.id === "normal-cancel")?.result).toEqual({ cancelled: true });
+		owner.send({ v: "0.1", type: "request", id: "released", verb: "gateway.status" });
+		await owner.waitForFrame("released");
+		expect(owner.frames.find((frame) => frame.id === "released")?.result.readiness.failure?.code).not.toBe(
+			"restart_drain_held",
+		);
+	} finally {
+		owner.close();
+		other.close();
+	}
+});
+
+test("actual gateway handshake transfers a verified broker replacement drain to an owner restart", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-owner-handoff-actual-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	await mkdir(join(directory, "broker", "provision"), { recursive: true });
+	await writeFile(join(directory, "broker", "provision", "manifest.json"), "{}\n", "utf8");
+	await writeFile(join(directory, "adapter-discord.json"), "{}\n", "utf8");
+	let exitCode: number | undefined;
+	let dispatched = 0;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			dispatched++;
+			return "unexpected dispatch during restart handoff";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: (code) => {
+			exitCode = code;
+		},
+		ownerRestartSupervisorWaitMs: 20,
+		ownerRestartSupervisorCancelWaitMs: 2_000,
+		ownerRestartDrainWaitMs: 1_000,
+	});
+	const client = await connect(config.socketPath);
+	const dependentStarted = Promise.withResolvers<void>();
+	const releaseDependent = Promise.withResolvers<void>();
+	const supersededObserved = Promise.withResolvers<void>();
+	let supersededSeen = false;
+	let dependentSettled = false;
+	let brokerLease: Lease | undefined;
+	let brokerPid: number | undefined;
+	const commands: string[] = [];
+	const commandsAfterSupersession: string[] = [];
+	const restartCalls: Array<{
+		readonly verb: string;
+		readonly params: { restartId?: unknown } | undefined;
+		readonly result: unknown;
+		readonly dependentSettled: boolean;
+	}> = [];
+	const originalOn = GajaewayClient.prototype.on;
+	const originalRequest = GajaewayClient.prototype.request;
+	const callRequest = originalRequest as (this: GajaewayClient, verb: string, params?: unknown) => Promise<unknown>;
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		GajaewayClient.prototype.on = function (
+			this: GajaewayClient,
+			event: string,
+			handler: (payload: unknown, frame: Frame) => void,
+		): () => void {
+			if (event !== "gateway.restart.superseded") return originalOn.call(this, event, handler);
+			return originalOn.call(this, event, (payload, frame) => {
+				supersededSeen = true;
+				supersededObserved.resolve();
+				handler(payload, frame);
+			});
+		};
+		GajaewayClient.prototype.request = async function (
+			this: GajaewayClient,
+			verb: string,
+			params?: unknown,
+		): Promise<unknown> {
+			const result = await callRequest.call(this, verb, params);
+			if (verb === "gateway.restart.transfer" || verb === "gateway.restart.cancel") {
+				restartCalls.push({
+					verb,
+					params: params as { restartId?: unknown } | undefined,
+					result,
+					dependentSettled,
+				});
+			}
+			return result;
+		} as typeof GajaewayClient.prototype.request;
+		const stackRun = runRestartStack({
+			home: directory,
+			id: "actual-owner-handoff",
+			gatewaySocketPath: config.socketPath,
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: join(directory, "bin"),
+			env: { ...process.env, HOME: directory },
+			launchAgentsDir: join(directory, "agents"),
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => Date.parse("2020-01-01T00:00:00.000Z"),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
+			probe: async (label) =>
+				label === "dev.gajaeway.broker" && brokerPid !== undefined ? { pid: brokerPid } : undefined,
+			runner: async (command) => {
+				const joined = command.join(" ");
+				commands.push(joined);
+				if (supersededSeen) commandsAfterSupersession.push(joined);
+				if (command[1] === "bootout") {
+					brokerPid = undefined;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(directory, "broker");
+					brokerPid = process.pid;
+					return 0;
+				}
+				if (command.at(-1)?.includes("dev.gajaeway.adapter-discord")) {
+					dependentStarted.resolve();
+					await releaseDependent.promise;
+					dependentSettled = true;
+					return 0;
+				}
+				throw new Error(`unexpected service command during handoff: ${joined}`);
+			},
+		});
+		const beforeDependent = await Promise.race([
+			dependentStarted.promise.then(() => undefined),
+			stackRun.then(() => "restart stack returned before the dependent service command"),
+		]);
+		if (beforeDependent !== undefined) throw new Error(beforeDependent);
+		expect(brokerLease).toBeDefined();
+		expect(commands.some((command) => command.includes("broker-agent provision"))).toBe(true);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		const beforeSuperseded = await Promise.race([
+			supersededObserved.promise.then(() => undefined),
+			stackRun.then(() => "restart stack returned before the gateway superseded event"),
+		]);
+		if (beforeSuperseded !== undefined) throw new Error(beforeSuperseded);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "racing-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "racing", peerId: "p2" },
+				text: "must not be admitted while the drain is handed off",
+				engagement: { mentioned: false, group: false, authorId: "p2" },
+			},
+		});
+		await client.waitForFrame("racing-turn");
+		expect(dispatched).toBe(0);
+		expect(exitCode).toBeUndefined();
+		releaseDependent.resolve();
+		const receipt = await stackRun;
+		for (let attempt = 0; attempt < 500 && exitCode === undefined; attempt++) await Bun.sleep(5);
+		expect(exitCode).toBe(75);
+		expect(dispatched).toBe(0);
+		expect(sessionPort.sends).toHaveLength(0);
+		expect(commandsAfterSupersession).toEqual([]);
+		const handoff = restartCalls.find((call) => call.verb === "gateway.restart.transfer");
+		expect(handoff?.params).toEqual({ restartId: "actual-owner-handoff" });
+		expect(handoff?.result).toEqual({ transferred: true });
+		expect(handoff?.dependentSettled).toBe(true);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.drainPrepared).toBe(true);
+		const persisted = await readRestartReceipt(directory);
+		expect(persisted?.state).toBe("failed");
+		expect(persisted?.detail).toContain("superseded");
+		expect(persisted?.detail).not.toContain("full-stack operator recovery");
+		const brokerStep = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryReason).toBeUndefined();
+		expect(persisted?.steps.some((step) => step.brokerRecoveryState !== undefined)).toBe(false);
+	} finally {
+		releaseDependent.resolve();
+		await brokerLease?.release();
+		GajaewayClient.prototype.on = originalOn;
+		GajaewayClient.prototype.request = originalRequest;
 		client.close();
 	}
 });

@@ -1621,6 +1621,10 @@ export interface VerbCatalogV01 {
 		params: { readonly restartId: string };
 		result: { readonly cancelled: boolean; readonly transferred?: boolean };
 	};
+	"gateway.restart.transfer": {
+		params: { readonly restartId: string };
+		result: { readonly transferred: boolean };
+	};
 	/**
 	 * An authenticated adapter replaces the application-owner set it reported on
 	 * its hello (#862 finding 3). Same authority rules as `hello.adapter`: the
@@ -1724,6 +1728,7 @@ export const VERBS_V01 = [
 	"gateway.shutdown",
 	"gateway.restart.prepare",
 	"gateway.restart.cancel",
+	"gateway.restart.transfer",
 	"gateway.adapterOwners",
 	"chat.send",
 	"chat.edit",

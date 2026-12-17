@@ -49,7 +49,7 @@ export type RestartState = "queued" | "running" | "ok" | "stale" | "failed" | "i
 export interface RestartDrainLease {
 	readonly superseded: AbortSignal;
 	assertActive(): Promise<void>;
-	cancel(): Promise<void>;
+	cancel(options?: { readonly transferOnly?: boolean }): Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -103,7 +103,16 @@ export type CommandRunner = (
 	command: readonly string[],
 	options?: CommandRunnerOptions,
 ) => number | PromiseLike<number>;
-export type ServiceProbe = (label: string) => Promise<ServiceProcess | undefined>;
+export interface ServiceProbeStopped {
+	readonly status: "stopped";
+}
+export interface ServiceProbeUnknown {
+	readonly status: "unknown";
+	readonly reason: string;
+}
+export type ServiceProbeResult = ServiceProcess | ServiceProbeStopped | ServiceProbeUnknown;
+/** Returning `undefined` means probe evidence is unknown, never a confirmed stop. */
+export type ServiceProbe = (label: string) => Promise<ServiceProbeResult | undefined>;
 export type IsServiceInstalled = (label: string) => Promise<boolean>;
 
 interface RestartDrainOptions {
@@ -275,25 +284,44 @@ async function defaultCommandRunner(command: readonly string[], options?: Comman
 	return await waitForChildExit(child, command, options?.signal);
 }
 
-async function capture(
-	command: readonly string[],
-	timeoutMs = SYSTEMD_JOB_PROBE_TIMEOUT_MS,
-): Promise<string | undefined> {
-	const child = Bun.spawn([...command], {
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "ignore",
-		env: { ...process.env, LC_ALL: "C" },
-	});
+type CaptureResult =
+	| { readonly kind: "ok"; readonly stdout: string; readonly stderr: string }
+	| {
+			readonly kind: "exit";
+			readonly exitStatus: number;
+			readonly stdout: string;
+			readonly stderr: string;
+	  }
+	| { readonly kind: "timed_out"; readonly reason: string }
+	| { readonly kind: "failed"; readonly reason: string };
+
+async function capture(command: readonly string[], timeoutMs = SYSTEMD_JOB_PROBE_TIMEOUT_MS): Promise<CaptureResult> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), timeoutMs);
-	const output = new Response(child.stdout).text().catch(() => undefined);
 	try {
-		const status = await waitForChildExit(child, command, controller.signal);
-		const text = await output;
-		return status === 0 ? text : undefined;
-	} catch {
-		return undefined;
+		const child = Bun.spawn([...command], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).catch(
+			() => undefined,
+		);
+		try {
+			const status = await waitForChildExit(child, command, controller.signal);
+			const captured = await output;
+			if (captured === undefined) return { kind: "failed", reason: "could not read service manager output" };
+			const [out, err] = captured;
+			return status === 0
+				? { kind: "ok", stdout: out, stderr: err }
+				: { kind: "exit", exitStatus: status, stdout: out, stderr: err };
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			return error instanceof CommandTimedOutError ? { kind: "timed_out", reason } : { kind: "failed", reason };
+		}
+	} catch (error) {
+		return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -336,7 +364,7 @@ async function timedSystemdCommand(command: readonly string[], timeoutMs: number
 
 async function systemdJobs(): Promise<SystemdJob[] | undefined> {
 	const output = await capture(["systemctl", "--user", "list-jobs", "--no-legend", "--no-pager"]);
-	return output === undefined ? undefined : parseSystemdJobs(output);
+	return output.kind === "ok" ? parseSystemdJobs(output.stdout) : undefined;
 }
 
 async function waitForSystemdServiceJobs(command: readonly string[]): Promise<boolean> {
@@ -361,19 +389,83 @@ async function waitForSystemdServiceJobs(command: readonly string[]): Promise<bo
 	}
 }
 
-/** Reads the current main PID directly from launchd or systemd. */
+function unknownProbe(reason: string): ServiceProbeUnknown {
+	return { status: "unknown", reason };
+}
+
+function classifyDarwinProbe(captured: CaptureResult): ServiceProbeResult {
+	if (captured.kind === "timed_out") return unknownProbe(`launchctl probe timed out: ${captured.reason}`);
+	if (captured.kind === "failed") return unknownProbe(`launchctl probe failed: ${captured.reason}`);
+	const output = `${captured.stdout}\n${captured.stderr}`;
+	if (captured.kind === "exit") {
+		if (/could not find service|service not found|no such process/i.test(output)) return { status: "stopped" };
+		return unknownProbe(`launchctl probe exited with status ${captured.exitStatus}: ${output.trim() || "no output"}`);
+	}
+	const pidLines = captured.stdout.split(/\r?\n/).filter((line) => /^\s*pid\s*=/.test(line));
+	if (pidLines.length > 0) {
+		if (pidLines.length !== 1) return unknownProbe("launchctl probe returned multiple pid entries");
+		const match = pidLines[0]?.match(/^\s*pid\s*=\s*(\d+);?\s*$/);
+		if (match === null || match === undefined) return unknownProbe("launchctl probe returned a malformed pid entry");
+		const pid = Number(match[1]);
+		if (!Number.isSafeInteger(pid) || pid < 0) return unknownProbe("launchctl probe returned an invalid pid");
+		return pid === 0 ? { status: "stopped" } : { pid };
+	}
+	if (/^\s*state\s*=\s*(?:not running|waiting|stopped)\s*$/m.test(captured.stdout)) return { status: "stopped" };
+	return unknownProbe(
+		`launchctl probe returned no running pid or explicit stopped state: ${captured.stdout.trim() || "empty output"}`,
+	);
+}
+
+function classifyLinuxProbe(captured: CaptureResult): ServiceProbeResult {
+	if (captured.kind === "timed_out") return unknownProbe(`systemctl probe timed out: ${captured.reason}`);
+	if (captured.kind === "failed") return unknownProbe(`systemctl probe failed: ${captured.reason}`);
+	if (captured.kind === "exit")
+		return unknownProbe(
+			`systemctl probe exited with status ${captured.exitStatus}: ${(captured.stderr || captured.stdout).trim() || "no output"}`,
+		);
+	const raw = captured.stdout.trim();
+	if (!/^\d+$/.test(raw)) return unknownProbe(`systemctl probe returned invalid MainPID: ${raw || "empty output"}`);
+	const pid = Number(raw);
+	if (!Number.isSafeInteger(pid)) return unknownProbe(`systemctl probe returned invalid MainPID: ${raw}`);
+	return pid === 0 ? { status: "stopped" } : { pid };
+}
+
+type NormalizedServiceProbe =
+	| { readonly kind: "running"; readonly pid: number }
+	| { readonly kind: "stopped" }
+	| { readonly kind: "unknown"; readonly reason: string };
+
+function serviceProbePid(result: ServiceProbeResult | undefined): number | undefined {
+	if (result === undefined || !("pid" in result)) return undefined;
+	return Number.isSafeInteger(result.pid) && result.pid > 0 ? result.pid : undefined;
+}
+
+function isServicePositivelyStopped(result: ServiceProbeResult | undefined): boolean {
+	return result !== undefined && "status" in result && result.status === "stopped";
+}
+
+function normalizeServiceProbe(result: ServiceProbeResult | undefined): NormalizedServiceProbe {
+	if (result === undefined) return { kind: "unknown", reason: "service manager probe returned no result" };
+	if ("pid" in result) {
+		const pid = serviceProbePid(result);
+		return pid === undefined
+			? { kind: "unknown", reason: `service manager returned invalid pid: ${String(result.pid)}` }
+			: { kind: "running", pid };
+	}
+	if (result.status === "stopped") return { kind: "stopped" };
+	return { kind: "unknown", reason: result.reason || "service manager probe was unavailable" };
+}
+
+/** Reads the current main PID directly from launchd or systemd, distinguishing a confirmed stop from unavailable evidence. */
 export function defaultServiceProbe(platform: ServicePlatform, uid = process.getuid?.() ?? 0): ServiceProbe {
 	return async (label) => {
 		const spec = serviceSpecs().find((candidate) => candidate.label === label);
 		if (spec === undefined) throw new Error(`unknown service label: ${label}`);
-		const shown =
+		const captured =
 			platform === "darwin"
 				? await capture(["launchctl", "print", `gui/${uid}/${label}`])
 				: await capture(["systemctl", "--user", "show", "-p", "MainPID", "--value", systemdUnitName(spec)]);
-		const rawPid = platform === "darwin" ? shown?.match(/^\s*pid = (\d+);?\s*$/m)?.[1] : shown?.trim();
-		const pid = rawPid === undefined ? undefined : Number(rawPid);
-		if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
-		return { pid };
+		return platform === "darwin" ? classifyDarwinProbe(captured) : classifyLinuxProbe(captured);
 	};
 }
 
@@ -453,10 +545,15 @@ async function prepareGatewayRestartDrain(
 					: new Error("gateway restart drain was superseded");
 			if (result.ready !== true || result.drained !== true) throw new Error("gateway restart drain ownership was lost");
 		},
-		cancel: async () => {
-			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>("gateway.restart.cancel", {
-				restartId,
-			});
+		cancel: async (cancelOptions) => {
+			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>(
+				cancelOptions?.transferOnly ? "gateway.restart.transfer" : "gateway.restart.cancel",
+				{ restartId },
+			);
+			if (cancelOptions?.transferOnly) {
+				if (result.transferred !== true) throw new Error("gateway did not confirm restart-drain ownership transfer");
+				return;
+			}
 			if (result.cancelled !== true)
 				throw new Error(
 					result.transferred === true
@@ -558,7 +655,7 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	}
 	let preparedDrain: { readonly lease: RestartDrainLease; readonly receipt: RestartReceipt } | undefined;
 	let receipt: RestartReceipt | undefined;
-	const mutation = { brokerMutated: false, gatewayVerified: false };
+	const mutation = { brokerMutated: false, gatewayVerified: false, managerUnsettled: false };
 	try {
 		receipt = await runRestartStackWithLease(
 			options,
@@ -589,7 +686,13 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 		try {
 			const completedReceipt = receipt ?? preparedDrain?.receipt;
 			if (completedReceipt !== undefined) {
-				await releaseRestartDrain(preparedDrain?.lease, completedReceipt, options.id, options);
+				await releaseRestartDrain(
+					preparedDrain?.lease,
+					completedReceipt,
+					options.id,
+					options,
+					mutation.managerUnsettled,
+				);
 				if (receipt !== undefined && completedReceipt.state === "running") {
 					completedReceipt.state = "ok";
 					completedReceipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
@@ -694,7 +797,7 @@ function markBrokerRecoveryRequired(receipt: RestartReceipt, reason: string, now
 async function runRestartStackWithLease(
 	options: RunRestartOptions,
 	onDrainPrepared: (drain: RestartDrainLease, receipt: RestartReceipt) => void,
-	mutation: { brokerMutated: boolean; gatewayVerified: boolean },
+	mutation: { brokerMutated: boolean; gatewayVerified: boolean; managerUnsettled: boolean },
 ): Promise<RestartReceipt> {
 	const platform = options.platform ?? currentPlatform();
 	const runner = options.runner ?? defaultCommandRunner;
@@ -726,7 +829,7 @@ async function runRestartStackWithLease(
 	const originalPids = new Map<string, number | undefined>();
 	for (const spec of restartOrder(platform)) {
 		if (SERVICE_LEASES[spec.id] === undefined && (await isInstalled(spec.label)))
-			originalPids.set(spec.label, (await probe(spec.label))?.pid);
+			originalPids.set(spec.label, serviceProbePid(await probe(spec.label)));
 	}
 
 	const existing = await readRestartReceipt(options.home);
@@ -822,7 +925,13 @@ async function runRestartStackWithLease(
 		},
 	): Promise<number> => {
 		await assertRestartDrain();
-		const status = await runSettledCommand(command);
+		let status: number;
+		try {
+			status = await runSettledCommand(command);
+		} catch (error) {
+			if (error instanceof RestartOperationIndeterminateError) mutation.managerUnsettled = true;
+			throw error;
+		}
 		runOptions?.afterSettled?.(status);
 		// Keep the lease until the manager command settles; a pending owner restart
 		// can then take over without racing the operation already in flight.
@@ -974,7 +1083,7 @@ async function runRestartStackWithLease(
 							if (status === 0) mutation.brokerMutated = true;
 						},
 					});
-					if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
+					if (stopStatus !== 0 && !(platform === "darwin" && isServicePositivelyStopped(await probe(step.label))))
 						throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
 					// An absent launchd job permits normal provisioning, but a failed
 					// bootout is not evidence that this update stopped the broker.
@@ -1045,7 +1154,7 @@ async function runRestartStackWithLease(
 						issuedAt = now();
 						let command = step.command;
 						let status = await runServiceCommand(command, { afterSettled: markBrokerStart });
-						if (status !== 0 && platform === "darwin" && (await probe(step.label)) === undefined) {
+						if (status !== 0 && platform === "darwin" && isServicePositivelyStopped(await probe(step.label))) {
 							command = serviceBootstrapCommand(options, platform, step.label);
 							step.command = command;
 							issuedAt = now();
@@ -1154,16 +1263,16 @@ async function runRestartStackWithLease(
 			// Recovery markers alone do not make an old gateway safe to serve.
 			markBrokerRecoveryRequired(receipt, receipt.detail ?? "replacement gateway did not verify", now);
 			try {
-				await stopAndVerify("dev.gajaeway.gateway");
-				receipt.detail = `${receipt.detail}; unverified gateway stopped`;
+				const stopEvidence = await stopAndVerify("dev.gajaeway.gateway");
+				receipt.detail = `${receipt.detail}; unverified gateway stopped${stopEvidence === undefined ? "" : ` (${stopEvidence})`}`;
 			} catch (error) {
 				receipt.detail = `${receipt.detail}; fail-closed gateway stop did not verify: ${error instanceof Error ? error.message : String(error)}`;
 				if (!restartDrain?.superseded.aborted) {
 					// If the manager cannot stop the old gateway, remove the other
 					// half of the unsafe pair rather than leave the new broker serving it.
 					try {
-						await stopAndVerify("dev.gajaeway.broker");
-						receipt.detail = `${receipt.detail}; replacement broker stopped`;
+						const stopEvidence = await stopAndVerify("dev.gajaeway.broker");
+						receipt.detail = `${receipt.detail}; replacement broker stopped${stopEvidence === undefined ? "" : ` (${stopEvidence})`}`;
 					} catch (stopError) {
 						receipt.detail = `${receipt.detail}; fail-closed broker stop did not verify: ${stopError instanceof Error ? stopError.message : String(stopError)}`;
 					}
@@ -1177,14 +1286,48 @@ async function runRestartStackWithLease(
 		}
 	}
 
-	async function stopAndVerify(label: string): Promise<void> {
+	async function stopAndVerify(label: string): Promise<string | undefined> {
 		const command = serviceStopCommand(platform, options.uid, label);
 		const status = await runServiceCommand(command);
+		const spec = serviceSpecs().find((candidate) => candidate.label === label);
+		const leaseName = spec === undefined ? undefined : SERVICE_LEASES[spec.id];
 		const deadline = now() + timeoutMs;
+		let reason = "shutdown was not confirmed";
 		for (;;) {
 			assertNotSuperseded();
-			if ((await probe(label)) === undefined) return;
-			if (now() >= deadline) throw new Error(`${label} still active after ${command.join(" ")} (status ${status})`);
+			let evidence: NormalizedServiceProbe;
+			try {
+				evidence = normalizeServiceProbe(await probe(label));
+			} catch (error) {
+				evidence = {
+					kind: "unknown",
+					reason: `service manager probe failed: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+			let leaseLive = false;
+			let leaseFailure: string | undefined;
+			try {
+				leaseLive = leaseName !== undefined && (await leaseHeld(options.home, leaseName));
+			} catch (error) {
+				leaseFailure = error instanceof Error ? error.message : String(error);
+			}
+			if (leaseFailure !== undefined) {
+				reason = `service lease evidence unavailable: ${leaseFailure}`;
+			} else if (leaseLive) {
+				reason = `${label} lease is still held`;
+				if (evidence.kind === "running") reason += `; service manager still reports pid ${evidence.pid}`;
+				else if (evidence.kind === "unknown") reason += `; no positive shutdown evidence: ${evidence.reason}`;
+			} else if (evidence.kind === "stopped") {
+				return status === 0 ? undefined : `stop command exited with status ${status}`;
+			} else if (evidence.kind === "running") {
+				reason = `${label} still active (pid ${evidence.pid})`;
+			} else {
+				reason = `no positive shutdown evidence: ${evidence.reason}`;
+			}
+			if (now() >= deadline)
+				throw new Error(
+					`${label} shutdown not confirmed after ${command.join(" ")} (stop command exited with status ${status}): ${reason}`,
+				);
 			await sleep(pollMs);
 		}
 	}
@@ -1198,10 +1341,10 @@ async function runRestartStackWithLease(
 		const deadline = now() + timeoutMs;
 		for (;;) {
 			assertNotSuperseded();
-			const running = await probe(step.label);
+			const running = normalizeServiceProbe(await probe(step.label));
 			const owner = leaseName === undefined ? undefined : await readLeaseOwner(options.home, leaseName);
 			assertNotSuperseded();
-			if (running !== undefined) step.pid = running.pid;
+			if (running.kind === "running") step.pid = running.pid;
 
 			if (leaseName !== undefined) {
 				step.binary = binary;
@@ -1209,7 +1352,7 @@ async function runRestartStackWithLease(
 				if (owner !== undefined) step.processStartedAt = owner.startedAt;
 				const startedAt = owner === undefined ? Number.NaN : Date.parse(owner.startedAt);
 				if (
-					running !== undefined &&
+					running.kind === "running" &&
 					owner !== undefined &&
 					running.pid === owner.pid &&
 					Number.isFinite(startedAt) &&
@@ -1219,14 +1362,14 @@ async function runRestartStackWithLease(
 					delete step.detail;
 					return;
 				}
-			} else if (running !== undefined && running.pid !== originalPids.get(step.label)) {
+			} else if (running.kind === "running" && running.pid !== originalPids.get(step.label)) {
 				step.result = "ok";
 				delete step.detail;
 				return;
 			}
 
 			if (now() >= deadline) {
-				if (running === undefined) {
+				if (running.kind !== "running") {
 					step.result = "failed";
 					step.detail = "no running process after restart";
 				} else if (leaseName === undefined) {
@@ -1257,7 +1400,32 @@ async function releaseRestartDrain(
 	receipt: RestartReceipt,
 	restartId: string,
 	options: RunRestartOptions,
+	managerUnsettled: boolean,
 ): Promise<void> {
+	if (restartDrain?.superseded.aborted && !managerUnsettled) {
+		try {
+			// Do not cancel admission if the owner already abandoned its takeover.
+			// The gateway atomically transfers the existing fence or leaves it held.
+			await restartDrain.cancel({ transferOnly: true });
+			receipt.state = "failed";
+			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+			receipt.detail =
+				"gateway restart drain was superseded; settled service operations handed off to an owner restart";
+			for (const step of receipt.steps) {
+				delete step.brokerRecoveryState;
+				delete step.brokerRecoveryReason;
+			}
+			await writeReceipt(options.home, receipt);
+		} catch (error) {
+			receipt.state = "indeterminate";
+			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+			receipt.detail = `restart drain ownership transfer failed: ${error instanceof Error ? error.message : String(error)}`;
+			await writeReceipt(options.home, receipt);
+		} finally {
+			await closeRestartDrain(restartDrain, restartId);
+		}
+		return;
+	}
 	if (receipt.state === "indeterminate") {
 		await closeRestartDrain(restartDrain, restartId);
 		return;
