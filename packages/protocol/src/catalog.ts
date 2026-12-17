@@ -1617,6 +1617,10 @@ export interface VerbCatalogV01 {
 		params: { readonly restartId: string; readonly waitMs?: number };
 		result: { readonly ready: true; readonly drained: boolean };
 	};
+	"gateway.restart.terminalDeliveries": {
+		params: { readonly restartId?: string; readonly waitMs?: number };
+		result: { readonly ready: true };
+	};
 	"gateway.restart.cancel": {
 		params: { readonly restartId: string };
 		result: { readonly cancelled: boolean; readonly transferred?: boolean };
@@ -1723,6 +1727,7 @@ export const VERBS_V01 = [
 	"gateway.status",
 	"gateway.shutdown",
 	"gateway.restart.prepare",
+	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
 	"chat.send",

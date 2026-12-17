@@ -2158,6 +2158,7 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 						postStopAsserts++;
 						throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
 					},
+					assertTerminalDeliveries: async () => {},
 					cancel: async () => {},
 					close: async () => {},
 				};
@@ -2184,7 +2185,9 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 	}
 });
 
-async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolean } = {}) {
+async function runLinuxPostStopProvisionTimeout(
+	options: { gatewayFails?: boolean; terminalDeliveriesUnsettled?: boolean } = {},
+) {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
 	await mkdir(binDir);
@@ -2212,6 +2215,8 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 	let brokerStopped = false;
 	let brokerRunning = true;
 	let postStopAsserts = 0;
+	let terminalDeliveryChecks = 0;
+	let gatewayCommandStarted = false;
 	let clock = Date.now() - 60_000;
 	let gatewayReceiptAtRestart: Awaited<ReturnType<typeof readRestartReceipt>>;
 	let reattachReceiptAtRelease: Awaited<ReturnType<typeof readRestartReceipt>>;
@@ -2245,6 +2250,7 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 					return 0;
 				}
 				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-gateway.service")) {
+					gatewayCommandStarted = true;
 					gatewayReceiptAtRestart = await readRestartReceipt(home);
 					gatewayLease = await acquireLease(home, "gateway");
 					adapterLease = await acquireLease(home, "adapter-discord");
@@ -2291,6 +2297,12 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 						postStopAsserts++;
 						throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
 					},
+					assertTerminalDeliveries: async () => {
+						if (gatewayCommandStarted) throw new Error("terminal delivery barrier ran after gateway restart");
+						terminalDeliveryChecks++;
+						if (options.terminalDeliveriesUnsettled)
+							throw new Error("terminal delivery acknowledgement was not confirmed before restart");
+					},
 					cancel: async () => {},
 					close: async () => {},
 				};
@@ -2305,6 +2317,7 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 			reattachReceiptAtRelease,
 			reattachCancels,
 			postStopAsserts,
+			terminalDeliveryChecks,
 			currentLink,
 			newVersion,
 			releaseLeases: async () => {
@@ -2351,6 +2364,7 @@ test("post-stop provision assertion timeout on Linux systemd recovers the broker
 		expect(gatewayStep?.result).toBe("ok");
 		expect(adapterStep?.result).toBe("ok");
 		expect(fixture.postStopAsserts).toBe(1);
+		expect(fixture.terminalDeliveryChecks).toBe(1);
 		expect(await readlink(fixture.currentLink)).toBe(fixture.newVersion);
 	} finally {
 		await fixture.releaseLeases();
@@ -2371,6 +2385,29 @@ test("gateway restart failure during recovered-broker continuation becomes indet
 		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("gateway restart did not verify");
 		expect(fixture.postStopAsserts).toBe(1);
+	} finally {
+		await fixture.releaseLeases();
+		await fixture.cleanup();
+	}
+});
+
+test("recovered-broker continuation preserves the terminal-delivery ACK barrier before gateway restart", async () => {
+	const fixture = await runLinuxPostStopProvisionTimeout({ terminalDeliveriesUnsettled: true });
+	try {
+		const { receipt, commands } = fixture;
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
+		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		expect(fixture.postStopAsserts).toBe(1);
+		expect(fixture.terminalDeliveryChecks).toBe(1);
+		expect(fixture.gatewayReceiptAtRestart).toBeUndefined();
+		expect(commands).not.toContainEqual(["systemctl", "--user", "restart", "gajaeway-gateway.service"]);
+		expect(gatewayStep?.result).toBe("failed");
+		expect(gatewayStep?.detail).toContain("terminal delivery acknowledgement was not confirmed");
+		expect(adapterStep?.result).toBe("skipped");
+		expect(receipt.state).toBe("failed");
+		expect(receipt.drainReleasePending).toBeUndefined();
 	} finally {
 		await fixture.releaseLeases();
 		await fixture.cleanup();

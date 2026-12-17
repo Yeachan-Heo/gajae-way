@@ -49,6 +49,8 @@ export type RestartState = "queued" | "running" | "ok" | "stale" | "failed" | "i
 export interface RestartDrainLease {
 	readonly superseded: AbortSignal;
 	assertActive(): Promise<void>;
+	/** Re-check terminal delivery acknowledgements without broker-dependent actor drain. */
+	assertTerminalDeliveries?(): Promise<void>;
 	cancel(): Promise<void>;
 	close(): Promise<void>;
 }
@@ -467,6 +469,21 @@ async function prepareGatewayRestartDrain(
 					: new Error("gateway restart drain was superseded");
 			if (result.ready !== true || result.drained !== true) throw new Error("gateway restart drain ownership was lost");
 		},
+		assertTerminalDeliveries: async () => {
+			if (superseded.signal.aborted)
+				throw superseded.signal.reason instanceof Error
+					? superseded.signal.reason
+					: new Error("gateway restart drain was superseded");
+			const result = await client.request<{ ready?: unknown }>("gateway.restart.terminalDeliveries", {
+				restartId,
+				waitMs: RESTART_DRAIN_WAIT_MS,
+			});
+			if (superseded.signal.aborted)
+				throw superseded.signal.reason instanceof Error
+					? superseded.signal.reason
+					: new Error("gateway restart drain was superseded");
+			if (result.ready !== true) throw new Error("gateway did not confirm terminal delivery acknowledgements");
+		},
 		cancel: async () => {
 			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>("gateway.restart.cancel", {
 				restartId,
@@ -753,6 +770,32 @@ async function runRestartStackWithLease(
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
 	};
+	const assertRestartTerminalDeliveries = async (): Promise<void> => {
+		if (restartDrain?.superseded.aborted)
+			throw restartDrain.superseded.reason instanceof Error
+				? restartDrain.superseded.reason
+				: new Error("gateway restart drain was superseded");
+		try {
+			if (restartDrain !== undefined) {
+				const check = restartDrain.assertTerminalDeliveries;
+				if (check === undefined)
+					throw new Error("gateway restart drain does not support terminal delivery acknowledgement checks");
+				await check.call(restartDrain);
+			}
+		} catch (error) {
+			if (
+				error instanceof ProtocolError &&
+				error.code === "verb_failed" &&
+				error.message === "restart drain is being superseded by an owner restart"
+			)
+				throw error;
+			throw new RestartDrainRejectedError(error instanceof Error ? error.message : String(error));
+		}
+		if (restartDrain?.superseded.aborted)
+			throw restartDrain.superseded.reason instanceof Error
+				? restartDrain.superseded.reason
+				: new Error("gateway restart drain was superseded");
+	};
 	const runSettledCommand = async (command: readonly string[]): Promise<number> => {
 		const controller = new AbortController();
 		let timedOut = false;
@@ -985,6 +1028,8 @@ async function runRestartStackWithLease(
 				}
 			} else {
 				if (step.command !== undefined) {
+					if (skipDrainRpcAssert && step.label === "dev.gajaeway.gateway" && !gatewayRestarted)
+						await assertRestartTerminalDeliveries();
 					if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
 					issuedAt = now();
 					let command = step.command;
