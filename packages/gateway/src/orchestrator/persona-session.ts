@@ -4913,6 +4913,7 @@ class OriginActor {
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
+			if (live.live === false || live.disowned) this.#dropOwedReport(binding.sessionId, binding.epoch);
 			if (live.live !== true || live.disowned) return;
 			let jobs = false;
 			try {
@@ -5014,6 +5015,18 @@ class OriginActor {
 				),
 			);
 		}, AGENT_RUN_NOTICE_DELAY_MS);
+	}
+
+	/**
+	 * The host is gone, and the yield's background work and continuation with it:
+	 * nothing is left to report, and the debt must not pin a dead host (#993).
+	 */
+	#dropOwedReport(sessionId: string, epoch: number): void {
+		const owedKey = agentRunOwedKey(this.originKey);
+		const opRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), sessionId, epoch);
+		if (opRef === undefined || this.#owedTurnUnsettled(opRef)) return;
+		this.#manager.database.core.metaDelete(owedKey);
+		this.#manager.log(`agent_run_owed_dropped origin=${this.originKey} session=${sessionId} reason=host_gone`, "warn");
 	}
 
 	/** A settled yield of this observer's session still owes its continuation report (#993). */
@@ -5157,6 +5170,7 @@ class OriginActor {
 		try {
 			const live = await this.#manager.port.liveness?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
 			if (live?.live === false || live?.disowned) {
+				this.#dropOwedReport(observer.sessionId, observer.epoch);
 				await this.#closeObserver("host_terminated");
 				return;
 			}
