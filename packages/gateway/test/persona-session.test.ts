@@ -1725,18 +1725,512 @@ test("#424: a prompt that failed in its submission phase is re-sent once and ans
 	expect(logs.filter((line) => line.startsWith("submission_retry "))).toHaveLength(1);
 });
 
-test("#424: a prompt that fails its submission phase twice gets exactly one failure notice", async () => {
+test("#968: submission-phase failures retry with bounded backoff before one failure notice", async () => {
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
 	});
 	const failures: string[] = [];
-	await harness(port, { failure: (message) => failures.push(message) });
+	const logs: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line));
 	const last = await settleFailedInbound(port, "busy-twice");
 
-	expect(port.sends.map((send) => send.text)).toEqual(["busy-twice", "busy-twice"]);
+	expect(port.sends.map((send) => send.text)).toEqual(Array(5).fill("busy-twice"));
 	expect(failures).toHaveLength(1);
+	expect(logs.filter((line) => line.startsWith("submission_retry "))).toHaveLength(4);
 	expect(database!.inbox.turnRow(last.opRef)).toMatchObject({ state: "done", turn_state: "done" });
 });
+
+function manualRetryTiming(clock: { now: number }) {
+	const timers = new Map<object, { work: () => void; delay: number }>();
+	return {
+		timers,
+		timing: {
+			now: () => clock.now,
+			setTimeout: (work: () => void, delay: number) => {
+				const id = {};
+				timers.set(id, { work, delay });
+				return id;
+			},
+			clearTimeout: (id: unknown) => {
+				timers.delete(id as object);
+			},
+		},
+	};
+}
+
+async function fireNextManualTimer(
+	timers: Map<object, { work: () => void; delay: number }>,
+	clock: { now: number },
+	port: ScriptedSessionPort,
+	failures: string[],
+) {
+	await eventually(() => timers.size > 0 || failures.length > 0, "manual retry timer was not scheduled");
+	if (failures.length > 0) return;
+	const entry = [...timers.entries()].sort((a, b) => a[1].delay - b[1].delay)[0]!;
+	timers.delete(entry[0]);
+	const beforeSends = port.sends.length;
+	clock.now += entry[1].delay;
+	entry[1].work();
+	await eventually(() => port.sends.length > beforeSends || failures.length > 0, "manual retry timer did not progress");
+}
+
+test("#968: submission retries stop at the deadline and report one failure notice", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => {
+			clock.now += 31_000;
+			scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY);
+		},
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, { ...timing, now: () => clock.now });
+	enqueue("busy-deadline", "busy-deadline");
+	await manager!.notifyInbound(KEY);
+	for (let step = 0; step < 5 && failures.length === 0; step++)
+		await fireNextManualTimer(timers, clock, port, failures);
+	await eventually(() => manager!.state(KEY) === "idle" && failures.length === 1, "deadline failure did not settle");
+
+	expect(port.sends).toHaveLength(3);
+	expect(failures).toHaveLength(1);
+});
+
+test("#968: restart preserves pending submission retry backoff before dispatch", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	let sends = 0;
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => {
+			sends++;
+			if (sends === 1) scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY);
+			else scripted.complete(input.opRef, "answer after restart");
+		},
+	});
+	const failures: string[] = [];
+	const terminal: string[] = [];
+	await harness(
+		port,
+		{ failure: (message) => failures.push(message), terminal: (text) => terminal.push(text) },
+		undefined,
+		{ ...timing, submissionRetryDelayMs: 5_000 },
+	);
+	enqueue("restart-backoff", "restart-backoff");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "retry timer was not scheduled");
+	expect(port.sends).toHaveLength(1);
+	expect(timers.size).toBe(1);
+
+	await manager!.stop();
+	timers.clear();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 5_000,
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onTerminal: ({ text }) => {
+				terminal.push(text);
+			},
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	await eventually(() => timers.size > 0, "recovery did not arm the persisted retry delay");
+	expect(port.sends).toHaveLength(1);
+	expect([...timers.values()].map((timer) => timer.delay)).toEqual([5_000]);
+	await fireNextManualTimer(timers, clock, port, failures);
+	await eventually(() => terminal.length === 1 && manager!.state(KEY) === "idle", "restarted retry did not complete");
+
+	expect(port.sends).toHaveLength(2);
+	expect(port.sends[1]!.sendDeadlineAtMs).toBe(61_000);
+	expect(terminal).toEqual(["answer after restart"]);
+	expect(failures).toEqual([]);
+});
+
+test("#968: restart after the submission retry deadline reports one failure without sending", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, {
+		...timing,
+		submissionRetryDelayMs: 5_000,
+	});
+	enqueue("restart-expired", "restart-expired");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "expired retry timer was not scheduled");
+	expect(port.sends).toHaveLength(1);
+	await manager!.stop();
+	timers.clear();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 5_000,
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	clock.now += 70_000;
+	await manager.recover();
+	await eventually(() => manager!.state(KEY) === "idle" && failures.length === 1, "expired retry did not report");
+
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toEqual([
+		"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+	]);
+});
+
+test("#968: expiry failure notice retries after callback rejection without host status", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, {
+		...timing,
+		submissionRetryDelayMs: 5_000,
+	});
+	enqueue("expiry-notice-retry", "expiry-notice-retry");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "expired retry timer was not scheduled");
+	await manager!.stop();
+	timers.clear();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	let noticeAttempts = 0;
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 5_000,
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				noticeAttempts++;
+				if (noticeAttempts === 1) throw new Error("notice delivery failed");
+				failures.push(error.message);
+			},
+		}),
+	});
+	clock.now += 70_000;
+	await manager.recover();
+	await eventually(
+		() => manager!.state(KEY) === "idle" && failures.length === 1,
+		"expiry notice did not retry after rejection",
+	);
+
+	expect(noticeAttempts).toBe(2);
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toEqual([
+		"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+	]);
+});
+
+test("#968: automatic epoch rotation preserves the submission retry deadline and budget and clears metadata after settlement", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-e${input.epoch}`,
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, {
+		...timing,
+		submissionRetryDelayMs: 5_000,
+	});
+	enqueue("rotation-retry", "rotation-retry");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "retry timer was not scheduled");
+	expect(port.sends).toHaveLength(1);
+	database!.transaction((tx) => database!.bindings.rotateEpoch(tx, KEY));
+	for (let step = 0; step < 10 && failures.length === 0; step++)
+		await fireNextManualTimer(timers, clock, port, failures);
+	await eventually(
+		() => manager!.state(KEY) === "idle" && failures.length === 1,
+		"rotated submission retry did not settle",
+	);
+
+	// Three retries were written before the preserved 60s deadline expired at 61s.
+	expect(port.sends).toHaveLength(4);
+	expect(failures).toHaveLength(1);
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:rotation-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:rotation-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:rotation-retry`)).toBeUndefined();
+});
+
+test("#968: reset discard clears pending submission retry metadata", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	await harness(port, { failure: () => {} }, undefined, { ...timing, submissionRetryDelayMs: 5_000 });
+	enqueue("discard-retry", "discard-retry");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "retry timer was not scheduled");
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:discard-retry`)).toBe("1");
+	await manager!.reset(KEY, JSON.stringify(ORIGIN), new Date(Date.now() + 60_000).toISOString());
+
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:discard-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:discard-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:discard-retry`)).toBeUndefined();
+});
+
+for (const rotated of [false, true] as const)
+	test(`#989: upgrade recovers durable epoch-scoped submission retry metadata (${rotated ? "epoch-rotated" : "same-epoch"})`, async () => {
+		const port = new ScriptedSessionPort({
+			onBind: (input) => `session-e${input.epoch}`,
+			onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+		});
+		const failures: string[] = [];
+		const logs: string[] = [];
+		await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line), {
+			submissionRetryDelayMs: 1,
+		});
+		enqueue("legacy-pending-retry", "legacy-pending-retry");
+		// Durable evidence of a prior submission retry from the epoch-scoped
+		// metadata format. The shared fresh counter alone is not evidence.
+		const startedAt = Date.now();
+		database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:legacy-pending-retry`, "1");
+		database!.core.metaSet(`submission_retry_attempt:${KEY}:0:legacy-pending-retry`, "1");
+		database!.core.metaSet(`submission_retry_started_at:${KEY}:0:legacy-pending-retry`, String(startedAt));
+		database!.core.metaSet(`submission_retry_next_at:${KEY}:0:legacy-pending-retry`, String(startedAt));
+		if (rotated) database!.transaction((tx) => database!.bindings.rotateEpoch(tx, KEY));
+		await manager!.stop();
+		database!.close();
+		database = await Store.open(join(home, "gateway.db"));
+		registerFixtureBindings(port);
+		manager = new PersonaSessionManager({
+			database,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			submissionRetryDelayMs: 1,
+			log: (line) => logs.push(line),
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onFailure: ({ error }) => {
+					failures.push(error.message);
+				},
+			}),
+		});
+		await manager.recover();
+		await eventually(
+			() => manager!.state(KEY) === "idle" && failures.length === 1,
+			"recovered legacy submission retry did not settle",
+		);
+
+		// The prior retry consumed one of the four attempts: three more retries plus
+		// the pending attempt itself are sent before the single failure notice.
+		expect(port.sends).toHaveLength(4);
+		expect(port.sends[0]!.sendDeadlineAtMs).toBe(startedAt + 60_000);
+		expect(failures).toHaveLength(1);
+		expect(logs.some((line) => line.startsWith(`submission_retry_recovered origin=${KEY}`))).toBe(true);
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:0:legacy-pending-retry`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:0:legacy-pending-retry`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:0:legacy-pending-retry`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:legacy-pending-retry`)).toBeUndefined();
+	});
+
+for (const mode of ["restart", "head-recovery"] as const)
+	test(`#989: base-version pre-send retry preserves shared budget without a deadline (${mode})`, async () => {
+		const port = new ScriptedSessionPort({
+			onBind: (input) => `session-e${input.epoch}`,
+			onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+		});
+		const failures: string[] = [];
+		const logs: string[] = [];
+		await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line), {
+			submissionRetryDelayMs: 1,
+		});
+		enqueue("legacy-pre-send", "legacy-pre-send");
+		// Base-version pre-send retries incremented the same unmarked shared counter.
+		database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:legacy-pre-send`, "1");
+		if (mode === "restart") {
+			await manager!.stop();
+			database!.close();
+			database = await Store.open(join(home, "gateway.db"));
+			registerFixtureBindings(port);
+			manager = new PersonaSessionManager({
+				database,
+				port,
+				instanceId: "instance-test",
+				repo: join(home, "workspace"),
+				submissionRetryDelayMs: 1,
+				log: (line) => logs.push(line),
+				onTurnStart: ({ trigger }) => ({
+					text: trigger.body,
+					onFailure: ({ error }) => {
+						failures.push(error.message);
+					},
+				}),
+			});
+		}
+		await manager!.recover();
+		await eventually(
+			() => manager!.state(KEY) === "idle" && failures.length === 1,
+			"pre-send retry recovery did not settle",
+		);
+
+		// The shared retry budget was already consumed, so the submission failure
+		// is reported without assigning a submission retry or a 60s deadline.
+		expect(port.sends).toHaveLength(1);
+		expect(port.sends[0]!.sendDeadlineAtMs).toBeUndefined();
+		expect(failures).toHaveLength(1);
+		expect(logs.some((line) => line.startsWith("submission_retry_recovered"))).toBe(false);
+		expect(logs.some((line) => line.startsWith("submission_retry "))).toBe(false);
+		expect(database!.core.metaGet(`fresh_turn_attempt:${KEY}:0:legacy-pre-send`)).toBe("1");
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:legacy-pre-send`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:legacy-pre-send`)).toBeUndefined();
+	});
+
+test("#989: head pre-send retry provenance is not migrated as submission provenance", async () => {
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-e${input.epoch}`,
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, { submissionRetryDelayMs: 1 });
+	enqueue("head-pre-send", "head-pre-send");
+	database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:head-pre-send`, "1");
+	database!.core.metaSet(`fresh_turn_attempt_provenance:${KEY}:0:head-pre-send`, "other");
+	await manager!.stop();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 1,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	await eventually(
+		() => manager!.state(KEY) === "idle" && failures.length === 1,
+		"head pre-send retry recovery did not settle",
+	);
+
+	expect(port.sends).toHaveLength(1);
+	expect(port.sends[0]!.sendDeadlineAtMs).toBeUndefined();
+	expect(failures).toHaveLength(1);
+	expect(database!.core.metaGet(`fresh_turn_attempt_provenance:${KEY}:0:head-pre-send`)).toBe("other");
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:head-pre-send`)).toBeUndefined();
+});
+
+for (const restart of [false, true] as const)
+	test(`#989: non-submission retry preserves shared budget across epoch rotation before submission failure (restart=${restart})`, async () => {
+		const clock = { now: 1_000 };
+		const { timers, timing } = manualRetryTiming(clock);
+		class RotatingModelFailurePort extends ScriptedSessionPort {
+			modelAttempts = 0;
+
+			constructor() {
+				super({
+					onBind: (input) => `session-e${input.epoch}`,
+					onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+				});
+			}
+
+			override async setModel(input: Parameters<ScriptedSessionPort["setModel"]>[0]) {
+				this.modelAttempts++;
+				if (this.modelAttempts === 1)
+					throw new GjcCliError("gjc sdk model.set reported failure: session_unavailable", 0, "", {
+						code: "session_unavailable",
+						message: `SDK session ${input.sessionId} is unavailable through the session Router.`,
+					});
+				return await super.setModel(input);
+			}
+		}
+		const port = new RotatingModelFailurePort();
+		const failures: string[] = [];
+		const logs: string[] = [];
+		await harness(
+			port,
+			{ failure: (message) => failures.push(message), effectiveModel: "openai/gpt-5.6-sol" },
+			(line) => logs.push(line),
+			{ ...timing, submissionRetryDelayMs: 5_000 },
+		);
+		enqueue("rotation-budget", "rotation-budget");
+		await manager!.notifyInbound(KEY);
+		await eventually(() => timers.size === 1, "epoch-rotating retry timer was not scheduled");
+		expect(port.sends).toHaveLength(0);
+		expect(port.modelAttempts).toBe(1);
+		expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
+		expect(database!.core.metaGet(`fresh_turn_attempt_total:${KEY}:rotation-budget`)).toBe("1");
+		expect(database!.core.metaGet(`fresh_turn_attempt_provenance:${KEY}:0:rotation-budget`)).toBe("other");
+
+		if (restart) {
+			await manager!.stop();
+			timers.clear();
+			database!.close();
+			database = await Store.open(join(home, "gateway.db"));
+			registerFixtureBindings(port);
+			manager = new PersonaSessionManager({
+				database,
+				port,
+				instanceId: "instance-test",
+				repo: join(home, "workspace"),
+				submissionRetryDelayMs: 5_000,
+				...timing,
+				log: (line) => logs.push(line),
+				onTurnStart: ({ trigger }) => ({
+					text: trigger.body,
+					effectiveModel: "openai/gpt-5.6-sol",
+					onFailure: ({ error }) => {
+						failures.push(error.message);
+					},
+				}),
+			});
+			await manager.recover();
+		} else {
+			await fireNextManualTimer(timers, clock, port, failures);
+		}
+		await eventually(
+			() => manager!.state(KEY) === "idle" && failures.length === 1,
+			"submission failure after epoch rotation did not settle",
+		);
+
+		// The non-submission retry consumed shared budget, so the submission failure
+		// is reported without assigning a submission retry or a 60s deadline.
+		expect(port.sends).toHaveLength(1);
+		expect(port.modelAttempts).toBe(2);
+		expect(port.sends[0]!.sendDeadlineAtMs).toBeUndefined();
+		expect(failures).toHaveLength(1);
+		expect(logs.some((line) => line.startsWith("submission_retry "))).toBe(false);
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:rotation-budget`)).toBeUndefined();
+		expect(database!.core.metaGet(`fresh_turn_attempt_total:${KEY}:rotation-budget`)).toBeUndefined();
+		expect(database!.core.metaGet(`fresh_turn_attempt:${KEY}:0:rotation-budget`)).toBe("1");
+	});
 
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {
 	const port = new ScriptedSessionPort({
@@ -1863,15 +2357,18 @@ test("a wedged submission resets the next binding once without transcript eviden
 	await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line));
 	enqueue("wedged", "first");
 	await manager!.notifyInbound(KEY);
-	const first = port.sends[0]!;
-	port.fail(first.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
-	// #424 re-sends a never-started prompt once on the same session; only a wedge that survives it resets.
-	await eventually(() => port.sends.length === 2, "wedged submission was not re-sent");
-	const retry = port.sends[1]!;
-	expect(retry).toMatchObject({ text: "first", sessionId: "session-e0" });
-	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
-	expect(failures).toEqual([]);
-	port.fail(retry.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	port.fail(port.sends[0]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	// Bounded retries re-send on the same session until exhausted; only then may a wedge reset.
+	for (let attempt = 1; attempt < 5; attempt++) {
+		await eventually(() => port.sends.length === attempt + 1, "wedged submission was not re-sent");
+		expect(port.sends[attempt]).toMatchObject({ text: "first", sessionId: "session-e0" });
+		expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);
+		expect(failures).toEqual([]);
+		port.fail(port.sends[attempt]!.opRef, "Prompt submission failed.", {
+			code: "internal",
+			outcome: WEDGED_SUBMISSION,
+		});
+	}
 	await eventually(() => manager!.state(KEY) === "idle", "wedged submission did not settle");
 	expect(port.failureEvidenceProbes).toEqual([]);
 	expect(failures).toEqual(["internal: Prompt submission failed."]);
@@ -1879,12 +2376,18 @@ test("a wedged submission resets the next binding once without transcript eviden
 	expect(logs.some((line) => line.includes("reason=submission_wedged"))).toBe(true);
 	enqueue("next", "second");
 	await manager!.notifyInbound(KEY);
-	expect(port.sends.map((send) => send.text)).toEqual(["first", "first", "second"]);
-	expect(port.sends[2]!.sessionId).toBe("session-e1");
+	expect(port.sends).toHaveLength(6);
+	expect(port.sends.slice(0, 5).map((send) => send.text)).toEqual(Array(5).fill("first"));
+	expect(port.sends[5]).toMatchObject({ text: "second", sessionId: "session-e1" });
 	// The cap holds until a healthy turn: a second wedge on the fresh session stays put.
-	port.fail(port.sends[2]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
-	await eventually(() => port.sends.length === 4, "capped wedge was not re-sent");
-	port.fail(port.sends[3]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	port.fail(port.sends[5]!.opRef, "Prompt submission failed.", { code: "internal", outcome: WEDGED_SUBMISSION });
+	for (let attempt = 6; attempt < 10; attempt++) {
+		await eventually(() => port.sends.length === attempt + 1, "capped wedge was not re-sent");
+		port.fail(port.sends[attempt]!.opRef, "Prompt submission failed.", {
+			code: "internal",
+			outcome: WEDGED_SUBMISSION,
+		});
+	}
 	await eventually(() => manager!.state(KEY) === "idle", "capped wedge did not settle");
 	expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
 });
@@ -1903,10 +2406,12 @@ for (const [label, detail] of [
 		enqueue("kept", "original");
 		await manager!.notifyInbound(KEY);
 		port.fail(port.sends[0]!.opRef, "failed", detail);
-		// A submission-phase failure is re-sent once (#424); fail the re-send the same way.
+		// A submission-phase failure is re-sent with bounded retries (#424/#968).
 		if (detail.outcome.phase === "submission") {
-			await eventually(() => port.sends.length === 2, "submission failure was not re-sent");
-			port.fail(port.sends[1]!.opRef, "failed", detail);
+			for (let attempt = 1; attempt < 5; attempt++) {
+				await eventually(() => port.sends.length === attempt + 1, "submission failure was not re-sent");
+				port.fail(port.sends[attempt]!.opRef, "failed", detail);
+			}
 		}
 		await eventually(() => manager!.state(KEY) === "idle", "failure did not settle");
 		expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(0);

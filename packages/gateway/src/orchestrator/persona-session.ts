@@ -137,10 +137,13 @@ const TURN_FLOOR_SKEW_MS = 2_000;
 const DISPATCH_FAILURE_RETRY_MS = 2_000;
 /**
  * A prompt the host rejected in its submission phase never ran (gjc's
- * AgentBusy wait expired, #424). It is re-sent once after this pause, which
- * gives the still-finishing prior run time to go idle.
+ * AgentBusy wait expired, #424). Re-send with bounded exponential backoff while
+ * the deadline holds, giving a still-finishing prior run time to go idle (#968).
  */
 const SUBMISSION_RETRY_DELAY_MS = 3_000;
+const SUBMISSION_RETRY_DEADLINE_MS = 60_000;
+const SUBMISSION_RETRY_MAX_DELAY_MS = 30_000;
+const MAX_SUBMISSION_RETRY_ATTEMPTS = 4;
 /** Torn steer transports are replayed on the same clientRef this many times before the row is held. */
 const STEER_REPLAY_ATTEMPTS = 2;
 /** Bind failures back off exponentially from DISPATCH_FAILURE_RETRY_MS up to this ceiling. */
@@ -219,8 +222,40 @@ function freshTurnMetaKey(originKey: string, epoch: number, triggerMessageId: st
 	return `fresh_turn_attempt:${originKey}:${epoch}:${triggerMessageId}`;
 }
 
+/**
+ * Marks a fresh-turn counter written by this version. Base versions incremented
+ * only the shared epoch-scoped counter, so an unmarked counter cannot prove a
+ * submission retry and must not be migrated into submission-retry provenance.
+ */
+function freshTurnProvenanceKey(originKey: string, epoch: number, triggerMessageId: string): string {
+	return `fresh_turn_attempt_provenance:${originKey}:${epoch}:${triggerMessageId}`;
+}
+
 function providerTransportRetryMetaKey(originKey: string, epoch: number, triggerMessageId: string): string {
 	return `provider_transport_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+}
+
+function freshTurnAttemptTotalKey(originKey: string, triggerMessageId: string): string {
+	return `fresh_turn_attempt_total:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryAttemptKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_attempt:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryStartedKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_started_at:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryNextKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_next_at:${originKey}:${triggerMessageId}`;
+}
+
+function clearSubmissionRetryMeta(store: Store, originKey: string, triggerMessageId: string): void {
+	store.core.metaDelete(submissionRetryAttemptKey(originKey, triggerMessageId));
+	store.core.metaDelete(submissionRetryStartedKey(originKey, triggerMessageId));
+	store.core.metaDelete(submissionRetryNextKey(originKey, triggerMessageId));
+	store.core.metaDelete(freshTurnAttemptTotalKey(originKey, triggerMessageId));
 }
 
 function failedTurnKeyPrefix(originKey: string): string {
@@ -236,6 +271,188 @@ function failedTurnResetCapKey(originKey: string): string {
 export function freshTurnAttempt(store: Store, originKey: string, epoch: number, triggerMessageId: string): number {
 	const value = Number.parseInt(store.core.metaGet(freshTurnMetaKey(originKey, epoch, triggerMessageId)) ?? "0", 10);
 	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+interface LegacySubmissionRetryEvidence {
+	readonly attempts: number;
+	readonly startedAt?: number;
+	readonly nextEligibleAt?: number;
+	readonly migratedKeys: readonly string[];
+}
+
+function parseEpochScopedTriggerKey(key: string, prefix: string, triggerMessageId: string): number | undefined {
+	const rest = key.slice(prefix.length);
+	const separator = rest.indexOf(":");
+	if (separator <= 0 || rest.slice(separator + 1) !== triggerMessageId) return undefined;
+	const epochPart = rest.slice(0, separator);
+	if (!/^(0|[1-9]\d*)$/.test(epochPart)) return undefined;
+	const epoch = Number(epochPart);
+	return Number.isSafeInteger(epoch) ? epoch : undefined;
+}
+
+/**
+ * Sums the pre-trigger-scoped shared retry counters across epochs. Older
+ * versions wrote only these epoch-scoped keys, so recovery must account for
+ * them until a trigger-scoped total is durably written.
+ */
+function legacyEpochScopedFreshTurnAttempts(store: Store, originKey: string, triggerMessageId: string): number {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts;
+}
+
+function freshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): number {
+	const raw = store.core.metaGet(freshTurnAttemptTotalKey(originKey, triggerMessageId));
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return value;
+	}
+	return legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+}
+
+function recoverLegacyFreshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): void {
+	const key = freshTurnAttemptTotalKey(originKey, triggerMessageId);
+	const raw = store.core.metaGet(key);
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return;
+	}
+	const legacy = legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+	if (legacy === 0) return;
+	store.transaction((tx) => {
+		store.core.assertActive(tx);
+		const current = store.core.metaGet(key);
+		if (current !== undefined) {
+			const value = Number.parseInt(current, 10);
+			if (Number.isSafeInteger(value) && value >= 0) return;
+		}
+		store.core.metaSet(key, String(legacy));
+	});
+}
+
+/**
+ * Submission retries written before the trigger-scoped metadata key format are
+ * durable proof of a prior submission attempt. Migrate them without guessing
+ * from the shared fresh-turn counter, which also counts pre-send and other
+ * retries.
+ */
+function epochScopedSubmissionRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const attemptPrefix = `submission_retry_attempt:${originKey}:`;
+	let attempts = 0;
+	const epochs: number[] = [];
+	for (const key of store.core.metaKeysInRange(attemptPrefix, `${attemptPrefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, attemptPrefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (!Number.isSafeInteger(value) || value <= 0) continue;
+		attempts += value;
+		epochs.push(epoch);
+	}
+	if (attempts === 0) return undefined;
+	const migratedKeys: string[] = [];
+	let startedAt: number | undefined;
+	let nextEligibleAt: number | undefined;
+	for (const epoch of epochs) {
+		const attemptKey = `submission_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+		const startedKey = `submission_retry_started_at:${originKey}:${epoch}:${triggerMessageId}`;
+		const nextKey = `submission_retry_next_at:${originKey}:${epoch}:${triggerMessageId}`;
+		migratedKeys.push(attemptKey, startedKey, nextKey);
+		const started = Number.parseInt(store.core.metaGet(startedKey) ?? "", 10);
+		if (Number.isSafeInteger(started) && started >= 0)
+			startedAt = startedAt === undefined ? started : Math.min(startedAt, started);
+		const next = Number.parseInt(store.core.metaGet(nextKey) ?? "", 10);
+		if (Number.isSafeInteger(next) && next >= 0)
+			nextEligibleAt = nextEligibleAt === undefined ? next : Math.max(nextEligibleAt, next);
+	}
+	return {
+		attempts,
+		...(startedAt === undefined ? {} : { startedAt }),
+		...(nextEligibleAt === undefined ? {} : { nextEligibleAt }),
+		migratedKeys,
+	};
+}
+
+/** Only an explicit head-created submission marker is durable provenance; unmarked counters are ambiguous. */
+function markedSubmissionFreshRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		if (store.core.metaGet(freshTurnProvenanceKey(originKey, epoch, triggerMessageId)) !== "submission") continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts === 0 ? undefined : { attempts, migratedKeys: [] };
+}
+
+function recoverLegacySubmissionRetry(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+	now: number,
+): number | undefined {
+	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+	const evidence =
+		epochScopedSubmissionRetryEvidence(store, originKey, triggerMessageId) ??
+		markedSubmissionFreshRetryEvidence(store, originKey, triggerMessageId);
+	if (evidence === undefined) return undefined;
+	return store.transaction(() => {
+		if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+		store.core.metaSet(submissionRetryAttemptKey(originKey, triggerMessageId), String(evidence.attempts));
+		if (submissionRetryStartedAt(store, originKey, triggerMessageId) === undefined)
+			store.core.metaSet(submissionRetryStartedKey(originKey, triggerMessageId), String(evidence.startedAt ?? now));
+		if (
+			evidence.nextEligibleAt !== undefined &&
+			submissionRetryNextEligibleAt(store, originKey, triggerMessageId) === undefined
+		)
+			store.core.metaSet(submissionRetryNextKey(originKey, triggerMessageId), String(evidence.nextEligibleAt));
+		for (const key of evidence.migratedKeys) store.core.metaDelete(key);
+		return evidence.attempts;
+	});
+}
+
+function submissionRetryAttemptCount(store: Store, originKey: string, triggerMessageId: string): number {
+	const value = Number.parseInt(store.core.metaGet(submissionRetryAttemptKey(originKey, triggerMessageId)) ?? "0", 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function submissionRetryStartedAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	const raw = store.core.metaGet(submissionRetryStartedKey(originKey, triggerMessageId));
+	if (raw === undefined) return undefined;
+	const value = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function submissionRetryNextEligibleAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	const raw = store.core.metaGet(submissionRetryNextKey(originKey, triggerMessageId));
+	if (raw === undefined) return undefined;
+	const value = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function submissionRetryDeadlineAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) === 0) return undefined;
+	const startedAt = submissionRetryStartedAt(store, originKey, triggerMessageId);
+	return startedAt === undefined ? undefined : startedAt + SUBMISSION_RETRY_DEADLINE_MS;
+}
+
+function submissionRetryDelayMs(baseDelayMs: number, attempt: number): number {
+	return Math.min(SUBMISSION_RETRY_MAX_DELAY_MS, baseDelayMs * 2 ** Math.max(0, attempt - 1));
 }
 
 function providerTransportRetryAttempt(
@@ -788,12 +1005,19 @@ export function completeInboundTurn(
 		const intentKey = escalationNoticeKey(trigger.origin_key, opRef);
 		if (store.core.metaGet(intentKey) === ESCALATION_NOTICE_REISSUE) store.core.metaDelete(intentKey);
 	}
+	if (trigger && (changed === 1 || store.inbox.turnRow(opRef)?.state === "done"))
+		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
 	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
 	return changed;
 }
 
-export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): number {
+export function retryInboundTurn(
+	store: Store,
+	tx: WriteTx,
+	opRef: string,
+	options: { readonly provenance?: "submission" | "other" } = {},
+): number {
 	store.core.assertActive(tx);
 	const trigger = store.inbox.turnRow(opRef);
 	if (!trigger || trigger.turn_epoch === null) throw new Error(`turn ${opRef} has no retryable trigger`);
@@ -805,7 +1029,17 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const attempt = Number.isSafeInteger(prior) && prior >= 0 ? prior + 1 : 1;
 	const prompt = ownedTurnPrompt(store, opRef);
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
+	// Every requeue consumes the trigger's shared retry budget, across epoch
+	// rotations and regardless of provenance. Read before writing this epoch's
+	// counter so a legacy epoch-scoped total is not counted twice.
+	const sharedAttempt = freshTurnAttemptTotal(store, trigger.origin_key, trigger.message_id) + 1;
 	store.core.metaSet(key, String(attempt));
+	store.core.metaSet(freshTurnAttemptTotalKey(trigger.origin_key, trigger.message_id), String(sharedAttempt));
+	if (options.provenance !== undefined)
+		store.core.metaSet(
+			freshTurnProvenanceKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id),
+			options.provenance,
+		);
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
@@ -820,7 +1054,7 @@ function retryProviderTransportTurn(store: Store, tx: WriteTx, opRef: string): n
 	if (!trigger || trigger.turn_epoch === null) throw new Error(`turn ${opRef} has no retryable trigger`);
 	const retryKey = providerTransportRetryMetaKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id);
 	const previous = providerTransportRetryAttempt(store, trigger.origin_key, trigger.turn_epoch, trigger.message_id);
-	retryInboundTurn(store, tx, opRef);
+	retryInboundTurn(store, tx, opRef, { provenance: "other" });
 	const attempt = previous + 1;
 	store.core.metaSet(retryKey, String(attempt));
 	return attempt;
@@ -2704,6 +2938,7 @@ class OriginActor {
 			nextEpoch = this.#manager.database.bindings.rotateEpoch(tx, this.originKey, originRefJson);
 			setContextFloor(this.#manager.database, tx, this.originKey, floorAt);
 			discarded = this.#manager.database.inbox.discardBefore(tx, this.originKey, floorAt);
+			for (const messageId of discarded) clearSubmissionRetryMeta(this.#manager.database, this.originKey, messageId);
 			clearFailedTurnResetCap(this.#manager.database, tx, this.originKey);
 		});
 		this.#modelRefusalPaused = false;
@@ -3007,7 +3242,7 @@ class OriginActor {
 		const reason = this.#unadmittedReason(turn.opRef, turn.sessionId);
 		if (!reason) return false;
 		const attempt = this.#manager.database.transaction((tx) => {
-			if (!retired) return retryInboundTurn(this.#manager.database, tx, turn.opRef);
+			if (!retired) return retryInboundTurn(this.#manager.database, tx, turn.opRef, { provenance: "other" });
 			completeInboundTurn(this.#manager.database, tx, turn.opRef, "retired");
 			return undefined;
 		});
@@ -3746,7 +3981,7 @@ class OriginActor {
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
 			return {
-				attempt: retryInboundTurn(this.#manager.database, tx, opRef),
+				attempt: retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
 				nextEpoch: sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined,
 			};
 		});
@@ -3800,7 +4035,9 @@ class OriginActor {
 	 */
 	async #releaseUnadmittedSend(current: BoundTurn, error: unknown, reason: string): Promise<void> {
 		const { opRef } = current.turn;
-		const attempt = this.#manager.database.transaction((tx) => retryInboundTurn(this.#manager.database, tx, opRef));
+		const attempt = this.#manager.database.transaction((tx) =>
+			retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
+		);
 		this.#current = undefined;
 		this.#state = "idle";
 		try {
@@ -3923,6 +4160,30 @@ class OriginActor {
 		await this.#resolveStaleHolds();
 		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
+			this.#manager.database,
+			this.originKey,
+			trigger.message_id,
+			this.#manager.now(),
+		);
+		if (recoveredLegacyAttempts !== undefined)
+			this.#manager.log(
+				`submission_retry_recovered origin=${this.originKey} epoch=${epoch} message=${trigger.message_id} attempts=${recoveredLegacyAttempts}`,
+				"warn",
+			);
+		recoverLegacyFreshTurnAttemptTotal(this.#manager.database, this.originKey, trigger.message_id);
+		const pendingSubmissionRetry = this.#pendingSubmissionRetryTiming(trigger.message_id);
+		if (pendingSubmissionRetry !== undefined) {
+			const now = this.#manager.now();
+			if (pendingSubmissionRetry.deadlineAtMs !== undefined && now < pendingSubmissionRetry.deadlineAtMs) {
+				const nextAt = pendingSubmissionRetry.nextEligibleAtMs ?? now;
+				const delayMs = Math.max(0, Math.min(nextAt - now, pendingSubmissionRetry.deadlineAtMs - now));
+				if (delayMs > 0) {
+					this.#scheduleDispatchRetry(delayMs);
+					return;
+				}
+			}
+		}
 		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
 		const providerRetryAttempt = providerTransportRetryAttempt(
 			this.#manager.database,
@@ -4095,6 +4356,10 @@ class OriginActor {
 		this.#state = "turn-running";
 		this.#manager.releaseHostAdmission(this);
 		tail.setTurnRunning(true);
+		if (this.#submissionRetryExpired(trigger.message_id)) {
+			await this.#settleExpiredSubmissionRetry(current);
+			return;
+		}
 		// Session state, rather than a per-send selector, is authoritative for
 		// persona turns. Model selection happens BEFORE send; if it fails, no
 		// prompt can have landed, so holding the BOUND row as an ambiguous send
@@ -4203,7 +4468,7 @@ class OriginActor {
 			await tail.close();
 			const sessionGone = sdkStatusErrorCode(error) === "session_unavailable";
 			const { attempt, nextEpoch } = this.#manager.database.transaction((tx) => {
-				const attempt = retryInboundTurn(this.#manager.database, tx, opRef);
+				const attempt = retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" });
 				const nextEpoch = sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined;
 				return { attempt, nextEpoch };
 			});
@@ -4232,6 +4497,11 @@ class OriginActor {
 		const expectedRebuild =
 			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
+			const submissionDeadlineAtMs = submissionRetryDeadlineAt(
+				this.#manager.database,
+				this.originKey,
+				trigger.message_id,
+			);
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
 				repo: this.#manager.repo,
@@ -4240,6 +4510,7 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
+				...(submissionDeadlineAtMs === undefined ? {} : { sendDeadlineAtMs: submissionDeadlineAtMs }),
 				...(systemPreamble ? { systemPreamble } : {}),
 				...(base.text !== preamble.text
 					? {
@@ -4311,7 +4582,9 @@ class OriginActor {
 						message: "request was not admitted because no model is selected",
 					},
 				);
-				const attempt = this.#manager.database.transaction((tx) => retryInboundTurn(this.#manager.database, tx, opRef));
+				const attempt = this.#manager.database.transaction((tx) =>
+					retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
+				);
 				this.#modelRefusalPaused = true;
 				this.#current = undefined;
 				this.#state = "idle";
@@ -5994,6 +6267,13 @@ class OriginActor {
 			await this.#settleLocalPreflightRejection(bound, localRejection);
 			return;
 		}
+		if (
+			!this.#manager.database.inbox.sendAttempted(bound.turn.opRef) &&
+			this.#submissionRetryExpired(bound.turn.triggerMessageId)
+		) {
+			await this.#settleExpiredSubmissionRetry(bound);
+			return;
+		}
 		bound.stallHostTerminated = confirmedStalledExit(this.#manager.database, {
 			opRef: bound.turn.opRef,
 			originKey: this.originKey,
@@ -6742,10 +7022,21 @@ class OriginActor {
 
 	/**
 	 * A submission-phase failure means the host never started the prompt, so
-	 * re-sending it cannot repeat any work. Only the first such failure of a
-	 * live turn that showed nothing is retried; a second one is reported.
+	 * re-sending it cannot repeat any work. Retry only while the turn is still
+	 * within the bounded retry window and attempts; after that, report once.
 	 */
 	#submissionRetryable(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
+		const sharedAttempts = freshTurnAttemptTotal(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		// Preserve the shared retry budget for non-submission retries (e.g. an
+		// authenticated refusal or stalled-exit replay) before the first submission
+		// retry. The trigger-scoped total survives epoch rotations; any excess over
+		// submission attempts is non-submission budget already consumed.
+		if (sharedAttempts > attempts) return false;
+		if (attempts >= MAX_SUBMISSION_RETRY_ATTEMPTS) return false;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		if (attempts > 0 && startedAt !== undefined && this.#manager.now() - startedAt >= SUBMISSION_RETRY_DEADLINE_MS)
+			return false;
 		return (
 			report.status.outcome?.phase === "submission" &&
 			evidence?.reason !== "provider_quota_exhausted" &&
@@ -6754,8 +7045,7 @@ class OriginActor {
 			this.#current === bound &&
 			!bound.replyVisible &&
 			bound.lastAssistantText === undefined &&
-			!bound.openTool &&
-			freshTurnAttempt(this.#manager.database, this.originKey, bound.epoch, bound.turn.triggerMessageId) === 0
+			!bound.openTool
 		);
 	}
 
@@ -6765,17 +7055,109 @@ class OriginActor {
 		bound.tail?.setTurnRunning(false);
 		this.#flushStaleOutput(bound, "unlanded");
 		await bound.tail?.close();
-		const attempt = this.#manager.database.transaction((tx) =>
-			retryInboundTurn(this.#manager.database, tx, bound.turn.opRef),
-		);
+		const attemptKey = submissionRetryAttemptKey(this.originKey, bound.turn.triggerMessageId);
+		const startedAtKey = submissionRetryStartedKey(this.originKey, bound.turn.triggerMessageId);
+		const nextKey = submissionRetryNextKey(this.originKey, bound.turn.triggerMessageId);
+		const now = this.#manager.now();
+		let delayMs = 0;
+		const attempt = this.#manager.database.transaction((tx) => {
+			const next = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId) + 1;
+			this.#manager.database.core.metaSet(attemptKey, String(next));
+			const existingStartedAt = submissionRetryStartedAt(
+				this.#manager.database,
+				this.originKey,
+				bound.turn.triggerMessageId,
+			);
+			const startedAt = existingStartedAt ?? now;
+			if (existingStartedAt === undefined) this.#manager.database.core.metaSet(startedAtKey, String(startedAt));
+			const nextEligibleAt = Math.min(
+				now + submissionRetryDelayMs(this.#manager.submissionRetryDelayMs, next),
+				startedAt + SUBMISSION_RETRY_DEADLINE_MS,
+			);
+			delayMs = Math.max(0, nextEligibleAt - now);
+			this.#manager.database.core.metaSet(nextKey, String(nextEligibleAt));
+			retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "submission" });
+			return next;
+		});
 		this.#current = undefined;
 		this.#state = "idle";
 		this.#manager.log(
-			`submission_retry origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} session=${bound.sessionId} attempt=${attempt}`,
+			`submission_retry origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} session=${bound.sessionId} attempt=${attempt} delayMs=${delayMs}`,
 			"warn",
 		);
 		await this.#notifyReleased(bound);
-		this.#scheduleDispatchRetry(this.#manager.submissionRetryDelayMs);
+		this.#scheduleDispatchRetry(delayMs);
+	}
+
+	#submissionRetryAttempt(triggerMessageId: string): number {
+		return submissionRetryAttemptCount(this.#manager.database, this.originKey, triggerMessageId);
+	}
+
+	#pendingSubmissionRetryTiming(
+		triggerMessageId: string,
+	): { readonly deadlineAtMs?: number; readonly nextEligibleAtMs?: number } | undefined {
+		const attempts = this.#submissionRetryAttempt(triggerMessageId);
+		if (attempts === 0) return undefined;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerMessageId);
+		const nextEligibleAtMs = submissionRetryNextEligibleAt(this.#manager.database, this.originKey, triggerMessageId);
+		return {
+			...(startedAt === undefined ? {} : { deadlineAtMs: startedAt + SUBMISSION_RETRY_DEADLINE_MS }),
+			...(nextEligibleAtMs === undefined ? {} : { nextEligibleAtMs }),
+		};
+	}
+
+	#submissionRetryExpired(triggerMessageId: string): boolean {
+		const attempts = this.#submissionRetryAttempt(triggerMessageId);
+		if (attempts === 0) return false;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerMessageId);
+		if (startedAt === undefined) return false;
+		return this.#manager.now() >= startedAt + SUBMISSION_RETRY_DEADLINE_MS;
+	}
+
+	async #settleExpiredSubmissionRetry(bound: BoundTurn): Promise<void> {
+		const opRef = bound.turn.opRef;
+		const triggerId = bound.turn.triggerMessageId;
+		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, triggerId);
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerId);
+		this.#manager.log(
+			`submission_retry_expired origin=${this.originKey} epoch=${bound.epoch} session=${bound.sessionId} opRef=${opRef} attempts=${attempts}${startedAt === undefined ? "" : ` heldMs=${this.#manager.now() - startedAt}`}`,
+			"warn",
+		);
+		bound.tail?.setTurnRunning(false);
+		try {
+			await bound.tail?.close();
+		} catch (closeError) {
+			this.#manager.log(
+				`submission_retry_expired_tail_close_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(closeError)}`,
+				"warn",
+			);
+		}
+		bound.tail = undefined;
+		const error = new GjcRuntimeError(
+			"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+			{
+				code: "submission_retry_expired",
+				message: "the host stayed busy through the retry deadline; send the request again",
+			},
+		);
+		if (!bound.retired || bound.answerWanted) {
+			try {
+				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
+			} catch (noticeError) {
+				this.#manager.log(
+					`submission_retry_expired_notice_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(noticeError)}`,
+					"error",
+				);
+				this.#scheduleStatusRecheck(bound);
+				return;
+			}
+		}
+		const completed = this.#manager.database.transaction((tx) =>
+			completeInboundTurn(this.#manager.database, tx, opRef, "turn_failed"),
+		);
+		await this.#notifySettled(bound);
+		if (completed > 0 || this.#manager.database.inbox.turnRow(opRef)?.turn_state === "done")
+			await this.#settleAfterTerminal(bound);
 	}
 
 	/**
