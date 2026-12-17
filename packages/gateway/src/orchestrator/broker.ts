@@ -473,6 +473,14 @@ export class GjcCommandQueueTimeoutError extends Error {
 	}
 }
 
+/** A bounded CLI read exceeded its stdout byte ceiling and the child was stopped. */
+export class GjcCliOutputLimitError extends Error {
+	constructor(readonly maxBytes: number) {
+		super(`gjc command output exceeded ${maxBytes} bytes`);
+		this.name = "GjcCliOutputLimitError";
+	}
+}
+
 export class GlobalGjcClient {
 	readonly executable: string;
 	readonly agentDir: string;
@@ -555,6 +563,7 @@ export class GlobalGjcClient {
 				commandOptions?.timeoutMs,
 				commandOptions?.priority ?? "interactive",
 				commandOptions?.queueTimeoutMs,
+				commandOptions?.maxStdoutBytes,
 			);
 	}
 	get generation(): number {
@@ -852,10 +861,15 @@ export class GlobalGjcClient {
 		args: readonly string[],
 		timeout: number,
 		priority: "interactive" | "background",
+		maxStdoutBytes?: number,
 	): Promise<CliResult> {
 		const remaining = Math.max(1, timeout);
-		if (this.#options.command)
-			return await bounded(this.#options.command(args, { timeoutMs: remaining, priority }), remaining);
+		if (this.#options.command) {
+			const result = await bounded(this.#options.command(args, { timeoutMs: remaining, priority }), remaining);
+			if (maxStdoutBytes !== undefined && Buffer.byteLength(result.stdout) > maxStdoutBytes)
+				throw new GjcCliOutputLimitError(maxStdoutBytes);
+			return result;
+		}
 		const child = this.#spawn({
 			cmd: [this.executable, ...args],
 			cwd: this.#cwd,
@@ -868,7 +882,7 @@ export class GlobalGjcClient {
 		try {
 			const [stdout, stderr, exitCode] = await bounded(
 				Promise.all([
-					new Response(child.stdout as ReadableStream).text(),
+					readBoundedStdout(child.stdout as ReadableStream<Uint8Array>, maxStdoutBytes),
 					new Response(child.stderr as ReadableStream).text(),
 					child.exited,
 				]),
@@ -976,9 +990,11 @@ export class GlobalGjcClient {
 		requestedTimeout?: number,
 		priority: "interactive" | "background" = "interactive",
 		requestedQueueTimeout?: number,
+		maxStdoutBytes?: number,
 	): Promise<CliResult> {
 		this.#assertAgentDirIdentity(true);
 		const timeout = integer(requestedTimeout, COMMAND_TIMEOUT_MS, 1);
+		const stdoutLimit = maxStdoutBytes === undefined ? undefined : integer(maxStdoutBytes, maxStdoutBytes, 1);
 		// With its own queue budget a command gets all of `timeout` once it holds a slot.
 		const queueTimeout = integer(requestedQueueTimeout, timeout, 1);
 		const queueDeadline = Date.now() + queueTimeout;
@@ -1017,7 +1033,7 @@ export class GlobalGjcClient {
 		if (priority === "background") this.#backgroundInFlight++;
 		try {
 			const remaining = requestedQueueTimeout === undefined ? Math.max(1, queueDeadline - Date.now()) : timeout;
-			const result = await this.#executeCommand(args, remaining, priority);
+			const result = await this.#executeCommand(args, remaining, priority, stdoutLimit);
 			return this.#checkUnavailable(result);
 		} finally {
 			this.#inflight--;
@@ -1300,6 +1316,31 @@ function integer(value: number | undefined, fallback: number, minimum: number): 
 }
 function delay(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+/**
+ * Reads stdout incrementally so a byte ceiling is enforced while consuming,
+ * before the child's full output is materialized in memory.
+ */
+async function readBoundedStdout(stream: ReadableStream<Uint8Array>, maxBytes: number | undefined): Promise<string> {
+	if (maxBytes === undefined) return await new Response(stream).text();
+	const reader = stream.getReader();
+	const decoder = new TextDecoder();
+	let bytes = 0;
+	let text = "";
+	try {
+		for (;;) {
+			const { value, done } = await reader.read();
+			if (done) break;
+			if (!value?.byteLength) continue;
+			bytes += value.byteLength;
+			if (bytes > maxBytes) throw new GjcCliOutputLimitError(maxBytes);
+			text += decoder.decode(value, { stream: true });
+		}
+		text += decoder.decode();
+		return text;
+	} finally {
+		reader.releaseLock();
+	}
 }
 async function bounded<T>(promise: Promise<T>, timeout: number): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;

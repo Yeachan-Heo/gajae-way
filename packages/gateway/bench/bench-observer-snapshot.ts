@@ -5,7 +5,7 @@
  * CPU/RSS are measured, not extrapolated from a delay. This does NOT measure GJC
  * startup or broker CPU. Each cold child reads the entire generated index.
  */
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
@@ -13,6 +13,7 @@ import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { currentSweep, sweepControl } from "../src/orchestrator/sweep-limiter";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "../test/session-port.fake";
+import { sampleAggregateRssBytes } from "./observer-rss";
 
 const samples = Number(process.argv[2] ?? 5);
 const population = Number(process.argv[3] ?? 15);
@@ -24,6 +25,7 @@ if (
 	throw new Error("positive integer samples/origins/indexRows required; indexRows >= origins");
 const child = new URL("../test/observer-snapshot-bench-child.ts", import.meta.url).pathname;
 const round = (n: number) => Math.round(n * 100) / 100;
+const aggregateRssSupported = process.platform === "linux";
 const p95 = (values: number[]) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1] ?? 0;
 
 async function run(variant: "old" | "new", scenario: "idle" | "pending" | "broker-replacement") {
@@ -37,7 +39,7 @@ async function run(variant: "old" | "new", scenario: "idle" | "pending" | "broke
 	let childCpuMs = 0;
 	let maxChildRss = 0;
 	let peakChildren = 0;
-	let sampledPeakRss = 0;
+	let sampledPeakRss: number | null = aggregateRssSupported ? 0 : null;
 	const pids = new Set<number>();
 	let replace = scenario === "broker-replacement";
 	const cli = async (command: "list" | "inspect", sessionId = "") => {
@@ -151,26 +153,16 @@ async function run(variant: "old" | "new", scenario: "idle" | "pending" | "broke
 		let sampling = false;
 		const timer = setInterval(() => {
 			if (sampling) return;
-			sampling = true;
-			void Promise.all(
-				[process.pid, ...pids].map(async (pid) => {
-					try {
-						const status = await readFile(`/proc/${pid}/status`, "utf8");
-						return Number(status.match(/^VmRSS:\s+(\d+)\s+kB/m)?.[1] ?? 0) * 1024;
-					} catch {
-						return 0;
-					}
-				}),
-			)
-				.then((rss) => {
-					sampledPeakRss = Math.max(
-						sampledPeakRss,
-						rss.reduce((a, b) => a + b, 0),
-					);
-				})
-				.finally(() => {
-					sampling = false;
-				});
+			if (sampledPeakRss !== null) {
+				sampling = true;
+				void sampleAggregateRssBytes([process.pid, ...pids])
+					.then((rss) => {
+						if (rss !== null && sampledPeakRss !== null) sampledPeakRss = Math.max(sampledPeakRss, rss);
+					})
+					.finally(() => {
+						sampling = false;
+					});
+			}
 			if (
 				scenario === "pending" &&
 				discovered === null &&
@@ -214,7 +206,7 @@ async function run(variant: "old" | "new", scenario: "idle" | "pending" | "broke
 			driverCpuMs: round((cpu.user + cpu.system) / 1000),
 			brokerCpuMs: null,
 			maxChildRssMiB: round(maxChildRss / 1048576),
-			sampledDriverAndChildrenPeakRssMiB: round(sampledPeakRss / 1048576),
+			sampledDriverAndChildrenPeakRssMiB: sampledPeakRss === null ? null : round(sampledPeakRss / 1048576),
 			peakChildren,
 			sweepMs: round(sweepMs),
 			interactiveSamples: interactive.length,
@@ -238,7 +230,7 @@ console.log(
 			samplesPerVariantScenario: samples,
 			population,
 			indexRows,
-			rssSamplingMs: 5,
+			rssSamplingMs: aggregateRssSupported ? 5 : null,
 			notes: [
 				"old and new both use #812 limiter",
 				"child CPU includes interactive children; sweepChildren excludes them",
@@ -246,6 +238,9 @@ console.log(
 				"interactive is gateway inbox admission with synthetic cold bind, not provider response",
 				"discovery is pending inbox dispatch; idle and replacement have no lost turn",
 				"RSS peak is sampled driver plus child RSS, not exact aggregate high-water",
+				...(aggregateRssSupported
+					? []
+					: ["aggregate sampled RSS unavailable on this platform (requires Linux /proc); null"]),
 			],
 			results,
 		},

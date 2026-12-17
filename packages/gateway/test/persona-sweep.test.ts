@@ -2,6 +2,7 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "../src/orchestrator/observer-snapshot";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import {
 	currentSweep,
@@ -306,6 +307,89 @@ test("observer snapshot: pending recovery and new inbox admission do not wait fo
 	expect(port.sends).toHaveLength(5);
 	gate.resolve();
 	await recovering;
+});
+
+test("observer snapshot: admission during a blocked list keeps active-run discovery", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port, 1);
+	const origin = origins[0]!;
+	const sessionId = port.sends[0]!.sessionId;
+	// The restarted binding still has an autonomous run active on its live host.
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Set();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	// A same-origin turn is admitted while the global snapshot is still waiting.
+	enqueueAt(origin, "admitted-during-snapshot", "hello");
+	await manager.notifyInbound(origin.key);
+	expect(port.sends).toHaveLength(2);
+	const tail = port.tailsOf(sessionId).at(-1)!;
+	// The already-active autonomous run ends before that turn settles. Its
+	// lifecycle event reaches the current tail, which has no observer unless
+	// discovery happened before dispatch.
+	tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(() => noticeTimers.length === 1, "autonomous run end notice was lost");
+	gate.resolve();
+	await recovering;
+	port.complete(port.sends[1]!.opRef, "done");
+	await eventually(
+		() => database!.inbox.turnRow(port.sends[1]!.opRef)?.turn_state === "done",
+		"admitted turn did not settle",
+	);
+	noticeTimers.shift()!();
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"autonomous run end notice was not enqueued",
+	);
+});
+
+test("observer snapshot: shared sweep-slot deadline expires and falls back to exact reads", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 2);
+	const gate = Promise.withResolvers<void>();
+	const holding = manager!.sweepLimiter.read(async () => await gate.promise);
+	let snapshotEntered = false;
+	let snapshotRan = false;
+	port.observerSnapshot = async () => {
+		snapshotEntered = true;
+		try {
+			return await manager!.sweepLimiter.read(async () => {
+				snapshotRan = true;
+				return new Set(port.sends.map((send) => send.sessionId));
+			});
+		} catch {
+			return undefined;
+		}
+	};
+	const recovering = manager!.recover();
+	await eventually(() => snapshotEntered, "snapshot did not start");
+	await Bun.sleep(OBSERVER_SNAPSHOT_TIMEOUT_MS + 100);
+	gate.resolve();
+	await holding;
+	await recovering;
+	expect(snapshotRan).toBe(false);
+	expect(port.reads).toEqual(port.sends.map((send) => `liveness:${send.sessionId}`));
+	expect(port.peak).toBe(1);
 });
 
 test("restart recovery reads one origin at a time instead of fanning out per origin", async () => {

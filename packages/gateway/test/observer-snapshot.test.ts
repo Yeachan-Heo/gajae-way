@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
+import { sampleAggregateRssBytes } from "../bench/observer-rss";
+import { MAX_SNAPSHOT_BYTES, parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
 
 const inactive = {
 	sessionId: "idle",
@@ -52,4 +53,15 @@ test("incomplete pagination, warnings, duplicate IDs and malformed envelopes are
 	expect(parseObserverSnapshot(envelope([{ live: false }]))).toBeUndefined();
 	expect(parseObserverSnapshot('{"ok":false,"error":{"code":"endpoint_stale"}}')).toBeUndefined();
 	expect(parseObserverSnapshot("not json")).toBeUndefined();
+});
+
+test("snapshots above the byte ceiling are rejected before JSON parsing", () => {
+	const oversized = `${envelope([inactive])}${" \n".repeat(MAX_SNAPSHOT_BYTES)}`;
+	expect(parseObserverSnapshot(oversized)).toBeUndefined();
+});
+
+test("aggregate RSS sampling is explicitly unavailable on unsupported platforms", async () => {
+	expect(await sampleAggregateRssBytes([process.pid], "darwin")).toBeNull();
+	expect(await sampleAggregateRssBytes([process.pid], "win32")).toBeNull();
+	if (process.platform === "linux") expect(await sampleAggregateRssBytes([process.pid], "linux")).toBeGreaterThan(0);
 });

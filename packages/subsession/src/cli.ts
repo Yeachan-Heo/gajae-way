@@ -25,6 +25,8 @@ export type CliRunner = (
 		readonly priority?: "interactive" | "background";
 		/** Longest wait for a pool slot. When set, `timeoutMs` starts once the command holds its slot. */
 		readonly queueTimeoutMs?: number;
+		/** Fail and stop the child as soon as stdout exceeds this many bytes. */
+		readonly maxStdoutBytes?: number;
 	},
 ) => Promise<CliResult>;
 

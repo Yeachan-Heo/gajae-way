@@ -3,11 +3,13 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliResult, CliRunner } from "@gajae-gateway/subsession";
+import { MAX_SNAPSHOT_BYTES } from "../src/orchestrator/observer-snapshot";
 import { BrokerSessionPort } from "../src/orchestrator/session-port";
 import {
 	inSweep,
 	SWEEP_READ_TIMEOUT_MS,
 	SweepLimiter,
+	SweepSlotTimeoutError,
 	SweepTurns,
 	sweepControl,
 	sweepHandOn,
@@ -191,6 +193,7 @@ test("observer snapshots use a bounded background read and endpoint_stale remain
 			expect(options?.priority).toBe("background");
 			expect(options?.timeoutMs).toBe(2_000);
 			expect(options?.queueTimeoutMs).toBe(2_000);
+			expect(options?.maxStdoutBytes).toBe(MAX_SNAPSHOT_BYTES);
 			if (fail) throw new Error("timeout");
 			if (changeGeneration) generation++;
 			return {
@@ -217,6 +220,28 @@ test("observer snapshots use a bounded background read and endpoint_stale remain
 	expect(await limiter.run(() => port.observerSnapshot())).toBeUndefined();
 	fail = true;
 	expect(await limiter.run(() => port.observerSnapshot())).toBeUndefined();
+});
+
+test("an optional sweep read cancels its queued work when slot acquisition exceeds its deadline", async () => {
+	const limiter = new SweepLimiter();
+	const gate = deferred();
+	const holding = limiter.read(async () => await gate.promise);
+	let ran = false;
+	const optional = limiter.run(
+		() =>
+			limiter.read(async () => {
+				ran = true;
+				return "value";
+			}),
+		{ slotAcquireTimeoutMs: 20 },
+	);
+	await expect(optional).rejects.toBeInstanceOf(SweepSlotTimeoutError);
+	expect(ran).toBe(false);
+	gate.resolve();
+	await holding;
+	// The expired waiter was removed: a later read takes the slot immediately.
+	expect(await limiter.run(() => limiter.read(async () => "next"))).toBe("next");
+	expect(ran).toBe(false);
 });
 
 test("a control operation inside a sweep never waits for the sweep read slot", async () => {

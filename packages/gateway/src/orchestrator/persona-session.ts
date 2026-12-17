@@ -40,6 +40,7 @@ import type { WriteTx } from "../store/tx";
 import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold } from "./broker-liveness";
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
+import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "./observer-snapshot";
 import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isPermanentBindFailure,
@@ -1655,35 +1656,39 @@ export class PersonaSessionManager {
 				.map((row) => row.origin_key),
 		]);
 		const actors: OriginActor[] = [];
-		await this.#sweepActors(
-			"recover",
-			[...origins].map((originKey) => this.#actor(originKey)),
-			async (actor) => {
-				await actor.recover();
-				await actor.reconcile();
-				// Admission is ordinary mailbox work and must proceed even if another origin fails.
-				await sweepControl(async () => await actor.admit());
-				actors.push(actor);
-			},
-		);
+		const candidates = [...origins].map((originKey) => this.#actor(originKey));
+		for (const actor of candidates) actor.markObserverDiscoveryPending();
+		await this.#sweepActors("recover", candidates, async (actor) => {
+			await actor.recover();
+			await actor.reconcile();
+			// Admission is ordinary mailbox work and must proceed even if another origin fails.
+			await sweepControl(async () => await actor.admit());
+			actors.push(actor);
+		});
 		// Recovery and inbox admission never wait for a full-index discovery read.
 		// Capture bindings before the read; an epoch or broker change makes the hint
 		// unusable. This local snapshot is discarded at the end of this pass.
 		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
 		const generation = this.brokerGeneration;
 		const inactive = [...bindings.values()].some(Boolean)
-			? await this.#sweep.run(async () => await this.#port.observerSnapshot?.())
+			? await this.#sweep.run(async () => await this.#port.observerSnapshot?.(), {
+					slotAcquireTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+				})
 			: undefined;
 		await this.#sweepActors("observer_discovery", actors, async (actor) => {
-			const before = bindings.get(actor.originKey);
-			const current = actor.observerDiscoveryBinding();
-			const skipDiscovery =
-				generation === this.brokerGeneration &&
-				before !== undefined &&
-				current?.sessionId === before.sessionId &&
-				current?.epoch === before.epoch &&
-				inactive?.has(before.sessionId) === true;
-			await actor.recoverObserver(skipDiscovery);
+			try {
+				const before = bindings.get(actor.originKey);
+				const current = actor.observerDiscoveryBinding();
+				const skipDiscovery =
+					generation === this.brokerGeneration &&
+					before !== undefined &&
+					current?.sessionId === before.sessionId &&
+					current?.epoch === before.epoch &&
+					inactive?.has(before.sessionId) === true;
+				await actor.recoverObserver(skipDiscovery);
+			} finally {
+				actor.clearObserverDiscoveryPending();
+			}
 		});
 		// Deferred origins are admitted by their next inbound message or the next sweep.
 	}
@@ -2156,6 +2161,8 @@ class OriginActor {
 	#stopped = false;
 	readonly #deliveredEvents = new Set<string>();
 	#recoveryScanned = false;
+	/** Set during recovery until observer discovery runs, so dispatch cannot outrun it. */
+	#observerDiscoveryPending = false;
 	/** The session whose host this origin counts as holding; cleared when that host is ended. */
 	#hostSessionId: string | undefined;
 	/** A signalled host remains counted but cannot be reused until its process exits. */
@@ -3843,6 +3850,17 @@ class OriginActor {
 			}
 			return;
 		}
+		// A live host may already be running an autonomous run when recovery's
+		// global snapshot is still pending. Observe it before dispatch takes the
+		// origin's mailbox forward, or its end event would reach the current tail
+		// with no observer and the current-turn guard would hide the later probe.
+		if (stored && this.#observerDiscoveryPending && !this.#observer && !this.#current) {
+			try {
+				await this.#manager.sweepLimiter.run(async () => await this.recoverObserver());
+			} finally {
+				this.clearObserverDiscoveryPending();
+			}
+		}
 		let bound: InboundMessageRow;
 		try {
 			bound = this.#manager.database.transaction((tx) => {
@@ -4775,6 +4793,14 @@ class OriginActor {
 		if (binding.startupModelApplied && startupModel)
 			this.#appliedModel.set(binding.sessionId, selectIdentity(startupModel));
 		return binding;
+	}
+
+	markObserverDiscoveryPending(): void {
+		this.#observerDiscoveryPending = true;
+	}
+
+	clearObserverDiscoveryPending(): void {
+		this.#observerDiscoveryPending = false;
 	}
 
 	observerDiscoveryBinding(): { sessionId: string; epoch: number } | undefined {

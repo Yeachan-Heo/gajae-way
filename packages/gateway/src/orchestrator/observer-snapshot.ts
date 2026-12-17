@@ -1,6 +1,6 @@
 /** A short-lived discovery optimization, never lifecycle or liveness evidence. */
 export const OBSERVER_SNAPSHOT_TIMEOUT_MS = 2_000;
-const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
+export const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_ROWS = 20_000;
 
 function record(value: unknown): Record<string, unknown> | undefined {

@@ -45,7 +45,7 @@ import {
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
-import { OBSERVER_SNAPSHOT_TIMEOUT_MS, parseObserverSnapshot } from "./observer-snapshot";
+import { MAX_SNAPSHOT_BYTES, OBSERVER_SNAPSHOT_TIMEOUT_MS, parseObserverSnapshot } from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
@@ -1283,6 +1283,7 @@ export class BrokerSessionPort implements SessionPort {
 				timeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
 				queueTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
 				priority: "background",
+				maxStdoutBytes: MAX_SNAPSHOT_BYTES,
 			});
 			this.#database.bindings.assertAuthority(this.#authority);
 			return result.exitCode === 0 ? parseObserverSnapshot(result.stdout) : undefined;
