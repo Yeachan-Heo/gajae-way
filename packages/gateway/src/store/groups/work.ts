@@ -994,9 +994,14 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === report.root.originKey &&
 								admission.fallbackPayload.text === report.body,
 						);
-					if (silent && !checks.laneParentAvailable) return undefined;
-					decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
-					if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					if (silent && !checks.laneParentAvailable) {
+						// The proven-silent parented report cannot be admitted to a finished or
+						// unavailable lane parent; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
+						if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					}
 				}
 			} else {
 				workAssert(admission === undefined);

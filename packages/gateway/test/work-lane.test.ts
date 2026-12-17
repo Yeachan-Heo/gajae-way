@@ -5192,6 +5192,46 @@ test("lane inbox steers an open nested parent and consumes only after acceptance
 	expect(f.notices).toHaveLength(0);
 });
 
+test("silent child settles when a nested parent finishes or is unavailable first", async () => {
+	for (const parentState of ["awaiting_checks", "done"] as const) {
+		const checks = scriptedChecks({ prNumber: 510, status: "pending", failingChecks: [] });
+		const f = await fixture({
+			allowNested: () => true,
+			checkStatusClient: checks.client,
+			ownerTarget: () => origin,
+		});
+		f.setOwnerTarget(origin);
+		await laneRepo(f.directory, `fix/silent-parent-${parentState}`, true);
+		const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+		if (!parent.started) throw new Error("parent did not start");
+		const child = await f.manager.start({
+			name: "child",
+			text: "child work",
+			cwd: f.directory,
+			callerSessionId: parent.sessionId,
+		});
+		if (!child.started) throw new Error("child did not start");
+		f.port.complete(parent.opRef, "parent result");
+		await until(() => f.job("parent").state === "awaiting_checks");
+		if (parentState === "done") {
+			checks.set({ prNumber: 510, status: "green", failingChecks: [] });
+			await pollUntil(f, () => f.job("parent").state === "done");
+		}
+		const outboxBefore = f.db.outbox.rows().length;
+		f.port.complete(child.opRef, "[SILENT]");
+		await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+		const runtime = f.db.work.workAttemptGet(child.opRef)!;
+		expect(runtime.output.knownSilence).not.toBeNull();
+		expect(runtime.decision).toBe("suppressed");
+		expect(f.job("child").attempts).toHaveLength(1);
+		expect(f.job("child").attempts[0]?.endedAt).toBeDefined();
+		expect(f.db.work.laneReportsByParent("parent")).toEqual([]);
+		expect(f.notices.filter((notice) => notice.text.includes("[lane child]"))).toEqual([]);
+		expect(f.notices.filter((notice) => notice.text.includes("no text"))).toEqual([]);
+		expect(f.db.outbox.rows()).toHaveLength(outboxBefore);
+	}
+});
+
 test("child reports fall back when a nested parent is parked or done", async () => {
 	for (const parentState of ["awaiting_checks", "done"] as const) {
 		const checks = scriptedChecks({ prNumber: 510, status: "pending", failingChecks: [] });

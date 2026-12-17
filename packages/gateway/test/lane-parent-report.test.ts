@@ -1356,8 +1356,13 @@ test("#924 Ask (2): after attempt ends, restart from different conversation repo
 	]);
 	// Different conversation (thread-4) restarts the lane after first attempt ended
 	const thread4Persona = await startPersonaTurn(f, thread4Origin, "thread4-requester-2");
-	const secondLane = await startLane(f, "ask2-test-lane-2", thread4Persona.sessionId);
+	const { value: secondLane, lines: parentLines } = await captureParentLog(() =>
+		startLane(f, "ask2-test-lane-2", thread4Persona.sessionId),
+	);
 	expect(secondLane.error).toBeUndefined();
+	expect(parentLines).toContain(
+		`work_parent_changed name=ask2-test-lane-2 from=persona:${originKey(thread3Origin)} to=persona:${originKey(thread4Origin)}`,
+	);
 	const secondOpRef = secondLane.result.opRef;
 	expect(secondOpRef).not.toBe(firstOpRef);
 	runtime = f.database.work.workAttemptGet(secondOpRef)!;

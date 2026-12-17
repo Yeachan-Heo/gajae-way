@@ -148,6 +148,11 @@ function sameReportParent(left: WorkParent | null, right: WorkParent | null): bo
 	if (left.kind === "persona") return right.kind === "persona" && left.originKey === right.originKey;
 	return right.kind === "lane" && left.name === right.name && left.root?.originKey === right.root?.originKey;
 }
+function reportParentLabel(parent: WorkParent | null): string {
+	if (!parent) return "none";
+	if (parent.kind === "persona") return `persona:${parent.originKey}`;
+	return `lane:${parent.name}:${parent.root?.originKey ?? "none"}`;
+}
 function runtimeAuthorizationOwner(runtime: WorkAttemptRuntime): WorkAuthorizationOwner | null {
 	return runtime.authorizationOwner === undefined ? authorizationOwner(runtime.parent) : runtime.authorizationOwner;
 }
@@ -644,9 +649,13 @@ export class WorkLaneManager {
 		if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 			decision = "wake_unaccepted";
 		} else if (runtime.output.knownSilence !== null) {
-			// Only normal reconciliation can admit the internal report. Retirement
-			// must not settle a held report as suppressed and discard its retry.
-			if (runtime.parent !== null) return false;
+			// A live parent destination keeps the internal report retryable. Once a
+			// nested parent is finished or unavailable, settle suppressed deterministically.
+			if (
+				runtime.parent !== null &&
+				(runtime.parent.kind === "persona" || this.#db.work.laneParentAvailable(runtime.parent.name))
+			)
+				return false;
 			decision = "suppressed";
 		} else if (runtime.parent === null) {
 			decision = "no_target";
@@ -1306,6 +1315,13 @@ export class WorkLaneManager {
 				}
 			: undefined;
 		const provenance = successorOf ?? linked?.successorOf;
+		const nextParent = mode === "start" ? context.parent : null;
+		const previousAttempt = initialJob.attempts.at(-1);
+		const previousParent = previousAttempt ? this.#attemptByOpRef(previousAttempt.opRef)?.parent : undefined;
+		if (mode === "start" && previousParent !== undefined && !sameReportParent(previousParent, nextParent))
+			console.error(
+				`work_parent_changed name=${input.name} from=${reportParentLabel(previousParent)} to=${reportParentLabel(nextParent)}`,
+			);
 		const notice =
 			mode === "start" || provenance
 				? this.#laneNotice(input.name, context.parent, binding.epoch, mode === "start", provenance)
