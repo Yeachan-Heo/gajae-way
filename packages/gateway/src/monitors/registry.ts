@@ -92,7 +92,7 @@ function canonicalPath(path: string): string {
 }
 
 /** Canonicalize only the checkpoint's parent so a symlinked checkpoint leaf stays a leaf identity. */
-function canonicalWatcherCheckpointSource(source: string): string {
+export function canonicalWatcherCheckpointSource(source: string): string {
 	if (resolve(source) !== source) return source;
 	const parent = dirname(source);
 	const canonicalParent = canonicalPath(parent);

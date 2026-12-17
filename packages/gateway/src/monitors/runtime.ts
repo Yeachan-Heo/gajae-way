@@ -5,7 +5,7 @@ import type { MonitorRecord } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import { WebhookIdempotencyConflict } from "../store/groups/monitors";
 import type { MonitorPropagator } from "./propagate";
-import type { MonitorRegistry } from "./registry";
+import { canonicalWatcherCheckpointSource, type MonitorRegistry } from "./registry";
 import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
 import { startScript } from "./triggers/script";
 import { startWatcher } from "./triggers/watcher";
@@ -39,14 +39,15 @@ export function submitCheckpoint(
 		return null;
 	const trigger = current.trigger;
 	if (trigger.kind === "webhook") return null;
-	const checkpoint = trigger.coverageCheckpoints?.find((entry) => entry.source === source);
+	const identity = trigger.kind === "watcher" ? canonicalWatcherCheckpointSource(source) : source;
+	const checkpoint = trigger.coverageCheckpoints?.find((entry) => entry.source === identity);
 	if (!checkpoint) return null;
 	const coverage = { from: checkpoint.from, to: checkpoint.to };
 	if (trigger.kind === "cron")
-		return propagator.submitSlot(monitorId, eventType, { at: source, coverage }, new Date(source));
-	const payload = trigger.kind === "watcher" ? { path: source, coverage } : { stdout: source, coverage };
+		return propagator.submitSlot(monitorId, eventType, { at: identity, coverage }, new Date(identity));
+	const payload = trigger.kind === "watcher" ? { path: identity, coverage } : { stdout: identity, coverage };
 	const key = createHash("sha256")
-		.update(JSON.stringify([trigger.kind, source]))
+		.update(JSON.stringify([trigger.kind, identity]))
 		.digest("hex");
 	try {
 		return propagator.submit(monitorId, eventType, payload, `native:${key}`);
