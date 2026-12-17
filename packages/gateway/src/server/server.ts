@@ -148,6 +148,7 @@ import {
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
+import type { WriteTx } from "../store/tx";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -2818,6 +2819,106 @@ async function handleRequest(
 							: `[reaction] removed their ${emoji} reaction from message ${targetMessageId}`,
 				}),
 			);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { recorded: true, engaged: false },
+			});
+			return;
+		}
+		case "engagement.callback": {
+			// Inbound callback: user pressed an inline button on a message.
+			// Engagement metadata, NEVER a turn. It is recorded in the conversation-context
+			// ledger so the next engaged turn reads it as part of the unread diff.
+			const params = request.params as
+				| {
+						origin?: unknown;
+						targetMessageId?: unknown;
+						data?: unknown;
+						sourceEventId?: unknown;
+						engagement?: { authorId?: unknown; authorName?: unknown };
+				  }
+				| undefined;
+			let origin: ReturnType<typeof validateOriginRef>;
+			try {
+				origin = validateOriginRef(params?.origin as typeof LOOPBACK_ORIGIN);
+			} catch {
+				throw new ProtocolError("invalid_params", "engagement.callback requires a valid origin");
+			}
+			if (!isChatPlatform(origin.platform))
+				throw new ProtocolError("invalid_params", `engagement.callback requires a ${describeChatPlatforms()} origin`);
+			let sourceEventId: string | undefined;
+			if (params?.sourceEventId !== undefined) {
+				if (typeof params.sourceEventId !== "string" || !/^[\x21-\x7e]{1,256}$/.test(params.sourceEventId))
+					throw new ProtocolError(
+						"invalid_params",
+						"engagement.callback requires sourceEventId to be 1-256 visible ASCII characters",
+					);
+				sourceEventId = params.sourceEventId;
+			}
+			if (typeof params?.targetMessageId !== "string" || !isPlatformMessageId(params.targetMessageId.trim()))
+				throw new ProtocolError(
+					"invalid_params",
+					"engagement.callback requires targetMessageId to be a platform message id ([A-Za-z0-9._:-], 1-64 chars)",
+				);
+			if (typeof params?.data !== "string" || !params.data.trim())
+				throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			if (typeof params.engagement?.authorId !== "string" || !params.engagement.authorId)
+				throw new ProtocolError("invalid_params", "engagement.callback requires engagement.authorId");
+			// The button's data is untrusted text that ends up in the turn's context block:
+			// bound it and strip control characters so it cannot forge extra lines.
+			const data = clipByCodePoints(stripControlCharacters(params.data).trim(), 256);
+			if (!data) throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			const targetMessageId = params.targetMessageId.trim();
+			const authorId = params.engagement.authorId;
+			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			if (!ownerIdMatches(authorId, runtime.config, connection, origin.platform))
+				throw new ProtocolError("unauthorized", "callback requires the platform owner");
+
+			// Telegram buttons need not belong to a pending coordinator panel.
+			// Only an explicit, unique binding grants admission to a monitor.
+			const key = originKey(origin);
+			const matches = runtime.registry
+				.list()
+				.filter(
+					(m) =>
+						m.enabled &&
+						m.eventTypes.includes("callback") &&
+						m.channelTarget?.callbackMessageId === targetMessageId &&
+						originKey(m.channelTarget.origin) === key,
+				);
+			if (matches.length > 1) throw new ProtocolError("invalid_params", "ambiguous callback message binding");
+			const contextMessageId =
+				sourceEventId === undefined
+					? `callback/${targetMessageId}/${authorId}/${new Date().toISOString()}/${crypto.randomUUID().slice(0, 8)}`
+					: `callback/${key}/${sourceEventId}`;
+			const recordContext = (tx: WriteTx) =>
+				options.database.inbox.contextRecord(tx, {
+					messageId: contextMessageId,
+					originKey: key,
+					authorId,
+					...(actor ? { authorName: actor } : {}),
+					body: `[callback] pressed button on message ${targetMessageId}: ${data}`,
+				});
+			let contextRecorded = false;
+			if (matches[0]) {
+				const payload = {
+					data,
+					messageId: targetMessageId,
+					origin,
+					author: { authorId, ...(actor ? { authorName: actor } : {}) },
+				};
+				if (sourceEventId === undefined) {
+					// Let admission errors reach the adapter before recording retryable context.
+					runtime.monitors.submit(matches[0].monitorId, "callback", payload);
+				} else {
+					runtime.monitors.submitCallback(matches[0].monitorId, "callback", payload, sourceEventId, recordContext);
+					contextRecorded = true;
+				}
+			}
+			if (!contextRecorded) options.database.transaction((tx) => recordContext(tx));
+
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",

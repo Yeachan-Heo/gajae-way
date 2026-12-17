@@ -607,6 +607,45 @@ export class MonitorPropagator {
 	}
 
 	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
+		return this.#submit(
+			monitorId,
+			eventType,
+			payload,
+			idempotencyKey === undefined ? undefined : { scope: "webhook", key: idempotencyKey },
+		);
+	}
+
+	/**
+	 * Admits a callback event idempotently by its stable source id and records any
+	 * callback context in the same transaction. A retried source event returns the
+	 * already-admitted event id without emitting or dispatching a second event.
+	 */
+	submitCallback(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		sourceEventId: string,
+		recordContext?: (tx: WriteTx) => void,
+	): string {
+		return this.#submit(monitorId, eventType, payload, {
+			scope: "callback",
+			key: sourceEventId,
+			...(recordContext ? { recordContext } : {}),
+		});
+	}
+
+	#submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotency?:
+			| {
+					readonly scope: "webhook" | "callback";
+					readonly key: string;
+					readonly recordContext?: (tx: WriteTx) => void;
+			  }
+			| undefined,
+	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
@@ -622,8 +661,13 @@ export class MonitorPropagator {
 				firedAt,
 				overlap: monitor.overlap,
 			};
-			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
-			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			const admitted = idempotency
+				? idempotency.scope === "callback"
+					? this.#database.monitors.callbackAdmit(tx, idempotency.key, row)
+					: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
+				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			idempotency?.recordContext?.(tx);
+			return admitted;
 		});
 		if (!admission.created) return admission.eventId;
 		const { skippedBy } = admission;

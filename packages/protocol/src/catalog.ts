@@ -605,6 +605,8 @@ export type MonitorServiceTier =
  */
 export interface MonitorChannelTarget {
 	readonly origin: OriginRef;
+	/** Explicit inbound Telegram callback binding, in chatId:messageId form. */
+	readonly callbackMessageId?: string;
 	/**
 	 * Platform user ids pinged at the start of every delivered note, as `<@id>`.
 	 * Discord and Slack targets only.
@@ -1303,6 +1305,29 @@ export interface EngagementPanelResponseResult {
 }
 
 /**
+ * Inbound callback (engagement.callback): user pressed an inline button on a message,
+ * usually with a data payload. This is engagement metadata and NEVER a turn: it is
+ * recorded as conversation context for the next engaged turn to read, and it does
+ * not wake the persona. `engaged` is therefore always false.
+ */
+export interface EngagementCallbackParams {
+	readonly origin: OriginRef;
+	/** Platform id of the message that carried the button. */
+	readonly targetMessageId: string;
+	/** Button data as the platform reports it; callback_query.data for Telegram. */
+	readonly data: string;
+	/** Stable platform id of this callback event for idempotent admission. */
+	readonly sourceEventId?: string;
+	readonly engagement: EngagementContext;
+}
+
+export interface EngagementCallbackResult {
+	readonly recorded: boolean;
+	/** Always false: a callback is metadata, never a turn. */
+	readonly engaged: false;
+}
+
+/**
  * Operator runtime-cycle projection (ops.cycle): a read-only, snapshot view of
  * where every runtime cycle currently stands — durable inbound dispatch,
  * delivery settlement, memory closure, monitor settlement — plus per-session
@@ -1731,6 +1756,7 @@ export interface VerbCatalogV01 {
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
+	"engagement.callback": { params: EngagementCallbackParams; result: EngagementCallbackResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
 	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
@@ -1789,6 +1815,7 @@ export const VERBS_V01 = [
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
+	"engagement.callback",
 	"engagement.panel_response",
 	"gateway.reloadConfig",
 	"ops.slo",
