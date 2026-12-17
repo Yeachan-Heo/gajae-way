@@ -290,7 +290,11 @@ async function withMonitorGateway<T>(
 		replyText: (id: string) => Promise<string>;
 		seedSession: (key: string, sessionId: string, epoch?: number) => void;
 	}) => Promise<T>,
-	options: { readonly model?: GatewayConfig["model"] | null } = {},
+	options: {
+		readonly model?: GatewayConfig["model"] | null;
+		readonly ownerTarget?: GatewayConfig["ownerTarget"];
+		readonly channels?: GatewayConfig["channels"];
+	} = {},
 ): Promise<T> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-command-server-"));
 	const config: GatewayConfig = {
@@ -302,8 +306,8 @@ async function withMonitorGateway<T>(
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
 		...(options.model === null ? {} : { model: options.model ?? { preset: "base" } }),
-		ownerTarget: { origin: OWNER_DM },
-		channels: { "slack:C1": { engagement: "mention-open" } },
+		ownerTarget: options.ownerTarget ?? { origin: OWNER_DM },
+		channels: options.channels ?? { "slack:C1": { engagement: "mention-open" } },
 	};
 	await Bun.write(join(config.gjc.agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n");
 	const database = await Store.open(config.dbPath);
@@ -563,6 +567,141 @@ test("a pruned base-version Slack /monitor row is still not replayed as a monito
 	});
 });
 
+const DISCORD_OWNER_ID = "100000000000000001";
+const DISCORD_OWNER = {
+	origin: { platform: "discord", kind: "dm", conversationId: "d-owner", peerId: DISCORD_OWNER_ID },
+} as const;
+const DISCORD_CHANNEL = { platform: "discord", kind: "channel", conversationId: "C-DISCORD" } as const;
+const DISCORD_CHANNELS = {
+	"slack:C1": { engagement: "mention-open" as const },
+	"discord:C-DISCORD": { engagement: "mention-open" as const },
+};
+const discordEngagement = { mentioned: true, group: true, authorId: DISCORD_OWNER_ID };
+
+test("a pruned base-version Discord /monitor row is not replayed as a monitor mutation", async () => {
+	await withMonitorGateway(
+		async ({ request, database, monitors }) => {
+			const target = monitors[0];
+			if (!target) throw new Error("missing fixture monitor");
+			const messageId = "100000000000000101";
+			const legacyOrigin = {
+				platform: "discord",
+				kind: "dm",
+				conversationId: "d-owner",
+				peerId: DISCORD_OWNER_ID,
+			} as const;
+			const legacyKey = originKey(legacyOrigin);
+			database.transaction((tx) => {
+				expect(
+					database.inbox.enqueue(tx, {
+						messageId,
+						originKey: legacyKey,
+						originRefJson: JSON.stringify(legacyOrigin),
+						body: `/monitor model ${target.name} cheap-fast`,
+						engagementJson: JSON.stringify(discordEngagement),
+					}),
+				).toBe(true);
+				database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
+				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+			});
+			expect(database.inbox.messageExists(messageId)).toBe(false);
+			expect(database.inbox.discordSweptOrigin(messageId)).toBe(legacyKey);
+			const response = await request("discord-legacy-pruned", "chat.send", {
+				origin: legacyOrigin,
+				messageId,
+				text: `/monitor model ${target.name} cheap-fast`,
+				engagement: discordEngagement,
+			});
+			expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: true } });
+			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+			expect(database.outbox.list().filter((row) => row.originKey === legacyKey)).toHaveLength(0);
+		},
+		{ ownerTarget: DISCORD_OWNER, channels: DISCORD_CHANNELS },
+	);
+});
+
+test("a pruned Discord thread-starter /monitor row is not replayed in its parent channel", async () => {
+	await withMonitorGateway(
+		async ({ request, database, monitors }) => {
+			const target = monitors[0];
+			if (!target) throw new Error("missing fixture monitor");
+			const messageId = "100000000000000201";
+			const legacyOrigin = {
+				platform: "discord",
+				kind: "thread",
+				conversationId: messageId,
+				parentId: DISCORD_CHANNEL.conversationId,
+				threadVisibility: "public",
+			} as const;
+			const legacyKey = originKey(legacyOrigin);
+			database.transaction((tx) => {
+				expect(
+					database.inbox.enqueue(tx, {
+						messageId,
+						originKey: legacyKey,
+						originRefJson: JSON.stringify(legacyOrigin),
+						body: `/monitor model ${target.name} cheap-fast`,
+						engagementJson: JSON.stringify(discordEngagement),
+					}),
+				).toBe(true);
+				database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
+				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+			});
+			expect(database.inbox.messageExists(messageId)).toBe(false);
+			expect(database.inbox.discordSweptOrigin(messageId)).toBe(legacyKey);
+			expect(database.inbox.discordSweptStarterParent(messageId)).toBe(DISCORD_CHANNEL.conversationId);
+			const response = await request("discord-thread-starter-pruned", "chat.send", {
+				origin: DISCORD_CHANNEL,
+				messageId,
+				text: `/monitor model ${target.name} cheap-fast`,
+				engagement: discordEngagement,
+			});
+			expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: true } });
+			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+			expect(database.outbox.list().filter((row) => row.originKey === originKey(DISCORD_CHANNEL))).toHaveLength(0);
+		},
+		{ ownerTarget: DISCORD_OWNER, channels: DISCORD_CHANNELS },
+	);
+});
+
+test("a pruned Discord /monitor identity from another origin is rejected", async () => {
+	await withMonitorGateway(
+		async ({ request, database, monitors }) => {
+			const target = monitors[0];
+			if (!target) throw new Error("missing fixture monitor");
+			const messageId = "100000000000000301";
+			const legacyOrigin = {
+				platform: "discord",
+				kind: "channel",
+				conversationId: "C-OTHER",
+			} as const;
+			const legacyKey = originKey(legacyOrigin);
+			database.transaction((tx) => {
+				expect(
+					database.inbox.enqueue(tx, {
+						messageId,
+						originKey: legacyKey,
+						originRefJson: JSON.stringify(legacyOrigin),
+						body: `/monitor model ${target.name} cheap-fast`,
+						engagementJson: JSON.stringify(discordEngagement),
+					}),
+				).toBe(true);
+				database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
+				expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+			});
+			const response = await request("discord-other-origin", "chat.send", {
+				origin: DISCORD_CHANNEL,
+				messageId,
+				text: `/monitor model ${target.name} cheap-fast`,
+				engagement: discordEngagement,
+			});
+			expect(response).toMatchObject({ type: "error", error: { code: "invalid_params" } });
+			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+		},
+		{ ownerTarget: DISCORD_OWNER, channels: DISCORD_CHANNELS },
+	);
+});
+
 test("clearing a model rotates persisted session origins for removed event types", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-reset-removed-"));
 	let database: Store | undefined;
@@ -624,6 +763,147 @@ test("clearing a model rotates persisted session origins for removed event types
 		for (const key of [keptKey, retiredKey])
 			expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "", epoch: 1 });
 		expect(database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId))).toBeUndefined();
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a bulk model reset drains every retired host across further bounded sweep passes", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-reset-bulk-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(home, "gateway.db"));
+		const agentDir = join(home, "agent");
+		await Bun.write(join(agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n");
+		const workspace = join(home, "workspace");
+		const port = new ScriptedSessionPort();
+		attachTestBrokerOwnership(database, port, agentDir);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "digest",
+			trigger: { kind: "cron", schedule: "0 9 * * *" },
+			eventTypes: ["digest.one", "digest.two", "digest.three", "digest.retired"],
+			enabled: true,
+		});
+		const authority = { canonicalAgentDir: agentDir, identity: `gjc:${agentDir}` };
+		const seeded = ["digest.one", "digest.two", "digest.three", "digest.retired"].map((eventType, index) => {
+			const key = originKey(monitorSessionOrigin(monitor.monitorId, eventType));
+			const sessionId = `old-session-${index}`;
+			database?.transaction((tx) => {
+				const recorded = database?.bindings.recordOwnedBinding(tx, {
+					authority,
+					sessionId,
+					originKey: key,
+					epoch: 0,
+					repo: workspace,
+				});
+				if (!recorded) throw new Error("session seed lost to an epoch change");
+			});
+			port.setSessionState(sessionId, { live: true, repo: workspace });
+			return { key, sessionId };
+		});
+		registry.update({ monitorId: monitor.monitorId, model: { preset: "cheap-fast" } });
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: port,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			repo: workspace,
+		});
+		const outcome = await applyMonitorModelCommand(`/monitor model ${monitor.name} default`, {
+			registry,
+			agentDir,
+		});
+		expect(outcome.recreateSessions?.monitorId).toBe(monitor.monitorId);
+		await propagator.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
+		await propagator.retiredSessionSweepSettled();
+		expect(port.closes.map(({ sessionId }) => sessionId).sort()).toEqual(
+			seeded.map(({ sessionId }) => sessionId).sort(),
+		);
+		expect(database.core.metaKeysInRange("monitor_retired_session:", "monitor_retired_session;")).toEqual([]);
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a bulk model reset schedules cleanup passes when a retired-session sweep is already active", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-reset-active-sweep-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(home, "gateway.db"));
+		const agentDir = join(home, "agent");
+		const workspace = join(home, "workspace");
+		const port = new ScriptedSessionPort();
+		attachTestBrokerOwnership(database, port, agentDir);
+		const registry = new MonitorRegistry(database);
+		const first = registry.add({
+			name: "first",
+			trigger: { kind: "cron", schedule: "0 9 * * *" },
+			eventTypes: ["first.one"],
+			enabled: true,
+		});
+		const second = registry.add({
+			name: "second",
+			trigger: { kind: "cron", schedule: "0 10 * * *" },
+			eventTypes: ["second.one", "second.two", "second.three"],
+			enabled: true,
+		});
+		const authority = { canonicalAgentDir: agentDir, identity: `gjc:${agentDir}` };
+		const seed = (monitorId: string, eventTypes: readonly string[], prefix: string) =>
+			eventTypes.map((eventType, index) => {
+				const key = originKey(monitorSessionOrigin(monitorId, eventType));
+				const sessionId = `${prefix}-${index}`;
+				database?.transaction((tx) => {
+					const recorded = database?.bindings.recordOwnedBinding(tx, {
+						authority,
+						sessionId,
+						originKey: key,
+						epoch: 0,
+						repo: workspace,
+					});
+					if (!recorded) throw new Error("session seed lost to an epoch change");
+				});
+				port.setSessionState(sessionId, { live: true, repo: workspace });
+				return sessionId;
+			});
+		const seeded = [
+			...seed(first.monitorId, ["first.one"], "old-first"),
+			...seed(second.monitorId, ["second.one", "second.two", "second.three"], "old-second"),
+		];
+		const turnRunning = port.turnRunning.bind(port);
+		const entered = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		port.turnRunning = async (input) => {
+			if (input.sessionId === "old-first-0") {
+				entered.resolve();
+				await release.promise;
+			}
+			return await turnRunning(input);
+		};
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: port,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			repo: workspace,
+		});
+		await propagator.recreateMonitorSessions(first.monitorId, "model_default_changed");
+		await entered.promise;
+		await propagator.recreateMonitorSessions(second.monitorId, "model_default_changed");
+		release.resolve();
+		await propagator.retiredSessionSweepSettled();
+		expect(port.closes.map(({ sessionId }) => sessionId).sort()).toEqual(seeded.sort());
+		expect(database.core.metaKeysInRange("monitor_retired_session:", "monitor_retired_session;")).toEqual([]);
 	} finally {
 		await propagator?.drain();
 		database?.close();

@@ -2818,6 +2818,18 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
 	const replyToMessageId =
 		typeof params.engagement?.replyTo?.messageId === "string" && params.engagement.replyTo.messageId
@@ -2930,7 +2942,8 @@ async function sendChat(
 			receiptKey &&
 			inboundMessageId &&
 			(options.database.inbox.messageExists(inboundMessageId) ||
-				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined)
+				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined ||
+				(origin.platform === "discord" && sweptDuplicate(inboundMessageId)))
 		) {
 			connection.write({
 				v: PROFILE_VERSION,
@@ -3210,18 +3223,6 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
-	const sweptDuplicate = (id: string): boolean => {
-		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
-		if (sweptOrigin === undefined) return false;
-		if (sweptOrigin === key) return true;
-		if (
-			origin.kind === "channel" &&
-			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
-				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
-		)
-			return true;
-		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
-	};
 	// Discord history returns the original ID even when only an edit triggered a turn.
 	// Both adapter paths render the same text, so match that revision, not every future edit.
 	// Older Discord adapters omit `recovery` during cursor replay; derive the

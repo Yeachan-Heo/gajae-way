@@ -352,6 +352,8 @@ export class MonitorPropagator {
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
 	#reconciling = false;
 	#retiredSweep: Promise<void> | undefined;
+	#retiredSweepPending = false;
+	#retiredSweepDrain = false;
 	/** Shared by inline and background retirement attempts in this process. */
 	#retiringKeys = new Set<string>();
 	/** In-flight dispatch promises per event, for awaitable submission. */
@@ -518,7 +520,7 @@ export class MonitorPropagator {
 		// Retain the durable intent until every bound origin has been rotated; a
 		// crash mid-loop replays the whole idempotent sweep next boot.
 		this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
-		this.#startRetiredSessionSweep();
+		this.#startRetiredSessionSweep(true);
 	}
 
 	/** Recover durable model-clear session resets before any monitor dispatch. */
@@ -2717,20 +2719,46 @@ export class MonitorPropagator {
 	retiredSessionSweepSettled(): Promise<void> {
 		return this.#retiredSweep ?? Promise.resolve();
 	}
-	#startRetiredSessionSweep(): void {
-		if (this.#closing || this.#retiredSweep) return;
+	#startRetiredSessionSweep(drain = false): void {
+		if (this.#closing) return;
+		if (drain) {
+			this.#retiredSweepDrain = true;
+			this.#retiredSweepPending = true;
+		} else if (this.#retiredSweep) {
+			return;
+		} else {
+			this.#retiredSweepPending = true;
+		}
+		if (this.#retiredSweep) return;
 		this.#retiredSweep = this.#sweepRetiredSessions()
 			.catch(() => console.error("monitor retired session sweep failed"))
 			.finally(() => {
 				this.#retiredSweep = undefined;
+				if (this.#retiredSweepPending) this.#startRetiredSessionSweep();
 			});
 	}
 	/** Removed monitors have no future dispatch, but their retired hosts still need cleanup. */
 	async #sweepRetiredSessions(): Promise<void> {
-		await this.#retireRolledSessions();
+		let followingPass = false;
+		while (!this.#closing) {
+			const drain = this.#retiredSweepDrain;
+			this.#retiredSweepPending = false;
+			const more = await this.#retireRolledSessions(undefined, drain && followingPass);
+			if (this.#closing) return;
+			if (this.#retiredSweepPending || (drain && more)) {
+				followingPass = true;
+				continue;
+			}
+			this.#retiredSweepDrain = false;
+			return;
+		}
 	}
-	/** Bound both sweep paths to two attempts, with shared fair ordering and counter repair. */
-	async #retireRolledSessions(sessionOriginKey?: string): Promise<void> {
+	/**
+	 * Bound each sweep path to two attempts, with shared fair ordering and counter repair.
+	 * Returns whether another pass should try still-unattempted retired records; follow-up
+	 * passes only take unattempted records so held hosts do not spin inside one sweep.
+	 */
+	async #retireRolledSessions(sessionOriginKey?: string, unattemptedOnly = false): Promise<boolean> {
 		try {
 			const prefix = sessionOriginKey ? `monitor_retired_session:${sessionOriginKey}:` : "monitor_retired_session:";
 			const records = this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`).flatMap((key) => {
@@ -2776,14 +2804,20 @@ export class MonitorPropagator {
 				});
 				lastAttemptAt = records.length;
 			}
-			for (const pending of records.filter(({ key }) => !this.#retiringKeys.has(key)).slice(0, 2)) {
+			const eligible = records.filter(
+				({ key, record }) => !this.#retiringKeys.has(key) && (!unattemptedOnly || record.lastAttemptAt === undefined),
+			);
+			for (const pending of eligible.slice(0, 2)) {
 				if (this.#closing) break;
 				lastAttemptAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(this.#now(), lastAttemptAt + 1));
 				await this.#attemptRetiredSession(pending, lastAttemptAt);
 			}
+			if (this.#closing) return false;
+			return eligible.slice(2).some(({ record }) => record.lastAttemptAt === undefined);
 		} catch {
 			// Retirement availability must never prevent authoring or monitor recovery.
 			console.error(`monitor retired session sweep for ${sessionOriginKey ?? "all origins"}: outcome=error`);
+			return false;
 		}
 	}
 	/** Final synchronous authorization protects close without taking a dispatch lock. */
