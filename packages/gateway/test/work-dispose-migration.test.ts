@@ -2,6 +2,33 @@ import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
 import { runMigrations } from "../src/store/migrations";
 
+test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates safely", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted','disposed')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);
+		INSERT INTO schema_migrations(version, applied_at) VALUES (44, 'applied');
+		INSERT INTO lane_jobs VALUES ('job-0', 'lane-0', 'work/test', '/tmp/test', 'done', '{}', 'created', 'updated');`);
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 44,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([
+			{ version: 44 },
+			{ version: 45 },
+		]);
+		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
+			{ job_id: "job-0", record_json: "{}" },
+		]);
+	} finally {
+		db.close();
+	}
+});
+
 test("v44 disposition upgrade preserves lane rows and journal sequence with closed state constraints", () => {
 	const db = new Database(":memory:");
 	try {

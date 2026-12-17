@@ -1040,18 +1040,30 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 	if (current < 45) {
 		// Version 5 lane jobs carry retainedReports outside bounded hold history. Promote legacy
 		// no_target holds and undeliverable lane_reports before retention can prune the evidence.
+		// Legacy v44 fixtures may omit some tables; only touch tables that exist.
 		host.withTransaction(() => {
-			const undeliverable = host.database
-				.statement<{
-					report_id: string;
-					child_name: string;
-					child_op_ref: string;
-					body: string;
-					created_at: string;
-				}>(
-					"SELECT report_id, child_name, child_op_ref, body, created_at FROM lane_reports WHERE state = 'undeliverable' ORDER BY report_id",
-				)
-				.all();
+			const tableExists = (name: string) =>
+				Boolean(
+					host.database.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?").get(name),
+				);
+			const hasLaneReports = tableExists("lane_reports");
+			const hasLaneJobs = tableExists("lane_jobs");
+			const hasAttemptRuntime = tableExists("work_attempt_runtime");
+			const hasQuarantine = tableExists("broker_quarantine");
+			const hasJournal = tableExists("work_journal");
+			const undeliverable = hasLaneReports
+				? host.database
+						.statement<{
+							report_id: string;
+							child_name: string;
+							child_op_ref: string;
+							body: string;
+							created_at: string;
+						}>(
+							"SELECT report_id, child_name, child_op_ref, body, created_at FROM lane_reports WHERE state = 'undeliverable' ORDER BY report_id",
+						)
+						.all()
+				: [];
 			const byJob = new Map<string, typeof undeliverable>();
 			for (const row of undeliverable) {
 				const jobId = laneJobDatabaseId(row.child_name);
@@ -1059,27 +1071,33 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				rows.push(row);
 				byJob.set(jobId, rows);
 			}
-			const attemptStmt = host.database.statement<{ record_json: string }>(
-				"SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?",
-			);
-			const quarantineStmt = host.database.statement<{ present: number }>(
-				"SELECT 1 AS present FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?",
-			);
-			const updateStmt = host.database.statement("UPDATE lane_jobs SET record_json = ? WHERE job_id = ?");
-			const hasJournal = Boolean(
-				host.database
-					.statement("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'work_journal'")
-					.get(),
-			);
-			const journalStmt = hasJournal
-				? host.database.statement(
-						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at)
-						 SELECT 'lane_job', ?, 'baseline', ${journalSnapshotSql("lane_job")}, ? FROM lane_jobs WHERE job_id = ?`,
+			const attemptStmt = hasAttemptRuntime
+				? host.database.statement<{ record_json: string }>(
+						"SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?",
 					)
 				: undefined;
-			const jobs = host.database
-				.statement<{ job_id: string; record_json: string }>("SELECT job_id, record_json FROM lane_jobs ORDER BY job_id")
-				.all();
+			const quarantineStmt = hasQuarantine
+				? host.database.statement<{ present: number }>(
+						"SELECT 1 AS present FROM broker_quarantine WHERE kind = 'work' AND subject_id = ?",
+					)
+				: undefined;
+			const updateStmt = hasLaneJobs
+				? host.database.statement("UPDATE lane_jobs SET record_json = ? WHERE job_id = ?")
+				: undefined;
+			const journalStmt =
+				hasJournal && hasLaneJobs
+					? host.database.statement(
+							`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at)
+							 SELECT 'lane_job', ?, 'baseline', ${journalSnapshotSql("lane_job")}, ? FROM lane_jobs WHERE job_id = ?`,
+						)
+					: undefined;
+			const jobs = hasLaneJobs
+				? host.database
+						.statement<{ job_id: string; record_json: string }>(
+							"SELECT job_id, record_json FROM lane_jobs ORDER BY job_id",
+						)
+						.all()
+				: [];
 			for (const row of jobs) {
 				let record: LaneJobRecord;
 				let storedVersion: unknown;
@@ -1109,7 +1127,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				for (const legacy of byJob.get(row.job_id) ?? []) {
 					if (reports.has(legacy.report_id)) continue;
 					const hold = record.holdEvents?.find((event) => event.id === legacy.report_id);
-					const runtime = hold ? undefined : attemptStmt.get(legacy.child_op_ref);
+					const runtime = hold ? undefined : attemptStmt?.get(legacy.child_op_ref);
 					reports.set(legacy.report_id, {
 						id: legacy.report_id,
 						opRef: legacy.child_op_ref,
@@ -1122,7 +1140,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					changed = true;
 				}
 				if (!changed && !(reports.size > 0 && storedVersion !== LANE_JOB_SCHEMA_VERSION)) continue;
-				if (quarantineStmt.get(row.job_id)) continue;
+				if (quarantineStmt?.get(row.job_id)) continue;
 				let serialized: string;
 				try {
 					serialized = JSON.stringify(
@@ -1137,7 +1155,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				} catch {
 					continue;
 				}
-				updateStmt.run(serialized, row.job_id);
+				updateStmt?.run(serialized, row.job_id);
 				journalStmt?.run(row.job_id, new Date().toISOString(), row.job_id);
 			}
 			host.database
