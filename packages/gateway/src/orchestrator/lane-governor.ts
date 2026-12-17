@@ -84,10 +84,8 @@ export type LaneRetireOutcome =
 			readonly sessionId: string;
 			readonly closed: boolean;
 			readonly forced?: boolean;
-			/** Work left on disk because cleanup refused or failed after the session closed. */
+			/** Work left on disk because ignored files are present or cleanup failed after the session closed. */
 			readonly worktreeKept?: string;
-			/** Ignored build-output roots removed with the worktree. */
-			readonly ignoredRemoved?: readonly string[];
 	  }
 	| { readonly retired: false; readonly sessionKey: string; readonly reason: string };
 
@@ -326,6 +324,7 @@ export class LaneGovernor {
 			// the durable lane path and its unpushed commits resumable.
 			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
 			let cleanup: LaneWorktreeCleanup | undefined;
+			let keptWorktreeReason: string | undefined;
 			if (!expected && record?.lane.worktreePath && repositoryPath) {
 				const removeRepository = record.lane.repositoryPath !== undefined;
 				cleanup = {
@@ -336,16 +335,30 @@ export class LaneGovernor {
 					survivors: [],
 					proofDeadlineAt: Date.now() + this.#retireProofTimeoutMs,
 				};
-				if (removeRepository) {
+				// Plain retire never deletes ignored files other than gjc runtime state: when
+				// any other ignored file is present, retire normally and keep the worktree,
+				// branch and repository. Decide before the close so no refusal or late discovery
+				// can leave a closed-session binding.
+				const ignored = await ignoredCheckoutFiles(cleanup.worktreePath);
+				if (ignored) {
+					keptWorktreeReason = ignoredKeptReason(cleanup, ignored);
+					cleanup = undefined;
+				}
+			}
+			if (cleanup) {
+				const removable = cleanup;
+				let survivors: readonly string[] = [];
+				if (removable.removeRepository) {
 					try {
-						assertManagedRepositoryPath(this.#laneRoot, name, cleanup.repository);
+						assertManagedRepositoryPath(this.#laneRoot, name, removable.repository);
 					} catch (error) {
 						const detail = sanitizeDiagnostic(diagnostic(error));
 						this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 						return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
 					}
-					cleanup = { ...cleanup, survivors: await originSurvivorUrls(cleanup.repository) };
+					survivors = await originSurvivorUrls(removable.repository);
 				}
+				cleanup = { ...removable, survivors };
 				// Every check that can refuse runs before the session closes, so a refusal keeps
 				// the lane bound to its open session rather than stranding it on a closed one.
 				const refusal = await preRetireWorktreeCheck(cleanup);
@@ -397,11 +410,10 @@ export class LaneGovernor {
 			// Anything cleanup refuses or fails to finish after the close (a commit racing the
 			// removal) keeps the work on disk while the retirement completes, so no binding is
 			// left pointing at a closed session.
-			let worktreeKept: string | undefined;
-			let ignoredRemoved: readonly string[] = [];
+			let worktreeKept = keptWorktreeReason;
 			if (cleanup) {
 				try {
-					ignoredRemoved = await this.#cleanupWorktree(name, lane.sessionId, cleanup);
+					await this.#cleanupWorktree(name, lane.sessionId, cleanup);
 				} catch (error) {
 					const detail = sanitizeDiagnostic(error instanceof Error ? error.message : String(error));
 					worktreeKept = `worktree cleanup failed: ${detail}`;
@@ -418,7 +430,6 @@ export class LaneGovernor {
 				sessionId: lane.sessionId,
 				closed,
 				...(worktreeKept === undefined ? {} : { worktreeKept }),
-				...(ignoredRemoved.length === 0 ? {} : { ignoredRemoved }),
 			};
 		});
 	}
@@ -797,8 +808,8 @@ export class LaneGovernor {
 		}
 	}
 
-	/** Cleans up a runtime-created worktree and its branch, returning removed ignored build roots. */
-	async #cleanupWorktree(name: string, sessionId: string, cleanup: LaneWorktreeCleanup): Promise<string[]> {
+	/** Cleans up a runtime-created worktree and its branch. Throws when a check refuses or git fails. */
+	async #cleanupWorktree(name: string, sessionId: string, cleanup: LaneWorktreeCleanup): Promise<void> {
 		const { worktreePath, repository, removeRepository } = cleanup;
 		if (removeRepository) assertManagedRepositoryPath(this.#laneRoot, name, repository);
 
@@ -808,14 +819,14 @@ export class LaneGovernor {
 			if (existsSync(worktreePath)) {
 				throw new Error(`${removeRepository ? "managed " : ""}repository is missing while the worktree still exists`);
 			}
-			return [];
+			return;
 		}
 		// Re-prove the worktree holds nothing unkept right before deleting it.
 		const refusal = await preRetireWorktreeCheck(cleanup);
 		if (refusal) throw new Error(refusal);
-		// Non-forced remove refuses untracked gjc runtime state that the cleanup check discounts.
+		// Non-forced remove refuses untracked gjc runtime state that the dirty check discounts.
 		// Delete that state only; tracked changes on the same paths stay dirty and refuse.
-		const ignoredRemoved = await removeGjcRuntimeState(worktreePath);
+		await removeGjcRuntimeState(worktreePath);
 		// Remove the worktree without --force: git refuses if it holds changes the check missed.
 		const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
 
@@ -878,14 +889,13 @@ export class LaneGovernor {
 				);
 			}
 		}
-		if (!removeRepository) return ignoredRemoved;
+		if (!removeRepository) return;
 		const beforeRemove = await nonRemoteRefs(repository);
 		const expected = new Map(settled);
 		expected.delete(branchRef);
 		if (!sameRefMap(beforeRemove, expected))
 			throw new Error("repository refs changed while removing the lane; kept the repository");
 		rmSync(repository, { recursive: true, force: true });
-		return ignoredRemoved;
 	}
 
 	/** `undefined` when no job row exists; `"corrupt"` when one exists but cannot be trusted. */
@@ -1026,7 +1036,7 @@ async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<str
  */
 async function unkeptLaneWork(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
 	const reasons: string[] = [];
-	const dirty = await cleanupCheckout(cleanup.worktreePath);
+	const dirty = await dirtyCheckout(cleanup.worktreePath);
 	if (dirty) reasons.push(dirty);
 	const unlanded = await unlandedLaneCommits(cleanup);
 	if (unlanded) reasons.push(unlanded);
@@ -1214,53 +1224,51 @@ function sameRefMap(left: Map<string, string>, right: Map<string, string>): bool
 	return true;
 }
 
-/** Ignored directories that are regenerable build output, not task work. */
-const REGENERABLE_IGNORED_BUILD_DIRS = new Set([
-	"node_modules",
-	".pnpm-store",
-	".yarn",
-	"dist",
-	"build",
-	"out",
-	"coverage",
-	".cache",
-	".next",
-	".nuxt",
-	".output",
-	".turbo",
-	".parcel-cache",
-	"target",
-	".venv",
-	"venv",
-	"__pycache__",
-	".pytest_cache",
-	".mypy_cache",
-	".ruff_cache",
-]);
-const IGNORED_BUILD_OUTPUT_NOTE =
-	"regenerable build output (node_modules/, dist/, build/, out/, coverage/, target/, .cache/, .next/, .venv/, __pycache__/, ...)";
-
-/** The top-level directory path of a regenerable ignored build output, or undefined for other ignored files. */
-function ignoredBuildRoot(path: string): string | undefined {
-	const directory = path.endsWith("/");
-	const segments = (directory ? path.slice(0, -1) : path).split("/");
-	const end = directory ? segments.length : segments.length - 1;
-	for (let index = 0; index < end; index++) {
-		if (REGENERABLE_IGNORED_BUILD_DIRS.has(segments[index]!)) {
-			return `${segments.slice(0, index + 1).join("/")}/`;
+/**
+ * Ignored files (except gjc runtime state) currently in the worktree, or undefined when
+ * there are none or the checkout cannot be read (the removal check then refuses it).
+ */
+async function ignoredCheckoutFiles(worktreePath: string): Promise<string[] | undefined> {
+	if (!existsSync(worktreePath)) return undefined;
+	const status = await runGit([
+		"-C",
+		worktreePath,
+		"status",
+		"--porcelain=v1",
+		"-z",
+		"--ignored=traditional",
+		"--untracked-files=all",
+	]).catch(() => undefined);
+	if (status?.exitCode !== 0) return undefined;
+	const ignored: string[] = [];
+	const entries = status.stdout.split("\0");
+	for (let index = 0; index < entries.length; index++) {
+		const entry = entries[index];
+		if (!entry) continue;
+		const code = entry.slice(0, 2);
+		if (code === "??" || code === "!!") {
+			const path = entry.slice(3);
+			if (code === "!!" && !gjcSessionRuntimePath(path)) ignored.push(path);
+			continue;
 		}
+		if (code.includes("R") || code.includes("C")) index++;
 	}
-	return undefined;
+	return ignored.length === 0 ? undefined : ignored;
+}
+
+function ignoredKeptReason(cleanup: LaneWorktreeCleanup, ignored: readonly string[]): string {
+	const examples = ignored.slice(0, 5);
+	const more = ignored.length > examples.length ? `, and ${ignored.length - examples.length} more` : "";
+	return `ignored files present: ${ignored.length} ignored path(s) in worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${cleanup.branches.join(", ")}); kept worktree, branch and repository: ${examples.join(", ")}${more}`;
 }
 
 /**
  * Deletes untracked gjc runtime state from a checkout so a non-forced `git worktree remove`
- * agrees with the cleanup check, which discounts exactly these paths. Returns the ignored
- * build-output roots git will delete with the worktree; any other ignored path appearing
- * after the check refuses before removal so it is not deleted silently.
+ * agrees with the dirty check, which discounts exactly these paths. Any other ignored file
+ * appearing after the pre-close check refuses before removal so it is never deleted.
  */
-async function removeGjcRuntimeState(worktreePath: string): Promise<string[]> {
-	if (!existsSync(worktreePath)) return [];
+async function removeGjcRuntimeState(worktreePath: string): Promise<void> {
+	if (!existsSync(worktreePath)) return;
 	const status = await runGit([
 		"-C",
 		worktreePath,
@@ -1271,7 +1279,6 @@ async function removeGjcRuntimeState(worktreePath: string): Promise<string[]> {
 		"--untracked-files=all",
 	]);
 	if (status.exitCode !== 0) throw new Error(status.stderr.trim() || `git status exited ${status.exitCode}`);
-	const ignoredRoots = new Set<string>();
 	const blocking: string[] = [];
 	const entries = status.stdout.split("\0");
 	for (let index = 0; index < entries.length; index++) {
@@ -1284,39 +1291,34 @@ async function removeGjcRuntimeState(worktreePath: string): Promise<string[]> {
 				rmSync(join(worktreePath, path), { recursive: true, force: true });
 				continue;
 			}
-			if (code === "!!") {
-				const root = ignoredBuildRoot(path);
-				if (root) ignoredRoots.add(root);
-				else blocking.push(path);
-			}
+			if (code === "!!") blocking.push(path);
 			continue;
 		}
 		if (code.includes("R") || code.includes("C")) index++;
 	}
 	if (blocking.length > 0) {
 		const named = blocking
-			.slice(0, 10)
+			.slice(0, 5)
 			.map((path) => path)
 			.join(", ");
-		const more = blocking.length > 10 ? `, and ${blocking.length - 10} more` : "";
+		const more = blocking.length > 5 ? `, and ${blocking.length - 5} more` : "";
 		throw new Error(
-			`ignored checkout at ${worktreePath}: ${blocking.length} ignored path(s) outside ${IGNORED_BUILD_OUTPUT_NOTE} appeared while cleanup prepared removal: ${named}${more}`,
+			`ignored files present: ${blocking.length} ignored path(s) in worktree ${worktreePath} appeared during cleanup; kept the worktree: ${named}${more}`,
 		);
 	}
-	return [...ignoredRoots].sort();
 }
 
 type CheckoutReadout =
 	| { readonly ok: false; readonly reason: string }
-	| { readonly ok: true; readonly changes: string[]; readonly ignored: string[] };
+	| { readonly ok: true; readonly changes: string[] };
 
-async function readCheckout(repo: string, includeIgnored: boolean): Promise<CheckoutReadout> {
+async function readCheckout(repo: string): Promise<CheckoutReadout> {
 	let root: string;
 	try {
 		root = realpathSync(repo);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
-		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, changes: [], ignored: [] };
+		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, changes: [] };
 		return { ok: false, reason: diagnostic(error) };
 	}
 	let uninspectable: string | undefined;
@@ -1331,7 +1333,7 @@ async function readCheckout(repo: string, includeIgnored: boolean): Promise<Chec
 	}
 	if (uninspectable !== undefined) {
 		const leftovers = workEntries(root);
-		if (leftovers === 0) return { ok: true, changes: [], ignored: [] };
+		if (leftovers === 0) return { ok: true, changes: [] };
 		const contents =
 			leftovers === undefined
 				? "its contents cannot be listed"
@@ -1340,15 +1342,7 @@ async function readCheckout(repo: string, includeIgnored: boolean): Promise<Chec
 	}
 	let status: Awaited<ReturnType<typeof runGit>>;
 	try {
-		status = await runGit([
-			"-C",
-			repo,
-			"status",
-			"--porcelain=v1",
-			"-z",
-			...(includeIgnored ? ["--ignored=traditional"] : []),
-			"--untracked-files=all",
-		]);
+		status = await runGit(["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
 	} catch (error) {
 		return { ok: false, reason: diagnostic(error) };
 	}
@@ -1357,21 +1351,15 @@ async function readCheckout(repo: string, includeIgnored: boolean): Promise<Chec
 	// `-z` entries are `XY path`; a rename or copy carries its source path as the next entry.
 	const entries = status.stdout.split("\0");
 	const changes: string[] = [];
-	const ignored: string[] = [];
 	for (let index = 0; index < entries.length; index++) {
 		const entry = entries[index];
 		if (!entry) continue;
 		const code = entry.slice(0, 2);
 		if (code.includes("R") || code.includes("C")) index++;
-		const path = entry.slice(3);
-		if ((code === "??" || code === "!!") && gjcSessionRuntimePath(path)) continue;
-		if (code === "!!") {
-			ignored.push(path);
-			continue;
-		}
+		if (code === "??" && gjcSessionRuntimePath(entry.slice(3))) continue;
 		changes.push(entry);
 	}
-	return { ok: true, changes, ignored };
+	return { ok: true, changes };
 }
 
 /**
@@ -1385,41 +1373,14 @@ async function readCheckout(repo: string, includeIgnored: boolean): Promise<Chec
  * Every other outcome holds the lane with a diagnostic, including an inaccessible ancestor,
  * unsafe ownership, a dangling `.git` pointer beside files, and an unreadable directory.
  * An untracked file that gjc wrote as session runtime state is not a change; a tracked
- * change on such a path still is. Ignored files are not changes here: release and abandon
- * never delete the checkout. Retire cleanup checks them separately.
+ * change on such a path still is. Ignored files are not changes here; plain retire handles
+ * them separately by keeping the worktree when any are present.
  */
 export async function dirtyCheckout(repo: string): Promise<string | undefined> {
-	const readout = await readCheckout(repo, false);
+	const readout = await readCheckout(repo);
 	if (!readout.ok) return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(readout.reason)}`;
 	if (readout.changes.length === 0) return undefined;
 	return `dirty checkout at ${repo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
-}
-
-/**
- * Retire cleanup additionally refuses ignored paths outside regenerable build output, which
- * git would otherwise delete with the worktree. Ignored build output is allowed, deleted with
- * the worktree and reported in the retirement result.
- */
-async function cleanupCheckout(repo: string): Promise<string | undefined> {
-	const readout = await readCheckout(repo, true);
-	if (!readout.ok) return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(readout.reason)}`;
-	const reasons: string[] = [];
-	if (readout.changes.length > 0)
-		reasons.push(
-			`dirty checkout at ${repo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`,
-		);
-	const blocking = readout.ignored.filter((path) => ignoredBuildRoot(path) === undefined);
-	if (blocking.length > 0) {
-		const named = blocking
-			.slice(0, 10)
-			.map((path) => path)
-			.join(", ");
-		const more = blocking.length > 10 ? `, and ${blocking.length - 10} more` : "";
-		reasons.push(
-			`ignored checkout at ${repo}: ${blocking.length} ignored path(s) outside ${IGNORED_BUILD_OUTPUT_NOTE} would be deleted with the worktree: ${named}${more}; move or delete them before retiring. Ignored build output is deleted with the worktree and reported in ignoredRemoved`,
-		);
-	}
-	return reasons.length === 0 ? undefined : reasons.join("; ");
 }
 
 /**

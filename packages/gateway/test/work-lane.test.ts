@@ -11307,13 +11307,13 @@ test("operator retire refuses a detached lane commit not saved elsewhere", async
 	}
 });
 
-test("operator retire refuses ignored files and keeps the worktree and session intact", async () => {
+test("operator retire keeps hand-written ignored files at depth and retires with worktreeKept", async () => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("retire-ignored");
 	try {
 		const defaultBranch = gitTest(bareRepo, "symbolic-ref", "--short", "HEAD").stdout.trim();
-		await Bun.write(join(repoDir, ".gitignore"), "secret.env\n");
+		await Bun.write(join(repoDir, ".gitignore"), "build/\n.venv/\ntarget/\nout/\n");
 		expect(gitTest(repoDir, "add", ".gitignore").exitCode).toBe(0);
-		expect(gitTest(repoDir, "commit", "-q", "-m", "ignore secret").exitCode).toBe(0);
+		expect(gitTest(repoDir, "commit", "-q", "-m", "ignore hand-written dirs").exitCode).toBe(0);
 		expect(gitTest(repoDir, "push", "-q", bareRepo, `HEAD:refs/heads/${defaultBranch}`).exitCode).toBe(0);
 
 		const f = await fixture();
@@ -11324,35 +11324,45 @@ test("operator retire refuses ignored files and keeps the worktree and session i
 		const worktreePath = job.lane.worktreePath;
 		const repository = job.lane.repositoryPath;
 		if (!repository) throw new Error("managed repository missing");
-		await Bun.write(join(worktreePath, "secret.env"), "KEEP=1\n");
+		const kept = [
+			["docs/build/handwritten-notes.txt", "notes\n"],
+			[".venv/lib/site-packages/mod.py", "patched = True\n"],
+			["data/target/labels.csv", "id,label\n"],
+			["experiments/out/results.json", "{}\n"],
+		] as const;
+		for (const [file, content] of kept) await Bun.write(join(worktreePath, file), content);
+		const closesBefore = f.port.closes.length;
+		const beforeBinding = f.db.bindings.getSessionRecord(workSessionKey(name));
 
 		f.port.complete(result.opRef, "test complete");
 		await until(() => f.db.work.workAttemptOpen().length === 0);
-		const before = retireState(f, name);
 		const retired = await f.lanes.retire(name, "operator");
-		expect(retired.retired).toBe(false);
-		if (!retired.retired) {
-			expect(retired.reason).toContain("ignored checkout");
-			expect(retired.reason).toContain("secret.env");
-			expect(retired.reason).toContain(
-				"Ignored build output is deleted with the worktree and reported in ignoredRemoved",
-			);
+		expect(retired.retired).toBe(true);
+		if (retired.retired) {
+			expect(retired.closed).toBe(true);
+			expect(retired.worktreeKept).toContain("ignored files present");
+			expect(retired.worktreeKept).toContain("4 ignored path(s)");
+			expect(retired.worktreeKept).toContain(`repository ${repository}`);
 		}
-		expectRetireRefusedIntact(f, name, before);
-		expect(await Bun.file(join(worktreePath, "secret.env")).text()).toBe("KEEP=1\n");
+		for (const [file, content] of kept) expect(await Bun.file(join(worktreePath, file)).text()).toBe(content);
+		expect(existsSync(repository)).toBe(true);
 		expect(gitTest(repository, "show-ref", "--verify", `refs/heads/${managedLaneBranchName(name)}`).exitCode).toBe(0);
+		expect(f.port.closes).toHaveLength(closesBefore + 1);
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "").toBe("");
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.epoch).toBe((beforeBinding?.epoch ?? -1) + 1);
+		expect(f.db.bindings.workLaneRows().some((row) => row.origin_key === workSessionKey(name))).toBe(false);
 	} finally {
 		await cleanup();
 	}
 });
 
-test("operator retire removes ignored build output like node_modules and reports it", async () => {
+test("operator retire keeps a node_modules lane with worktreeKept instead of refusing", async () => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("retire-build-output");
 	try {
 		const defaultBranch = gitTest(bareRepo, "symbolic-ref", "--short", "HEAD").stdout.trim();
-		await Bun.write(join(repoDir, ".gitignore"), "node_modules/\ncoverage/\n");
+		await Bun.write(join(repoDir, ".gitignore"), "node_modules/\n");
 		expect(gitTest(repoDir, "add", ".gitignore").exitCode).toBe(0);
-		expect(gitTest(repoDir, "commit", "-q", "-m", "ignore build output").exitCode).toBe(0);
+		expect(gitTest(repoDir, "commit", "-q", "-m", "ignore node_modules").exitCode).toBe(0);
 		expect(gitTest(repoDir, "push", "-q", bareRepo, `HEAD:refs/heads/${defaultBranch}`).exitCode).toBe(0);
 
 		const f = await fixture();
@@ -11363,19 +11373,22 @@ test("operator retire removes ignored build output like node_modules and reports
 		const worktreePath = job.lane.worktreePath;
 		const repository = job.lane.repositoryPath;
 		if (!repository) throw new Error("managed repository missing");
-		const beforeBinding = f.db.bindings.getSessionRecord(workSessionKey(name));
 		await Bun.write(join(worktreePath, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
-		await Bun.write(join(worktreePath, "coverage", "lcov.info"), "TN:\n");
+		const beforeBinding = f.db.bindings.getSessionRecord(workSessionKey(name));
 
 		f.port.complete(result.opRef, "test complete");
 		await until(() => f.db.work.workAttemptOpen().length === 0);
 		const retired = await f.lanes.retire(name, "operator");
 		expect(retired.retired).toBe(true);
 		if (retired.retired) {
-			expect(retired.ignoredRemoved).toEqual(["coverage/", "node_modules/"]);
+			expect(retired.worktreeKept).toContain("ignored files present");
+			expect(retired.worktreeKept).toContain("1 ignored path(s)");
+			expect(retired.worktreeKept).toContain("node_modules/pkg/index.js");
 		}
-		expect(existsSync(worktreePath)).toBe(false);
-		expect(existsSync(repository)).toBe(false);
+		expect(await Bun.file(join(worktreePath, "node_modules", "pkg", "index.js")).text()).toBe("module.exports = 1;\n");
+		expect(existsSync(worktreePath)).toBe(true);
+		expect(existsSync(repository)).toBe(true);
+		expect(gitTest(repository, "show-ref", "--verify", `refs/heads/${managedLaneBranchName(name)}`).exitCode).toBe(0);
 		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "").toBe("");
 		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.epoch).toBe((beforeBinding?.epoch ?? -1) + 1);
 	} finally {
@@ -11384,8 +11397,14 @@ test("operator retire removes ignored build output like node_modules and reports
 });
 
 test("operator retire removes untracked gjc runtime state before a non-forced worktree remove", async () => {
-	const { bareRepo, cleanup } = await bareRepoFixture("retire-runtime");
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("retire-runtime");
 	try {
+		const defaultBranch = gitTest(bareRepo, "symbolic-ref", "--short", "HEAD").stdout.trim();
+		await Bun.write(join(repoDir, ".gitignore"), ".gjc/*\n");
+		expect(gitTest(repoDir, "add", ".gitignore").exitCode).toBe(0);
+		expect(gitTest(repoDir, "commit", "-q", "-m", "ignore gjc runtime").exitCode).toBe(0);
+		expect(gitTest(repoDir, "push", "-q", bareRepo, `HEAD:refs/heads/${defaultBranch}`).exitCode).toBe(0);
+
 		const f = await fixture();
 		const name = "retire-runtime";
 		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
@@ -11402,6 +11421,7 @@ test("operator retire removes untracked gjc runtime state before a non-forced wo
 		await until(() => f.db.work.workAttemptOpen().length === 0);
 		const retired = await f.lanes.retire(name, "operator");
 		expect(retired.retired).toBe(true);
+		if (retired.retired) expect(retired.worktreeKept).toBeUndefined();
 		expect(existsSync(worktreePath)).toBe(false);
 		expect(existsSync(repository)).toBe(false);
 		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "").toBe("");
