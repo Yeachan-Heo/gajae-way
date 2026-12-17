@@ -476,6 +476,55 @@ export class MonitorPropagator {
 	}
 
 	/**
+	 * Recreates every bound monitor session origin for this monitor. Used when a
+	 * monitor's explicit model override is cleared while no gateway default remains:
+	 * `session.setModel` can apply a new model but cannot unset one, so an existing
+	 * bound session would otherwise keep running the old model. Rotation is
+	 * serialized per origin with dispatch and retires the old host through the
+	 * existing idle-fenced cleanup path.
+	 */
+	async recreateMonitorSessions(monitorId: string, reason: string): Promise<void> {
+		const monitor = this.#registry.get(monitorId);
+		if (!monitor) return;
+		const eventTypes = new Set<string>(monitor.eventTypes);
+		eventTypes.add(CATCH_ALL_EVENT_ORIGIN.conversationId);
+		for (const eventType of eventTypes) {
+			const origin = monitorOriginForEvent(monitor, eventType);
+			const key = originKey(origin);
+			await this.#sessionPort.runExclusive(key, async () => {
+				const current = this.#database.bindings.getSessionRecord(key);
+				if (!current?.sessionId) return;
+				const retired = {
+					sessionId: current.sessionId,
+					epoch: current.epoch,
+					retiredAt: this.#now(),
+				};
+				this.#database.transaction((tx) => {
+					this.#database.core.metaSet(`monitor_retired_session:${key}:${current.sessionId}`, JSON.stringify(retired));
+					this.#database.core.metaDelete(monitorContextBudgetArmKey(key));
+					this.#database.core.metaDelete(monitorRollHandoffKey(key));
+					this.#database.bindings.rotateEpoch(tx, key, JSON.stringify(origin));
+				});
+				this.#appliedModels.delete(current.sessionId);
+				this.#appliedServiceTiers.delete(current.sessionId);
+				const state = this.#safetyState(key);
+				state.pendingRoll = undefined;
+				state.lastContextTokens = undefined;
+				state.stalledSessionId = undefined;
+				state.contextFailures = 0;
+				state.executorFailures = 0;
+				state.orphanedExecutorFailures = 0;
+				state.protocolFailures = 0;
+				state.busyFailures = 0;
+				state.priorRunBusyFailures = 0;
+				state.turns = 0;
+				console.info(`monitor session recreated for ${key} (monitor ${monitor.monitorId}): reason=${reason}`);
+			});
+		}
+		this.#startRetiredSessionSweep();
+	}
+
+	/**
 	 * Event payload as the authoring turn sees it. A `memory.debloat` event is
 	 * scanned at dispatch, not at fire, so the list reflects the corpus the turn
 	 * will actually edit and the cron tick never blocks on a tree walk.

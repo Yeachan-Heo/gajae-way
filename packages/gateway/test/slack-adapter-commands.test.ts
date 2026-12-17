@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { SlackWebApi } from "../../adapter-slack/src/api";
+import { type SlackHistoryPage, SlackWebApi } from "../../adapter-slack/src/api";
 import { type SlackInboundMessage, startSlackAdapter } from "../../adapter-slack/src/main";
 import type { WebSocketLike } from "../../adapter-slack/src/socket";
 import { GajaewayClient } from "../../sdk/src/client";
@@ -14,6 +14,7 @@ import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.f
 
 class CommandApi extends SlackWebApi {
 	readonly posts: { channel: string; text: string; threadTs?: string }[] = [];
+	readonly history: SlackInboundMessage[] = [];
 
 	constructor() {
 		super("unused", async () => {
@@ -35,6 +36,23 @@ class CommandApi extends SlackWebApi {
 
 	override async connectionsOpen() {
 		return { url: "wss://slack.invalid" };
+	}
+
+	override async conversationsHistory(
+		channel: string,
+		options: { oldest?: string; latest?: string; cursor?: string; limit?: number; inclusive?: boolean } = {},
+	): Promise<SlackHistoryPage> {
+		const messages = this.history.filter(
+			(message) =>
+				message.channel === channel && (options.oldest === undefined || Number(message.ts) > Number(options.oldest)),
+		);
+		return {
+			messages: [...messages].sort((a, b) => Number(b.ts) - Number(a.ts)) as unknown as readonly Record<
+				string,
+				unknown
+			>[],
+			has_more: false,
+		};
 	}
 
 	override async postMessage(channel: string, text: string, threadTs?: string) {
@@ -399,6 +417,58 @@ test("Slack passes /monitor model through as a text command and honors owner aut
 		});
 		expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toBeUndefined();
 		expect(port.sends).toHaveLength(0);
+
+		await eventually(() =>
+			database.outbox.list().some((row) => row.originKey === "slack/channel/C1" && row.state === "confirmed"),
+		);
+		adapter.socket.stop();
+		adapter.recovery.stop();
+		adapter.gateway.stop();
+		adapter = undefined;
+
+		const replayApi = new CommandApi();
+		replayApi.history.push(message("1.0", "<@UBOT> /monitor model hourly-digest cheap-fast"));
+		const replayCursorPath = join(home, "recovery-replay.json");
+		await Bun.write(
+			replayCursorPath,
+			JSON.stringify({ recoveredThrough: { C1: "0.0" }, knownDms: {}, quarantined: {}, deadLetters: [] }),
+		);
+		const replaySocket = new CommandSocket();
+		let replayAdapter: Awaited<ReturnType<typeof startSlackAdapter>> | undefined;
+		let replayClient: GajaewayClient | undefined;
+		try {
+			replayAdapter = await startSlackAdapter(
+				{
+					botToken: "xoxb-test",
+					appToken: "xapp-test",
+					botTokenFile: "bot",
+					appTokenFile: "app",
+					configPath: join(home, "adapter-slack.json"),
+					gatewaySocket: config.socketPath,
+				},
+				{
+					api: replayApi,
+					connectGateway: async () => {},
+					recoveryCursorPath: replayCursorPath,
+					socketFactory: () => {
+						queueMicrotask(() => replaySocket.onopen?.({}));
+						return replaySocket;
+					},
+				},
+			);
+			replayAdapter.gateway.onConnected = undefined;
+			replayAdapter.recovery.stop();
+			replayClient = await GajaewayClient.connectSocket(config.socketPath);
+			replayAdapter.gateway.adoptClient(replayClient);
+			expect(await replayAdapter.recoverMissedMessages()).toBe(true);
+			expect(replayApi.posts).toHaveLength(0);
+			expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toBeUndefined();
+		} finally {
+			replayAdapter?.socket.stop();
+			replayAdapter?.recovery.stop();
+			replayAdapter?.gateway.stop();
+			await replayClient?.close();
+		}
 	} finally {
 		adapter?.socket.stop();
 		adapter?.recovery.stop();

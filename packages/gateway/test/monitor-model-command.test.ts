@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
-import type { MonitorRecord } from "@gajae-gateway/protocol";
+import { type MonitorRecord, monitorSessionOrigin, originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { applyMonitorModelCommand } from "../src/server/monitor-model-command";
@@ -65,6 +65,45 @@ describe("applyMonitorModelCommand", () => {
 				configModel: { preset: "base" },
 			});
 			expect(plain.text).toContain("default model");
+		});
+	});
+
+	test("show omits the private choice inventory in shared origins", async () => {
+		await withRegistry([{ name: "hourly-digest", model: "z-ai/glm-5.3" }], async (ctx) => {
+			const outcome = await applyMonitorModelCommand("/monitor model hourly-digest", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+				sharedOrigin: true,
+			});
+			expect(outcome.text).toContain("hourly-digest");
+			expect(outcome.text).toContain("z-ai/glm-5.3");
+			expect(outcome.text).not.toContain("choices");
+			expect(outcome.text).not.toContain("cheap-fast");
+			expect(outcome.text).not.toContain("frontier-heavy");
+			expect(outcome.text).not.toContain("base");
+		});
+	});
+
+	test("tracks effective model change and requests session recreation only when clearing to an unconfigured default", async () => {
+		await withRegistry([{ name: "hourly-digest", model: { preset: "frontier-heavy" } }], async (ctx) => {
+			const monitorId = ctx.monitors[0]?.monitorId as string;
+			const unchanged = await applyMonitorModelCommand("/monitor model hourly-digest default", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "frontier-heavy" },
+			});
+			expect(unchanged.changed?.monitorId).toBe(monitorId);
+			expect(unchanged.effectiveModelChanged).toBeUndefined();
+			expect(unchanged.recreateSessions).toBeUndefined();
+
+			ctx.registry.update({ monitorId, model: { preset: "frontier-heavy" } });
+			const cleared = await applyMonitorModelCommand("/monitor model hourly-digest default", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+			});
+			expect(cleared.effectiveModelChanged).toBe(true);
+			expect(cleared.recreateSessions?.monitorId).toBe(monitorId);
 		});
 	});
 
@@ -199,7 +238,9 @@ async function withMonitorGateway<T>(
 		monitors: MonitorRecord[];
 		request: (id: string, verb: string, params?: unknown) => Promise<Record<string, unknown>>;
 		replyText: (id: string) => Promise<string>;
+		seedSession: (key: string, sessionId: string, epoch?: number) => void;
 	}) => Promise<T>,
+	options: { readonly model?: GatewayConfig["model"] | null } = {},
 ): Promise<T> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-command-server-"));
 	const config: GatewayConfig = {
@@ -210,7 +251,7 @@ async function withMonitorGateway<T>(
 		socketPath: join(home, "gateway.sock"),
 		dbPath: join(home, "gateway.db"),
 		logVerbosity: "info",
-		model: { preset: "base" },
+		...(options.model === null ? {} : { model: options.model ?? { preset: "base" } }),
 		ownerTarget: { origin: OWNER_DM },
 		channels: { "slack:C1": { engagement: "mention-open" } },
 	};
@@ -218,6 +259,19 @@ async function withMonitorGateway<T>(
 	const database = await Store.open(config.dbPath);
 	const port = new ScriptedSessionPort();
 	attachTestBrokerOwnership(database, port, config.gjc.agentDir);
+	const authority = { canonicalAgentDir: config.gjc.agentDir, identity: `gjc:${config.gjc.agentDir}` };
+	const seedSession = (key: string, sessionId: string, epoch = 0): void => {
+		database.transaction((tx) => {
+			const recorded = database.bindings.recordOwnedBinding(tx, {
+				authority,
+				sessionId,
+				originKey: key,
+				epoch,
+				repo: join(home, "workspace"),
+			});
+			if (!recorded) throw new Error("session seed lost to an epoch change");
+		});
+	};
 	const registry = new MonitorRegistry(database);
 	const monitors = [
 		registry.add({
@@ -275,7 +329,7 @@ async function withMonitorGateway<T>(
 			const frame = frames.at(-1) as { payload?: { text?: string } } | undefined;
 			return String(frame?.payload?.text ?? "");
 		};
-		return await body({ client: connected, database, monitors, request, replyText });
+		return await body({ client: connected, database, monitors, request, replyText, seedSession });
 	} finally {
 		client?.close();
 		try {
@@ -296,7 +350,7 @@ test("/monitor model over chat.send shows, updates and clears a monitor's model 
 		if (!target) throw new Error("missing fixture monitor");
 		expect(
 			await request("show", "chat.send", {
-				origin: SLACK_ORIGIN,
+				origin: OWNER_DM,
 				text: `/monitor model ${target.name}`,
 				engagement: as(OWNER_ID),
 			}),
@@ -305,6 +359,18 @@ test("/monitor model over chat.send shows, updates and clears a monitor's model 
 		expect(shown).toContain("default model");
 		expect(shown).toContain("cheap-fast");
 		expect(shown).toContain("base");
+
+		expect(
+			await request("show-shared", "chat.send", {
+				origin: SLACK_ORIGIN,
+				text: `/monitor model ${target.name}`,
+				engagement: as(OWNER_ID),
+			}),
+		).toMatchObject({ type: "response", result: { engaged: true } });
+		const sharedShown = await replyText("show-shared");
+		expect(sharedShown).toContain("default model");
+		expect(sharedShown).not.toContain("cheap-fast");
+		expect(sharedShown).not.toContain("base");
 
 		expect(
 			await request("set", "chat.send", {
@@ -325,6 +391,87 @@ test("/monitor model over chat.send shows, updates and clears a monitor's model 
 		).toMatchObject({ type: "response", result: { engaged: true } });
 		expect(await replyText("clear")).toContain("preset cheap-fast → default model");
 		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+	});
+});
+
+test("clearing a monitor override without a gateway default recreates its bound session before replying", async () => {
+	await withMonitorGateway(
+		async ({ request, replyText, database, monitors, seedSession }) => {
+			const target = monitors[0];
+			if (!target) throw new Error("missing fixture monitor");
+			const registry = new MonitorRegistry(database);
+			registry.update({ monitorId: target.monitorId, model: { preset: "cheap-fast" } });
+			const key = originKey(monitorSessionOrigin(target.monitorId, "digest.hourly"));
+			seedSession(key, "old-session");
+			expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "old-session", epoch: 0 });
+
+			expect(
+				await request("clear", "chat.send", {
+					origin: SLACK_ORIGIN,
+					text: `/monitor model ${target.name} default`,
+					engagement: as(OWNER_ID),
+				}),
+			).toMatchObject({ type: "response", result: { engaged: true } });
+			expect(await replyText("clear")).toContain("preset cheap-fast → default model");
+			expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "", epoch: 1 });
+			expect(registry.get(target.monitorId)?.model).toBeUndefined();
+		},
+		{ model: null },
+	);
+});
+
+test("clearing an override equal to the gateway default leaves its bound session intact", async () => {
+	await withMonitorGateway(async ({ request, replyText, database, monitors, seedSession }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		const registry = new MonitorRegistry(database);
+		registry.update({ monitorId: target.monitorId, model: { preset: "base" } });
+		const key = originKey(monitorSessionOrigin(target.monitorId, "digest.hourly"));
+		seedSession(key, "old-session");
+
+		expect(
+			await request("clear", "chat.send", {
+				origin: SLACK_ORIGIN,
+				text: `/monitor model ${target.name} default`,
+				engagement: as(OWNER_ID),
+			}),
+		).toMatchObject({ type: "response", result: { engaged: true } });
+		await replyText("clear");
+		expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "old-session", epoch: 0 });
+	});
+});
+
+test("a replayed /monitor command reuses its persisted outcome and delivery identity", async () => {
+	await withMonitorGateway(async ({ request, replyText, database, monitors, client }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		const messageId = "C1:900.0";
+		const params = {
+			origin: SLACK_ORIGIN,
+			messageId,
+			text: `/monitor model ${target.name} cheap-fast`,
+			engagement: as(OWNER_ID),
+		};
+		const first = await request("first", "chat.send", params);
+		const turnId = (first.result as { turnId?: string } | undefined)?.turnId;
+		expect(typeof turnId).toBe("string");
+		expect(await replyText("first")).toContain("default model → preset cheap-fast");
+		const registry = new MonitorRegistry(database);
+		expect(registry.get(target.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+		expect(database.outbox.list().filter((row) => row.originKey === "slack/channel/C1")).toHaveLength(1);
+
+		registry.update({ monitorId: target.monitorId, model: "z-ai/glm-5.3" });
+		const repliesBefore = client.frames.filter(
+			(frame) => frame.type === "event" && frame.event === "chat.message",
+		).length;
+		const second = await request("second", "chat.send", params);
+		expect(second).toMatchObject({ type: "response", result: { turnId, engaged: true } });
+		expect(registry.get(target.monitorId)?.model).toBe("z-ai/glm-5.3");
+		await Bun.sleep(20);
+		expect(client.frames.filter((frame) => frame.type === "event" && frame.event === "chat.message").length).toBe(
+			repliesBefore,
+		);
+		expect(database.outbox.list().filter((row) => row.originKey === "slack/channel/C1")).toHaveLength(1);
 	});
 });
 

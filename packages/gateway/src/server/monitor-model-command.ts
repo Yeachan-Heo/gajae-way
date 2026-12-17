@@ -9,12 +9,72 @@ export interface MonitorModelCommandContext {
 	readonly agentDir?: string;
 	readonly configModel?: GjcModelSelection;
 	readonly providerModels?: readonly string[];
+	/** Shared channels must not expose the owner's private model-choice inventory. */
+	readonly sharedOrigin?: boolean;
 }
 
 export interface MonitorModelCommandOutcome {
 	readonly text: string;
 	/** Present only when the registry was updated, so the caller can refresh monitor runtime state. */
 	readonly changed?: MonitorRecord;
+	/** True only when the monitor's effective model (override or gateway default) actually changed. */
+	readonly effectiveModelChanged?: boolean;
+	/** Present when an explicit override was cleared and no gateway default remains; bound sessions must be recreated. */
+	readonly recreateSessions?: MonitorRecord;
+}
+
+export interface MonitorModelCommandReceipt {
+	readonly text: string;
+	readonly turnId: string;
+	readonly deliveryId: string;
+	readonly replyToMessageId?: string;
+	readonly effect?: {
+		readonly monitorId: string;
+		readonly model: GjcModelSelection | null;
+		readonly effectiveModelChanged: boolean;
+		readonly recreatedSessions: boolean;
+	};
+}
+
+export function monitorModelCommandReceiptKey(originKey: string, messageId: string): string {
+	return `monitor_model_command_receipt:${JSON.stringify([originKey, messageId])}`;
+}
+
+export function parseMonitorModelCommandReceipt(raw: string | undefined): MonitorModelCommandReceipt | undefined {
+	if (raw === undefined) return undefined;
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+		const record = value as Record<string, unknown>;
+		if (
+			typeof record.text !== "string" ||
+			typeof record.turnId !== "string" ||
+			!record.turnId ||
+			typeof record.deliveryId !== "string" ||
+			!record.deliveryId
+		)
+			return undefined;
+		const replyToMessageId =
+			typeof record.replyToMessageId === "string" && record.replyToMessageId ? record.replyToMessageId : undefined;
+		return {
+			text: record.text,
+			turnId: record.turnId,
+			deliveryId: record.deliveryId,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function sameModelSelection(left: GjcModelSelection | undefined, right: GjcModelSelection | undefined): boolean {
+	if (left === undefined || right === undefined) return left === right;
+	if (typeof left === "string" || typeof right === "string") return left === right;
+	return left.preset === right.preset;
+}
+
+function effectiveModel(monitor: MonitorRecord, context: MonitorModelCommandContext): GjcModelSelection | undefined {
+	return (monitor.model as GjcModelSelection | undefined) ?? context.configModel;
 }
 
 const USAGE = "usage: `/monitor model <name|id> [<preset-or-selector>|default]`";
@@ -33,8 +93,10 @@ async function describeMonitor(
 	monitor: MonitorRecord,
 	context: MonitorModelCommandContext,
 ): Promise<MonitorModelCommandOutcome> {
-	const choices = await listModelChoices(context.agentDir, context.configModel, context.providerModels ?? []);
 	const current = monitor.model ? describeSelection(monitor.model) : DEFAULT_MODEL_LABEL;
+	if (context.sharedOrigin)
+		return { text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**.` };
+	const choices = await listModelChoices(context.agentDir, context.configModel, context.providerModels ?? []);
 	const choiceText = choices.length ? choices.join(", ") : "(none)";
 	return {
 		text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**. choices: ${choiceText}`,
@@ -86,11 +148,20 @@ export async function applyMonitorModelCommand(
 	// biome-ignore lint/style/noNonNullAssertion: length checked above
 	const monitor = matches[0]!;
 	const before = monitor.model ? describeSelection(monitor.model) : DEFAULT_MODEL_LABEL;
+	const beforeEffective = effectiveModel(monitor, context);
 
 	if (selectionToken === "default") {
 		const updated = context.registry.update({ monitorId: monitor.monitorId, model: undefined });
 		if (!updated) return notFound(target);
-		return { text: `🦞 monitor **${updated.name}**: ${before} → ${DEFAULT_MODEL_LABEL}`, changed: updated };
+		const afterEffective = effectiveModel(updated, context);
+		const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);
+		const recreateSessions = beforeEffective !== undefined && afterEffective === undefined ? updated : undefined;
+		return {
+			text: `🦞 monitor **${updated.name}**: ${before} → ${DEFAULT_MODEL_LABEL}`,
+			changed: updated,
+			...(effectiveModelChanged ? { effectiveModelChanged: true } : {}),
+			...(recreateSessions ? { recreateSessions } : {}),
+		};
 	}
 
 	const parsed = parseModelArgument(selectionToken);
@@ -99,7 +170,13 @@ export async function applyMonitorModelCommand(
 	try {
 		const updated = context.registry.update({ monitorId: monitor.monitorId, model: parsed });
 		if (!updated) return notFound(target);
-		return { text: `🦞 monitor **${updated.name}**: ${before} → ${describeSelection(parsed)}`, changed: updated };
+		const afterEffective = effectiveModel(updated, context);
+		const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);
+		return {
+			text: `🦞 monitor **${updated.name}**: ${before} → ${describeSelection(parsed)}`,
+			changed: updated,
+			...(effectiveModelChanged ? { effectiveModelChanged: true } : {}),
+		};
 	} catch (error) {
 		const reason = error instanceof Error ? error.message : String(error);
 		return { text: `could not update monitor ${monitor.name}: ${reason}` };

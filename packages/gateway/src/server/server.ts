@@ -179,7 +179,11 @@ import {
 	modelChangeRefusedText,
 	ProviderModelCatalog,
 } from "./model-command";
-import { applyMonitorModelCommand } from "./monitor-model-command";
+import {
+	applyMonitorModelCommand,
+	monitorModelCommandReceiptKey,
+	parseMonitorModelCommandReceipt,
+} from "./monitor-model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
@@ -2894,16 +2898,66 @@ async function sendChat(
 			});
 			return;
 		}
-		const providerModels = await (runtime.providerModels?.list() ?? []);
+		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		const receiptKey =
+			origin.platform !== "loopback" && inboundMessageId
+				? monitorModelCommandReceiptKey(key, inboundMessageId)
+				: undefined;
+		const receipt = receiptKey ? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey)) : undefined;
+		if (receipt) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: receipt.turnId, engaged: true },
+			});
+			const delivery = runtime.delivery.prepare(
+				receipt.turnId,
+				origin,
+				receipt.text,
+				receipt.replyToMessageId,
+				receipt.deliveryId,
+			);
+			if (delivery) broadcastDelivery(runtime, delivery);
+			return;
+		}
+		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
+		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
 		const outcome = await applyMonitorModelCommand(userText, {
 			registry: runtime.registry,
 			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
 			configModel: runtime.config.model,
 			providerModels,
+			sharedOrigin,
 		});
-		if (outcome.changed) void runtime.monitorRuntime.refresh();
+		if (outcome.recreateSessions)
+			await runtime.monitors.recreateMonitorSessions(outcome.recreateSessions.monitorId, "model_default_changed");
+		if (outcome.changed && outcome.effectiveModelChanged) void runtime.monitorRuntime.refresh();
+		const turnId = crypto.randomUUID();
+		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
+		if (receiptKey && deliveryId) {
+			const stored = {
+				text: outcome.text,
+				turnId,
+				deliveryId,
+				...(replyToMessageId ? { replyToMessageId } : {}),
+				...(outcome.changed
+					? {
+							effect: {
+								monitorId: outcome.changed.monitorId,
+								model: outcome.changed.model ?? null,
+								effectiveModelChanged: outcome.effectiveModelChanged === true,
+								recreatedSessions: Boolean(outcome.recreateSessions),
+							},
+						}
+					: {}),
+			};
+			options.database.transaction(() => {
+				options.database.core.metaSet(receiptKey, JSON.stringify(stored));
+			});
+		}
 		const payload = {
-			turnId: crypto.randomUUID(),
+			turnId,
 			origin,
 			role: "assistant" as const,
 			text: outcome.text,
@@ -2918,14 +2972,9 @@ async function sendChat(
 		});
 		if (origin.platform === "loopback")
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
-		else {
-			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId);
-			if (delivery) {
-				runtime.delivery.markInflight(delivery.deliveryId as string);
-				for (const recipient of runtime.connections)
-					if (recipient.negotiated)
-						recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload: delivery });
-			}
+		else if (deliveryId) {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId, deliveryId);
+			if (delivery) broadcastDelivery(runtime, delivery);
 		}
 		return;
 	}
