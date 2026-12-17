@@ -1512,6 +1512,123 @@ test("confirming a channel post makes it the reference root of a new Discord thr
 	client.close();
 });
 
+test("unseeded ordinary reply confirmation resolves its platform message id as thread root", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-ordinary-root-", {
+		"discord:CH123": { engagement: "mention-open" },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000002";
+	const deliveryId = "ordinary-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-ordinary",
+		origin,
+		text: "Ordinary posted reply",
+		role: "assistant",
+		final: true,
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(
+			tx,
+			{ deliveryId, turnId: payload.turnId, originKey: key, payloadJson: JSON.stringify(payload) },
+			Date.now() - 48 * HOUR_MS,
+		);
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	expect(store.inbox.contextRowByMessage(key, `post/${deliveryId}`)).toBeUndefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask",
+			text: "@bot explain",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]?.split(payload.text)).toHaveLength(2);
+	client.close();
+});
+
+test("a file delivery confirms context and a late platform alias resolves as thread root", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-file-root-", {
+		"discord:CH123": { engagement: "mention-open" },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000003";
+	const deliveryId = "file-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-file",
+		origin,
+		text: "📎 report.csv",
+		role: "assistant",
+		final: false,
+		file: { path: "/tmp/report.csv", name: "report.csv", size: 8 },
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: payload.turnId,
+			originKey: key,
+			payloadJson: JSON.stringify(payload),
+		});
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	// First confirm has no platform id (Slack uploads return no message ts); the
+	// later share-event confirmation attaches it to the already-confirmed row.
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-upload",
+		verb: "delivery.confirm",
+		params: { deliveryId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBeUndefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-share",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 3);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	expect(store.inbox.contextRowByMessage(key, `post/${deliveryId}`)?.body).toBe(payload.text);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask",
+			text: "@bot what was the file?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]?.split(payload.text)).toHaveLength(2);
+	client.close();
+});
+
 test("platform message ID alias enables thread root lookup for gateway-posted messages", async () => {
 	database = await open();
 	const db = database!;

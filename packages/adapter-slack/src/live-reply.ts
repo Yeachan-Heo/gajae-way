@@ -38,7 +38,7 @@ export interface LiveMessage {
 export type LiveDeliveryResult =
 	| { readonly kind: "posted"; readonly message: LiveMessage }
 	| { readonly kind: "folded"; readonly message: LiveMessage }
-	| { readonly kind: "replayed" }
+	| { readonly kind: "replayed"; readonly message: LiveMessage }
 	| { readonly kind: "untracked" };
 
 export interface LiveDeliveryInput {
@@ -195,7 +195,18 @@ export class LiveReplyTracker {
 		// Applied first, sealed second: a replay of an already-visible part
 		// re-confirms even after the turn ended (its confirm may have been lost).
 		const prior = entry.parts.find((part) => part.deliveryId === input.deliveryId);
-		if (prior?.applied) return { kind: "replayed" };
+		if (prior?.applied)
+			return {
+				kind: "replayed",
+				message: {
+					channel: entry.channel,
+					ts: entry.ts,
+					text: entry.parts
+						.filter((part) => part.applied)
+						.map((part) => part.text)
+						.join("\n\n"),
+				},
+			};
 		if (!entry.open) return { kind: "untracked" };
 		const part: Part = prior ?? { deliveryId: input.deliveryId, text: input.text, applied: false };
 		if (prior === undefined) entry.parts.push(part);

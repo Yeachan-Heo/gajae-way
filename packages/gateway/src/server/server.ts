@@ -66,7 +66,7 @@ import {
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { ACK_TIMEOUT_MS, DeliveryService } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -140,6 +140,7 @@ import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
 import type { Store } from "../store";
 import {
+	type ConversationContextRow,
 	editedOriginalId,
 	type InboundMessageRow,
 	type TerminalUnlinkedReason,
@@ -148,6 +149,7 @@ import {
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
+import type { WriteTx } from "../store/tx";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -1571,6 +1573,75 @@ function recentConversation(
 	return [...inbound, ...replies].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
 }
 
+function fileDeliveryContext(delivery: DeliveryRow):
+	| {
+			messageId: string;
+			originKey: string;
+			authorName: string;
+			body: string;
+			receivedAt: string;
+	  }
+	| undefined {
+	let payload: { file?: unknown; text?: unknown };
+	try {
+		payload = JSON.parse(delivery.payloadJson) as { file?: unknown; text?: unknown };
+	} catch {
+		return undefined;
+	}
+	if (!payload.file || typeof payload.text !== "string" || payload.text.length === 0) return undefined;
+	return {
+		messageId: `post/${delivery.deliveryId}`,
+		originKey: delivery.originKey,
+		authorName: "you",
+		body: payload.text,
+		receivedAt: delivery.createdAt,
+	};
+}
+
+function repairPostContextInConfirm(store: Store, tx: WriteTx, delivery: DeliveryRow): void {
+	if (!isPostDeliveryId(delivery.deliveryId)) return;
+	const messageId = `post/${delivery.deliveryId}`;
+	if (store.inbox.contextRowByMessage(delivery.originKey, messageId)) return;
+	let text: unknown;
+	try {
+		text = (JSON.parse(delivery.payloadJson) as { text?: unknown }).text;
+	} catch {
+		return;
+	}
+	if (typeof text !== "string" || text.length === 0) return;
+	store.inbox.contextRecord(tx, {
+		messageId,
+		originKey: delivery.originKey,
+		authorName: "you (posted here from another conversation)",
+		body: text,
+		receivedAt: delivery.createdAt,
+	});
+}
+
+function confirmedDeliveryRootRow(
+	store: Store,
+	originKey: string,
+	messageId: string,
+): ConversationContextRow | undefined {
+	if (!messageId.startsWith("post/")) return undefined;
+	const delivery = store.outbox.get(messageId.slice("post/".length));
+	if (!delivery || delivery.state !== "confirmed" || delivery.originKey !== originKey) return undefined;
+	let payload: { text?: unknown };
+	try {
+		payload = JSON.parse(delivery.payloadJson) as { text?: unknown };
+	} catch {
+		return undefined;
+	}
+	if (typeof payload.text !== "string" || payload.text.length === 0) return undefined;
+	return {
+		message_id: messageId,
+		author_id: null,
+		author_name: "you",
+		body: payload.text,
+		received_at: delivery.createdAt,
+	};
+}
+
 function confirmAndSettleMonitorDelivery(
 	store: Store,
 	deliveryId: string,
@@ -1581,13 +1652,25 @@ function confirmAndSettleMonitorDelivery(
 		const delivery = store.outbox.get(deliveryId);
 		if (!delivery) return "unknown";
 		if (delivery.state === "confirmed" || delivery.state === "expired") {
-			if (delivery.state === "confirmed") store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			if (delivery.state === "confirmed") {
+				// A late adapter confirmation (e.g. Slack's own file_share event after upload.confirm)
+				// may attach the platform message id to an already-confirmed delivery.
+				if (platformMessageId)
+					store.inbox.recordMessageIdAlias(tx, platformMessageId, `post/${deliveryId}`, delivery.originKey);
+				const fileContext = fileDeliveryContext(delivery);
+				if (fileContext) store.inbox.contextRecord(tx, fileContext);
+				repairPostContextInConfirm(store, tx, delivery);
+				store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			}
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
 		if (platformMessageId) {
 			store.inbox.recordMessageIdAlias(tx, platformMessageId, `post/${deliveryId}`, delivery.originKey);
 		}
+		const fileContext = fileDeliveryContext(delivery);
+		if (fileContext) store.inbox.contextRecord(tx, fileContext);
+		repairPostContextInConfirm(store, tx, delivery);
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";
 	});
@@ -3755,8 +3838,11 @@ async function createInboundTurnLifecycle(
 				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
 				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
 			if (!rootRow) {
-				const postId = options.database.inbox.lookupMessageIdAlias(rootMessageId, parentKey);
-				if (postId) rootRow = options.database.inbox.contextRowByMessage(parentKey, postId);
+				const aliased = options.database.inbox.lookupMessageIdAlias(rootMessageId, parentKey);
+				if (aliased)
+					rootRow =
+						options.database.inbox.contextRowByMessage(parentKey, aliased) ??
+						confirmedDeliveryRootRow(options.database, parentKey, aliased);
 			}
 
 			if (rootRow) {
@@ -4498,16 +4584,14 @@ async function createInboundTurnLifecycle(
 	 * status that belongs to a turn running in the target room.
 	 */
 	const postElsewhere = (body: string, post: NonNullable<PlannedPart["post"]>, deliveryId: string) => {
-		const payload = runtime.delivery.prepare(crypto.randomUUID(), post.origin, body, undefined, deliveryId, false);
-		if (!payload) return;
-		options.database.transaction((tx) =>
-			options.database.inbox.contextRecord(tx, {
-				messageId: `post/${deliveryId}`,
-				originKey: post.key,
-				authorName: `you (posted here from ${place})`,
-				body,
-			}),
+		const payload = runtime.delivery.preparePost(
+			crypto.randomUUID(),
+			post.origin,
+			body,
+			deliveryId,
+			`you (posted here from ${place})`,
 		);
+		if (!payload) return;
 		runtime.memory.enqueue({
 			kind: "daily_capture",
 			originRefJson: JSON.stringify(post.origin),

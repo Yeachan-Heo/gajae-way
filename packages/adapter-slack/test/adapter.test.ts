@@ -1545,6 +1545,49 @@ test("Slack reactions to the bot's own file share follow the delivery that uploa
 			originOf(first),
 			origin,
 		]);
+		const deliveryOf = (fileId: string) => (fileId === "F1" ? "thread-file" : "channel-file");
+		const confirms = f.client.requests
+			.filter((request) => request.verb === "delivery.confirm")
+			.map((request) => request.params);
+		expect(confirms).toEqual(
+			expect.arrayContaining([
+				{ deliveryId: deliveryOf(second), platformMessageId: "C1:1700000004.000001" },
+				{ deliveryId: deliveryOf(first), platformMessageId: "C1:1700000004.000002" },
+			]),
+		);
+	} finally {
+		f.socket.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a file share event arriving after upload confirmation still attaches the delivery platform id", async () => {
+	const { mkdir, mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
+	const home = await mkdtemp(join(tmpdir(), "slack-file-share-late-"));
+	const f = await fixture();
+	try {
+		await mkdir(join(home, "late"));
+		const path = join(home, "late", "reply.txt");
+		await writeFile(path, "late");
+		const file = { path: await realpath(path), name: "reply.txt", size: 4 };
+		f.api.uploadFile = async (_channel, _upload, _threadTs, _comment, onReserved?: (fileId: string) => void) => {
+			onReserved?.("F3");
+		};
+		for (const handler of f.client.handlers) handler(delivery({ deliveryId: "late-file", file }));
+		for (let i = 0; i < 100 && !f.client.requests.some((request) => request.verb === "delivery.confirm"); i++)
+			await Bun.sleep(5);
+		expect(f.client.requests.filter((request) => request.verb === "delivery.confirm")).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "late-file" } },
+		]);
+		await f.event({
+			...inbound({ ts: "1700000005.000001", text: "", user: "UBOT" }),
+			subtype: "file_share",
+			files: [{ id: "F3", name: "reply.txt" }],
+		});
+		expect(f.client.requests.filter((request) => request.verb === "delivery.confirm")).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "late-file" } },
+			{ verb: "delivery.confirm", params: { deliveryId: "late-file", platformMessageId: "C1:1700000005.000001" } },
+		]);
 	} finally {
 		f.socket.stop();
 		await rm(home, { recursive: true, force: true });
