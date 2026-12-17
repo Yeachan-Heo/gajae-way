@@ -20,14 +20,26 @@ import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron"
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
+const monitorReportToProvenanceMetaKey = (monitorId: string) => `monitor_report_to_provenance:${monitorId}`;
 
-// Persist only base-gateway-readable JSON: an origin object, or null for an explicit opt-out.
+type ReportToProvenance = "follow" | "null";
+
+function defaultReportTo(target: MonitorSpec["channelTarget"]): OriginRef | undefined {
+	const origin = target?.origin;
+	return origin && (isChatPlatform(origin.platform) || origin.platform === "loopback") ? origin : undefined;
+}
+
+// Persist only base-gateway-readable JSON in monitor_report_to: an origin object, or null for an explicit opt-out.
 // Unknown representations from pre-release drafts are ignored rather than making the monitor unloadable.
 function parseReportToBinding(raw: string | undefined): OriginRef | null | undefined {
 	if (raw === undefined) return undefined;
 	const value: unknown = JSON.parse(raw);
 	if (value === null || typeof value === "object") return value as OriginRef | null;
 	return undefined;
+}
+
+function parseReportToProvenance(raw: string | undefined): ReportToProvenance | undefined {
+	return raw === "follow" || raw === "null" ? raw : undefined;
 }
 
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
@@ -67,6 +79,7 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
+		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -76,9 +89,12 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			instruction,
 			procedureFiles,
+			reportTo,
 			createdAt: new Date().toISOString(),
 		};
 		this.#database.transaction((tx) => {
+			const reportToKey = monitorReportToMetaKey(record.monitorId);
+			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
 			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -95,8 +111,15 @@ export class MonitorRegistry {
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
-			if (spec.reportTo !== undefined)
-				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(spec.reportTo));
+			if (spec.reportTo !== undefined) {
+				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
+				if (spec.reportTo === null) this.#database.core.metaSet(provenanceKey, "null");
+				else this.#database.core.metaDelete(provenanceKey);
+			} else {
+				this.#database.core.metaSet(provenanceKey, "follow");
+				if (reportTo !== undefined) this.#database.core.metaSet(reportToKey, JSON.stringify(reportTo));
+				else this.#database.core.metaDelete(reportToKey);
+			}
 		});
 		return record;
 	}
@@ -157,8 +180,18 @@ export class MonitorRegistry {
 		return { records, invalid };
 	}
 	#record(row: ReturnType<Store["monitors"]["rows"]>[number]): MonitorRecord {
+		const reportToKey = monitorReportToMetaKey(row.monitor_id);
+		const provenance = parseReportToProvenance(
+			this.#database.core.metaGet(monitorReportToProvenanceMetaKey(row.monitor_id)),
+		);
+		let reportToJson = this.#database.core.metaGet(reportToKey);
+		// A base-gateway update deletes monitor_report_to when reportTo is null; restore it from the marker.
+		if (provenance === "null" && reportToJson !== "null") {
+			reportToJson = "null";
+			this.#database.core.metaSet(reportToKey, reportToJson);
+		}
 		return {
-			...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
+			...rowToRecord(row, reportToJson, provenance),
 			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
 		};
 	}
@@ -214,11 +247,24 @@ export class MonitorRegistry {
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
+			const provenanceKey = monitorReportToProvenanceMetaKey(current.monitorId);
+			const storedBinding = this.#database.core.metaGet(reportToKey);
+			const storedProvenance = parseReportToProvenance(this.#database.core.metaGet(provenanceKey));
 			let reportTo = current.reportTo;
-			let binding: string | undefined;
+			let binding: { readonly raw: string | null } | undefined;
+			let provenance: ReportToProvenance | null | undefined;
 			if (patch.reportTo !== undefined) {
 				reportTo = patch.reportTo;
-				binding = JSON.stringify(reportTo);
+				binding = { raw: JSON.stringify(reportTo) };
+				provenance = reportTo === null ? "null" : null;
+			} else if (Object.hasOwn(patch, "channelTarget")) {
+				const followsChannel =
+					storedProvenance === "follow" || (storedBinding === undefined && storedProvenance !== "null");
+				if (followsChannel) {
+					reportTo = defaultReportTo(patch.channelTarget);
+					binding = { raw: reportTo === undefined ? null : JSON.stringify(reportTo) };
+					provenance = "follow";
+				}
 			}
 			const updated: MonitorRecord = {
 				...current,
@@ -253,7 +299,14 @@ export class MonitorRegistry {
 			const coverageKey = coverageEnabledKey(current.monitorId);
 			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
 			else this.#database.core.metaDelete(coverageKey);
-			if (binding !== undefined) this.#database.core.metaSet(reportToKey, binding);
+			if (binding !== undefined) {
+				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
+				else this.#database.core.metaSet(reportToKey, binding.raw);
+			}
+			if (provenance !== undefined) {
+				if (provenance === null) this.#database.core.metaDelete(provenanceKey);
+				else this.#database.core.metaSet(provenanceKey, provenance);
+			}
 			return updated;
 		});
 	}
@@ -271,6 +324,7 @@ export class MonitorRegistry {
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -329,7 +383,11 @@ export class MonitorRegistry {
 	}
 }
 
-function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
+function rowToRecord(
+	row: ReturnType<Store["monitors"]["rows"]>[number],
+	reportToJson?: string,
+	reportToProvenance?: ReportToProvenance,
+): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
 	const channelTarget: MonitorChannelTarget | null = row.channel_target_json
 		? JSON.parse(row.channel_target_json)
@@ -349,7 +407,12 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
-		reportTo: parseReportToBinding(reportToJson),
+		reportTo:
+			reportToProvenance === "null"
+				? null
+				: reportToProvenance === "follow"
+					? defaultReportTo(channelTarget)
+					: parseReportToBinding(reportToJson),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);

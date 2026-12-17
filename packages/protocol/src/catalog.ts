@@ -680,7 +680,7 @@ export interface MonitorSpec {
 	 * seeded with the monitor digest. Unset means never roll on context size.
 	 */
 	readonly contextRollTokens?: number;
-	/** Set to a chat or loopback conversation origin to inject reportable results into that conversation session. Omit or set null to disable internal reports. */
+	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin as it changes. Set an origin to pin it, or null to suppress internal reports. */
 	readonly reportTo?: OriginRef | null;
 	readonly enabled?: boolean;
 }

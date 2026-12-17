@@ -370,7 +370,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["runtime.completed"],
 			burstPolicy: "serialize",
-			reportTo: target,
+			channelTarget: { origin: target },
 		});
 		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 
@@ -414,7 +414,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 		expect(targetPrompt).toContain("[Internal report from another Gajae session");
 		expect(targetPrompt).toContain('Monitor "runtime-watch" result for runtime.completed');
 		expect(preambles[0]).toContain("monitors add");
-		expect(preambles[0]).toContain("set `reportTo` to a chat or loopback conversation origin");
+		expect(preambles[0]).toContain("omit `reportTo` to follow the delivery channel");
 		expect(preambles[0]).toContain('"reportTo": null');
 		expect(database.bindings.getSessionRecord(originKey(target))?.sessionId).toBe(`${originKey(target)}-session-0`);
 	} finally {
@@ -425,7 +425,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 	}
 });
 
-test("monitors without reportTo do not enqueue or wake an internal report", async () => {
+test("monitors with reportTo null deliver without enqueuing or waking an internal report", async () => {
 	const { home, database } = await openTestStore();
 	let propagator: MonitorPropagator | undefined;
 	try {
@@ -436,8 +436,9 @@ test("monitors without reportTo do not enqueue or wake an internal report", asyn
 			eventTypes: ["plain.changed"],
 			burstPolicy: "serialize",
 			channelTarget: { origin: target },
+			reportTo: null,
 		});
-		expect(monitor.reportTo).toBeUndefined();
+		expect(monitor.reportTo).toBeNull();
 		const notifications: string[] = [];
 		const delivered: unknown[] = [];
 		const sessionPort = sessionPortFromScript({
@@ -470,25 +471,25 @@ test("monitors without reportTo do not enqueue or wake an internal report", asyn
 	}
 });
 
-test("reportTo is not inferred from channelTarget when omitted", async () => {
+test("reportTo defaults to channelTarget.origin and follows channelTarget updates", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
 		const channelTarget = { origin: target, mentionUserIds: ["123"] };
 		const monitor = registry.add({
-			name: "omitted-report",
+			name: "defaulted-report",
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
-			eventTypes: ["omitted.test"],
+			eventTypes: ["default.test"],
 			channelTarget,
 		});
-		expect(monitor.reportTo).toBeUndefined();
-		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
-		expect(database.core.metaGet(`monitor_report_to:${monitor.monitorId}`)).toBeUndefined();
+		expect(monitor.reportTo).toEqual(target);
+		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(target);
+		expect(database.core.metaGet(`monitor_report_to:${monitor.monitorId}`)).toBe(JSON.stringify(target));
 
 		const movedTarget: OriginRef = { platform: "discord", kind: "channel", conversationId: "moved-room" };
 		const updated = registry.update({ monitorId: monitor.monitorId, channelTarget: { origin: movedTarget } });
-		expect(updated?.reportTo).toBeUndefined();
-		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
+		expect(updated?.reportTo).toEqual(movedTarget);
+		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(movedTarget);
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
@@ -554,7 +555,7 @@ test("explicit reportTo null stays an opt-out across channelTarget updates", asy
 	}
 });
 
-test("updating channelTarget alone does not enable reportTo", async () => {
+test("reportTo update defaults when channelTarget is updated without explicit reportTo", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
@@ -570,8 +571,10 @@ test("updating channelTarget alone does not enable reportTo", async () => {
 			monitorId: monitor.monitorId,
 			channelTarget: { origin: newTarget },
 		});
-		expect(updated?.reportTo).toBeUndefined();
-		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
+		expect(updated?.reportTo).toEqual(newTarget);
+		expect(registry.update({ monitorId: monitor.monitorId, channelTarget: { origin: target } })?.reportTo).toEqual(
+			target,
+		);
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
@@ -607,6 +610,32 @@ test("explicit reportTo is preserved on channelTarget update", async () => {
 	}
 });
 
+test("reportTo is cleared when channelTarget is removed", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const channelTarget = { origin: target };
+		const monitor = registry.add({
+			name: "remove-channel",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["remove.channel"],
+			channelTarget,
+		});
+		expect(monitor.reportTo).toEqual(target);
+
+		const updated = registry.update({
+			monitorId: monitor.monitorId,
+			channelTarget: null,
+		});
+		expect(updated?.reportTo).toBeUndefined();
+		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
+		expect(database.core.metaGet(`monitor_report_to:${monitor.monitorId}`)).toBeUndefined();
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("persisted reportTo bindings remain readable by the base gateway on rollback", async () => {
 	const { home, database } = await openTestStore();
 	try {
@@ -619,11 +648,17 @@ test("persisted reportTo bindings remain readable by the base gateway on rollbac
 		const omitted = registry.add({ ...base, name: "rollback-omitted" });
 		const optedOut = registry.add({ ...base, name: "rollback-null", reportTo: null });
 		const explicit = registry.add({ ...base, name: "rollback-explicit", reportTo: target });
+		const legacy = registry.add({
+			trigger: base.trigger,
+			eventTypes: base.eventTypes,
+			name: "rollback-no-channel",
+		});
 
 		for (const [monitor, expectedRaw, expectedBase] of [
-			[omitted, undefined, undefined],
+			[omitted, JSON.stringify(target), target],
 			[optedOut, "null", null],
 			[explicit, JSON.stringify(target), target],
+			[legacy, undefined, undefined],
 		] as const) {
 			const raw = database.core.metaGet(`monitor_report_to:${monitor.monitorId}`);
 			expect(raw).toBe(expectedRaw);
@@ -638,7 +673,36 @@ test("persisted reportTo bindings remain readable by the base gateway on rollbac
 				.list()
 				.map(({ monitorId }) => monitorId)
 				.sort(),
-		).toEqual([omitted.monitorId, optedOut.monitorId, explicit.monitorId].sort());
+		).toEqual([omitted.monitorId, optedOut.monitorId, explicit.monitorId, legacy.monitorId].sort());
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("explicit reportTo null provenance survives a base update that deletes the binding", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "null-provenance",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["provenance.null"],
+			channelTarget: { origin: target },
+			reportTo: null,
+		});
+		expect(monitor.reportTo).toBeNull();
+		expect(database.core.metaGet(`monitor_report_to:${monitor.monitorId}`)).toBe("null");
+		expect(database.core.metaGet(`monitor_report_to_provenance:${monitor.monitorId}`)).toBe("null");
+
+		// A base-gateway update deletes monitor_report_to for a null reportTo and leaves head-only meta intact.
+		database.core.metaDelete(`monitor_report_to:${monitor.monitorId}`);
+		const reopened = new MonitorRegistry(database);
+		expect(reopened.get(monitor.monitorId)?.reportTo).toBeNull();
+		expect(database.core.metaGet(`monitor_report_to:${monitor.monitorId}`)).toBe("null");
+		expect(reopened.list().find(({ monitorId }) => monitorId === monitor.monitorId)?.reportTo).toBeNull();
+		expect(reopened.update({ monitorId: monitor.monitorId, channelTarget: null })?.reportTo).toBeNull();
+		expect(reopened.update({ monitorId: monitor.monitorId, channelTarget: { origin: target } })?.reportTo).toBeNull();
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });

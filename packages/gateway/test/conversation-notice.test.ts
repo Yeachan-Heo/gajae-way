@@ -108,7 +108,7 @@ test("Discord monitor reporting guidance is independent of attachment support", 
 	const channel: OriginRef = { platform: "discord", kind: "channel", conversationId: "C1" };
 	for (const directories of [[], ["/srv/media"]]) {
 		const notice = currentConversationNotice(channel, directories);
-		expect(notice).toContain("set `reportTo` to a chat or loopback conversation origin");
+		expect(notice).toContain("omit `reportTo` to follow the delivery channel");
 		expect(notice).toContain('"reportTo": null');
 	}
 });
