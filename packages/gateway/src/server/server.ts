@@ -5415,7 +5415,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 				]
 			: []),
 		"## Creating monitors",
-		'For `gajaeway monitors add`, omit `reportTo` to follow the delivery channel when people may reply or act on posts. For one-way notifications or frequent heartbeats, set `"reportTo": null` to avoid waking the session. Check the effective destination in the result.',
+		'For `gajaeway monitors add`, set `reportTo` to a chat or loopback conversation origin when monitor results should be injected into that conversation session. Omitting `reportTo` or setting `"reportTo": null` keeps delivery one-way and does not wake a session.',
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.

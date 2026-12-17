@@ -7,7 +7,7 @@ import type { GatewayConfig } from "../src/config";
 import { DeliveryService } from "../src/delivery/delivery";
 import { FunctionalReadiness } from "../src/functional-readiness";
 import { MONITOR_AUTHORING_HEADER, MonitorPropagator } from "../src/monitors/propagate";
-import { MonitorRegistry } from "../src/monitors/registry";
+import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder, sessionPortFromScript } from "./session-port.fake";
@@ -370,7 +370,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["runtime.completed"],
 			burstPolicy: "serialize",
-			channelTarget: { origin: target },
+			reportTo: target,
 		});
 		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 
@@ -414,6 +414,7 @@ test("the runtime routes a monitor report into the target conversation's persona
 		expect(targetPrompt).toContain("[Internal report from another Gajae session");
 		expect(targetPrompt).toContain('Monitor "runtime-watch" result for runtime.completed');
 		expect(preambles[0]).toContain("monitors add");
+		expect(preambles[0]).toContain("set `reportTo` to a chat or loopback conversation origin");
 		expect(preambles[0]).toContain('"reportTo": null');
 		expect(database.bindings.getSessionRecord(originKey(target))?.sessionId).toBe(`${originKey(target)}-session-0`);
 	} finally {
@@ -434,8 +435,11 @@ test("monitors without reportTo do not enqueue or wake an internal report", asyn
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
 			eventTypes: ["plain.changed"],
 			burstPolicy: "serialize",
+			channelTarget: { origin: target },
 		});
+		expect(monitor.reportTo).toBeUndefined();
 		const notifications: string[] = [];
+		const delivered: unknown[] = [];
 		const sessionPort = sessionPortFromScript({
 			bind: async () => ({ sessionId: "monitor-session" }),
 			respond: async (_sessionId, text) =>
@@ -448,12 +452,15 @@ test("monitors without reportTo do not enqueue or wake an internal report", asyn
 			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(database),
 			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
 			notifyInbound: async (key) => {
 				notifications.push(key);
 			},
 		});
 
 		await propagator.submitAwaitable(monitor.monitorId, "plain.changed", {});
+		expect(delivered).toHaveLength(1);
+		expect(database.outbox.rows()).toHaveLength(1);
 		expect(database.inbox.pendingByOrigin()).toEqual([]);
 		expect(notifications).toEqual([]);
 	} finally {
@@ -463,25 +470,32 @@ test("monitors without reportTo do not enqueue or wake an internal report", asyn
 	}
 });
 
-test("reportTo defaults to channelTarget.origin when not explicitly provided", async () => {
+test("reportTo is not inferred from channelTarget when omitted", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
 		const channelTarget = { origin: target, mentionUserIds: ["123"] };
 		const monitor = registry.add({
-			name: "defaulted-report",
+			name: "omitted-report",
 			trigger: { kind: "cron", schedule: "*/5 * * * *" },
-			eventTypes: ["default.test"],
+			eventTypes: ["omitted.test"],
 			channelTarget,
 		});
-		expect(monitor.reportTo).toEqual(target);
+		expect(monitor.reportTo).toBeUndefined();
+		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
+		expect(database.core.metaGet(`monitor_report_to:${monitor.monitorId}`)).toBeUndefined();
+
+		const movedTarget: OriginRef = { platform: "discord", kind: "channel", conversationId: "moved-room" };
+		const updated = registry.update({ monitorId: monitor.monitorId, channelTarget: { origin: movedTarget } });
+		expect(updated?.reportTo).toBeUndefined();
+		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
 	}
 });
 
-test("a non-conversation target cannot default to an invalid report destination", async () => {
+test("reportTo remains unset for a non-conversation channelTarget", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
@@ -515,7 +529,7 @@ test("reportTo is undefined when channelTarget is not provided", async () => {
 	}
 });
 
-test("reportTo explicit null overrides channelTarget default", async () => {
+test("explicit reportTo null stays an opt-out across channelTarget updates", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
@@ -540,7 +554,7 @@ test("reportTo explicit null overrides channelTarget default", async () => {
 	}
 });
 
-test("reportTo update defaults when channelTarget is updated without explicit reportTo", async () => {
+test("updating channelTarget alone does not enable reportTo", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
@@ -556,10 +570,8 @@ test("reportTo update defaults when channelTarget is updated without explicit re
 			monitorId: monitor.monitorId,
 			channelTarget: { origin: newTarget },
 		});
-		expect(updated?.reportTo).toEqual(newTarget);
-		expect(registry.update({ monitorId: monitor.monitorId, channelTarget: { origin: target } })?.reportTo).toEqual(
-			target,
-		);
+		expect(updated?.reportTo).toBeUndefined();
+		expect(registry.get(monitor.monitorId)?.reportTo).toBeUndefined();
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });
@@ -595,24 +607,38 @@ test("explicit reportTo is preserved on channelTarget update", async () => {
 	}
 });
 
-test("reportTo is cleared when channelTarget is removed", async () => {
+test("persisted reportTo bindings remain readable by the base gateway on rollback", async () => {
 	const { home, database } = await openTestStore();
 	try {
 		const registry = new MonitorRegistry(database);
-		const channelTarget = { origin: target };
-		const monitor = registry.add({
-			name: "remove-channel",
-			trigger: { kind: "cron", schedule: "*/5 * * * *" },
-			eventTypes: ["remove.channel"],
-			channelTarget,
-		});
-		expect(monitor.reportTo).toEqual(target);
+		const base = {
+			trigger: { kind: "cron" as const, schedule: "*/5 * * * *" },
+			eventTypes: ["rollback.test"],
+			channelTarget: { origin: target },
+		};
+		const omitted = registry.add({ ...base, name: "rollback-omitted" });
+		const optedOut = registry.add({ ...base, name: "rollback-null", reportTo: null });
+		const explicit = registry.add({ ...base, name: "rollback-explicit", reportTo: target });
 
-		const updated = registry.update({
-			monitorId: monitor.monitorId,
-			channelTarget: null,
-		});
-		expect(updated?.reportTo).toBeUndefined();
+		for (const [monitor, expectedRaw, expectedBase] of [
+			[omitted, undefined, undefined],
+			[optedOut, "null", null],
+			[explicit, JSON.stringify(target), target],
+		] as const) {
+			const raw = database.core.metaGet(`monitor_report_to:${monitor.monitorId}`);
+			expect(raw).toBe(expectedRaw);
+			// Pre-reportTo-default gateway rowToRecord: reportToJson ? JSON.parse(reportToJson) : undefined.
+			const baseReportTo = raw ? JSON.parse(raw) : undefined;
+			expect(baseReportTo).toEqual(expectedBase);
+			// Base validateSpec drops the monitor if the persisted representation is not an OriginRef/null.
+			expect(() => validateSpec({ ...monitor, reportTo: baseReportTo })).not.toThrow();
+		}
+		expect(
+			new MonitorRegistry(database)
+				.list()
+				.map(({ monitorId }) => monitorId)
+				.sort(),
+		).toEqual([omitted.monitorId, optedOut.monitorId, explicit.monitorId].sort());
 	} finally {
 		database.close();
 		await rm(home, { recursive: true, force: true });

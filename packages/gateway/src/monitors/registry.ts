@@ -6,6 +6,7 @@ import {
 	type MonitorRecord,
 	type MonitorSpec,
 	type MonitorUpdateParams,
+	type OriginRef,
 	OriginRefError,
 	parseOriginKey,
 	type TriggerSpec,
@@ -19,12 +20,14 @@ import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron"
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
-// Store the binding, not the resolved origin. JSON null is an explicit opt-out.
-const FOLLOW_CHANNEL = JSON.stringify("channelTarget");
 
-function defaultReportTo(target: MonitorSpec["channelTarget"]) {
-	const origin = target?.origin;
-	return origin && (isChatPlatform(origin.platform) || origin.platform === "loopback") ? origin : undefined;
+// Persist only base-gateway-readable JSON: an origin object, or null for an explicit opt-out.
+// Unknown representations from pre-release drafts are ignored rather than making the monitor unloadable.
+function parseReportToBinding(raw: string | undefined): OriginRef | null | undefined {
+	if (raw === undefined) return undefined;
+	const value: unknown = JSON.parse(raw);
+	if (value === null || typeof value === "object") return value as OriginRef | null;
+	return undefined;
 }
 
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
@@ -64,7 +67,6 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
-		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -74,7 +76,6 @@ export class MonitorRegistry {
 			enabled: spec.enabled ?? true,
 			instruction,
 			procedureFiles,
-			reportTo,
 			createdAt: new Date().toISOString(),
 		};
 		this.#database.transaction((tx) => {
@@ -94,10 +95,8 @@ export class MonitorRegistry {
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 			});
-			this.#database.core.metaSet(
-				monitorReportToMetaKey(record.monitorId),
-				spec.reportTo === undefined ? FOLLOW_CHANNEL : JSON.stringify(spec.reportTo),
-			);
+			if (spec.reportTo !== undefined)
+				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(spec.reportTo));
 		});
 		return record;
 	}
@@ -220,12 +219,6 @@ export class MonitorRegistry {
 			if (patch.reportTo !== undefined) {
 				reportTo = patch.reportTo;
 				binding = JSON.stringify(reportTo);
-			} else if (Object.hasOwn(patch, "channelTarget")) {
-				const stored = this.#database.core.metaGet(reportToKey);
-				if (stored === undefined || stored === FOLLOW_CHANNEL) {
-					reportTo = defaultReportTo(patch.channelTarget);
-					binding = FOLLOW_CHANNEL;
-				}
 			}
 			const updated: MonitorRecord = {
 				...current,
@@ -356,12 +349,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
-		reportTo:
-			reportToJson === FOLLOW_CHANNEL
-				? defaultReportTo(channelTarget)
-				: reportToJson
-					? JSON.parse(reportToJson)
-					: undefined,
+		reportTo: parseReportToBinding(reportToJson),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);

@@ -151,7 +151,10 @@ test("monitor.update RPC returns the stable ID and monitor.inspect reads the cha
 			channelTarget: { origin },
 			enabled: false,
 		};
-		expect(await request("default", "monitor.add", spec)).toMatchObject({
+		const omitted = await request("omitted", "monitor.add", spec);
+		expect(omitted).toMatchObject({ type: "response", result: { monitorId: expect.any(String) } });
+		expect((omitted?.result as Record<string, unknown> | undefined)?.reportTo).toBeUndefined();
+		expect(await request("explicit", "monitor.add", { ...spec, name: "explicit", reportTo: origin })).toMatchObject({
 			result: { monitorId: expect.any(String), reportTo: origin },
 		});
 		expect(await request("silent", "monitor.add", { ...spec, name: "silent", reportTo: null })).toMatchObject({
