@@ -8,7 +8,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
+import { type ObserverSnapshot, parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { currentSweep, sweepControl } from "../src/orchestrator/sweep-limiter";
 import { Store } from "../src/store";
@@ -69,7 +69,7 @@ async function run(variant: "old" | "new", scenario: "idle" | "pending" | "broke
 		return sweep ? sweep.read(execute) : execute();
 	};
 	class Port extends ScriptedSessionPort {
-		observerSnapshot?: () => Promise<ReadonlySet<string> | undefined>;
+		observerSnapshot?: () => Promise<ObserverSnapshot | undefined>;
 		override async liveness(input: Parameters<ScriptedSessionPort["liveness"]>[0]) {
 			if (measuring) await cli("inspect", input.sessionId);
 			return super.liveness(input);

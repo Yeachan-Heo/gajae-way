@@ -45,7 +45,12 @@ import {
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
-import { MAX_SNAPSHOT_BYTES, OBSERVER_SNAPSHOT_TIMEOUT_MS, parseObserverSnapshot } from "./observer-snapshot";
+import {
+	MAX_SNAPSHOT_BYTES,
+	OBSERVER_SNAPSHOT_TIMEOUT_MS,
+	type ObserverSnapshot,
+	parseObserverSnapshot,
+} from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
@@ -141,7 +146,7 @@ export interface SessionPort {
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
 	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
-	observerSnapshot?(): Promise<ReadonlySet<string> | undefined>;
+	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
@@ -1276,7 +1281,7 @@ export class BrokerSessionPort implements SessionPort {
 		};
 	}
 
-	async observerSnapshot(): Promise<ReadonlySet<string> | undefined> {
+	async observerSnapshot(): Promise<ObserverSnapshot | undefined> {
 		this.#database.bindings.assertAuthority(this.#authority);
 		try {
 			const result = await this.#cli(["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"], {

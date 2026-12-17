@@ -41,7 +41,7 @@ async function eventually(predicate: () => boolean, message: string): Promise<vo
  * sweep read slot.
  */
 class CountingReadPort extends ScriptedSessionPort {
-	observerSnapshot?: () => Promise<ReadonlySet<string> | undefined>;
+	observerSnapshot?: () => Promise<ReadonlyMap<string, number> | undefined>;
 	delayMs = 0;
 	/** Delay only sweep-scope reads, so a measurement isolates waiting caused by sweeps. */
 	sweepOnlyDelay = false;
@@ -200,6 +200,10 @@ function readsFor(port: CountingReadPort, sessionId: string): string[] {
 	return port.reads.filter((read) => read.endsWith(`:${sessionId}`));
 }
 
+function inactiveSnapshot(ids: Iterable<string>, idleAt = 1): ReadonlyMap<string, number> {
+	return new Map([...ids].map((id) => [id, idleAt]));
+}
+
 async function restartIdlePopulation(port: CountingReadPort, count = 3): Promise<SweepOrigin[]> {
 	const origins = await restartWithRunningTurns(port, count);
 	await manager!.recover();
@@ -224,7 +228,7 @@ test("observer snapshot: one list omits idle cold reads but authorizes no lifecy
 	let lists = 0;
 	port.observerSnapshot = async () => {
 		lists++;
-		return new Set(port.sends.map((send) => send.sessionId));
+		return inactiveSnapshot(port.sends.map((send) => send.sessionId));
 	};
 	const binds = port.binds.length;
 	await manager!.recover();
@@ -241,7 +245,7 @@ test("observer snapshot: missing IDs and unknown lists fall back to bounded exac
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port);
 	port.delayMs = 5;
-	port.observerSnapshot = async () => new Set([port.sends[0]!.sessionId]);
+	port.observerSnapshot = async () => inactiveSnapshot([port.sends[0]!.sessionId]);
 	await manager!.recover();
 	expect(port.reads).toEqual(port.sends.slice(1).map((send) => `liveness:${send.sessionId}`));
 	expect(port.peak).toBe(1);
@@ -260,7 +264,7 @@ test("observer snapshot: broker replacement and binding epoch changes invalidate
 	manager = newManager(port, { brokerGeneration: () => generation });
 	port.observerSnapshot = async () => {
 		generation++;
-		return new Set(port.sends.map((send) => send.sessionId));
+		return inactiveSnapshot(port.sends.map((send) => send.sessionId));
 	};
 	await manager.recover();
 	expect(port.reads).toHaveLength(3);
@@ -277,7 +281,7 @@ test("observer snapshot: broker replacement and binding epoch changes invalidate
 			});
 		});
 		port.setSessionState("replacement", { live: false });
-		return new Set([...port.sends.map((send) => send.sessionId), "replacement"]);
+		return inactiveSnapshot([...port.sends.map((send) => send.sessionId), "replacement"]);
 	};
 	await manager.recover();
 	// Even an inactive row for the replacement cannot use the old epoch's snapshot.
@@ -296,7 +300,7 @@ test("observer snapshot: pending recovery and new inbox admission do not wait fo
 	port.observerSnapshot = async () => {
 		listing = true;
 		await gate.promise;
-		return new Set();
+		return new Map();
 	};
 	const recovering = manager!.recover();
 	await eventually(() => listing, "snapshot did not start");
@@ -335,7 +339,7 @@ test("observer snapshot: admission during a blocked list keeps active-run discov
 	port.observerSnapshot = async () => {
 		listing = true;
 		await gate.promise;
-		return new Set();
+		return new Map();
 	};
 	const recovering = manager.recover();
 	await eventually(() => listing, "snapshot did not start");
@@ -388,7 +392,7 @@ test("observer snapshot: run ending during delayed snapshot discovery keeps the 
 	port.observerSnapshot = async () => {
 		listing = true;
 		await gate.promise;
-		return new Set();
+		return new Map();
 	};
 	const recovering = manager.recover();
 	await eventually(() => listing, "snapshot did not start");
@@ -408,6 +412,100 @@ test("observer snapshot: run ending during delayed snapshot discovery keeps the 
 	);
 });
 
+test("observer snapshot: closed host after a run ends during delayed discovery keeps the autonomous-run notice", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	// The autonomous run ends and its host closes before the deferred exact read.
+	port.setActivity(sessionId, "idle", Date.now());
+	port.setSessionState(sessionId, { live: false });
+	gate.resolve();
+	await recovering;
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"autonomous run end notice was lost when the host closed during deferred discovery",
+	);
+	const enqueued = logs.findIndex((line) => line.startsWith("agent_run_notice_enqueued "));
+	const closed = logs.findIndex(
+		(line) => line.includes("agent_run_observer_closed") && line.includes("reason=host_terminated"),
+	);
+	expect(enqueued).toBeGreaterThanOrEqual(0);
+	expect(closed).toBeGreaterThan(enqueued);
+});
+
+test("observer snapshot: an inactive snapshot still consumes completion evidence from the discovery wait", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	let completedAt = 0;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return inactiveSnapshot([sessionId], completedAt);
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	// The run ends and the host closes before the snapshot reports the session
+	// inactive. The idle stamp still proves the run completed after discovery began.
+	completedAt = Date.now();
+	port.setActivity(sessionId, "idle", completedAt);
+	port.setSessionState(sessionId, { live: false });
+	gate.resolve();
+	await recovering;
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"inactive snapshot skipped completion evidence from the discovery wait",
+	);
+	expect(port.scopes.filter((entry) => entry.startsWith("liveness:") && entry.endsWith(":sweep"))).toEqual([]);
+	const enqueued = logs.findIndex((line) => line.startsWith("agent_run_notice_enqueued "));
+	const closed = logs.findIndex(
+		(line) => line.includes("agent_run_observer_closed") && line.includes("reason=host_terminated"),
+	);
+	expect(enqueued).toBeGreaterThanOrEqual(0);
+	expect(closed).toBeGreaterThan(enqueued);
+});
+
 test("observer snapshot: shared sweep-slot deadline expires and falls back to exact reads", async () => {
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port, 2);
@@ -420,7 +518,7 @@ test("observer snapshot: shared sweep-slot deadline expires and falls back to ex
 		try {
 			return await manager!.sweepLimiter.read(async () => {
 				snapshotRan = true;
-				return new Set(port.sends.map((send) => send.sessionId));
+				return inactiveSnapshot(port.sends.map((send) => send.sessionId));
 			});
 		} catch {
 			return undefined;

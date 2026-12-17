@@ -1047,6 +1047,14 @@ type AgentRunObserver = {
 	noticeTimer?: unknown;
 };
 
+/** Autonomous completion observed while recovery discovery was pending. */
+type ObserverDiscoveryCompletion = {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly generation: number;
+	readonly idleAt: number;
+};
+
 export interface PersonaSessionManagerOptions {
 	readonly database: Store;
 	readonly port: SessionPort;
@@ -1682,20 +1690,29 @@ export class PersonaSessionManager {
 						slotAcquireTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
 					})
 				: undefined;
-			await this.#sweepActors("observer_discovery", actors, async (actor) => {
-				try {
+			// Record snapshot completion evidence before the discovery sweep can defer
+			// an actor: the snapshot is local to this pass, while the host may disappear.
+			if (inactive) {
+				for (const actor of actors) {
+					if (generation !== this.brokerGeneration) break;
 					const before = bindings.get(actor.originKey);
+					if (!before) continue;
 					const current = actor.observerDiscoveryBinding();
-					const skipDiscovery =
-						generation === this.brokerGeneration &&
-						before !== undefined &&
-						current?.sessionId === before.sessionId &&
-						current?.epoch === before.epoch &&
-						inactive?.has(before.sessionId) === true;
-					await actor.recoverObserver(skipDiscovery);
-				} finally {
-					actor.clearObserverDiscoveryPending();
+					if (current?.sessionId !== before.sessionId || current.epoch !== before.epoch) continue;
+					const idleAt = inactive.get(before.sessionId);
+					if (idleAt !== undefined) actor.recordObserverDiscoverySnapshot(before, idleAt);
 				}
+			}
+			await this.#sweepActors("observer_discovery", actors, async (actor) => {
+				const before = bindings.get(actor.originKey);
+				const current = actor.observerDiscoveryBinding();
+				const skipDiscovery =
+					generation === this.brokerGeneration &&
+					before !== undefined &&
+					current?.sessionId === before.sessionId &&
+					current?.epoch === before.epoch &&
+					inactive?.has(before.sessionId) === true;
+				if (await actor.recoverObserver(skipDiscovery)) actor.clearObserverDiscoveryPending();
 			});
 		} catch (error) {
 			discoveryFailure = { error };
@@ -2185,6 +2202,8 @@ class OriginActor {
 	#observerDiscoverySince: number | undefined;
 	/** Gateway-owned turn generation; any turn change invalidates idle-stamp evidence. */
 	#observerDiscoveryTurnSerial = 0;
+	/** Snapshot/observation proof retained while discovery is deferred or the host is unreachable. */
+	#observerDiscoveryCompleted: ObserverDiscoveryCompletion | undefined;
 	#turnSerial = 0;
 	/** The session whose host this origin counts as holding; cleared when that host is ended. */
 	#hostSessionId: string | undefined;
@@ -3879,11 +3898,8 @@ class OriginActor {
 		// origin's mailbox forward, or its end event would reach the current tail
 		// with no observer and the current-turn guard would hide the later probe.
 		if (stored && this.#observerDiscoveryPending && !this.#observer && !this.#current) {
-			try {
-				await this.#manager.sweepLimiter.run(async () => await this.recoverObserver());
-			} finally {
-				this.clearObserverDiscoveryPending();
-			}
+			const settled = await this.#manager.sweepLimiter.run(async () => await this.recoverObserver());
+			if (settled) this.clearObserverDiscoveryPending();
 		}
 		let bound: InboundMessageRow;
 		try {
@@ -4821,16 +4837,43 @@ class OriginActor {
 	}
 
 	markObserverDiscoveryPending(): void {
+		const binding = this.observerDiscoveryBinding();
+		// A discovery unit that was deferred leaves the original observation start
+		// in place: a run may have completed against that earlier window.
+		if (
+			this.#observerDiscoveryPending &&
+			binding &&
+			this.#observerDiscoverySince !== undefined &&
+			this.#observerDiscoveryTurnSerial === this.#turnSerial
+		)
+			return;
 		this.#observerDiscoveryPending = true;
 		// Only an origin already idle with a stored binding can complete an
 		// autonomous run during the snapshot wait without a gateway turn owning it.
-		this.#observerDiscoverySince = this.observerDiscoveryBinding() ? this.#manager.now() : undefined;
+		this.#observerDiscoverySince = binding ? this.#manager.now() : undefined;
 		this.#observerDiscoveryTurnSerial = this.#turnSerial;
+		this.#observerDiscoveryCompleted = undefined;
 	}
 
 	clearObserverDiscoveryPending(): void {
 		this.#observerDiscoveryPending = false;
 		this.#observerDiscoverySince = undefined;
+		this.#observerDiscoveryCompleted = undefined;
+	}
+
+	recordObserverDiscoverySnapshot(
+		binding: { readonly sessionId: string; readonly epoch: number },
+		idleAt: number,
+	): void {
+		if (!this.#observerDiscoveryPending || this.#observerDiscoverySince === undefined) return;
+		if (this.#observerDiscoveryTurnSerial !== this.#turnSerial) return;
+		if (idleAt < this.#observerDiscoverySince) return;
+		this.#observerDiscoveryCompleted ??= {
+			sessionId: binding.sessionId,
+			epoch: binding.epoch,
+			generation: this.#manager.brokerGeneration,
+			idleAt,
+		};
 	}
 
 	observerDiscoveryBinding(): { sessionId: string; epoch: number } | undefined {
@@ -4840,18 +4883,101 @@ class OriginActor {
 		return binding?.sessionId ? { sessionId: binding.sessionId, epoch: binding.epoch } : undefined;
 	}
 
-	async recoverObserver(skipDiscovery = false): Promise<void> {
-		if (this.#observer || this.#current) return;
+	#observerDiscoveryCompletionFor(binding: {
+		readonly sessionId: string;
+		readonly epoch: number;
+	}): ObserverDiscoveryCompletion | undefined {
+		const evidence = this.#observerDiscoveryCompleted;
+		if (!evidence) return undefined;
+		if (
+			evidence.sessionId !== binding.sessionId ||
+			evidence.epoch !== binding.epoch ||
+			evidence.generation !== this.#manager.brokerGeneration ||
+			this.#observerDiscoveryTurnSerial !== this.#turnSerial
+		) {
+			this.#observerDiscoveryCompleted = undefined;
+			return undefined;
+		}
+		return evidence;
+	}
+
+	#completedWhileDiscovering(
+		activity: { readonly state: string; readonly at: number } | undefined,
+		discoverySince: number | undefined,
+		discoveryTurnSerial: number,
+	): boolean {
+		return (
+			activity?.state === "idle" &&
+			discoverySince !== undefined &&
+			discoveryTurnSerial === this.#turnSerial &&
+			activity.at >= discoverySince
+		);
+	}
+
+	async #persistObserverNoticeBeforeClose(observer: AgentRunObserver): Promise<boolean> {
+		if (observer.firstEndAt === undefined) return true;
+		if (observer.noticeTimer !== undefined) {
+			this.#manager.cancel(observer.noticeTimer);
+			observer.noticeTimer = undefined;
+		}
+		try {
+			await this.#noticeAgentRun(observer, true);
+		} catch (error) {
+			this.#manager.log(
+				`agent_run_notice_failed origin=${this.originKey} session=${observer.sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
+		return observer.firstEndAt === undefined;
+	}
+
+	/** Persist an autonomous completion observed without a live event stream, then close the observer. */
+	async #completeObserverDiscovery(binding: { readonly sessionId: string; readonly epoch: number }): Promise<boolean> {
+		this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover", false);
+		const observer = this.#observer;
+		if (!observer) return true;
+		observer.active = true;
+		this.#observerLifecycle("agent_end");
+		const persisted = await this.#persistObserverNoticeBeforeClose(observer);
+		await this.#closeObserver("host_terminated");
+		return persisted;
+	}
+
+	async recoverObserver(skipDiscovery = false): Promise<boolean> {
+		if (this.#observer || this.#current) return true;
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
-		if (!binding?.sessionId || !this.#manager.port.liveness) return;
+		if (!binding?.sessionId) return true;
+		const snapshotCompletion = this.#observerDiscoveryCompletionFor(binding);
+		if (snapshotCompletion) {
+			if (await this.#completeObserverDiscovery(binding)) this.#observerDiscoveryCompleted = undefined;
+			return this.#observerDiscoveryCompleted === undefined;
+		}
+		if (!this.#manager.port.liveness) return true;
 		// Only omits observer discovery. It neither changes binding/host state nor
 		// authorizes retirement, replay, rebind or any other lifecycle operation.
-		if (skipDiscovery && this.observerDiscoveryBinding()) return;
+		if (skipDiscovery && this.observerDiscoveryBinding()) return true;
 		const discoverySince = this.#observerDiscoverySince;
 		const discoveryTurnSerial = this.#observerDiscoveryTurnSerial;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
-			if (live.live !== true || live.disowned) return;
+			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
+			const completedWhileDiscovering = this.#completedWhileDiscovering(
+				live.activity,
+				discoverySince,
+				discoveryTurnSerial,
+			);
+			if (live.live !== true || live.disowned) {
+				if (!completedWhileDiscovering) return true;
+				this.#observerDiscoveryCompleted = {
+					sessionId: binding.sessionId,
+					epoch: binding.epoch,
+					generation: this.#manager.brokerGeneration,
+					idleAt: live.activity!.at,
+				};
+				const persisted = await this.#completeObserverDiscovery(binding);
+				if (persisted) this.#observerDiscoveryCompleted = undefined;
+				return persisted;
+			}
 			let jobs = false;
 			try {
 				jobs =
@@ -4860,29 +4986,24 @@ class OriginActor {
 			} catch {
 				jobs = true;
 			}
-			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
-			// The host entered idle after discovery began while no gateway turn
-			// owned the session: an autonomous run ended during the snapshot wait.
-			const completedWhileDiscovering =
-				!active &&
-				discoverySince !== undefined &&
-				discoveryTurnSerial === this.#turnSerial &&
-				live.activity?.state === "idle" &&
-				live.activity.at >= discoverySince;
-			if (!jobs && !active && !completedWhileDiscovering) return;
+			if (!jobs && !active && !completedWhileDiscovering) return true;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active || completedWhileDiscovering) this.#observer!.active = true;
 			if (completedWhileDiscovering) this.#observerLifecycle("agent_end");
 			await this.sweepObserver(this.#manager.now());
+			return true;
 		} catch (error) {
 			this.#manager.log(
 				`agent_run_observer_lost origin=${this.originKey} session=${binding.sessionId} reason=recover detail=${safeDiagnostic(error)}`,
 				"warn",
 			);
+			// An uninspectable host may become readable again; keep the observation
+			// window so a completion that lands meanwhile is not forgotten.
+			return false;
 		}
 	}
 
-	#armObserver(sessionId: string, epoch: number, tail: TailHandle | undefined, reason: string): void {
+	#armObserver(sessionId: string, epoch: number, tail: TailHandle | undefined, reason: string, touchHost = true): void {
 		const now = this.#manager.now();
 		if (this.#observer?.sessionId === sessionId && this.#observer.epoch === epoch) {
 			this.#observer.settledAt = now;
@@ -4898,7 +5019,7 @@ class OriginActor {
 				until: now + AGENT_RUN_GRACE_MS,
 			};
 		this.#observer.tail?.setObserving(true);
-		this.#touchHost(sessionId);
+		if (touchHost) this.#touchHost(sessionId);
 		this.#manager.log(`agent_run_observer_open origin=${this.originKey} session=${sessionId} reason=${reason}`);
 	}
 
@@ -4960,7 +5081,7 @@ class OriginActor {
 		}, AGENT_RUN_NOTICE_DELAY_MS);
 	}
 
-	async #noticeAgentRun(observer: AgentRunObserver): Promise<void> {
+	async #noticeAgentRun(observer: AgentRunObserver, skipJobs = false): Promise<void> {
 		if (this.#hostStopping(observer.sessionId)) {
 			await this.#closeObserver("host_terminated");
 			return;
@@ -4971,16 +5092,21 @@ class OriginActor {
 			await this.#closeObserver("binding_changed");
 			return;
 		}
-		try {
-			const jobs = await this.#manager.port.runningJobs?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
-			if (jobs?.length) {
-				this.#manager.log(
-					`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} jobs=${jobs.length}`,
-				);
-				return;
+		if (!skipJobs) {
+			try {
+				const jobs = await this.#manager.port.runningJobs?.({
+					sessionId: observer.sessionId,
+					repo: this.#manager.repo,
+				});
+				if (jobs?.length) {
+					this.#manager.log(
+						`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} jobs=${jobs.length}`,
+					);
+					return;
+				}
+			} catch {
+				/* An unavailable job report must not indefinitely suppress the notice. */
 			}
-		} catch {
-			/* An unavailable job report must not indefinitely suppress the notice. */
 		}
 		const origin = this.#manager.database.bindings.getOriginByKey(this.originKey);
 		if (!origin) throw new Error("agent run notice has no bound origin");
@@ -5035,6 +5161,7 @@ class OriginActor {
 		try {
 			const live = await this.#manager.port.liveness?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
 			if (live?.live === false || live?.disowned) {
+				if (observer.firstEndAt !== undefined) await this.#persistObserverNoticeBeforeClose(observer);
 				await this.#closeObserver("host_terminated");
 				return;
 			}

@@ -21,6 +21,7 @@ const envelope = (sessions: unknown[], extra = {}) =>
 test("snapshot is only a discovery hint for present unambiguous inactive rows", () => {
 	const result = parseObserverSnapshot(envelope([inactive]));
 	expect(result?.has("idle")).toBe(true);
+	expect(result?.get("idle")).toBe(1);
 	expect(result?.has("missing")).toBe(false);
 	for (const patch of [
 		{ live: true },
@@ -31,6 +32,8 @@ test("snapshot is only a discovery hint for present unambiguous inactive rows", 
 		{ terminalUncertain: true },
 		{ terminalUncertain: 1 },
 		{ activity: { state: "active", at: 1 } },
+		{ activity: { state: "idle", at: 0 } },
+		{ activity: { state: "idle", at: "1" } },
 		{ hostIncarnation: undefined },
 	]) {
 		expect(parseObserverSnapshot(envelope([{ ...inactive, ...patch }]))?.has("idle")).toBe(false);
