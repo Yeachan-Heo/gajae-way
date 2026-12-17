@@ -850,7 +850,7 @@ function markBrokerRecoveryRequired(receipt: RestartReceipt, reason: string, now
 	receipt.finishedAt = new Date(now()).toISOString();
 	receipt.detail = context.includes("full-stack operator recovery")
 		? context
-		: `${context}; old gateway drain retained; full-stack operator recovery is required because the broker was stopped before the replacement gateway verified`;
+		: `${context}; old gateway drain retained; full-stack operator recovery is required because the broker may have stopped before the replacement gateway verified`;
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 	if (brokerStep !== undefined) {
 		brokerStep.brokerRecoveryState = "recovery_required";
@@ -941,10 +941,12 @@ async function runRestartStackWithLease(
 	};
 	/** A successful update stop commits us to replacement, not another broker-dependent drain RPC. */
 	let brokerStopSucceeded = false;
+	/** A timeout can mutate the broker without providing accepted stop evidence. */
+	let brokerStopMayHaveMutated = false;
 	const assertRestartDrain = async (): Promise<void> => {
 		assertNotSuperseded();
 		try {
-			if (restartDrain !== undefined && !brokerStopSucceeded && !mutation.gatewayVerified)
+			if (restartDrain !== undefined && !brokerStopMayHaveMutated && !mutation.gatewayVerified)
 				await restartDrain.assertActive();
 		} catch (error) {
 			assertNotSuperseded();
@@ -966,7 +968,10 @@ async function runRestartStackWithLease(
 		outcome.kind === "exited"
 			? `${command.join(" ")} exited with status ${outcome.status}`
 			: `${command.join(" ")} timed out${outcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted exit: ${outcome.reason}`;
-	const runSettledCommand = async (command: readonly string[]): Promise<ServiceCommandOutcome> => {
+	const runSettledCommand = async (
+		command: readonly string[],
+		onTimedOut?: () => Promise<void>,
+	): Promise<ServiceCommandOutcome> => {
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
@@ -986,6 +991,9 @@ async function runRestartStackWithLease(
 			if (failure !== undefined) throw failure;
 			return { kind: "exited", status: status as number };
 		}
+		// Persist possible mutation before manager settlement or supersession can
+		// interrupt processing. Empty/cancelled jobs cannot prove no stop occurred.
+		await onTimedOut?.();
 		const reason =
 			failure instanceof Error
 				? failure.message
@@ -1013,12 +1021,13 @@ async function runRestartStackWithLease(
 		runOptions?: {
 			readonly allowFailure?: boolean;
 			readonly afterSettled?: (outcome: ServiceCommandOutcome) => void;
+			readonly onTimedOut?: () => Promise<void>;
 		},
 	): Promise<ServiceCommandOutcome> => {
 		await assertRestartDrain();
 		let outcome: ServiceCommandOutcome;
 		try {
-			outcome = await runSettledCommand(command);
+			outcome = await runSettledCommand(command, runOptions?.onTimedOut);
 		} catch (error) {
 			if (error instanceof RestartOperationIndeterminateError) mutation.managerUnsettled = true;
 			throw error;
@@ -1129,7 +1138,8 @@ async function runRestartStackWithLease(
 			if (restartDrain?.superseded.aborted) {
 				if (receipt.state !== "failed" && receipt.state !== "stale") receipt.state = "indeterminate";
 				receipt.detail ??= "gateway restart drain was superseded by an owner restart";
-				if (brokerStopSucceeded && !mutation.gatewayVerified) markBrokerRecoveryRequired(receipt, receipt.detail, now);
+				if (brokerStopMayHaveMutated && !mutation.gatewayVerified)
+					markBrokerRecoveryRequired(receipt, receipt.detail, now);
 			}
 			// A failed dependent must not strand the old gateway after a committed
 			// broker replacement. Preserve the failure while finishing the stack.
@@ -1177,8 +1187,20 @@ async function runRestartStackWithLease(
 					const stopCommand = serviceStopCommand(platform, options.uid);
 					const stopOutcome = await runServiceCommand(stopCommand, {
 						afterSettled: (outcome) => {
+							mutation.managerUnsettled = false;
 							brokerStopSucceeded = acceptedExit(outcome);
-							if (brokerStopSucceeded) mutation.brokerMutated = true;
+							if (brokerStopSucceeded) {
+								brokerStopMayHaveMutated = true;
+								mutation.brokerMutated = true;
+							}
+						},
+						onTimedOut: async () => {
+							brokerStopMayHaveMutated = true;
+							mutation.brokerMutated = true;
+							// A persistence failure must not enable handoff before job settlement.
+							mutation.managerUnsettled = true;
+							markBrokerRecoveryRequired(receipt, "initial broker stop timed out without accepted stop evidence", now);
+							await writeReceipt(options.home, receipt);
 						},
 					});
 					if (
@@ -1326,14 +1348,15 @@ async function runRestartStackWithLease(
 				if (brokerStopSucceeded)
 					receipt.detail ??= `${step.detail ?? "service replacement failed"}; full-stack operator recovery is required`;
 
-				// Restore the pin only before a broker replacement could have started.
-				// A timed-out start may already run on the new pin, even when process
-				// verification fails; uncertainty must not roll that pin back (#876).
+				// Restore the pin only before replacement could have started and when
+				// the initial stop is not indeterminate. A rejected start after an
+				// accepted stop can roll back; timeouts cannot establish that safety (#876).
 				if (
 					pinFlippedVersion !== undefined &&
 					previousPinVersion !== undefined &&
 					receipt.state === "failed" &&
 					step.label === "dev.gajaeway.broker" &&
+					(!brokerStopMayHaveMutated || brokerStopSucceeded) &&
 					!brokerReplacementMayHaveStarted
 				) {
 					try {
@@ -1353,12 +1376,12 @@ async function runRestartStackWithLease(
 				step.result !== "ok" &&
 				step.result !== "skipped" &&
 				!mutation.gatewayVerified &&
-				(brokerStopSucceeded || (receipt.drainPrepared === true && brokerReplacementMayHaveStarted))
+				(brokerStopMayHaveMutated || (receipt.drainPrepared === true && brokerReplacementMayHaveStarted))
 			) {
 				markBrokerRecoveryRequired(receipt, step.detail ?? receipt.detail ?? "unknown outcome", now);
 			}
 			if (
-				brokerStopSucceeded &&
+				brokerStopMayHaveMutated &&
 				step.result !== "ok" &&
 				(step.label === "dev.gajaeway.broker" || step.label === "dev.gajaeway.gateway")
 			)
@@ -1377,11 +1400,11 @@ async function runRestartStackWithLease(
 		await writeReceipt(options.home, receipt);
 		return receipt;
 	} catch (error) {
-		if (brokerStopSucceeded && !mutation.gatewayVerified)
+		if (brokerStopMayHaveMutated && !mutation.gatewayVerified)
 			markBrokerRecoveryRequired(receipt, error instanceof Error ? error.message : String(error), now);
 		throw error;
 	} finally {
-		if (brokerStopSucceeded && !mutation.gatewayVerified && !restartDrain?.superseded.aborted) {
+		if (brokerStopMayHaveMutated && !mutation.gatewayVerified && !restartDrain?.superseded.aborted) {
 			// This also covers persistence/probe errors outside a service command.
 			// Recovery markers alone do not make an old gateway safe to serve.
 			markBrokerRecoveryRequired(receipt, receipt.detail ?? "replacement gateway did not verify", now);
