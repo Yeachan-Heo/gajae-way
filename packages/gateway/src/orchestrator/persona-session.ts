@@ -228,6 +228,10 @@ function providerTransportRetryMetaKey(originKey: string, epoch: number, trigger
 	return `provider_transport_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
 }
 
+function freshTurnAttemptTotalKey(originKey: string, triggerMessageId: string): string {
+	return `fresh_turn_attempt_total:${originKey}:${triggerMessageId}`;
+}
+
 function submissionRetryAttemptKey(originKey: string, triggerMessageId: string): string {
 	return `submission_retry_attempt:${originKey}:${triggerMessageId}`;
 }
@@ -244,6 +248,7 @@ function clearSubmissionRetryMeta(store: Store, originKey: string, triggerMessag
 	store.core.metaDelete(submissionRetryAttemptKey(originKey, triggerMessageId));
 	store.core.metaDelete(submissionRetryStartedKey(originKey, triggerMessageId));
 	store.core.metaDelete(submissionRetryNextKey(originKey, triggerMessageId));
+	store.core.metaDelete(freshTurnAttemptTotalKey(originKey, triggerMessageId));
 }
 
 function failedTurnKeyPrefix(originKey: string): string {
@@ -276,6 +281,52 @@ function parseEpochScopedTriggerKey(key: string, prefix: string, triggerMessageI
 	if (!/^(0|[1-9]\d*)$/.test(epochPart)) return undefined;
 	const epoch = Number(epochPart);
 	return Number.isSafeInteger(epoch) ? epoch : undefined;
+}
+
+/**
+ * Sums the pre-trigger-scoped shared retry counters across epochs. Older
+ * versions wrote only these epoch-scoped keys, so recovery must account for
+ * them until a trigger-scoped total is durably written.
+ */
+function legacyEpochScopedFreshTurnAttempts(store: Store, originKey: string, triggerMessageId: string): number {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts;
+}
+
+function freshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): number {
+	const raw = store.core.metaGet(freshTurnAttemptTotalKey(originKey, triggerMessageId));
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return value;
+	}
+	return legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+}
+
+function recoverLegacyFreshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): void {
+	const key = freshTurnAttemptTotalKey(originKey, triggerMessageId);
+	const raw = store.core.metaGet(key);
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return;
+	}
+	const legacy = legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+	if (legacy === 0) return;
+	store.transaction((tx) => {
+		store.core.assertActive(tx);
+		const current = store.core.metaGet(key);
+		if (current !== undefined) {
+			const value = Number.parseInt(current, 10);
+			if (Number.isSafeInteger(value) && value >= 0) return;
+		}
+		store.core.metaSet(key, String(legacy));
+	});
 }
 
 /**
@@ -929,7 +980,12 @@ export function retryInboundTurn(
 	const attempt = Number.isSafeInteger(prior) && prior >= 0 ? prior + 1 : 1;
 	const prompt = ownedTurnPrompt(store, opRef);
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
+	// Every requeue consumes the trigger's shared retry budget, across epoch
+	// rotations and regardless of provenance. Read before writing this epoch's
+	// counter so a legacy epoch-scoped total is not counted twice.
+	const sharedAttempt = freshTurnAttemptTotal(store, trigger.origin_key, trigger.message_id) + 1;
 	store.core.metaSet(key, String(attempt));
+	store.core.metaSet(freshTurnAttemptTotalKey(trigger.origin_key, trigger.message_id), String(sharedAttempt));
 	if (options.provenance !== undefined)
 		store.core.metaSet(
 			freshTurnProvenanceKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id),
@@ -3979,6 +4035,7 @@ class OriginActor {
 				`submission_retry_recovered origin=${this.originKey} epoch=${epoch} message=${trigger.message_id} attempts=${recoveredLegacyAttempts}`,
 				"warn",
 			);
+		recoverLegacyFreshTurnAttemptTotal(this.#manager.database, this.originKey, trigger.message_id);
 		const pendingSubmissionRetry = this.#pendingSubmissionRetryTiming(trigger.message_id);
 		if (pendingSubmissionRetry !== undefined) {
 			const now = this.#manager.now();
@@ -6552,17 +6609,12 @@ class OriginActor {
 	 * within the bounded retry window and attempts; after that, report once.
 	 */
 	#submissionRetryable(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
-		const sharedAttempts = freshTurnAttempt(
-			this.#manager.database,
-			this.originKey,
-			bound.epoch,
-			bound.turn.triggerMessageId,
-		);
+		const sharedAttempts = freshTurnAttemptTotal(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
 		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
-		// Preserve the shared fresh-retry budget for non-submission retries (e.g. an
-		// authenticated refusal or stalled-exit replay) before the first submission retry.
-		// A lower fresh-retry count means an automatic epoch rotation reset that epoch's
-		// shared key; the trigger-scoped submission retry metadata remains authoritative.
+		// Preserve the shared retry budget for non-submission retries (e.g. an
+		// authenticated refusal or stalled-exit replay) before the first submission
+		// retry. The trigger-scoped total survives epoch rotations; any excess over
+		// submission attempts is non-submission budget already consumed.
 		if (sharedAttempts > attempts) return false;
 		if (attempts >= MAX_SUBMISSION_RETRY_ATTEMPTS) return false;
 		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, bound.turn.triggerMessageId);

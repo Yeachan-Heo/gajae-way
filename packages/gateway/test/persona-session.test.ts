@@ -2147,6 +2147,91 @@ test("#989: head pre-send retry provenance is not migrated as submission provena
 	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:head-pre-send`)).toBeUndefined();
 });
 
+for (const restart of [false, true] as const)
+	test(`#989: non-submission retry preserves shared budget across epoch rotation before submission failure (restart=${restart})`, async () => {
+		const clock = { now: 1_000 };
+		const { timers, timing } = manualRetryTiming(clock);
+		class RotatingModelFailurePort extends ScriptedSessionPort {
+			modelAttempts = 0;
+
+			constructor() {
+				super({
+					onBind: (input) => `session-e${input.epoch}`,
+					onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+				});
+			}
+
+			override async setModel(input: Parameters<ScriptedSessionPort["setModel"]>[0]) {
+				this.modelAttempts++;
+				if (this.modelAttempts === 1)
+					throw new GjcCliError("gjc sdk model.set reported failure: session_unavailable", 0, "", {
+						code: "session_unavailable",
+						message: `SDK session ${input.sessionId} is unavailable through the session Router.`,
+					});
+				return await super.setModel(input);
+			}
+		}
+		const port = new RotatingModelFailurePort();
+		const failures: string[] = [];
+		const logs: string[] = [];
+		await harness(
+			port,
+			{ failure: (message) => failures.push(message), effectiveModel: "openai/gpt-5.6-sol" },
+			(line) => logs.push(line),
+			{ ...timing, submissionRetryDelayMs: 5_000 },
+		);
+		enqueue("rotation-budget", "rotation-budget");
+		await manager!.notifyInbound(KEY);
+		await eventually(() => timers.size === 1, "epoch-rotating retry timer was not scheduled");
+		expect(port.sends).toHaveLength(0);
+		expect(port.modelAttempts).toBe(1);
+		expect(database!.bindings.getSessionRecord(KEY)?.epoch).toBe(1);
+		expect(database!.core.metaGet(`fresh_turn_attempt_total:${KEY}:rotation-budget`)).toBe("1");
+		expect(database!.core.metaGet(`fresh_turn_attempt_provenance:${KEY}:0:rotation-budget`)).toBe("other");
+
+		if (restart) {
+			await manager!.stop();
+			timers.clear();
+			database!.close();
+			database = await Store.open(join(home, "gateway.db"));
+			registerFixtureBindings(port);
+			manager = new PersonaSessionManager({
+				database,
+				port,
+				instanceId: "instance-test",
+				repo: join(home, "workspace"),
+				submissionRetryDelayMs: 5_000,
+				...timing,
+				log: (line) => logs.push(line),
+				onTurnStart: ({ trigger }) => ({
+					text: trigger.body,
+					effectiveModel: "openai/gpt-5.6-sol",
+					onFailure: ({ error }) => {
+						failures.push(error.message);
+					},
+				}),
+			});
+			await manager.recover();
+		} else {
+			await fireNextManualTimer(timers, clock, port, failures);
+		}
+		await eventually(
+			() => manager!.state(KEY) === "idle" && failures.length === 1,
+			"submission failure after epoch rotation did not settle",
+		);
+
+		// The non-submission retry consumed shared budget, so the submission failure
+		// is reported without assigning a submission retry or a 60s deadline.
+		expect(port.sends).toHaveLength(1);
+		expect(port.modelAttempts).toBe(2);
+		expect(port.sends[0]!.sendDeadlineAtMs).toBeUndefined();
+		expect(failures).toHaveLength(1);
+		expect(logs.some((line) => line.startsWith("submission_retry "))).toBe(false);
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:rotation-budget`)).toBeUndefined();
+		expect(database!.core.metaGet(`fresh_turn_attempt_total:${KEY}:rotation-budget`)).toBeUndefined();
+		expect(database!.core.metaGet(`fresh_turn_attempt:${KEY}:0:rotation-budget`)).toBe("1");
+	});
+
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) =>
