@@ -47,6 +47,7 @@ import { BrokerAuthorityError, type Store } from "../store";
 import {
 	type LaneReportRow,
 	resolveLaneReportOrigin,
+	retainedReportOriginRefJson,
 	terminalEvidence,
 	unresolvedTerminalReceipt,
 	WORK_OUTCOME_TOKENS,
@@ -150,7 +151,7 @@ function runtimeAuthorizationOwner(runtime: WorkAttemptRuntime): WorkAuthorizati
 }
 type LaneHoldEventRecord = NonNullable<LaneJobRecord["holdEvents"]>[number];
 type RetainedLaneReportRecord = NonNullable<LaneJobRecord["retainedReports"]>[number];
-function retainedReportFromHold(event: LaneHoldEventRecord): RetainedLaneReportRecord {
+function retainedReportFromHold(event: LaneHoldEventRecord, originRefJson?: string): RetainedLaneReportRecord {
 	return {
 		id: event.id,
 		opRef: event.opRef ?? `hold-${event.id.slice(12)}`,
@@ -159,7 +160,36 @@ function retainedReportFromHold(event: LaneHoldEventRecord): RetainedLaneReportR
 		owner: event.owner,
 		reason: retainedReportReason(event.owner),
 		state: "retained",
+		...(originRefJson === undefined ? {} : { originRefJson }),
 	};
+}
+
+/** Reconstruct a captured route only when it still targets the authorized persona origin. */
+function persistedReportOriginRefJson(
+	ownerOriginKey: string,
+	target: OriginRef,
+	persisted: string,
+): string | undefined {
+	let route: OriginRef;
+	let expectedRoute: OriginRef;
+	try {
+		route = validateOriginRef(JSON.parse(persisted) as OriginRef);
+		const triggerMessageId =
+			route.platform === "slack" && route.kind === "thread" && route.parentId === target.conversationId
+				? route.conversationId
+				: undefined;
+		const expected = resolveLaneReportOrigin(
+			triggerMessageId === undefined
+				? null
+				: { kind: "persona", originKey: ownerOriginKey, origin: target, triggerMessageId },
+			JSON.stringify(target),
+		);
+		expectedRoute = JSON.parse(expected) as OriginRef;
+	} catch {
+		return undefined;
+	}
+	if (originKey(route) !== originKey(expectedRoute)) return undefined;
+	return JSON.stringify(expectedRoute);
 }
 function mergeRetainedReports(
 	...groups: readonly (readonly RetainedLaneReportRecord[] | undefined)[]
@@ -1531,7 +1561,8 @@ export class WorkLaneManager {
 			// Historical records are inspectable, but never trigger automatic replay.
 			for (const event of job.holdEvents ?? []) {
 				if (event.routing !== "no_target" || reports.some((report) => report.id === event.id)) continue;
-				reports.push(retainedReportFromHold(event));
+				const runtime = this.#attemptByOpRef(event.opRef);
+				reports.push(retainedReportFromHold(event, retainedReportOriginRefJson(runtime?.parent ?? null, event.owner)));
 			}
 			for (const attempt of job.attempts) {
 				const runtime = this.#attemptByOpRef(attempt.opRef);
@@ -1545,6 +1576,7 @@ export class WorkLaneManager {
 					continue;
 				const owner = runtimeAuthorizationOwner(runtime);
 				if (!owner) continue; // No evidence that a recipient was required.
+				const originRefJson = retainedReportOriginRefJson(runtime.parent, owner);
 				reports.push({
 					id: runtime.reportId,
 					opRef: runtime.opRef,
@@ -1556,21 +1588,34 @@ export class WorkLaneManager {
 					),
 					reason: owner.kind === "lane" && !owner.rootOriginKey ? "unavailable_root" : "missing_parent",
 					state: "retained",
+					...(originRefJson === undefined ? {} : { originRefJson }),
 				});
 			}
 			for (const row of this.#db.work.laneReportsUndeliverable(name)) {
 				if (reports.some((report) => report.id === row.report_id)) continue;
 				const runtime = this.#attemptByOpRef(row.child_op_ref);
 				const hold = job.holdEvents?.find((event) => event.id === row.report_id);
+				const owner = hold?.owner ?? (runtime ? runtimeAuthorizationOwner(runtime) : null);
+				const originRefJson = retainedReportOriginRefJson(runtime?.parent ?? null, owner);
 				reports.push({
 					id: row.report_id,
 					opRef: row.child_op_ref,
 					at: row.created_at,
 					body: row.body,
-					owner: hold?.owner ?? (runtime ? runtimeAuthorizationOwner(runtime) : null),
+					owner,
 					reason: "unavailable_root",
 					state: "retained",
+					...(originRefJson === undefined ? {} : { originRefJson }),
 				});
+			}
+			for (let index = 0; index < reports.length; index++) {
+				const report = reports[index]!;
+				if (report.owner?.kind !== "persona" || report.state !== "retained" || report.originRefJson !== undefined)
+					continue;
+				const runtime = this.#attemptByOpRef(report.opRef);
+				if (!runtime || !sameAuthorizationOwner(runtimeAuthorizationOwner(runtime), report.owner)) continue;
+				const originRefJson = retainedReportOriginRefJson(runtime.parent, report.owner);
+				if (originRefJson !== undefined) reports[index] = { ...report, originRefJson };
 			}
 			if (caller && !reports.some((report) => authorized(report.owner)))
 				throw new ProtocolError("unauthorized", "verified report owner required");
@@ -1622,11 +1667,28 @@ export class WorkLaneManager {
 								!this.#db.bindings.getSessionRecord(owner.originKey)
 							)
 								invalid("original owner unavailable");
+							const persistedRoute =
+								report.originRefJson === undefined
+									? undefined
+									: persistedReportOriginRefJson(owner.originKey, target, report.originRefJson);
+							if (report.originRefJson !== undefined && persistedRoute === undefined)
+								invalid("report destination mismatch");
+							const runtime = this.#attemptByOpRef(report.opRef);
+							const matchingParent =
+								runtime &&
+								sameAuthorizationOwner(runtimeAuthorizationOwner(runtime), owner) &&
+								runtime.parent?.kind === "persona" &&
+								runtime.parent.originKey === owner.originKey
+									? runtime.parent
+									: null;
+							const targetJson = JSON.stringify(target);
+							let originRefJson = matchingParent ? resolveLaneReportOrigin(matchingParent, targetJson) : targetJson;
+							if (originRefJson === targetJson && persistedRoute !== undefined) originRefJson = persistedRoute;
 							workAssert(
 								this.#db.inbox.enqueue(tx, {
 									messageId: report.id,
 									originKey: owner.originKey,
-									originRefJson: JSON.stringify(target),
+									originRefJson,
 									body: report.body,
 									receivedAt: this.#at(),
 									source: "lane_report",
@@ -3291,7 +3353,10 @@ export class WorkLaneManager {
 				? {
 						retainedReports: retainedReports.some((report) => report.id === id)
 							? retainedReports
-							: [...retainedReports, retainedReportFromHold(event)],
+							: [
+									...retainedReports,
+									retainedReportFromHold(event, retainedReportOriginRefJson(runtime?.parent ?? null, owner)),
+								],
 					}
 				: {}),
 		};

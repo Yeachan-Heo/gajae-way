@@ -582,6 +582,24 @@ function laneReportRoot(row: LaneReportRow): WorkReportRoot | null {
 	return root;
 }
 
+/** Capture the resolved persona route so recovery survives missing runtime provenance. */
+export function retainedReportOriginRefJson(
+	parent: WorkParent | null,
+	owner: WorkAuthorizationOwner | null,
+): string | undefined {
+	if (owner?.kind !== "persona") return undefined;
+	let target: OriginRef;
+	try {
+		target = parseOriginKey(owner.originKey);
+	} catch {
+		return undefined;
+	}
+	const admissionOriginRefJson = JSON.stringify(target);
+	const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
+	const originRefJson = resolveLaneReportOrigin(matchingParent, admissionOriginRefJson);
+	return originRefJson === admissionOriginRefJson ? undefined : originRefJson;
+}
+
 /** Resolve Slack channel roots to trigger threads; Discord reports keep their admitted origin. */
 export function resolveLaneReportOrigin(parent: WorkParent | null, admissionOriginRefJson: string): string {
 	if (parent?.kind !== "persona" || !parent.triggerMessageId) return admissionOriginRefJson;
@@ -1010,7 +1028,8 @@ export class WorkGroup {
 						? { kind: "lane" as const, name: next.parent.name, rootOriginKey: next.parent.root?.originKey ?? null }
 						: null
 				: next.authorizationOwner;
-		if (decision === "no_target" && owner && next.mode !== "run")
+		if (decision === "no_target" && owner && next.mode !== "run") {
+			const originRefJson = retainedReportOriginRefJson(next.parent, owner);
 			record = {
 				...record,
 				retainedReports: [
@@ -1022,6 +1041,7 @@ export class WorkGroup {
 						owner,
 						state: "retained",
 						reason: retainedReportReason(owner),
+						...(originRefJson === undefined ? {} : { originRefJson }),
 						body:
 							admission?.kind === "lane"
 								? admission.report.body
@@ -1033,6 +1053,7 @@ export class WorkGroup {
 					},
 				],
 			};
+		}
 		this.#workPutHistory(tx, next, record);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane")

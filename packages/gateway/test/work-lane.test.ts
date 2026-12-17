@@ -438,6 +438,112 @@ for (const route of ["matching Slack", "mismatched Slack", "private Discord", "p
 	});
 }
 
+test("#945 channel-root owner recovery routes the retained report to its captured Slack trigger thread", async () => {
+	const slackOrigin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C945" };
+	const triggerMessageId = "C945:1700000000.000945";
+	const f = await fixture({ ownerTarget: () => slackOrigin, pollMs: 1 });
+	const prepare = f.db.work.workAttemptPrepare.bind(f.db.work);
+	f.db.work.workAttemptPrepare = (tx, runtime, record, matches) =>
+		prepare(
+			tx,
+			{
+				...runtime,
+				parent: { kind: "persona", originKey: originKey(slackOrigin), origin: slackOrigin, triggerMessageId },
+			},
+			record,
+			matches,
+		);
+	await started(f);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	const id = (await f.manager.reports({ name: "a" })).reports[0]!.id;
+	expect(f.job().retainedReports).toMatchObject([
+		{
+			id,
+			originRefJson: JSON.stringify({
+				platform: "slack",
+				kind: "thread",
+				conversationId: triggerMessageId,
+				parentId: slackOrigin.conversationId,
+			}),
+		},
+	]);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(slackOrigin), crypto.randomUUID()));
+	await f.manager.reports({ name: "a", action: "recover", id });
+	expect(f.db.inbox.pendingCount(originKey(slackOrigin))).toBe(1);
+	expect(JSON.parse(f.db.inbox.pendingOldest(originKey(slackOrigin))!.origin_ref_json)).toEqual({
+		platform: "slack",
+		kind: "thread",
+		conversationId: triggerMessageId,
+		parentId: slackOrigin.conversationId,
+	});
+});
+
+test("#945 recovery uses the persisted trigger route without runtime provenance and rejects alternate destinations", async () => {
+	const slackOrigin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C945" };
+	const thread: OriginRef = {
+		platform: "slack",
+		kind: "thread",
+		conversationId: "C945:1700000000.000945",
+		parentId: "C945",
+	};
+	const f = await fixture({ pollMs: 1 });
+	const name = "persisted-route";
+	const record = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: "work/persisted-route",
+		worktreePath: f.directory,
+	});
+	const report = {
+		id: `lane-report-${"c".repeat(64)}`,
+		opRef: `hold-${"0".repeat(64)}`,
+		at: new Date().toISOString(),
+		body: "private route report",
+		owner: { kind: "persona" as const, originKey: originKey(slackOrigin) },
+		reason: "missing_parent" as const,
+		state: "retained" as const,
+		originRefJson: JSON.stringify(thread),
+	};
+	const job = { ...record, state: "awaiting_operator" as const, retainedReports: [report] };
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, originKey(slackOrigin), crypto.randomUUID());
+		f.db.work.putLaneJob(tx, {
+			...job,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(job),
+		});
+	});
+	await f.manager.reports({ name, action: "recover", id: report.id });
+	expect(JSON.parse(f.db.inbox.pendingOldest(originKey(slackOrigin))!.origin_ref_json)).toEqual(thread);
+	const alternate = {
+		...report,
+		id: `lane-report-${"d".repeat(64)}`,
+		originRefJson: JSON.stringify({
+			platform: "slack",
+			kind: "thread",
+			conversationId: "COTHER:1700000000.000945",
+			parentId: "COTHER",
+		}),
+	};
+	const alternateJob = { ...job, retainedReports: [alternate] };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...alternateJob,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(alternateJob),
+		}),
+	);
+	await expect(f.manager.reports({ name, action: "recover", id: alternate.id })).rejects.toMatchObject({
+		code: "invalid_params",
+	});
+	expect(f.db.inbox.pendingCount(originKey(slackOrigin))).toBe(1);
+});
+
 test("#934 recovery backfills a v3 open hold before silent settlement exactly once", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));

@@ -159,6 +159,8 @@ export type RetainedLaneReport = {
 	readonly owner: LaneHoldEvent["owner"];
 	readonly reason: "missing_parent" | "unavailable_root" | "unauthorized_destination";
 	readonly state: "retained" | "admitted" | "resolved";
+	/** Original private delivery route, preserved when runtime proof is unavailable on recovery. */
+	readonly originRefJson?: string;
 	readonly disposition?: {
 		readonly key: string;
 		readonly opRef: string;
@@ -446,6 +448,9 @@ function parseRetainedReports(value: unknown): readonly RetainedLaneReport[] {
 				}
 			}
 			const d = report.disposition;
+			const originRefJson = report.originRefJson === undefined ? undefined : asString(report.originRefJson);
+			if (originRefJson !== undefined && (originRefJson.length === 0 || originRefJson.length > 4096))
+				throw new LaneJobError("invalid retained report route");
 			if ((report.state === "retained") !== (d === undefined)) throw new LaneJobError("invalid report disposition");
 			if (d) {
 				for (const text of [d.key, d.actor, d.reason, d.evidence])
@@ -462,6 +467,7 @@ function parseRetainedReports(value: unknown): readonly RetainedLaneReport[] {
 				owner: owner === null ? null : Object.freeze({ ...owner }),
 				reason: report.reason,
 				state: report.state,
+				...(originRefJson === undefined ? {} : { originRefJson }),
 				...(d ? { disposition: Object.freeze({ ...d }) } : {}),
 			});
 		}),
