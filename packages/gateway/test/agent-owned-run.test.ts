@@ -44,6 +44,7 @@ async function fixture(
 		sessionId: string,
 		host: ReturnType<typeof testOnlyBrokerDependencies>,
 	) => "task" | "monitor" | undefined,
+	reconcileIntervalMs?: number,
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-agent-run-"));
 	const config: GatewayConfig = {
@@ -89,7 +90,12 @@ async function fixture(
 	let send = (_value: unknown) => {};
 	const start = async () => {
 		// gjc host/broker intentionally survives gateway shutdown/restart.
-		server = await startUnixServer({ config, database: db, sessionPort: port });
+		server = await startUnixServer({
+			config,
+			database: db,
+			sessionPort: port,
+			...(reconcileIntervalMs ? { reconcileIntervalMs } : {}),
+		});
 		const socket = await Bun.connect({ unix: config.socketPath, socket: { data() {} } });
 		restore.push(() => socket.end());
 		send = (value) => {
@@ -542,15 +548,22 @@ test("a continuation that finishes while the gateway is down is reported after r
 	expect(f.replies()).toHaveLength(1);
 }, 15_000);
 
-test("an owed continuation is not reported while the host's activity is unknown (#993)", async () => {
+test("an owed continuation is not reported while the host's activity is unknown, and is reported once (#993)", async () => {
 	let yields = 0;
 	let onYield = () => {};
-	const f = await fixture(0, "최종 보고", 128, "seed", (prompt) => {
-		if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
-		yields++;
-		onYield();
-		return "task";
-	});
+	const f = await fixture(
+		0,
+		"최종 보고",
+		128,
+		"seed",
+		(prompt) => {
+			if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+			yields++;
+			onYield();
+			return "task";
+		},
+		50,
+	);
 	onYield = () => f.host.setRunningJobs(f.sessionId, 2);
 	f.wake();
 	await until(() => f.notices()[0]?.turn_state === "done");
@@ -560,13 +573,19 @@ test("an owed continuation is not reported while the host's activity is unknown 
 		f.host.setActivityUnavailable(f.sessionId, true);
 	});
 	await until(() => f.logs.some((line) => line.includes("agent_run_observer_open") && line.includes("reason=recover")));
-	await Bun.sleep(100);
+	await Bun.sleep(200);
 	expect(f.notices()).toHaveLength(1);
 	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
-	await f.restart(() => f.host.setActivityUnavailable(f.sessionId, false));
+	// The continuation runs and ends in view: its own lifecycle reports it.
+	f.wake();
 	await until(() => f.replies().length === 1);
 	expect(f.notices()).toHaveLength(2);
 	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	// Later idle sweeps owe nothing more.
+	f.host.setActivityUnavailable(f.sessionId, false);
+	await Bun.sleep(300);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.replies()).toHaveLength(1);
 }, 15_000);
 
 test("a SILENT re-prompt answer does not invent any delivery", async () => {

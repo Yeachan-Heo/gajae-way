@@ -5010,6 +5010,20 @@ class OriginActor {
 		} catch {
 			/* An unavailable job report must not indefinitely suppress the notice. */
 		}
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owedOpRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(owedKey),
+			observer.sessionId,
+			observer.epoch,
+		);
+		if (owedOpRef !== undefined && this.#manager.database.inbox.turnRow(owedOpRef)?.turn_state !== "done") {
+			// The yielded turn has not settled (its settlement failed and will be
+			// retried): report once it has, so the report consumes its debt (#993).
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=yield_unsettled`,
+			);
+			return;
+		}
 		const origin = this.#manager.database.bindings.getOriginByKey(this.originKey);
 		if (!origin) throw new Error("agent run notice has no bound origin");
 		const messageId = `agent-run/${observer.sessionId}/${observer.batchId}`;
@@ -5019,15 +5033,7 @@ class OriginActor {
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
 		const coalesced = this.#manager.database.transaction((tx) => {
-			// The report is owed once the yielded turn settled; an unsettled one still needs the marker.
-			const owedKey = agentRunOwedKey(this.originKey);
-			const owedOpRef = agentRunOwedOpRef(
-				this.#manager.database.core.metaGet(owedKey),
-				observer.sessionId,
-				observer.epoch,
-			);
-			if (owedOpRef !== undefined && this.#manager.database.inbox.turnRow(owedOpRef)?.turn_state === "done")
-				this.#manager.database.core.metaDelete(owedKey);
+			if (owedOpRef !== undefined) this.#manager.database.core.metaDelete(owedKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
@@ -5042,6 +5048,7 @@ class OriginActor {
 		});
 		observer.firstEndAt = undefined;
 		observer.batchId = undefined;
+		observer.owed = false;
 		this.#manager.log(
 			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${observer.sessionId}${coalesced ? "" : ` messageId=${messageId}`}`,
 		);
@@ -5963,6 +5970,7 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		let yieldedToBackground = false;
 		try {
 			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
 				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
@@ -6042,6 +6050,7 @@ class OriginActor {
 							agentRunOwedKey(this.originKey),
 							agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
 						);
+					yieldedToBackground = true;
 					text = YIELDED_TURN_TEXT;
 				} else if (text === undefined) {
 					const now = this.#manager.now();
@@ -6176,6 +6185,16 @@ class OriginActor {
 						bound.turn.opRef,
 						bound.retired && !bound.answerWanted ? "retired" : "no_delivery",
 					);
+					// A recorded yield whose receipt turned up after all settled with that
+					// answer: nothing is owed for it any more (#993).
+					if (changed === 1 && !yieldedToBackground) {
+						const owedKey = agentRunOwedKey(this.originKey);
+						if (
+							agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), bound.sessionId, bound.epoch) ===
+							bound.turn.opRef
+						)
+							this.#manager.database.core.metaDelete(owedKey);
+					}
 					if (
 						changed === 1 &&
 						!bound.retired &&

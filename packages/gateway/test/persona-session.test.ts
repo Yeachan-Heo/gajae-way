@@ -3270,6 +3270,17 @@ test("a recorded yield is re-derived after its relay evidence was lost, without 
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 });
 
+test("a recorded yield whose answer arrives after all delivers it and clears the debt (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { terminal, failures, first } = await wedgedHarness(port);
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([first.sessionId, 0, first.opRef]));
+	port.completeWithoutAnswerFrame(first.opRef, "late durable answer");
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "the answer did not settle");
+	expect(terminal).toEqual(["late durable answer"]);
+	expect(failures).toEqual([]);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
 test("a run cancelled right after a tool result is not a yield: its lost reply is still reported (#993)", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, logs, terminal, first } = await wedgedHarness(port, "lane_report");
@@ -7220,6 +7231,31 @@ async function agentObserverFixture() {
 		},
 	};
 }
+
+test("an agent-run report waits for an unsettled yielded turn, then consumes its debt (#993)", async () => {
+	const f = await agentObserverFixture();
+	enqueue("yielded-turn", "continue the work");
+	await manager!.notifyInbound(KEY);
+	const yielded = f.port.sends[1]!;
+	// A yield was classified for this turn, but its settlement has not committed.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([yielded.sessionId, 0, yielded.opRef]));
+	f.end();
+	await eventually(() => f.noticeTimers.size === 1, "notice debounce was not armed");
+	f.fireNotice();
+	await eventually(
+		() => f.logs.some((line) => line.includes("agent_run_notice_deferred") && line.includes("reason=yield_unsettled")),
+		"the report did not wait for the yielded turn",
+	);
+	expect(f.logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+	f.port.complete(yielded.opRef, "");
+	await eventually(() => database!.inbox.turnRow(yielded.opRef)?.turn_state === "done", "yielded turn did not settle");
+	await f.sweep();
+	await eventually(
+		() => f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"the deferred report was not enqueued",
+	);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
 
 for (const outcome of ["terminated", "already_gone"] as const)
 	test(`confirmed stalled-host exit (${outcome}) closes an active observer before unavailable post-stop probes`, async () => {
