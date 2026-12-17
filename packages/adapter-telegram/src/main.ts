@@ -307,7 +307,7 @@ export class TelegramBotApi implements TelegramFileApi {
 		text: string,
 		messageThreadId?: number,
 		parseMode?: typeof TELEGRAM_PARSE_MODE,
-	): Promise<unknown> {
+	): Promise<{ readonly message_id: number }> {
 		return this.call("sendMessage", {
 			chat_id: chatId,
 			text,
@@ -387,12 +387,14 @@ async function sendTelegramHtml(
 	chatId: string,
 	html: string,
 	messageThreadId: number | undefined,
-): Promise<void> {
+): Promise<number> {
 	try {
-		await bot.sendMessage(chatId, html, messageThreadId, TELEGRAM_PARSE_MODE);
+		const result = await bot.sendMessage(chatId, html, messageThreadId, TELEGRAM_PARSE_MODE);
+		return result.message_id;
 	} catch (error) {
 		if (!isEntityParseError(error)) throw error;
-		await bot.sendMessage(chatId, telegramHtmlToPlainText(html), messageThreadId);
+		const result = await bot.sendMessage(chatId, telegramHtmlToPlainText(html), messageThreadId);
+		return result.message_id;
 	}
 }
 
@@ -434,6 +436,8 @@ interface TelegramChunkProgress {
 	uncertain: boolean;
 	/** Retries that got no further chunk accepted. */
 	stalls: number;
+	/** The first accepted chunk's reply target, retained across retries and lost confirms. */
+	platformMessageId?: string;
 }
 
 /**
@@ -497,7 +501,10 @@ export async function settleTelegramDelivery(
 	const sleep = options.sleep ?? Bun.sleep;
 	const known = progress.get(deliveryId);
 	if (known && known.sent === known.chunks.length) {
-		await gateway.request("delivery.confirm", { deliveryId });
+		await gateway.request("delivery.confirm", {
+			deliveryId,
+			...(known.platformMessageId === undefined ? {} : { platformMessageId: known.platformMessageId }),
+		});
 		return;
 	}
 	let chunks: readonly string[];
@@ -523,19 +530,20 @@ export async function settleTelegramDelivery(
 	};
 	const startedAt = entry.sent;
 	let waitedMs = 0;
+	const route = state.routeFor(message.origin);
 	try {
-		const route = state.routeFor(message.origin);
 		if (!route)
 			throw new TelegramApiError(400, `No persisted Telegram reply route for ${message.origin.conversationId}`);
 		while (entry.sent < entry.chunks.length) {
 			const chunk = entry.chunks[entry.sent] ?? "";
 			try {
-				await sendTelegramHtml(
+				const messageId = await sendTelegramHtml(
 					bot,
 					route.chatId,
 					entry.uncertain ? DUPLICATE_WARNING_PREFIX + chunk : chunk,
 					route.messageThreadId,
 				);
+				entry.platformMessageId ??= `${route.chatId}:${messageId}`;
 			} catch (error) {
 				const waitMs = floodWaitMs(error);
 				if (waitMs === undefined || waitedMs + waitMs > TELEGRAM_RETRY_AFTER_BUDGET_MS) throw error;
@@ -549,8 +557,19 @@ export async function settleTelegramDelivery(
 		}
 		// A fully posted reply only absorbs replays: keep a chunkless marker
 		// (0 of 0 sent) instead of up to a megabyte of rendered text.
-		if (entry.chunks.length > 0) progress.remember(deliveryId, { chunks: [], sent: 0, uncertain: false, stalls: 0 });
-		await gateway.request("delivery.confirm", { deliveryId });
+		if (entry.chunks.length > 0)
+			progress.remember(deliveryId, {
+				chunks: [],
+				sent: 0,
+				uncertain: false,
+				stalls: 0,
+				platformMessageId: entry.platformMessageId,
+			});
+		const platformMessageId = entry.platformMessageId;
+		await gateway.request("delivery.confirm", {
+			deliveryId,
+			...(platformMessageId ? { platformMessageId } : {}),
+		});
 	} catch (error) {
 		const transport = deliveryFailureIsAmbiguous(error);
 		const posted = entry.sent === entry.chunks.length;

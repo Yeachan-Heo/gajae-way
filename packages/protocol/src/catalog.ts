@@ -408,6 +408,22 @@ export interface ChatMessagePayload {
 
 export interface DeliveryConfirmParams {
 	readonly deliveryId: string;
+	/**
+	 * Platform message ID of the delivered message, in the same format as inbound message IDs.
+	 * Slack: `<channel>:<timestamp>`, Discord: message id, Telegram: `<chat_id>:<message_id>`.
+	 * Optional for backward compatibility with older adapters.
+	 */
+	readonly platformMessageId?: string;
+	/**
+	 * Additional top-level platform message IDs that carry this delivery's visible content
+	 * (for example Slack long-message chunks). Each can become a thread root.
+	 */
+	readonly platformMessageIds?: readonly string[];
+	/**
+	 * The rendered text of the delivery's editable platform message when it differs from the
+	 * delivery payload (for example a Slack live reply edited to fold later parts).
+	 */
+	readonly contextText?: string;
 }
 
 export interface DeliveryFailParams {

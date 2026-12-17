@@ -1137,6 +1137,12 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		host.withTransaction(() => {
 			// Schema 50 fences binaries that predate persisted native continuous-coverage
 			// checkpoints; an older binary refuses this database instead of restart-looping.
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS message_id_aliases (
+					platform_message_id TEXT NOT NULL, alias_target TEXT NOT NULL, origin_key TEXT NOT NULL,
+					PRIMARY KEY (origin_key, platform_message_id)
+				)
+			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(50, new Date().toISOString());
