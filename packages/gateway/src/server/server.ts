@@ -2531,7 +2531,7 @@ async function handleRequest(
 					v: PROFILE_VERSION,
 					type: "response",
 					id: request.id,
-					result: { monitorId: monitor.monitorId },
+					result: { monitorId: monitor.monitorId, reportTo: monitor.reportTo },
 				});
 				void runtime.monitorRuntime.refresh();
 			} catch (error) {
@@ -5563,6 +5563,8 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
+		"## Creating monitors",
+		'For `gajaeway monitors add`, omit `reportTo` to follow the delivery channel when people may reply or act on posts. For one-way notifications or frequent heartbeats, set `"reportTo": null` to avoid waking the session. Check the effective destination in the result.',
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.
