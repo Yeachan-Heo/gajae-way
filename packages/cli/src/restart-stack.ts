@@ -69,7 +69,7 @@ export interface RestartStep {
 	agentSync?: { readonly command: readonly string[]; readonly exitStatus: number; readonly error?: string };
 	detail?: string;
 	/** Broker outage required full-stack operator recovery while the restart drain remained fenced. */
-	brokerRecoveryState?: "recovery_required" | "not_attempted";
+	brokerRecoveryState?: "recovery_required" | "not_attempted" | "recovered";
 	/** Reason the broker stopped outage needs operator recovery. */
 	brokerRecoveryReason?: string;
 }
@@ -718,7 +718,11 @@ function legacyStoppedBrokerFailure(receipt: RestartReceipt, brokerStep: Restart
 
 function brokerRecoveryMarker(receipt: RestartReceipt): boolean {
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-	return brokerStep?.brokerRecoveryState === "recovery_required" || legacyStoppedBrokerFailure(receipt, brokerStep);
+	return (
+		brokerStep?.brokerRecoveryState === "recovery_required" ||
+		brokerStep?.brokerRecoveryState === "recovered" ||
+		legacyStoppedBrokerFailure(receipt, brokerStep)
+	);
 }
 
 function gatewayVerified(receipt: RestartReceipt): boolean {
@@ -1324,16 +1328,16 @@ async function runRestartStackWithLease(
 			// Recovery markers alone do not make an old gateway safe to serve.
 			markBrokerRecoveryRequired(receipt, receipt.detail ?? "replacement gateway did not verify", now);
 			try {
-				const stopEvidence = await stopAndVerify("dev.gajaeway.gateway");
-				receipt.detail = `${receipt.detail}; unverified gateway stopped${stopEvidence === undefined ? "" : ` (${stopEvidence})`}`;
+				await stopAndVerify("dev.gajaeway.gateway");
+				receipt.detail = `${receipt.detail}; unverified gateway stopped`;
 			} catch (error) {
 				receipt.detail = `${receipt.detail}; fail-closed gateway stop did not verify: ${error instanceof Error ? error.message : String(error)}`;
 				if (!restartDrain?.superseded.aborted) {
 					// If the manager cannot stop the old gateway, remove the other
 					// half of the unsafe pair rather than leave the new broker serving it.
 					try {
-						const stopEvidence = await stopAndVerify("dev.gajaeway.broker");
-						receipt.detail = `${receipt.detail}; replacement broker stopped${stopEvidence === undefined ? "" : ` (${stopEvidence})`}`;
+						await stopAndVerify("dev.gajaeway.broker");
+						receipt.detail = `${receipt.detail}; replacement broker stopped`;
 					} catch (stopError) {
 						receipt.detail = `${receipt.detail}; fail-closed broker stop did not verify: ${stopError instanceof Error ? stopError.message : String(stopError)}`;
 					}
@@ -1347,7 +1351,7 @@ async function runRestartStackWithLease(
 		}
 	}
 
-	async function stopAndVerify(label: string): Promise<string | undefined> {
+	async function stopAndVerify(label: string): Promise<void> {
 		const command = serviceStopCommand(platform, options.uid, label);
 		const status = await runServiceCommand(command);
 		const spec = serviceSpecs().find((candidate) => candidate.label === label);
@@ -1379,7 +1383,10 @@ async function runRestartStackWithLease(
 				if (evidence.kind === "running") reason += `; service manager still reports pid ${evidence.pid}`;
 				else if (evidence.kind === "unknown") reason += `; no positive shutdown evidence: ${evidence.reason}`;
 			} else if (evidence.kind === "stopped") {
-				return status === 0 ? undefined : `stop command exited with status ${status}`;
+				// PID zero / launchd waiting may be an automatic-restart delay. Only
+				// an accepted stop suppresses Restart=always / KeepAlive reliably.
+				if (status === 0) return;
+				reason = "manager stop was not accepted; no proof that an automatic restart is suppressed";
 			} else if (evidence.kind === "running") {
 				reason = `${label} still active (pid ${evidence.pid})`;
 			} else {
@@ -1563,7 +1570,20 @@ async function releaseRestartDrain(
 					);
 				await sleep(Math.min(retryDelayMs, remainingMs));
 			}
-			await reattached.cancel();
+			const outcome = await reattached.cancel();
+			if (outcome === "cancelled" && receipt.state === "indeterminate" && verifiedBrokerSyncWarning(receipt)) {
+				// Preserve the provisioning warning without leaving an inheritable
+				// drain after the fully verified replacement confirmed cancellation.
+				receipt.state = "failed";
+				receipt.finishedAt = new Date(now()).toISOString();
+				receipt.detail = `${receipt.detail ?? "broker agent synchronization failed"}; full stack verified and restart drain cancellation confirmed`;
+				for (const step of receipt.steps) {
+					if (step.label !== "dev.gajaeway.broker") continue;
+					delete step.brokerRecoveryState;
+					delete step.brokerRecoveryReason;
+				}
+				await writeReceipt(options.home, receipt);
+			}
 		} catch (error) {
 			receipt.state = "indeterminate";
 			receipt.finishedAt = new Date().toISOString();

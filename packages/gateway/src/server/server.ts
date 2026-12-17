@@ -652,10 +652,18 @@ function legacyStoppedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptR
 	return detail.includes("broker left stopped") || agentSyncError === "broker_agent_unrecoverable";
 }
 
+function receiptHasBrokerRecoveryMarker(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
+	return (
+		brokerStep?.brokerRecoveryState === "recovery_required" ||
+		brokerStep?.brokerRecoveryState === "recovered" ||
+		legacyStoppedBrokerFailure(receipt, brokerStep)
+	);
+}
+
 function receiptRequiresBrokerRecoveryFence(receipt: ReceiptRecord): boolean {
 	const brokerStep = brokerReceiptStep(receipt);
 	if (brokerStep === undefined || receiptHasVerifiedGateway(receipt)) return false;
-	return brokerStep.brokerRecoveryState === "recovery_required" || legacyStoppedBrokerFailure(receipt, brokerStep);
+	return receiptHasBrokerRecoveryMarker(receipt, brokerStep);
 }
 
 /** Matches the CLI's conservative committed-broker classification (gateway verified exempts). */
@@ -681,8 +689,7 @@ function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string):
 			gatewayVerified = true;
 		}
 	}
-	const brokerRecoveryMarker =
-		brokerStep?.brokerRecoveryState === "recovery_required" || legacyStoppedBrokerFailure(record, brokerStep);
+	const brokerRecoveryMarker = receiptHasBrokerRecoveryMarker(record, brokerStep);
 	const preparedBroker = record.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
 	// Only an explicitly finalized failed/stale replacement with a terminal
 	// failed/stale broker step proves no broker mutation was committed. Missing,

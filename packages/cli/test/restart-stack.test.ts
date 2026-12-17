@@ -134,7 +134,7 @@ async function fakeHost(options: {
 	};
 }
 
-type ManagerProbeFailureMode = "failed" | "timeout" | "invalid";
+type ManagerProbeFailureMode = "failed" | "timeout" | "invalid" | "restart-delay";
 
 async function installDefaultManagerProbe(options: {
 	platform: "darwin" | "linux";
@@ -145,15 +145,19 @@ async function installDefaultManagerProbe(options: {
 	const broker = serviceSpecs().find((spec) => spec.id === "broker");
 	if (gateway === undefined || broker === undefined) throw new Error("service spec not found");
 	const behavior =
-		options.mode === "timeout"
-			? "exec sleep 10"
-			: options.mode === "invalid"
-				? options.platform === "darwin"
-					? "printf 'state = running\\n'; exit 0"
-					: "printf 'not-a-main-pid\\n'; exit 0"
-				: options.platform === "darwin"
-					? "printf 'Failed to connect to launchd\\n' >&2; exit 1"
-					: "printf 'Failed to connect to bus\\n' >&2; exit 1";
+		options.mode === "restart-delay"
+			? options.platform === "darwin"
+				? "printf 'state = waiting\\n'; exit 0"
+				: "printf '0\\n'; exit 0"
+			: options.mode === "timeout"
+				? "exec sleep 10"
+				: options.mode === "invalid"
+					? options.platform === "darwin"
+						? "printf 'state = running\\n'; exit 0"
+						: "printf 'not-a-main-pid\\n'; exit 0"
+					: options.platform === "darwin"
+						? "printf 'Failed to connect to launchd\\n' >&2; exit 1"
+						: "printf 'Failed to connect to bus\\n' >&2; exit 1";
 	const gatewayPattern = `*${options.platform === "darwin" ? gateway.label : systemdUnitName(gateway)}*`;
 	const brokerPattern = `*${options.platform === "darwin" ? broker.label : systemdUnitName(broker)}*`;
 	const stoppedBroker =
@@ -341,21 +345,83 @@ test.each([
 		});
 		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("stop command exited with status 3");
-		if (evidence === "confirmed") {
-			expect(commands).toHaveLength(3);
-			expect(receipt.detail).toContain("unverified gateway stopped");
-			expect(receipt.detail).not.toContain("replacement broker stopped");
-		} else {
-			expect(commands).toHaveLength(4);
-			expect(receipt.detail).not.toContain("unverified gateway stopped");
-			expect(receipt.detail).toContain("replacement broker stopped");
-			expect(receipt.detail).toContain(
-				evidence === "held-lease" ? "lease is still held" : "no positive shutdown evidence",
-			);
-		}
+		expect(commands).toHaveLength(4);
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.detail).toContain("replacement broker stopped");
+		expect(receipt.detail).toContain(
+			evidence === "confirmed"
+				? "no proof that an automatic restart is suppressed"
+				: evidence === "held-lease"
+					? "lease is still held"
+					: "no positive shutdown evidence",
+		);
 		expect((await readRestartReceipt(home))?.detail).toBe(receipt.detail);
 	} finally {
 		await gatewayLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	["darwin", "missing"],
+	["linux", "missing"],
+	["darwin", "legacy"],
+	["linux", "legacy"],
+] as const)("%s failed gateway stop during automatic-restart delay stops replacement broker with %s drain", async (platform, drain) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, platform });
+	const probeBin = join(home, "probe-bin");
+	const previousPath = process.env.PATH;
+	const previousArgsPath = process.env.PROBE_ARGS;
+	const commands: string[][] = [];
+	try {
+		await mkdir(probeBin);
+		await installDefaultManagerProbe({ platform, binDir: probeBin, mode: "restart-delay" });
+		process.env.PATH = `${probeBin}:${previousPath ?? ""}`;
+		process.env.PROBE_ARGS = join(home, "probe-args");
+		const managerProbe = defaultServiceProbe(platform, 501);
+		const receipt = await runRestartStack({
+			...host.options,
+			id: `restart-delay-${platform}-${drain}`,
+			trigger: "update",
+			verifyTimeoutMs: 1,
+			pollMs: 1,
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command.some((part) => part.endsWith("/dev.gajaeway.gateway") || part === "gajaeway-gateway.service"))
+					return 3;
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				return host.options.runner(command);
+			},
+			probe: async (label) => (label === "dev.gajaeway.gateway" ? managerProbe(label) : host.options.probe(label)),
+			prepareRestartDrain: async () => {
+				if (drain === "legacy") throw new ProtocolError("unknown_verb", "old gateway has no drain verb");
+				return undefined;
+			},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.drainPrepared).toBe(false);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.result).toBe("ok");
+		expect(receipt.detail).toContain("stop command exited with status 3");
+		expect(receipt.detail).toContain("no proof that an automatic restart is suppressed");
+		expect(receipt.detail).toContain("replacement broker stopped");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(commands.at(-1)).toEqual(
+			platform === "darwin"
+				? ["launchctl", "bootout", "gui/501/dev.gajaeway.broker"]
+				: ["systemctl", "--user", "stop", "gajaeway-broker.service"],
+		);
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		if (previousArgsPath === undefined) delete process.env.PROBE_ARGS;
+		else process.env.PROBE_ARGS = previousArgsPath;
+		await host.close();
 		await cleanup();
 	}
 });
@@ -4524,8 +4590,12 @@ test("receipt persistence failure after broker verification retains the old gate
 });
 
 test.each([
-	1, 3,
-] as const)("verified gateway reattaches and releases its drain after a broker sync warning status %s", async (provisionStatus) => {
+	[1, "cancelled"],
+	[3, "cancelled"],
+	[1, "transferred"],
+	[1, "unconfirmed"],
+	[1, "failed"],
+] as const)("verified gateway broker sync warning status %s cancellation=%s persists its drain outcome", async (provisionStatus, cancelOutcome) => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home });
 	let reattachAttempts = 0;
@@ -4548,9 +4618,16 @@ test.each([
 					return {
 						superseded: new AbortController().signal,
 						assertActive: async () => {},
-						cancel: async () => {
-							replacementCancelled = true;
-						},
+						cancel:
+							cancelOutcome === "unconfirmed"
+								? async () => {
+										replacementCancelled = true;
+									}
+								: async () => {
+										replacementCancelled = true;
+										if (cancelOutcome === "failed") throw new Error("cancellation was not confirmed");
+										return cancelOutcome;
+									},
 						close: async () => {},
 					};
 				}
@@ -4564,12 +4641,17 @@ test.each([
 				};
 			},
 		});
-		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.state).toBe(cancelOutcome === "cancelled" ? "failed" : "indeterminate");
 		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.agentSync?.error).toBe(`broker-agent provision exited with status ${provisionStatus}`);
-		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
-		expect(receipt.detail).toContain(`broker-agent provision exited with status ${provisionStatus}`);
+		expect(brokerStep?.brokerRecoveryState).toBe(cancelOutcome === "cancelled" ? undefined : "recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toBe(
+			cancelOutcome === "cancelled" ? undefined : `broker-agent provision exited with status ${provisionStatus}`,
+		);
+		if (cancelOutcome === "failed") expect(receipt.detail).toContain("cancellation was not confirmed");
+		else expect(receipt.detail).toContain(`broker-agent provision exited with status ${provisionStatus}`);
+		if (cancelOutcome === "cancelled") expect(receipt.detail).toContain("restart drain cancellation confirmed");
 		expect(reattachAttempts).toBe(1);
 		expect(replacementCancelled).toBe(true);
 		expect(originalCancelled).toBe(false);
@@ -4582,7 +4664,7 @@ test.each([
 
 const legacyFailedBrokerReceipt = (overrides: {
 	readonly id: string;
-	readonly brokerRecoveryState: "recovery_required" | "not_attempted";
+	readonly brokerRecoveryState: "recovery_required" | "not_attempted" | "recovered";
 	readonly brokerDetail: string;
 }): RestartReceipt => ({
 	id: overrides.id,
@@ -4595,38 +4677,52 @@ const legacyFailedBrokerReceipt = (overrides: {
 		{
 			label: "dev.gajaeway.broker",
 			result: "failed",
-			exitStatus: 4,
 			detail: overrides.brokerDetail,
-			agentSync: {
-				command: [
-					join(BIN_DIR, "gajaeway-gateway"),
-					"broker-agent",
-					"provision",
-					"--mode",
-					"update",
-					"--lease-wait-ms",
-					"35000",
-				],
-				exitStatus: 4,
-				error: "broker_agent_unrecoverable",
-			},
+			...(overrides.brokerRecoveryState === "recovered"
+				? {}
+				: {
+						exitStatus: 4,
+						agentSync: {
+							command: [
+								join(BIN_DIR, "gajaeway-gateway"),
+								"broker-agent",
+								"provision",
+								"--mode",
+								"update",
+								"--lease-wait-ms",
+								"35000",
+							],
+							exitStatus: 4,
+							error: "broker_agent_unrecoverable",
+						},
+					}),
 			brokerRecoveryState: overrides.brokerRecoveryState,
-			brokerRecoveryReason:
-				overrides.brokerRecoveryState === "not_attempted"
-					? "failure was not a drain-rejection error"
-					: overrides.brokerDetail,
+			...(overrides.brokerRecoveryState === "recovered"
+				? {}
+				: {
+						brokerRecoveryReason:
+							overrides.brokerRecoveryState === "not_attempted"
+								? "failure was not a drain-rejection error"
+								: overrides.brokerDetail,
+					}),
 		},
 		{ label: "dev.gajaeway.gateway", result: "skipped" },
 	],
 });
 
-test("launcher and worker preserve a legacy failed receipt requiring broker recovery", async () => {
+test.each([
+	"recovery_required",
+	"recovered",
+] as const)("launcher and worker preserve a legacy failed receipt with broker recovery state %s", async (brokerRecoveryState) => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home });
 	const fixture = legacyFailedBrokerReceipt({
 		id: "legacy-recovery-required",
-		brokerRecoveryState: "recovery_required",
-		brokerDetail: "broker restore failed; full-stack operator recovery is required",
+		brokerRecoveryState,
+		brokerDetail:
+			brokerRecoveryState === "recovered"
+				? "gateway restart drain was rejected; broker recovered and verified"
+				: "broker restore failed; full-stack operator recovery is required",
 	});
 	try {
 		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
