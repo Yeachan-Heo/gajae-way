@@ -2581,7 +2581,12 @@ class OriginActor {
 		);
 	}
 
-	/** An available idle host with no turn in flight, nothing retired, and nothing about to dispatch. */
+	/**
+	 * An available idle host with no turn in flight, nothing retired, no pending
+	 * observer discovery, and nothing about to dispatch. Pending discovery can
+	 * still hide an autonomous run on an otherwise idle host, so that host is not
+	 * eligible for capacity replacement or idle retirement.
+	 */
 	get hostIdle(): boolean {
 		return (
 			this.#manager.brokerAvailable &&
@@ -2590,6 +2595,7 @@ class OriginActor {
 			this.#state === "idle" &&
 			this.#current === undefined &&
 			this.#retired.size === 0 &&
+			!this.#observerDiscoveryPending &&
 			!this.#observer?.active &&
 			this.#observer?.firstEndAt === undefined &&
 			!this.#stopped &&
@@ -2654,9 +2660,16 @@ class OriginActor {
 				// An unanswerable host is not proof of work in progress; terminateHost re-proves liveness itself.
 			}
 		}
+		// Recovery can mark discovery pending while the job read awaited; revalidate
+		// idle state before signaling and again immediately before the signal.
+		if (!this.hostIdle) return false;
 		let result: TerminateHostOutcome;
 		try {
-			result = await port.terminateHost({ sessionId, repo: this.#manager.repo });
+			result = await port.terminateHost({
+				sessionId,
+				repo: this.#manager.repo,
+				shouldTerminate: () => this.#hostSessionId === sessionId && this.hostIdle,
+			});
 		} catch (error) {
 			this.#manager.log(
 				`persona_host_retired origin=${this.originKey} session=${sessionId} reason=${reason} outcome=error detail=${safeDiagnostic(error)}`,

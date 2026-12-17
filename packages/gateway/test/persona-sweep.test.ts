@@ -3,7 +3,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { OBSERVER_SNAPSHOT_TIMEOUT_MS } from "../src/orchestrator/observer-snapshot";
-import { PersonaSessionManager } from "../src/orchestrator/persona-session";
+import { AGENT_RUN_GRACE_MS, PersonaSessionManager } from "../src/orchestrator/persona-session";
 import {
 	currentSweep,
 	inSweep,
@@ -157,6 +157,8 @@ function newManager(
 		brokerGeneration?: () => number;
 		unresolvedHoldMs?: number;
 		hostIdleRetireMs?: number;
+		maxLiveHosts?: number;
+		now?: () => number;
 	} = {},
 ): PersonaSessionManager {
 	return new PersonaSessionManager({
@@ -164,7 +166,8 @@ function newManager(
 		port,
 		instanceId: "instance-test",
 		repo: join(home, "workspace"),
-		maxLiveHosts: 32,
+		maxLiveHosts: extra.maxLiveHosts ?? 32,
+		...(extra.now ? { now: extra.now } : {}),
 		...(extra.brokerGeneration ? { brokerGeneration: extra.brokerGeneration } : {}),
 		...(extra.unresolvedHoldMs ? { unresolvedHoldMs: extra.unresolvedHoldMs } : {}),
 		...(extra.hostIdleRetireMs ? { hostIdleRetireMs: extra.hostIdleRetireMs } : {}),
@@ -365,6 +368,97 @@ test("observer snapshot: admission during a blocked list keeps active-run discov
 		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
 		"autonomous run end notice was not enqueued",
 	);
+});
+
+async function liveIdleOrigin(port: CountingReadPort, options: { maxLiveHosts: number; hostIdleRetireMs?: number }) {
+	let clock = 1_000_000;
+	home = await mkdtemp(join(tmpdir(), "gajaeway-persona-sweep-"));
+	database = await Store.open(join(home, "gateway.db"));
+	attachTestBrokerOwnership(database, port, join(home, "agent"));
+	manager = newManager(port, { ...options, now: () => clock });
+	const a = sweepOrigin(0);
+	enqueueAt(a, "a1", "hello");
+	await manager.notifyInbound(a.key);
+	const first = port.sends[0]!;
+	port.complete(first.opRef, "done");
+	await manager.tick(a.key);
+	await eventually(
+		() => database!.inbox.turnRow(first.opRef)?.turn_state === "done" && manager!.state(a.key) === "idle",
+		"initial turn did not settle",
+	);
+	database.transaction((tx) => database!.bindings.touch(tx, a.key, JSON.stringify(a.ref)));
+	// Close the settled observer's grace window; the live host stays idle with no observer.
+	port.setActivity(first.sessionId, "idle");
+	clock += AGENT_RUN_GRACE_MS + 1;
+	await manager.sweepIdleHosts();
+	return {
+		a,
+		first,
+		advanceClock: (ms: number) => {
+			clock += ms;
+		},
+	};
+}
+
+test("observer snapshot: capacity replacement and idle sweep skip a host with pending observer discovery", async () => {
+	const port = new CountingReadPort();
+	const { first, advanceClock } = await liveIdleOrigin(port, { maxLiveHosts: 1, hostIdleRetireMs: 150_000 });
+	advanceClock(30_000);
+	// The idle host is running an autonomous run that only exact discovery sees.
+	port.setActivity(first.sessionId, "working");
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager!.recover();
+	await eventually(() => listing, "snapshot did not start");
+	expect(await manager!.sweepIdleHosts()).toBe(0);
+	const b = sweepOrigin(1);
+	enqueueAt(b, "b1", "from b");
+	await manager!.notifyInbound(b.key);
+	expect(port.sends).toHaveLength(1);
+	expect(port.closes).toHaveLength(0);
+	expect(manager!.admissionHold(b.key)).toBe("host_capacity");
+	gate.resolve();
+	await recovering;
+	// Discovery observed the active run, keeping the host protected afterward.
+	expect(port.reads).toContain(`liveness:${first.sessionId}`);
+	manager!.hostFreed();
+	expect(port.sends).toHaveLength(1);
+	expect(port.closes).toHaveLength(0);
+	expect(await manager!.sweepIdleHosts()).toBe(0);
+});
+
+test("observer snapshot: pending discovery clears so capacity replacement can retire an affirmatively idle host", async () => {
+	const port = new CountingReadPort();
+	const { first } = await liveIdleOrigin(port, { maxLiveHosts: 1 });
+	// Idle before discovery started, so this is not an autonomous run completion.
+	port.setActivity(first.sessionId, "idle", 1);
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager!.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const b = sweepOrigin(1);
+	enqueueAt(b, "b1", "from b");
+	await manager!.notifyInbound(b.key);
+	expect(port.sends).toHaveLength(1);
+	expect(port.closes).toHaveLength(0);
+	gate.resolve();
+	await recovering;
+	manager!.hostFreed();
+	await eventually(
+		() => port.sends.some((send) => send.text === "from b"),
+		"capacity replacement did not dispatch after discovery settled",
+	);
+	expect(port.closes.map((close) => close.sessionId)).toContain(first.sessionId);
 });
 
 test("observer snapshot: run ending during delayed snapshot discovery keeps the autonomous-run notice", async () => {
