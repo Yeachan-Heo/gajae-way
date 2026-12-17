@@ -63,6 +63,16 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
 
+class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor() {
+		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+			code: "submission_deadline_expired",
+			refused: true,
+		});
+		this.name = "PromptSubmissionDeadlineExpiredError";
+	}
+}
+
 /** `anthropic/claude-opus-5-5:xhigh` → model id + thinking level; a string without a known level suffix is returned whole. */
 export function splitThinkingSuffix(selection: string): { readonly model: string; readonly thinking?: string } {
 	const at = selection.lastIndexOf(":");
@@ -1596,10 +1606,7 @@ export class BrokerSessionPort implements SessionPort {
 		assertValidOpRef(input.opRef);
 		if (input.text.trim().length === 0) throw new OpRefError("prompt text must not be empty");
 		if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
-			throw new GjcCliError("gjc sdk turn.prompt submission deadline expired", 0, "", {
-				code: "submission_deadline_expired",
-				refused: true,
-			});
+			throw new PromptSubmissionDeadlineExpiredError();
 		const text = renderPrompt(input.systemPreamble, input.text);
 		// `turn.prompt` is not idempotent at the broker (a reused clientRef is
 		// refused), so the gateway journals it: intent before the relay call,
@@ -1707,23 +1714,24 @@ export class BrokerSessionPort implements SessionPort {
 		let progress: string | undefined;
 		let progressAt = this.#now();
 		let nextSampleAt = 0;
-		const throwDeadlineExpired = (releasePending: boolean): never => {
-			if (releasePending) this.#releaseOperation(intent);
+		const deadlineExpired = () => input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs;
+		const throwDeadlineExpired = (retryingBusy: boolean): never => {
+			// A premature expiry must never look like a possibly accepted prompt:
+			// a fresh intent is dropped, while a busy-retry keeps its authenticated
+			// refusal even after the journal was re-armed for the next write.
+			if (retryingBusy) this.#completeOperation(submission, BROKER_PROMPT_BUSY_REFUSAL);
+			else this.#releaseOperation(intent);
 			if (lastBusyError !== undefined) throw lastBusyError;
-			throw new GjcCliError("gjc sdk turn.prompt submission deadline expired", 0, "", {
-				code: "submission_deadline_expired",
-				refused: true,
-			});
+			throw new PromptSubmissionDeadlineExpiredError();
 		};
 		for (;;) {
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
-			if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
-				throwDeadlineExpired(!retryingBusy);
+			if (deadlineExpired()) throwDeadlineExpired(retryingBusy);
 			if (retryingBusy) {
 				// Never rearm a refusal after expiry. Once armed, the journal
 				// requires a write attempt even if the observation budget runs out.
 				await observe(() => Promise.resolve());
-				if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs) throwDeadlineExpired(false);
+				if (deadlineExpired()) throwDeadlineExpired(true);
 				submission = this.#database.transaction((tx) =>
 					this.#database.bindings.rearmBrokerPromptOperation(tx, this.#authority, submission),
 				);
@@ -1736,31 +1744,36 @@ export class BrokerSessionPort implements SessionPort {
 				this.#releaseOperation(intent);
 				throw error;
 			}
-			if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
-				throwDeadlineExpired(!retryingBusy);
+			if (deadlineExpired()) throwDeadlineExpired(retryingBusy);
 			let response: RelayResponse;
 			try {
-				response = await observe(
-					() =>
-						relay.control(
-							"turn.prompt",
-							{
-								text,
-								clientRef: input.opRef,
-								...(input.images?.length ? { images: input.images } : {}),
+				response = await observe(async () => {
+					// Relay bound_ready waits can span the submission deadline; recheck
+					// after readiness and again at the write fence.
+					await relay.ready;
+					if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError();
+					return await relay.control(
+						"turn.prompt",
+						{
+							text,
+							clientRef: input.opRef,
+							...(input.images?.length ? { images: input.images } : {}),
+						},
+						{
+							beforeWrite: () => {
+								if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError();
+								input.beforeWrite?.();
 							},
-							{
-								beforeWrite: input.beforeWrite,
-								onPayloadTooLarge: input.onPayloadTooLarge,
-								...(input.systemPreambleWithoutRebuild !== undefined
-									? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
-									: {}),
-								onRebuildOmitted: input.onRebuildOmitted,
-							},
-						),
-					"dispatch",
-				);
+							onPayloadTooLarge: input.onPayloadTooLarge,
+							...(input.systemPreambleWithoutRebuild !== undefined
+								? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
+								: {}),
+							onRebuildOmitted: input.onRebuildOmitted,
+						},
+					);
+				}, "dispatch");
 			} catch (error) {
+				if (error instanceof PromptSubmissionDeadlineExpiredError) throwDeadlineExpired(retryingBusy);
 				// The retry never reached the host (relay gone before the frame was
 				// written, e.g. the host exited while we waited): the authenticated
 				// busy refusal still stands, so the op stays provably unadmitted (#689).

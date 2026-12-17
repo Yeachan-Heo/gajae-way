@@ -1999,6 +1999,54 @@ test("#968: reset discard clears pending submission retry metadata", async () =>
 	expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:discard-retry`)).toBeUndefined();
 });
 
+for (const rotated of [false, true] as const)
+	test(`#989: upgrade recovers a base-version pending submission retry (${rotated ? "epoch-rotated" : "same-epoch"})`, async () => {
+		const port = new ScriptedSessionPort({
+			onBind: (input) => `session-e${input.epoch}`,
+			onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+		});
+		const failures: string[] = [];
+		const logs: string[] = [];
+		await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line), {
+			submissionRetryDelayMs: 1,
+		});
+		enqueue("legacy-pending-retry", "legacy-pending-retry");
+		// Base-version submission retry provenance: only the epoch-scoped fresh
+		// counter exists, with no trigger-scoped submission-retry metadata.
+		database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:legacy-pending-retry`, "1");
+		if (rotated) database!.transaction((tx) => database!.bindings.rotateEpoch(tx, KEY));
+		await manager!.stop();
+		database!.close();
+		database = await Store.open(join(home, "gateway.db"));
+		registerFixtureBindings(port);
+		manager = new PersonaSessionManager({
+			database,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			submissionRetryDelayMs: 1,
+			log: (line) => logs.push(line),
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onFailure: ({ error }) => {
+					failures.push(error.message);
+				},
+			}),
+		});
+		await manager.recover();
+		await eventually(
+			() => manager!.state(KEY) === "idle" && failures.length === 1,
+			"recovered legacy submission retry did not settle",
+		);
+
+		// The base retry consumed one of the four attempts: three more retries plus
+		// the pending attempt itself are sent before the single failure notice.
+		expect(port.sends).toHaveLength(4);
+		expect(failures).toHaveLength(1);
+		expect(logs.some((line) => line.startsWith(`submission_retry_recovered origin=${KEY}`))).toBe(true);
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:legacy-pending-retry`)).toBeUndefined();
+	});
+
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) =>

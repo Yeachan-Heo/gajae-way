@@ -2110,6 +2110,194 @@ test("send rejects before any prompt write when the absolute deadline already el
 	expect(sends).toBe(0);
 });
 
+test("send rechecks the submission deadline after relay readiness and leaves a fresh operation absent", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "ready-expired-deadline",
+		epoch: 0,
+	});
+	const clock = { now: 0 };
+	let resolveReady!: () => void;
+	const ready = new Promise<void>((resolve) => {
+		resolveReady = resolve;
+	});
+	let controls = 0;
+	let beforeWrite = 0;
+	const relay = {
+		sessionId: "sdk-1",
+		brokerGeneration: 0,
+		connectionEpoch: 1,
+		ready,
+		async control() {
+			controls++;
+			return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+		},
+	} as unknown as TailHandle;
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock.now,
+	});
+	const pending = port
+		.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-ready-expired",
+			relay,
+			sendDeadlineAtMs: 5_000,
+			beforeWrite: () => {
+				beforeWrite++;
+			},
+		})
+		.catch((error: unknown) => error);
+	await Bun.sleep(0);
+	clock.now = 5_000;
+	resolveReady();
+	const error = await pending;
+	expect(error).toMatchObject({ message: expect.stringMatching(/deadline/) });
+	expect(controls).toBe(0);
+	expect(beforeWrite).toBe(0);
+	expect(
+		database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", "gw-p-ready-expired"])),
+	).toBeUndefined();
+});
+
+test("send rechecks the submission deadline at the prompt-write fence without marking a send attempt", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "write-fence-deadline",
+		epoch: 0,
+	});
+	const clock = { now: 0 };
+	let writes = 0;
+	let beforeWrite = 0;
+	const relay = {
+		sessionId: "sdk-1",
+		brokerGeneration: 0,
+		connectionEpoch: 1,
+		ready: Promise.resolve(),
+		async control(_operation: string, _input: Record<string, unknown>, options?: { beforeWrite?: () => void }) {
+			clock.now = 5_000;
+			options?.beforeWrite?.();
+			writes++;
+			return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+		},
+	} as unknown as TailHandle;
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock.now,
+	});
+	const error = await port
+		.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-write-expired",
+			relay,
+			sendDeadlineAtMs: 5_000,
+			beforeWrite: () => {
+				beforeWrite++;
+			},
+		})
+		.catch((caught: unknown) => caught);
+	expect(error).toMatchObject({ message: expect.stringMatching(/deadline/) });
+	expect(writes).toBe(0);
+	expect(beforeWrite).toBe(0);
+	expect(
+		database.bindings.brokerOperation(authority, "turn.prompt", JSON.stringify(["sdk-1", "gw-p-write-expired"])),
+	).toBeUndefined();
+});
+
+test("send restores the authenticated busy refusal when a re-armed retry expires at the write fence", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "busy-fence-deadline",
+		epoch: 0,
+	});
+	const clock = { now: 0 };
+	let writes = 0;
+	let beforeWrite = 0;
+	let controls = 0;
+	const relay = {
+		sessionId: "sdk-1",
+		brokerGeneration: 0,
+		connectionEpoch: 1,
+		ready: Promise.resolve(),
+		async control(_operation: string, _input: Record<string, unknown>, options?: { beforeWrite?: () => void }) {
+			controls++;
+			if (controls === 1) {
+				options?.beforeWrite?.();
+				writes++;
+				return { ok: false, error: { code: "busy", message: "busy" } };
+			}
+			clock.now = 5_000;
+			options?.beforeWrite?.();
+			writes++;
+			return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+		},
+	} as unknown as TailHandle;
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => clock.now,
+		sleep: async (ms) => {
+			clock.now += ms;
+		},
+	});
+	const error = await port
+		.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-busy-fence-expired",
+			relay,
+			sendDeadlineAtMs: 5_000,
+			beforeWrite: () => {
+				beforeWrite++;
+			},
+		})
+		.catch((caught: unknown) => caught);
+	expect(error).toMatchObject({ message: expect.stringMatching(/busy/) });
+	expect(writes).toBe(1);
+	expect(beforeWrite).toBe(1);
+	expect(port.promptRefusal({ sessionId: "sdk-1", repo, opRef: "gw-p-busy-fence-expired" })).toBe("busy");
+	const intent = database.bindings.brokerOperation(
+		authority,
+		"turn.prompt",
+		JSON.stringify(["sdk-1", "gw-p-busy-fence-expired"]),
+	);
+	expect(intent?.state).toBe("complete");
+});
+
 async function busyHostFixture(originKey: string) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
 	database = await Store.open(join(home, "gateway.db"));
