@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 46;
+export const LATEST_SCHEMA_VERSION = 48;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1038,6 +1038,76 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(46, new Date().toISOString());
+		});
+	}
+	if (current < 47) {
+		host.withTransaction(() => {
+			// Issue #930: Add change-only publication policy setting and dedicated fact delivery tracking table
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("change_only_policy")) {
+				host.database.execute("ALTER TABLE monitors ADD COLUMN change_only_policy INTEGER NOT NULL DEFAULT 0");
+			}
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS monitor_delivered_facts (
+					monitor_id TEXT NOT NULL,
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					admission INTEGER NOT NULL,
+					PRIMARY KEY(monitor_id, origin_key, fact_key),
+					FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_fact_history ON monitor_delivered_facts(monitor_id, admission);
+				CREATE TABLE IF NOT EXISTS monitor_fact_reservations (
+					admission INTEGER PRIMARY KEY AUTOINCREMENT,
+					monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					delivery_id TEXT NOT NULL REFERENCES deliveries(delivery_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					UNIQUE(monitor_id, origin_key, fact_key, revision)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(47, new Date().toISOString());
+		});
+	}
+	if (current < 48) {
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(authored_outputs)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("fact_key")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN fact_key TEXT");
+			if (!columns.has("revision")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN revision TEXT");
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS monitor_delivery_facts (
+					delivery_id TEXT NOT NULL REFERENCES deliveries(delivery_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					admission INTEGER NOT NULL,
+					PRIMARY KEY(delivery_id, monitor_id, origin_key, fact_key, revision)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_delivery_fact_delivery ON monitor_delivery_facts(delivery_id);
+				INSERT INTO monitor_delivery_facts (delivery_id, monitor_id, origin_key, fact_key, revision, admission)
+				SELECT delivery_id, monitor_id, origin_key, fact_key, revision, admission FROM monitor_fact_reservations
+				WHERE 1
+				ON CONFLICT(delivery_id, monitor_id, origin_key, fact_key, revision) DO NOTHING;
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(48, new Date().toISOString());
 		});
 	}
 }
