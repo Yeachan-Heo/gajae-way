@@ -19,7 +19,9 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 
 		const legacy = new Database(path);
 		try {
-			legacy.exec("DELETE FROM schema_migrations WHERE version > 45");
+			legacy.exec(
+				"ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version > 45;",
+			);
 			legacy.query("INSERT INTO meta (key, value) VALUES (?, ?)").run("monitor_continuous_coverage:existing", "true");
 		} finally {
 			legacy.close();
@@ -618,6 +620,47 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 		after.close();
 		expect(columns).toContain("agents_md_epoch");
 		expect(columns).toContain("agents_md_digest");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a publication-only schema-47 database upgrades through the merged change-only schema", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v47-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"DROP TABLE monitor_delivery_facts; DROP TABLE monitor_fact_reservations; DROP TABLE monitor_delivered_facts; ALTER TABLE monitors DROP COLUMN change_only_policy; ALTER TABLE authored_outputs DROP COLUMN fact_key; ALTER TABLE authored_outputs DROP COLUMN revision; DELETE FROM schema_migrations WHERE version > 47;",
+			);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const column of ["publication_json", "change_only_policy"]) {
+				expect(after.query("SELECT 1 FROM pragma_table_info('monitors') WHERE name = ?").get(column)).toBeTruthy();
+			}
+			expect(
+				after
+					.query(
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('monitor_delivered_facts', 'monitor_delivery_facts', 'monitor_fact_reservations') ORDER BY name",
+					)
+					.all(),
+			).toEqual([
+				{ name: "monitor_delivered_facts" },
+				{ name: "monitor_delivery_facts" },
+				{ name: "monitor_fact_reservations" },
+			]);
+		} finally {
+			after.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

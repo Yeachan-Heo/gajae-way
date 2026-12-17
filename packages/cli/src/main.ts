@@ -1246,7 +1246,11 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
 					if (command === "add" && args[0] === "--json" && args[1]) {
-						const spec = JSON.parse(args[1]) as { continuousCoverage?: unknown; changeOnlyPolicy?: unknown };
+						const spec = JSON.parse(args[1]) as {
+							continuousCoverage?: unknown;
+							changeOnlyPolicy?: unknown;
+							publication?: unknown;
+						};
 						if (spec?.continuousCoverage === true && !client.negotiatedCapabilities.includes("monitor.coverage"))
 							throw new Error(
 								"gateway does not support continuousCoverage (missing capability monitor.coverage); restart it on a newer build first",
@@ -1255,12 +1259,30 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							throw new Error(
 								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
 							);
+						if (
+							spec !== null &&
+							typeof spec === "object" &&
+							Object.hasOwn(spec, "publication") &&
+							!client.negotiatedCapabilities.includes("monitor.publication")
+						)
+							throw new Error(
+								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
 						console.log(JSON.stringify(await client.request("monitor.add", spec)));
 					} else if (command === "update" && update) {
-						const params = update.params as { changeOnlyPolicy?: unknown };
+						const params = update.params as { changeOnlyPolicy?: unknown; publication?: unknown };
 						if (params.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
 							throw new Error(
 								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
+							);
+						if (
+							params !== null &&
+							typeof params === "object" &&
+							Object.hasOwn(params, "publication") &&
+							!client.negotiatedCapabilities.includes("monitor.publication")
+						)
+							throw new Error(
+								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
 							);
 						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", params)));
 					} else if (command === "list") {

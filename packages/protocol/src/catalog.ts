@@ -612,6 +612,16 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+/**
+ * Explicit publication choice for monitor authored output.
+ * - `none`: no external publication (via adapter callbacks or outbox admission), even with global owner.
+ * - `owner`: publish to the global owner target when configured.
+ * - `target`: publish to an explicitly named channel target.
+ */
+export type MonitorPublication =
+	| { readonly kind: "none" }
+	| { readonly kind: "owner" }
+	| { readonly kind: "target"; readonly target: MonitorChannelTarget };
 export interface MonitorCoverageInterval {
 	from: string;
 	to: string;
@@ -656,6 +666,13 @@ export interface MonitorSpec {
 	readonly overlap?: MonitorOverlapPolicy;
 	/** Channel target for authored output: at most one (spec fact 7). */
 	readonly channelTarget?: MonitorChannelTarget | null;
+	/**
+	 * Explicit publication choice for this monitor's authored output.
+	 * Defaults to inferring from channelTarget for backward compatibility:
+	 * - channelTarget present -> { kind: "target", target: channelTarget }
+	 * - channelTarget null/absent -> { kind: "owner" }
+	 */
+	readonly publication?: MonitorPublication;
 	/**
 	 * Per-monitor execution instruction handed to the authoring turn. Without it
 	 * a monitor's session only learns that an event fired, so it can do nothing

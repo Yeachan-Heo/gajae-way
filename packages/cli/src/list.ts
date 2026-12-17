@@ -158,6 +158,17 @@ export const MONITOR_COLUMNS: readonly Column<MonitorListRow>[] = [
 		},
 	},
 	{ name: "events", value: (row) => [...row.monitor.eventTypes] },
+	{
+		name: "publication",
+		value: (row) => {
+			const pub = row.monitor.publication;
+			if (!pub) return null;
+			if (pub.kind === "none") return "none";
+			if (pub.kind === "owner") return "owner";
+			if (pub.kind === "target" && pub.target) return originKey(pub.target.origin);
+			return null;
+		},
+	},
 	{ name: "target", value: (row) => (row.monitor.channelTarget ? originKey(row.monitor.channelTarget.origin) : null) },
 	{ name: "reportTo", value: (row) => (row.monitor.reportTo ? originKey(row.monitor.reportTo) : null) },
 	{ name: "contextRollTokens", value: (row) => row.monitor.contextRollTokens ?? null },

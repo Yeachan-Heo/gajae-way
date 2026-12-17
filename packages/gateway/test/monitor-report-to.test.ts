@@ -448,3 +448,67 @@ test("monitors without reportTo do not enqueue or wake an internal report", asyn
 		await rm(home, { recursive: true, force: true });
 	}
 });
+
+test("publication:none prohibits external delivery even with configured owner target", async () => {
+	const { home, database } = await openTestStore();
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "internal-only-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["internal.only"],
+			burstPolicy: "serialize",
+			reportTo: target,
+			publication: { kind: "none" },
+		});
+		const notifications: string[] = [];
+		const delivered: unknown[] = [];
+		const sessionPort = sessionPortFromScript({
+			bind: async () => ({ sessionId: "monitor-session" }),
+			respond: async (_sessionId, text) =>
+				JSON.stringify(
+					eventsFromPrompt(text).map(({ eventId }) => ({
+						eventId,
+						note: "Internal coordinator report: verified complete; keep private.",
+					})),
+				),
+		});
+		const ownerTarget = {
+			origin: { platform: "discord" as const, kind: "channel" as const, conversationId: "owner-channel" },
+		};
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+			deliver: (payload) => delivered.push(payload),
+			notifyInbound: async (key) => {
+				notifications.push(key);
+			},
+			ownerTarget,
+		});
+
+		const eventId = await propagator.submitAwaitable(monitor.monitorId, "internal.only", {});
+		// publication:none + configured owner -> no external delivery
+		expect(database.outbox.rows()).toHaveLength(0);
+		expect(delivered).toHaveLength(0);
+		// But internal report should still be created
+		const report = database.inbox.pendingOldest(originKey(target));
+		if (!report) throw new Error("internal report was not queued despite reportTo being set");
+		expect(report).toMatchObject({
+			message_id: `monitor-report:${eventId}`,
+			source: "lane_report",
+			state: "pending",
+		});
+		expect(notifications).toEqual([originKey(target)]);
+		// Event should be terminal
+		expect(database.monitors.eventGet(eventId)?.stage).toBe("authored_no_delivery");
+	} finally {
+		await propagator?.drain();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});

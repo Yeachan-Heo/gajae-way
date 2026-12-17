@@ -4,6 +4,7 @@ import {
 	type ChatMessagePayload,
 	eventTypeOrigin,
 	isSilentOutput,
+	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -359,6 +360,26 @@ export interface MonitorSessionSafetyState {
 	pendingRoll: SessionRollReason | undefined;
 	/** Reason of the last roll actually performed. */
 	lastRoll: SessionRollReason | undefined;
+}
+
+/**
+ * Determine the effective external publication target based on the monitor's publication mode.
+ * Returns undefined if publication should not happen (kind: "none").
+ */
+function resolvePublicationTarget(
+	{ publication, channelTarget }: MonitorRecord,
+	ownerTarget: { readonly origin: OriginRef } | undefined,
+): MonitorChannelTarget | undefined {
+	if (!publication) return channelTarget ?? ownerTarget;
+
+	switch (publication.kind) {
+		case "none":
+			return undefined;
+		case "owner":
+			return ownerTarget;
+		case "target":
+			return publication.target;
+	}
 }
 
 export class MonitorPropagator {
@@ -2177,12 +2198,13 @@ export class MonitorPropagator {
 							});
 						}
 					dispatchPhase = "delivery";
-					// A monitor without its own channel target reports to the configured owner
-					// target when one exists: a personal agent's maintenance and event notes go
-					// to the owner by default rather than vanishing into the logs. With no
-					// target at all the event settles terminally as `authored_no_delivery`
-					// instead of pretending a delivery is still pending (issue #29 defect 3).
-					const target = monitor.channelTarget ?? this.#ownerTarget;
+					// Resolve the external publication target based on the monitor's publication mode.
+					// publication: "none" -> no external delivery (but internal reportTo still fires)
+					// publication: "owner" -> deliver to the configured owner target when one exists
+					// publication: "target" -> deliver to the explicitly named channel target
+					// Legacy monitors without publication migrate deterministically:
+					// channelTarget present -> { kind: "target" }, channelTarget null -> { kind: "owner" }
+					const target = resolvePublicationTarget(monitor, this.#ownerTarget);
 					if (!target) {
 						let noDeliveryRecorded = false;
 						for (const row of fenced) {
@@ -2296,7 +2318,7 @@ export class MonitorPropagator {
 								}
 							}
 							if (!notes.length) return;
-							const message = monitorDelivery(monitor, origin, batchId, deliveryId, notes.join("\n"));
+							const message = monitorDelivery(target, origin, batchId, deliveryId, notes.join("\n"));
 							const admitted = this.#database.outbox.enqueue(
 								tx,
 								{
@@ -3299,7 +3321,7 @@ export class MonitorPropagator {
 					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
-				const target = monitor?.channelTarget ?? this.#ownerTarget;
+				const target = monitor ? resolvePublicationTarget(monitor, this.#ownerTarget) : this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
 				const storedFact = this.#database.monitors.authoredFact(eventId);
@@ -3355,7 +3377,7 @@ export class MonitorPropagator {
 						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 						return false;
 					}
-					recovered = monitorDelivery(monitor, target.origin, batchId, deliveryId, storedOutput);
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
 					this.#database.outbox.enqueue(
 						tx,
 						{
@@ -3432,7 +3454,7 @@ export class MonitorPropagator {
 		note: string,
 	): boolean {
 		if (isSilentNote(note)) return false;
-		if (!monitor.channelTarget && !this.#ownerTarget) return true;
+		if (!resolvePublicationTarget(monitor, this.#ownerTarget)) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}
 	#isContractEcho(
@@ -3863,13 +3885,13 @@ function sameAuthoringTurn(left: AuthoringTurnPointer, right: AuthoringTurnPoint
 }
 
 function monitorDelivery(
-	monitor: MonitorRecord,
+	target: MonitorChannelTarget,
 	origin: OriginRef,
 	turnId: string,
 	deliveryId: string,
 	text: string,
 ): ChatMessagePayload {
-	const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
 	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
 }
 

@@ -378,12 +378,13 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson?: string | null;
 			contextRollTokens?: number | null;
+			publicationJson?: string | null;
 			changeOnlyPolicy?: boolean;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -401,6 +402,7 @@ export class MonitorsGroup {
 				row.serviceTier,
 				row.procedureFilesJson ?? null,
 				row.contextRollTokens ?? null,
+				row.publicationJson ?? null,
 				row.changeOnlyPolicy ? 1 : 0,
 			);
 	}
@@ -420,11 +422,12 @@ export class MonitorsGroup {
 		service_tier: string | null;
 		procedure_files_json: string | null;
 		context_roll_tokens: number | null;
+		publication_json: string | null;
 		change_only_policy: number;
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy FROM monitors ORDER BY created_at",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy FROM monitors ORDER BY created_at",
 			)
 			.all() as Array<{
 			monitor_id: string;
@@ -441,6 +444,7 @@ export class MonitorsGroup {
 			service_tier: string | null;
 			procedure_files_json: string | null;
 			context_roll_tokens: number | null;
+			publication_json: string | null;
 			change_only_policy: number;
 		}>;
 	}
@@ -448,17 +452,9 @@ export class MonitorsGroup {
 	row(monitorId: string): ReturnType<MonitorsGroup["rows"]>[number] | undefined {
 		return (this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy FROM monitors WHERE monitor_id = ?",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, publication_json, change_only_policy FROM monitors WHERE monitor_id = ?",
 			)
 			.get(monitorId) ?? undefined) as ReturnType<MonitorsGroup["rows"]>[number] | undefined;
-	}
-
-	/** The stored channel target JSON; `undefined` when no such monitor exists. */
-	channelTargetJson(monitorId: string): string | null | undefined {
-		const row = this.#db.prepare("SELECT channel_target_json FROM monitors WHERE monitor_id = ?").get(monitorId) as {
-			channel_target_json: string | null;
-		} | null;
-		return row ? row.channel_target_json : undefined;
 	}
 
 	update(
@@ -476,13 +472,14 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson: string | null;
 			contextRollTokens: number | null;
+			publicationJson?: string | null;
 			changeOnlyPolicy?: boolean;
 		},
 	): boolean {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, change_only_policy = ? WHERE monitor_id = ?",
+					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, publication_json = ?, change_only_policy = ? WHERE monitor_id = ?",
 				)
 				.run(
 					tx,
@@ -497,6 +494,7 @@ export class MonitorsGroup {
 					row.serviceTier,
 					row.procedureFilesJson,
 					row.contextRollTokens,
+					row.publicationJson ?? null,
 					row.changeOnlyPolicy ? 1 : 0,
 					row.id,
 				).changes > 0

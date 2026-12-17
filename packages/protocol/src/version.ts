@@ -26,6 +26,8 @@ export const CAPABILITIES = [
 	"monitor.coverage",
 	/** Change-only fact suppression on monitor delivery (changeOnlyPolicy). */
 	"monitor.change-only",
+	/** Explicit monitor publication modes and targets (publication). */
+	"monitor.publication",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
