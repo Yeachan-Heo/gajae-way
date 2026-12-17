@@ -5125,10 +5125,12 @@ class OriginActor {
 			) {
 				// A yielded turn's continuation may have run while nothing was watching
 				// (downtime or a relay gap): the host is affirmatively idle with no jobs
-				// left, so report it now. Unknown activity is not idle (#993).
+				// left, so infer its end. Unknown activity is not idle. The inferred end
+				// goes through the notice delay, so a continuation that is only about to
+				// start supersedes it with its own lifecycle (#993).
 				observer.owed = false;
-				observer.firstEndAt = now;
-				observer.batchId = randomUUID();
+				observer.active = true;
+				this.#observerLifecycle("agent_end");
 			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */
@@ -6569,8 +6571,11 @@ class OriginActor {
 					bound.epoch,
 				) === bound.turn.opRef &&
 				this.#observer
-			)
+			) {
 				this.#observer.owed = true;
+				// Settled from status without a relay: nothing has watched this session.
+				if (!this.#observer.tail) this.#observer.lost = true;
+			}
 			const early = bound.earlyAgentRunLifecycle ?? [];
 			bound.earlyAgentRunLifecycle = undefined;
 			// Evidence received from this broker generation stays valid after its relay
