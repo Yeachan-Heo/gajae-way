@@ -4315,8 +4315,11 @@ test("actual gateway handshake transfers a verified broker replacement drain to 
 	}
 });
 
-test("committed broker handoff keeps an aged escalated hold fenced when owner drain times out", async () => {
-	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-committed-hold-timeout-"));
+test.each([
+	["times out", "timeout"],
+	["errors", "error"],
+] as const)("committed broker handoff keeps an aged escalated hold fenced when owner drain %s", async (ownerDrainLabel, ownerDrainFailure) => {
+	directory = await mkdtemp(join(tmpdir(), `gajaeway-server-committed-hold-${ownerDrainFailure}-`));
 	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -4417,6 +4420,21 @@ test("committed broker handoff keeps an aged escalated hold fenced when owner dr
 	const originalOn = GajaewayClient.prototype.on;
 	const originalRequest = GajaewayClient.prototype.request;
 	const callRequest = originalRequest as (this: GajaewayClient, verb: string, params?: unknown) => Promise<unknown>;
+	const originalDrainForRestart = PersonaSessionManager.prototype.drainForRestart;
+	let ownerDrainRejectedId: string | undefined;
+	if (ownerDrainFailure === "error") {
+		PersonaSessionManager.prototype.drainForRestart = async function (
+			this: PersonaSessionManager,
+			restartId: string,
+			waitMs?: number,
+		) {
+			if (restartId !== originalRestartId) {
+				ownerDrainRejectedId = restartId;
+				throw new Error("owner drain rejected during committed broker handoff regression");
+			}
+			return await originalDrainForRestart.call(this, restartId, waitMs);
+		};
+	}
 	let client: Awaited<ReturnType<typeof connect>> | undefined;
 	try {
 		server = await startUnixServer({
@@ -4547,7 +4565,7 @@ test("committed broker handoff keeps an aged escalated hold fenced when owner dr
 			verb: "chat.send",
 			params: {
 				origin: { platform: "discord", kind: "dm", conversationId: "racing", peerId: "p2" },
-				text: "must not be admitted across a committed owner timeout",
+				text: `must not be admitted across a committed owner drain that ${ownerDrainLabel}`,
 				engagement: { mentioned: false, group: false, authorId: "p2" },
 			},
 		});
@@ -4572,28 +4590,43 @@ test("committed broker handoff keeps an aged escalated hold fenced when owner dr
 			cancelled: false,
 		});
 		const receipt = await stackRun;
-		for (
-			let attempt = 0;
-			attempt < 400 &&
-			!client.frames.some(
-				(frame) =>
-					frame.type === "event" &&
-					frame.event === "chat.message" &&
-					typeof frame.payload.text === "string" &&
-					frame.payload.text.startsWith("Restart cancelled:"),
+		const expectedRestoreReason = ownerDrainFailure === "timeout" ? "owner_drain_timeout" : "owner_drain_error";
+		const restoredLog = () =>
+			warnings.some(
+				(line) =>
+					line.includes("committed restart drain restored") &&
+					line.includes(`id=${originalRestartId}`) &&
+					line.includes(`from=${ownerRestartId}`) &&
+					line.includes(`reason=${expectedRestoreReason}`),
 			);
-			attempt++
-		)
-			await Bun.sleep(5);
-		expect(
-			client.frames.some(
-				(frame) =>
-					frame.type === "event" &&
-					frame.event === "chat.message" &&
-					typeof frame.payload.text === "string" &&
-					frame.payload.text.startsWith("Restart cancelled:"),
-			),
-		).toBe(true);
+		for (let attempt = 0; attempt < 400 && !restoredLog(); attempt++) await Bun.sleep(5);
+		expect(restoredLog()).toBe(true);
+		if (ownerDrainFailure === "timeout") {
+			for (
+				let attempt = 0;
+				attempt < 400 &&
+				!client.frames.some(
+					(frame) =>
+						frame.type === "event" &&
+						frame.event === "chat.message" &&
+						typeof frame.payload.text === "string" &&
+						frame.payload.text.startsWith("Restart cancelled:"),
+				);
+				attempt++
+			)
+				await Bun.sleep(5);
+			expect(
+				client.frames.some(
+					(frame) =>
+						frame.type === "event" &&
+						frame.event === "chat.message" &&
+						typeof frame.payload.text === "string" &&
+						frame.payload.text.startsWith("Restart cancelled:"),
+				),
+			).toBe(true);
+		} else {
+			expect(ownerDrainRejectedId).toBe(ownerRestartId);
+		}
 		expect(exitCode).toBeUndefined();
 		expect(commandsAfterSupersession).toEqual([]);
 		expect(receipt.id).toBe(originalRestartId);
@@ -4622,7 +4655,8 @@ test("committed broker handoff keeps an aged escalated hold fenced when owner dr
 		expect(readiness.ready).toBe(false);
 		expect(readiness.failure).toMatchObject({ code: "restart_drain_held" });
 		expect(readiness.failure.detail).toContain(`id=${originalRestartId}`);
-		expect(unavailableStatusReads).toBeGreaterThan(0);
+		if (ownerDrainFailure === "timeout") expect(unavailableStatusReads).toBeGreaterThan(0);
+		await Bun.sleep(20);
 		expect(dispatched).toBe(0);
 		expect(port.sends.length).toBe(baselineSends);
 		const gatewayLease = await acquireLease(directory, "gateway");
@@ -4651,6 +4685,7 @@ test("committed broker handoff keeps an aged escalated hold fenced when owner dr
 		await brokerLease?.release();
 		GajaewayClient.prototype.on = originalOn;
 		GajaewayClient.prototype.request = originalRequest;
+		PersonaSessionManager.prototype.drainForRestart = originalDrainForRestart;
 		client?.close();
 		console.warn = originalWarn;
 	}

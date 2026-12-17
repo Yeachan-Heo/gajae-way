@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
@@ -973,6 +974,75 @@ test("a committed settled handoff retains usable broker replacement recovery evi
 		expect(recovered.state).toBe("failed");
 		expect(recovered.detail).toContain("operator recovered");
 	} finally {
+		await gatewayLease.release();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("manual supersession between broker verification and the next step preserves recoverable commitment", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const superseded = new AbortController();
+	const gatewayLease = await acquireLease(home, "gateway");
+	const rename = fs.rename;
+	let supersededAfterVerification = false;
+	let transferred = false;
+	// Settle the successful broker-step receipt write before superseding the
+	// supervisor, so the next step sees supersession outside its command catch.
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		await rename(source, destination);
+		if (destination !== restartReceiptPath(home) || superseded.signal.aborted) return;
+		const receipt = await readRestartReceipt(home);
+		const broker = receipt?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		if (broker?.result !== "ok") return;
+		expect(broker.brokerRecoveryState).toBeUndefined();
+		supersededAfterVerification = true;
+		superseded.abort(new Error("owner restart requested between steps"));
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "manual-between-step-handoff",
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					const persisted = await readRestartReceipt(home);
+					expect(persisted?.state).toBe("indeterminate");
+					expect(persisted?.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+					transferred = true;
+				},
+				close: async () => {},
+			}),
+		});
+		expect(supersededAfterVerification).toBe(true);
+		expect(transferred).toBe(true);
+		expect(host.ran).toEqual(["dev.gajaeway.broker"]);
+		expect(receipt.id).toBe("manual-between-step-handoff");
+		expect(receipt.trigger).toBe("manual");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.steps[0]?.result).toBe("ok");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect(typeof receipt.steps[0]?.brokerRecoveryReason).toBe("string");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-overwrite-manual-recovery" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await gatewayLease.release();
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+	} finally {
+		persist.mockRestore();
 		await gatewayLease.release();
 		await host.close();
 		await cleanup();

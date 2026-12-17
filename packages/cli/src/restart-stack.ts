@@ -1419,10 +1419,18 @@ async function releaseRestartDrain(
 ): Promise<void> {
 	if (restartDrain?.superseded.aborted && !managerUnsettled) {
 		try {
+			const recoveryRequired = brokerRecoveryRequired(receipt);
+			if (recoveryRequired) {
+				markBrokerRecoveryRequired(
+					receipt,
+					receipt.detail ?? "broker replacement handed off before replacement gateway verification",
+					options.now ?? Date.now,
+				);
+				await writeReceipt(options.home, receipt);
+			}
 			// Do not cancel admission if the owner already abandoned its takeover.
 			// The gateway atomically transfers the existing fence or leaves it held.
 			await restartDrain.cancel({ transferOnly: true });
-			const recoveryRequired = receipt.steps.some((step) => step.brokerRecoveryState === "recovery_required");
 			receipt.state = recoveryRequired ? "indeterminate" : "failed";
 			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
 			receipt.detail =
