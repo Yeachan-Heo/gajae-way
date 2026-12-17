@@ -2000,7 +2000,7 @@ test("#968: reset discard clears pending submission retry metadata", async () =>
 });
 
 for (const rotated of [false, true] as const)
-	test(`#989: upgrade recovers a base-version pending submission retry (${rotated ? "epoch-rotated" : "same-epoch"})`, async () => {
+	test(`#989: upgrade recovers durable epoch-scoped submission retry metadata (${rotated ? "epoch-rotated" : "same-epoch"})`, async () => {
 		const port = new ScriptedSessionPort({
 			onBind: (input) => `session-e${input.epoch}`,
 			onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
@@ -2011,9 +2011,13 @@ for (const rotated of [false, true] as const)
 			submissionRetryDelayMs: 1,
 		});
 		enqueue("legacy-pending-retry", "legacy-pending-retry");
-		// Base-version submission retry provenance: only the epoch-scoped fresh
-		// counter exists, with no trigger-scoped submission-retry metadata.
+		// Durable evidence of a prior submission retry from the epoch-scoped
+		// metadata format. The shared fresh counter alone is not evidence.
+		const startedAt = Date.now();
 		database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:legacy-pending-retry`, "1");
+		database!.core.metaSet(`submission_retry_attempt:${KEY}:0:legacy-pending-retry`, "1");
+		database!.core.metaSet(`submission_retry_started_at:${KEY}:0:legacy-pending-retry`, String(startedAt));
+		database!.core.metaSet(`submission_retry_next_at:${KEY}:0:legacy-pending-retry`, String(startedAt));
 		if (rotated) database!.transaction((tx) => database!.bindings.rotateEpoch(tx, KEY));
 		await manager!.stop();
 		database!.close();
@@ -2039,13 +2043,109 @@ for (const rotated of [false, true] as const)
 			"recovered legacy submission retry did not settle",
 		);
 
-		// The base retry consumed one of the four attempts: three more retries plus
+		// The prior retry consumed one of the four attempts: three more retries plus
 		// the pending attempt itself are sent before the single failure notice.
 		expect(port.sends).toHaveLength(4);
+		expect(port.sends[0]!.sendDeadlineAtMs).toBe(startedAt + 60_000);
 		expect(failures).toHaveLength(1);
 		expect(logs.some((line) => line.startsWith(`submission_retry_recovered origin=${KEY}`))).toBe(true);
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:0:legacy-pending-retry`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:0:legacy-pending-retry`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:0:legacy-pending-retry`)).toBeUndefined();
 		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:legacy-pending-retry`)).toBeUndefined();
 	});
+
+for (const mode of ["restart", "head-recovery"] as const)
+	test(`#989: base-version pre-send retry preserves shared budget without a deadline (${mode})`, async () => {
+		const port = new ScriptedSessionPort({
+			onBind: (input) => `session-e${input.epoch}`,
+			onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+		});
+		const failures: string[] = [];
+		const logs: string[] = [];
+		await harness(port, { failure: (message) => failures.push(message) }, (line) => logs.push(line), {
+			submissionRetryDelayMs: 1,
+		});
+		enqueue("legacy-pre-send", "legacy-pre-send");
+		// Base-version pre-send retries incremented the same unmarked shared counter.
+		database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:legacy-pre-send`, "1");
+		if (mode === "restart") {
+			await manager!.stop();
+			database!.close();
+			database = await Store.open(join(home, "gateway.db"));
+			registerFixtureBindings(port);
+			manager = new PersonaSessionManager({
+				database,
+				port,
+				instanceId: "instance-test",
+				repo: join(home, "workspace"),
+				submissionRetryDelayMs: 1,
+				log: (line) => logs.push(line),
+				onTurnStart: ({ trigger }) => ({
+					text: trigger.body,
+					onFailure: ({ error }) => {
+						failures.push(error.message);
+					},
+				}),
+			});
+		}
+		await manager!.recover();
+		await eventually(
+			() => manager!.state(KEY) === "idle" && failures.length === 1,
+			"pre-send retry recovery did not settle",
+		);
+
+		// The shared retry budget was already consumed, so the submission failure
+		// is reported without assigning a submission retry or a 60s deadline.
+		expect(port.sends).toHaveLength(1);
+		expect(port.sends[0]!.sendDeadlineAtMs).toBeUndefined();
+		expect(failures).toHaveLength(1);
+		expect(logs.some((line) => line.startsWith("submission_retry_recovered"))).toBe(false);
+		expect(logs.some((line) => line.startsWith("submission_retry "))).toBe(false);
+		expect(database!.core.metaGet(`fresh_turn_attempt:${KEY}:0:legacy-pre-send`)).toBe("1");
+		expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:legacy-pre-send`)).toBeUndefined();
+		expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:legacy-pre-send`)).toBeUndefined();
+	});
+
+test("#989: head pre-send retry provenance is not migrated as submission provenance", async () => {
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-e${input.epoch}`,
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, { submissionRetryDelayMs: 1 });
+	enqueue("head-pre-send", "head-pre-send");
+	database!.core.metaSet(`fresh_turn_attempt:${KEY}:0:head-pre-send`, "1");
+	database!.core.metaSet(`fresh_turn_attempt_provenance:${KEY}:0:head-pre-send`, "other");
+	await manager!.stop();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 1,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	await eventually(
+		() => manager!.state(KEY) === "idle" && failures.length === 1,
+		"head pre-send retry recovery did not settle",
+	);
+
+	expect(port.sends).toHaveLength(1);
+	expect(port.sends[0]!.sendDeadlineAtMs).toBeUndefined();
+	expect(failures).toHaveLength(1);
+	expect(database!.core.metaGet(`fresh_turn_attempt_provenance:${KEY}:0:head-pre-send`)).toBe("other");
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:head-pre-send`)).toBeUndefined();
+});
 
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {
 	const port = new ScriptedSessionPort({

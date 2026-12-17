@@ -217,8 +217,8 @@ function freshTurnMetaKey(originKey: string, epoch: number, triggerMessageId: st
 
 /**
  * Marks a fresh-turn counter written by this version. Base versions incremented
- * only the epoch-scoped counter; an unmarked pending retry is therefore legacy
- * submission-retry provenance that must still consume the submission budget.
+ * only the shared epoch-scoped counter, so an unmarked counter cannot prove a
+ * submission retry and must not be migrated into submission-retry provenance.
  */
 function freshTurnProvenanceKey(originKey: string, epoch: number, triggerMessageId: string): string {
 	return `fresh_turn_attempt_provenance:${originKey}:${epoch}:${triggerMessageId}`;
@@ -261,24 +261,85 @@ export function freshTurnAttempt(store: Store, originKey: string, epoch: number,
 	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
-/** Legacy base-version retry attempts are unmarked epoch-scoped fresh-turn counters. */
-function legacySubmissionRetryAttemptCount(store: Store, originKey: string, triggerMessageId: string): number {
-	const prefix = `fresh_turn_attempt:${originKey}:`;
-	let total = 0;
-	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
-		const rest = key.slice(prefix.length);
-		const separator = rest.indexOf(":");
-		if (separator <= 0 || rest.slice(separator + 1) !== triggerMessageId) continue;
-		const epochPart = rest.slice(0, separator);
-		if (!/^(0|[1-9]\d*)$/.test(epochPart)) continue;
-		const epoch = Number(epochPart);
-		if (!Number.isSafeInteger(epoch)) continue;
-		const provenance = store.core.metaGet(freshTurnProvenanceKey(originKey, epoch, triggerMessageId));
-		if (provenance !== undefined && provenance !== "submission") continue;
+interface LegacySubmissionRetryEvidence {
+	readonly attempts: number;
+	readonly startedAt?: number;
+	readonly nextEligibleAt?: number;
+	readonly migratedKeys: readonly string[];
+}
+
+function parseEpochScopedTriggerKey(key: string, prefix: string, triggerMessageId: string): number | undefined {
+	const rest = key.slice(prefix.length);
+	const separator = rest.indexOf(":");
+	if (separator <= 0 || rest.slice(separator + 1) !== triggerMessageId) return undefined;
+	const epochPart = rest.slice(0, separator);
+	if (!/^(0|[1-9]\d*)$/.test(epochPart)) return undefined;
+	const epoch = Number(epochPart);
+	return Number.isSafeInteger(epoch) ? epoch : undefined;
+}
+
+/**
+ * Submission retries written before the trigger-scoped metadata key format are
+ * durable proof of a prior submission attempt. Migrate them without guessing
+ * from the shared fresh-turn counter, which also counts pre-send and other
+ * retries.
+ */
+function epochScopedSubmissionRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const attemptPrefix = `submission_retry_attempt:${originKey}:`;
+	let attempts = 0;
+	const epochs: number[] = [];
+	for (const key of store.core.metaKeysInRange(attemptPrefix, `${attemptPrefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, attemptPrefix, triggerMessageId);
+		if (epoch === undefined) continue;
 		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
-		if (Number.isSafeInteger(value) && value > 0) total += value;
+		if (!Number.isSafeInteger(value) || value <= 0) continue;
+		attempts += value;
+		epochs.push(epoch);
 	}
-	return total;
+	if (attempts === 0) return undefined;
+	const migratedKeys: string[] = [];
+	let startedAt: number | undefined;
+	let nextEligibleAt: number | undefined;
+	for (const epoch of epochs) {
+		const attemptKey = `submission_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+		const startedKey = `submission_retry_started_at:${originKey}:${epoch}:${triggerMessageId}`;
+		const nextKey = `submission_retry_next_at:${originKey}:${epoch}:${triggerMessageId}`;
+		migratedKeys.push(attemptKey, startedKey, nextKey);
+		const started = Number.parseInt(store.core.metaGet(startedKey) ?? "", 10);
+		if (Number.isSafeInteger(started) && started >= 0)
+			startedAt = startedAt === undefined ? started : Math.min(startedAt, started);
+		const next = Number.parseInt(store.core.metaGet(nextKey) ?? "", 10);
+		if (Number.isSafeInteger(next) && next >= 0)
+			nextEligibleAt = nextEligibleAt === undefined ? next : Math.max(nextEligibleAt, next);
+	}
+	return {
+		attempts,
+		...(startedAt === undefined ? {} : { startedAt }),
+		...(nextEligibleAt === undefined ? {} : { nextEligibleAt }),
+		migratedKeys,
+	};
+}
+
+/** Only an explicit head-created submission marker is durable provenance; unmarked counters are ambiguous. */
+function markedSubmissionFreshRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		if (store.core.metaGet(freshTurnProvenanceKey(originKey, epoch, triggerMessageId)) !== "submission") continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts === 0 ? undefined : { attempts, migratedKeys: [] };
 }
 
 function recoverLegacySubmissionRetry(
@@ -288,15 +349,23 @@ function recoverLegacySubmissionRetry(
 	now: number,
 ): number | undefined {
 	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
-	const legacyAttempts = legacySubmissionRetryAttemptCount(store, originKey, triggerMessageId);
-	if (legacyAttempts === 0) return undefined;
-	store.transaction(() => {
-		if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return;
-		store.core.metaSet(submissionRetryAttemptKey(originKey, triggerMessageId), String(legacyAttempts));
+	const evidence =
+		epochScopedSubmissionRetryEvidence(store, originKey, triggerMessageId) ??
+		markedSubmissionFreshRetryEvidence(store, originKey, triggerMessageId);
+	if (evidence === undefined) return undefined;
+	return store.transaction(() => {
+		if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+		store.core.metaSet(submissionRetryAttemptKey(originKey, triggerMessageId), String(evidence.attempts));
 		if (submissionRetryStartedAt(store, originKey, triggerMessageId) === undefined)
-			store.core.metaSet(submissionRetryStartedKey(originKey, triggerMessageId), String(now));
+			store.core.metaSet(submissionRetryStartedKey(originKey, triggerMessageId), String(evidence.startedAt ?? now));
+		if (
+			evidence.nextEligibleAt !== undefined &&
+			submissionRetryNextEligibleAt(store, originKey, triggerMessageId) === undefined
+		)
+			store.core.metaSet(submissionRetryNextKey(originKey, triggerMessageId), String(evidence.nextEligibleAt));
+		for (const key of evidence.migratedKeys) store.core.metaDelete(key);
+		return evidence.attempts;
 	});
-	return legacyAttempts;
 }
 
 function submissionRetryAttemptCount(store: Store, originKey: string, triggerMessageId: string): number {
