@@ -5026,7 +5026,11 @@ async function createInboundTurnLifecycle(
 						truncated: bootstrap.truncated,
 						diagnostics: bootstrap.diagnostics,
 					});
-				options.database.bindings.touch(tx, key, JSON.stringify(origin));
+				// A Slack channel lane report carries a thread-projected origin for delivery,
+				// but the session row stays keyed by the channel. Persist the key's canonical
+				// origin so idle-reset identity checks still match the row.
+				const sessionOrigin = originKey(origin) === key ? origin : parseOriginKey(key);
+				options.database.bindings.touch(tx, key, JSON.stringify(sessionOrigin));
 				options.database.inbox.addRecall(
 					tx,
 					key,

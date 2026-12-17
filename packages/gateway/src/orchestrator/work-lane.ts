@@ -49,6 +49,7 @@ import type { GjcModelSelection } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
+	isDurablePersonaHoldReason,
 	type LaneReportRow,
 	resolveLaneReportOrigin,
 	terminalEvidence,
@@ -157,6 +158,22 @@ function authorizationOwner(parent: WorkParent | null): WorkAuthorizationOwner |
 	if (!parent) return null;
 	if (parent.kind === "persona") return { kind: "persona", originKey: parent.originKey };
 	return { kind: "lane", name: parent.name, rootOriginKey: parent.root?.originKey ?? null };
+}
+function reportParentIdentity(parent: WorkParent | null): string {
+	if (!parent) return "none";
+	if (parent.kind === "lane") return `lane:${parent.name}:${parent.root?.originKey ?? "none"}`;
+	try {
+		const resolved = JSON.parse(resolveLaneReportOrigin(parent, JSON.stringify(parent.origin))) as OriginRef;
+		return `persona:${originKey(resolved)}`;
+	} catch {
+		return `persona:${parent.originKey}`;
+	}
+}
+function sameReportParent(left: WorkParent | null, right: WorkParent | null): boolean {
+	return reportParentIdentity(left) === reportParentIdentity(right);
+}
+function reportParentLabel(parent: WorkParent | null): string {
+	return reportParentIdentity(parent);
 }
 function runtimeAuthorizationOwner(runtime: WorkAttemptRuntime): WorkAuthorizationOwner | null {
 	return runtime.authorizationOwner === undefined ? authorizationOwner(runtime.parent) : runtime.authorizationOwner;
@@ -488,6 +505,15 @@ export class WorkLaneManager {
 		});
 	}
 
+	#personaSessionBound(originKey: string): boolean {
+		const record = this.#db.bindings.getSessionRecord(originKey);
+		return record !== undefined && record.sessionId !== "";
+	}
+
+	#personaParentAvailable(originKey: string): boolean {
+		return this.#personaSessionBound(originKey) && !isDurablePersonaHoldReason(this.#options.personaHold?.(originKey));
+	}
+
 	#settleAttempt(
 		opRef: string,
 		expectedVersion: number,
@@ -498,10 +524,13 @@ export class WorkLaneManager {
 		return this.#db.transaction((tx) => {
 			const current = this.#db.work.workAttemptGet(opRef);
 			if (!current || current.version !== expectedVersion || current.settledAt !== null) return undefined;
+			const personaSession =
+				admission?.kind === "persona" ? this.#db.bindings.getSessionRecord(admission.row.originKey) : undefined;
 			const checks = {
 				...(admission?.kind === "persona"
 					? {
-							personaSessionExists: this.#db.bindings.getSessionRecord(admission.row.originKey) !== undefined,
+							personaSessionExists: personaSession !== undefined,
+							personaSessionBound: personaSession !== undefined && personaSession.sessionId !== "",
 							personaMessageExists: this.#db.inbox.messageExists(admission.row.messageId),
 						}
 					: {}),
@@ -684,6 +713,16 @@ export class WorkLaneManager {
 		if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 			decision = "wake_unaccepted";
 		} else if (runtime.output.knownSilence !== null) {
+			// A live parent destination keeps the internal report retryable. Once a
+			// persona parent is unbound or a nested parent is finished or unavailable,
+			// settle suppressed deterministically.
+			if (
+				runtime.parent !== null &&
+				(runtime.parent.kind === "persona"
+					? this.#personaParentAvailable(runtime.parent.originKey)
+					: this.#db.work.laneParentAvailable(runtime.parent.name))
+			)
+				return false;
 			decision = "suppressed";
 		} else if (runtime.parent === null) {
 			decision = "no_target";
@@ -1242,7 +1281,15 @@ export class WorkLaneManager {
 			assertOutsideServiceDirectory(this.#options.serviceDirectory, candidateRepositoryPath, input.name);
 		const open = job?.attempts.find((attempt) => attempt.endedAt === undefined);
 		if (open) {
-			const successor = this.#db.work.workAttemptGet(open.opRef)?.successor;
+			const active = this.#db.work.workAttemptGet(open.opRef);
+			const successor = active?.successor;
+			// Compare the pinned report destination, not the separate successor authorization.
+			if (mode === "start" && active && !sameReportParent(active.parent, context.parent))
+				throw new ProtocolError("invalid_params", "cannot restart an open attempt from a different conversation", {
+					reasonCode: "attempt_open_different_origin",
+					jobId,
+					opRef: open.opRef,
+				});
 			throw new ProtocolError(
 				"invalid_params",
 				"attempt still open; observe it, or explicitly authorize an isolated successor with work.start successorOf after reviewing external effects; resuming cannot prove execution ended",
@@ -1397,6 +1444,13 @@ export class WorkLaneManager {
 				}
 			: undefined;
 		const provenance = successorOf ?? linked?.successorOf;
+		const nextParent = mode === "start" ? context.parent : null;
+		const previousAttempt = initialJob.attempts.at(-1);
+		const previousParent = previousAttempt ? this.#attemptByOpRef(previousAttempt.opRef)?.parent : undefined;
+		if (mode === "start" && previousParent !== undefined && !sameReportParent(previousParent, nextParent))
+			console.info(
+				`work_parent_changed name=${input.name} from=${reportParentLabel(previousParent)} to=${reportParentLabel(nextParent)}`,
+			);
 		const notice =
 			mode === "start" || provenance
 				? this.#laneNotice(input.name, context.parent, binding.epoch, mode === "start", provenance)
@@ -2922,35 +2976,40 @@ export class WorkLaneManager {
 			}
 			if (job.state !== "awaiting_checks") job = clearAwaitingChecks(job);
 
+			const silent = output.knownSilence !== null;
 			// Report a PR snapshot only for an existing cycle or for this lane's own head.
 			const reportFacts =
 				facts?.checkStatus && !continuesChecksCycle && laneChecks === undefined
 					? { ...facts, checkStatus: undefined }
 					: facts;
 
-			const text = reportText(
-				name,
-				endState,
-				reason,
-				runtime.opRef,
-				output,
-				reportFacts,
-				runtime.terminal?.status,
-				false,
-				runtime.terminal?.refusalCode,
-			);
+			const text = silent
+				? `[lane ${name}] lane ended with no text`
+				: reportText(
+						name,
+						endState,
+						reason,
+						runtime.opRef,
+						output,
+						reportFacts,
+						runtime.terminal?.status,
+						false,
+						runtime.terminal?.refusalCode,
+					);
 			let decision: "report" | "suppressed" | "no_target" | "wake_unaccepted";
 			let admission: WorkAttemptAdmission | undefined;
 			if (runtime.wakeReportId !== null && !hasAcceptanceEvidence(runtime)) {
 				decision = "wake_unaccepted";
-			} else if (runtime.output.knownSilence !== null) {
+			} else if (silent && runtime.parent === null) {
 				decision = "suppressed";
 			} else if (runtime.parent === null) {
 				decision = "no_target";
 			} else {
 				decision = "report";
 				if (runtime.parent.kind === "persona") {
-					const fallbackPayload = buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId)!;
+					const fallbackPayload = silent
+						? null
+						: buildDeliveryPayload(runtime.opRef, runtime.parent.origin, text, runtime.deliveryId);
 					const holdReason = this.#options.personaHold?.(runtime.parent.originKey);
 					admission = {
 						kind: "persona",
@@ -2961,11 +3020,12 @@ export class WorkLaneManager {
 							body: text,
 							receivedAt: at,
 						},
-						fallbackPayload,
+						...(fallbackPayload ? { fallbackPayload } : {}),
 						...(holdReason ? { holdReason } : {}),
 					};
 				} else {
-					const root = runtime.parent.root;
+					// Omit the chat route even if a later wake of the parent lane fails.
+					const root = silent ? null : runtime.parent.root;
 					admission = {
 						kind: "lane",
 						report: {
@@ -3203,7 +3263,9 @@ export class WorkLaneManager {
 		const settled = settleAwaitingChecks(job, at, outcome);
 		const last = job.attempts.at(-1);
 		const runtime = last ? this.#attemptByOpRef(last.opRef) : undefined;
-		const parent = runtime?.output.knownSilence === null ? runtime.parent : null;
+		const silentAttempt =
+			runtime !== undefined && (runtime.output.knownSilence !== null || runtime.output.reportedSilence === true);
+		const parent = runtime && !silentAttempt ? runtime.parent : null;
 		const text = checksReportText(name, cycle, outcome, facts);
 		const reportRef = newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);

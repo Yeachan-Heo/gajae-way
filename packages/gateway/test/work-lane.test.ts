@@ -1452,18 +1452,23 @@ test("notification target is immutable across owner reload; no-target remains no
 	expect(f.db.work.workAttemptGet(second.opRef)?.decision).toBe("no_target");
 });
 
-test("proven original silence suppresses before prefix and UTF8 clipping, and survives restart", async () => {
+test("proven original silence suppresses chat before prefix and UTF8 clipping, and survives restart", async () => {
 	const f = await fixture();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "[SILENT]");
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
-	expect(f.db.work.workAttemptGet(result.opRef)?.output.knownSilence).toMatchObject({
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.proof).toMatchObject({
 		opRef: result.opRef,
 		source: "turn.result",
 		fullness: "original",
 	});
-	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("suppressed");
+	expect(runtime.output.knownSilence).toBeNull();
+	expect(runtime.output.reportedSilence).toBe(true);
+	expect(runtime.decision).toBe("reported");
 	await f.restart();
+	expect(f.db.inbox.messageExists(f.db.work.workAttemptGet(result.opRef)!.reportId)).toBe(true);
 	expect(f.notices).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
 	expect(utf8Prefix("HEAD" + "가".repeat(1000) + "TAIL")).toBe("HEAD" + "가".repeat(681));
@@ -1478,12 +1483,15 @@ for (const [label, text] of [
 ] as const) {
 	test(`proven original ${label} silence persists before clipping and suppresses start delivery`, async () => {
 		const f = await fixture();
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 		const result = await started(f, "a", origin);
 		f.port.complete(result.opRef, text);
 		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 		const runtime = f.db.work.workAttemptGet(result.opRef)!;
-		expect(runtime.output.disposition).toBe("silent");
-		expect(runtime.output.knownSilence).toMatchObject({
+		expect(runtime.output.disposition).toBe("unavailable");
+		expect(runtime.output.reportedSilence).toBe(true);
+		expect(runtime.output.knownSilence).toBeNull();
+		expect(runtime.output.proof).toMatchObject({
 			opRef: result.opRef,
 			sessionId: result.sessionId,
 			epoch: runtime.epoch,
@@ -1493,14 +1501,14 @@ for (const [label, text] of [
 			clientRef: result.opRef,
 			byteLength: Buffer.byteLength(text),
 		});
-		expect(runtime.output.knownSilence).toEqual(runtime.output.proof);
 		expect(runtime.output.excerpt).toBe(utf8Prefix(text));
 		if (label === "beyond excerpt") expect(runtime.output.excerpt).not.toContain("[SILENT]");
-		expect(runtime.decision).toBe("suppressed");
+		expect(runtime.decision).toBe("reported");
+		expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
 		expect(f.notices).toHaveLength(0);
 		expect(f.db.outbox.rows()).toHaveLength(0);
 		await f.restart();
-		expect(f.db.work.workAttemptGet(result.opRef)?.output.knownSilence).toEqual(runtime.output.knownSilence);
+		expect(f.db.work.workAttemptGet(result.opRef)?.output).toEqual(runtime.output);
 		expect(f.notices).toHaveLength(0);
 		expect(f.db.outbox.rows()).toHaveLength(0);
 	});
@@ -5183,6 +5191,36 @@ test("CAS loss does not fan out or perform a separate history/activity update", 
 	expect(f.notices).toHaveLength(1);
 });
 
+test("crash recovery after knownSilence settles an unbound persona parent from its base version", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
+	f.db.work.workAttemptSettle = () => {
+		throw new Error("injected pre-transaction crash");
+	};
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.knownSilence != null);
+	const staged = f.db.work.workAttemptGet(result.opRef)!;
+	expect(staged.settledAt).toBeNull();
+	expect(f.db.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	await f.manager.stop();
+	f.db.work.workAttemptSettle = settle;
+	f.port.fetchWorkerOutput = async () => {
+		throw new Error("original output no longer accessible");
+	};
+	await f.restart();
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.version).toBe(staged.version + 1);
+	expect(runtime.output.knownSilence).toEqual(staged.output.knownSilence);
+	expect(runtime.output.proof).toEqual(staged.output.proof);
+	expect(runtime.terminal).toEqual(staged.terminal);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
 test("persisted original silence survives a crash between output staging and settlement", async () => {
 	const f = await fixture();
 	const settle = f.db.work.workAttemptSettle.bind(f.db.work);
@@ -5197,9 +5235,11 @@ test("persisted original silence survives a crash between output staging and set
 	f.port.fetchWorkerOutput = async () => {
 		throw new Error("original output no longer accessible");
 	};
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 	await f.restart();
 	await until(() => f.db.work.workAttemptOpen().length === 0);
-	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("suppressed");
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
+	expect(f.db.inbox.messageExists(f.db.work.workAttemptGet(result.opRef)!.reportId)).toBe(true);
 	expect(f.db.work.workAttemptGet(result.opRef)?.output.reads).toBe(1);
 	expect(f.notices).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
@@ -5500,6 +5540,176 @@ test("AC-K uncertain send acceptance re-prepends on the next send", async () => 
 	expect(f.port.sendAttempts.at(-1)?.systemPreamble).toContain(`persona conversation ${originKey(origin)}`);
 });
 
+test("silent attempt with unbound persona parent settles suppressed deterministically", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const result = await started(f, "a", origin);
+	expect(f.db.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.parent).toMatchObject({ kind: "persona", originKey: originKey(origin) });
+	expect(runtime.output.knownSilence).not.toBeNull();
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().attempts[0]?.endedAt).toBe(runtime.settledAt ?? undefined);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
+test("silent attempt with rotated empty-ID persona row settles suppressed deterministically", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, originKey(origin)));
+	expect(f.db.bindings.getSessionRecord(originKey(origin))?.sessionId).toBe("");
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.parent).toMatchObject({ kind: "persona", originKey: originKey(origin) });
+	expect(runtime.output.knownSilence).not.toBeNull();
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().attempts[0]?.endedAt).toBe(runtime.settledAt ?? undefined);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
+test("terminal silent attempt with unbound persona parent completes force retirement", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "broker_wedged" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.knownSilence != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		raw.prepare("DELETE FROM sessions WHERE origin_key = ?").run(originKey(origin));
+	} finally {
+		raw.close();
+	}
+	expect(f.db.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	const endedAt = new Date().toISOString();
+	expect(f.manager.settleForceRetiredAttempt("a", result.opRef, "session_dead", endedAt)).toBe(true);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.settledAt).toBe(endedAt);
+	expect(f.job().attempts[0]?.endedAt).toBe(endedAt);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true, forced: true });
+});
+
+test("terminal silent attempt with rotated empty-ID persona row completes force retirement", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "broker_wedged" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.knownSilence != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
+	f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, originKey(origin)));
+	expect(f.db.bindings.getSessionRecord(originKey(origin))?.sessionId).toBe("");
+	const endedAt = new Date().toISOString();
+	expect(f.manager.settleForceRetiredAttempt("a", result.opRef, "session_dead", endedAt)).toBe(true);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.settledAt).toBe(endedAt);
+	expect(f.job().attempts[0]?.endedAt).toBe(endedAt);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true, forced: true });
+});
+
+test("#924 silent report stays open through refusal and retries without chat fallback", async () => {
+	let held = true;
+	let attempts = 0;
+	const f = await fixture({
+		personaHold: () => {
+			attempts++;
+			return held ? "broker_wedged" : undefined;
+		},
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => attempts >= 2);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("undecided");
+	expect(runtime.settledAt).toBeNull();
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: false });
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
+	held = false;
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.decision === "reported");
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
+	expect(f.notices).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#924 silent attempt omits ambient PR snapshot facts from its report", async () => {
+	const checks = scriptedChecks({ prNumber: 999, status: "pending", failingChecks: [] });
+	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => origin });
+	const existingHead = await laneRepo(f.directory, "fix/silent-ambient-pr", true);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.reportedSilence).toBe(true);
+	expect(runtime.decision).toBe("reported");
+	expect(checks.calls).toEqual([{ headSha: existingHead, cwd: f.directory }]);
+	expect(f.db.inbox.pendingOldest(originKey(origin))).toMatchObject({
+		message_id: runtime.reportId,
+		body: "[lane a] lane ended with no text",
+	});
+	expect(f.db.inbox.pendingOldest(originKey(origin))).toMatchObject({
+		message_id: runtime.reportId,
+		body: "[lane a] lane ended with no text",
+	});
+});
+
+test("#924 durable quarantined_turn hold settles silent attempt suppressed without chat fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "quarantined_turn" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.parent).toMatchObject({ kind: "persona", originKey: originKey(origin) });
+	expect(runtime.output.knownSilence).not.toBeNull();
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().attempts[0]?.endedAt).toBe(runtime.settledAt ?? undefined);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
+test("#924 terminal silent attempt under durable quarantined_turn hold completes force retirement", async () => {
+	let hold = "broker_wedged";
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => hold });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.knownSilence != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
+	hold = "quarantined_turn";
+	const endedAt = new Date().toISOString();
+	expect(f.manager.settleForceRetiredAttempt("a", result.opRef, "session_dead", endedAt)).toBe(true);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.settledAt).toBe(endedAt);
+	expect(f.job().attempts[0]?.endedAt).toBe(endedAt);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true, forced: true });
+});
+
 test("personaHold broker_wedged selects fallback inside the settlement transaction", async () => {
 	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "broker_wedged" });
 	const result = await started(f);
@@ -5546,6 +5756,47 @@ test("lane inbox steers an open nested parent and consumes only after acceptance
 	expect(f.port.steers[0]?.text).toContain("Report from child work lane child; not from a human.");
 	expect(f.port.sendAttempts).toHaveLength(2);
 	expect(f.notices).toHaveLength(0);
+});
+
+test("silent child settles when a nested parent finishes or is unavailable first", async () => {
+	for (const parentState of ["awaiting_checks", "done"] as const) {
+		const checks = scriptedChecks({ prNumber: 510, status: "pending", failingChecks: [] });
+		const f = await fixture({
+			allowNested: () => true,
+			checkStatusClient: checks.client,
+			ownerTarget: () => origin,
+		});
+		f.setOwnerTarget(origin);
+		await laneRepo(f.directory, `fix/silent-parent-${parentState}`, true);
+		const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+		if (!parent.started) throw new Error("parent did not start");
+		pushLaneHead(f, `fix/silent-parent-${parentState}`, "parent");
+		const child = await f.manager.start({
+			name: "child",
+			text: "child work",
+			cwd: f.directory,
+			callerSessionId: parent.sessionId,
+		});
+		if (!child.started) throw new Error("child did not start");
+		f.port.complete(parent.opRef, "parent result");
+		await until(() => f.job("parent").state === "awaiting_checks");
+		if (parentState === "done") {
+			checks.set({ prNumber: 510, status: "green", failingChecks: [] });
+			await pollUntil(f, () => f.job("parent").state === "done");
+		}
+		const outboxBefore = f.db.outbox.rows().length;
+		f.port.complete(child.opRef, "[SILENT]");
+		await until(() => f.db.work.workAttemptGet(child.opRef)?.settledAt !== null);
+		const runtime = f.db.work.workAttemptGet(child.opRef)!;
+		expect(runtime.output.knownSilence).not.toBeNull();
+		expect(runtime.decision).toBe("suppressed");
+		expect(f.job("child").attempts).toHaveLength(1);
+		expect(f.job("child").attempts[0]?.endedAt).toBeDefined();
+		expect(f.db.work.laneReportsByParent("parent")).toEqual([]);
+		expect(f.notices.filter((notice) => notice.text.includes("[lane child]"))).toEqual([]);
+		expect(f.notices.filter((notice) => notice.text.includes("no text"))).toEqual([]);
+		expect(f.db.outbox.rows()).toHaveLength(outboxBefore);
+	}
 });
 
 test("child reports fall back when a nested parent is parked or done", async () => {
@@ -5693,6 +5944,39 @@ test("AC-K wake send in a new epoch carries its lane notice", async () => {
 	expect(f.port.sendAttempts[2]?.systemPreamble).toContain(
 		"Parent: persona conversation discord/channel/work-results.",
 	);
+});
+
+test("#924 a lane cannot take over a persona-owned attempt", async () => {
+	const f = await fixture({ allowNested: () => true });
+	const target = await started(f, "target", origin);
+	const caller = await started(f, "caller");
+	await expect(
+		f.manager.start({ name: "target", text: "restart", callerSessionId: caller.sessionId }),
+	).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open_different_origin", opRef: target.opRef },
+	});
+});
+
+test("#924 persona cannot take over a silent child and its report has no chat route", async () => {
+	const f = await fixture({ allowNested: () => true });
+	const parent = await started(f, "parent", origin);
+	const child = await f.manager.start({
+		name: "child",
+		text: "work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	await expect(f.manager.start({ name: "child", text: "restart" })).rejects.toMatchObject({
+		detail: { reasonCode: "attempt_open_different_origin", opRef: child.opRef },
+	});
+	f.port.complete(child.opRef, "[SILENT]");
+	await until(() => f.db.work.laneReportsByParent("parent")[0]?.state === "consumed");
+	expect(f.db.work.laneReportsByParent("parent")[0]).toMatchObject({
+		body: "[lane child] lane ended with no text",
+		root_json: null,
+	});
+	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
 test("idle lane parent wake completes without lock re-entry", async () => {
@@ -7783,6 +8067,7 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			const f = await fixture({ checkStatusClient: checks.client, notifyPersona: (key) => nudges.push(key) });
 			await laneRepo(f.directory, `fix/checks-${conclusion}-${mode}`, false);
 			if (mode !== "no-target") f.setOwnerTarget(origin);
+			if (mode === "silent") f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
 			let run: ReturnType<typeof f.manager.run> | undefined;
 			if (mode === "run") run = f.manager.run({ name: "a", text: "work", cwd: f.directory }, {});
 			else await f.manager.start({ name: "a", text: "work", cwd: f.directory });
@@ -7793,8 +8078,15 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			if (run) await run;
 			await until(() => f.job().state === "awaiting_checks");
 			const runtime = f.db.work.workAttemptGet(opRef)!;
-			if (mode === "silent") expect(runtime.output.knownSilence).not.toBeNull();
-			else expect(runtime.parent).toBeNull();
+			if (mode === "silent") {
+				expect(runtime.decision).toBe("reported");
+				expect(runtime.output.reportedSilence).toBe(true);
+				expect(runtime.output.knownSilence).toBeNull();
+				expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
+			} else expect(runtime.parent).toBeNull();
+			// Only the attempt itself may notify; checks must not generate a second report.
+			const expectedNudges = mode === "silent" ? [originKey(origin)] : [];
+			expect(nudges).toEqual(expectedNudges);
 			if (conclusion === "forced") {
 				f.port.setSessionState(sessionId, { live: false });
 				expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true });
@@ -7806,9 +8098,9 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			await f.restart();
 			expect(f.db.work.workAttemptGet(opRef)).toEqual(runtime);
 			expect(f.db.outbox.rows()).toHaveLength(0);
-			expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+			expect(f.db.inbox.pendingCount(originKey(origin))).toBe(expectedNudges.length);
 			expect(f.notices).toHaveLength(0);
-			expect(nudges).toHaveLength(0);
+			expect(nudges).toEqual(expectedNudges);
 		});
 	}
 }
