@@ -518,6 +518,16 @@ function terminalTextMissKey(opRef: string): string {
 }
 
 /**
+ * The owned relay saw this operation end on a tool result with no reply after
+ * it: provisional evidence of a yield, durable before settlement can await so
+ * a restart still recognises the yield (#993). Per operation, so it never
+ * displaces another yield's owed report.
+ */
+function toolBoundaryEndKey(opRef: string): string {
+	return `tool_boundary_end:${opRef}`;
+}
+
+/**
  * A turn of this origin yielded to background work, so the runtime's own
  * continuation still owes the conversation a report. Durable so a restart can
  * both re-derive the yield of a turn it has not settled yet and report a
@@ -779,6 +789,7 @@ export function completeInboundTurn(
 		if (store.core.metaGet(intentKey) === ESCALATION_NOTICE_REISSUE) store.core.metaDelete(intentKey);
 	}
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
+	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
 	return changed;
 }
 
@@ -3318,8 +3329,7 @@ class OriginActor {
 			status.status.status === "terminal_ok" &&
 			status.status.outcome?.reason === "end_turn" &&
 			status.status.receiptState === "missing" &&
-			agentRunOwedOpRef(this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)), sessionId, turn.epoch) ===
-				turn.opRef;
+			this.#yieldRecorded(sessionId, turn.epoch, turn.opRef);
 		const authorityShifted =
 			first.failed ||
 			second.failed ||
@@ -5799,15 +5809,21 @@ class OriginActor {
 	 * The run ended on a tool result with no reply after it: a likely yield to
 	 * background work (#993). Persist that provenance before settlement can
 	 * await, so a gateway that stops first still recognises the yield on
-	 * recovery; settlement re-checks the receipt and deletes it for a non-yield.
-	 * Another settled yield's unreported debt is never overwritten.
+	 * recovery; settlement re-checks the receipt, and completing the trigger
+	 * clears it.
 	 */
 	#recordToolBoundaryEnd(bound: BoundTurn): void {
 		if (bound.retired || this.#current !== bound) return;
-		const owedKey = agentRunOwedKey(this.originKey);
-		if (agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), bound.sessionId, bound.epoch) !== undefined)
-			return;
-		this.#manager.database.core.metaSet(owedKey, agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef));
+		this.#manager.database.core.metaSet(toolBoundaryEndKey(bound.turn.opRef), "1");
+	}
+
+	/** A durable marker records that this operation yielded, or likely did (#993). */
+	#yieldRecorded(sessionId: string, epoch: number, opRef: string): boolean {
+		const core = this.#manager.database.core;
+		return (
+			agentRunOwedOpRef(core.metaGet(agentRunOwedKey(this.originKey)), sessionId, epoch) === opRef ||
+			core.metaGet(toolBoundaryEndKey(opRef)) !== undefined
+		);
 	}
 
 	async #onStall(
@@ -6156,12 +6172,7 @@ class OriginActor {
 					}
 				}
 				const toolBoundaryEnd = bound.tailTerminalObserved && bound.endedAtToolBoundary === true;
-				const yieldRecorded =
-					agentRunOwedOpRef(
-						this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
-						bound.sessionId,
-						bound.epoch,
-					) === bound.turn.opRef;
+				const yieldRecorded = this.#yieldRecorded(bound.sessionId, bound.epoch, bound.turn.opRef);
 				if (
 					report.status.receiptState === "missing" &&
 					report.status.outcome?.reason === "end_turn" &&
@@ -6175,16 +6186,16 @@ class OriginActor {
 					// invite a duplicate of work that is still running (#993). Progress text
 					// the run wrote before its tools is still its reply; otherwise it posts
 					// nothing. The observer armed at settlement owns the continuation's
-					// report. The marker is durable from the tool-boundary end, so a
-					// restart that lost the relay evidence still recognises this yield.
+					// report. The tool-boundary end is durable before settlement can await,
+					// and the owed marker before any settlement effect, so a restart that
+					// lost the relay evidence still recognises this yield.
 					this.#manager.log(
 						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${toolBoundaryEnd ? "tool_boundary" : "recorded"} text=${text === undefined ? "none" : "interim"}`,
 					);
-					if (!yieldRecorded)
-						this.#manager.database.core.metaSet(
-							agentRunOwedKey(this.originKey),
-							agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
-						);
+					this.#manager.database.core.metaSet(
+						agentRunOwedKey(this.originKey),
+						agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
+					);
 					yieldedToBackground = true;
 					text ??= YIELDED_TURN_TEXT;
 				} else if (text === undefined) {
