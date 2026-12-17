@@ -2472,6 +2472,12 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.add": {
+			const params = request.params as { continuousCoverage?: unknown } | undefined;
+			if (connection.adapterDeclared && params?.continuousCoverage === true)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.add with continuousCoverage is not available to adapter connections",
+				);
 			try {
 				const monitor = runtime.registry.add(request.params as never);
 				connection.write({
@@ -2487,6 +2493,20 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.update": {
+			const params = request.params as
+				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
+				| undefined;
+			if (connection.adapterDeclared) {
+				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
+				const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
+				const mutatesContinuous =
+					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
+				if (params?.continuousCoverage === true || mutatesContinuous)
+					throw new ProtocolError(
+						"unauthorized",
+						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
+					);
+			}
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");

@@ -1,11 +1,11 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
-import { submitCheckpoint } from "../src/monitors/runtime";
+import { MonitorRuntime, submitCheckpoint } from "../src/monitors/runtime";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { coverageEnabledKey, coveragePage } from "../src/store/monitor-coverage";
@@ -79,6 +79,152 @@ test("native checkpoint validation rejects ambiguous sources and untrusted bound
 	expect(() => validate([{ ...checkpoint, source: " batch " }])).toThrow("trimmed");
 	expect(() => validate([{ ...checkpoint, to: at(1) }])).toThrow("increasing");
 	expect(() => validate([checkpoint], false)).toThrow("continuousCoverage");
+});
+
+test("cron coverage checkpoints require minute-aligned slots of the configured schedule", () => {
+	const spec = (source: string, schedule = "* * * * *", timezone?: string) => ({
+		name: "cron",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "cron" as const,
+			schedule,
+			...(timezone ? { timezone } : {}),
+			coverageCheckpoints: [{ source, from: at(0), to: at(1) }],
+		},
+	});
+	expect(() => validateSpec(spec("2030-01-01T00:00:00.500Z"))).toThrow("minute-aligned");
+	expect(() => validateSpec(spec("2030-01-01T00:00:30.000Z"))).toThrow("minute-aligned");
+	expect(() => validateSpec(spec("2026-12-01T01:30:00.000Z", "0 * * * *"))).toThrow("match a slot");
+	expect(() => validateSpec(spec(at(1), "0 * * * *"))).not.toThrow();
+	expect(() => validateSpec(spec("2026-12-01T00:00:00.000Z", "0 9 * * *", "Asia/Seoul"))).not.toThrow();
+	expect(() => validateSpec(spec("2026-12-01T09:00:00.000Z", "0 9 * * *", "Asia/Seoul"))).toThrow("match a slot");
+});
+
+test("watcher checkpoints recover after downtime and ignore stale pre-activation files", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-recovery-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-root-")));
+	try {
+		const path = join(home, "gateway.db");
+		let store = await Store.open(path);
+		stores.push(store);
+		const source = join(root, "ready");
+		const monitor = new MonitorRegistry(store).add({
+			name: "watcher",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source, from: at(1), to: at(2) }],
+			},
+		});
+		const calls: Array<{ monitorId: string; eventType: string; payload: unknown }> = [];
+		const propagator = {
+			submit: (monitorId: string, eventType: string, payload: unknown) => {
+				calls.push({ monitorId, eventType, payload });
+				return crypto.randomUUID();
+			},
+		};
+		const makeRuntime = (database: Store) =>
+			new MonitorRuntime({ watcherRoots: [root] } as never, new MonitorRegistry(database), propagator as never);
+		const first = makeRuntime(store);
+		await first.start();
+		await first.stop();
+		expect(calls).toEqual([]);
+		store.close();
+		stores.splice(stores.indexOf(store), 1);
+		await writeFile(source, "ready");
+		store = await Store.open(path);
+		stores.push(store);
+		const second = makeRuntime(store);
+		await second.start();
+		await second.stop();
+		expect(calls).toEqual([
+			{
+				monitorId: monitor.monitorId,
+				eventType: "poll",
+				payload: { path: source, coverage: { from: at(1), to: at(2) } },
+			},
+		]);
+		const third = makeRuntime(store);
+		await third.start();
+		await third.stop();
+		expect(calls).toHaveLength(1);
+		const staleSource = join(root, "stale");
+		await writeFile(staleSource, "old");
+		const stale = new MonitorRegistry(store).add({
+			name: "stale-watcher",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source: staleSource, from: at(2), to: at(3) }],
+			},
+		});
+		expect(stale.monitorId).toBeTruthy();
+		const fourth = makeRuntime(store);
+		await fourth.start();
+		await fourth.stop();
+		expect(calls).toHaveLength(1);
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("coverage checkpoint sources keep their declared interval across updates", async () => {
+	const f = await fixture();
+	const registry = new MonitorRegistry(f.store);
+	const monitor = registry.add({
+		name: "cron",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "cron",
+			schedule: "* * * * *",
+			coverageCheckpoints: [{ source: at(1), from: at(0), to: at(1) }],
+		},
+	});
+	expect(() =>
+		registry.update({
+			monitorId: monitor.monitorId,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [{ source: at(1), from: at(0), to: at(2) }],
+			},
+		}),
+	).toThrow("immutable");
+	expect(registry.get(monitor.monitorId)?.trigger).toEqual(monitor.trigger);
+	registry.update({
+		monitorId: monitor.monitorId,
+		continuousCoverage: false,
+		trigger: { kind: "cron", schedule: "* * * * *" },
+	});
+	expect(() =>
+		registry.update({
+			monitorId: monitor.monitorId,
+			continuousCoverage: true,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [{ source: at(1), from: at(0), to: at(2) }],
+			},
+		}),
+	).toThrow("immutable");
+	expect(
+		registry.update({
+			monitorId: monitor.monitorId,
+			continuousCoverage: true,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [{ source: at(1), from: at(0), to: at(1) }],
+			},
+		})?.continuousCoverage,
+	).toBe(true);
 });
 
 for (const trigger of [
@@ -722,6 +868,106 @@ test("adapter monitor.test cannot mint coverage claims for a continuous-coverage
 		});
 		expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
 		expect(f.gaps()[0]?.claims).toEqual([]);
+	} finally {
+		socket.end();
+		await server.stop();
+	}
+});
+
+test("declared adapters cannot add or rewrite continuous-coverage monitors", async () => {
+	const f = await fixture();
+	const monitor = new MonitorRegistry(f.store).add({
+		name: "coverage-cron",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		enabled: false,
+		trigger: {
+			kind: "cron",
+			schedule: "* * * * *",
+			coverageCheckpoints: [{ source: at(1), from: at(0), to: at(1) }],
+		},
+	});
+	const home = homes.at(-1);
+	if (!home) throw new Error("missing test home");
+	const socketPath = join(home, "gateway.sock");
+	const server = await startUnixServer({
+		config: {
+			schemaVersion: 1,
+			home,
+			gjc: { agentDir: join(home, "agent") },
+			configPath: join(home, "config.json"),
+			socketPath,
+			dbPath: f.path,
+			logVerbosity: "info",
+		},
+		database: f.store,
+		sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+		onStop: () => {},
+	});
+	const frames: Array<Record<string, unknown>> = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: socketPath,
+		socket: {
+			data(_socket, data) {
+				buffered += Buffer.from(data).toString("utf8");
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line));
+			},
+		},
+	});
+	try {
+		const wait = async (predicate: (frame: Record<string, unknown>) => boolean) => {
+			for (let n = 0; n < 400; n++) {
+				const frame = frames.find(predicate);
+				if (frame) return frame;
+				await Bun.sleep(5);
+			}
+			throw new Error("missing RPC response");
+		};
+		socket.write(
+			`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } } })}\n`,
+		);
+		await wait((frame) => frame.type === "negotiated");
+		const request = (id: string, verb: string, params: unknown) =>
+			socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
+		request("adapter-add", "monitor.add", {
+			name: "adapter-native",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [{ source: at(2), from: at(1), to: at(2) }],
+			},
+		});
+		expect(await wait((frame) => frame.id === "adapter-add")).toMatchObject({
+			type: "error",
+			error: { code: "unauthorized" },
+		});
+		request("adapter-update", "monitor.update", {
+			monitorId: monitor.monitorId,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [{ source: at(2), from: at(1), to: at(2) }],
+			},
+		});
+		expect(await wait((frame) => frame.id === "adapter-update")).toMatchObject({
+			type: "error",
+			error: { code: "unauthorized" },
+		});
+		request("adapter-schedule", "monitor.update", {
+			monitorId: monitor.monitorId,
+			schedule: "0 * * * *",
+		});
+		expect(await wait((frame) => frame.id === "adapter-schedule")).toMatchObject({
+			type: "error",
+			error: { code: "unauthorized" },
+		});
+		expect(new MonitorRegistry(f.store).list().filter((entry) => entry.name === "adapter-native")).toEqual([]);
+		expect(new MonitorRegistry(f.store).get(monitor.monitorId)?.trigger).toEqual(monitor.trigger);
 	} finally {
 		socket.end();
 		await server.stop();

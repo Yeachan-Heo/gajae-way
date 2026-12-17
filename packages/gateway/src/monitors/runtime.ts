@@ -194,6 +194,9 @@ export class MonitorRuntime {
 			);
 		if (monitor.trigger.kind === "watcher") {
 			if (!this.#config.watcherRoots?.length) throw new MonitorRuntimeError("watcherRoots must be configured");
+			const watcherStates = monitor.continuousCoverage
+				? { ...this.#registry.watcherCheckpointStates(monitor.monitorId) }
+				: undefined;
 			this.#stops.push(
 				await startWatcher(
 					monitor.trigger.root,
@@ -205,6 +208,15 @@ export class MonitorRuntime {
 					monitor.trigger.debounceMs,
 					monitor.continuousCoverage
 						? new Set(monitor.trigger.coverageCheckpoints?.map(({ source }) => source))
+						: undefined,
+					watcherStates
+						? {
+								get: (source) => watcherStates[source],
+								set: (updates) => {
+									Object.assign(watcherStates, updates);
+									this.#registry.setWatcherCheckpointStates(monitor.monitorId, updates);
+								},
+							}
 						: undefined,
 				),
 			);

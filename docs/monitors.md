@@ -267,7 +267,10 @@ exact source match is ignored, not admitted. Source identity is:
 - **Watcher:** each declared path is debounced independently. Use the absolute
   path emitted by the watcher, resolved from the real
   watched root and the reported filename. Use that exact path, not a relative
-  filename or a symlink alias of the root.
+  filename or a symlink alias of the root. Checkpoint eligibility is tracked
+  durably: a declared path created while the gateway is stopped is reconciled on
+  startup, while a path that already existed when the monitor was activated is
+  treated as stale and is never admitted.
 
 Sources are deduplicated per monitor. Treat a source identity and its declared
 interval as immutable and never reuse it for new work, even after restart or a
