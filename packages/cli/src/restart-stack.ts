@@ -711,6 +711,24 @@ export interface RecoverRestartStackOptions {
 	readonly confirmServiceManagerSettled: boolean;
 }
 
+function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	return (
+		(brokerStep?.brokerRecoveryState === "recovery_required" ||
+			(receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped")) &&
+		!receipt.steps.some((step) => step.label === "dev.gajaeway.gateway" && step.result === "ok")
+	);
+}
+
+function assertBrokerRecoveryNotPending(receipt: RestartReceipt | undefined): void {
+	if (
+		receipt !== undefined &&
+		(receipt.state === "running" || receipt.state === "indeterminate") &&
+		brokerRecoveryRequired(receipt)
+	)
+		throw new Error(`restart-stack ${receipt.id}: full-stack broker recovery is required before another restart`);
+}
+
 /** Clears a persisted restart fence only after an operator confirms the manager has no work in flight. */
 export async function recoverRestartStack(options: RecoverRestartStackOptions): Promise<RestartReceipt> {
 	if (!options.confirmServiceManagerSettled)
@@ -722,14 +740,10 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 			throw new Error("restart-stack has no interrupted or indeterminate drain to recover");
 		// The last receipt write can predate a successful broker stop/start. An
 		// interrupted prepared broker step cannot prove the old gateway is safe.
-		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		const brokerRecoveryRequired =
-			(brokerStep?.brokerRecoveryState === "recovery_required" ||
-				(receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped")) &&
-			!receipt.steps.some((step) => step.label === "dev.gajaeway.gateway" && step.result === "ok");
+		const recoveryRequired = brokerRecoveryRequired(receipt);
 		const recoveryError =
 			"full-stack broker recovery requires stopping the unverified gateway before releasing its drain";
-		if (brokerRecoveryRequired && (await leaseHeld(options.home, "gateway"))) throw new Error(recoveryError);
+		if (recoveryRequired && (await leaseHeld(options.home, "gateway"))) throw new Error(recoveryError);
 		if (receipt.platform === "linux") {
 			const jobs = await systemdJobs();
 			if (jobs === undefined) throw new Error("could not verify systemd jobs; restart drain remains held");
@@ -752,7 +766,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		}
 		if (client !== undefined) {
 			try {
-				if (brokerRecoveryRequired) throw new Error(recoveryError);
+				if (recoveryRequired) throw new Error(recoveryError);
 				const result = await client.request<{ cancelled: boolean }>("gateway.restart.cancel", {
 					restartId: receipt.id,
 				});
@@ -833,6 +847,7 @@ async function runRestartStackWithLease(
 	}
 
 	const existing = await readRestartReceipt(options.home);
+	assertBrokerRecoveryNotPending(existing);
 	if (existing?.id === options.id && existing.state !== "queued")
 		throw new Error(`restart-stack ${options.id}: receipt is ${existing.state}; refusing to start worker`);
 	const receipt =
@@ -1407,14 +1422,16 @@ async function releaseRestartDrain(
 			// Do not cancel admission if the owner already abandoned its takeover.
 			// The gateway atomically transfers the existing fence or leaves it held.
 			await restartDrain.cancel({ transferOnly: true });
-			receipt.state = "failed";
+			const recoveryRequired = receipt.steps.some((step) => step.brokerRecoveryState === "recovery_required");
+			receipt.state = recoveryRequired ? "indeterminate" : "failed";
 			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
 			receipt.detail =
-				"gateway restart drain was superseded; settled service operations handed off to an owner restart";
-			for (const step of receipt.steps) {
-				delete step.brokerRecoveryState;
-				delete step.brokerRecoveryReason;
-			}
+				"gateway restart drain was superseded; settled service operations handed off to an owner restart" +
+				(recoveryRequired
+					? "; committed broker replacement remains fenced; full-stack operator recovery is required until the replacement gateway is verified"
+					: "");
+			// Acknowledging ownership does not verify the replacement gateway. Keep
+			// the original id and durable obligation usable by startup and --recover.
 			await writeReceipt(options.home, receipt);
 		} catch (error) {
 			receipt.state = "indeterminate";
@@ -1541,6 +1558,7 @@ export async function launchRestartStack(
 	const platform = options.platform ?? currentPlatform();
 	if (await leaseHeld(options.home, "update"))
 		throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
+	assertBrokerRecoveryNotPending(await readRestartReceipt(options.home));
 	const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
 	await writeReceipt(options.home, receipt);
 	const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];

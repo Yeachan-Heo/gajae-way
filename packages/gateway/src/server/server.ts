@@ -576,6 +576,8 @@ interface Runtime {
 	readonly requests: Set<Promise<void>>;
 	/** Supervisor socket that owns each restart drain; disconnect cancels an uncommitted drain. */
 	readonly restartDrainOwners: Map<string, Connection>;
+	/** Original recovery restart id retained across a committed broker-replacement handoff. */
+	readonly committedRestartDrainRecoveryIds: Map<string, string>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
 	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
@@ -597,6 +599,133 @@ function cancelRestartDrainsForConnection(runtime: Runtime, connection: Connecti
 			console.error(`restart drain cancellation failed id=${restartId} detail=${diagnostic(error)}`),
 		);
 	}
+}
+
+interface BrokerReplacementEvidence {
+	readonly state: "matching" | "missing" | "other" | "unreadable";
+	readonly committed: boolean;
+	readonly brokerVerified: boolean;
+	readonly gatewayVerified: boolean;
+}
+
+const noBrokerReplacementEvidence = (state: BrokerReplacementEvidence["state"]): BrokerReplacementEvidence => ({
+	state,
+	committed: false,
+	brokerVerified: false,
+	gatewayVerified: false,
+});
+
+/** Matches the CLI's conservative committed-broker classification (gateway verified exempts). */
+function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string): BrokerReplacementEvidence {
+	if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt))
+		return noBrokerReplacementEvidence("unreadable");
+	const record = receipt as Record<string, unknown>;
+	if (record.id !== restartId) return noBrokerReplacementEvidence("other");
+	const steps = record.steps;
+	// A receipt with no broker steps records no broker-replacement obligation.
+	if (steps === undefined) return noBrokerReplacementEvidence("matching");
+	if (!Array.isArray(steps)) return noBrokerReplacementEvidence("unreadable");
+	let brokerStep: Record<string, unknown> | undefined;
+	let brokerRecoveryMarker = false;
+	let brokerVerified = false;
+	let gatewayVerified = false;
+	for (const step of steps) {
+		if (typeof step !== "object" || step === null) continue;
+		const entry = step as Record<string, unknown>;
+		if (entry.label === "dev.gajaeway.broker") {
+			brokerStep = entry;
+			if (entry.brokerRecoveryState === "recovery_required") brokerRecoveryMarker = true;
+			if (entry.result === "ok") brokerVerified = true;
+		} else if (entry.label === "dev.gajaeway.gateway" && entry.result === "ok") {
+			gatewayVerified = true;
+		}
+	}
+	const preparedBroker = record.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
+	return {
+		state: "matching",
+		committed: !gatewayVerified && (brokerRecoveryMarker || preparedBroker),
+		brokerVerified,
+		gatewayVerified,
+	};
+}
+
+function readBrokerReplacementEvidence(home: string, restartId: string): BrokerReplacementEvidence {
+	let raw: string;
+	try {
+		raw = readFileSync(join(home, "restart-stack.json"), "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return noBrokerReplacementEvidence("missing");
+		// Unreadable evidence cannot prove the replacement is safe.
+		return noBrokerReplacementEvidence("unreadable");
+	}
+	let receipt: unknown;
+	try {
+		receipt = JSON.parse(raw);
+	} catch {
+		return noBrokerReplacementEvidence("unreadable");
+	}
+	return classifyBrokerReplacementEvidence(receipt, restartId);
+}
+
+interface RestartDrainCommitment {
+	readonly committed: boolean;
+	readonly brokerVerified: boolean;
+	readonly recoveryId: string;
+}
+
+function restartDrainCommitment(runtime: Runtime, restartId: string): RestartDrainCommitment {
+	const trackedRecoveryId = runtime.committedRestartDrainRecoveryIds.get(restartId);
+	const recoveryId = trackedRecoveryId ?? restartId;
+	const evidence = readBrokerReplacementEvidence(runtime.config.home, recoveryId);
+	if (evidence.gatewayVerified) {
+		// A verified replacement gateway releases recovery even if a broker warning marker remains.
+		if (trackedRecoveryId !== undefined) {
+			for (const [id, original] of runtime.committedRestartDrainRecoveryIds)
+				if (id === restartId || original === recoveryId) runtime.committedRestartDrainRecoveryIds.delete(id);
+		}
+		return { committed: false, brokerVerified: evidence.brokerVerified, recoveryId: restartId };
+	}
+	if (evidence.committed || evidence.state === "unreadable" || trackedRecoveryId !== undefined) {
+		// Latch the obligation so later missing or corrupt evidence cannot release this fence.
+		if (runtime.personaSessions.restartDrainId === restartId || trackedRecoveryId !== undefined)
+			runtime.committedRestartDrainRecoveryIds.set(restartId, recoveryId);
+		return {
+			committed: true,
+			brokerVerified: evidence.committed && evidence.brokerVerified,
+			recoveryId,
+		};
+	}
+	return { committed: false, brokerVerified: false, recoveryId };
+}
+
+type RestartDrainTransferOutcome = "transferred" | "blocked" | "unavailable";
+
+function transferRestartDrainToOwner(runtime: Runtime, restartId: string): RestartDrainTransferOutcome {
+	const ownerRestartId = runtime.pendingOwnerRestartId;
+	if (ownerRestartId === undefined || ownerRestartId === restartId) return "unavailable";
+	const commitment = restartDrainCommitment(runtime, restartId);
+	if (commitment.committed && !commitment.brokerVerified) return "blocked";
+	if (!runtime.personaSessions.transferRestartDrain(restartId, ownerRestartId)) return "unavailable";
+	if (commitment.committed) {
+		runtime.committedRestartDrainRecoveryIds.delete(restartId);
+		runtime.committedRestartDrainRecoveryIds.set(ownerRestartId, commitment.recoveryId);
+	}
+	return "transferred";
+}
+
+function restoreCommittedRestartDrain(runtime: Runtime, restartId: string, recoveryId: string, reason: string): void {
+	if (runtime.personaSessions.transferRestartDrain(restartId, recoveryId)) {
+		runtime.committedRestartDrainRecoveryIds.delete(restartId);
+		runtime.committedRestartDrainRecoveryIds.set(recoveryId, recoveryId);
+		console.warn(`committed restart drain restored id=${recoveryId} from=${restartId} reason=${reason}`);
+		return;
+	}
+	if (runtime.personaSessions.restartDrainId === recoveryId) {
+		runtime.committedRestartDrainRecoveryIds.delete(restartId);
+		runtime.committedRestartDrainRecoveryIds.set(recoveryId, recoveryId);
+		return;
+	}
+	console.error(`committed restart drain restore failed id=${restartId} original=${recoveryId} reason=${reason}`);
 }
 
 function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
@@ -633,13 +762,13 @@ function persistedRestartDrainId(home: string): string | undefined {
 	}
 }
 
-type RestartDrainReleaseOutcome = "cancelled" | "transferred" | "not_active";
+type RestartDrainReleaseOutcome = "cancelled" | "transferred" | "not_active" | "held";
 
 async function releaseOrTransferRestartDrain(runtime: Runtime, restartId: string): Promise<RestartDrainReleaseOutcome> {
-	const ownerRestartId = runtime.pendingOwnerRestartId;
-	if (ownerRestartId && ownerRestartId !== restartId) {
-		if (runtime.personaSessions.transferRestartDrain(restartId, ownerRestartId)) return "transferred";
-	}
+	const transfer = transferRestartDrainToOwner(runtime, restartId);
+	if (transfer === "transferred") return "transferred";
+	if (transfer === "blocked") return "held";
+	if (restartDrainCommitment(runtime, restartId).committed) return "held";
 	return (await runtime.personaSessions.cancelRestartDrain(restartId)) ? "cancelled" : "not_active";
 }
 
@@ -1504,6 +1633,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		inbound,
 		requests: new Set(),
 		restartDrainOwners,
+		committedRestartDrainRecoveryIds: new Map(),
 		restartTerminalDeliveryIds,
 		permissionPanels,
 		memoryOps: new Map(),
@@ -1910,11 +2040,7 @@ async function handleRequest(
 			const owner = runtime.restartDrainOwners.get(restartId);
 			if (owner !== undefined && owner !== connection)
 				throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
-			const ownerRestartId = runtime.pendingOwnerRestartId;
-			const transferred =
-				ownerRestartId !== undefined &&
-				ownerRestartId !== restartId &&
-				runtime.personaSessions.transferRestartDrain(restartId, ownerRestartId);
+			const transferred = transferRestartDrainToOwner(runtime, restartId) === "transferred";
 			if (transferred && owner === connection) runtime.restartDrainOwners.delete(restartId);
 			connection.write({
 				v: PROFILE_VERSION,
@@ -3125,7 +3251,10 @@ async function sendChat(
 			if (outcome === "stopped") return exit(RESTART_EXIT_CODE);
 			if (outcome === "timed_out") {
 				console.warn("owner restart cancelled; persona reply delivery was not confirmed before the drain deadline");
-				await runtime.personaSessions.cancelRestartDrain(ownerRestartId);
+				const recoveryId = runtime.committedRestartDrainRecoveryIds.get(ownerRestartId);
+				if (recoveryId !== undefined)
+					restoreCommittedRestartDrain(runtime, ownerRestartId, recoveryId, "owner_drain_timeout");
+				else await runtime.personaSessions.cancelRestartDrain(ownerRestartId);
 				notifyOwnerRestartCancelled(connection, runtime, request.id, origin, undefined, replyToMessageId);
 				return;
 			}
@@ -3138,7 +3267,12 @@ async function sendChat(
 			);
 			setTimeout(() => exit(RESTART_EXIT_CODE), RESTART_HARD_EXIT_MS).unref();
 		})()
-			.catch((error: unknown) => console.error(`owner restart drain failed: ${diagnostic(error)}`))
+			.catch((error: unknown) => {
+				const recoveryId = runtime.committedRestartDrainRecoveryIds.get(ownerRestartId);
+				if (recoveryId !== undefined)
+					restoreCommittedRestartDrain(runtime, ownerRestartId, recoveryId, "owner_drain_error");
+				console.error(`owner restart drain failed: ${diagnostic(error)}`);
+			})
 			.finally(() => {
 				if (runtime.pendingOwnerRestartId === ownerRestartId) runtime.pendingOwnerRestartId = undefined;
 			});

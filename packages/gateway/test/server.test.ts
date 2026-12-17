@@ -22,7 +22,7 @@ import {
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
 import { createLaneJobRecord, MAX_STALLED_CONTINUATIONS, parseLaneJobRecord } from "@gajae-gateway/subsession";
-import { readRestartReceipt, runRestartStack } from "../../cli/src/restart-stack";
+import { readRestartReceipt, recoverRestartStack, runRestartStack } from "../../cli/src/restart-stack";
 import { GajaewayClient } from "../../sdk/src/client";
 import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
@@ -4295,23 +4295,587 @@ test("actual gateway handshake transfers a verified broker replacement drain to 
 		expect(handoff?.params).toEqual({ restartId: "actual-owner-handoff" });
 		expect(handoff?.result).toEqual({ transferred: true });
 		expect(handoff?.dependentSettled).toBe(true);
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.drainPrepared).toBe(true);
 		const persisted = await readRestartReceipt(directory);
-		expect(persisted?.state).toBe("failed");
+		expect(persisted?.id).toBe("actual-owner-handoff");
+		expect(persisted?.state).toBe("indeterminate");
 		expect(persisted?.detail).toContain("superseded");
-		expect(persisted?.detail).not.toContain("full-stack operator recovery");
+		expect(persisted?.detail).toContain("full-stack operator recovery");
 		const brokerStep = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.result).toBe("ok");
-		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
-		expect(brokerStep?.brokerRecoveryReason).toBeUndefined();
-		expect(persisted?.steps.some((step) => step.brokerRecoveryState !== undefined)).toBe(false);
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(typeof brokerStep?.brokerRecoveryReason).toBe("string");
 	} finally {
 		releaseDependent.resolve();
 		await brokerLease?.release();
 		GajaewayClient.prototype.on = originalOn;
 		GajaewayClient.prototype.request = originalRequest;
 		client.close();
+	}
+});
+
+test("committed broker handoff keeps an aged escalated hold fenced when owner drain times out", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-committed-hold-timeout-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	await mkdir(join(directory, "broker", "provision"), { recursive: true });
+	await writeFile(join(directory, "broker", "provision", "manifest.json"), "{}\n", "utf8");
+	await writeFile(join(directory, "adapter-discord.json"), "{}\n", "utf8");
+	const workspace = join(directory, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const originalRestartId = "committed-hold-transfer";
+	const heldOpRef = "gw-p-committed-aged-hold";
+	const heldOriginKey = "discord/dm/aged-hold/peer=owner";
+	const heldOriginRef = { platform: "discord", kind: "dm", conversationId: "aged-hold", peerId: "owner" } as const;
+	const heldOriginRefJson = JSON.stringify(heldOriginRef);
+	let statusMode: "unknown" | "hang" | "terminal" = "unknown";
+	let unavailableStatusReads = 0;
+	const hangingStatus = Promise.withResolvers<Awaited<ReturnType<ScriptedSessionPort["status"]>>>();
+	class CommittedHoldPort extends ScriptedSessionPort {
+		override async attachTail(input: Parameters<ScriptedSessionPort["attachTail"]>[0]) {
+			if (input.sessionId === "session-held") throw new Error("exited host cannot accept a relay attachment");
+			return await super.attachTail(input);
+		}
+
+		override async status(input: Parameters<ScriptedSessionPort["status"]>[0]) {
+			if (input.opRef !== heldOpRef || statusMode === "terminal") return await super.status(input);
+			if (statusMode === "hang") {
+				unavailableStatusReads++;
+				return await hangingStatus.promise;
+			}
+			return { operationRef: input.opRef, status: { status: "unknown" as const }, summaryCompleted: false };
+		}
+	}
+	let dispatched = 0;
+	const port = new CommittedHoldPort({
+		onBind: (input) =>
+			bindWorkFixture(input.originKey, input.epoch, input.originKey === heldOriginKey ? "session-held" : undefined),
+		onSend: (input, scripted) => {
+			dispatched++;
+			scripted.complete(input.opRef, "unexpected dispatch during committed handoff");
+		},
+	});
+	const database = await Store.open(config.dbPath);
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	const binding = await port.bind({ originKey: heldOriginKey, epoch: 0, repo: workspace });
+	expect(database.bindings.getSessionRecord(heldOriginKey)).toEqual({ sessionId: binding.sessionId, epoch: 0 });
+	const sentAt = new Date(Date.now() - 25 * 60 * 60_000).toISOString();
+	database.transaction((tx) => {
+		database.inbox.enqueue(tx, {
+			messageId: "m-held",
+			originKey: heldOriginKey,
+			originRefJson: heldOriginRefJson,
+			body: "held request",
+			receivedAt: sentAt,
+		});
+		database.inbox.bindTurn(tx, {
+			messageId: "m-held",
+			originKey: heldOriginKey,
+			epoch: 0,
+			opRef: heldOpRef,
+			sessionId: binding.sessionId,
+			dispatchedAt: sentAt,
+		});
+		database.core.metaSet(`retired-hold-activity-provenance:${heldOpRef}`, "1");
+		database.inbox.markSendAttempted(tx, heldOpRef, [], sentAt);
+		database.core.metaSet(`escalated-hold:${heldOpRef}`, "1");
+		database.core.metaSet(`retired-hold-first-seen:${heldOpRef}`, String(Date.now() - 25 * 60 * 60_000));
+		database.core.metaSet(`retired-hold-requires-exit:${heldOpRef}`, "terminal");
+		database.bindings.rotateEpoch(tx, heldOriginKey);
+	});
+	port.setSessionState(binding.sessionId, { live: false });
+	port.setHostExited(binding.sessionId, true);
+	const baselineSends = port.sends.length;
+	const warnings: string[] = [];
+	const originalWarn = console.warn;
+	console.warn = (...args: unknown[]) => {
+		warnings.push(args.map(String).join(" "));
+	};
+	let exitCode: number | undefined;
+	let brokerLease: Lease | undefined;
+	let brokerPid: number | undefined;
+	const commands: string[] = [];
+	const commandsAfterSupersession: string[] = [];
+	const dependentStarted = Promise.withResolvers<void>();
+	const releaseDependent = Promise.withResolvers<void>();
+	const supersededObserved = Promise.withResolvers<void>();
+	const transferFinished = Promise.withResolvers<unknown>();
+	const restartCalls: Array<{ readonly verb: string; readonly result: unknown }> = [];
+	let supersededSeen = false;
+	let ownerRestartId: string | undefined;
+	const originalOn = GajaewayClient.prototype.on;
+	const originalRequest = GajaewayClient.prototype.request;
+	const callRequest = originalRequest as (this: GajaewayClient, verb: string, params?: unknown) => Promise<unknown>;
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: port,
+			onStop: () => database.close(),
+			exitProcess: (code) => {
+				exitCode = code;
+			},
+			ownerRestartSupervisorWaitMs: 20,
+			ownerRestartSupervisorCancelWaitMs: 2_000,
+			ownerRestartDrainWaitMs: 300,
+		});
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		const retiredLog = () =>
+			warnings.some((line) => line.includes("retired_hold") && line.includes(`opRef=${heldOpRef}`));
+		const reconciledLog = () =>
+			warnings.some(
+				(line) =>
+					line.includes("recovery_hold") &&
+					line.includes(`opRef=${heldOpRef}`) &&
+					line.includes("reason=operation_state_unknown"),
+			);
+		for (let attempt = 0; attempt < 400 && !(retiredLog() && reconciledLog()); attempt++) await Bun.sleep(5);
+		expect(retiredLog()).toBe(true);
+		expect(reconciledLog()).toBe(true);
+		expect(database.core.metaGet(`retired-hold-requires-exit:${heldOpRef}`)).toBe("terminal");
+		expect(await port.hostExited({ sessionId: binding.sessionId, repo: workspace })).toBe(true);
+		GajaewayClient.prototype.on = function (
+			this: GajaewayClient,
+			event: string,
+			handler: (payload: unknown, frame: Frame) => void,
+		): () => void {
+			if (event !== "gateway.restart.superseded") return originalOn.call(this, event, handler);
+			return originalOn.call(this, event, (payload, frame) => {
+				const eventPayload = payload as { ownerRestartId?: unknown } | undefined;
+				if (typeof eventPayload?.ownerRestartId === "string") ownerRestartId = eventPayload.ownerRestartId;
+				supersededSeen = true;
+				supersededObserved.resolve();
+				handler(payload, frame);
+			});
+		};
+		GajaewayClient.prototype.request = async function (
+			this: GajaewayClient,
+			verb: string,
+			params?: unknown,
+		): Promise<unknown> {
+			const result = await callRequest.call(
+				this,
+				verb,
+				verb === "gateway.restart.prepare" ? { ...(params as object), waitMs: 1_000 } : params,
+			);
+			if (verb === "gateway.restart.transfer" || verb === "gateway.restart.cancel") restartCalls.push({ verb, result });
+			if (verb === "gateway.restart.transfer") transferFinished.resolve(result);
+			return result;
+		} as typeof GajaewayClient.prototype.request;
+		const stackRun = runRestartStack({
+			home: directory,
+			id: originalRestartId,
+			gatewaySocketPath: config.socketPath,
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: join(directory, "bin"),
+			env: { ...process.env, HOME: directory },
+			launchAgentsDir: join(directory, "agents"),
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => Date.parse("2020-01-01T00:00:00.000Z"),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
+			probe: async (label) =>
+				label === "dev.gajaeway.broker" && brokerPid !== undefined ? { pid: brokerPid } : undefined,
+			runner: async (command) => {
+				const joined = command.join(" ");
+				commands.push(joined);
+				if (supersededSeen) commandsAfterSupersession.push(joined);
+				if (command[1] === "bootout") {
+					brokerPid = undefined;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(directory, "broker");
+					brokerPid = process.pid;
+					statusMode = "hang";
+					return 0;
+				}
+				if (command.at(-1)?.includes("dev.gajaeway.adapter-discord")) {
+					dependentStarted.resolve();
+					await releaseDependent.promise;
+					return 0;
+				}
+				throw new Error(`unexpected service command during committed handoff: ${joined}`);
+			},
+		});
+		const beforeDependent = await Promise.race([
+			dependentStarted.promise.then(() => undefined),
+			stackRun.then(() => "restart stack returned before the dependent service command"),
+		]);
+		if (beforeDependent !== undefined)
+			throw new Error(`${beforeDependent}: ${(await readRestartReceipt(directory))?.detail}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		const beforeSuperseded = await Promise.race([
+			supersededObserved.promise.then(() => undefined),
+			stackRun.then(() => "restart stack returned before the gateway superseded event"),
+		]);
+		if (beforeSuperseded !== undefined) throw new Error(beforeSuperseded);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "racing-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "racing", peerId: "p2" },
+				text: "must not be admitted across a committed owner timeout",
+				engagement: { mentioned: false, group: false, authorId: "p2" },
+			},
+		});
+		await client.waitForFrame("racing-turn");
+		expect(dispatched).toBe(0);
+		releaseDependent.resolve();
+		const transferred = await Promise.race([
+			transferFinished.promise,
+			stackRun.then(() => "restart stack returned before the transfer request"),
+		]);
+		expect(transferred).toEqual({ transferred: true });
+		expect(typeof ownerRestartId).toBe("string");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-transferred-owner",
+			verb: "gateway.restart.cancel",
+			params: { restartId: ownerRestartId },
+		});
+		await client.waitForFrame("cancel-transferred-owner");
+		expect(client.frames.find((frame) => frame.id === "cancel-transferred-owner")?.result).toEqual({
+			cancelled: false,
+		});
+		const receipt = await stackRun;
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					typeof frame.payload.text === "string" &&
+					frame.payload.text.startsWith("Restart cancelled:"),
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(
+			client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					typeof frame.payload.text === "string" &&
+					frame.payload.text.startsWith("Restart cancelled:"),
+			),
+		).toBe(true);
+		expect(exitCode).toBeUndefined();
+		expect(commandsAfterSupersession).toEqual([]);
+		expect(receipt.id).toBe(originalRestartId);
+		expect(receipt.state).toBe("indeterminate");
+		const persisted = await readRestartReceipt(directory);
+		expect(persisted?.id).toBe(originalRestartId);
+		expect(persisted?.state).toBe("indeterminate");
+		const brokerStep = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(typeof brokerStep?.brokerRecoveryReason).toBe("string");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-restored-source",
+			verb: "gateway.restart.cancel",
+			params: { restartId: originalRestartId },
+		});
+		await client.waitForFrame("cancel-restored-source");
+		expect(client.frames.find((frame) => frame.id === "cancel-restored-source")?.result).toEqual({
+			cancelled: false,
+		});
+		client.send({ v: "0.1", type: "request", id: "status-after-restore", verb: "gateway.status" });
+		await client.waitForFrame("status-after-restore");
+		const readiness = client.frames.find((frame) => frame.id === "status-after-restore")?.result.readiness;
+		expect(readiness.ready).toBe(false);
+		expect(readiness.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(readiness.failure.detail).toContain(`id=${originalRestartId}`);
+		expect(unavailableStatusReads).toBeGreaterThan(0);
+		expect(dispatched).toBe(0);
+		expect(port.sends.length).toBe(baselineSends);
+		const gatewayLease = await acquireLease(directory, "gateway");
+		let recoveryError: string | undefined;
+		try {
+			await recoverRestartStack({
+				home: directory,
+				gatewaySocketPath: config.socketPath,
+				confirmServiceManagerSettled: true,
+			});
+		} catch (error) {
+			recoveryError = error instanceof Error ? error.message : String(error);
+		} finally {
+			await gatewayLease.release();
+		}
+		expect(recoveryError).toBe(
+			"full-stack broker recovery requires stopping the unverified gateway before releasing its drain",
+		);
+	} finally {
+		releaseDependent.resolve();
+		// Supply a real terminal result only after the safety assertions, so normal
+		// server teardown need not wait out its unresolved-turn shutdown budget.
+		statusMode = "terminal";
+		port.seedOperation(heldOpRef, binding.sessionId, "terminal_ok", "retired fixture cleanup");
+		hangingStatus.resolve(await port.status({ sessionId: binding.sessionId, repo: workspace, opRef: heldOpRef }));
+		await brokerLease?.release();
+		GajaewayClient.prototype.on = originalOn;
+		GajaewayClient.prototype.request = originalRequest;
+		client?.close();
+		console.warn = originalWarn;
+	}
+});
+
+test("supersession before broker start refuses a committed handoff and keeps the source fence", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-prestart-supersession-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	await mkdir(join(directory, "broker", "provision"), { recursive: true });
+	await writeFile(join(directory, "broker", "provision", "manifest.json"), "{}\n", "utf8");
+	const originalRestartId = "prestart-supersession";
+	let dispatched = 0;
+	const database = await Store.open(config.dbPath);
+	const port = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			dispatched++;
+			return "unexpected dispatch during refused handoff";
+		},
+	});
+	attachTestBrokerOwnership(database, port, join(directory, "agent"));
+	const provisionStarted = Promise.withResolvers<void>();
+	const releaseProvision = Promise.withResolvers<void>();
+	const supersededObserved = Promise.withResolvers<void>();
+	const transferFinished = Promise.withResolvers<unknown>();
+	const restartCalls: Array<{ readonly verb: string; readonly result: unknown }> = [];
+	let supersededSeen = false;
+	let exitCode: number | undefined;
+	let brokerLease: Lease | undefined;
+	let brokerPid: number | undefined;
+	const commands: string[] = [];
+	const commandsAfterSupersession: string[] = [];
+	const originalOn = GajaewayClient.prototype.on;
+	const originalRequest = GajaewayClient.prototype.request;
+	const callRequest = originalRequest as (this: GajaewayClient, verb: string, params?: unknown) => Promise<unknown>;
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: port,
+			onStop: () => database.close(),
+			exitProcess: (code) => {
+				exitCode = code;
+			},
+			ownerRestartSupervisorWaitMs: 20,
+			ownerRestartSupervisorCancelWaitMs: 200,
+		});
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		GajaewayClient.prototype.on = function (
+			this: GajaewayClient,
+			event: string,
+			handler: (payload: unknown, frame: Frame) => void,
+		): () => void {
+			if (event !== "gateway.restart.superseded") return originalOn.call(this, event, handler);
+			return originalOn.call(this, event, (payload, frame) => {
+				supersededSeen = true;
+				supersededObserved.resolve();
+				handler(payload, frame);
+			});
+		};
+		GajaewayClient.prototype.request = async function (
+			this: GajaewayClient,
+			verb: string,
+			params?: unknown,
+		): Promise<unknown> {
+			const result = await callRequest.call(this, verb, params);
+			if (verb === "gateway.restart.transfer" || verb === "gateway.restart.cancel") restartCalls.push({ verb, result });
+			if (verb === "gateway.restart.transfer") transferFinished.resolve(result);
+			return result;
+		} as typeof GajaewayClient.prototype.request;
+		const stackRun = runRestartStack({
+			home: directory,
+			id: originalRestartId,
+			gatewaySocketPath: config.socketPath,
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: join(directory, "bin"),
+			env: { ...process.env, HOME: directory },
+			launchAgentsDir: join(directory, "agents"),
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => Date.parse("2020-01-01T00:00:00.000Z"),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async (label) =>
+				label === "dev.gajaeway.broker" && brokerPid !== undefined ? { pid: brokerPid } : undefined,
+			runner: async (command) => {
+				const joined = command.join(" ");
+				commands.push(joined);
+				if (supersededSeen) commandsAfterSupersession.push(joined);
+				if (command[1] === "bootout") {
+					brokerPid = undefined;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) {
+					provisionStarted.resolve();
+					await releaseProvision.promise;
+					return 0;
+				}
+				if (command[1] === "bootstrap") throw new Error(`broker start must not run after supersession: ${joined}`);
+				throw new Error(`unexpected service command before broker start: ${joined}`);
+			},
+		});
+		const beforeProvision = await Promise.race([
+			provisionStarted.promise.then(() => undefined),
+			stackRun.then(() => "restart stack returned before broker provision"),
+		]);
+		if (beforeProvision !== undefined) throw new Error(beforeProvision);
+		expect(brokerLease).toBeUndefined();
+		expect(brokerPid).toBeUndefined();
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		const beforeSuperseded = await Promise.race([
+			supersededObserved.promise.then(() => undefined),
+			stackRun.then(() => "restart stack returned before the gateway superseded event"),
+		]);
+		if (beforeSuperseded !== undefined) throw new Error(beforeSuperseded);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "racing-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "racing", peerId: "p2" },
+				text: "must not be admitted when committed handoff is refused",
+				engagement: { mentioned: false, group: false, authorId: "p2" },
+			},
+		});
+		await client.waitForFrame("racing-turn");
+		releaseProvision.resolve();
+		const transferResult = await Promise.race([
+			transferFinished.promise,
+			stackRun.then(() => "restart stack returned before transfer refusal"),
+		]);
+		expect(transferResult).toEqual({ transferred: false });
+		const receipt = await stackRun;
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					typeof frame.payload.text === "string" &&
+					frame.payload.text.includes("did not finish its current service command"),
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(
+			client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					typeof frame.payload.text === "string" &&
+					frame.payload.text.includes("did not finish its current service command"),
+			),
+		).toBe(true);
+		expect(exitCode).toBeUndefined();
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.stopping")).toBe(false);
+		expect(commandsAfterSupersession).toEqual([]);
+		expect(commands.some((command) => command.includes("provision"))).toBe(true);
+		expect(commands.some((command) => command.includes("bootstrap"))).toBe(false);
+		expect(brokerLease).toBeUndefined();
+		expect(brokerPid).toBeUndefined();
+		expect(receipt.id).toBe(originalRestartId);
+		expect(receipt.state).toBe("indeterminate");
+		const persisted = await readRestartReceipt(directory);
+		expect(persisted?.id).toBe(originalRestartId);
+		expect(persisted?.state).toBe("indeterminate");
+		const brokerStep = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).not.toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(typeof brokerStep?.brokerRecoveryReason).toBe("string");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-committed-source",
+			verb: "gateway.restart.cancel",
+			params: { restartId: originalRestartId },
+		});
+		await client.waitForFrame("cancel-committed-source");
+		expect(client.frames.find((frame) => frame.id === "cancel-committed-source")?.result).toEqual({
+			cancelled: false,
+		});
+		client.send({ v: "0.1", type: "request", id: "status-after-refusal", verb: "gateway.status" });
+		await client.waitForFrame("status-after-refusal");
+		const readiness = client.frames.find((frame) => frame.id === "status-after-refusal")?.result.readiness;
+		expect(readiness.ready).toBe(false);
+		expect(readiness.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(readiness.failure.detail).toContain(`id=${originalRestartId}`);
+		expect(dispatched).toBe(0);
+		expect(port.sends).toHaveLength(0);
+	} finally {
+		releaseProvision.resolve();
+		await brokerLease?.release();
+		GajaewayClient.prototype.on = originalOn;
+		GajaewayClient.prototype.request = originalRequest;
+		client?.close();
 	}
 });
 

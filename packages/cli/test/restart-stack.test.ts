@@ -862,17 +862,118 @@ test("restart-stack waits for an in-flight service command before releasing a su
 		expect(commands).toHaveLength(1);
 		finishCommand.resolve();
 		const receipt = await running;
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("handed off to an owner restart");
 		expect(receipt.steps[0]?.detail).toContain("owner restart requested");
-		expect(receipt.steps[0]?.brokerRecoveryState).toBeUndefined();
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
 		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
 		expect(drainCancelled).toBe(true);
 		expect(drainClosed).toBe(true);
 		expect(commands).toHaveLength(1);
-		expect((await readRestartReceipt(home))?.state).toBe("failed");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		finishCommand.resolve();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a settled handoff without broker replacement can finalize the supervisor receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, installed: async (label) => label === "dev.gajaeway.adapter-discord" });
+	const superseded = new AbortController();
+	let transferred = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "uncommitted-owner-handoff",
+			runner: async (command) => {
+				const status = await host.options.runner(command);
+				superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					transferred = true;
+				},
+				close: async () => {},
+			}),
+		});
+		expect(transferred).toBe(true);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.steps[0]?.result).toBe("skipped");
+		expect(receipt.steps.some((step) => step.brokerRecoveryState !== undefined)).toBe(false);
+		expect((await readRestartReceipt(home))?.state).toBe("failed");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a committed settled handoff retains usable broker replacement recovery evidence", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const superseded = new AbortController();
+	const gatewayLease = await acquireLease(home, "gateway");
+	let transfers = 0;
+	let closed = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "committed-owner-handoff",
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				const status = await host.options.runner(command);
+				if (command.at(-1)?.includes("adapter-discord")) superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					const persisted = await readRestartReceipt(home);
+					expect(persisted?.state).toBe("indeterminate");
+					expect(persisted?.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+					transfers++;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+		});
+		expect(transfers).toBe(1);
+		expect(closed).toBe(true);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.steps[0]?.result).toBe("ok");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.steps[0]?.brokerRecoveryReason).toBe("owner restart requested");
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "would-overwrite-recovery" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+		await gatewayLease.release();
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.detail).toContain("operator recovered");
+	} finally {
+		await gatewayLease.release();
 		await host.close();
 		await cleanup();
 	}
@@ -1064,16 +1165,16 @@ test("manual broker supersession after a settled start transfers the fence", asy
 		});
 		expect(commands.map((command) => command[1])).toEqual(["kickstart"]);
 		expect(commands.at(-1)?.at(-1)).toBe("gui/501/dev.gajaeway.broker");
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("superseded");
 		expect(receipt.detail).toContain("handed off to an owner restart");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.result).toBe("failed");
 		expect(brokerStep?.detail).toContain("superseded");
-		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
 		expect(drainCancelled).toBe(true);
 		expect(drainClosed).toBe(true);
-		expect((await readRestartReceipt(home))?.state).toBe("failed");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
@@ -2906,7 +3007,7 @@ test.each([
 	"stop",
 	"provision",
 	"start",
-])("settled supersession during broker %s transfers the fence", async (phase) => {
+])("acknowledged settled supersession during broker %s retains recovery evidence", async (phase) => {
 	const { home, cleanup } = await tempHome();
 	const commands: string[][] = [];
 	const drainController = new AbortController();
@@ -2975,17 +3076,17 @@ test.each([
 					? ["bootout", "broker-agent"]
 					: ["bootout", "broker-agent", "bootstrap"],
 		);
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("superseded");
 		expect(receipt.detail).toContain("handed off to an owner restart");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.result).toBe("failed");
 		expect(brokerStep?.detail).toContain("superseded");
-		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
 		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
 		expect(drainCancelled).toBe(true);
 		expect(drainClosed).toBe(true);
-		expect((await readRestartReceipt(home))?.state).toBe("failed");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
@@ -3804,19 +3905,19 @@ test("supersession after broker verification transfers the fence and skips the g
 		expect(commands.map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap", "kickstart"]);
 		expect(commands.some((command) => command.at(-1)?.includes("dev.gajaeway.gateway"))).toBe(false);
 		expect(commands.filter((command) => command[1] === "bootout")).toHaveLength(1);
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("superseded");
 		expect(receipt.detail).toContain("handed off to an owner restart");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.result).toBe("ok");
-		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
 		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
 		expect(adapterStep?.result).toBe("failed");
 		expect(adapterStep?.detail).toContain("superseded");
 		expect(receipt.steps.slice(2).every((step) => step.result === "skipped")).toBe(true);
 		expect(drainCancelled).toBe(true);
 		expect(drainClosed).toBe(true);
-		expect((await readRestartReceipt(home))?.state).toBe("failed");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
