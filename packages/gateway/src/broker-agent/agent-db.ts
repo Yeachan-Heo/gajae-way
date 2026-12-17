@@ -68,37 +68,55 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 	return filtered;
 }
 
+function selectRotatingOAuthRows(database: Database): Array<Record<string, unknown>> {
+	const columns = database.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
+	const hasCredentialType = columns.some((col) => col.name === "credential_type");
+	const providers = Array.from(ROTATING_OAUTH_PROVIDERS)
+		.map((provider) => `'${provider.replaceAll("'", "''")}'`)
+		.join(", ");
+	const where = hasCredentialType
+		? `provider IN (${providers}) AND credential_type = 'oauth'`
+		: `provider IN (${providers})`;
+	return database.query(`SELECT * FROM auth_credentials WHERE ${where}`).all() as Array<Record<string, unknown>>;
+}
+
+function rotatingCredentialKey(row: Record<string, unknown>): string {
+	return JSON.stringify(
+		Object.keys(row)
+			.filter((name) => name !== "id")
+			.sort()
+			.map((name) => [name, canonicalSqlValue(row[name])]),
+	);
+}
+
 /**
  * Merge rotating OAuth credentials from an existing broker agent.db into the staged copy.
- * This preserves the broker's independent login credentials when re-provisioning.
+ * This preserves the broker's independent login credentials when re-provisioning, but removes
+ * rows that verifiably came from the operator database (legacy full-copy provisioning).
  */
-export function mergeRotatingOAuthCredentials(brokerDbPath: string, stagedDbPath: string): void {
+export function mergeRotatingOAuthCredentials(
+	brokerDbPath: string,
+	stagedDbPath: string,
+	sourceDbPath: string,
+	legacyCopyFingerprint?: string,
+): void {
 	const brokerDb = new Database(brokerDbPath, { readonly: true });
+	const sourceDb = new Database(sourceDbPath, { readonly: true });
 	try {
 		const stagedDb = new Database(stagedDbPath);
 		try {
-			// Check if credential_type column exists
-			const columns = brokerDb.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
-			const hasCredentialType = columns.some((col) => col.name === "credential_type");
+			let brokerRows = selectRotatingOAuthRows(brokerDb);
+			if (brokerRows.length === 0) return;
 
-			// Fetch rotating OAuth credentials from broker database
-			let brokerRows: Array<Record<string, unknown>>;
-			if (hasCredentialType) {
-				brokerRows = brokerDb
-					.query(
-						`SELECT * FROM auth_credentials WHERE provider IN (${Array.from(ROTATING_OAUTH_PROVIDERS)
-							.map((p) => `'${p.replaceAll("'", "''")}' `)
-							.join(",")} ) AND credential_type = 'oauth'`,
-					)
-					.all() as Array<Record<string, unknown>>;
+			// If the broker database still matches the legacy full fingerprint byte-for-byte, every row
+			// in it came from the legacy full-copy provisioning and none has broker provenance.
+			if (legacyCopyFingerprint && credentialFingerprint(brokerDbPath) === legacyCopyFingerprint) {
+				brokerRows = [];
 			} else {
-				brokerRows = brokerDb
-					.query(
-						`SELECT * FROM auth_credentials WHERE provider IN (${Array.from(ROTATING_OAUTH_PROVIDERS)
-							.map((p) => `'${p.replaceAll("'", "''")}' `)
-							.join(",")} )`,
-					)
-					.all() as Array<Record<string, unknown>>;
+				// A row identical to a current operator rotating OAuth row is a shared legacy copy, not
+				// a verifiably broker-specific login. Preserve only rows absent from the operator store.
+				const sourceKeys = new Set(selectRotatingOAuthRows(sourceDb).map(rotatingCredentialKey));
+				brokerRows = brokerRows.filter((row) => !sourceKeys.has(rotatingCredentialKey(row)));
 			}
 
 			// Insert broker credentials into staged database. The rowid comes from the broker store and can
@@ -117,6 +135,7 @@ export function mergeRotatingOAuthCredentials(brokerDbPath: string, stagedDbPath
 			stagedDb.close();
 		}
 	} finally {
+		sourceDb.close();
 		brokerDb.close();
 	}
 }

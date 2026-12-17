@@ -69,6 +69,67 @@ async function putCredential(path: string, token: string): Promise<void> {
 	database.close();
 }
 
+async function seedLegacyProvision(f: Fixture, options: { brokerLogin?: boolean } = {}): Promise<void> {
+	const sourceDb = new Database(join(f.source, "agent.db"));
+	try {
+		sourceDb.exec(
+			"DROP TABLE auth_credentials; CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);",
+		);
+		const insert = "INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)";
+		sourceDb.query(insert).run(1, "github", "api_key", "operator-github-key");
+		sourceDb.query(insert).run(2, "anthropic", "oauth", "operator-anthropic-oauth");
+	} finally {
+		sourceDb.close();
+	}
+
+	await provision(f, "force");
+	const brokerPath = join(f.agentDir, "agent.db");
+	const brokerDb = new Database(brokerPath);
+	try {
+		// Recreate the pre-fix full copy, which included the operator's rotating OAuth row.
+		brokerDb
+			.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
+			.run(2, "anthropic", "oauth", "operator-anthropic-oauth");
+	} finally {
+		brokerDb.close();
+	}
+
+	const legacyFingerprint = await credentialFingerprint(brokerPath);
+	const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+	const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+		version: number;
+		entries: Record<string, { sourceFingerprint?: string; copyFingerprint?: string }>;
+	};
+	manifest.version = 2;
+	const record = manifest.entries["agent.db"];
+	if (!record) throw new Error("test fixture is missing agent.db manifest entry");
+	record.sourceFingerprint = legacyFingerprint;
+	record.copyFingerprint = legacyFingerprint;
+	await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+
+	if (options.brokerLogin) {
+		const loggedIn = new Database(brokerPath);
+		try {
+			loggedIn
+				.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
+				.run(3, "openai-codex", "oauth", "broker-openai-oauth");
+		} finally {
+			loggedIn.close();
+		}
+	}
+}
+
+function credentialRows(path: string): Array<Record<string, unknown>> {
+	const database = new Database(path, { readonly: true });
+	try {
+		return database
+			.query("SELECT provider, credential_type, data FROM auth_credentials ORDER BY provider, credential_type, data")
+			.all() as Array<Record<string, unknown>>;
+	} finally {
+		database.close();
+	}
+}
+
 async function insertModelUsage(path: string, model: string): Promise<void> {
 	const database = new Database(path);
 	database.query("INSERT INTO model_usage VALUES (?, 1)").run(model);
@@ -961,6 +1022,79 @@ describe("broker agent allowlist provisioning", () => {
 		} finally {
 			await lease.release();
 		}
+	});
+
+	test.each([
+		"update",
+		"force",
+	] as const)("legacy full-copy rotating OAuth rows are migrated during %s provisioning", async (mode) => {
+		const f = await fixture();
+		await seedLegacyProvision(f, { brokerLogin: true });
+
+		const result = await provision(f, mode);
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+			{ provider: "openai-codex", credential_type: "oauth", data: "broker-openai-oauth" },
+		]);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth",
+		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("update migrates an unchanged legacy source/copy pair", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const before = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(before.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+	});
+
+	test("legacy v2 manifest source-only credential change is recognized and resynchronized by update", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query(
+					"UPDATE auth_credentials SET data = 'operator-github-key-v2' WHERE provider = 'github' AND credential_type = 'api_key'",
+				)
+				.run();
+		} finally {
+			sourceDb.close();
+		}
+
+		const before = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(before.entries.find((entry) => entry.name === "agent.db")?.state).toBe("source_changed");
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key-v2" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const after = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(after.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
 	});
 
 	test("force re-provision keeps broker-side anthropic row", async () => {

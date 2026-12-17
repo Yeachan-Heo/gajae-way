@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { homeLayout } from "@gajae-gateway/home";
-import { credentialFingerprintFiltered } from "./agent-db";
+import { credentialFingerprint, credentialFingerprintFiltered } from "./agent-db";
 import {
 	BROKER_AGENT_ALLOWLIST,
 	type BrokerAgentAllowlistEntry,
@@ -79,7 +79,7 @@ export function readBrokerAgentDrift(options: {
 				: resolveBrokerAgentDataSource(source);
 		const interrupted = existsSync(join(layout.brokerProvisionDir, "journal.json"));
 		const entries = BROKER_AGENT_ALLOWLIST.map((entry) =>
-			observeEntry(entry, source, dataSource, options.agentDir, manifest?.entries),
+			observeEntry(entry, source, dataSource, options.agentDir, manifest?.entries, manifest?.version),
 		);
 		if (interrupted || (existsSync(layout.brokerProvisionManifest) && !manifest))
 			return {
@@ -110,7 +110,7 @@ function readManifest(path: string): Manifest | undefined {
 		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 		const manifest = value as Manifest;
 		if (
-			manifest.version !== 2 ||
+			(manifest.version !== 2 && manifest.version !== 3) ||
 			typeof manifest.genId !== "string" ||
 			!manifest.entries ||
 			typeof manifest.entries !== "object" ||
@@ -129,6 +129,7 @@ function observeEntry(
 	dataSource: string,
 	agentDir: string,
 	manifestEntries: unknown,
+	manifestVersion: unknown,
 ): BrokerAgentDriftEntry {
 	const sourceRoot = sourceEntryRootSync(entry, source, dataSource);
 	const sourceExists = safeExists(entry, sourceRoot);
@@ -139,12 +140,22 @@ function observeEntry(
 	if (!sourceExists) return { name: entry.name, kind: entry.kind, state: "missing_source" };
 	const sourcePath = brokerAgentEntryPath(entry, sourceRoot);
 	const copyPath = brokerAgentEntryPath(entry, agentDir);
-	// For sqlite entries, rotating OAuth rows are never synced, so both sides are fingerprinted without them
-	// to match the recorded fingerprints.
+	// Version 2 manifests recorded full auth_credentials fingerprints; version 3 records fingerprints
+	// with rotating OAuth rows excluded. Compare legacy manifests with their original semantics so an
+	// ordinary update still recognizes a source-side change and resynchronizes the database.
+	const legacySqliteFingerprints = manifestVersion === 2;
 	const currentSource =
-		entry.form === "sqlite" ? credentialFingerprintFiltered(sourcePath, true) : currentFingerprint(entry, sourcePath);
+		entry.form === "sqlite"
+			? legacySqliteFingerprints
+				? credentialFingerprint(sourcePath)
+				: credentialFingerprintFiltered(sourcePath, true)
+			: currentFingerprint(entry, sourcePath);
 	const currentCopy =
-		entry.form === "sqlite" ? credentialFingerprintFiltered(copyPath, true) : currentFingerprint(entry, copyPath);
+		entry.form === "sqlite"
+			? legacySqliteFingerprints
+				? credentialFingerprint(copyPath)
+				: credentialFingerprintFiltered(copyPath, true)
+			: currentFingerprint(entry, copyPath);
 	if (currentSource === currentCopy) return { name: entry.name, kind: entry.kind, state: "in_sync" };
 	const records = manifestEntries as Record<string, ManifestEntry> | undefined;
 	const record = records?.[entry.name];

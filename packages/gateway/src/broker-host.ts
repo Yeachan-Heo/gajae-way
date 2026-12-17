@@ -83,7 +83,7 @@ async function readProvisionManifest(path: string): Promise<Record<string, unkno
 		if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
 		const record = value as Record<string, unknown>;
 		if (
-			record.version !== 2 ||
+			(record.version !== 2 && record.version !== 3) ||
 			typeof record.genId !== "string" ||
 			!record.entries ||
 			typeof record.entries !== "object"

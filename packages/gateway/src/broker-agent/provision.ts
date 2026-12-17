@@ -118,7 +118,7 @@ interface ManifestEntry {
 	readonly copiedAt: string;
 }
 interface BrokerAgentManifest {
-	readonly version: 2;
+	readonly version: 2 | 3;
 	readonly genId: string;
 	readonly source: string;
 	readonly dataSource: string;
@@ -186,12 +186,20 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 	const live = await judgeBrokerLiveness(join(agentDir, "sdk", "broker.json"), defaultPidAlive);
 	if (live.state === "live") throw new BrokerAgentError("broker_still_running", `pid=${live.pid}`);
 	await recoverProvision(home, agentDir, options.lease);
-	await readManifest(layout.brokerProvisionManifest);
+	const previousManifest = await readManifest(layout.brokerProvisionManifest);
+	const legacyCredentials = previousManifest?.version === 2;
+	const legacyAgentDbFingerprint =
+		legacyCredentials && typeof previousManifest?.entries["agent.db"]?.copyFingerprint === "string"
+			? previousManifest.entries["agent.db"].copyFingerprint
+			: undefined;
 
 	const drift = await brokerAgentDrift({ home, agentDir, source });
 	const selected = BROKER_AGENT_ALLOWLIST.filter((entry) => {
 		if (!sourcePresence.get(entry.name)) return false;
 		if (options.mode === "force") return true;
+		// Version 2 manifests used full credential fingerprints and may describe a broker database
+		// containing legacy operator copies, so always re-stage agent.db to migrate them.
+		if (legacyCredentials && entry.name === "agent.db") return true;
 		const state = drift.entries.find((item) => item.name === entry.name)?.state;
 		return state === "source_changed" || state === "missing_copy";
 	});
@@ -223,7 +231,14 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			const sourcePath = brokerAgentEntryPath(entry, sourceRoot);
 			const stagePath = brokerAgentEntryPath(entry, stagedDir);
 			const brokerPath = entry.name === "agent.db" ? brokerAgentEntryPath(entry, agentDir) : undefined;
-			await stageEntry(entry, sourcePath, stagePath, filteredCredentials, brokerPath);
+			await stageEntry(
+				entry,
+				sourcePath,
+				stagePath,
+				filteredCredentials,
+				brokerPath,
+				entry.name === "agent.db" ? legacyAgentDbFingerprint : undefined,
+			);
 			// For sqlite entries, fingerprint source and copy over the same row set: rotating OAuth rows are
 			// never synced (the copy holds the broker's own login), so they must not count as drift.
 			const copyFingerprint =
@@ -288,7 +303,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			entries[entry.name] = { ...metadata, copiedAt: new Date().toISOString() };
 		}
 		const manifest: BrokerAgentManifest = {
-			version: 2,
+			version: 3,
 			genId,
 			source: sourceReal,
 			dataSource: dataSourceReal,
@@ -556,13 +571,14 @@ async function stageEntry(
 	stagePath: string,
 	filtered?: string[],
 	brokerAgentPath?: string,
+	legacyBrokerFingerprint?: string,
 ): Promise<void> {
 	if (entry.form === "sqlite") {
 		const filteredProviders = snapshotAgentDbWithoutRotatingCredentials(sourcePath, stagePath);
 		if (filtered) filtered.push(...filteredProviders);
 		// Merge broker's existing rotating OAuth credentials if the broker agent.db exists
 		if (brokerAgentPath && (await pathExists(brokerAgentPath))) {
-			mergeRotatingOAuthCredentials(brokerAgentPath, stagePath);
+			mergeRotatingOAuthCredentials(brokerAgentPath, stagePath, sourcePath, legacyBrokerFingerprint);
 		}
 		await chmod(stagePath, FILE_MODE);
 		await syncFile(stagePath);
@@ -723,7 +739,7 @@ async function readManifest(path: string): Promise<BrokerAgentManifest | undefin
 		if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("not an object");
 		const manifest = value as Partial<BrokerAgentManifest>;
 		if (
-			manifest.version !== 2 ||
+			(manifest.version !== 2 && manifest.version !== 3) ||
 			typeof manifest.genId !== "string" ||
 			!manifest.entries ||
 			typeof manifest.entries !== "object" ||
