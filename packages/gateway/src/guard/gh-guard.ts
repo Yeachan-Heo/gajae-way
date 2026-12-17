@@ -41,7 +41,7 @@ check_gh() {
       shift
       for arg do
         case "$arg" in
-          *mergePullRequest*|*enablePullRequestAutoMerge*|*/merge|*/merge/*|*/merge\\?*|*/merge#*|*/merges|*/merges/*|*/merges\\?*|*/merges#*) deny ;;
+          *mergePullRequest*|*mergeBranch*|*enablePullRequestAutoMerge*|*enqueuePullRequest*|*/merge|*/merge/*|*/merge\\?*|*/merge#*|*/merge-async*|*/merges|*/merges/*|*/merges\\?*|*/merges#*|*/merge-queue*|*/merge_queue*|*/enqueue*|*/auto_merge*|*/auto-merge*|*/agent-merge*) deny ;;
           --input|--input=*|*=@*|*%*|*\\\\*) deny ;;
         esac
       done

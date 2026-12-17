@@ -1528,15 +1528,32 @@ export class BrokerSessionPort implements SessionPort {
 				// A refused request never restored anything. Every other failure -
 				// including the CLI's `operation_failed` (outcome unknown), which is
 				// also how it reports a broker invalid_input - is settled by inspect.
-				if (sdkErrorCode(error) === "invalid_input" || sdkErrorCode(error) === "idempotency_conflict")
-					throw sanitizeSdkFailure(error);
+				// An idempotency conflict is different: an earlier request under this
+				// key (for example a base-version resume without lane env) may have
+				// completed and made the session live. Let the post-request liveness
+				// read reconcile that host before the caller considers replacement.
+				if (sdkErrorCode(error) === "invalid_input") throw sanitizeSdkFailure(error);
 				failure = error;
 			}
 			const resumed = await this.#readLiveness(input);
 			if (!resumable(resumed) || resumed.live !== true) {
+				if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict") {
+					// The conflicting request did not run; a prior request under this key
+					// may still have left a host behind. Until liveness proves the session
+					// dead (or gone), replacing it could orphan that host.
+					if (resumed.live !== false && !resumed.disowned && resumed.deleted !== true)
+						throw new GjcCliUnavailableError(`session.resume conflict for ${input.sessionId} has unresolved liveness`);
+					console.info(
+						`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=${resumed.live}`,
+					);
+				}
 				if (failure !== undefined) throw sanitizeSdkFailure(failure);
 				throw new Error(`session.resume did not restore live authority for ${input.sessionId}`);
 			}
+			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict")
+				console.info(
+					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
+				);
 		}
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);

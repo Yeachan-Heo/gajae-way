@@ -1102,6 +1102,62 @@ test("가8: a broker invalid_input refusal fails resume (caller rebinds) without
 	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(1);
 });
 
+test("가8: an idempotency conflict reconciles a host completed by a base-version pending resume", async () => {
+	const conflict = {
+		exitCode: 1,
+		stdout: JSON.stringify({
+			ok: false,
+			error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+		}),
+	};
+	const h = await resumeHarness({
+		originKey: "work/task/resume-conflict",
+		onResume: () => {
+			h.state.live = true;
+			return conflict;
+		},
+	});
+	await expect(h.port.resume(h.target)).resolves.toEqual(h.target);
+	expect(h.resumeCalls()).toHaveLength(1);
+	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(2);
+});
+
+test("가8: bind adopts a live host after a resume idempotency conflict without rotating or replacing it", async () => {
+	const h = await resumeHarness({
+		originKey: "work/task/resume-conflict-bind",
+		onResume: () => {
+			h.state.live = true;
+			return {
+				exitCode: 1,
+				stdout: JSON.stringify({
+					ok: false,
+					error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+				}),
+			};
+		},
+	});
+	await expect(h.port.bind(h.target)).resolves.toEqual(h.target);
+	expect(h.calls.some((args) => args.includes("session.create"))).toBe(false);
+	expect(database!.bindings.getSessionRecord("work/task/resume-conflict-bind")).toMatchObject({
+		sessionId: "saved-1",
+		epoch: 3,
+	});
+});
+
+test("가8: an idempotency conflict whose prior resume left the session dead still fails resume after liveness reconciliation", async () => {
+	const h = await resumeHarness({
+		onResume: () => ({
+			exitCode: 1,
+			stdout: JSON.stringify({
+				ok: false,
+				error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+			}),
+		}),
+	});
+	await expect(h.port.resume(h.target)).rejects.toThrow("idempotency_conflict");
+	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(2);
+});
+
 test("가8: an outcome-unknown resume is settled by inspect - still closed fails, live counts as resumed", async () => {
 	const closed = await resumeHarness({ onResume: () => OUTCOME_UNKNOWN });
 	await expect(closed.port.resume(closed.target)).rejects.toThrow("operation_failed");
