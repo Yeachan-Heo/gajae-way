@@ -1602,7 +1602,7 @@ describe("work attempt durable transactions", () => {
 			BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
 		`);
 		f.raw.exec(
-			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; DELETE FROM schema_migrations WHERE version >= 24",
+			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 24",
 		);
 
 		const migrated = await Store.open(f.path);
@@ -1632,7 +1632,7 @@ describe("work attempt durable transactions", () => {
 		const f = await fixture();
 		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
 		f.raw.exec(
-			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; DELETE FROM schema_migrations WHERE version >= 24",
+			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 24",
 		);
 		f.raw.query("UPDATE work_attempt_runtime SET record_json = '{' WHERE op_ref = ?").run(f.runtime.opRef);
 		await expect(Store.open(f.path)).rejects.toBeInstanceOf(DatabaseStartupError);
@@ -1671,6 +1671,7 @@ CREATE TRIGGER lane_jobs_quarantine_delete BEFORE DELETE ON lane_jobs
 	WHEN EXISTS (SELECT 1 FROM broker_quarantine WHERE kind = 'work' AND subject_id = OLD.job_id)
 	BEGIN SELECT RAISE(ABORT, 'broker authority: quarantined'); END;
 INSERT INTO broker_quarantine (kind, subject_id, cutover_id) VALUES ('work', '${f.record.jobId}', 'cutover-v35');
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 34;
 `);
 
@@ -1735,6 +1736,7 @@ ALTER TABLE memory_intents DROP COLUMN attempts;
 DROP TABLE work_attempt_runtime;
 ALTER TABLE inbound_messages DROP COLUMN source;
 DROP TABLE lane_reports;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version >= 21;
 `);
 		const migrated = await Store.open(f.path);

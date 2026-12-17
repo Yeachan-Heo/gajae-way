@@ -612,6 +612,16 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+/**
+ * Explicit publication choice for monitor authored output.
+ * - `none`: no external publication (via adapter callbacks or outbox admission), even with global owner.
+ * - `owner`: publish to the global owner target when configured.
+ * - `target`: publish to an explicitly named channel target.
+ */
+export type MonitorPublication =
+	| { readonly kind: "none" }
+	| { readonly kind: "owner" }
+	| { readonly kind: "target"; readonly target: MonitorChannelTarget };
 export interface MonitorCoverageInterval {
 	from: string;
 	to: string;
@@ -657,6 +667,13 @@ export interface MonitorSpec {
 	/** Channel target for authored output: at most one (spec fact 7). */
 	readonly channelTarget?: MonitorChannelTarget | null;
 	/**
+	 * Explicit publication choice for this monitor's authored output.
+	 * Defaults to inferring from channelTarget for backward compatibility:
+	 * - channelTarget present -> { kind: "target", target: channelTarget }
+	 * - channelTarget null/absent -> { kind: "owner" }
+	 */
+	readonly publication?: MonitorPublication;
+	/**
 	 * Per-monitor execution instruction handed to the authoring turn. Without it
 	 * a monitor's session only learns that an event fired, so it can do nothing
 	 * but write a receipt note. Free text, bounded length; the JSON-array
@@ -682,6 +699,13 @@ export interface MonitorSpec {
 	readonly contextRollTokens?: number;
 	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin as it changes. Set an origin to pin it, or null to suppress internal reports. */
 	readonly reportTo?: OriginRef | null;
+	/**
+	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
+	 * The authoring turn should provide structured `factKey` and `revision` fields in each
+	 * JSON response entry when enabled. Pending and last confirmed revisions are
+	 * suppressed per monitor, target origin and fact. See issue #930.
+	 */
+	readonly changeOnlyPolicy?: boolean;
 	readonly enabled?: boolean;
 }
 
@@ -1617,6 +1641,10 @@ export interface VerbCatalogV01 {
 		params: { readonly restartId: string; readonly waitMs?: number };
 		result: { readonly ready: true; readonly drained: boolean };
 	};
+	"gateway.restart.terminalDeliveries": {
+		params: { readonly restartId?: string; readonly waitMs?: number };
+		result: { readonly ready: true };
+	};
 	"gateway.restart.cancel": {
 		params: { readonly restartId: string };
 		result: { readonly cancelled: boolean; readonly transferred?: boolean };
@@ -1723,6 +1751,7 @@ export const VERBS_V01 = [
 	"gateway.status",
 	"gateway.shutdown",
 	"gateway.restart.prepare",
+	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
 	"chat.send",

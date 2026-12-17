@@ -71,6 +71,8 @@ export const EN_CATALOG: MessageCatalog = {
 		"[turn held] sdk unavailable (broker daemon {verdict}; {failures}){exitDetails}. Retrying in the background.",
 	"turn.completed.text_unrecoverable":
 		"[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.",
+	"turn.completed.internal_text_unrecoverable":
+		"[turn completed] I couldn't recover the reply to an internal update. Ask for a status check before repeating any work.",
 	"notice.agent_run":
 		"[Gateway notice] The runtime started one or more runs on its own (background job / subagent results) since your last reply that reached this conversation. Text you wrote in those runs was NOT delivered, except replies you gave to user messages. If anything the user should see is still undelivered, send it now in full; otherwise reply [SILENT].",
 	"watch.registered":
@@ -96,6 +98,8 @@ export const KO_CATALOG: MessageCatalog = {
 		"[턴 보류됨] SDK 사용 불가 (브로커 데몬 {verdict}; {failures}){exitDetails}. 백그라운드에서 재시도 중입니다.",
 	"turn.completed.text_unrecoverable":
 		"[턴 완료됨] 세션이 완료되었지만 결과 텍스트를 복구할 수 없습니다. 필요하면 요청을 다시 보내십시오.",
+	"turn.completed.internal_text_unrecoverable":
+		"[턴 완료됨] 내부 업데이트에 대한 회신을 복구할 수 없습니다. 작업을 반복하기 전에 상태 확인을 요청하십시오.",
 	"notice.agent_run":
 		"[게이트웨이 알림] 마지막 회신 이후 런타임이 자체적으로 하나 이상의 실행을 시작했습니다(백그라운드 작업/서브에이전트 결과). 이러한 실행에서 작성한 텍스트는 사용자 메시지에 대한 회신을 제외하고는 전달되지 않았습니다. 사용자가 여전히 볼 수 있어야 하는 것이 아직 전달되지 않았다면 지금 전체 내용으로 보내십시오. 그렇지 않으면 [SILENT]로 회신하십시오.",
 	"watch.registered":

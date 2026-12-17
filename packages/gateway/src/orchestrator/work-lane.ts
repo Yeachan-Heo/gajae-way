@@ -6,6 +6,8 @@ import {
 	type ChatMessagePayload,
 	isSilentOutput,
 	isWorkRefusalCause,
+	type MonitorChannelTarget,
+	type MonitorPublication,
 	type OriginRef,
 	originKey,
 	type PromptStatusBody,
@@ -841,59 +843,102 @@ export class WorkLaneManager {
 			);
 			return parent;
 		}
-		// A monitor turn reports to the conversation its monitor delivers to; an
+		// A monitor turn reports to the conversation its monitor publishes to; an
 		// unusable target falls back to the owner with the reason on the log line.
+		// An explicit publication:none suppresses external reporting rather than
+		// falling back to the owner.
 		let fallback = "";
 		if (callerMonitor) {
 			const resolved = this.#monitorTargetParent(callerMonitor);
 			const monitorLabel = callerMonitor.parentId ? ` monitor=${callerMonitor.parentId}` : "";
 			if ("parent" in resolved) {
-				console.info(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
+				console.info(`work_parent_resolved verb=${mode} name=${input.name} source=monitor kind=persona${monitorLabel}`);
 				return resolved.parent;
+			}
+			if (resolved.noFallback) {
+				console.info(
+					`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none fallback=monitor_${resolved.reason}${monitorLabel}`,
+				);
+				return null;
 			}
 			fallback = ` fallback=monitor_${resolved.reason}${monitorLabel}`;
 		}
 		const owner = this.#options.ownerTarget?.();
 		if (owner) {
-			try {
-				validateOriginRef(owner);
-				if (PERSONA_PARENT_PLATFORMS.includes(owner.platform)) {
-					// Capture trigger message ID from the ownerTarget's origin for threading
-					let ownerTriggerMessageId: string | undefined;
-					const ownerOriginKey = originKey(owner);
-					const ownerNonterminalTurns = this.#db.inbox.nonterminalTurns(ownerOriginKey);
-					if (ownerNonterminalTurns.length > 0) {
-						ownerTriggerMessageId = ownerNonterminalTurns[0]?.triggerMessageId;
-					}
-					const parent: WorkParent = {
-						kind: "persona",
-						originKey: ownerOriginKey,
-						origin: structuredClone(owner),
-						...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
-					};
-					console.info(
-						`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
-					);
-					return parent;
-				}
-			} catch {
-				/* Invalid owner origins cannot become report targets. */
+			const parent = this.#personaParentForOwner(owner);
+			if (parent) {
+				console.info(
+					`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
+				);
+				return parent;
 			}
 		}
 		console.info(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
 		return null;
 	}
-	#monitorTargetParent(monitorOrigin: OriginRef): { readonly parent: WorkParent } | { readonly reason: string } {
+	#personaParentForOwner(owner: OriginRef): WorkParent | null {
+		try {
+			validateOriginRef(owner);
+			if (!PERSONA_PARENT_PLATFORMS.includes(owner.platform)) return null;
+			// Capture trigger message ID from the ownerTarget's origin for threading
+			let ownerTriggerMessageId: string | undefined;
+			const ownerOriginKey = originKey(owner);
+			const ownerNonterminalTurns = this.#db.inbox.nonterminalTurns(ownerOriginKey);
+			if (ownerNonterminalTurns.length > 0) {
+				ownerTriggerMessageId = ownerNonterminalTurns[0]?.triggerMessageId;
+			}
+			return {
+				kind: "persona",
+				originKey: ownerOriginKey,
+				origin: structuredClone(owner),
+				...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
+			};
+		} catch {
+			/* Invalid owner origins cannot become report targets. */
+			return null;
+		}
+	}
+	#monitorTargetParent(
+		monitorOrigin: OriginRef,
+	): { readonly parent: WorkParent } | { readonly reason: string; readonly noFallback?: boolean } {
 		// Event-type sessions from before #177 are not scoped to one monitor.
 		if (!monitorOrigin.parentId) return { reason: "id_missing" };
-		const targetJson = this.#db.monitors.channelTargetJson(monitorOrigin.parentId);
-		if (targetJson === undefined) return { reason: "not_found" };
-		if (targetJson === null) return { reason: "no_channel_target" };
+		const row = this.#db.monitors.row(monitorOrigin.parentId);
+		if (!row) return { reason: "not_found" };
+		let publication: MonitorPublication | null = null;
+		if (row.publication_json !== null) {
+			try {
+				publication = JSON.parse(row.publication_json) as MonitorPublication;
+			} catch {
+				return { reason: "publication_invalid", noFallback: true };
+			}
+			if (!publication || typeof publication !== "object" || typeof publication.kind !== "string")
+				return { reason: "publication_invalid", noFallback: true };
+		}
+		if (publication?.kind === "none") return { reason: "publication_none", noFallback: true };
+		if (publication?.kind === "owner") {
+			const owner = this.#options.ownerTarget?.();
+			const parent = owner ? this.#personaParentForOwner(owner) : null;
+			if (!parent) return { reason: "owner_target_unavailable", noFallback: true };
+			return { parent };
+		}
 		let target: OriginRef;
-		try {
-			target = validateOriginRef((JSON.parse(targetJson) as { origin: OriginRef }).origin);
-		} catch {
-			return { reason: "channel_target_invalid" };
+		if (publication?.kind === "target") {
+			if (!publication.target || typeof publication.target !== "object")
+				return { reason: "publication_target_invalid", noFallback: true };
+			try {
+				target = validateOriginRef(publication.target.origin);
+			} catch {
+				return { reason: "channel_target_invalid" };
+			}
+		} else {
+			if (row.channel_target_json === null) return { reason: "no_channel_target" };
+			try {
+				const candidate = JSON.parse(row.channel_target_json) as MonitorChannelTarget;
+				target = validateOriginRef(candidate.origin);
+			} catch {
+				return { reason: "channel_target_invalid" };
+			}
 		}
 		if (!PERSONA_PARENT_PLATFORMS.includes(target.platform)) return { reason: "channel_target_not_chat" };
 		return { parent: { kind: "persona", originKey: originKey(target), origin: target } };

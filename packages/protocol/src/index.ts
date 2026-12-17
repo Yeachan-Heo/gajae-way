@@ -56,6 +56,7 @@ export {
 	type MonitorOverlapPolicy,
 	type MonitorProcedureVersion,
 	type MonitorProtocolFailureRecord,
+	type MonitorPublication,
 	type MonitorRecord,
 	type MonitorScheduleProjection,
 	type MonitorSpec,

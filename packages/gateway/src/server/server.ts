@@ -608,10 +608,13 @@ function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
 			id?: unknown;
 			state?: unknown;
 			drainPrepared?: unknown;
+			drainReleasePending?: unknown;
 		};
 		return (
 			receipt.id === restartId &&
-			(receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+			(receipt.state === "indeterminate" ||
+				receipt.drainReleasePending === true ||
+				(receipt.state === "running" && receipt.drainPrepared === true))
 		);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -626,9 +629,14 @@ function persistedRestartDrainId(home: string): string | undefined {
 			id?: unknown;
 			state?: unknown;
 			drainPrepared?: unknown;
+			drainReleasePending?: unknown;
 		};
 		if (typeof receipt.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.id)) return undefined;
-		if (receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+		if (
+			receipt.state === "indeterminate" ||
+			receipt.drainReleasePending === true ||
+			(receipt.state === "running" && receipt.drainPrepared === true)
+		)
 			return receipt.id;
 		return undefined;
 	} catch {
@@ -1011,6 +1019,24 @@ const idleResetMismatchesLogged = new Set<string>();
  * it ends only the host and preserves the session history. Loopback and monitor
  * origins, active turns, and rows with no bound GJC session are never reset.
  */
+function parseRestartId(value: unknown): string {
+	if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(value))
+		throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+	return value;
+}
+
+function parseRestartWaitMs(value: unknown): number {
+	const waitMs = value ?? PERSONA_RESTART_DRAIN_WAIT_MS;
+	if (
+		typeof waitMs !== "number" ||
+		!Number.isSafeInteger(waitMs) ||
+		waitMs < 0 ||
+		waitMs > PERSONA_RESTART_DRAIN_MAX_WAIT_MS
+	)
+		throw new ProtocolError("invalid_params", "waitMs is outside the allowed drain interval");
+	return waitMs;
+}
+
 /** Bound restart timeout diagnostics well below the protocol frame limit. */
 export function formatRestartDrainBlockerDetail(
 	blockers: readonly {
@@ -1833,19 +1859,38 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { stopping: true } });
 			await stop();
 			return;
+		case "gateway.restart.terminalDeliveries": {
+			const params = request.params as { restartId?: unknown; waitMs?: unknown } | undefined;
+			const restartId = params?.restartId === undefined ? undefined : parseRestartId(params.restartId);
+			const waitMs = parseRestartWaitMs(params?.waitMs);
+			if (restartId !== undefined) {
+				if (runtime.pendingOwnerRestartId !== undefined && runtime.pendingOwnerRestartId !== restartId)
+					throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
+				const owner = runtime.restartDrainOwners.get(restartId);
+				if (owner !== undefined && owner !== connection)
+					throw new ProtocolError("verb_failed", "restart drain is already owned by another supervisor");
+				if (
+					runtime.personaSessions.restartDrainId !== undefined &&
+					runtime.personaSessions.restartDrainId !== restartId
+				)
+					throw new ProtocolError("verb_failed", "restart drain ownership is no longer active");
+			}
+			const ready = await waitForRestartTerminalDeliveries(runtime, options.database, waitMs);
+			if (runtime.stopping)
+				throw new ProtocolError("gateway_shutting_down", "gateway stopped before terminal deliveries settled");
+			if (!ready) throw new ProtocolError("verb_failed", formatRestartDrainBlockerDetail([]));
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { ready: true },
+			});
+			return;
+		}
 		case "gateway.restart.prepare": {
 			const params = request.params as { restartId?: unknown; waitMs?: unknown } | undefined;
-			const restartId = params?.restartId;
-			const waitMs = params?.waitMs ?? PERSONA_RESTART_DRAIN_WAIT_MS;
-			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
-				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
-			if (
-				typeof waitMs !== "number" ||
-				!Number.isSafeInteger(waitMs) ||
-				waitMs < 0 ||
-				waitMs > PERSONA_RESTART_DRAIN_MAX_WAIT_MS
-			)
-				throw new ProtocolError("invalid_params", "waitMs is outside the allowed drain interval");
+			const restartId = parseRestartId(params?.restartId);
+			const waitMs = parseRestartWaitMs(params?.waitMs);
 			if (runtime.pendingOwnerRestartId !== undefined && runtime.pendingOwnerRestartId !== restartId)
 				throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
 			const owner = runtime.restartDrainOwners.get(restartId);
@@ -1856,7 +1901,12 @@ async function handleRequest(
 			runtime.restartDrainOwners.set(restartId, connection);
 			try {
 				const deadline = Date.now() + waitMs;
-				let outcome = await runtime.personaSessions.drainForRestart(restartId, waitMs);
+				// A repeated prepare for the same live drain only re-verifies the
+				// existing drain; re-entering the active-turn wait can block on
+				// broker-dependent recovery probes after the broker stopped.
+				const alreadyDrained =
+					runtime.personaSessions.restartDrainId === restartId && runtime.personaSessions.restartDrainDrained;
+				let outcome = alreadyDrained ? "drained" : await runtime.personaSessions.drainForRestart(restartId, waitMs);
 				if (
 					outcome === "drained" &&
 					!(await waitForRestartTerminalDeliveries(runtime, options.database, Math.max(0, deadline - Date.now())))
@@ -1890,9 +1940,7 @@ async function handleRequest(
 			return;
 		}
 		case "gateway.restart.cancel": {
-			const restartId = (request.params as { restartId?: unknown } | undefined)?.restartId;
-			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
-				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+			const restartId = parseRestartId((request.params as { restartId?: unknown } | undefined)?.restartId);
 			const owner = runtime.restartDrainOwners.get(restartId);
 			if (owner !== undefined && owner !== connection)
 				throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");

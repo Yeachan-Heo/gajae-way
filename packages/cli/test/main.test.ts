@@ -1018,11 +1018,12 @@ describe("sessions paging is done by the gateway (#814)", () => {
 });
 
 describe("monitor update", () => {
-	async function run(commands: string[][]) {
+	async function run(commands: string[][], capabilities: readonly string[] = ["gateway.core", "monitor.publication"]) {
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const lines: string[] = [];
 		const errors: string[] = [];
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
 			return { monitorId: "monitor-42" } as T;
@@ -1080,6 +1081,22 @@ describe("monitor update", () => {
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 		expect(result.connections).toBe(1);
+	});
+
+	test("refuses an explicit publication update when the gateway lacks monitor.publication", async () => {
+		const result = await run([["monitor-42", "--json", '{"publication":{"kind":"none"}}']], ["gateway.core"]);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.publication");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends an explicit publication update after capability negotiation", async () => {
+		const publication = { kind: "none" as const };
+		const result = await run([["monitor-42", "--json", JSON.stringify({ publication })]]);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { monitorId: "monitor-42", publication } }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
 	});
 
 	const invalidCases: Array<[string, string[]]> = [
@@ -1153,6 +1170,77 @@ describe("monitor add coverage capability", () => {
 	test("sends continuousCoverage after capability negotiation", async () => {
 		const result = await run(["gateway.core", "monitor.coverage"], coverageSpec);
 		expect(result.requests).toEqual([{ verb: "monitor.add", params: coverageSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const changeOnlySpec = {
+		name: "change-only",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		changeOnlyPolicy: true,
+	};
+
+	test("refuses changeOnlyPolicy when the gateway did not negotiate monitor.change-only", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], changeOnlySpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.change-only");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.change-only", async () => {
+		const ordinarySpec = {
+			name: "ordinary",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends changeOnlyPolicy after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.change-only"], changeOnlySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: changeOnlySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const publicationSpec = {
+		name: "publication",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		publication: { kind: "none" },
+	};
+
+	test("refuses explicit publication on a profile-1.0 base gateway lacking monitor.publication", async () => {
+		const result = await run(["gateway.core", "monitor.coverage", "monitor.change-only"], publicationSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.publication");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.publication", async () => {
+		const ordinarySpec = {
+			name: "ordinary-publication",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+			channelTarget: { origin: { platform: "discord", kind: "channel", conversationId: "1493635653441945762" } },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends explicit publication after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.publication"], publicationSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: publicationSpec }]);
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});

@@ -3238,6 +3238,428 @@ test("case B with no transcript settles with one notice after the recovery windo
 	expect(port.sends).toHaveLength(1);
 });
 
+test("an internal report turn that ends on an awaited tool result settles silently without probing (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.emitTool(first.sessionId, { toolName: "task", args: { tasks: [{ id: "Review", await: true }] } });
+	port.emitToolEnd(first.sessionId, "task");
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "yielded turn did not settle");
+	expect(terminal).toEqual(["[SILENT]"]);
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes(first.opRef))).toBe(true);
+	expect(logs.some((line) => line.includes("no_assistant_text_for_terminal"))).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
+	expect(port.workerOutputReads.filter((read) => read.opRef === first.opRef).length).toBeLessThanOrEqual(1);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
+	expect(port.sends).toHaveLength(1);
+});
+
+for (const priorDebt of [false, true])
+	test(`a gateway that stops between a tool-boundary end and settlement still recovers the yield (priorDebt=${priorDebt}) (#993)`, async () => {
+		class UnobservedStatusPort extends WedgedSessionPort {
+			unknown = true;
+			override async status(input: Parameters<WedgedSessionPort["status"]>[0]) {
+				const report = await super.status(input);
+				return this.unknown ? { ...report, status: { status: "unknown" as const } } : report;
+			}
+		}
+		const port = new UnobservedStatusPort({ onBind: (input) => `session-e${input.epoch}` });
+		const { logs, terminal, failures, first } = await wedgedHarness(port);
+		// An earlier settled yield of this session may still owe its report.
+		const prior = JSON.stringify([first.sessionId, 0, "gw-p-earlier-yield"]);
+		if (priorDebt) database!.core.metaSet(`agent_run_owed:${KEY}`, prior);
+		port.emitTool(first.sessionId, { toolName: "task", args: { tasks: [{ id: "Review", await: true }] } });
+		port.emitToolEnd(first.sessionId, "task");
+		port.pending.add(first.opRef);
+		// The run yields, but its status is not readable before this gateway stops.
+		port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+		await eventually(
+			() => database!.core.metaGet(`tool_boundary_end:${first.opRef}`) !== undefined,
+			"the tool-boundary end was not recorded",
+		);
+		expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("accepted");
+		expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(priorDebt ? prior : undefined);
+		await manager!.stop();
+		port.unknown = false;
+		manager = new PersonaSessionManager({
+			database: database!,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			log: (line) => logs.push(line),
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onTerminal: ({ text }) => {
+					terminal.push(text);
+				},
+				onFailure: ({ error }) => {
+					failures.push(error.message);
+				},
+			}),
+		});
+		await manager.recover();
+		await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "the yield was held");
+		expect(terminal).toEqual(["[SILENT]"]);
+		expect(failures).toEqual([]);
+		expect(
+			logs.some((line) => line.includes("reason=operation_uncertain") || line.includes("terminal_missing_receipt")),
+		).toBe(false);
+		expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("reason=recorded"))).toBe(
+			true,
+		);
+		// The latest yield owes the report, which covers the earlier one too; the evidence is spent.
+		expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
+		expect(database!.core.metaGet(`tool_boundary_end:${first.opRef}`)).toBeUndefined();
+	});
+
+test("a recorded yield is re-derived after its relay evidence was lost, without resend advice (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port);
+	// A previous gateway classified the yield and stopped before settling the trigger.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([first.sessionId, 0, first.opRef]));
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "recorded yield did not settle");
+	expect(terminal).toEqual(["[SILENT]"]);
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("reason=recorded"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
+});
+
+for (const continuation of [
+	"none",
+	"late_start",
+	"unseen_start",
+	"jobs_then_unseen_start",
+	"observed_end_then_gap",
+] as const)
+	test(`a gateway restart between yield classification and settlement settles the recorded yield (continuation=${continuation}) (#993)`, async () => {
+		const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+		const { logs, terminal, failures, first } = await wedgedHarness(port);
+		await manager!.stop();
+		// The previous gateway classified the yield and stopped before completing the trigger.
+		database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([first.sessionId, 0, first.opRef]));
+		port.pending.add(first.opRef);
+		port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+		const noticeTimers: Array<() => void> = [];
+		manager = new PersonaSessionManager({
+			database: database!,
+			port,
+			instanceId: "instance-test",
+			repo: join(home, "workspace"),
+			log: (line) => logs.push(line),
+			setTimeout: (work, delay) => {
+				if (delay === 3_000) {
+					noticeTimers.push(work);
+					return work;
+				}
+				return setTimeout(work, delay);
+			},
+			clearTimeout: (timer) => {
+				if (typeof timer !== "function") clearTimeout(timer as ReturnType<typeof setTimeout>);
+			},
+			onTurnStart: ({ trigger }) => ({
+				text: trigger.body,
+				onTerminal: ({ text }) => {
+					terminal.push(text);
+				},
+				onFailure: ({ error }) => {
+					failures.push(error.message);
+				},
+			}),
+		});
+		await manager.recover();
+		await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "recorded yield was held");
+		expect(terminal).toEqual(["[SILENT]"]);
+		expect(failures).toEqual([]);
+		expect(
+			logs.some((line) => line.includes("reason=operation_uncertain") || line.includes("terminal_missing_receipt")),
+		).toBe(false);
+		expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("reason=recorded"))).toBe(
+			true,
+		);
+		// Nothing watched the session: once a sweep sees it affirmatively idle with no
+		// jobs, even after reattaching on an inconclusive sweep, the continuation is reported.
+		const enqueued = () => logs.some((line) => line.startsWith("agent_run_notice_enqueued "));
+		database!.transaction((tx) => database!.bindings.touch(tx, KEY, JSON.stringify(ORIGIN)));
+		await manager.sweepIdleHosts();
+		expect(noticeTimers).toHaveLength(0);
+		port.setActivity(first.sessionId, "idle");
+		await manager.sweepIdleHosts();
+		expect(noticeTimers).toHaveLength(1);
+		expect(enqueued()).toBe(false);
+		if (continuation === "unseen_start") {
+			// The continuation starts in the reattachment gap: no agent_start arrives,
+			// but the host is working when the provisional end would be reported.
+			port.setActivity(first.sessionId, "working");
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.some((line) => line.includes("reason=end_unconfirmed")),
+				"the provisional end was not rechecked",
+			);
+			expect(enqueued()).toBe(false);
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+			// A sweep sees it working, then idle; a chained continuation starts
+			// unseen again before the notice comes due.
+			await manager.sweepIdleHosts();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+			port.setActivity(first.sessionId, "working");
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.filter((line) => line.includes("reason=end_unconfirmed")).length === 2,
+				"the working-to-idle end was not rechecked",
+			);
+			expect(enqueued()).toBe(false);
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+		}
+		if (continuation === "jobs_then_unseen_start") {
+			// The provisional end comes due while a job still runs. The relay then
+			// drops, a sweep sees work and then idle again (a fresh gap inference),
+			// and the last job's continuation starts unseen before that notice is due.
+			const job = [{ id: "late-review", type: "task", label: "review" }] as const;
+			port.hostJobs.set(first.sessionId, job);
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.some((line) => line.includes("agent_run_notice_deferred") && line.includes("jobs=1")),
+				"the provisional end did not wait for the job",
+			);
+			await port.tailsOf(first.sessionId).at(-1)!.close();
+			port.setActivity(first.sessionId, "working");
+			await manager.sweepIdleHosts();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+			port.hostJobs.set(first.sessionId, []);
+			port.setActivity(first.sessionId, "working");
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.some((line) => line.includes("reason=end_unconfirmed")),
+				"the re-inferred end was not rechecked",
+			);
+			expect(enqueued()).toBe(false);
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+		}
+		if (continuation === "late_start" || continuation === "observed_end_then_gap") {
+			// The inferred end is only provisional: the continuation starts within the
+			// notice delay and its own lifecycle carries the single report.
+			const tail = port.tailsOf(first.sessionId).at(-1)!;
+			tail.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false });
+			await Bun.sleep(10);
+			for (const work of noticeTimers.splice(0)) work();
+			await Bun.sleep(10);
+			expect(enqueued()).toBe(false);
+			tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+			await eventually(() => noticeTimers.length === 1, "the real end did not arm the notice");
+			if (continuation === "observed_end_then_gap") {
+				// The observed end launched more awaited work; the relay drops and the
+				// next continuation starts unseen before the notice comes due.
+				await port.tailsOf(first.sessionId).at(-1)!.close();
+				port.setActivity(first.sessionId, "working");
+				for (const work of noticeTimers.splice(0)) work();
+				await eventually(
+					() => logs.some((line) => line.includes("reason=end_unconfirmed")),
+					"the observed end was not rechecked after the relay dropped",
+				);
+				expect(enqueued()).toBe(false);
+				expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+				port.setActivity(first.sessionId, "idle");
+				await manager.sweepIdleHosts();
+				expect(noticeTimers).toHaveLength(1);
+			}
+		}
+		for (const work of noticeTimers.splice(0)) work();
+		await eventually(enqueued, "the owed continuation was not reported");
+		expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
+		expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	});
+
+test("a recorded yield whose answer arrives after all delivers it and clears the debt (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { terminal, failures, first } = await wedgedHarness(port);
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([first.sessionId, 0, first.opRef]));
+	port.completeWithoutAnswerFrame(first.opRef, "late durable answer");
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "the answer did not settle");
+	expect(terminal).toEqual(["late durable answer"]);
+	expect(failures).toEqual([]);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+test("a yield after pre-tool progress text delivers that text and still records the owed report (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.emitAssistant(first.sessionId, "Launching the reviews now.", "progress", first.opRef);
+	port.emitTool(first.sessionId, { toolName: "task", args: { tasks: [{ id: "Review", await: true }] } });
+	port.emitToolEnd(first.sessionId, "task");
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "yielded turn did not settle");
+	expect(terminal).toEqual(["Launching the reviews now."]);
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("text=interim"))).toBe(true);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
+});
+
+test("a run cancelled right after a tool result is not a yield: its lost reply is still reported (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, first } = await wedgedHarness(port, "lane_report");
+	port.emitTool(first.sessionId, { toolName: "bash" });
+	port.emitToolEnd(first.sessionId, "bash");
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", {
+		outcome: { kind: "stopped", reason: "cancelled" },
+		receiptState: "missing",
+	});
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"a cancelled run was not held for recovery",
+	);
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("internal update");
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded"))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+test("a tool-boundary end whose receipt exists is not a yield: its late answer is delivered once (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.emitTool(first.sessionId, { toolName: "bash" });
+	port.emitToolEnd(first.sessionId, "bash");
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "");
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"a present receipt with pending output was not held for recovery",
+	);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded"))).toBe(false);
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late durable answer");
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "the late answer did not settle");
+	expect(terminal).toEqual(["late durable answer"]);
+	expect(failures).toEqual([]);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+test("agent-owned lifecycle buffered before the turn's relay dies is still reported (#993)", async () => {
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	await harness(port, {}, (line) => logs.push(line));
+	enqueue("dead-relay-early", "start background work");
+	await manager!.notifyInbound(KEY);
+	const send = port.sends[0]!;
+	const tail = port.tailsOf(send.sessionId)[0]!;
+	tail.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false });
+	tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => logs.filter((line) => line.startsWith("agent_run_lifecycle_buffered ")).length === 2,
+		"the early agent-owned pair was not buffered",
+	);
+	// The relay dies before the owned terminal frame: the turn settles by status.
+	port.complete(send.opRef, "working");
+	port.killRelay(send.opRef);
+	await eventually(() => manager!.state(KEY) === "idle", "the turn did not settle after relay death");
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_autonomous_end ")),
+		"the buffered continuation was dropped",
+	);
+});
+
+test("agent-owned lifecycle buffered before a broker-generation fence is never replayed (#993)", async () => {
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	let generation = 0;
+	await harness(port, {}, (line) => logs.push(line), { brokerGeneration: () => generation });
+	enqueue("fenced-early", "start background work");
+	await manager!.notifyInbound(KEY);
+	const send = port.sends[0]!;
+	const start = { kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false } as const;
+	port.tailsOf(send.sessionId)[0]!.emit(start);
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_lifecycle_buffered ")),
+		"the early agent-owned start was not buffered",
+	);
+	generation = 1;
+	await manager!.onBrokerGeneration(1);
+	expect(logs.some((line) => line.startsWith("broker_generation_fenced "))).toBe(true);
+	port.complete(send.opRef, "working");
+	await manager!.reconcile(KEY);
+	await eventually(() => manager!.state(KEY) === "idle", "the fenced turn did not settle");
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_observer_open ")),
+		"no observer was armed at settlement",
+	);
+	// The new broker's tail reports an end with no start of its own: the stale
+	// buffered start must not have marked the observer active.
+	const tail = port.tailsOf(send.sessionId).at(-1)!;
+	tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_unattributed_end ")),
+		"the end was not treated as unattributed",
+	);
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(false);
+});
+
+test("an assistant message after the last tool result is not a yield: a lost reply still gets the resend notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, first } = await wedgedHarness(port);
+	port.emitTool(first.sessionId, { toolName: "read" });
+	port.emitToolEnd(first.sessionId, "read");
+	// The final assistant message carried no reportable text and its receipt never arrives.
+	port.emitAssistant(first.sessionId, "", "final-empty", first.opRef);
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"a lost final reply was not held for recovery",
+	);
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("Send the request again");
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded"))).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable") && line.includes("notice=resend"))).toBe(
+		true,
+	);
+});
+
+test("an internal report turn whose reply is genuinely lost never asks the user to resend (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"terminal_ok with pending output was not held",
+	);
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("[turn completed]");
+	expect(terminal[0]).toContain("internal update");
+	expect(terminal[0]).not.toContain("Send the request again");
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable") && line.includes("notice=internal"))).toBe(
+		true,
+	);
+	expect(port.sends).toHaveLength(1);
+});
+
 test("terminal text recovery is bounded by attempts and rechecks, then stops", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { terminal, first } = await caseB(port);
@@ -7037,8 +7459,76 @@ async function agentObserverFixture() {
 	};
 }
 
-for (const outcome of ["terminated", "already_gone"] as const)
-	test(`confirmed stalled-host exit (${outcome}) closes an active observer before unavailable post-stop probes`, async () => {
+test("a host that still owes a yield's continuation report is never retired as idle (#993)", async () => {
+	const f = await agentObserverFixture();
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
+	f.advance(AGENT_RUN_MAX_MS + 10 * MINUTE);
+	await f.sweep();
+	expect(f.logs.some((line) => line.startsWith("persona_host_retired "))).toBe(false);
+	database!.core.metaDelete(`agent_run_owed:${KEY}`);
+	f.advance(MINUTE);
+	await f.sweep();
+	expect(f.logs.some((line) => line.startsWith("persona_host_retired "))).toBe(true);
+});
+
+test("a host that exits with an owed report reports it, consuming the debt (#993)", async () => {
+	const f = await agentObserverFixture();
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
+	// The host exits; the continuation may have written its answer to the saved history first.
+	f.port.setSessionState(f.send.sessionId, { live: false });
+	await f.sweep();
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	expect(
+		f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ") && line.includes("reason=host_gone")),
+	).toBe(true);
+});
+
+test("an owed marker whose trigger was pruned does not hold back agent-run reports (#993)", async () => {
+	const f = await agentObserverFixture();
+	// Retention removed the long-settled yielded trigger; its marker survived.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, "gw-p-pruned"]));
+	f.end();
+	await eventually(() => f.noticeTimers.size === 1, "notice debounce was not armed");
+	f.fireNotice();
+	await eventually(
+		() => f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"the report was held back by a pruned trigger",
+	);
+	expect(f.logs.some((line) => line.includes("reason=yield_unsettled"))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+test("an agent-run report waits for an unsettled yielded turn, then consumes its debt (#993)", async () => {
+	const f = await agentObserverFixture();
+	enqueue("yielded-turn", "continue the work");
+	await manager!.notifyInbound(KEY);
+	const yielded = f.port.sends[1]!;
+	// A yield was classified for this turn, but its settlement has not committed.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([yielded.sessionId, 0, yielded.opRef]));
+	f.end();
+	await eventually(() => f.noticeTimers.size === 1, "notice debounce was not armed");
+	f.fireNotice();
+	await eventually(
+		() => f.logs.some((line) => line.includes("agent_run_notice_deferred") && line.includes("reason=yield_unsettled")),
+		"the report did not wait for the yielded turn",
+	);
+	expect(f.logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+	f.port.complete(yielded.opRef, "");
+	await eventually(() => database!.inbox.turnRow(yielded.opRef)?.turn_state === "done", "yielded turn did not settle");
+	await f.sweep();
+	await eventually(
+		() => f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"the deferred report was not enqueued",
+	);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+for (const [outcome, owed] of [
+	["terminated", false],
+	["already_gone", false],
+	["terminated", true],
+] as const)
+	test(`confirmed stalled-host exit (${outcome}) closes an active observer before unavailable post-stop probes${owed ? ", settling an owed yield report (#993)" : ""}`, async () => {
 		const f = await agentObserverFixture();
 		const active = manager!;
 		enqueue("joined-turn", "continue the work");
@@ -7088,9 +7578,20 @@ for (const outcome of ["terminated", "already_gone"] as const)
 			attaches++;
 			return await attach(input);
 		};
+		// An earlier yield still owes its continuation's report when the gateway cuts the host off:
+		// the cutoff reports it rather than dropping it.
+		if (owed) database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
 		await active.tick(KEY);
 		await active.reconcile(KEY);
 		expect(exited).toBe(true);
+		if (owed) {
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+			expect(f.logs.some((line) => /^agent_run_notice_(enqueued|coalesced) .*reason=gateway_exit/.test(line))).toBe(
+				true,
+			);
+			// The rest covers the observer's own debounce, which reports nothing.
+			return;
+		}
 		expect(f.logs.some((line) => line.startsWith("stalled_turn_post_stop_status_unavailable "))).toBe(true);
 		expect(database!.inbox.turnRow(joined.opRef)).toMatchObject({
 			turn_state: "done",
