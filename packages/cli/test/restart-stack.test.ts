@@ -2414,6 +2414,238 @@ test("recovered-broker continuation preserves the terminal-delivery ACK barrier 
 	}
 });
 
+async function startBaseGatewayServer(socketPath: string, options: { supportsTerminalDeliveries?: boolean } = {}) {
+	const state = {
+		brokerRunning: true,
+		terminalDeliveriesSettled: true,
+		gatewayRestarted: false,
+	};
+	const requests: {
+		verb: string;
+		brokerRunning: boolean;
+		gatewayRestarted: boolean;
+		terminalDeliveriesSettled: boolean;
+	}[] = [];
+	const listener = Bun.listen<{ buffer: string }>({
+		unix: socketPath,
+		socket: {
+			open(socket) {
+				socket.data = { buffer: "" };
+			},
+			data(socket, data) {
+				socket.data.buffer += Buffer.from(data).toString("utf8");
+				let newline = socket.data.buffer.indexOf("\n");
+				while (newline >= 0) {
+					const frame = JSON.parse(socket.data.buffer.slice(0, newline)) as {
+						type?: string;
+						id?: string;
+						verb?: string;
+						params?: unknown;
+					};
+					socket.data.buffer = socket.data.buffer.slice(newline + 1);
+					if (frame.type === "hello") {
+						socket.write(
+							`${JSON.stringify({ v: "1.0", type: "negotiated", payload: { profileVersion: "1.0", capabilities: [] } })}\n`,
+						);
+					} else if (frame.type === "request") {
+						const verb = frame.verb ?? "";
+						requests.push({
+							verb,
+							brokerRunning: state.brokerRunning,
+							gatewayRestarted: state.gatewayRestarted,
+							terminalDeliveriesSettled: state.terminalDeliveriesSettled,
+						});
+						const write = (body: Record<string, unknown>) => socket.write(`${JSON.stringify({ v: "1.0", ...body })}\n`);
+						const fail = (code: "verb_failed" | "unknown_verb", message: string) =>
+							write({ type: "error", id: frame.id, error: new ProtocolError(code, message).toPayload() });
+						if (verb === "gateway.restart.prepare") {
+							if (!state.brokerRunning) fail("verb_failed", "restart drain timed out waiting for persona turns");
+							else if (!state.terminalDeliveriesSettled)
+								fail("verb_failed", "terminal delivery acknowledgement was not confirmed before restart");
+							else write({ type: "response", id: frame.id, result: { ready: true, drained: true } });
+						} else if (verb === "gateway.restart.terminalDeliveries") {
+							if (options.supportsTerminalDeliveries === true) {
+								if (!state.terminalDeliveriesSettled)
+									fail("verb_failed", "terminal delivery acknowledgement was not confirmed before restart");
+								else write({ type: "response", id: frame.id, result: { ready: true } });
+							} else {
+								fail("unknown_verb", `unknown verb: ${verb}`);
+							}
+						} else if (verb === "gateway.restart.cancel") {
+							write({ type: "response", id: frame.id, result: { cancelled: true } });
+						} else {
+							fail("unknown_verb", `unknown verb: ${verb}`);
+						}
+					}
+					newline = socket.data.buffer.indexOf("\n");
+				}
+			},
+		},
+	});
+	return { state, requests, stop: () => listener.stop(true) };
+}
+
+async function runBaseGatewayUpdate(
+	options: { terminalDeliveriesUnsettled?: boolean; supportsTerminalDeliveries?: boolean } = {},
+) {
+	const { home, cleanup } = await tempHome();
+	const binDir = join(home, "bin");
+	await mkdir(binDir);
+	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
+	const socketPath = join(home, "gateway.sock");
+	const gateway = await startBaseGatewayServer(socketPath, options);
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	let gatewayLease: Lease | undefined;
+	let brokerRunning = true;
+	const commands: string[][] = [];
+	let gatewayReceiptAtRestart: Awaited<ReturnType<typeof readRestartReceipt>>;
+	let clock = Date.now();
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-base-gateway-to-head-cli",
+			trigger: "update",
+			platform: "linux",
+			uid: 1000,
+			binDir,
+			gatewaySocketPath: socketPath,
+			env: { ...process.env, HOME: home },
+			unitDir: join(home, "systemd", "user"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					brokerRunning = false;
+					gateway.state.brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command[0] === "systemctl" && command.includes("start") && command.includes("gajaeway-broker.service")) {
+					brokerLease = await acquireLease(home, "broker");
+					brokerRunning = true;
+					gateway.state.brokerRunning = true;
+					if (options.terminalDeliveriesUnsettled) gateway.state.terminalDeliveriesSettled = false;
+					return 0;
+				}
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-gateway.service")) {
+					gateway.state.gatewayRestarted = true;
+					gatewayReceiptAtRestart = await readRestartReceipt(home);
+					gatewayLease = await acquireLease(home, "gateway");
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : undefined;
+				if (label === "dev.gajaeway.gateway") return gatewayLease === undefined ? undefined : { pid: process.pid };
+				return undefined;
+			},
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			binaryModifiedAt: async () => clock - 10_000,
+			verifyTimeoutMs: 5_000,
+			pollMs: 1_000,
+		});
+		const cleanupAll = async () => {
+			gateway.stop();
+			await brokerLease?.release();
+			await gatewayLease?.release();
+			await cleanup();
+		};
+		return { receipt, commands, gateway, gatewayReceiptAtRestart, cleanup: cleanupAll, home };
+	} catch (error) {
+		gateway.stop();
+		await brokerLease?.release();
+		await gatewayLease?.release();
+		await cleanup();
+		throw error;
+	}
+}
+
+test("base-gateway-to-head-CLI update falls back to prepare terminal-delivery barrier and completes the gateway restart", async () => {
+	const fixture = await runBaseGatewayUpdate();
+	try {
+		const { receipt, commands, gateway, gatewayReceiptAtRestart } = fixture;
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
+		const terminalDeliveriesIndex = gateway.requests.findIndex(
+			(request) => request.verb === "gateway.restart.terminalDeliveries",
+		);
+		expect(terminalDeliveriesIndex).toBeGreaterThanOrEqual(0);
+		const fallbackPrepare = gateway.requests
+			.slice(terminalDeliveriesIndex + 1)
+			.find((request) => request.verb === "gateway.restart.prepare" && !request.gatewayRestarted);
+		expect(fallbackPrepare).toBeDefined();
+		expect(fallbackPrepare?.brokerRunning).toBe(true);
+		expect(fallbackPrepare?.gatewayRestarted).toBe(false);
+		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		expect(commands).toContainEqual(["systemctl", "--user", "restart", "gajaeway-gateway.service"]);
+		expect(gatewayStep?.result).toBe("ok");
+		expect(gatewayReceiptAtRestart?.state).toBe("running");
+		expect(gatewayReceiptAtRestart?.drainPrepared).toBe(true);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(
+			gateway.requests.some((request) => request.verb === "gateway.restart.cancel" && request.gatewayRestarted),
+		).toBe(true);
+		expect(
+			gateway.requests.some((request) => request.verb === "gateway.restart.cancel" && !request.gatewayRestarted),
+		).toBe(false);
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("base-gateway-to-head-CLI update fails closed when the fallback prepare terminal-delivery barrier is unsettled", async () => {
+	const fixture = await runBaseGatewayUpdate({ terminalDeliveriesUnsettled: true });
+	try {
+		const { receipt, commands, gateway } = fixture;
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
+		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		const terminalDeliveriesIndex = gateway.requests.findIndex(
+			(request) => request.verb === "gateway.restart.terminalDeliveries",
+		);
+		expect(terminalDeliveriesIndex).toBeGreaterThanOrEqual(0);
+		const fallbackPrepare = gateway.requests
+			.slice(terminalDeliveriesIndex + 1)
+			.find((request) => request.verb === "gateway.restart.prepare" && !request.gatewayRestarted);
+		expect(fallbackPrepare?.terminalDeliveriesSettled).toBe(false);
+		expect(commands).not.toContainEqual(["systemctl", "--user", "restart", "gajaeway-gateway.service"]);
+		expect(gatewayStep?.result).toBe("failed");
+		expect(gatewayStep?.detail).toContain("terminal delivery acknowledgement was not confirmed");
+		expect(adapterStep?.result).toBe("skipped");
+		expect(receipt.state).toBe("failed");
+		expect(receipt.drainReleasePending).toBeUndefined();
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
+test("head-gateway terminalDeliveries RPC is used directly without the prepare fallback", async () => {
+	const fixture = await runBaseGatewayUpdate({ supportsTerminalDeliveries: true });
+	try {
+		const { receipt, gateway, gatewayReceiptAtRestart } = fixture;
+		const terminalDeliveriesIndex = gateway.requests.findIndex(
+			(request) => request.verb === "gateway.restart.terminalDeliveries",
+		);
+		expect(terminalDeliveriesIndex).toBeGreaterThanOrEqual(0);
+		const prepareAfter = gateway.requests
+			.slice(terminalDeliveriesIndex + 1)
+			.find((request) => request.verb === "gateway.restart.prepare" && !request.gatewayRestarted);
+		expect(prepareAfter).toBeUndefined();
+		expect(gatewayReceiptAtRestart?.state).toBe("running");
+		expect(receipt.state).toBe("failed");
+		expect(receipt.drainReleasePending).toBeUndefined();
+	} finally {
+		await fixture.cleanup();
+	}
+});
+
 test("recoverRestartStack accepts a failed receipt with a pending drain release", async () => {
 	const { home, cleanup } = await tempHome();
 	try {

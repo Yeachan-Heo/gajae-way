@@ -452,6 +452,7 @@ async function prepareGatewayRestartDrain(
 		if (error instanceof ProtocolError && error.code === "unknown_verb") throw error;
 		throw new Error(`gateway restart drain failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	let usePrepareForTerminalDeliveries = false;
 	return {
 		superseded: superseded.signal,
 		assertActive: async () => {
@@ -470,19 +471,41 @@ async function prepareGatewayRestartDrain(
 			if (result.ready !== true || result.drained !== true) throw new Error("gateway restart drain ownership was lost");
 		},
 		assertTerminalDeliveries: async () => {
-			if (superseded.signal.aborted)
-				throw superseded.signal.reason instanceof Error
-					? superseded.signal.reason
-					: new Error("gateway restart drain was superseded");
-			const result = await client.request<{ ready?: unknown }>("gateway.restart.terminalDeliveries", {
+			const assertNotSuperseded = (): void => {
+				if (superseded.signal.aborted)
+					throw superseded.signal.reason instanceof Error
+						? superseded.signal.reason
+						: new Error("gateway restart drain was superseded");
+			};
+			assertNotSuperseded();
+			if (!usePrepareForTerminalDeliveries) {
+				let dedicated: { ready?: unknown } | undefined;
+				try {
+					dedicated = await client.request<{ ready?: unknown }>("gateway.restart.terminalDeliveries", {
+						restartId,
+						waitMs: RESTART_DRAIN_WAIT_MS,
+					});
+				} catch (error) {
+					if (!(error instanceof ProtocolError && error.code === "unknown_verb")) throw error;
+					// Gateways predating the dedicated RPC still enforce the same
+					// terminal-delivery ACK barrier inside restart prepare once the
+					// broker is restored. Re-check there instead of skipping it.
+					usePrepareForTerminalDeliveries = true;
+				}
+				if (dedicated !== undefined) {
+					assertNotSuperseded();
+					if (dedicated.ready !== true) throw new Error("gateway did not confirm terminal delivery acknowledgements");
+					return;
+				}
+			}
+			assertNotSuperseded();
+			const result = await client.request<{ ready?: unknown; drained?: unknown }>("gateway.restart.prepare", {
 				restartId,
 				waitMs: RESTART_DRAIN_WAIT_MS,
 			});
-			if (superseded.signal.aborted)
-				throw superseded.signal.reason instanceof Error
-					? superseded.signal.reason
-					: new Error("gateway restart drain was superseded");
-			if (result.ready !== true) throw new Error("gateway did not confirm terminal delivery acknowledgements");
+			assertNotSuperseded();
+			if (result.ready !== true || result.drained !== true)
+				throw new Error("gateway did not confirm terminal delivery acknowledgements");
 		},
 		cancel: async () => {
 			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>("gateway.restart.cancel", {
