@@ -1717,7 +1717,6 @@ export class BrokerSessionPort implements SessionPort {
 		};
 		for (;;) {
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
-			if (retryingBusy && this.#now() >= deadline) throwDeadlineExpired(false);
 			if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
 				throwDeadlineExpired(!retryingBusy);
 			if (retryingBusy) {
@@ -1737,7 +1736,6 @@ export class BrokerSessionPort implements SessionPort {
 				this.#releaseOperation(intent);
 				throw error;
 			}
-			if (retryingBusy && this.#now() >= deadline) throwDeadlineExpired(false);
 			if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
 				throwDeadlineExpired(!retryingBusy);
 			let response: RelayResponse;

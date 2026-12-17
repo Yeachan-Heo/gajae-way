@@ -2031,8 +2031,8 @@ test("send surfaces `busy` once the bounded wait is exhausted, never having sent
 	await expect(
 		port.send({ sessionId: "sdk-1", repo, text: "hi", opRef: "gw-p-busy2", busyWaitMs: 5_000 }),
 	).rejects.toThrow(/busy/);
-	// Attempts at 0s, 2s, 4s; the retry after 4s would write past the 5s deadline, so it stops.
-	expect(sends).toBe(3);
+	// Attempts at 0s, 2s, 4s, 6s; the 6s refusal lands past the 5s deadline and surfaces.
+	expect(sends).toBe(4);
 });
 
 test("send enforces an absolute deadline across busy re-arms and never writes after expiry", async () => {
