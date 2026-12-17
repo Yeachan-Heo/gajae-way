@@ -57,10 +57,22 @@ export async function startWatcher(
 			watcherPathKey(canonical, caseInsensitive) !== actualKey
 		);
 	};
+	// A forced case-sensitive match must not accept an on-disk entry whose spelling differs,
+	// even when the underlying volume folds case (for example APFS/HFS+ on macOS).
+	const hasExactDirectoryEntry = async (path: string) => {
+		if (caseInsensitive) return true;
+		try {
+			return (await readdir(dirname(path))).includes(basename(path));
+		} catch {
+			return false;
+		}
+	};
 	const locateCheckpoint = async (declared: string) => {
 		const tryPath = async (candidate: string) => {
 			try {
-				return { path: candidate, stat: await lstat(candidate) };
+				const stat = await lstat(candidate);
+				if (!(await hasExactDirectoryEntry(candidate))) return undefined;
+				return { path: candidate, stat };
 			} catch {
 				return undefined;
 			}
@@ -162,14 +174,26 @@ export async function startWatcher(
 				await reconcileCheckpoints(matched);
 				return;
 			}
+			let info: Awaited<ReturnType<typeof lstat>>;
 			try {
-				const info = await lstat(eventPath);
-				baselines.set(matched, fingerprint(info));
-				if (info.isSymbolicLink()) {
+				info = await lstat(eventPath);
+				if (!(await hasExactDirectoryEntry(eventPath))) {
 					await reconcileCheckpoints(matched);
 					return;
 				}
 			} catch {
+				await reconcileCheckpoints(matched);
+				return;
+			}
+			// FSEvents may replay an event for a file that existed before activation; only a
+			// changed fingerprint relative to the activation baseline is a real checkpoint write.
+			const next = fingerprint(info);
+			if (next === baselines.get(matched)) {
+				await reconcileCheckpoints(matched);
+				return;
+			}
+			baselines.set(matched, next);
+			if (info.isSymbolicLink()) {
 				await reconcileCheckpoints(matched);
 				return;
 			}

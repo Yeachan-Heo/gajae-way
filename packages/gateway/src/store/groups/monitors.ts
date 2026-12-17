@@ -380,6 +380,7 @@ export class MonitorsGroup {
 			contextRollTokens?: number | null;
 			publicationJson?: string | null;
 			changeOnlyPolicy?: boolean;
+			createdAt?: string;
 		},
 	): void {
 		this.#db
@@ -396,7 +397,7 @@ export class MonitorsGroup {
 				row.overlap ?? "queue",
 				row.channelTargetJson,
 				row.enabled ? 1 : 0,
-				new Date().toISOString(),
+				row.createdAt ?? new Date().toISOString(),
 				row.instruction,
 				row.modelJson,
 				row.serviceTier,

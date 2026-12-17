@@ -236,6 +236,7 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: record.changeOnlyPolicy,
+				createdAt: record.createdAt,
 			});
 			if (spec.reportTo !== undefined) {
 				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));

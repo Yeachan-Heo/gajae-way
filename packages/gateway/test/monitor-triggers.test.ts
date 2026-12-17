@@ -494,6 +494,43 @@ test("watcher checkpoint matching stays exact on case-sensitive volumes", async 
 	}
 });
 
+test("watcher exact matching does not recover a pre-existing case-variant checkpoint", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-exact-")));
+	try {
+		const declared = join(root, "READY");
+		await writeFile(join(root, "ready"), "variant");
+		const states: Record<string, "armed" | "settled"> = { [declared]: "armed" };
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+			{
+				get: (source) => states[source],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			false,
+		);
+		try {
+			await writeFile(join(root, "other"), "unrelated");
+			await Bun.sleep(80);
+			expect(fired).toEqual([]);
+			expect(states).toEqual({ [declared]: "armed" });
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("watcher recovery persists settled only on confirmed admission or identical receipt", async () => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
 	const rejected = join(root, "rejected");
