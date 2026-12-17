@@ -330,6 +330,31 @@ describe("monitor rows", () => {
 		expect(row?.fields.outcome).toBe("✓ delivered");
 		expect(row?.tone).toBe("ok");
 	});
+	test("renders standalone publication targets and publication modes on monitor rows", async () => {
+		const target = MONITOR.channelTarget!;
+		const cases = [
+			{
+				monitor: { ...MONITOR, channelTarget: null, publication: { kind: "target" as const, target } },
+				expected: "target — discord channel · 1493…5762",
+			},
+			{
+				monitor: { ...MONITOR, channelTarget: null, publication: { kind: "none" as const } },
+				expected: "none — no external publication",
+			},
+			{
+				monitor: { ...MONITOR, channelTarget: null, publication: { kind: "owner" as const } },
+				expected: "owner — configured owner target",
+			},
+		];
+		for (const { monitor, expected } of cases) {
+			const state = await snapshot({
+				"monitor.list": { monitors: [monitor], schedules: { [MONITOR.monitorId]: MONITOR_SCHEDULE } },
+				"monitor.inspect": { monitor, schedule: MONITOR_SCHEDULE, recentEvents: [] },
+			});
+			expect(state.monitors.rows[0]?.fields.target).toBe(expected);
+		}
+	});
+
 	test("a protocol-recovered delivery is marked eventual and its latency is an impact proxy", async () => {
 		const state = await snapshot({
 			"monitor.inspect": {
@@ -537,5 +562,44 @@ describe("buildMonitorConsequence", () => {
 			FIXED_NOW,
 		);
 		expect(consequence.facts.find((fact) => fact.label === "Posts to")?.value).toBe("nowhere — no channel target");
+	});
+
+	test("renders a standalone publication target instead of no channel target", async () => {
+		const target = MONITOR.channelTarget!;
+		const consequence = await buildMonitorConsequence(
+			stub({
+				"monitor.inspect": {
+					monitor: {
+						...MONITOR,
+						channelTarget: null,
+						publication: { kind: "target", target },
+					},
+					schedule: MONITOR_SCHEDULE,
+					recentEvents: [],
+				},
+			}).request,
+			MONITOR.monitorId,
+			{ summary: "Remove a monitor", action: "Remove", consequence: "gone" },
+			FIXED_NOW,
+		);
+		expect(consequence.facts.find((fact) => fact.label === "Posts to")?.value).toBe(
+			"target — discord channel · 1493…5762",
+		);
+	});
+
+	test("renders publication:none without falling back to the channel target text", async () => {
+		const consequence = await buildMonitorConsequence(
+			stub({
+				"monitor.inspect": {
+					monitor: { ...MONITOR, channelTarget: null, publication: { kind: "none" } },
+					schedule: MONITOR_SCHEDULE,
+					recentEvents: [],
+				},
+			}).request,
+			MONITOR.monitorId,
+			{ summary: "Remove a monitor", action: "Remove", consequence: "gone" },
+			FIXED_NOW,
+		);
+		expect(consequence.facts.find((fact) => fact.label === "Posts to")?.value).toBe("none — no external publication");
 	});
 });

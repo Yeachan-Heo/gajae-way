@@ -329,6 +329,69 @@ test("watcher checkpoints debounce independently and ignore unrelated writes", a
 	}
 });
 
+test("watcher checkpoints ignore pre-existing files and unrelated writes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-stale-")));
+	try {
+		const stale = join(root, "a");
+		const fresh = join(root, "b");
+		await writeFile(stale, "already-present");
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([stale, fresh]),
+		);
+		try {
+			await writeFile(join(root, "other"), "unrelated");
+			await Bun.sleep(120);
+			expect(fired).toEqual([]);
+			await writeFile(fresh, "ready");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([fresh]);
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoint matching canonicalizes symlinked root spellings", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-real-")));
+	const aliasParent = await mkdtemp(join(tmpdir(), "checkpoint-alias-"));
+	const aliasRoot = join(aliasParent, "root");
+	try {
+		await symlink(root, aliasRoot);
+		const declared = join(aliasRoot, "a");
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+		);
+		try {
+			await Promise.all([writeFile(join(root, "a"), "ready"), writeFile(join(root, "other"), "ready")]);
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([declared]);
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(aliasParent, { recursive: true, force: true });
+	}
+});
+
 test("watcher checkpoint matching follows case-insensitive volume semantics and ignores symlink leaves", async () => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-")));
 	try {

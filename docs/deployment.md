@@ -109,7 +109,7 @@ gajaeway ops restart-stack --status
 
 Before census, stop the gateway service and disable managed startup for the entire cutover window; follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) and retain its census and cutover evidence. The final restart loads a missing macOS LaunchAgent from its plist, including `dev.gajaeway.broker` once its provision manifest exists.
 
-Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 46; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
+Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 49; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
 
 ## Home and configuration
 
@@ -237,6 +237,25 @@ Provision the private directory with `gajaeway setup --broker-agent` while the b
 Provisioning uses the `broker` lease and journaled generations under `broker/provision/`. A staged `gen-*` generation is swapped into the private agent directory while the old files are held in `prev-*`; a manifest records the generation and entry fingerprints. If provisioning is interrupted, the broker host or next provisioning command recovers the journal under the same lease by finishing the manifest-committed generation or rolling back to the previous files.
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.
+
+### GitHub access for work lanes
+
+With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private
+`GH_CONFIG_DIR` under `$GAJAEWAY_HOME/lane-gh/` keyed by the SHA-256 of the lane
+name. They do not inherit `GH_TOKEN` or `GITHUB_TOKEN`. Provision a separate bot
+identity there for authenticated PR operations. The owning conversation keeps
+its normal environment. Drain pre-upgrade live lanes first: an already running
+host cannot acquire a new environment by reconnecting to the gateway.
+
+The gateway puts `gh` and `git` wrappers first on the lane's `PATH` to reject
+PR merges, auto-merge requests and pushes to `main` or `dev`. Use explicit
+feature destinations such as `git push origin HEAD:refs/heads/my-feature`.
+Opaque API inputs and ambiguous pushes can be refused even for benign operations.
+These checks prevent mistakes, not hostile execution: a same-user process can
+change `PATH`, run other clients or use accessible credentials over the network.
+Git credential helpers and SSH are not isolated. For enforcement use a separate
+OS identity and bot credentials without merge rights, with server-side branch
+rules that the bot cannot bypass.
 
 ## Docker Compose
 
@@ -558,7 +577,7 @@ If a service command times out with an indeterminate outcome, the restart receip
 
 An update-triggered restart stops the broker, runs journaled `broker-agent provision --mode update` under the broker lease, then starts the broker. If provisioning is unrecoverable, the restart receipt says to run `gajaeway setup --broker-agent`; inspect the provision status before restarting. On Linux, the service manager names the broker unit `gajaeway-broker.service`; on macOS the supervisor uses `dev.gajaeway.broker`.
 
-`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 46; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
+`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 49, adding monitor coverage accounting, explicit publication choice for monitor external delivery, opt-in monitor change-only publication policy with persisted authored facts, and outbox fact reservations/confirmations/associations; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 
 ## Speech gate
 

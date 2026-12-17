@@ -4,6 +4,7 @@ import {
 	type ChatMessagePayload,
 	eventTypeOrigin,
 	isSilentOutput,
+	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -154,14 +155,23 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly procedure?: string;
 	readonly digest?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
+	readonly changeOnlyPolicy?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
+	lines.push(MONITOR_AUTHORING_REPORT_RULE);
+	if (input.changeOnlyPolicy) {
+		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
+		const msg2 = "Use consistent keys (e.g., 'repo-A/pr/42/merge') and distinct revisions ";
+		const msg3 = "for each outcome (e.g., 'merged@abc123'). Identical pairs deliver once per ";
+		const msg4 = "audience; re-reports are recorded but not sent again.";
+		lines.push(msg1 + msg2 + msg3 + msg4);
+	}
+	const format = input.changeOnlyPolicy ? `{"eventId","note","factKey"?,"revision"?}` : `{"eventId","note"}`;
 	lines.push(
-		MONITOR_AUTHORING_REPORT_RULE,
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note"} entry per event: ${JSON.stringify(input.events)}`,
+		`Respond ONLY with a JSON array containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
 	);
 	return lines.join("\n");
 }
@@ -350,6 +360,26 @@ export interface MonitorSessionSafetyState {
 	pendingRoll: SessionRollReason | undefined;
 	/** Reason of the last roll actually performed. */
 	lastRoll: SessionRollReason | undefined;
+}
+
+/**
+ * Determine the effective external publication target based on the monitor's publication mode.
+ * Returns undefined if publication should not happen (kind: "none").
+ */
+function resolvePublicationTarget(
+	{ publication, channelTarget }: MonitorRecord,
+	ownerTarget: { readonly origin: OriginRef } | undefined,
+): MonitorChannelTarget | undefined {
+	if (!publication) return channelTarget ?? ownerTarget;
+
+	switch (publication.kind) {
+		case "none":
+			return undefined;
+		case "owner":
+			return ownerTarget;
+		case "target":
+			return publication.target;
+	}
 }
 
 export class MonitorPropagator {
@@ -577,6 +607,45 @@ export class MonitorPropagator {
 	}
 
 	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
+		return this.#submit(
+			monitorId,
+			eventType,
+			payload,
+			idempotencyKey === undefined ? undefined : { scope: "webhook", key: idempotencyKey },
+		);
+	}
+
+	/**
+	 * Admits a callback event idempotently by its stable source id and records any
+	 * callback context in the same transaction. A retried source event returns the
+	 * already-admitted event id without emitting or dispatching a second event.
+	 */
+	submitCallback(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		sourceEventId: string,
+		recordContext?: (tx: WriteTx) => void,
+	): string {
+		return this.#submit(monitorId, eventType, payload, {
+			scope: "callback",
+			key: sourceEventId,
+			...(recordContext ? { recordContext } : {}),
+		});
+	}
+
+	#submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotency?:
+			| {
+					readonly scope: "webhook" | "callback";
+					readonly key: string;
+					readonly recordContext?: (tx: WriteTx) => void;
+			  }
+			| undefined,
+	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
@@ -592,8 +661,13 @@ export class MonitorPropagator {
 				firedAt,
 				overlap: monitor.overlap,
 			};
-			if (idempotencyKey !== undefined) return this.#database.monitors.webhookAdmit(tx, idempotencyKey, row);
-			return { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			const admitted = idempotency
+				? idempotency.scope === "callback"
+					? this.#database.monitors.callbackAdmit(tx, idempotency.key, row)
+					: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
+				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			idempotency?.recordContext?.(tx);
+			return admitted;
 		});
 		if (!admission.created) return admission.eventId;
 		const { skippedBy } = admission;
@@ -1719,6 +1793,7 @@ export class MonitorPropagator {
 						guidance,
 						procedure: procedure.prompt,
 						digest,
+						changeOnlyPolicy: monitor.changeOnlyPolicy,
 						events: await Promise.all(
 							claimed.map(async (row) => ({
 								eventId: row.event_id,
@@ -2058,7 +2133,13 @@ export class MonitorPropagator {
 					if (!response.trim()) throw new Error("authoring response is empty");
 					protocolValidationActive = true;
 					for (const row of fenced) this.#emitStage(row, "dispatched");
-					const authored = parseAuthoredArray(response) as Array<{ eventId?: unknown; note?: unknown }>;
+					const authored = parseAuthoredArray(response) as Array<{
+						eventId?: unknown;
+						note?: unknown;
+						factKey?: unknown;
+						revision?: unknown;
+					}>;
+					const facts = new Map<string, { factKey: string; revision: string }>();
 					protocolResponseEntryCount = authored.length;
 					if (!Array.isArray(authored)) throw new Error("authoring response is not an array");
 					// Strict response contract: exactly one valid entry per claimed event —
@@ -2070,6 +2151,14 @@ export class MonitorPropagator {
 					for (const entry of authored) {
 						if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
 							throw new Error("authoring response entry missing eventId or note");
+						}
+						if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
+							const { factKey, revision } = entry;
+							if (typeof factKey !== "string" || !/^[\p{L}\p{N}\-._:/@+]{1,1024}$/u.test(factKey))
+								throw new Error("authoring response factKey is invalid");
+							if (typeof revision !== "string" || !/^[\p{L}\p{N}\-._@+]{1,512}$/u.test(revision))
+								throw new Error("authoring response revision is invalid");
+							facts.set(entry.eventId, { factKey, revision });
 						}
 						if (!claimedIds.has(entry.eventId)) {
 							throw new Error(`authoring response contains unknown event ${entry.eventId}`);
@@ -2094,6 +2183,7 @@ export class MonitorPropagator {
 							if (!row) continue;
 							const intentId = `monitor-event-intent:${entry.eventId}`;
 							const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
+							const fact = facts.get(entry.eventId);
 							let reportInserted = false;
 							const authoredOk = this.#database.transaction((tx) => {
 								const authored = this.#database.monitors.authorFenced(
@@ -2101,6 +2191,9 @@ export class MonitorPropagator {
 									entry.eventId as string,
 									leaseId,
 									entry.note as string,
+									false,
+									Date.now(),
+									fact,
 								);
 								if (!authored) return false;
 								if (!this.#database.memory.get(intentId))
@@ -2149,12 +2242,13 @@ export class MonitorPropagator {
 							});
 						}
 					dispatchPhase = "delivery";
-					// A monitor without its own channel target reports to the configured owner
-					// target when one exists: a personal agent's maintenance and event notes go
-					// to the owner by default rather than vanishing into the logs. With no
-					// target at all the event settles terminally as `authored_no_delivery`
-					// instead of pretending a delivery is still pending (issue #29 defect 3).
-					const target = monitor.channelTarget ?? this.#ownerTarget;
+					// Resolve the external publication target based on the monitor's publication mode.
+					// publication: "none" -> no external delivery (but internal reportTo still fires)
+					// publication: "owner" -> deliver to the configured owner target when one exists
+					// publication: "target" -> deliver to the explicitly named channel target
+					// Legacy monitors without publication migrate deterministically:
+					// channelTarget present -> { kind: "target" }, channelTarget null -> { kind: "owner" }
+					const target = resolvePublicationTarget(monitor, this.#ownerTarget);
 					if (!target) {
 						let noDeliveryRecorded = false;
 						for (const row of fenced) {
@@ -2236,28 +2330,57 @@ export class MonitorPropagator {
 						}
 					}
 					// Deliver only non-silent notes that contain information beyond the contract.
-					const deliveryText = validDeliveryEntries.map((entry) => entry.note).join("\n");
-					if (deliveryText.length > 0) {
+					if (validDeliveryEntries.length > 0) {
 						const origin = target.origin;
-						const payload = monitorDelivery(monitor, origin, batchId, deliveryId, deliveryText);
+						const audience = originKey(origin);
+						const suppressed = new Set<string>();
 						const preparedAt = this.#now();
-						const admitted = this.#database.transaction((tx) => {
+						const payload = this.#database.transaction((tx) => {
 							for (const { event_id: eventId } of fenced) {
 								this.#database.core.assertNotQuarantined("monitor", eventId);
-								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return false;
+								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return;
 							}
-							return this.#database.outbox.enqueue(
+							const notes: string[] = [];
+							for (const { eventId, note } of validDeliveryEntries) {
+								const fact = facts.get(eventId);
+								if (
+									!fact ||
+									this.#database.outbox.reserveMonitorFact(
+										tx,
+										deliveryId,
+										monitor.monitorId,
+										audience,
+										fact.factKey,
+										fact.revision,
+									)
+								) {
+									notes.push(note);
+								} else if (
+									this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId)
+								) {
+									suppressed.add(eventId);
+								}
+							}
+							if (!notes.length) return;
+							const message = monitorDelivery(target, origin, batchId, deliveryId, notes.join("\n"));
+							const admitted = this.#database.outbox.enqueue(
 								tx,
 								{
 									deliveryId,
 									turnId: batchId,
-									originKey: originKey(origin),
-									payloadJson: JSON.stringify(payload),
+									originKey: audience,
+									payloadJson: JSON.stringify(message),
 								},
 								preparedAt,
 							);
+							if (!admitted) throw new Error("monitor delivery already exists");
+							return message;
 						});
-						if (!admitted) return;
+						for (const row of fenced) if (suppressed.has(row.event_id)) this.#emitStage(row, "authored_no_delivery");
+						if (!payload) {
+							if (suppressed.size && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
+							return;
+						}
 						this.#delivery.markInflight(deliveryId);
 						// Push to live adapters NOW: without this the note sat in the ledger
 						// until the next adapter reconnect flushed redeliveries (live finding:
@@ -3242,9 +3365,10 @@ export class MonitorPropagator {
 					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 					return false;
 				}
-				const target = monitor?.channelTarget ?? this.#ownerTarget;
+				const target = monitor ? resolvePublicationTarget(monitor, this.#ownerTarget) : this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				const storedFact = this.#database.monitors.authoredFact(eventId);
 				// An admitted delivery can still settle after its monitor disappears.
 				if (!monitor && needsDelivery) {
 					if (
@@ -3282,7 +3406,22 @@ export class MonitorPropagator {
 					// cannot settle siblings still missing their delivery.
 					batchId = crypto.randomUUID();
 					const deliveryId = crypto.randomUUID();
-					recovered = monitorDelivery(monitor, target.origin, batchId, deliveryId, storedOutput);
+					if (
+						storedFact &&
+						!this.#database.outbox.reserveMonitorFact(
+							tx,
+							deliveryId,
+							monitor.monitorId,
+							originKey(target.origin),
+							storedFact.factKey,
+							storedFact.revision,
+						)
+					) {
+						terminalStage = "authored_no_delivery";
+						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
+						return false;
+					}
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
 					this.#database.outbox.enqueue(
 						tx,
 						{
@@ -3359,7 +3498,7 @@ export class MonitorPropagator {
 		note: string,
 	): boolean {
 		if (isSilentNote(note)) return false;
-		if (!monitor.channelTarget && !this.#ownerTarget) return true;
+		if (!resolvePublicationTarget(monitor, this.#ownerTarget)) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}
 	#isContractEcho(
@@ -3790,13 +3929,13 @@ function sameAuthoringTurn(left: AuthoringTurnPointer, right: AuthoringTurnPoint
 }
 
 function monitorDelivery(
-	monitor: MonitorRecord,
+	target: MonitorChannelTarget,
 	origin: OriginRef,
 	turnId: string,
 	deliveryId: string,
 	text: string,
 ): ChatMessagePayload {
-	const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
 	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
 }
 

@@ -148,6 +148,7 @@ import {
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
+import type { WriteTx } from "../store/tx";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -429,6 +430,9 @@ async function applyConfigReload(
 		runtime.config = result.config;
 		runtime.personaSessions.setStallTimeoutMs(result.config.stallTimeoutMs);
 		runtime.personaSessions.setHostLimits(result.config.sessions);
+		if (result.changed.includes("locale")) {
+			runtime.personaSessions.setDefaultLocale(result.config.locale ?? "en");
+		}
 		if (result.changed.includes("model") && result.config.model) {
 			runtime.personaSessions.setSessionModel(result.config.model);
 			runtime.monitors.setDefaultModel(result.config.model);
@@ -607,10 +611,13 @@ function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
 			id?: unknown;
 			state?: unknown;
 			drainPrepared?: unknown;
+			drainReleasePending?: unknown;
 		};
 		return (
 			receipt.id === restartId &&
-			(receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+			(receipt.state === "indeterminate" ||
+				receipt.drainReleasePending === true ||
+				(receipt.state === "running" && receipt.drainPrepared === true))
 		);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -625,9 +632,14 @@ function persistedRestartDrainId(home: string): string | undefined {
 			id?: unknown;
 			state?: unknown;
 			drainPrepared?: unknown;
+			drainReleasePending?: unknown;
 		};
 		if (typeof receipt.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.id)) return undefined;
-		if (receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+		if (
+			receipt.state === "indeterminate" ||
+			receipt.drainReleasePending === true ||
+			(receipt.state === "running" && receipt.drainPrepared === true)
+		)
 			return receipt.id;
 		return undefined;
 	} catch {
@@ -1021,6 +1033,24 @@ const idleResetMismatchesLogged = new Set<string>();
  * it ends only the host and preserves the session history. Loopback and monitor
  * origins, active turns, and rows with no bound GJC session are never reset.
  */
+function parseRestartId(value: unknown): string {
+	if (typeof value !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(value))
+		throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+	return value;
+}
+
+function parseRestartWaitMs(value: unknown): number {
+	const waitMs = value ?? PERSONA_RESTART_DRAIN_WAIT_MS;
+	if (
+		typeof waitMs !== "number" ||
+		!Number.isSafeInteger(waitMs) ||
+		waitMs < 0 ||
+		waitMs > PERSONA_RESTART_DRAIN_MAX_WAIT_MS
+	)
+		throw new ProtocolError("invalid_params", "waitMs is outside the allowed drain interval");
+	return waitMs;
+}
+
 /** Bound restart timeout diagnostics well below the protocol frame limit. */
 export function formatRestartDrainBlockerDetail(
 	blockers: readonly {
@@ -1145,6 +1175,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		brokerAvailable: () => options.broker?.isAvailable ?? true,
 		// biome-ignore lint/style/noNonNullAssertion: broker is non-null when lambda is called
 		brokerLiveness: options.broker ? () => options.broker!.judgeLiveness() : undefined,
+		defaultLocale: (options.config.locale as "en" | "ko" | undefined) ?? "en",
 		onBindHold: ({ originKey, trigger, notice, reason }: PersonaBindHoldInput) => {
 			let origin: OriginRef;
 			try {
@@ -1843,19 +1874,38 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { stopping: true } });
 			await stop();
 			return;
+		case "gateway.restart.terminalDeliveries": {
+			const params = request.params as { restartId?: unknown; waitMs?: unknown } | undefined;
+			const restartId = params?.restartId === undefined ? undefined : parseRestartId(params.restartId);
+			const waitMs = parseRestartWaitMs(params?.waitMs);
+			if (restartId !== undefined) {
+				if (runtime.pendingOwnerRestartId !== undefined && runtime.pendingOwnerRestartId !== restartId)
+					throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
+				const owner = runtime.restartDrainOwners.get(restartId);
+				if (owner !== undefined && owner !== connection)
+					throw new ProtocolError("verb_failed", "restart drain is already owned by another supervisor");
+				if (
+					runtime.personaSessions.restartDrainId !== undefined &&
+					runtime.personaSessions.restartDrainId !== restartId
+				)
+					throw new ProtocolError("verb_failed", "restart drain ownership is no longer active");
+			}
+			const ready = await waitForRestartTerminalDeliveries(runtime, options.database, waitMs);
+			if (runtime.stopping)
+				throw new ProtocolError("gateway_shutting_down", "gateway stopped before terminal deliveries settled");
+			if (!ready) throw new ProtocolError("verb_failed", formatRestartDrainBlockerDetail([]));
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { ready: true },
+			});
+			return;
+		}
 		case "gateway.restart.prepare": {
 			const params = request.params as { restartId?: unknown; waitMs?: unknown } | undefined;
-			const restartId = params?.restartId;
-			const waitMs = params?.waitMs ?? PERSONA_RESTART_DRAIN_WAIT_MS;
-			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
-				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
-			if (
-				typeof waitMs !== "number" ||
-				!Number.isSafeInteger(waitMs) ||
-				waitMs < 0 ||
-				waitMs > PERSONA_RESTART_DRAIN_MAX_WAIT_MS
-			)
-				throw new ProtocolError("invalid_params", "waitMs is outside the allowed drain interval");
+			const restartId = parseRestartId(params?.restartId);
+			const waitMs = parseRestartWaitMs(params?.waitMs);
 			if (runtime.pendingOwnerRestartId !== undefined && runtime.pendingOwnerRestartId !== restartId)
 				throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
 			const owner = runtime.restartDrainOwners.get(restartId);
@@ -1866,7 +1916,12 @@ async function handleRequest(
 			runtime.restartDrainOwners.set(restartId, connection);
 			try {
 				const deadline = Date.now() + waitMs;
-				let outcome = await runtime.personaSessions.drainForRestart(restartId, waitMs);
+				// A repeated prepare for the same live drain only re-verifies the
+				// existing drain; re-entering the active-turn wait can block on
+				// broker-dependent recovery probes after the broker stopped.
+				const alreadyDrained =
+					runtime.personaSessions.restartDrainId === restartId && runtime.personaSessions.restartDrainDrained;
+				let outcome = alreadyDrained ? "drained" : await runtime.personaSessions.drainForRestart(restartId, waitMs);
 				if (
 					outcome === "drained" &&
 					!(await waitForRestartTerminalDeliveries(runtime, options.database, Math.max(0, deadline - Date.now())))
@@ -1900,9 +1955,7 @@ async function handleRequest(
 			return;
 		}
 		case "gateway.restart.cancel": {
-			const restartId = (request.params as { restartId?: unknown } | undefined)?.restartId;
-			if (typeof restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(restartId))
-				throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+			const restartId = parseRestartId((request.params as { restartId?: unknown } | undefined)?.restartId);
 			const owner = runtime.restartDrainOwners.get(restartId);
 			if (owner !== undefined && owner !== connection)
 				throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
@@ -2499,7 +2552,7 @@ async function handleRequest(
 					v: PROFILE_VERSION,
 					type: "response",
 					id: request.id,
-					result: { monitorId: monitor.monitorId },
+					result: { monitorId: monitor.monitorId, reportTo: monitor.reportTo },
 				});
 				void runtime.monitorRuntime.refresh();
 			} catch (error) {
@@ -2803,6 +2856,106 @@ async function handleRequest(
 							: `[reaction] removed their ${emoji} reaction from message ${targetMessageId}`,
 				}),
 			);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { recorded: true, engaged: false },
+			});
+			return;
+		}
+		case "engagement.callback": {
+			// Inbound callback: user pressed an inline button on a message.
+			// Engagement metadata, NEVER a turn. It is recorded in the conversation-context
+			// ledger so the next engaged turn reads it as part of the unread diff.
+			const params = request.params as
+				| {
+						origin?: unknown;
+						targetMessageId?: unknown;
+						data?: unknown;
+						sourceEventId?: unknown;
+						engagement?: { authorId?: unknown; authorName?: unknown };
+				  }
+				| undefined;
+			let origin: ReturnType<typeof validateOriginRef>;
+			try {
+				origin = validateOriginRef(params?.origin as typeof LOOPBACK_ORIGIN);
+			} catch {
+				throw new ProtocolError("invalid_params", "engagement.callback requires a valid origin");
+			}
+			if (!isChatPlatform(origin.platform))
+				throw new ProtocolError("invalid_params", `engagement.callback requires a ${describeChatPlatforms()} origin`);
+			let sourceEventId: string | undefined;
+			if (params?.sourceEventId !== undefined) {
+				if (typeof params.sourceEventId !== "string" || !/^[\x21-\x7e]{1,256}$/.test(params.sourceEventId))
+					throw new ProtocolError(
+						"invalid_params",
+						"engagement.callback requires sourceEventId to be 1-256 visible ASCII characters",
+					);
+				sourceEventId = params.sourceEventId;
+			}
+			if (typeof params?.targetMessageId !== "string" || !isPlatformMessageId(params.targetMessageId.trim()))
+				throw new ProtocolError(
+					"invalid_params",
+					"engagement.callback requires targetMessageId to be a platform message id ([A-Za-z0-9._:-], 1-64 chars)",
+				);
+			if (typeof params?.data !== "string" || !params.data.trim())
+				throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			if (typeof params.engagement?.authorId !== "string" || !params.engagement.authorId)
+				throw new ProtocolError("invalid_params", "engagement.callback requires engagement.authorId");
+			// The button's data is untrusted text that ends up in the turn's context block:
+			// bound it and strip control characters so it cannot forge extra lines.
+			const data = clipByCodePoints(stripControlCharacters(params.data).trim(), 256);
+			if (!data) throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			const targetMessageId = params.targetMessageId.trim();
+			const authorId = params.engagement.authorId;
+			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			if (!ownerIdMatches(authorId, runtime.config, connection, origin.platform))
+				throw new ProtocolError("unauthorized", "callback requires the platform owner");
+
+			// Telegram buttons need not belong to a pending coordinator panel.
+			// Only an explicit, unique binding grants admission to a monitor.
+			const key = originKey(origin);
+			const matches = runtime.registry
+				.list()
+				.filter(
+					(m) =>
+						m.enabled &&
+						m.eventTypes.includes("callback") &&
+						m.channelTarget?.callbackMessageId === targetMessageId &&
+						originKey(m.channelTarget.origin) === key,
+				);
+			if (matches.length > 1) throw new ProtocolError("invalid_params", "ambiguous callback message binding");
+			const contextMessageId =
+				sourceEventId === undefined
+					? `callback/${targetMessageId}/${authorId}/${new Date().toISOString()}/${crypto.randomUUID().slice(0, 8)}`
+					: `callback/${key}/${sourceEventId}`;
+			const recordContext = (tx: WriteTx) =>
+				options.database.inbox.contextRecord(tx, {
+					messageId: contextMessageId,
+					originKey: key,
+					authorId,
+					...(actor ? { authorName: actor } : {}),
+					body: `[callback] pressed button on message ${targetMessageId}: ${data}`,
+				});
+			let contextRecorded = false;
+			if (matches[0]) {
+				const payload = {
+					data,
+					messageId: targetMessageId,
+					origin,
+					author: { authorId, ...(actor ? { authorName: actor } : {}) },
+				};
+				if (sourceEventId === undefined) {
+					// Let admission errors reach the adapter before recording retryable context.
+					runtime.monitors.submit(matches[0].monitorId, "callback", payload);
+				} else {
+					runtime.monitors.submitCallback(matches[0].monitorId, "callback", payload, sourceEventId, recordContext);
+					contextRecorded = true;
+				}
+			}
+			if (!contextRecorded) options.database.transaction((tx) => recordContext(tx));
+
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -3989,7 +4142,10 @@ async function createInboundTurnLifecycle(
 			console.error(
 				`gateway handoff refused origin=${key} target=${safeDiagnosticField(handoff.target)}: ${relay.reason}`,
 			);
-			deliverTerminalLine(renderHandoffFailure(handoff.target, relay.reason), deliveredParts.length);
+			deliverTerminalLine(
+				renderHandoffFailure(handoff.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
+				deliveredParts.length,
+			);
 			return;
 		}
 		const provenance = relayProvenance(relay.chain);
@@ -4019,7 +4175,10 @@ async function createInboundTurnLifecycle(
 				.notifyInbound(relay.originKey)
 				.catch((error) => console.error(`gateway handoff dispatch deferred to recovery: ${diagnostic(error)}`));
 		}
-		deliverTerminalLine(renderHandoffPointer(handoff.target), deliveredParts.length);
+		deliverTerminalLine(
+			renderHandoffPointer(handoff.target, runtime.personaSessions.localizationResolver, userText),
+			deliveredParts.length,
+		);
 	};
 	/**
 	 * Every handoff block of one final answer. Spellings that resolve to the same
@@ -4049,7 +4208,10 @@ async function createInboundTurnLifecycle(
 		const relay = planRelay(line.target);
 		if (!relay.ok) {
 			console.error(`gateway wake refused origin=${key} target=${safeDiagnosticField(line.target)}: ${relay.reason}`);
-			deliverTerminalLine(renderWakeFailure(line.target, relay.reason), deliveredParts.length);
+			deliverTerminalLine(
+				renderWakeFailure(line.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
+				deliveredParts.length,
+			);
 			return;
 		}
 		const provenance = relayProvenance(relay.chain);
@@ -4088,18 +4250,29 @@ async function createInboundTurnLifecycle(
 	const watch = (line: WatchLine) => {
 		const relay = resolveHandoffTarget(line.target, runtime.config);
 		if (!relay.ok) {
-			deliverTerminalLine(renderWatchFailure(line.target, relay.reason), deliveredParts.length);
+			deliverTerminalLine(
+				renderWatchFailure(line.target, relay.reason, runtime.personaSessions.localizationResolver, userText),
+				deliveredParts.length,
+			);
 			return;
 		}
 		const ttl = parseWatchTtl(line.ttl);
 		if (!ttl.ok) {
-			deliverTerminalLine(renderWatchFailure(line.target, ttl.reason), deliveredParts.length);
+			deliverTerminalLine(
+				renderWatchFailure(line.target, ttl.reason, runtime.personaSessions.localizationResolver, userText),
+				deliveredParts.length,
+			);
 			return;
 		}
 		const reason = stripControlCharacters(line.reason).replace(/\s+/g, " ").trim();
 		if (!reason || Array.from(reason).length > WATCH_REASON_MAX_LENGTH) {
 			deliverTerminalLine(
-				renderWatchFailure(line.target, `reason must be 1-${WATCH_REASON_MAX_LENGTH} characters after trimming`),
+				renderWatchFailure(
+					line.target,
+					`reason must be 1-${WATCH_REASON_MAX_LENGTH} characters after trimming`,
+					runtime.personaSessions.localizationResolver,
+					userText,
+				),
 				deliveredParts.length,
 			);
 			return;
@@ -4109,6 +4282,8 @@ async function createInboundTurnLifecycle(
 				renderWatchFailure(
 					line.target,
 					`${relay.originKey} is already in this handoff chain (${incomingHandoff.chain.join(" -> ")})`,
+					runtime.personaSessions.localizationResolver,
+					userText,
 				),
 				deliveredParts.length,
 			);
@@ -4116,7 +4291,10 @@ async function createInboundTurnLifecycle(
 		}
 		const hop = extendHandoffChain(incomingHandoff?.chain ?? [], relay.originKey, key);
 		if (!hop.ok) {
-			deliverTerminalLine(renderWatchFailure(line.target, hop.reason), deliveredParts.length);
+			deliverTerminalLine(
+				renderWatchFailure(line.target, hop.reason, runtime.personaSessions.localizationResolver, userText),
+				deliveredParts.length,
+			);
 			return;
 		}
 		const registeredAtDate = new Date();
@@ -4161,7 +4339,12 @@ async function createInboundTurnLifecycle(
 			return;
 		}
 		deliverTerminalLine(
-			renderWatchRegistered(line.target, outcome.registration.watch.expires_at),
+			renderWatchRegistered(
+				line.target,
+				outcome.registration.watch.expires_at,
+				runtime.personaSessions.localizationResolver,
+				userText,
+			),
 			deliveredParts.length,
 		);
 	};
@@ -5417,6 +5600,8 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
+		"## Creating monitors",
+		'For `gajaeway monitors add`, omit `reportTo` to follow the delivery channel when people may reply or act on posts. For one-way notifications or frequent heartbeats, set `"reportTo": null` to avoid waking the session. Check the effective destination in the result.',
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.

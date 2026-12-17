@@ -1,5 +1,5 @@
-import { lstat, realpath } from "node:fs/promises";
-import { dirname, resolve, sep } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { isCaseInsensitiveVolume, watcherPathKey } from "./watcher-path";
 
 export type WatcherCheckpointEligibility = "armed" | "settled";
@@ -25,13 +25,78 @@ export async function startWatcher(
 		throw new Error("watcher root is not allowlisted");
 	const caseInsensitive = caseInsensitiveOverride ?? isCaseInsensitiveVolume(actual);
 	const actualKey = watcherPathKey(actual, caseInsensitive);
+	// Match declared checkpoints by their real parent so a symlinked root spelling
+	// (for example macOS /var vs /private/var) still resolves to the watched directory.
+	const canonicalByDeclared = new Map<string, string>();
+	if (checkpointPaths) {
+		for (const declared of checkpointPaths) {
+			let canonical = resolve(declared);
+			if (watcherPathKey(dirname(canonical), caseInsensitive) !== actualKey) {
+				try {
+					const parentActual = await realpath(dirname(canonical));
+					if (watcherPathKey(parentActual, caseInsensitive) === actualKey)
+						canonical = join(parentActual, basename(canonical));
+				} catch {
+					// Keep the resolved spelling when the parent is not present.
+				}
+			}
+			canonicalByDeclared.set(declared, canonical);
+		}
+	}
+	const canonicalPathFor = (path: string) => canonicalByDeclared.get(path) ?? resolve(path);
 	const checkpointByKey = checkpointPaths
-		? new Map([...checkpointPaths].map((path) => [watcherPathKey(path, caseInsensitive), path] as const))
+		? new Map(
+				[...checkpointPaths].map((path) => [watcherPathKey(canonicalPathFor(path), caseInsensitive), path] as const),
+			)
 		: undefined;
-	const canonicalCheckpoint = (path: string) =>
-		resolve(path) === path &&
-		watcherPathKey(dirname(path), caseInsensitive) === actualKey &&
-		watcherPathKey(path, caseInsensitive) !== actualKey;
+	const canonicalCheckpoint = (path: string) => {
+		const canonical = canonicalPathFor(path);
+		return (
+			resolve(path) === path &&
+			watcherPathKey(dirname(canonical), caseInsensitive) === actualKey &&
+			watcherPathKey(canonical, caseInsensitive) !== actualKey
+		);
+	};
+	const locateCheckpoint = async (declared: string) => {
+		const tryPath = async (candidate: string) => {
+			try {
+				return { path: candidate, stat: await lstat(candidate) };
+			} catch {
+				return undefined;
+			}
+		};
+		const direct = await tryPath(declared);
+		if (direct) return direct;
+		const canonical = canonicalPathFor(declared);
+		if (canonical !== declared) {
+			const canonicalMatch = await tryPath(canonical);
+			if (canonicalMatch) return canonicalMatch;
+		}
+		if (!caseInsensitive) return undefined;
+		try {
+			const directory = dirname(canonical);
+			const targetKey = watcherPathKey(basename(canonical), true);
+			for (const entry of await readdir(directory)) {
+				if (watcherPathKey(entry, true) !== targetKey) continue;
+				const match = await tryPath(join(directory, entry));
+				if (match) return match;
+			}
+		} catch {
+			// Missing or unreadable parent means the checkpoint is not present.
+		}
+		return undefined;
+	};
+	const fingerprint = (info: Awaited<ReturnType<typeof lstat>> | undefined) =>
+		info
+			? `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}:${info.isSymbolicLink() ? "l" : "f"}`
+			: undefined;
+	const baselines = new Map<string, string | undefined>();
+	if (checkpointPaths) {
+		for (const path of checkpointPaths) {
+			const located = await locateCheckpoint(path);
+			baselines.set(path, fingerprint(located?.stat));
+		}
+	}
 	// Record a durable baseline before the listener exists, so files already present at
 	// activation stay stale while later creations remain recoverable after a restart.
 	if (checkpointPaths && eligibility) {
@@ -39,36 +104,16 @@ export async function startWatcher(
 		for (const path of checkpointPaths) {
 			if (eligibility.get(path) !== undefined) continue;
 			let present = false;
-			if (canonicalCheckpoint(path)) {
-				try {
-					await lstat(path);
-					present = true;
-				} catch {
-					present = false;
-				}
-			}
+			if (canonicalCheckpoint(path)) present = (await locateCheckpoint(path)) !== undefined;
 			seed[path] = present ? "settled" : "armed";
 		}
 		eligibility.set(seed);
 	}
 	const timers = new Map<string, ReturnType<typeof setTimeout>>();
 	let stopped = false;
-	const watcher = (await import("node:fs")).watch(actual, async (_event, filename) => {
-		if (!filename) return;
-		const eventPath = resolve(actual, filename.toString());
-		let path = eventPath;
-		if (checkpointPaths) {
-			const matched = checkpointByKey?.get(watcherPathKey(eventPath, caseInsensitive));
-			if (!matched) return;
-			path = matched;
-		}
-		if (checkpointPaths && eligibility?.get(path) === "settled") return;
-		try {
-			if ((await lstat(eventPath)).isSymbolicLink()) return;
-		} catch {
-			return;
-		}
+	const schedule = (path: string) => {
 		if (stopped) return;
+		if (checkpointPaths && eligibility?.get(path) === "settled") return;
 		// Ordinary watchers debounce the whole root; each declared checkpoint is independent.
 		const key = checkpointPaths ? path : actual;
 		clearTimeout(timers.get(key));
@@ -82,17 +127,82 @@ export async function startWatcher(
 				if (checkpointPaths && eligibility && receipt !== null) eligibility.set({ [path]: "settled" });
 			}, debounceMs),
 		);
+	};
+	// FSEvents on macOS can coalesce several creations into one callback (or omit the
+	// filename) and its watcher stream starts asynchronously. Reconcile every declared
+	// checkpoint against its activation baseline so missed path events are still delivered.
+	const reconcileCheckpoints = async (skip?: string) => {
+		if (!checkpointPaths || stopped) return;
+		const candidates = [...checkpointPaths].filter((path) => path !== skip && eligibility?.get(path) !== "settled");
+		await Promise.all(
+			candidates.map(async (path) => {
+				const located = await locateCheckpoint(path);
+				const next = fingerprint(located?.stat);
+				if (stopped) return;
+				if (next === baselines.get(path)) return;
+				baselines.set(path, next);
+				if (!located || located.stat.isSymbolicLink()) return;
+				schedule(path);
+			}),
+		);
+	};
+	const watch = (await import("node:fs")).watch(actual, async (_event, filename) => {
+		if (!filename) {
+			if (checkpointPaths) await reconcileCheckpoints();
+			return;
+		}
+		const eventPath = resolve(actual, filename.toString());
+		if (checkpointPaths) {
+			const matched = checkpointByKey?.get(watcherPathKey(eventPath, caseInsensitive));
+			if (!matched) {
+				await reconcileCheckpoints();
+				return;
+			}
+			if (eligibility?.get(matched) === "settled") {
+				await reconcileCheckpoints(matched);
+				return;
+			}
+			try {
+				const info = await lstat(eventPath);
+				baselines.set(matched, fingerprint(info));
+				if (info.isSymbolicLink()) {
+					await reconcileCheckpoints(matched);
+					return;
+				}
+			} catch {
+				await reconcileCheckpoints(matched);
+				return;
+			}
+			if (stopped) return;
+			schedule(matched);
+			await reconcileCheckpoints(matched);
+			return;
+		}
+		try {
+			if ((await lstat(eventPath)).isSymbolicLink()) return;
+		} catch {
+			return;
+		}
+		if (stopped) return;
+		schedule(eventPath);
 	});
+	// One startup sweep covers creations written before the macOS FSEvents stream
+	// started; later reconciliations happen on the watcher's own events.
+	const startupSweep = checkpointPaths
+		? setTimeout(
+				() => {
+					void reconcileCheckpoints();
+				},
+				Math.min(Math.max(debounceMs, 100), 250),
+			)
+		: undefined;
 	// Reconcile declared checkpoints created while no watcher was listening.
 	if (checkpointPaths && eligibility) {
 		const recovered: Record<string, WatcherCheckpointEligibility> = {};
 		for (const path of checkpointPaths) {
 			if (eligibility.get(path) !== "armed" || !canonicalCheckpoint(path)) continue;
-			try {
-				if ((await lstat(path)).isSymbolicLink()) continue;
-			} catch {
-				continue;
-			}
+			const located = await locateCheckpoint(path);
+			if (!located || located.stat.isSymbolicLink()) continue;
 			if (stopped) break;
 			if (fire(path) === null) continue;
 			recovered[path] = "settled";
@@ -101,8 +211,9 @@ export async function startWatcher(
 	}
 	return () => {
 		stopped = true;
+		if (startupSweep !== undefined) clearTimeout(startupSweep);
 		for (const timer of timers.values()) clearTimeout(timer);
 		timers.clear();
-		watcher.close();
+		watch.close();
 	};
 }

@@ -2422,6 +2422,72 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	client.close();
 });
 
+test("repeated restart prepare verifies the existing drain without re-entering the active-turn wait", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-recheck-ready-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	console.info = (line: unknown) => void infos.push(String(line));
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-once",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-once");
+		expect(client.frames.find((frame) => frame.id === "prepare-once")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-recheck",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 120_000 },
+		});
+		await client.waitForFrame("prepare-recheck");
+		expect(client.frames.find((frame) => frame.id === "prepare-recheck")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		expect(infos.filter((line) => line.includes("persona_restart_drain_started id=ready-recheck"))).toHaveLength(1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-recheck",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "ready-recheck" },
+		});
+		await client.waitForFrame("cancel-recheck");
+		expect(client.frames.find((frame) => frame.id === "cancel-recheck")?.result).toEqual({ cancelled: true });
+	} finally {
+		console.info = originalInfo;
+		client.close();
+	}
+});
+
 test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
 	const config: GatewayConfig = {
@@ -2934,6 +3000,93 @@ test("restart prepare waits for a terminal delivery whose actor settled before t
 		});
 		await client.waitForFrame("cancel-predrain-delivery");
 		expect(client.frames.find((frame) => frame.id === "cancel-predrain-delivery")?.result).toEqual({ cancelled: true });
+	} finally {
+		client.close();
+	}
+});
+
+test("independent terminal delivery check waits for a recent inflight ACK without a restart drain", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-terminal-check-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "terminal reply for independent check",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "send-independent-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "terminal-check", peerId: "p1" },
+				text: "send a reply for the independent terminal check",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await client.waitForFrame("send-independent-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text === "terminal reply for independent check",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" &&
+				frame.event === "chat.message" &&
+				frame.payload.text === "terminal reply for independent check",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not broadcast");
+		await Bun.sleep(30);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "check-terminal-pending",
+			verb: "gateway.restart.terminalDeliveries",
+			params: { waitMs: 40 },
+		});
+		await client.waitForFrame("check-terminal-pending");
+		expect(client.frames.find((frame) => frame.id === "check-terminal-pending")?.error?.code).toBe("verb_failed");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-independent-terminal",
+			verb: "delivery.confirm",
+			params: { deliveryId: terminalReply.payload.deliveryId },
+		});
+		await client.waitForFrame("confirm-independent-terminal");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "check-terminal-confirmed",
+			verb: "gateway.restart.terminalDeliveries",
+			params: { waitMs: 1_000 },
+		});
+		await client.waitForFrame("check-terminal-confirmed");
+		expect(client.frames.find((frame) => frame.id === "check-terminal-confirmed")?.result).toEqual({ ready: true });
 	} finally {
 		client.close();
 	}
@@ -6296,8 +6449,12 @@ test("status reports each connected client's generation and flags an adapter old
 	anonymous.close();
 });
 
-for (const state of ["running", "indeterminate"] as const) {
-	test(`#713: an inherited ${state} restart drain stays held and is reported until it is recovered`, async () => {
+for (const fixture of [
+	{ state: "running" as const, label: "running", drainReleasePending: false },
+	{ state: "indeterminate" as const, label: "indeterminate", drainReleasePending: false },
+	{ state: "failed" as const, label: "failed pending release", drainReleasePending: true },
+]) {
+	test(`#713: an inherited ${fixture.label} restart drain stays held and is reported until it is recovered`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-inherited-drain-"));
 		const config: GatewayConfig = {
 			schemaVersion: 1,
@@ -6311,9 +6468,16 @@ for (const state of ["running", "indeterminate"] as const) {
 		};
 		const stackPath = join(directory, "restart-stack.json");
 		// The supervisor that wrote this receipt is gone; that alone never releases the fence.
-		await writeFile(stackPath, JSON.stringify({ id: "inherited-drain", state, drainPrepared: true }), {
-			mode: 0o600,
-		});
+		await writeFile(
+			stackPath,
+			JSON.stringify({
+				id: "inherited-drain",
+				state: fixture.state,
+				drainPrepared: true,
+				...(fixture.drainReleasePending ? { drainReleasePending: true } : {}),
+			}),
+			{ mode: 0o600 },
+		);
 		const database = await Store.open(config.dbPath);
 		const sessionPort = sessionPortFromResponder({
 			bind: (key, epoch) => bindWorkFixture(key, epoch),
