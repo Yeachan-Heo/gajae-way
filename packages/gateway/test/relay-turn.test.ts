@@ -654,6 +654,71 @@ test("a relay that ends mid-turn reports the loss, fails pending requests, and r
 	await handle.close();
 });
 
+test("a failed write retires the stream and a usable transport is probed again (#969)", async () => {
+	const relays: FakeRelay[] = [];
+	let failOnce = true;
+	const handle = await runner(() => {
+		const relay = new FakeRelay(`connection:${relays.length + 1}`);
+		const write = relay.write.bind(relay);
+		relay.write = (line: string) => {
+			if (failOnce && (JSON.parse(line) as { type?: string }).type === "query_request") {
+				failOnce = false;
+				throw new Error("EPIPE");
+			}
+			write(line);
+		};
+		relays.push(relay);
+		return relay;
+	}).attach({ sessionId: "s1", brokerGeneration: 1, repo: "/tmp/repo" });
+	const firstEpoch = handle.connectionEpoch;
+	expect(firstEpoch).toBeDefined();
+	await expect(handle.query("turn.result", {})).rejects.toBeInstanceOf(RelayClosedError);
+	// The failed write retires the stream so the epoch really ends.
+	expect(relays[0]!.closed).toBe(true);
+	expect(handle.connectionEpoch).not.toBe(firstEpoch);
+	for (let i = 0; i < 100 && relays.length < 2; i++) await Bun.sleep(5);
+	expect(relays).toHaveLength(2);
+	for (let i = 0; i < 100 && handle.connectionEpoch === undefined; i++) await Bun.sleep(5);
+	expect(handle.connectionEpoch).toBeDefined();
+	expect(handle.connectionEpoch).not.toBe(firstEpoch);
+	const after = handle.query("turn.result", { kind: "prompt", clientRef: "op-1" });
+	await Bun.sleep(0);
+	const request = relays[1]!.lastRequest("query_request")!;
+	expect(request.connectionId).toBe("connection:2");
+	relays[1]!.host({ type: "query_response", id: request.id, ok: true, result: { status: "terminal_ok" } });
+	expect(await after).toMatchObject({ ok: true });
+	await handle.close();
+});
+
+test("an unserializable reverse response result throws without retiring the stream (#969)", async () => {
+	const relay = new FakeRelay();
+	const handle = await runner(() => relay).attach({ sessionId: "s1", brokerGeneration: 1, repo: "/tmp/repo" });
+	const epoch = handle.connectionEpoch;
+	await expect(
+		handle.sendReverseResponse({ id: "r1", connectionId: "connection:1", leaseId: "l1", result: { n: 1n } }),
+	).rejects.toBeInstanceOf(TypeError);
+	expect(relay.closed).toBe(false);
+	expect(handle.connectionEpoch).toBe(epoch);
+	await handle.close();
+});
+
+test("a failed reverse response write retires the stream (#969)", async () => {
+	const relay = new FakeRelay();
+	const write = relay.write.bind(relay);
+	relay.write = (line: string) => {
+		if ((JSON.parse(line) as { type?: string }).type === "reverse_response") throw new Error("EPIPE");
+		write(line);
+	};
+	const handle = await runner(() => relay).attach({ sessionId: "s1", brokerGeneration: 1, repo: "/tmp/repo" });
+	const epoch = handle.connectionEpoch;
+	await expect(
+		handle.sendReverseResponse({ id: "r1", connectionId: "connection:1", leaseId: "l1", result: { ok: 1 } }),
+	).rejects.toBeInstanceOf(RelayClosedError);
+	expect(relay.closed).toBe(true);
+	expect(handle.connectionEpoch).not.toBe(epoch);
+	await handle.close();
+});
+
 test("a request with no answer times out; a request on a closed handle fails closed", async () => {
 	const relay = new FakeRelay();
 	const handle = await runner(() => relay).attach({ sessionId: "s1", brokerGeneration: 1, repo: "/tmp/repo" });

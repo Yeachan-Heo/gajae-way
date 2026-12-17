@@ -85,6 +85,7 @@ export type LaneJobState =
 	| "awaiting_checks"
 	| "stalled"
 	| "done"
+	| "disposed"
 	| "aborted";
 
 const LANE_JOB_STATES = new Set<LaneJobState>([
@@ -94,6 +95,7 @@ const LANE_JOB_STATES = new Set<LaneJobState>([
 	"awaiting_checks",
 	"stalled",
 	"done",
+	"disposed",
 	"aborted",
 ]);
 
@@ -129,6 +131,15 @@ export type AwaitingChecks = {
 };
 
 export type LaneJobRecord = {
+	readonly disposition?: {
+		readonly key: string;
+		readonly opRef: string;
+		readonly actor: string;
+		readonly reason: string;
+		readonly evidence: string;
+		readonly at: string;
+		readonly priorState: "awaiting_operator";
+	};
 	readonly schemaVersion: typeof LANE_JOB_SCHEMA_VERSION;
 	/** Stable job identity: `lanejob-<laneSessionKey>`. Outlives every op. */
 	readonly jobId: string;
@@ -299,6 +310,27 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 	}
 	const sessions = parseSessions(record.sessions);
 	const attempts = parseAttempts(record.attempts);
+	let disposition: LaneJobRecord["disposition"];
+	if (record.disposition !== undefined) {
+		if (record.state !== "disposed" || typeof record.disposition !== "object" || record.disposition === null)
+			throw new LaneJobError("invalid disposition");
+		const value = record.disposition as Record<string, unknown>;
+		for (const key of ["key", "opRef", "actor", "reason", "evidence"])
+			if (typeof value[key] !== "string" || !(value[key] as string).trim())
+				throw new LaneJobError(`invalid disposition ${key}`);
+		if (value.priorState !== "awaiting_operator" || value.opRef !== attempts.at(-1)?.opRef || !attempts.at(-1)?.endedAt)
+			throw new LaneJobError("disposition attempt mismatch");
+		disposition = Object.freeze({
+			key: value.key as string,
+			opRef: value.opRef as string,
+			actor: value.actor as string,
+			reason: value.reason as string,
+			evidence: value.evidence as string,
+			at: assertRequiredTimestamp(value.at, "disposition.at"),
+			priorState: "awaiting_operator",
+		});
+	}
+	if (record.state === "disposed" && !disposition) throw new LaneJobError("disposed job requires disposition");
 	const checkpoints = parseCheckpoints(record.checkpoints);
 	const stalledContinuations = parseCounter(record.stalledContinuations, "stalledContinuations");
 	const escalations = parseEscalations(record.escalations);
@@ -322,6 +354,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		sessions,
 		attempts,
 		checkpoints,
+		...(disposition ? { disposition } : {}),
 		stalledContinuations,
 		...(record.reportSource === undefined ? {} : { reportSource: asReportSource(record.reportSource) }),
 		...(record.report === undefined ? {} : { report: asString(record.report) }),

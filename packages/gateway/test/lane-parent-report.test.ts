@@ -3,7 +3,13 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eventTypeOrigin, monitorSessionOrigin, type OriginRef, originKey } from "@gajae-gateway/protocol";
+import {
+	eventTypeOrigin,
+	type MonitorPublication,
+	monitorSessionOrigin,
+	type OriginRef,
+	originKey,
+} from "@gajae-gateway/protocol";
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
@@ -382,6 +388,7 @@ const monitorTargetOrigin: OriginRef = {
 function createMonitor(
 	f: Awaited<ReturnType<typeof fixture>>,
 	channelTarget: { readonly origin: unknown } | null,
+	publication?: MonitorPublication,
 ): { readonly monitorId: string; readonly sessionKey: string } {
 	const monitorId = crypto.randomUUID();
 	f.database.transaction((tx) =>
@@ -392,6 +399,7 @@ function createMonitor(
 			eventTypesJson: JSON.stringify(["github.activity"]),
 			burstPolicy: "coalesce",
 			channelTargetJson: channelTarget ? JSON.stringify(channelTarget) : null,
+			publicationJson: publication ? JSON.stringify(publication) : null,
 			enabled: false,
 			instruction: null,
 			modelJson: null,
@@ -403,8 +411,8 @@ function createMonitor(
 
 async function captureParentLog<T>(run: () => Promise<T>): Promise<{ readonly value: T; readonly lines: string[] }> {
 	const lines: string[] = [];
-	const original = console.error;
-	console.error = (...args: unknown[]) => {
+	const original = console.info;
+	console.info = (...args: unknown[]) => {
 		const line = args.map(String).join(" ");
 		if (line.startsWith("work_parent_")) lines.push(line);
 		original(...args);
@@ -412,7 +420,7 @@ async function captureParentLog<T>(run: () => Promise<T>): Promise<{ readonly va
 	try {
 		return { value: await run(), lines };
 	} finally {
-		console.error = original;
+		console.info = original;
 	}
 }
 
@@ -502,6 +510,85 @@ test("a lane started from a legacy unscoped monitor session falls back to the ow
 	expect(lines).toEqual([
 		"work_parent_resolved verb=start name=monitor-legacy source=owner kind=persona fallback=monitor_id_missing",
 	]);
+});
+
+test("a lane started from a monitor turn reports to its standalone publication target", async () => {
+	const f = await fixture();
+	const targetKey = originKey(monitorTargetOrigin);
+	const ownerSessionId = await bindPersonaSession(f, rootKey);
+	const targetSessionId = await bindPersonaSession(f, targetKey);
+	const monitor = createMonitor(f, null, {
+		kind: "target",
+		target: { origin: monitorTargetOrigin },
+	});
+	const monitorSessionId = await bindPersonaSession(f, monitor.sessionKey);
+	const { value: lane, lines } = await captureParentLog(() =>
+		startLane(f, "monitor-publication-target", monitorSessionId),
+	);
+	expect(lane.error).toBeUndefined();
+	expect(lines).toEqual([
+		`work_parent_resolved verb=start name=monitor-publication-target source=monitor kind=persona monitor=${monitor.monitorId}`,
+	]);
+	await settleLane(f, lane.result.opRef, "standalone target result");
+	const runtime = f.database.work.workAttemptGet(lane.result.opRef)!;
+	expect(runtime.parent).toEqual({ kind: "persona", originKey: targetKey, origin: monitorTargetOrigin });
+	const sends = await eventually(
+		() => f.port.sends,
+		(items) => items.some((send) => send.text.includes("[Internal report from another Gajae session")),
+		"monitor publication target report turn",
+	);
+	const reportSend = sends.find((send) => send.text.includes("[Internal report from another Gajae session"))!;
+	expect(reportSend.sessionId).toBe(targetSessionId);
+	expect(reportSend.sessionId).not.toBe(ownerSessionId);
+	expect(f.database.inbox.turnRows(reportSend.opRef)).toMatchObject([
+		expect.objectContaining({ message_id: runtime.reportId, source: "lane_report", origin_key: targetKey }),
+	]);
+	await silencePersona(f, reportSend.opRef);
+});
+
+test("a lane started from a monitor turn with publication:none suppresses the owner fallback", async () => {
+	const f = await fixture();
+	await bindPersonaSession(f, rootKey);
+	const monitor = createMonitor(f, { origin: monitorTargetOrigin }, { kind: "none" });
+	const monitorSessionId = await bindPersonaSession(f, monitor.sessionKey);
+	const { value: lane, lines } = await captureParentLog(() =>
+		startLane(f, "monitor-publication-none", monitorSessionId),
+	);
+	expect(lane.error).toBeUndefined();
+	expect(lines).toEqual([
+		`work_parent_resolved verb=start name=monitor-publication-none source=none kind=none fallback=monitor_publication_none monitor=${monitor.monitorId}`,
+	]);
+	await settleLane(f, lane.result.opRef, "suppressed result");
+	expect(f.database.work.workAttemptGet(lane.result.opRef)).toMatchObject({ parent: null, decision: "no_target" });
+	expect(f.database.outbox.rows()).toEqual([]);
+	expect(f.port.sends.some((send) => send.text.includes("[Internal report from another Gajae session"))).toBe(false);
+});
+
+test("a lane started from a monitor turn with publication:owner routes to the owner target", async () => {
+	const f = await fixture();
+	await bindPersonaSession(f, rootKey);
+	const monitor = createMonitor(f, null, { kind: "owner" });
+	const monitorSessionId = await bindPersonaSession(f, monitor.sessionKey);
+	const { value: lane, lines } = await captureParentLog(() =>
+		startLane(f, "monitor-publication-owner", monitorSessionId),
+	);
+	expect(lane.error).toBeUndefined();
+	expect(lines).toEqual([
+		`work_parent_resolved verb=start name=monitor-publication-owner source=monitor kind=persona monitor=${monitor.monitorId}`,
+	]);
+	await settleLane(f, lane.result.opRef, "owner result");
+	expect(f.database.work.workAttemptGet(lane.result.opRef)).toMatchObject({
+		parent: { kind: "persona", originKey: rootKey },
+	});
+	const sends = await eventually(
+		() => f.port.sends,
+		(items) => items.some((send) => send.text.includes("[Internal report from another Gajae session")),
+		"monitor owner publication report turn",
+	);
+	await silencePersona(
+		f,
+		sends.find((send) => send.text.includes("[Internal report from another Gajae session"))!.opRef,
+	);
 });
 
 test("a monitor without a usable target and no ownerTarget records the reason on the no-target line", async () => {

@@ -1,8 +1,19 @@
-name: build
+name: Dev CI
 
 on:
   push:
+    branches: [dev]
   pull_request:
+    branches: [dev]
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ format('dev-ci-{0}', github.ref) }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -27,6 +38,7 @@ jobs:
         with:
           bun-version: 1.4.0
       - run: bun install --frozen-lockfile
+      - run: bun test scripts/ci-workflows.test.ts
       - run: bunx biome ci packages/
       - run: bunx tsc --noEmit -p tsconfig.json
       - run: bun test packages/

@@ -34,7 +34,9 @@ This restart-required boolean skips only default creation, not the monitor runti
 
 `instruction` is the per-monitor execution instruction. The authoring prompt opens by telling the event session to do the work with its tools before replying, then gives the instruction as the `Task:` line, followed by the built-in maintenance guidance for its event types. The JSON `{eventId, note}` response contract comes last, and the note must report what was actually done and found with at least one concrete evidence marker not already in the event contract (a command result, changed-file path, commit SHA, issue/PR number, URL, or numeric result), not restate the task (#369, #632). The instruction is optional (at most 4000 characters); a monitor without one falls back to the built-in maintenance guidance, and with neither the prompt has no task line and the session only writes a receipt note. Write it as prose sentences, not a tag bundle: it reaches the authoring session verbatim.
 
-Destination and pings are typed fields, never part of the event type or the instruction. `channelTarget.origin` is where authored notes are delivered; `channelTarget.mentionUserIds` (Discord snowflakes or Slack `U…`/`W…` ids; other platforms reject it) are prefixed to every delivered note as `<@id>` by the gateway, so the author never has to remember who to ping. Optional `reportTo` identifies a chat or loopback conversation whose persona session should also receive each reportable authored note as a durable internal report. Silent outputs and contract-only echoes suppressed by channel delivery are not injected. This is context injection, not a chat delivery: it lets the conversation session know what the separate monitor session did, without posting another message to the channel. `reportTo` may match `channelTarget.origin`; omitting it preserves the existing behavior. Monitor execution origins are not valid report targets. Keep `eventTypes` short, stable identifiers that are safe to group by.
+For internal-only reporting, set `"publication":{"kind":"none"}` alongside `reportTo` on add or update. This prevents direct outbox admission and adapter delivery even with a configured `ownerTarget`. `reportTo` alone does not prevent publication. Use `{"kind":"owner"}` to select the configured owner or `{"kind":"target","target":{"origin": …}}` to bind a channel and optional `mentionUserIds`. Check `monitor list` for the effective mode. Legacy `channelTarget` selects target mode; clearing it selects owner mode, not none. Use one routing field per update.
+
+Destination and pings are typed fields, never part of the event type or the instruction. `channelTarget.origin` is where authored notes are delivered; `channelTarget.mentionUserIds` (Discord snowflakes or Slack `U…`/`W…` ids; other platforms reject it) are prefixed to every delivered note as `<@id>` by the gateway, so the author never has to remember who to ping. Optional `reportTo` identifies a chat or loopback conversation whose persona session should also receive each reportable authored note as a durable internal report. Silent outputs and contract-only echoes suppressed by channel delivery are not injected. This is context injection, not a chat delivery: it lets the conversation session know what the separate monitor session did, without posting another message to the channel. `reportTo` defaults to a chat or loopback `channelTarget.origin` and follows it as it changes; specify an origin to pin it, or set it to `null` for one-way delivery that never wakes a session. Monitor execution origins are not valid report targets. Keep `eventTypes` short, stable identifiers that are safe to group by.
 
 `procedureFiles` (optional, at most 8) lists the procedure/doctrine files the monitor follows, relative to `$GAJAEWAY_HOME/workspace` (`memory/ops/...` reaches the memory corpus through the workspace link). The event-type session is long-lived and never re-reads files it saw at session start, so these files are re-read from disk at **every** firing and their current content goes into that firing's authoring prompt. A doctrine edit therefore takes effect on the very next firing, without a session roll or restart. Each file is inlined up to 24 KiB; a larger one is versioned and the session is told to read it from disk. Paths must stay inside the workspace (symlinks may resolve into the memory corpus only); a missing or escaping file is reported, not fatal.
 
@@ -43,6 +45,10 @@ Every event authored with declared procedure files records the versions it was g
 `contextRollTokens` (optional integer, 10000 to 2000000) is a per-monitor observed-usage roll threshold, not a hard context limit. Usage is sampled after an answered authoring turn; a count at or above the threshold arms a roll for the next fresh dispatch. Unset by default, it never rolls on size. See the session-context trade-off below.
 
 On update only, `contextRollTokens: null` clears the threshold; creating a monitor with `null` is invalid. Omitting the field from an update preserves its current value.
+
+`changeOnlyPolicy` (optional boolean, default `false`) asks the author to include a stable `factKey` and a `revision` together for change-only channel or owner notifications. Notes without the pair follow normal delivery rules. For each monitor and target origin, a pending delivery reserves each included fact and revision. Repeated observations remain in the event history but are omitted from the message. Validated `factKey`/`revision` pairs are persisted atomically with the authored note, so recovery reserves them before delivering. Confirmation records the last revision per fact using the delivery's original admission; expiry releases the reservation without recording success while preserving the delivery's fact association for manual requeue and confirmation. A changed revision, including a return to an earlier value after a confirmed change, is reportable, and a late requeue cannot overwrite a newer confirmed revision.
+
+Each monitor retains up to 4,096 confirmed origin/fact pairs across all targets, ordered by admission rather than acknowledgement time. An evicted fact is reportable again. Pending reservations are not evicted by this limit.
 
 `overlap` decides what a new fire does while an earlier event of the same monitor still owes an authoring turn (stage `admitted`, `batched`, `dispatched`, or `failed` awaiting retry):
 
@@ -57,7 +63,9 @@ The four trigger kinds are:
 { "kind": "cron", "schedule": "30 5 * * *", "timezone": "Asia/Seoul" }
 ```
 
-Cron schedules use five fields (`minute hour day-of-month month day-of-week`) in the trigger's IANA `timezone`. If omitted, the gateway resolves its host-local timezone when the monitor is added and records that effective zone in the trigger. Set `timezone` explicitly when a schedule must keep the same wall-clock meaning across hosts. Schedule data is a separate RPC projection, not a `MonitorRecord` field. `monitor.list` returns `{ "monitors": [...], "schedules": { "<monitorId>": { "effectiveTimezone": "Asia/Seoul", "nextFireAt": { "local": "2026-08-28 08:30:00", "utc": "2026-08-27T23:30:00.000Z" } } } }`; `monitor.inspect` returns `{ "monitor": ..., "schedule": { "effectiveTimezone": "Asia/Seoul", "nextFireAt": { "local": "2026-08-28 08:30:00", "utc": "2026-08-27T23:30:00.000Z" } }, "recentEvents": [...] }`. A schedule with no upcoming cron fire has `nextFireAt: null`; non-cron schedules have `effectiveTimezone: null` and `nextFireAt: null`.
+Cron schedules use five fields (`minute hour day-of-month month day-of-week`) in the trigger's IANA `timezone`. If omitted, the gateway resolves its host-local timezone when the monitor is added and records that effective zone in the trigger. Set `timezone` explicitly when a schedule must keep the same wall-clock meaning across hosts. Schedule data is a separate RPC projection, not a `MonitorRecord` field. `monitor.list` returns `{ "monitors": [...], "schedules": { "<monitorId>": { "effectiveTimezone": "Asia/Seoul", "nextFireAt": { "local": "2026-08-28 08:30:00", "utc": "2026-08-27T23:30:00.000Z" } } }, "invalid": [...] }`; the `invalid` array lists stored monitors with invalid cron schedules or that fail to load (see MonitorInvalidRecord); it is an empty array when there are none, and gateways older than this field omit it. `monitor.inspect` returns `{ "monitor": ..., "schedule": { "effectiveTimezone": "Asia/Seoul", "nextFireAt": { "local": "2026-08-28 08:30:00", "utc": "2026-08-27T23:30:00.000Z" } }, "recentEvents": [...] }`. A schedule with no upcoming cron fire has `nextFireAt: null`; non-cron schedules have `effectiveTimezone: null` and `nextFireAt: null`.
+
+`monitor.add` and a schedule-changing `monitor.update` refuse a schedule that is not exactly five fields, has a part other than `*`, `N` or `N-M` (with optional `/step`) inside the field range, or never fires (no date matches day-of-month, month and day-of-week together). There is no year field: a one-time reminder is `0 12 30 10 *`, removed after it fires. A stored schedule that still cannot start (saved before this check) does not stop the gateway: that monitor alone is skipped with `monitor_invalid id=<monitorId> kind=cron reason=…` on stderr, and can be fixed with `monitors update <id> --schedule` or disabled with `--enabled false`.
 
 The scheduler evaluates absolute UTC minute slots against local wall-clock fields. A nonexistent spring-forward minute is skipped; a repeated fall-back minute fires once for each distinct UTC instant.
 
@@ -77,6 +85,34 @@ Cron slots use the trigger's configured IANA timezone and are claimed exactly on
 
 For webhook monitors, the registry replaces the supplied route with a generated route token. The runtime receives it at `/hook/<token>`. Watcher roots must fall under configured `watcherRoots`; script commands must be inside configured `scriptRoot` and are checked by ActionGuard.
 
+## Callback events from button presses
+
+For Telegram inline buttons in an open adapter chat, declare `"callback"` and bind `channelTarget` to the exact origin and `callbackMessageId` (`chatId:messageId`). For a forum topic, use the topic origin and the parent chat ID in the message ID. This target also routes authored output. Only the Telegram owner may trigger the monitor; open chat engagement does not authorize other members.
+
+```json
+{
+  "name": "button-watcher",
+  "trigger": { "kind": "webhook", "route": "button-watcher" },
+  "eventTypes": ["webhook", "callback"],
+  "channelTarget": {
+    "origin": { "platform": "telegram", "kind": "channel", "conversationId": "-100123" },
+    "callbackMessageId": "-100123:555"
+  },
+  "instruction": "Monitor inbound button presses and log approvals."
+}
+```
+
+These buttons need not represent pending coordinator questions, so they use `engagement.callback`, not `engagement.panel_response`. An authorized press without a matching enabled subscription is context only. Multiple matches are rejected; admission failures return an error for retry. A callback is admitted idempotently by its stable source event id, so a retried press does not emit duplicate monitor work. Each callback event carries:
+
+- `data` — the button's data payload (platform-specific string, usually a verb or action identifier)
+- `messageId` — the platform message id where the button was clicked
+- `origin` — the platform-specific chat/channel/topic origin where the press occurred
+- `author` — `authorId` and optional `authorName`
+
+The monitor instruction receives this event in the same manner as cron, webhook, watcher, and script triggers: as an event-type session with `{eventId, eventType, ...}` metadata. Callback events use the full propagation path (admitted, batched, authored, delivered), so your instruction can filter, validate, and respond to button presses. For example, an approval workflow might check the data against a whitelist of valid operations before recording the approval.
+
+Callback events do NOT start a chat turn: they are engagement metadata only, similar to reactions. If you want a button press to wake the persona or reply to a user, your monitor can emit an internal report or enqueue work in the same conversation.
+
 ## Event sessions and propagation
 
 Event types are declared at monitor creation; they are never inferred. Every session is owned by one monitor: a declared type uses that monitor's session for the type (`monitor/eventtype/<event type>/parent=<monitor id>`), and an undeclared type is routed to that monitor's catch-all session (`monitor/eventtype/catch-all/parent=<monitor id>`), so it cannot mix with a declared workflow. Two monitors that declare the same event type never share a session, its history, its instruction, or its failure domain: a poisoned session fails only the monitor that owns it. Rows keyed by the old event-type-only origin (`monitor/eventtype/<event type>`) are no longer bound after the upgrade. Their history is left unused, not re-keyed, because it already mixes monitors.
@@ -88,7 +124,7 @@ The durable propagation path is:
 3. **Session selected** — choose the monitor's declared-type session or its catch-all session.
 4. **Authored** — ask Gajae for exactly one note per event, persist each authored output, and atomically enqueue it as an internal report to `reportTo` when configured.
 5. **Memory queued** — create a durable `monitor-event` memory intent for the authored note.
-6. **Delivered** — when a `channelTarget` exists, prepare and mark an outbound ledger delivery.
+6. **Delivered** — when publication resolves to a destination, prepare and mark an outbound ledger delivery.
 7. **Reconciled** — startup and periodic reconciliation replays unfinished admitted, dispatched, or failed events, and repairs authored events missing their memory intent. A `failed` event is reclaimed on a backoff measured from its last failure — immediately, then after 10 minutes, 1 hour, 4 hours and 12 hours — so the five-attempt budget spans ~17 hours and a slot survives a multi-hour dispatch outage. Only after that does it land on the terminal `failed_no_retry`. A `session_busy`, `session_host_unavailable`, or `gateway_shutdown` failure is not evidence of a dispatch outage, so it is reclaimed on the next sweep without waiting out the backoff; it still counts against the budget.
 
 A gateway stop waits a bounded 10 seconds for in-flight authoring turns. A turn still running past that is failed as `gateway_shutdown` with the bound session id and stop time in `monitor_failures.detail`, its lease is released, and the event is re-dispatched by the next boot's reconcile rather than retried against a session whose host the stop orphaned.
@@ -96,6 +132,8 @@ A gateway stop waits a bounded 10 seconds for in-flight authoring turns. A turn 
 The admission log occurs before propagation. Systematic state is held in the gateway database (`monitor_event` stages such as `admitted`, `batched`, `dispatched`, `authored`, `failed`, and the terminal `skipped`); the authored note is separately persisted and fed to the Markdown-memory closure queue. This dual logging preserves both operational history and human-readable memory.
 
 The stale-event reaper only handles events still owing an authoring turn: `admitted`, `batched`, `dispatched`, or `failed`, with no authored output, live lease, or saved authoring-turn pointer. It marks eligible events older than 24 hours (measured from `updated_at`) `failed_no_retry`. Authored events awaiting memory or delivery, including delivery-pending events, are not reaped. Since age is based on `updated_at`, a retry resets the stale-age window; `firedAt` remains the original event/fire time.
+
+Keep the entire JSON report for a batch under 16 KiB of UTF-8, including event IDs and JSON syntax. Summarize long results and link to details. The gateway reads the authoring operation's result, not the session's latest message. If the broker truncates the result, the gateway retains the operation for recovery rather than repeating completed work. A permanently truncated result cannot be delivered through that query.
 
 ## Session context: native compaction and the safety net
 
@@ -117,7 +155,9 @@ A record whose host never answers stays indefinitely, even after monitor removal
 
 An operator retry after a size roll checks the tagged saved operation on its original session before authoring fresh: readable results are harvested, and failed, running, unknown, or temporarily unreadable results are kept without resending. The tag enforces this policy through retry exhaustion and late-result recovery too; an unresolved event can reach `authoring_turn_unresolved` while retaining its pointer. Only `output_unavailable` with `definitiveLoss: true` (a matching operation identity, valid terminal timestamps, no content, and explicit `receiptState: "absent"`) or an exact durable busy refusal permits fresh authoring. All other unavailable results hold the pointer: `identity_mismatch`, `invalid_evidence`, `cancelled`, `incomplete_body`, and `output_unavailable` without definitive loss, including unsupported queries and session errors. A `missing` receipt remains pending, not definitive loss. Pointers from failure rolls retain the existing recovery behavior.
 
-A harvested result counts only when its saved operation finished a completed turn: a `terminal_ok` transition whose canonical projection is `completed`. A refusal, max-token stop, cancellation, or missing/unknown receipt produced no completed authoring result, so the pointer is kept and the event stays held instead of delivering the partial body. A raw `failed` report with a missing receipt (including `prompt_deadline_exceeded`) also remains unresolved: neither normal retry nor given-up recovery may forget its operation identity and send another prompt without correlated terminal or definitive no-send evidence. A later completed receipt can still recover the original result. Late-result recovery examines one given-up operation per reconcile sweep, advancing a durable cursor that wraps when it passes the last candidate; coalesced siblings sharing a saved pointer count as one candidate, and restart resumes from the persisted position. Unrelated open work waits behind at most that one status probe, not the entire historical backlog.
+A harvested result counts only when its saved operation finished a completed turn: a `terminal_ok` transition whose canonical projection is `completed`. A refusal, max-token stop, or cancellation never delivers a partial body. With a present receipt, exhausted and given-up recovery retire these incomplete pointers unless they are size-rolled. Size-rolled pointers stay held even on operator retry because the original turn may already have performed side effects. Missing or unknown receipts always hold the pointer. A raw `failed` report with a missing receipt (including `prompt_deadline_exceeded`) also remains unresolved: neither normal retry nor given-up recovery may forget its operation identity and send another prompt without correlated terminal or definitive no-send evidence. A later completed receipt can still recover the original result. Late-result recovery examines one given-up operation per reconcile sweep, advancing a durable cursor that wraps when it passes the last candidate; coalesced siblings sharing a saved pointer count as one candidate, and restart resumes from the persisted position. Unrelated open work waits behind at most that one status probe, not the entire historical backlog.
+
+The missing/unknown receipt hold also applies to coded failures such as `agent_error`. A replacement session is not execution-end proof for the saved operation. With broker authority established, a retry after rebinding may replace a failed operation if every original batch member has durable no-send evidence matching the original session and operation. An exact authority-scoped busy refusal also proves non-admission. After retry exhaustion, that refusal retires the saved pointer without granting a new retry. Without correlated terminal or definitive no-send evidence, the pointer stays available for late receipt recovery.
 
 With `contextRollTokens` set, an answered fresh authoring turn whose observed session context is at or above the current threshold arms `context_budget`. The next fresh dispatch rechecks the current monitor configuration and persisted arm against the live epoch before starting a new session epoch seeded with the monitor digest described below. Clearing the threshold or raising it above the latest observed count disarms the roll, including for a dispatch already queued behind another turn. This is not a hard limit: context is sampled after the turn only when the field is set, and a stale reading can still cause a roll immediately after native compaction reduced the actual context. Harvesting an already accepted turn never samples context or arms a size roll; unavailable context usage leaves the answered turn successful without arming one. `lastContextTokens` is an internal diagnostic, cleared on roll, not an operator API projection. The field is unset by default, preserving native compaction and existing failure-recovery behavior. Lower carried context reduces cost per call, but loses in-session memory beyond the digest. A monitor whose procedure keeps state only in its session should persist that state on disk before opting in.
 
@@ -169,18 +209,137 @@ Monitor authoring uses the same broker-bound `SessionPort` and its request/respo
 
 ## Burst policies
 
-Burst handling is per monitor and event type. The default is `coalesce`.
+Burst handling is per monitor and event type. The default is `coalesce`. To keep compact reports within the 16 KiB operation-result limit, bursts larger than 200 events are authored in successive turns of at most 200 events each. The full JSON response for each turn must still fit within 16 KiB.
 
 - `coalesce`: collect a short 250 ms batch and author each event together.
 - `dedupe`: retain only distinct JSON payloads in that batch; duplicate arrivals are marked `deduped`.
 - `serialize`: dispatch each event immediately, one submission at a time.
 - `drop`: within an existing short batch, retain the newest event.
 
+For scheduled cron slots, the gateway waits for a prompt result only until the next scheduled fire after the newest slot in the batch, in the configured timezone. Time spent queued for the origin or relay capacity counts against this deadline. A fresh slot already past its deadline can still submit once on available capacity without waiting for the result. If capacity runs out before submission, reconciliation can retry the unsent slot. A turn holding the origin for a full period logs `monitor_origin_blocked` once. The deadline ends the gateway wait, not the host operation: recovery checks the original operation for a completed result without waiting another period. Manual submissions batch separately and retain their existing waits, as do persona and lane turns.
+
+With `overlap: queue` and `burstPolicy: coalesce`, an unattempted scheduled slot that has aged past its next fire while waiting for the origin yields to the newest queued slot of the same monitor and event type in another batch. The older event remains visible as `skipped` with `skipped_by` pointing to its successor. The successor prompt includes `coalescedSlots` (oldest skipped timestamp and count) for one report covering the window. Same-batch catch-up slots retain their individual identities. Use `serialize` to author every admitted slot separately.
+
 ## Webhook ingress security
+
+### Change-driven producer recipe (experimental, #940)
+
+`scripts/change-driven-monitor.ts` is an importable Bun producer utility using the existing webhook trigger; it is **not** a new native monitor option or a shell hook. Keep ordinary scheduled polling for tasks without a complete trusted change signal. An unchanged branch SHA does not cover review comments, checks, deadlines, instructions, or other task inputs.
+
+1. Configure an authenticated webhook monitor with the same instruction, authorized targets, and event type as the polling monitor. Keep its bearer credential in a restricted credential file. Run the producer under one service/process owner with one private SQLite file per monitor, **separate from the gateway database**. Do not open that file from two live producer instances. `run()` serializes concurrent checks within the owner.
+2. Import `ChangeDrivenMonitor` and `submitWebhook`, construct the producer with a `bun:sqlite` `Database`, and call `producer.run(check, payload => submitWebhook(url, token, payload))` on source notifications **and periodic reconciliation**. `submitWebhook` requires HTTPS, except that HTTP is permitted for `localhost`, `127.0.0.1`, or `[::1]`. The trusted application-specific `check` callback must query every relevant input, exhaust pagination, validate cursor continuity, and apply a bounded timeout. No generic adapter can certify arbitrary task inputs. Source credentials, raw error bodies, and private infrastructure must not appear in proof references or reason strings.
+3. Return `{kind: "complete", revision, proofRef, coverage: "all-inputs", pendingDecision: false, dueFollowUp: false, timeDependent: false, coverageGap: false}` only when each assertion is established. Include task/procedure version changes in the revision. A revision must identify the complete state, not merely the most convenient component. `proofRef` identifies durable evidence available for audit. Compute follow-up eligibility from stored absolute deadlines and explicit state, never time-since-last-message heuristics. Check unresolved gateway coverage gaps and any producer downtime; uncertainty about either must not set `coverageGap: false`.
+4. Return `{kind: "unknown", reason: "partial-pages"}` (or another non-sensitive diagnostic code) for incomplete enumeration, source/authentication failure, invalid cursors, unavailable coverage state, or partial signals. Exceptions and malformed proofs also fall through to normal webhook evaluation. A known pending decision, due follow-up, time-dependent rule, or coverage gap prevents an unchanged skip even when the revision matches the processed checkpoint, but does not bypass the unresolved same-revision hold described below. Retain the original authorized evaluation in the monitor instruction; the producer does not authorize new actions.
+5. A successful webhook response means **admitted**, not processed. Reconcile the monitor's output and any external action's durable receipt using `producerEventId` and the stable source revision carried in the payload. Only then call `producer.confirmProcessed(id, receiptReference)`. This atomically records the receipt and advances the processed checkpoint. Do not use an HTTP 202, session start, or unverified worker prose as a processing receipt. External actions must themselves reconcile/idempotently key on the revision before taking effect.
+6. Export `producer.observations()` and `producer.outbox()` to operator diagnostics. Each observation records its outcome, proof reference, revision, processed checkpoint, and observation time. `unchanged` is distinct from `pending`, `accepted`, and `uncertain`; only `unchanged` is no-work proof. Skips never call the webhook, author, model, or public delivery path. `pending` returns the existing event ID and holds any unresolved item with the same known revision, including uncertain or interrupted sends, even when blockers are present or the revision matches the processed checkpoint. Reconcile that item before another send; this hold is not a successful coverage interval. Distinct known revisions are retained, and unknown (`null`) revisions remain distinct rather than coalescing. Unknown and unresolved outbox items remain visible and block future unchanged skips.
+
+The ledger uses synchronous durable transactions for the observation/outbox pair and for processed receipts/checkpoints. Reopening converts interrupted `sending` records to `uncertain` without sending anything. Never blindly replay these records. Reconcile admission and external effects first. Call `producer.confirmNotAdmitted(id, evidenceReference)` only for an `uncertain` item with verified evidence of non-admission; this releases its hold and permits a fresh check without advancing the processed checkpoint. Otherwise, the same known revision remains pending until reconciled. A new check still runs against the last processed checkpoint; distinct known revisions and unknown (`null`) observations may send separately. **This is not an exactly-once guarantee.** The current webhook has neither a durable idempotency key nor a returned event receipt. Follow-up #947 tracks that required gateway contract. Accepted-but-unprocessed items need periodic receipt reconciliation; repeated notifications alone do not prove progress. An operator must investigate an accepted event that exhausts retries rather than marking it processed.
+
+These records are producer-local audit evidence, not native monitor coverage rows. A producer skip must **not** silently resolve a #938 gateway coverage gap. The adapter must obtain trustworthy current gap state; native gap resolution requires verified bounded coverage or evidence-backed operator resolution. Native typed pre-author scheduling, automatic coverage integration, and automated processing-receipt reconciliation remain follow-up work. No native monitor behavior or schema is changed by this recipe.
+
+#### Acceptance evidence and benchmark
+
+Run `bun test packages/gateway/test/change-driven-monitor.test.ts` and `bun packages/gateway/bench/change-driven-monitor.bench.ts` from the repository root. The test mapping is:
+
+| #940 criterion | Evidence | Limitation |
+| --- | --- | --- |
+| 1: repeated unchanged, no author/public output, last observation | `unchanged proof skips only after processed receipt...`; `real webhook admits change once...` checks the actual ingress boundary | No live model or public platform is invoked in tests |
+| 2: real change, concurrency, restart and external effects | concurrent identical/distinct revision test; uncertain-handoff test; disk reopen test; out-of-order checkpoint test | End-to-end exactly-once admission awaits #947; action receipt verification is the adapter's responsibility |
+| 3: pending decision, deadline, gap, source failures | Four blocker cases; five unknown cases; exception/malformed proof test; authenticated webhook failure test | The adapter must establish these flags from authoritative state |
+| 4: CPU, author starts, usage and latency | Reproducible four-case benchmark below includes HTTP ingress and producer SQLite costs | Synthetic source and author; real model input/cache usage and source-fetch cost still require deployment measurement |
+
+One local 100-check run (not a production performance claim):
+
+| Workload | Mode | CPU ms | Wall ms | Synthetic author starts | Mean check-to-action ms |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unchanged | Ordinary polling | 198.988 | 150.708 | 100 | n/a |
+| Unchanged | Producer | 14.551 | 51.444 | 0 | n/a |
+| Changed | Ordinary polling | 192.603 | 142.453 | 100 | 1.424 |
+| Changed | Producer | 233.382 | 312.815 | 100 | 3.127 |
+
+The benchmark uses real loopback webhook authentication and a disk-backed FULL-synchronous SQLite ledger; startup/initial checkpoint seeding is outside the measured loop. The source check is synthetic and author work is fixed SHA-256 CPU, so the measured savings are specifically avoided synthetic author work, not provider or token savings. Disk synchronization adds overhead in the all-change case. Every case makes **zero real model calls**; input/cache token usage is **unmeasured**, not zero. Before adopting this recipe, repeat with the real source adapter and normal scheduled author: account for producer CPU/network usage, actual author starts/model calls/input/cache counters, and source-change-to-verified-action latency (including notification/reconciliation delay). No production billing or 190–200k request-size savings are inferred here.
 
 Webhook binding defaults to loopback. A non-loopback bind requires both `webhook.exposeNonLoopback: true` and authentication on **every** webhook monitor. The runtime supports bearer secrets and HMAC secrets read from a credential file. HMAC requests require `x-gajaeway-timestamp`, `x-gajaeway-nonce`, and `x-gajaeway-signature`; timestamps must be within five minutes and nonces cannot be replayed in that window. Bodies are limited to 256 KiB. Put exposed ingress behind your normal authenticated network boundary as well.
 
+### Durable admission receipts
+
+Producers may opt in by sending `Idempotency-Key` on `POST /hook/<token>`. Keys are 1–256 visible ASCII characters without spaces, scoped to the authorized **monitor ID**, not globally. Keyed mode requires configured bearer or HMAC authentication, even on loopback; otherwise ingress returns `401` with an explanation. Requests without a key retain the existing empty `202` response and admit independently.
+
+A keyed POST returns HTTP `202` with `{ "eventId": "...", "state": "admitted" }`. The key, payload hash and event insertion commit atomically. Repeating a key with the same parsed payload and event type returns the original receipt without another fire; a different payload or event type returns `409` without admission. JSON object ordering and whitespace are ignored (including nested objects); array order is significant. Non-JSON bodies are compared as decoded text. Use distinct stable keys for distinct source revisions.
+
+After an ambiguous response, send authenticated `GET /hook/<token>` with the same `Idempotency-Key` header and no body. HTTP `200` returns only the admission receipt; `404` means no receipt exists for that monitor/key. A `503` is uncertainty, not proof of non-admission. No payload or processing result is returned. A lost POST response can be recovered across gateway restarts; retrying the original key and payload cannot admit a second event.
+
+**Admission is not successful execution or exactly-once external effects.** Existing overlap, burst and recovery policies still apply. Reconcile durable action receipts by source revision before repeating an external action. Even after processing ends, lookup reports `state: "admitted"`, not a delivery or completion claim.
+
+Bearer authentication is unchanged. For keyed HMAC requests the signed bytes are UTF-8 `${timestamp}.${nonce}.${JSON.stringify([method, pathname, key])}.` followed by the exact request body bytes (`method` is uppercase, `pathname` is `/hook/<token>`, and GET has an empty body). The signature is the lowercase hex HMAC-SHA256. A retry or lookup needs a fresh nonce and timestamp; the stable idempotency key is **not** the nonce. Keyless HMAC signing remains `${timestamp}.${nonce}.` followed by the body, unchanged.
+
+Receipts persist in the existing SQLite `meta` table in the event admission transaction. There is no schema migration, time-based expiry or automatic pruning, including after event-history retention. Records therefore grow with admitted keys. Explicit audited pruning with a producer retention agreement is a follow-up; deleting keys prematurely would permit duplicate admission. Monitor removal revokes its route and does not transfer receipts to a replacement monitor.
+
 ## CLI
+
+### Continuous coverage accounting
+
+Webhook monitors may opt into `continuousCoverage: true` (default false). Every
+admission then requires `payload.coverage` with explicit `from` and `to` bounds,
+for example `{"coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}`.
+Bounds are canonical UTC timestamps and describe a half-open interval `[from,to)`;
+malformed, missing or inverted bounds are rejected before admission. They are a
+producer's coverage contract, not a range inferred from polling time or prose.
+
+`failed` and `failed_no_retry` retain durable gaps, their original intervals,
+failure references, remaining ranges and recovery claims in `monitor.inspect.coverage`.
+On startup and each reconciliation sweep, a terminal successful event for the
+same monitor and event type subtracts only its explicitly declared range. Partial
+coverage splits the remainder. A successful unrelated poll, elapsed time and
+`[SILENT]` alone do not resolve a gap. A bounded poll without a delivery target
+must persist a nonempty, non-silent note to count as success. Otherwise its
+interval remains an unverified gap eligible for escalation and backfill.
+No recovery action or external side effect is replayed by coverage accounting.
+
+Previously reconciled successes also count against later gaps of the same type.
+Recorded socket evidence applies to current and later gaps across event types
+on that monitor, but only within the verified interval.
+Overlap skips and unmet contracts leave gaps, not successful evidence.
+An unresolved `failed_no_retry`, `skipped` or `contract_unmet` gap queues one metadata-only intervention to the
+monitor's configured `reportTo`, atomically with its durable escalation claim.
+Backfill is checked first; a fully reconciled gap produces no intervention.
+Without `reportTo`, the gap stays discoverable and unclaimed. Disabling a monitor
+does not erase already admitted obligations; disabled and non-continuous monitors
+do not acquire new obligations. History and claims remain after resolution.
+
+Removal is blocked until pending work succeeds or its gaps are resolved with
+evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
+claims, and concatenate remaining ranges and claims by gap event ID across pages.
+Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
+admissions; rollback requires restoring the corresponding pre-upgrade database.
+
+The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
+`from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
+conflicting reuse of a claim ID and is idempotent on identical retries.
+Invalid or conflicting claims, invalid `monitor.test` coverage bounds, and
+coverage-blocked `monitor.remove` requests return `invalid_params` with a reason.
+Like
+`monitor.settle`, its trust boundary is the local socket's filesystem permissions
+and hello negotiation, not a separate operator credential. Unlike `monitor.settle`,
+it rejects connections that declared adapter metadata in hello with `unauthorized`,
+before validating parameters or writing coverage claims. This is a guard against
+adapter misuse, not an authenticated operator role: hello metadata is self-reported,
+and omitting adapter metadata does not prove operator identity. Socket access must
+therefore remain restricted to trusted processes.
+The caller is responsible for verifying the referenced
+evidence before asserting bounded backfill or supersession.
+
+Native cron, script and watcher monitors cannot opt in: their current payloads do
+not establish explicit coverage bounds. To migrate a scheduled check, use a
+scheduled external producer that persists its source checkpoint and posts bounded
+payloads to a webhook monitor. Never derive coverage solely from the wall clock.
+A change-driven producer's local skip receipt is not automatically gateway proof;
+unresolved gateway gaps must prevent skipping, or be reconciled with bounded
+verified evidence through the operator RPC. Trusted native scheduled-producer
+bounds remain separate follow-up work.
+
+`monitors add` returns the monitor ID and effective `reportTo` when configured. Omit `reportTo` to follow a chat or loopback delivery target as it changes, specify an origin to pin it, or set it to `null` for one-way notifications. The `monitors list` table shows `review` for a delivery target with no report destination (including legacy monitors); an explicit `null` opt-out renders `-`. Legacy monitors keep their existing behavior (no internal report) until you set `reportTo` or update their delivery target.
 
 ```sh
 gajaeway monitors add --json '{"name":"weekday-review","trigger":{"kind":"cron","schedule":"30 8 * * 1-5","timezone":"Asia/Seoul"},"eventTypes":["review.due"],"burstPolicy":"dedupe","enabled":true}'
@@ -202,4 +361,4 @@ gajaeway monitors retry <event-id>
 
 `settle` marks an event that still owes authoring as `failed_no_retry`; it refuses an event with a live authoring lease and preserves any saved authoring-turn pointer. `retry` requeues a `failed` or `failed_no_retry` event for immediate reconciliation, provided it has no authored output or live lease. It resets the dispatch-attempt count and refreshes `updated_at` without changing `firedAt`, and also retains the saved authoring-turn pointer so an already accepted turn can be recovered safely. Both commands print JSON with `{ eventId, done, previousStage?, reason? }`; a result with `done: false` exits with status 1. Neither command reaps or retries authored output that is waiting on memory closure or delivery settlement.
 
-`update` changes the existing monitor in place, preserving its identity and event history. Its `--json` value is a partial `MonitorSpec`: only supplied fields are merged into the current spec. Use either `--json` or the shorthand flags; `--schedule '<cron>'` and `--enabled true|false` may be used together. The enabled flag requires an explicit `true` or `false`. The command prints the resulting monitor ID as JSON. `list` prints a one-line-per-monitor table (`id`, `name`, `schedule`, `timezone`, `nextFire`, `events`, `target`, `reportTo`, `contextRollTokens`, `enabled`); `--json` emits `{ monitors, schedules }`, with `schedules` keyed by monitor ID. Each schedule projection contains `effectiveTimezone` and nullable `nextFireAt.local` / `nextFireAt.utc`; those fields are not added to the monitor record. `--fields a,b,c` selects columns (an unknown name errors and lists the valid names) and `--limit N` / `--offset N` page the rows; both apply to `--json` as well. `sessions list` accepts the same flags. `inspect` returns `{ monitor, schedule, recentEvents }`, with the effective zone in `schedule.effectiveTimezone` and next local/UTC times in `schedule.nextFireAt.local` and `schedule.nextFireAt.utc`. `test` submits an event and returns its `eventId`; omit `--type` to use the monitor’s first declared type. Add `--wait` to observe stage events without polling (30-second default), or `--wait=SECONDS` to choose a non-negative timeout up to 24 hours. It exits when delivery, no-delivery, or dispatch failure is observed; on timeout it returns the latest observed stage, such as `batched`, `authored`, `delivered`, or `failed`. See [deployment](deployment.md) for `webhook`, `watcherRoots`, and `scriptRoot` configuration.
+`update` changes the existing monitor in place, preserving its identity and event history. Its `--json` value is a partial `MonitorSpec`: only supplied fields are merged into the current spec. Use either `--json` or the shorthand flags; `--schedule '<cron>'` and `--enabled true|false` may be used together. The enabled flag requires an explicit `true` or `false`. The command prints the resulting monitor ID as JSON. `list` prints a one-line-per-monitor table (`id`, `name`, `schedule`, `timezone`, `nextFire`, `events`, `target`, `reportTo`, `contextRollTokens`, `enabled`); `--json` emits `{ monitors, schedules, invalid }`, with `schedules` keyed by monitor ID and `invalid` listing stored monitors with invalid cron schedules or that fail to load (an empty array when there are none; older gateways omit it). Each schedule projection contains `effectiveTimezone` and nullable `nextFireAt.local` / `nextFireAt.utc`; those fields are not added to the monitor record. `--fields a,b,c` selects columns (an unknown name errors and lists the valid names) and `--limit N` / `--offset N` page the rows; both apply to `--json` as well. `sessions list` accepts the same flags. `inspect` returns `{ monitor, schedule, recentEvents }`, with the effective zone in `schedule.effectiveTimezone` and next local/UTC times in `schedule.nextFireAt.local` and `schedule.nextFireAt.utc`. `test` submits an event and returns its `eventId`; omit `--type` to use the monitor’s first declared type. Add `--wait` to observe stage events without polling (30-second default), or `--wait=SECONDS` to choose a non-negative timeout up to 24 hours. It exits when delivery, no-delivery, or dispatch failure is observed; on timeout it returns the latest observed stage, such as `batched`, `authored`, `delivered`, or `failed`. See [deployment](deployment.md) for `webhook`, `watcherRoots`, and `scriptRoot` configuration.

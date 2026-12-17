@@ -1947,6 +1947,7 @@ export class ReconnectingGateway {
 			}
 			const options = {
 				clientName: "adapter-discord",
+				adapterPlatform: "discord",
 				requiredCapabilities: ["chat.images"],
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
 				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
@@ -2056,11 +2057,8 @@ export class ReconnectingGateway {
 			);
 		} finally {
 			this.#recovering = false;
-			if (completed) {
-				this.#retryAttempt = 0;
-				if (this.#retryTimer) clearTimeout(this.#retryTimer);
-				this.#retryTimer = undefined;
-			} else this.scheduleRecoveryRetry();
+			if (completed) this.cancelRecoveryRetry();
+			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
 			await this.cursorsFlushed;
@@ -2090,6 +2088,12 @@ export class ReconnectingGateway {
 	/** True while a backoff retry of the recovery pass is armed. */
 	get recoveryRetryPending(): boolean {
 		return this.#retryTimer !== undefined;
+	}
+
+	cancelRecoveryRetry(): void {
+		this.#retryAttempt = 0;
+		if (this.#retryTimer) clearTimeout(this.#retryTimer);
+		this.#retryTimer = undefined;
 	}
 
 	/** Recovers one conversation and discovers child threads when this is a configured parent. */
@@ -2650,6 +2654,7 @@ export class ReconnectingGateway {
 					text,
 					engagement,
 					messageId,
+					recovery: true,
 					...(images?.length ? { images } : {}),
 				});
 				return "acked";
