@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -9237,6 +9238,132 @@ test("#439 relay transport failure triggers exactly one CLI fallback per status 
 	// With relay failure, should have triggered both relay attempt and CLI fallback
 	expect(relayCalls).toBeGreaterThanOrEqual(1);
 	expect(fallbackCalls).toBe(1);
+});
+
+test("operator retire refuses a dirty lane worktree and keeps it", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-dirty");
+	try {
+		const f = await fixture();
+		const result = await f.manager.start({ name: "retire-dirty", text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job("retire-dirty");
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		await Bun.write(join(worktreePath, "uncommitted.txt"), "keep this change");
+
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const retired = await f.lanes.retire("retire-dirty", "operator");
+		expect(retired.retired).toBe(false);
+		if (!retired.retired) {
+			expect(retired.reason).toContain(worktreePath);
+			expect(retired.reason).toContain("1 tracked or untracked change(s)");
+		}
+		expect(await Bun.file(join(worktreePath, "uncommitted.txt")).text()).toBe("keep this change");
+		const branch = Bun.spawnSync(
+			["git", "-C", repository, "show-ref", "--verify", `refs/heads/${managedLaneBranchName("retire-dirty")}`],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		expect(branch.exitCode).toBe(0);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("operator retire refuses an unlanded lane commit and keeps it", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-unlanded");
+	try {
+		const f = await fixture();
+		const result = await f.manager.start({ name: "retire-unlanded", text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job("retire-unlanded");
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		const env = {
+			...process.env,
+			GIT_AUTHOR_NAME: "test",
+			GIT_AUTHOR_EMAIL: "test@test",
+			GIT_COMMITTER_NAME: "test",
+			GIT_COMMITTER_EMAIL: "test@test",
+		};
+		await Bun.write(join(worktreePath, "unlanded.txt"), "commit me\n");
+		expect(Bun.spawnSync(["git", "-C", worktreePath, "add", "unlanded.txt"], { env }).exitCode).toBe(0);
+		expect(Bun.spawnSync(["git", "-C", worktreePath, "commit", "-q", "-m", "unlanded work"], { env }).exitCode).toBe(0);
+		const sha = Bun.spawnSync(["git", "-C", worktreePath, "rev-parse", "HEAD"], { stdout: "pipe" })
+			.stdout.toString()
+			.trim();
+		expect(sha).toMatch(/^[0-9a-f]{40}$/);
+
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const retired = await f.lanes.retire("retire-unlanded", "operator");
+		expect(retired.retired).toBe(false);
+		if (!retired.retired) {
+			expect(retired.reason).toContain(worktreePath);
+			expect(retired.reason).toContain("1 unlanded commit(s)");
+			expect(retired.reason).toContain(sha.slice(0, 12));
+		}
+		expect(await Bun.file(join(worktreePath, "unlanded.txt")).text()).toBe("commit me\n");
+		expect(
+			Bun.spawnSync(["git", "-C", worktreePath, "rev-parse", "HEAD"], { stdout: "pipe" }).stdout.toString().trim(),
+		).toBe(sha);
+		const branch = Bun.spawnSync(
+			["git", "-C", repository, "show-ref", "--verify", `refs/heads/${managedLaneBranchName("retire-unlanded")}`],
+			{ stdout: "pipe", stderr: "pipe" },
+		);
+		expect(branch.exitCode).toBe(0);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("operator retire cleans up a lane whose commits landed in another ref", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-contained");
+	try {
+		const f = await fixture();
+		const result = await f.manager.start({ name: "retire-contained", text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job("retire-contained");
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		const env = {
+			...process.env,
+			GIT_AUTHOR_NAME: "test",
+			GIT_AUTHOR_EMAIL: "test@test",
+			GIT_COMMITTER_NAME: "test",
+			GIT_COMMITTER_EMAIL: "test@test",
+		};
+		await Bun.write(join(worktreePath, "landed.txt"), "landed\n");
+		expect(Bun.spawnSync(["git", "-C", worktreePath, "add", "landed.txt"], { env }).exitCode).toBe(0);
+		expect(Bun.spawnSync(["git", "-C", worktreePath, "commit", "-q", "-m", "landed work"], { env }).exitCode).toBe(0);
+		const head = Bun.spawnSync(["git", "-C", bareRepo, "symbolic-ref", "--short", "HEAD"], { stdout: "pipe" })
+			.stdout.toString()
+			.trim();
+		expect(
+			Bun.spawnSync(["git", "-C", worktreePath, "push", "-q", bareRepo, `HEAD:refs/heads/${head}`], { env }).exitCode,
+		).toBe(0);
+		expect(
+			Bun.spawnSync(
+				["git", "-C", repository, "fetch", "-q", bareRepo, `+refs/heads/${head}:refs/remotes/origin/${head}`],
+				{ env },
+			).exitCode,
+		).toBe(0);
+
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const retired = await f.lanes.retire("retire-contained", "operator");
+		expect(retired.retired).toBe(true);
+		expect(existsSync(worktreePath)).toBe(false);
+		expect(existsSync(repository)).toBe(false);
+	} finally {
+		await cleanup();
+	}
 });
 
 test("#439 relay non-transport failure is not caught as transport failure", async () => {

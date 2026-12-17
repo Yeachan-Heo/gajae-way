@@ -63,6 +63,14 @@ export async function runGit(args: readonly string[], options: GitCommandOptions
 	});
 }
 
+/**
+ * Removes git's single terminating newline from a path or ref it printed. Only the newline:
+ * a worktree path may end in a space or a tab, and `trim()` would silently shorten it.
+ */
+export function stripGitNewline(text: string): string {
+	return text.replace(/\r?\n$/u, "");
+}
+
 /** The git subcommand, past any leading `-C <dir>` / `-c <key=value>` globals. */
 function subcommand(args: readonly string[]): string {
 	let index = 0;
