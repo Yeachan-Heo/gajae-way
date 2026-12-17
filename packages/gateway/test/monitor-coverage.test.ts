@@ -285,8 +285,66 @@ test("skipped intervals remain owed after predecessor succeeds", async () => {
 		f.store.monitors.eventUpdate(tx, "1", "authored_no_delivery");
 	});
 	f.reconcile();
+	expect(f.store.monitors.coverage(f.id).pending).toEqual([]);
 	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(2), to: at(3) }]);
 	expect(f.store.transaction((tx) => f.store.monitors.claimCoverageEscalation(tx, f.id, "2"))).toBe(true);
+});
+
+test("settled failures leave the pending scan without dropping retryable work", async () => {
+	const f = await fixture();
+	f.event("exhausted", 1, 2, "failed_no_retry");
+	f.event("retrying", 2, 3, "failed");
+	f.event("verified", 1, 2, "authored_no_delivery");
+	f.reconcile();
+	const state = f.store.monitors.coverage(f.monitor.monitorId);
+	expect(state.pending.map((entry) => entry.eventId)).toEqual(["retrying"]);
+	expect(state.gaps.map((gap) => gap.remaining)).toEqual([[], [{ from: at(2), to: at(3) }]]);
+});
+
+for (const recovery of ["eventOperatorRetry", "eventReopenGivenUp"] as const) {
+	test(`${recovery} closes a retired failed interval with authored evidence exactly once`, async () => {
+		const f = await fixture();
+		f.event("failed", 1, 3, "failed_no_retry");
+		f.reconcile();
+		expect(f.store.monitors.coverage(f.monitor.monitorId).pending).toEqual([]);
+		expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+		const recovered = f.store.transaction((tx) => f.store.monitors[recovery](tx, "failed"));
+		expect(recovered).toEqual(
+			recovery === "eventOperatorRetry" ? { retried: true, previousStage: "failed_no_retry" } : true,
+		);
+		f.store.transaction((tx) => {
+			f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; no changes.");
+			f.store.monitors.eventUpdate(tx, "failed", "authored_no_delivery");
+		});
+		f.reconcile();
+		f.reconcile();
+		const state = f.store.monitors.coverage(f.monitor.monitorId);
+		expect(state.pending).toEqual([]);
+		expect(state.gaps).toHaveLength(1);
+		expect(state.gaps[0]?.remaining).toEqual([]);
+		expect(state.gaps[0]?.claims).toHaveLength(1);
+		expect(state.claims).toHaveLength(1);
+	});
+}
+
+test("late delivered settlement closes a retired failed interval with existing authored evidence exactly once", async () => {
+	const f = await fixture();
+	f.event("failed", 1, 3, "failed_no_retry");
+	f.store.transaction((tx) =>
+		f.store.monitors.authoredOutputCreate(tx, "failed", "Checked the full interval; changes reported."),
+	);
+	f.reconcile();
+	expect(f.store.monitors.coverage(f.monitor.monitorId).pending).toEqual([]);
+	expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+	expect(f.store.transaction((tx) => f.store.monitors.eventSettle(tx, "failed", "delivered"))).toBe(true);
+	f.reconcile();
+	f.reconcile();
+	const state = f.store.monitors.coverage(f.monitor.monitorId);
+	expect(state.pending).toEqual([]);
+	expect(state.gaps).toHaveLength(1);
+	expect(state.gaps[0]?.remaining).toEqual([]);
+	expect(state.gaps[0]?.claims).toHaveLength(1);
+	expect(state.claims).toHaveLength(1);
 });
 
 test("failed interval is closed only by fully covering successful evidence", async () => {
@@ -557,12 +615,47 @@ test("coverage resolve requires hello, refuses declared adapters and records soc
 				);
 				await wait((frame) => frame.type === "negotiated");
 			}
+			if (mode === "operator") {
+				for (const [id, verb, params] of [
+					[
+						"malformed-bounds",
+						"monitor.coverage.resolve",
+						{ claimId: "malformed", from: "not-a-date", to: at(3), evidence: "receipt:malformed" },
+					],
+					["empty-evidence", "monitor.coverage.resolve", { claimId: "empty", from: at(1), to: at(3), evidence: "" }],
+					["missing-bounds", "monitor.test", { payload: {} }],
+					["unresolved-gap", "monitor.remove", {}],
+				] as const) {
+					if (verb === "monitor.test")
+						new MonitorRegistry(f.store).update({ monitorId: f.monitor.monitorId, enabled: true });
+					socket.write(
+						`${JSON.stringify({ v: "0.1", type: "request", id, verb, params: { monitorId: f.monitor.monitorId, ...params } })}\n`,
+					);
+					expect(await wait((frame) => frame.id === id)).toMatchObject({
+						type: "error",
+						error: { code: "invalid_params" },
+					});
+					if (verb === "monitor.test")
+						new MonitorRegistry(f.store).update({ monitorId: f.monitor.monitorId, enabled: false });
+					expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+				}
+			}
 			socket.write(
 				`${JSON.stringify({ v: "0.1", type: "request", id: mode, verb: "monitor.coverage.resolve", params: { monitorId: f.monitor.monitorId, claimId: "rpc", from: at(1), to: at(3), evidence: "receipt:rpc" } })}\n`,
 			);
-			const reply = await wait((frame) => frame.id === mode || frame.type === "error");
-			if (mode === "operator") expect(reply).toMatchObject({ type: "response", result: { done: true } });
-			else {
+			const reply = await wait((frame) => frame.id === mode || (mode === "no-hello" && frame.type === "error"));
+			if (mode === "operator") {
+				expect(reply).toMatchObject({ type: "response", result: { done: true } });
+				socket.write(
+					`${JSON.stringify({ v: "0.1", type: "request", id: "conflicting-claim", verb: "monitor.coverage.resolve", params: { monitorId: f.monitor.monitorId, claimId: "rpc", from: at(1), to: at(3), evidence: "receipt:conflicting" } })}\n`,
+				);
+				expect(await wait((frame) => frame.id === "conflicting-claim")).toMatchObject({
+					type: "error",
+					error: { code: "invalid_params" },
+				});
+				expect(f.gaps()[0]?.claims).toHaveLength(1);
+				expect(f.gaps()[0]?.claims[0]?.evidence).toBe("receipt:rpc");
+			} else {
 				expect(reply.type).toBe("error");
 				expect(f.gaps()[0]?.remaining).toHaveLength(1);
 			}
@@ -570,6 +663,67 @@ test("coverage resolve requires hello, refuses declared adapters and records soc
 		expect(f.gaps()[0]?.claims[0]?.actor).toBe("socket-peer");
 	} finally {
 		for (const socket of sockets) socket.end();
+		await server.stop();
+	}
+});
+
+test("adapter monitor.test cannot mint coverage claims for a continuous-coverage monitor", async () => {
+	const f = await fixture();
+	f.event("failed", 1, 3, "failed_no_retry");
+	const home = homes.at(-1);
+	if (!home) throw new Error("missing test home");
+	const socketPath = join(home, "gateway.sock");
+	const server = await startUnixServer({
+		config: {
+			schemaVersion: 1,
+			home,
+			gjc: { agentDir: join(home, "agent") },
+			configPath: join(home, "config.json"),
+			socketPath,
+			dbPath: f.path,
+			logVerbosity: "info",
+		},
+		database: f.store,
+		sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+		onStop: () => {},
+	});
+	const frames: Array<Record<string, unknown>> = [];
+	let buffered = "";
+	const socket = await Bun.connect({
+		unix: socketPath,
+		socket: {
+			data(_socket, data) {
+				buffered += Buffer.from(data).toString("utf8");
+				const lines = buffered.split("\n");
+				buffered = lines.pop() ?? "";
+				for (const line of lines) if (line) frames.push(JSON.parse(line));
+			},
+		},
+	});
+	try {
+		const wait = async (predicate: (frame: Record<string, unknown>) => boolean) => {
+			for (let n = 0; n < 400; n++) {
+				const frame = frames.find(predicate);
+				if (frame) return frame;
+				await Bun.sleep(5);
+			}
+			throw new Error("missing RPC response");
+		};
+		socket.write(
+			`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } } })}\n`,
+		);
+		await wait((frame) => frame.type === "negotiated");
+		socket.write(
+			`${JSON.stringify({ v: "0.1", type: "request", id: "adapter-test", verb: "monitor.test", params: { monitorId: f.monitor.monitorId, eventType: "poll", payload: { coverage: { from: at(1), to: at(3) } } } })}\n`,
+		);
+		expect(await wait((frame) => frame.id === "adapter-test")).toMatchObject({
+			type: "error",
+			error: { code: "unauthorized" },
+		});
+		expect(f.gaps()[0]?.remaining).toEqual([{ from: at(1), to: at(3) }]);
+		expect(f.gaps()[0]?.claims).toEqual([]);
+	} finally {
+		socket.end();
 		await server.stop();
 	}
 });

@@ -22,6 +22,8 @@ export const CAPABILITIES = [
 	"chat.reactions",
 	/** Durable native image inputs on chat.send. */
 	"chat.images",
+	/** Continuous coverage tracking and inspection on monitors (continuousCoverage). */
+	"monitor.coverage",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];

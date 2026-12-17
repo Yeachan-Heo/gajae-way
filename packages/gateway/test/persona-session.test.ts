@@ -35,6 +35,7 @@ import {
 } from "../src/orchestrator/session-port";
 import {
 	MAX_RELAY_REQUEST_FRAME_BYTES,
+	RelayClosedError,
 	RelayPayloadTooLargeError,
 	serializeRelayRequestFrame,
 	type TailAttachInput,
@@ -5420,6 +5421,32 @@ test("notifyInbound immediately starts a turn while idle", async () => {
 	expect(port.sends).toEqual([expect.objectContaining({ text: "live policy", opRef: latestOpRef })]);
 });
 
+test("a replacement relay handle is probed at its own epoch 1 after the previous handle closed (#969)", async () => {
+	const port = new ScriptedSessionPort();
+	await harness(port);
+	enqueue("relay-replaced", "keep working");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "live turn did not start");
+	const opRef = latestOpRef;
+	const status = port.status.bind(port);
+	const probed = new Set<unknown>();
+	port.status = async (input) => {
+		if (input.opRef !== opRef) return await status(input);
+		if (input.relay) {
+			probed.add(input.relay);
+			throw new RelayClosedError(input.sessionId, "relay unavailable", false);
+		}
+		return await status(input);
+	};
+	await manager!.reconcile(KEY);
+	expect(probed.size).toBe(1);
+
+	// Fencing closes the failed handle; the replacement starts a fresh connection at
+	// epoch 1, which must not inherit the closed handle's skip.
+	await manager!.onBrokerGeneration(1);
+	expect(probed.size).toBe(2);
+});
+
 test("lane_report steer uses lane framing, not user framing", async () => {
 	const port = new ScriptedSessionPort();
 	await harness(port);
@@ -5799,7 +5826,12 @@ const PERSONA = "## SOUL.md\npersona rules";
 
 async function preambleHarness(
 	port: ScriptedSessionPort,
-	lifecycle: { persona: () => string; bootstrap?: () => string | undefined },
+	lifecycle: {
+		persona: () => string;
+		bootstrap?: () => string | undefined;
+		agentsMdSection?: () => string | undefined;
+		rebuild?: () => Promise<string | undefined>;
+	},
 	log?: (line: string) => void,
 	timers?: Pick<ConstructorParameters<typeof PersonaSessionManager>[0], "setTimeout" | "clearTimeout" | "onBindHold">,
 ): Promise<void> {
@@ -5815,10 +5847,13 @@ async function preambleHarness(
 		...timers,
 		onTurnStart: ({ trigger }) => {
 			const bootstrap = lifecycle.bootstrap?.();
+			const agentsMdSection = lifecycle.agentsMdSection?.();
 			return {
 				text: trigger.body,
 				systemPreamble: lifecycle.persona(),
 				...(bootstrap ? { sessionBootstrap: bootstrap } : {}),
+				...(agentsMdSection ? { agentsMdSection } : {}),
+				...(lifecycle.rebuild ? { rebuildSessionBootstrap: lifecycle.rebuild } : {}),
 			};
 		},
 	});
@@ -5974,6 +6009,341 @@ test("a session at the compaction line is compacted before the send, which carri
 	expect(await sendTurn(port, "after compaction")).toBeUndefined();
 	expect(port.compactedAfterSends).toEqual([2]);
 	expect(new Set(port.sends.map((send) => send.sessionId)).size).toBe(1);
+});
+
+test("a send after a compaction or a context drop carries the session bootstrap again", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	let rebuilt = 0;
+	let initialBootstrap: string | undefined = "bootstrap once";
+	await preambleHarness(
+		port,
+		{
+			persona: () => PERSONA,
+			bootstrap: () => initialBootstrap,
+			rebuild: async () => {
+				rebuilt++;
+				return "bootstrap again";
+			},
+		},
+		(line) => logs.push(line),
+	);
+	port.percent = 5;
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\nbootstrap once`);
+	initialBootstrap = undefined;
+	port.percent = COMPACTION_PERCENT - 1;
+	expect(await sendTurn(port, "growing")).toBeUndefined();
+	expect(rebuilt).toBe(0);
+
+	port.percent = COMPACTION_PERCENT;
+	expect(await sendTurn(port, "at the line")).toBe(`${PERSONA}\n\nbootstrap again`);
+	expect(port.compactedAfterSends).toEqual([2]);
+	expect(rebuilt).toBe(1);
+
+	// Successful compaction leaves post-compaction usage unknown; the accepted
+	// compacted send consumed the resend, and the first readable sample sets the
+	// numeric baseline without resending again.
+	port.percent = COMPACTION_PERCENT - 1;
+	expect(await sendTurn(port, "regrown")).toBeUndefined();
+	expect(rebuilt).toBe(1);
+	// gjc compacted on its own between turns: the usage reads lower than before.
+	port.percent = COMPACTION_PERCENT - 5;
+	expect(await sendTurn(port, "shrank")).toBe(`${PERSONA}\n\nbootstrap again`);
+	expect(rebuilt).toBe(2);
+	expect(
+		logs.filter((line) => line.startsWith("persona_bootstrap_resent ")).map((line) => line.match(/reason=\w+/)?.[0]),
+	).toEqual(["reason=compacted", "reason=context_shrank"]);
+});
+
+test("a frame-budget omission keeps the rebuild pending until a bootstrap-bearing send is accepted", async () => {
+	const port = new ContextUsagePort();
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => "restored",
+		agentsMdSection: () => "workspace",
+	});
+	const send = port.send.bind(port);
+	port.send = async (input) => {
+		input.onRebuildOmitted?.();
+		return send({ ...input, systemPreamble: input.systemPreambleWithoutRebuild });
+	};
+	port.percent = COMPACTION_PERCENT;
+	expect(await sendTurn(port, "near limit")).toBe(`${PERSONA}\n\nworkspace`);
+	port.send = send;
+	port.percent = 3;
+	expect(await sendTurn(port, "smaller")).toBe(`${PERSONA}\n\nrestored\n\nworkspace`);
+	expect(await sendTurn(port, "steady")).toBe("workspace");
+});
+
+test("the first turn after restart rebuilds the bootstrap when it immediately compacts", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	// A new actor has no preamble history or one-time bootstrap after restart.
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "bootstrap after restart";
+		},
+	});
+	port.percent = COMPACTION_PERCENT;
+
+	expect(await sendTurn(port, "first after restart")).toBe(`${PERSONA}\n\nbootstrap after restart`);
+	expect(port.compactedAfterSends).toEqual([0]);
+	expect(port.compactedOnRelay).toEqual([true]);
+	expect(rebuilt).toBe(1);
+
+	port.percent = 3;
+	expect(await sendTurn(port, "growing after restart")).toBeUndefined();
+	expect(port.compactedAfterSends).toEqual([0]);
+	expect(rebuilt).toBe(1);
+	port.percent = 4;
+	expect(await sendTurn(port, "after baseline")).toBeUndefined();
+	expect(rebuilt).toBe(1);
+});
+
+test("a changed persona and AGENTS.md update do not mask a context drop or replace the rebuilt bootstrap", async () => {
+	const port = new ContextUsagePort();
+	let persona = PERSONA;
+	let agentsMdSection: string | undefined;
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => persona,
+		agentsMdSection: () => agentsMdSection,
+		rebuild: async () => {
+			rebuilt++;
+			return "bootstrap again";
+		},
+	});
+	port.percent = COMPACTION_PERCENT - 1;
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\nbootstrap again`);
+	expect(rebuilt).toBe(1);
+
+	persona = `${PERSONA}\nnew rule`;
+	agentsMdSection = "## AGENTS.md\nupdated workspace instructions";
+	port.percent = COMPACTION_PERCENT - 5;
+	expect(await sendTurn(port, "changed and shrank")).toBe(`${persona}\n\nbootstrap again\n\n${agentsMdSection}`);
+	expect(rebuilt).toBe(2);
+	expect(port.compactedAfterSends).toEqual([]);
+
+	agentsMdSection = undefined;
+	port.percent = COMPACTION_PERCENT - 4;
+	expect(await sendTurn(port, "growing with updated persona")).toBeUndefined();
+	expect(rebuilt).toBe(2);
+});
+
+test("a bootstrap that cannot be rebuilt leaves the compacted send with the persona alone", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	let outcome: "throw" | "nothing" = "throw";
+	await preambleHarness(
+		port,
+		{
+			persona: () => PERSONA,
+			rebuild: async () => {
+				if (outcome === "throw") throw new Error("memory unreadable");
+				return undefined;
+			},
+		},
+		(line) => logs.push(line),
+	);
+	port.percent = COMPACTION_PERCENT - 1;
+	expect(await sendTurn(port, "first")).toBe(PERSONA);
+	port.percent = COMPACTION_PERCENT - 5;
+	expect(await sendTurn(port, "shrank, rebuild throws")).toBe(PERSONA);
+	expect(logs.filter((line) => line.startsWith("persona_bootstrap_resend_failed "))).toHaveLength(2);
+	outcome = "nothing";
+	port.percent = COMPACTION_PERCENT - 9;
+	expect(await sendTurn(port, "shrank, nothing to rebuild")).toBe(PERSONA);
+	expect(logs.some((line) => line.startsWith("persona_bootstrap_resent "))).toBe(false);
+	expect(port.sends.map((send) => send.text)).toEqual([
+		"first",
+		"shrank, rebuild throws",
+		"shrank, nothing to rebuild",
+	]);
+});
+
+test("a send that already carries the epoch's bootstrap does not rebuild it", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	let bootstrap: string | undefined = "bootstrap once";
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		bootstrap: () => bootstrap,
+		rebuild: async () => {
+			rebuilt++;
+			return "bootstrap again";
+		},
+	});
+	port.percent = COMPACTION_PERCENT - 1;
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\nbootstrap once`);
+	bootstrap = "bootstrap for the new epoch";
+	port.percent = COMPACTION_PERCENT - 5;
+	expect(await sendTurn(port, "shrank with its own bootstrap")).toBe(`${PERSONA}\n\nbootstrap for the new epoch`);
+	expect(rebuilt).toBe(0);
+});
+
+test("a pre-upgrade bootstrapped session with a completed compaction rebuilds its bootstrap once", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "base-version bootstrap";
+		},
+	});
+	// Base-version sessions persisted bootstrap completion without the new
+	// scoped context checkpoint; a completed compaction left no unresolved fence.
+	database!.core.metaDelete(`bootstrap-context:${KEY}`);
+	port.percent = 3;
+	expect(await sendTurn(port, "first after upgrade")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(1);
+	port.percent = 4;
+	expect(await sendTurn(port, "growing after migration")).toBeUndefined();
+	expect(rebuilt).toBe(1);
+});
+
+test("a bounded persona refresh does not rebuild the bootstrap without context loss", async () => {
+	const port = new ContextUsagePort();
+	const logs: string[] = [];
+	let rebuilt = 0;
+	await preambleHarness(
+		port,
+		{
+			persona: () => PERSONA,
+			rebuild: async () => {
+				rebuilt++;
+				return "refresh bootstrap";
+			},
+		},
+		(line) => logs.push(line),
+	);
+	const carried: boolean[] = [];
+	for (let send = 0; send <= PERSONA_PREAMBLE_REFRESH_SENDS; send++) {
+		port.percent = 1 + send * 0.5;
+		carried.push((await sendTurn(port, `turn ${send}`))?.includes("refresh bootstrap") ?? false);
+	}
+	expect(carried.map((value, index) => (value ? index : -1)).filter((index) => index >= 0)).toEqual([0]);
+	expect(rebuilt).toBe(1);
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("persona_preamble ") && line.includes(`origin=${KEY}`) && line.includes("reason=refresh"),
+		),
+	).toBe(true);
+	expect(
+		logs.some(
+			(line) =>
+				line.startsWith("persona_bootstrap_resent ") &&
+				line.includes(`origin=${KEY}`) &&
+				line.includes("reason=refresh"),
+		),
+	).toBe(false);
+});
+
+test("unreadable usage consumes the bootstrap resend and baselines when usage becomes readable", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "base-version bootstrap";
+		},
+	});
+	database!.core.metaDelete(`bootstrap-context:${KEY}`);
+	port.percent = 3;
+	port.nextUsageReads.push("undefined");
+	expect(await sendTurn(port, "first after upgrade")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(1);
+	port.percent = 3;
+	port.nextUsageReads.push("undefined");
+	expect(await sendTurn(port, "still unreadable")).toBe(PERSONA);
+	expect(rebuilt).toBe(1);
+	port.percent = 2;
+	expect(await sendTurn(port, "readable baseline")).toBeUndefined();
+	expect(rebuilt).toBe(1);
+	expect(database!.core.metaGet(`bootstrap-context:${KEY}`)).toMatch(/2$/);
+	port.percent = 1;
+	expect(await sendTurn(port, "shrank")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(2);
+	port.percent = 2;
+	expect(await sendTurn(port, "growing")).toBeUndefined();
+	expect(rebuilt).toBe(2);
+});
+
+test("a resend that omits the rebuilt bootstrap retries on the next turn", async () => {
+	const port = new ContextUsagePort();
+	let rebuilt = 0;
+	let initialBootstrap: string | undefined = "initial";
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		bootstrap: () => initialBootstrap,
+		agentsMdSection: () => "workspace",
+		rebuild: async () => {
+			rebuilt++;
+			return "restored";
+		},
+	});
+	const send = port.send.bind(port);
+	let omitted = false;
+	port.send = async (input) => {
+		if (!omitted && input.systemPreamble?.includes("restored")) {
+			omitted = true;
+			input.onRebuildOmitted?.();
+			return send({ ...input, systemPreamble: input.systemPreambleWithoutRebuild });
+		}
+		return send(input);
+	};
+	port.percent = 10;
+	expect(await sendTurn(port, "first")).toBe(`${PERSONA}\n\ninitial\n\nworkspace`);
+	initialBootstrap = undefined;
+	port.percent = 4;
+	expect(await sendTurn(port, "shrink omits bootstrap")).toBe(`${PERSONA}\n\nworkspace`);
+	port.percent = 5;
+	expect(await sendTurn(port, "retry carries bootstrap")).toBe(`${PERSONA}\n\nrestored\n\nworkspace`);
+	port.percent = 6;
+	expect(await sendTurn(port, "settled")).toBe("workspace");
+	expect(rebuilt).toBe(2);
+});
+
+test("a context-shrink resend retries with bootstrap after an accepted provider failure", async () => {
+	const port = new ContextUsagePort();
+	port.autoComplete = false;
+	let rebuilt = 0;
+	await preambleHarness(port, {
+		persona: () => PERSONA,
+		rebuild: async () => {
+			rebuilt++;
+			return "base-version bootstrap";
+		},
+	});
+	const send = async (body: string): Promise<string | undefined> => {
+		const before = port.sends.length;
+		enqueue(`retry-${before}-${body}`, body);
+		await manager!.notifyInbound(KEY);
+		await eventually(() => port.sends.length === before + 1, `turn ${body} did not send`);
+		return port.sends[before]!.systemPreamble;
+	};
+	port.percent = 10;
+	expect(await send("first")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	port.complete(port.sends[0]!.opRef, "ok");
+	await eventually(() => manager!.state(KEY) === "idle", "first turn did not settle");
+	port.percent = 4;
+	expect(await send("shrink")).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(2);
+	port.fail(port.sends[1]!.opRef, "post-start failure", {
+		code: "error",
+		outcome: { code: "error", phase: "post_start", category: "provider_transport", provenance: "agent_failed" },
+	});
+	await Bun.sleep(1250);
+	await eventually(() => port.sends.length === 3, "provider retry did not resend");
+	expect(port.sends[2]!.systemPreamble).toBe(`${PERSONA}\n\nbase-version bootstrap`);
+	expect(rebuilt).toBe(3);
+	port.complete(port.sends[2]!.opRef, "ok");
+	await eventually(() => manager!.state(KEY) === "idle", "provider retry did not settle");
+	expect(database!.inbox.turnRow(port.sends[2]!.opRef)?.turn_state).toBe("done");
 });
 
 test("a compaction that does not succeed still sends the turn on the same session", async () => {
@@ -6983,16 +7353,34 @@ test("external epoch rotation fences the observer before it can enqueue a notice
 	expect(f.logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
 });
 
-test("a notice during a gateway turn steers its gateway framing without lane-report wording", async () => {
+test("a notice during a gateway turn queues for the next turn with gateway framing, not a steer", async () => {
 	const f = await agentObserverFixture();
 	enqueue("platform-successor", "current user question");
 	await manager!.notifyInbound(KEY);
+	const human = f.port.sends[1]!;
 	f.end();
 	await eventually(() => f.noticeTimers.size === 1, "no notice timer");
 	f.fireNotice();
-	await eventually(() => f.port.steers.length === 1, "notice was not steered");
-	expect(f.port.steers[0]!.text).toContain("[Gateway notice]");
-	expect(f.port.steers[0]!.text).not.toContain("Internal lane report");
+	await eventually(
+		() => f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"notice was not enqueued",
+	);
+	await Bun.sleep(20);
+	expect(f.port.steers).toHaveLength(0);
+	expect(database!.inbox.pendingOldest(KEY)).toMatchObject({ source: "lane_report", turn_state: null });
+	expect(f.logs.some((line) => line.startsWith("steer_delivered "))).toBe(false);
+	enqueue("platform-followup", "follow up");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => f.port.steers.length === 1, "follow-up was not steered");
+	expect(f.port.steers[0]!.text).toContain("follow up");
+	expect(database!.inbox.pendingOldest(KEY)).toMatchObject({ source: "lane_report", turn_state: null });
+	f.port.complete(human.opRef, "the current answer");
+	await eventually(() => f.port.sends.length === 3, "queued notice did not run as the next turn");
+	expect(f.port.sends[2]!.text).toContain("[Gateway notice]");
+	expect(f.port.sends[2]!.text).not.toContain("Internal lane report");
+	f.port.complete(f.port.sends[2]!.opRef, "[SILENT]");
+	await eventually(() => manager!.state(KEY) === "idle", "notice turn did not settle");
+	expect(f.port.steers).toHaveLength(1);
 });
 
 test("model selection cache distinguishes a preset object from its colliding string rendering on the next turn", async () => {

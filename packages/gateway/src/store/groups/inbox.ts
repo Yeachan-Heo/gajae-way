@@ -147,9 +147,33 @@ const INBOUND_COLUMNS =
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
 	readonly #db: GroupDb;
+	readonly #core: StoreCore;
 
 	constructor(core: StoreCore) {
+		this.#core = core;
 		this.#db = core.groupDb("inbox");
+	}
+
+	discordSweptOrigin(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-swept:${messageId}`);
+	}
+
+	discordSweptStarterParent(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-starter-parent:${messageId}`);
+	}
+
+	discordLegacyStarterParent(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-legacy-starter-parent:${messageId}`);
+	}
+
+	discordCompleted(originKey: string, messageId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM inbound_messages WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'",
+				)
+				.get(messageId, originKey) !== null
+		);
 	}
 
 	originTriggeredTurn(originKey: string): boolean {
@@ -424,6 +448,20 @@ export class InboxGroup {
 		const row = this.#db
 			.prepare(
 				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid LIMIT 1`,
+			)
+			.get(originKey) as InboundMessageRow | null;
+		return row ?? undefined;
+	}
+
+	/**
+	 * Oldest pending row that may be steered into an in-flight turn. Agent-run
+	 * notices stay queued for their own turn: their often-silent reply would
+	 * otherwise land after the conversation's answer (#980).
+	 */
+	pendingOldestSteerable(originKey: string): InboundMessageRow | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE origin_key = ? AND state = 'pending' AND turn_state IS NULL AND ${REPLAYABLE_INBOUND} AND NOT (source = 'lane_report' AND message_id LIKE 'agent-run/%') ORDER BY received_at, rowid LIMIT 1`,
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
@@ -813,6 +851,21 @@ export class InboxGroup {
 				`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE turn_op_ref = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND ${REPLAYABLE_INBOUND} ORDER BY received_at, rowid`,
 			)
 			.all(opRef) as InboundMessageRow[];
+	}
+
+	openHoldPage(prefix: string, offset: number, limit: number) {
+		return this.#db
+			.prepare(`SELECT i.origin_key, i.turn_epoch, i.turn_op_ref, i.bound_session_id
+			FROM meta m JOIN inbound_messages i ON i.turn_op_ref = substr(m.key, length(?) + 1)
+			WHERE m.key >= ? AND m.key < ? AND i.turn_role = 'trigger'
+				AND i.state = 'pending' AND i.turn_state IN ('bound','accepted')
+			ORDER BY m.key LIMIT ? OFFSET ?`)
+			.all(prefix, prefix, `${prefix}\uffff`, limit, offset) as Array<{
+			origin_key: string;
+			turn_epoch: number;
+			turn_op_ref: string;
+			bound_session_id: string | null;
+		}>;
 	}
 
 	turnRow(opRef: string): InboundMessageRow | undefined {
@@ -1422,11 +1475,35 @@ export class InboxGroup {
 	}
 
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
-		return this.#db
+		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?)`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
-			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
+			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
+			message_id: string;
+			origin_key: string;
+			source: string;
+			origin_ref_json: string;
+		}[];
+		// Recovery can lag indefinitely. Commit identity evidence with the deletion, never the payload.
+		for (const row of deleted) {
+			if (row.source !== "platform" || !row.origin_key.startsWith("discord/")) continue;
+			this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
+			// Discord assigns a public thread the ID of its starter in parent history.
+			// Visibility is not part of the canonical origin key.
+			if (row.origin_key.startsWith("discord/thread/")) {
+				const origin = JSON.parse(row.origin_ref_json);
+				if (origin.kind === "thread" && origin.conversationId === row.message_id && origin.parentId) {
+					if (origin.threadVisibility === "public")
+						this.#core.metaSet(`discord-starter-parent:${row.message_id}`, origin.parentId);
+					// Legacy producers omitted visibility. Preserve only the exact starter identity;
+					// do not upgrade missing visibility to public.
+					else if (origin.threadVisibility === undefined)
+						this.#core.metaSet(`discord-legacy-starter-parent:${row.message_id}`, origin.parentId);
+				}
+			}
+		}
+		return deleted.length;
 	}
 
 	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string): void {

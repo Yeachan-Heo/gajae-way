@@ -408,6 +408,10 @@ export class OutboxGroup {
 		return rows.map((row) => row.delivery_id);
 	}
 
+	hasForTurn(turnId: string): boolean {
+		return this.#db.prepare("SELECT 1 FROM deliveries WHERE turn_id = ? LIMIT 1").get(turnId) != null;
+	}
+
 	terminalForTurns(turnIds: readonly string[]): Array<{ delivery_id: string; turn_id: string; state: string }> {
 		const ids = [...new Set(turnIds)];
 		if (ids.length === 0) return [];

@@ -1,15 +1,82 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATCH_ALL_EVENT_ORIGIN, originKey } from "@gajae-gateway/protocol";
+import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { MonitorRuntime } from "../src/monitors/runtime";
 import { cronMatches, cronSlotsBetween, nextCronFire, startCron } from "../src/monitors/triggers/cron";
 import { startScript } from "../src/monitors/triggers/script";
 import { startWatcher } from "../src/monitors/triggers/watcher";
 import { startWebhook } from "../src/monitors/triggers/webhook";
+import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
+import { sessionPortFromScript } from "./session-port.fake";
+
+test("startup waits for initial cron admissions but not recovery authoring", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-cron-startup-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "startup-catch-up",
+		trigger: { kind: "cron", schedule: "* * * * *", timezone: "Etc/UTC" },
+		eventTypes: ["startup.tick"],
+	});
+	const now = new Date(Math.floor(Date.parse(monitor.createdAt) / 60_000) * 60_000 + 180_000);
+	const admissions: { monitorId: string; eventType: string; payload: unknown; slot: string }[] = [];
+	let recovered: typeof admissions | undefined;
+	const originalStart = MonitorRuntime.prototype.start;
+	let catchUpRuntime: MonitorRuntime | undefined;
+	// Keep the real runtime/cron path, but inject a deterministic startup clock.
+	const start = spyOn(MonitorRuntime.prototype, "start").mockImplementation(() => {
+		catchUpRuntime = new MonitorRuntime({} as never, registry, thisPropagator, { now: () => now });
+		return originalStart.call(catchUpRuntime);
+	});
+	const thisPropagator = {
+		submitSlot: (monitorId: string, eventType: string, payload: unknown, slotAt: Date) => {
+			admissions.push({ monitorId, eventType, payload, slot: slotAt.toISOString() });
+			return crypto.randomUUID();
+		},
+	} as unknown as MonitorPropagator;
+	const pendingRecovery = Promise.withResolvers<void>();
+	const reconcile = spyOn(MonitorPropagator.prototype, "reconcile").mockImplementation(() => {
+		recovered = [...admissions];
+		return pendingRecovery.promise;
+	});
+	let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+	try {
+		server = await startUnixServer({
+			config: {
+				schemaVersion: 1,
+				home,
+				gjc: { agentDir: join(home, "agent") },
+				configPath: join(home, "config.json"),
+				socketPath: join(home, "gateway.sock"),
+				dbPath: join(home, "gateway.db"),
+				logVerbosity: "info",
+			},
+			database,
+			sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+			onStop: () => {},
+		});
+		expect(recovered).toEqual(
+			[120_000, 60_000, 0].map((offset) => {
+				const slot = new Date(now.getTime() - offset).toISOString();
+				return { monitorId: monitor.monitorId, eventType: "startup.tick", payload: { at: slot }, slot };
+			}),
+		);
+	} finally {
+		pendingRecovery.resolve();
+		await catchUpRuntime?.stop();
+		await server?.stop();
+		start.mockRestore();
+		reconcile.mockRestore();
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("cron supports steps, lists, ranges, dow and injected clock", () => {
 	const monday = new Date(2026, 0, 5, 10, 15);
@@ -276,9 +343,66 @@ test("watcher and script honor allowlists and ActionGuard", async () => {
 		stopScript();
 		expect(output[0]).toContain("payload");
 		await expect(startScript([script, "rm -rf /"], 1, root, () => {})).rejects.toThrow();
+		const gjc = join(root, "gjc");
+		await writeFile(gjc, "#!/bin/sh\nexit 0\n");
+		await chmod(gjc, 0o755);
+		const alias = join(root, "alias");
+		await symlink(gjc, alias);
+		for (const path of [gjc, alias]) {
+			await expect(startScript([path, "-p"], 100_000, root, () => {})).rejects.toThrow("gjc sessions");
+			await expect(startScript([path, "sdk", "session", "create"], 100_000, root, () => {})).rejects.toThrow(
+				"gjc sessions",
+			);
+		}
+		const stopState = await startScript([alias, "state"], 100_000, root, () => {});
+		stopState();
 	} finally {
 		await rm(root, { recursive: true, force: true });
 		await rm(outside, { recursive: true, force: true });
+	}
+});
+
+test("startup disables a persisted script monitor refused by the guard instead of failing", async () => {
+	const root = await mkdtemp(join(tmpdir(), "gajaeway-runtime-refused-"));
+	const originalError = console.error;
+	const logs: string[] = [];
+	console.error = (line: unknown) => void logs.push(String(line));
+	let database: Store | undefined;
+	try {
+		const gjc = join(root, "gjc");
+		await writeFile(gjc, "#!/bin/sh\nexit 0\n");
+		await chmod(gjc, 0o755);
+		const validScript = join(root, "echo.sh");
+		await writeFile(validScript, "#!/bin/sh\necho payload\n");
+		await chmod(validScript, 0o755);
+		database = await Store.open(join(root, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const refused = registry.add({
+			name: "refused",
+			trigger: { kind: "script", command: [gjc, "-p"], intervalMs: 100_000 },
+			eventTypes: ["backlog.watch"],
+		});
+		const valid = registry.add({
+			name: "valid",
+			trigger: { kind: "script", command: [validScript], intervalMs: 100_000 },
+			eventTypes: ["backlog.watch"],
+		});
+		const runtime = new MonitorRuntime({ scriptRoot: root } as never, registry, {
+			submit: () => "event",
+			submitSlot: () => "event",
+		} as never);
+		try {
+			await runtime.start();
+			expect(registry.get(refused.monitorId)?.enabled).toBe(false);
+			expect(registry.get(valid.monitorId)?.enabled).toBe(true);
+			expect(logs).toContainEqual(expect.stringContaining(`monitor_invalid id=${refused.monitorId}`));
+		} finally {
+			await runtime.stop();
+		}
+	} finally {
+		console.error = originalError;
+		database?.close();
+		await rm(root, { recursive: true, force: true });
 	}
 });
 
