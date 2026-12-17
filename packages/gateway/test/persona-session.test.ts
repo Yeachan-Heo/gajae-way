@@ -3334,6 +3334,108 @@ test("terminal text recovery window survives a gateway restart instead of restar
 	expect(database.core.metaGet(missKey)).toBeUndefined();
 });
 
+test("an internal lane report whose terminal text is unrecoverable never prompts resend", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, failures, first } = await caseB(port, "lane_report");
+	clock.offsetMs = MINUTE + 1_000;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "window did not expire");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("[turn completed]");
+	expect(terminal[0]).not.toContain("Send the request again");
+	expect(terminal[0]).not.toContain("send it again");
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.includes("terminal_text_notice") && line.includes("internal=true"))).toBe(true);
+});
+
+test("unrecoverable terminal text with active background work waits for continuation instead of resend advice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, failures, first } = await caseB(port);
+	port.hostJobs.set(first.sessionId, [{ id: "async-job", type: "task", label: "background work" }]);
+	clock.offsetMs = MINUTE + 1_000;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "window did not expire");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("[turn completed]");
+	expect(terminal[0]).toContain("Background work is still running");
+	expect(terminal[0]).not.toContain("Send the request again");
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.includes("terminal_text_notice") && line.includes("background=active"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("agent_run_observer_open "))).toBe(true);
+});
+
+test("unrecoverable terminal text with active background work survives a gateway restart without resend advice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const clock = { offsetMs: 0 };
+	const logs: string[] = [];
+	const terminal: string[] = [];
+	const failures: string[] = [];
+	const timing = { now: () => Date.now() + clock.offsetMs };
+	await harness(
+		port,
+		{
+			terminal: (text) => terminal.push(text),
+			failure: (message) => failures.push(message),
+		},
+		(line) => logs.push(line),
+		timing,
+	);
+	enqueue("m-1", "question");
+	await manager?.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "turn did not start");
+	const first = port.sends[0]!;
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	port.hostJobs.set(first.sessionId, [{ id: "async-job", type: "task", label: "background work" }]);
+	await manager!.tick(KEY);
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"terminal_ok with pending output was not held",
+	);
+	const missKey = `terminal_text_miss:${first.opRef}`;
+	const firstMissAt = database!.core.metaGet(missKey);
+	expect(firstMissAt).toBeDefined();
+
+	clock.offsetMs = 45_000;
+	await manager!.stop();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 1,
+		log: (line) => logs.push(line),
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onTerminal: ({ text }) => {
+				terminal.push(text);
+			},
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	expect(database.inbox.turnRow(first.opRef)).toMatchObject({ state: "pending", turn_state: "accepted" });
+	expect(database.core.metaGet(missKey)).toBe(firstMissAt);
+	expect(terminal).toEqual([]);
+
+	clock.offsetMs = MINUTE + 1_000;
+	await manager.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "window did not expire");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("[turn completed]");
+	expect(terminal[0]).toContain("Background work is still running");
+	expect(terminal[0]).not.toContain("Send the request again");
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("agent_run_observer_open "))).toBe(true);
+});
+
 test("a live session that is busy (not idle) past the bound is never released", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, logs, terminal, first } = await wedgedHarness(port);
@@ -6989,9 +7091,10 @@ test("status-settled predecessor frames cannot affect its reused relay's delayed
 async function agentObserverFixture() {
 	let now = 10_000;
 	const logs: string[] = [];
+	const terminals: string[] = [];
 	const noticeTimers = new Set<() => void>();
 	const port = new ScriptedSessionPort();
-	await harness(port, {}, (line) => logs.push(line), {
+	await harness(port, { terminal: (text) => terminals.push(text) }, (line) => logs.push(line), {
 		now: () => now,
 		maxLiveHosts: 1,
 		hostIdleRetireMs: AGENT_RUN_MAX_MS + 1,
@@ -7023,6 +7126,7 @@ async function agentObserverFixture() {
 		port,
 		send,
 		logs,
+		terminals,
 		end,
 		noticeTimers,
 		advance: (ms: number) => {
@@ -7165,6 +7269,35 @@ for (const guard of ["notice", "sweep"] as const)
 		expect(active.liveHostCount()).toBe(1);
 		expect(f.port.sends).toHaveLength(2);
 	});
+
+test("unrecoverable terminal text with active background work preserves the continuation reporting notice", async () => {
+	const f = await agentObserverFixture();
+	f.port.hostJobs.set(f.send.sessionId, [{ id: "async-job", type: "task", label: "background work" }]);
+	enqueue("missing-result", "wait for background work");
+	await manager!.notifyInbound(KEY);
+	const second = f.port.sends[1]!;
+	const readOutput = f.port.fetchWorkerOutput.bind(f.port);
+	f.port.fetchWorkerOutput = async (input) =>
+		input.opRef === second.opRef ? { status: "absent", code: "output_pending" } : await readOutput(input);
+	f.port.seedOperation(second.opRef, second.sessionId, "terminal_ok", "");
+	f.port.setActivity(second.sessionId, "idle", 10_000);
+	for (let attempt = 0; attempt < 12 && !f.terminals.at(-1)?.includes("[turn completed]"); attempt++)
+		await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(second.opRef)?.turn_state === "done", "missing result did not settle");
+	const notice = f.terminals.at(-1)!;
+	expect(notice).toContain("[turn completed]");
+	expect(notice).toContain("Background work is still running");
+	expect(notice).not.toContain("Send the request again");
+
+	// The armed observer still waits for the job to finish and creates the
+	// internal reporting turn when its autonomous continuation ends.
+	f.port.hostJobs.set(second.sessionId, []);
+	f.end();
+	await eventually(() => f.noticeTimers.size === 1, "autonomous continuation did not arm its reporting notice");
+	f.fireNotice();
+	await eventually(() => f.port.sends.length === 3, "continuation reporting notice did not dispatch");
+	expect(f.port.sends[2]!.text).toContain("[Gateway notice]");
+});
 
 test("every settled turn retains its relay through grace even without running jobs", async () => {
 	const f = await agentObserverFixture();

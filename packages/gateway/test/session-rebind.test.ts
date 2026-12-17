@@ -122,6 +122,15 @@ test("the chat notice says nothing was answered and what to do, keeping the reda
 		new GjcRuntimeError("wrapped", { code: "internal", message: `api_key=${secret}` }),
 	);
 	expect(leaky).not.toContain(secret);
+	expect(formatFailureChatNotice(submission, { internalTrigger: true })).toBe(
+		"[turn failed] This message was not answered.\n(diagnosis: internal: Prompt submission failed.)",
+	);
+	expect(formatFailureChatNotice(submission, { backgroundWork: "active" })).toBe(
+		"[turn failed] This message was not answered. Background work is still running; wait for its continuation to report the result.\n(diagnosis: internal: Prompt submission failed.)",
+	);
+	expect(formatFailureChatNotice(rebindable, { backgroundWork: "active" })).toBe(
+		"[turn failed] This message was not answered. Send /new to start a fresh conversation.\n(diagnosis: spawn_failed: SDK startup did not complete)",
+	);
 });
 async function until(check: () => boolean): Promise<void> {
 	for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 5));

@@ -41,6 +41,7 @@ import type { WriteTx } from "../store/tx";
 import { type BrokerLivenessProbe, type BrokerLivenessVerdict, describeBindHold } from "./broker-liveness";
 import type { FailedTurnEvidence } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
+import { probeBackgroundWork, terminalTextUnavailableMessageId } from "./public-notice";
 import { GjcRuntimeError, sanitizeDiagnostic, sanitizeDiagnosticDetail } from "./rebind";
 import {
 	isPermanentBindFailure,
@@ -5707,6 +5708,109 @@ class OriginActor {
 		);
 	}
 
+	/**
+	 * Operation text recovery only: returns the completed operation's own text,
+	 * or the bounded wait/exhaustion outcome. Public notice wording is chosen
+	 * separately by {@link #terminalTextUnavailableMessageId}.
+	 */
+	async #recoverTerminalText(
+		bound: BoundTurn,
+		report: StatusReport,
+		notBeforeMs: number | undefined,
+	): Promise<
+		| { readonly kind: "recovered"; readonly text: string }
+		| { readonly kind: "unrecoverable" }
+		| { readonly kind: "waiting" }
+		| { readonly kind: "abandoned" }
+	> {
+		// The owned relay is the live authority: its last assistant message for
+		// this correlation is the answer. Original operation output is
+		// recovery-only, for turns whose relay was lost or never owned.
+		const text = bound.tailTerminalObserved ? bound.lastAssistantText : undefined;
+		if (text !== undefined) return { kind: "recovered", text };
+		const port = this.#manager.port;
+		if (notBeforeMs !== undefined) {
+			const epoch = this.#epoch();
+			const generation = this.#manager.brokerGeneration;
+			const retired = bound.retired;
+			const isCurrent = () =>
+				!this.#stopped &&
+				!this.#manager.stopped &&
+				this.#manager.brokerGeneration === generation &&
+				this.#epoch() === epoch &&
+				bound.retired === retired &&
+				(retired ? this.#retired.get(retiredKey(bound)) === bound : this.#current === bound) &&
+				!this.#quarantinedTurn(bound.turn.opRef);
+			try {
+				const output = await port.fetchWorkerOutput({
+					sessionId: bound.sessionId,
+					repo: this.#manager.repo,
+					opRef: bound.turn.opRef,
+					notBeforeMs,
+					terminalIdentity: report.status,
+					isCurrent,
+					...this.#liveRelay(bound),
+				});
+				if (!isCurrent()) return { kind: "abandoned" };
+				if (output.status === "proven") return { kind: "recovered", text: output.text };
+				this.#manager.log(
+					`terminal_text_unavailable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${output.code}`,
+					"warn",
+				);
+			} catch (error) {
+				if (!isCurrent()) return { kind: "abandoned" };
+				this.#manager.log(
+					`terminal_text_unavailable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=original_result_read_failed detail=${safeDiagnostic(error)}`,
+					"error",
+				);
+			}
+		}
+		const now = this.#manager.now();
+		// The window is a limit on how long the turn may hold, not on how long
+		// this process may live: recover the first miss from durable state so a
+		// restart cannot restart the budget and leave the turn pending forever.
+		const firstMissKey = terminalTextMissKey(bound.turn.opRef);
+		const recordedFirstMiss = Number.parseInt(this.#manager.database.core.metaGet(firstMissKey) ?? "", 10);
+		const durableFirstMiss =
+			Number.isSafeInteger(recordedFirstMiss) && recordedFirstMiss > 0 ? recordedFirstMiss : undefined;
+		bound.terminalTextFirstMissAtMs ??= durableFirstMiss ?? now;
+		if (durableFirstMiss === undefined)
+			this.#manager.database.core.metaSet(firstMissKey, bound.terminalTextFirstMissAtMs.toString());
+		bound.terminalTextMisses += 1;
+		const exhausted =
+			bound.terminalTextMisses >= TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS ||
+			now - bound.terminalTextFirstMissAtMs >= TERMINAL_TEXT_RECOVERY_WINDOW_MS;
+		if (!exhausted) {
+			this.#logRecoveryHoldOnce(
+				bound.turn,
+				notBeforeMs === undefined ? "no_turn_floor" : "no_assistant_text_for_terminal",
+			);
+			// A missing receipt can arrive late; keep probing on the bounded cadence
+			// instead of waiting for the 60 s recovery sweep.
+			this.#scheduleStatusRecheck(bound);
+			return { kind: "waiting" };
+		}
+		this.#manager.log(
+			`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs}`,
+			"warn",
+		);
+		return { kind: "unrecoverable" };
+	}
+
+	/** Public notification policy for an unrecoverable completed operation. */
+	async #terminalTextUnavailableMessageId(bound: BoundTurn): Promise<string> {
+		const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+		const internalTrigger = trigger?.source === "lane_report";
+		const backgroundWork = await probeBackgroundWork(this.#manager.port, {
+			sessionId: bound.sessionId,
+			repo: this.#manager.repo,
+		});
+		this.#manager.log(
+			`terminal_text_notice origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} internal=${internalTrigger} background=${backgroundWork}`,
+		);
+		return terminalTextUnavailableMessageId({ internalTrigger, backgroundWork });
+	}
+
 	async #reconcileBound(bound: BoundTurn, knownReport?: StatusReport): Promise<void> {
 		if (this.#stopped || this.#manager.stopped) return;
 		if (this.#quarantinedTurn(bound.turn.opRef)) return;
@@ -5856,90 +5960,32 @@ class OriginActor {
 				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
 			}
 			if ((!bound.retired || bound.answerWanted) && report.status.status === "terminal_ok") {
-				// The owned relay is the live authority: its last assistant message
-				// for this correlation is the answer. Original operation output is
-				// recovery-only, for turns whose relay was lost or never owned.
+				// Operation text recovery is separate from what the conversation is told
+				// about an unrecoverable result.
 				const startedAt = report.status.startedAt;
 				const notBeforeMs =
 					typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : bound.dispatchedAtMs;
-				const port = this.#manager.port;
-				let text = bound.tailTerminalObserved ? bound.lastAssistantText : undefined;
-				if (text === undefined && notBeforeMs !== undefined) {
+				const recovered = await this.#recoverTerminalText(bound, report, notBeforeMs);
+				if (recovered.kind === "abandoned" || recovered.kind === "waiting") return;
+				let text: string;
+				if (recovered.kind === "recovered") text = recovered.text;
+				else {
 					const epoch = this.#epoch();
 					const generation = this.#manager.brokerGeneration;
 					const retired = bound.retired;
-					const isCurrent = () =>
-						!this.#stopped &&
-						!this.#manager.stopped &&
-						this.#manager.brokerGeneration === generation &&
-						this.#epoch() === epoch &&
-						bound.retired === retired &&
-						(retired ? this.#retired.get(retiredKey(bound)) === bound : this.#current === bound) &&
-						!this.#quarantinedTurn(bound.turn.opRef);
-					try {
-						const output = await port.fetchWorkerOutput({
-							sessionId: bound.sessionId,
-							repo: this.#manager.repo,
-							opRef: bound.turn.opRef,
-							notBeforeMs,
-							terminalIdentity: report.status,
-							isCurrent,
-							...this.#liveRelay(bound),
-						});
-						if (!isCurrent()) return;
-						if (output.status === "proven") text = output.text;
-						else
-							this.#manager.log(
-								`terminal_text_unavailable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${output.code}`,
-								"warn",
-							);
-					} catch (error) {
-						if (!isCurrent()) return;
-						this.#manager.log(
-							`terminal_text_unavailable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=original_result_read_failed detail=${safeDiagnostic(error)}`,
-							"error",
-						);
-					}
-				}
-				if (text === undefined) {
-					const now = this.#manager.now();
-					// The window is a limit on how long the turn may hold, not on how long
-					// this process may live: recover the first miss from durable state so a
-					// restart cannot restart the budget and leave the turn pending forever.
-					const firstMissKey = terminalTextMissKey(bound.turn.opRef);
-					const recordedFirstMiss = Number.parseInt(this.#manager.database.core.metaGet(firstMissKey) ?? "", 10);
-					const durableFirstMiss =
-						Number.isSafeInteger(recordedFirstMiss) && recordedFirstMiss > 0 ? recordedFirstMiss : undefined;
-					bound.terminalTextFirstMissAtMs ??= durableFirstMiss ?? now;
-					if (durableFirstMiss === undefined)
-						this.#manager.database.core.metaSet(firstMissKey, bound.terminalTextFirstMissAtMs.toString());
-					bound.terminalTextMisses += 1;
-					const exhausted =
-						bound.terminalTextMisses >= TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS ||
-						now - bound.terminalTextFirstMissAtMs >= TERMINAL_TEXT_RECOVERY_WINDOW_MS;
-					if (!exhausted) {
-						this.#logRecoveryHoldOnce(
-							bound.turn,
-							notBeforeMs === undefined ? "no_turn_floor" : "no_assistant_text_for_terminal",
-						);
-						// A missing receipt can arrive late; keep probing on the bounded cadence
-						// instead of waiting for the 60 s recovery sweep.
-						this.#scheduleStatusRecheck(bound);
+					const messageId = await this.#terminalTextUnavailableMessageId(bound);
+					if (
+						this.#stopped ||
+						this.#manager.stopped ||
+						this.#manager.brokerGeneration !== generation ||
+						this.#epoch() !== epoch ||
+						bound.retired !== retired ||
+						(retired ? this.#retired.get(retiredKey(bound)) !== bound : this.#current !== bound) ||
+						this.#quarantinedTurn(bound.turn.opRef)
+					)
 						return;
-					}
-					this.#manager.log(
-						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs}`,
-						"warn",
-					);
-					// The operation completed, so silence is not a valid answer: settle its
-					// trigger with one notice instead of holding the turn forever.
 					const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
-					text = this.#manager.renderLocalizedNotice(
-						"turn.completed.text_unrecoverable",
-						undefined,
-						triggerRow ?? undefined,
-						this.originKey,
-					);
+					text = this.#manager.renderLocalizedNotice(messageId, undefined, triggerRow ?? undefined, this.originKey);
 				}
 				if (bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never

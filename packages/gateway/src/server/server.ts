@@ -121,6 +121,7 @@ import {
 	type PersonaTurnStartInput,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
+import { probeBackgroundWork } from "../orchestrator/public-notice";
 import {
 	formatFailureChatNotice,
 	formatFailureNotice,
@@ -4825,10 +4826,14 @@ async function createInboundTurnLifecycle(
 				// terminal delivery identity instead of emitting another failure. A
 				// hard stall cutoff also sends this notice after interim speech: that
 				// speech did not answer the trigger.
+				const backgroundWork = await probeBackgroundWork(options.sessionPort, {
+					sessionId: input.sessionId,
+					repo: runtime.workspace,
+				});
 				const notice = runtime.delivery.prepare(
 					turnId,
 					origin,
-					formatFailureChatNotice(error),
+					formatFailureChatNotice(error, { internalTrigger: laneReport, backgroundWork }),
 					undefined,
 					deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0),
 				);

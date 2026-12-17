@@ -13,6 +13,7 @@
  * matched, because message wording is not a contract.
  */
 import type { Store } from "../store";
+import type { FailureNoticePolicy } from "./public-notice";
 
 /**
  * Codes that are permanent for the poisoned idempotency key and absent for a
@@ -611,15 +612,27 @@ export type RebindStore = Pick<Store, "bindings" | "core" | "transaction">;
  * with both and keeps the diagnosis after them for triage (#14). The prefix stays
  * `[turn failed]`: admin turn views classify the row by it.
  */
-export function formatFailureChatNotice(error: unknown): string {
+export function formatFailureChatNotice(error: unknown, policy: FailureNoticePolicy = {}): string {
 	const described = describeFailure(error);
 	const remediable = isRebindableCode(described.code) || described.code === "rebind_cap_exceeded";
+	const internal = policy.internalTrigger === true;
+	const awaitingBackground = policy.backgroundWork === "active";
 	// A quota diagnosis is already the instruction; resending cannot help it.
+	// An internal report has no user request to resend; awaited background work
+	// may still continue and report its result, so never ask the user to resend.
 	const remedy = remediable
-		? " Send /new to start a fresh conversation, then send it again."
+		? internal
+			? ""
+			: awaitingBackground
+				? " Send /new to start a fresh conversation."
+				: " Send /new to start a fresh conversation, then send it again."
 		: described.code === "provider_quota_exhausted"
 			? ""
-			: " Please send it again in a moment.";
+			: awaitingBackground
+				? " Background work is still running; wait for its continuation to report the result."
+				: internal
+					? ""
+					: " Please send it again in a moment.";
 	return `[turn failed] This message was not answered.${remedy}\n(diagnosis: ${described.text})`;
 }
 
