@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
+import * as nodeFs from "node:fs";
 import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -563,6 +564,77 @@ test("watcher recovery persists settled only on confirmed admission or identical
 		expect(states).toEqual({ [rejected]: "armed", [admitted]: "settled" });
 	} finally {
 		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher settles a checkpoint only when its own interval was admitted", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-own-interval-")));
+	const first = join(root, "first");
+	const second = join(root, "second");
+	await Promise.all([writeFile(first, "ready"), writeFile(second, "ready")]);
+	const states: Record<string, "armed" | "settled"> = { [first]: "armed", [second]: "armed" };
+	const stop = await startWatcher(
+		root,
+		[root],
+		(path) =>
+			path === first
+				? { receipt: "first-receipt", checkpointSource: first }
+				: { receipt: "shared-receipt", checkpointSource: first },
+		5,
+		new Set([first, second]),
+		{
+			get: (source) => states[source],
+			set: (updates) => {
+				Object.assign(states, updates);
+			},
+		},
+	);
+	try {
+		expect(states).toEqual({ [first]: "settled", [second]: "armed" });
+	} finally {
+		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher closes its handle when checkpoint recovery fails", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-close-failure-")));
+	const source = join(root, "ready");
+	await writeFile(source, "ready");
+	let closeCalls = 0;
+	const realWatch = nodeFs.watch;
+	const spy = spyOn(nodeFs, "watch").mockImplementation(((...args: Parameters<typeof nodeFs.watch>) => {
+		const watcher = realWatch(...args);
+		return {
+			close: () => {
+				closeCalls++;
+				watcher.close();
+			},
+		} as unknown as ReturnType<typeof nodeFs.watch>;
+	}) as never);
+	const states: Record<string, "armed" | "settled"> = { [source]: "armed" };
+	try {
+		await expect(
+			startWatcher(
+				root,
+				[root],
+				() => {
+					throw new Error("recovery failed");
+				},
+				5,
+				new Set([source]),
+				{
+					get: (path) => states[path],
+					set: (updates) => {
+						Object.assign(states, updates);
+					},
+				},
+			),
+		).rejects.toThrow("recovery failed");
+		expect(closeCalls).toBe(1);
+	} finally {
+		spy.mockRestore();
 		await rm(root, { recursive: true, force: true });
 	}
 });

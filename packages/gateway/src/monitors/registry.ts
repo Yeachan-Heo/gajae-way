@@ -21,6 +21,7 @@ import type { MonitorCronState } from "../store/groups/monitors";
 import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
 import { cronMatches, cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
+import * as watcherPath from "./triggers/watcher-path";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
@@ -124,6 +125,24 @@ function normalizeWatcherTrigger(trigger: TriggerSpec): TriggerSpec {
 	return { ...trigger, root, coverageCheckpoints };
 }
 
+/** Cron slots at or before the effective cursor are never enumerated by the scheduler. */
+function validateCronCheckpointReachability(
+	trigger: TriggerSpec,
+	cursor: string,
+	exemptSources: ReadonlySet<string> = new Set(),
+): void {
+	if (trigger.kind !== "cron" || !trigger.coverageCheckpoints?.length) return;
+	const cursorMs = Date.parse(cursor);
+	if (!Number.isFinite(cursorMs)) return;
+	for (const checkpoint of trigger.coverageCheckpoints) {
+		if (exemptSources.has(checkpoint.source)) continue;
+		if (Date.parse(checkpoint.source) <= cursorMs)
+			throw new Error(
+				"monitor cron coverage checkpoint source must be after the monitor creation time or durable cron cursor",
+			);
+	}
+}
+
 /** A pre-existing checkpoint path is stale; only paths absent at activation may be recovered later. */
 function watcherCheckpointEligibility(source: string): WatcherCheckpointEligibility {
 	try {
@@ -188,9 +207,13 @@ export class MonitorRegistry {
 		this.#database = database;
 	}
 	add(spec: MonitorSpec): MonitorRecord {
+		const createdAt = new Date().toISOString();
 		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
 		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
-		if (normalizedTrigger.kind === "cron") validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
+		if (normalizedTrigger.kind === "cron") {
+			validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
+			validateCronCheckpointReachability(normalizedTrigger, createdAt);
+		}
 		const trigger: TriggerSpec =
 			normalizedTrigger.kind === "webhook"
 				? { ...normalizedTrigger, route: crypto.randomUUID() }
@@ -213,7 +236,7 @@ export class MonitorRegistry {
 			procedureFiles,
 			reportTo,
 			publication,
-			createdAt: new Date().toISOString(),
+			createdAt,
 		};
 		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
 		this.#database.transaction((tx) => {
@@ -459,6 +482,22 @@ export class MonitorRegistry {
 			// (so an operator can still disable or rename a monitor saved before this check).
 			if (updated.trigger.kind === "cron" && (schedule !== undefined || patch.trigger !== undefined))
 				validateCronSchedule(updated.trigger.schedule, updated.trigger.timezone);
+			if (updated.trigger.kind === "cron" && updated.continuousCoverage) {
+				const currentCronSources = new Set(
+					(current.trigger.kind === "cron" ? current.trigger.coverageCheckpoints : undefined)?.map(
+						({ source }) => source,
+					) ?? [],
+				);
+				const created = Date.parse(current.createdAt);
+				const durable = this.cronCursor(current.monitorId);
+				const durableMs = durable === undefined ? created : Date.parse(durable);
+				const effective = Number.isFinite(durableMs) ? Math.max(created, durableMs) : created;
+				validateCronCheckpointReachability(
+					updated.trigger,
+					Number.isFinite(effective) ? new Date(effective).toISOString() : current.createdAt,
+					currentCronSources,
+				);
+			}
 			const storedSources = parseCoverageSourceIntervals(
 				this.#database.core.metaGet(monitorCoverageSourcesMetaKey(current.monitorId)),
 			);
@@ -807,6 +846,8 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds or a native monitor with 1..256 trigger.coverageCheckpoints",
 		);
 	const sources = new Set<string>();
+	const watcherCaseInsensitive =
+		spec.trigger.kind === "watcher" ? watcherPath.isCaseInsensitiveVolume(canonicalPath(spec.trigger.root)) : false;
 	for (const checkpoint of checkpoints) {
 		if (
 			!checkpoint ||
@@ -826,8 +867,10 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 			if (resolve(source) !== source || identity === root || dirname(identity) !== root)
 				throw new Error("monitor watcher coverage checkpoint source must be a direct child of the watcher root");
 		}
-		if (sources.has(identity)) throw new Error("monitor coverage checkpoint source must be unique");
-		sources.add(identity);
+		const uniquenessKey =
+			spec.trigger.kind === "watcher" ? watcherPath.watcherPathKey(identity, watcherCaseInsensitive) : identity;
+		if (sources.has(uniquenessKey)) throw new Error("monitor coverage checkpoint source must be unique");
+		sources.add(uniquenessKey);
 		if (
 			spec.trigger.kind === "cron" &&
 			(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(source) ||

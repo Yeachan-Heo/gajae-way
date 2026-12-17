@@ -6,6 +6,8 @@ import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
 import { MonitorRuntime, submitCheckpoint } from "../src/monitors/runtime";
+import * as watcherTrigger from "../src/monitors/triggers/watcher";
+import * as watcherPath from "../src/monitors/triggers/watcher-path";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { coverageEnabledKey, coveragePage } from "../src/store/monitor-coverage";
@@ -17,7 +19,7 @@ afterEach(async () => {
 	for (const store of stores.splice(0)) store.close();
 	for (const home of homes.splice(0)) await rm(home, { recursive: true, force: true });
 });
-const at = (hour: number) => `2026-12-01T${String(hour).padStart(2, "0")}:00:00.000Z`;
+const at = (hour: number) => `2030-12-01T${String(hour).padStart(2, "0")}:00:00.000Z`;
 test("continuous coverage rejects producers without explicit interval contracts", () => {
 	for (const trigger of [
 		{ kind: "cron" as const, schedule: "* * * * *" },
@@ -1337,5 +1339,208 @@ test("stdio monitor.remove waits for initial watcher checkpoint recovery", async
 		expect(new MonitorRegistry(reopened).watcherCheckpointStates(monitorId)).toEqual({ [source]: "settled" });
 	} finally {
 		reopened.close();
+	}
+});
+
+test("watcher coverage checkpoints reject case-fold aliases on case-insensitive volumes", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-case-alias-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-case-root-")));
+	homes.push(root);
+	const store = await Store.open(join(home, "gateway.db"));
+	stores.push(store);
+	const registry = new MonitorRegistry(store);
+	const upper = join(root, "READY");
+	const lower = join(root, "ready");
+	const spy = spyOn(watcherPath, "isCaseInsensitiveVolume").mockReturnValue(true);
+	try {
+		expect(() =>
+			registry.add({
+				name: "case-alias",
+				eventTypes: ["poll"],
+				continuousCoverage: true,
+				trigger: {
+					kind: "watcher",
+					root,
+					coverageCheckpoints: [
+						{ source: upper, from: at(1), to: at(2) },
+						{ source: lower, from: at(2), to: at(3) },
+					],
+				},
+			}),
+		).toThrow("unique");
+		const monitor = registry.add({
+			name: "case-alias-update",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source: upper, from: at(1), to: at(2) }],
+			},
+		});
+		expect(() =>
+			registry.update({
+				monitorId: monitor.monitorId,
+				trigger: {
+					kind: "watcher",
+					root,
+					coverageCheckpoints: [
+						{ source: upper, from: at(1), to: at(2) },
+						{ source: lower, from: at(2), to: at(3) },
+					],
+				},
+			}),
+		).toThrow("unique");
+	} finally {
+		spy.mockRestore();
+	}
+});
+
+test("watcher checkpoint admissions bind each alias to its own interval", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-alias-admission-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-alias-root-")));
+	homes.push(root);
+	const store = await Store.open(join(home, "gateway.db"));
+	stores.push(store);
+	const registry = new MonitorRegistry(store);
+	const upper = join(root, "READY");
+	const lower = join(root, "ready");
+	const spy = spyOn(watcherPath, "isCaseInsensitiveVolume").mockReturnValue(false);
+	try {
+		const monitor = registry.add({
+			name: "alias-admission",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [
+					{ source: upper, from: at(1), to: at(2) },
+					{ source: lower, from: at(2), to: at(3) },
+				],
+			},
+		});
+		const calls: Array<{ payload: unknown; key: unknown; scope: unknown }> = [];
+		const propagator = {
+			submit: (_monitorId: string, _eventType: string, payload: unknown, key?: string, scope?: string) => {
+				calls.push({ payload, key, scope });
+				return crypto.randomUUID();
+			},
+		} as unknown as MonitorPropagator;
+		expect(submitCheckpoint(registry, propagator, monitor, upper, { caseInsensitiveOverride: true })).toBeTruthy();
+		expect(submitCheckpoint(registry, propagator, monitor, lower, { caseInsensitiveOverride: true })).toBeTruthy();
+		expect(calls.map((call) => call.payload)).toEqual([
+			{ path: upper, coverage: { from: at(1), to: at(2) } },
+			{ path: lower, coverage: { from: at(2), to: at(3) } },
+		]);
+		expect(calls.map((call) => call.scope)).toEqual(["native", "native"]);
+		expect(calls[0]?.key).not.toBe(calls[1]?.key);
+	} finally {
+		spy.mockRestore();
+	}
+});
+
+test("cron coverage checkpoints must be after creation time and durable cursor", async () => {
+	const f = await fixture();
+	const registry = new MonitorRegistry(f.store);
+	const nowSlot = new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString();
+	expect(() =>
+		registry.add({
+			name: "stale-cron",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [{ source: nowSlot, from: at(0), to: at(1) }],
+			},
+		}),
+	).toThrow("after the monitor creation");
+	const cursorSlot = "2031-01-01T00:00:00.000Z";
+	const existing = { source: cursorSlot, from: at(0), to: at(1) };
+	const monitor = registry.add({
+		name: "cron-cursor",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: { kind: "cron", schedule: "* * * * *", coverageCheckpoints: [existing] },
+	});
+	registry.recordCronSkip(
+		monitor.monitorId,
+		{ count: 1, oldest: cursorSlot, newest: cursorSlot },
+		new Date().toISOString(),
+	);
+	const staleSlot = "2030-12-31T23:59:00.000Z";
+	expect(() =>
+		registry.update({
+			monitorId: monitor.monitorId,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [existing, { source: staleSlot, from: at(2), to: at(3) }],
+			},
+		}),
+	).toThrow("durable cron cursor");
+	expect(() =>
+		registry.update({
+			monitorId: monitor.monitorId,
+			trigger: {
+				kind: "cron",
+				schedule: "* * * * *",
+				coverageCheckpoints: [existing, { source: "2031-01-01T00:01:00.000Z", from: at(2), to: at(3) }],
+			},
+		}),
+	).not.toThrow();
+});
+
+test("runtime stop joins watcher startup and closes a late-registered closer", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-startup-race-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-startup-root-")));
+	homes.push(root);
+	const store = await Store.open(join(home, "gateway.db"));
+	stores.push(store);
+	const source = join(root, "late");
+	new MonitorRegistry(store).add({
+		name: "late-watcher",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "watcher",
+			root,
+			coverageCheckpoints: [{ source, from: at(1), to: at(2) }],
+		},
+	});
+	const started = Promise.withResolvers<void>();
+	const release = Promise.withResolvers<() => void>();
+	let closeCalls = 0;
+	let capturedSignal: AbortSignal | undefined;
+	const spy = spyOn(watcherTrigger, "startWatcher").mockImplementation(((...args: unknown[]) => {
+		capturedSignal = args[7] as AbortSignal | undefined;
+		started.resolve();
+		return release.promise;
+	}) as never);
+	try {
+		const runtime = new MonitorRuntime({ watcherRoots: [root] } as never, new MonitorRegistry(store), {
+			submit: () => crypto.randomUUID(),
+		} as never);
+		const startup = runtime.start();
+		await started.promise;
+		const stopping = runtime.stop();
+		expect(capturedSignal?.aborted).toBe(true);
+		let stopped = false;
+		void stopping.then(() => {
+			stopped = true;
+		});
+		await Promise.resolve();
+		expect(stopped).toBe(false);
+		release.resolve(() => {
+			closeCalls++;
+		});
+		await Promise.all([startup, stopping]);
+		expect(closeCalls).toBe(1);
+	} finally {
+		spy.mockRestore();
 	}
 });

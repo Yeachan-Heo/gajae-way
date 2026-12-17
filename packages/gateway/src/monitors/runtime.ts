@@ -3,13 +3,13 @@ import { readFile } from "node:fs/promises";
 import { stripControlCharacters } from "@gajae-gateway/log";
 import type { MonitorRecord } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
-import { WebhookIdempotencyConflict } from "../store/groups/monitors";
 import type { MonitorPropagator } from "./propagate";
 import { canonicalWatcherCheckpointSource, type MonitorRegistry } from "./registry";
 import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
 import { startScript } from "./triggers/script";
-import { startWatcher } from "./triggers/watcher";
-import { isCaseInsensitiveVolume, sameWatcherPath } from "./triggers/watcher-path";
+import type { WatcherFireResult } from "./triggers/watcher";
+import * as watcherTrigger from "./triggers/watcher";
+import * as watcherPath from "./triggers/watcher-path";
 import { startWebhook, type WebhookMonitor } from "./triggers/webhook";
 
 type Stop = () => void;
@@ -19,14 +19,18 @@ export class MonitorRuntimeError extends Error {
 	readonly code = "monitor_runtime_invalid";
 }
 
-/** A notification selects a persisted checkpoint; it never supplies its bounds. */
-export function submitCheckpoint(
+export interface CheckpointAdmission {
+	readonly eventId: string;
+	readonly checkpointSource: string;
+}
+
+function submitCheckpointAdmission(
 	registry: MonitorRegistry,
 	propagator: MonitorPropagator,
 	snapshot: MonitorRecord,
 	source: string,
 	options: { caseInsensitiveOverride?: boolean } = {},
-): string | null {
+): CheckpointAdmission | null {
 	const { monitorId } = snapshot;
 	const current = registry.get(monitorId);
 	const eventType = current?.eventTypes[0];
@@ -43,28 +47,39 @@ export function submitCheckpoint(
 	if (trigger.kind === "webhook") return null;
 	const requestedIdentity = trigger.kind === "watcher" ? canonicalWatcherCheckpointSource(source) : source;
 	const caseInsensitive =
-		trigger.kind === "watcher" ? (options.caseInsensitiveOverride ?? isCaseInsensitiveVolume(trigger.root)) : false;
-	const checkpoint = trigger.coverageCheckpoints?.find((entry) =>
 		trigger.kind === "watcher"
-			? sameWatcherPath(entry.source, requestedIdentity, caseInsensitive)
-			: entry.source === requestedIdentity,
-	);
+			? (options.caseInsensitiveOverride ?? watcherPath.isCaseInsensitiveVolume(trigger.root))
+			: false;
+	const checkpoints = trigger.coverageCheckpoints ?? [];
+	const checkpoint =
+		checkpoints.find((entry) => entry.source === requestedIdentity) ??
+		(trigger.kind === "watcher"
+			? checkpoints.find((entry) => watcherPath.sameWatcherPath(entry.source, requestedIdentity, caseInsensitive))
+			: undefined);
 	if (!checkpoint) return null;
 	const identity = trigger.kind === "watcher" ? checkpoint.source : requestedIdentity;
 	const coverage = { from: checkpoint.from, to: checkpoint.to };
-	if (trigger.kind === "cron")
-		return propagator.submitSlot(monitorId, eventType, { at: identity, coverage }, new Date(identity));
+	if (trigger.kind === "cron") {
+		const eventId = propagator.submitSlot(monitorId, eventType, { at: identity, coverage }, new Date(identity));
+		return eventId === null ? null : { eventId, checkpointSource: checkpoint.source };
+	}
 	const payload = trigger.kind === "watcher" ? { path: identity, coverage } : { stdout: identity, coverage };
 	const key = createHash("sha256")
 		.update(JSON.stringify([trigger.kind, identity]))
 		.digest("hex");
-	try {
-		return propagator.submit(monitorId, eventType, payload, `native:${key}`);
-	} catch (error) {
-		if (!(error instanceof WebhookIdempotencyConflict)) throw error;
-		console.error(`monitor_checkpoint_conflict monitor=${monitorId} key=${key}`);
-		return null;
-	}
+	const eventId = propagator.submit(monitorId, eventType, payload, `native:${key}`, "native");
+	return { eventId, checkpointSource: checkpoint.source };
+}
+
+/** A notification selects a persisted checkpoint; it never supplies its bounds. */
+export function submitCheckpoint(
+	registry: MonitorRegistry,
+	propagator: MonitorPropagator,
+	snapshot: MonitorRecord,
+	source: string,
+	options: { caseInsensitiveOverride?: boolean } = {},
+): string | null {
+	return submitCheckpointAdmission(registry, propagator, snapshot, source, options)?.eventId ?? null;
 }
 
 export class MonitorRuntime {
@@ -76,6 +91,8 @@ export class MonitorRuntime {
 	readonly #catchUp?: CronCatchUpPolicy;
 	#restartTail: Promise<void> = Promise.resolve();
 	#queuedRestart: Promise<void> | null = null;
+	#activeAbort: AbortController | null = null;
+	#generation = 0;
 	constructor(
 		config: GatewayConfig,
 		registry: MonitorRegistry,
@@ -98,8 +115,10 @@ export class MonitorRuntime {
 	 */
 	start(): Promise<void> {
 		if (this.#queuedRestart) return this.#queuedRestart;
+		const generation = this.#generation;
 		const restart = this.#restartTail.then(() => {
 			this.#queuedRestart = null;
+			if (this.#generation !== generation) return;
 			return this.#restart();
 		});
 		this.#queuedRestart = restart;
@@ -110,64 +129,84 @@ export class MonitorRuntime {
 		return this.start();
 	}
 	async #restart(): Promise<void> {
-		await this.stop();
-		const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
-		const notStartable = this.#registry.notStartable();
-		const notStartableIds = new Set(notStartable.map((record) => record.monitorId));
-		const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
-		// Start webhook group, tracking per-monitor failures. A shared config or bind error
-		// aborts all webhooks; per-monitor credential/preparation errors are isolated.
-		const webhookFailures = new Map<string, string>();
-		if (webhooks.length) {
-			try {
-				await this.#startWebhook(webhooks, webhookFailures);
-			} catch (error) {
-				// Global webhook config or listen failure: skip all webhooks.
-				const reason = stripControlCharacters(
-					(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
-				);
-				for (const webhook of webhooks) {
-					webhookFailures.set(webhook.monitorId, reason);
-				}
-			}
-		}
-		// Report invalid monitors that were loaded (e.g., cron schedules that fail validation)
-		// and monitors that cannot be deserialized (loadable:false). The latter are skipped
-		// and cannot be started, so log a warning at startup.
-		for (const record of notStartable) {
-			const reason = stripControlCharacters(record.reason);
-			const kind = this.#registry.get(record.monitorId)?.trigger.kind ?? "unknown";
-			console.error(`monitor_invalid id=${record.monitorId} kind=${kind} reason=${reason}`);
-		}
-		// One stored monitor that cannot start (a schedule saved before write validation, a trigger the
-		// gateway config cannot serve) is skipped and logged; it never takes the gateway down with it.
-		for (const monitor of monitors) {
-			try {
-				// Skip monitors that genuinely cannot be started (cannot compile or never fire).
-				if (notStartableIds.has(monitor.monitorId)) continue;
-				// Skip webhook monitors (they're handled by #startWebhook, failures tracked above).
-				if (monitor.trigger.kind === "webhook") {
-					if (webhookFailures.has(monitor.monitorId)) {
-						const reason = stripControlCharacters(webhookFailures.get(monitor.monitorId) ?? "unknown error");
-						console.error(`monitor_invalid id=${monitor.monitorId} kind=webhook reason=${reason}`);
+		this.#stopHandles();
+		const controller = new AbortController();
+		this.#activeAbort = controller;
+		const { signal } = controller;
+		try {
+			const monitors = this.#registry.list().filter((monitor) => monitor.enabled);
+			const notStartable = this.#registry.notStartable();
+			const notStartableIds = new Set(notStartable.map((record) => record.monitorId));
+			const webhooks = monitors.filter((monitor) => monitor.trigger.kind === "webhook");
+			// Start webhook group, tracking per-monitor failures. A shared config or bind error
+			// aborts all webhooks; per-monitor credential/preparation errors are isolated.
+			const webhookFailures = new Map<string, string>();
+			if (webhooks.length) {
+				try {
+					await this.#startWebhook(webhooks, webhookFailures, signal);
+				} catch (error) {
+					if (signal.aborted) return;
+					// Global webhook config or listen failure: skip all webhooks.
+					const reason = stripControlCharacters(
+						(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
+					);
+					for (const webhook of webhooks) {
+						webhookFailures.set(webhook.monitorId, reason);
 					}
-					continue;
 				}
-				await this.#startOne(monitor);
-			} catch (error) {
-				const reason = stripControlCharacters(
-					(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
-				);
-				console.error(`monitor_invalid id=${monitor.monitorId} kind=${monitor.trigger.kind} reason=${reason}`);
-				if (monitor.trigger.kind === "script") this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
 			}
+			if (signal.aborted) return;
+			// Report invalid monitors that were loaded (e.g., cron schedules that fail validation)
+			// and monitors that cannot be deserialized (loadable:false). The latter are skipped
+			// and cannot be started, so log a warning at startup.
+			for (const record of notStartable) {
+				const reason = stripControlCharacters(record.reason);
+				const kind = this.#registry.get(record.monitorId)?.trigger.kind ?? "unknown";
+				console.error(`monitor_invalid id=${record.monitorId} kind=${kind} reason=${reason}`);
+			}
+			// One stored monitor that cannot start (a schedule saved before write validation, a trigger the
+			// gateway config cannot serve) is skipped and logged; it never takes the gateway down with it.
+			for (const monitor of monitors) {
+				if (signal.aborted) return;
+				try {
+					// Skip monitors that genuinely cannot be started (cannot compile or never fire).
+					if (notStartableIds.has(monitor.monitorId)) continue;
+					// Skip webhook monitors (they're handled by #startWebhook, failures tracked above).
+					if (monitor.trigger.kind === "webhook") {
+						if (webhookFailures.has(monitor.monitorId)) {
+							const reason = stripControlCharacters(webhookFailures.get(monitor.monitorId) ?? "unknown error");
+							console.error(`monitor_invalid id=${monitor.monitorId} kind=webhook reason=${reason}`);
+						}
+						continue;
+					}
+					await this.#startOne(monitor, signal);
+				} catch (error) {
+					if (signal.aborted) return;
+					const reason = stripControlCharacters(
+						(error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 300),
+					);
+					console.error(`monitor_invalid id=${monitor.monitorId} kind=${monitor.trigger.kind} reason=${reason}`);
+					if (monitor.trigger.kind === "script")
+						this.#registry.update({ monitorId: monitor.monitorId, enabled: false });
+				}
+			}
+		} finally {
+			if (this.#activeAbort === controller) this.#activeAbort = null;
 		}
 	}
-	async #startOne(monitor: ReturnType<MonitorRegistry["list"]>[number]): Promise<void> {
+	#registerStop(stop: Stop, signal: AbortSignal): void {
+		if (signal.aborted) stop();
+		else this.#stops.push(stop);
+	}
+	#stopHandles(): void {
+		for (const stop of this.#stops.splice(0)) stop();
+	}
+	async #startOne(monitor: ReturnType<MonitorRegistry["list"]>[number], signal: AbortSignal): Promise<void> {
+		if (signal.aborted) return;
 		const eventType = monitor.eventTypes[0];
 		if (eventType === undefined) throw new MonitorRuntimeError("monitor must declare at least one event type");
 		if (monitor.trigger.kind === "cron")
-			this.#stops.push(
+			this.#registerStop(
 				startCron(
 					monitor.trigger.schedule,
 					{
@@ -201,55 +240,72 @@ export class MonitorRuntime {
 					},
 					{ now: this.#clock, policy: this.#catchUp, timezone: monitor.trigger.timezone },
 				),
+				signal,
 			);
 		if (monitor.trigger.kind === "watcher") {
 			if (!this.#config.watcherRoots?.length) throw new MonitorRuntimeError("watcherRoots must be configured");
 			const watcherStates = monitor.continuousCoverage
 				? { ...this.#registry.watcherCheckpointStates(monitor.monitorId) }
 				: undefined;
-			this.#stops.push(
-				await startWatcher(
-					monitor.trigger.root,
-					this.#config.watcherRoots,
-					(path) =>
-						monitor.continuousCoverage
-							? submitCheckpoint(this.#registry, this.#propagator, monitor, path)
-							: this.#propagator.submit(monitor.monitorId, eventType, { path }),
-					monitor.trigger.debounceMs,
-					monitor.continuousCoverage
-						? new Set(monitor.trigger.coverageCheckpoints?.map(({ source }) => source))
-						: undefined,
-					watcherStates
-						? {
-								get: (source) => watcherStates[source],
-								set: (updates) => {
-									Object.assign(watcherStates, updates);
-									this.#registry.setWatcherCheckpointStates(monitor.monitorId, updates);
-								},
-							}
-						: undefined,
-				),
+			const stop = await watcherTrigger.startWatcher(
+				monitor.trigger.root,
+				this.#config.watcherRoots,
+				(path): WatcherFireResult => {
+					if (!monitor.continuousCoverage) return this.#propagator.submit(monitor.monitorId, eventType, { path });
+					const admission = submitCheckpointAdmission(this.#registry, this.#propagator, monitor, path);
+					return admission === null
+						? null
+						: { receipt: admission.eventId, checkpointSource: admission.checkpointSource };
+				},
+				monitor.trigger.debounceMs,
+				monitor.continuousCoverage
+					? new Set(monitor.trigger.coverageCheckpoints?.map(({ source }) => source))
+					: undefined,
+				watcherStates
+					? {
+							get: (source) => watcherStates[source],
+							set: (updates) => {
+								Object.assign(watcherStates, updates);
+								this.#registry.setWatcherCheckpointStates(monitor.monitorId, updates);
+							},
+						}
+					: undefined,
+				undefined,
+				signal,
 			);
+			this.#registerStop(stop, signal);
 		}
 		if (monitor.trigger.kind === "script") {
 			if (!this.#config.scriptRoot) throw new MonitorRuntimeError("scriptRoot must be configured");
-			this.#stops.push(
-				await startScript(
-					monitor.trigger.command,
-					monitor.trigger.intervalMs,
-					this.#config.scriptRoot,
-					(stdout, complete) => {
-						if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
-						else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
-					},
-				),
+			const stop = await startScript(
+				monitor.trigger.command,
+				monitor.trigger.intervalMs,
+				this.#config.scriptRoot,
+				(stdout, complete) => {
+					if (!monitor.continuousCoverage) this.#propagator.submit(monitor.monitorId, eventType, { stdout });
+					else if (complete) submitCheckpoint(this.#registry, this.#propagator, monitor, stdout.trim());
+				},
 			);
+			this.#registerStop(stop, signal);
 		}
 	}
-	async stop(): Promise<void> {
-		for (const stop of this.#stops.splice(0)) stop();
+	/** Abort in-flight startup and cancel queued restarts without waiting for their teardown. */
+	cancel(): void {
+		this.#generation++;
+		this.#activeAbort?.abort();
 	}
-	async #startWebhook(monitors: ReturnType<MonitorRegistry["list"]>, failures: Map<string, string>): Promise<void> {
+	async stop(): Promise<void> {
+		this.cancel();
+		this.#stopHandles();
+		await this.#restartTail;
+		this.#stopHandles();
+	}
+	async #startWebhook(
+		monitors: ReturnType<MonitorRegistry["list"]>,
+		failures: Map<string, string>,
+		signal: AbortSignal,
+	): Promise<void> {
+		if (signal.aborted) return;
 		const config = this.#config.webhook;
 		if (!config) throw new MonitorRuntimeError("webhook configuration is required");
 		const bind = config.bind ?? "127.0.0.1";
@@ -258,6 +314,7 @@ export class MonitorRuntime {
 		// Per-monitor preparation: credential files, event type validation.
 		// Shared preparation (config/bind) above will throw if invalid, aborting all.
 		for (const monitor of monitors) {
+			if (signal.aborted) return;
 			try {
 				const trigger = monitor.trigger as WebhookTrigger;
 				const eventType = monitor.eventTypes[0];
@@ -281,7 +338,7 @@ export class MonitorRuntime {
 			}
 		}
 		// Only start webhook server if there are valid records.
-		if (records.length === 0) return;
+		if (records.length === 0 || signal.aborted) return;
 		const server = startWebhook({
 			bind,
 			port: config.port,
@@ -290,6 +347,6 @@ export class MonitorRuntime {
 			submit: (monitorId, eventType, payload, key) => this.#propagator.submit(monitorId, eventType, payload, key),
 			lookup: (monitorId, key) => this.#propagator.webhookReceipt(monitorId, key),
 		});
-		this.#stops.push(() => server.stop(true));
+		this.#registerStop(() => server.stop(true), signal);
 	}
 }

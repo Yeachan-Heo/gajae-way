@@ -3,7 +3,19 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { isCaseInsensitiveVolume, watcherPathKey } from "./watcher-path";
 
 export type WatcherCheckpointEligibility = "armed" | "settled";
-export type WatcherFireResult = string | null;
+export type WatcherFireResult = string | null | { readonly receipt: string | null; readonly checkpointSource?: string };
+
+function checkpointAdmitted(path: string, result: WatcherFireResult): boolean {
+	if (result === null) return false;
+	if (typeof result === "string") return true;
+	return result.receipt !== null && (result.checkpointSource === undefined || result.checkpointSource === path);
+}
+
+function watcherStartupAborted(): Error {
+	const error = new Error("watcher startup aborted");
+	error.name = "AbortError";
+	return error;
+}
 
 export interface WatcherCheckpointEligibilityStore {
 	get(source: string): WatcherCheckpointEligibility | undefined;
@@ -18,11 +30,16 @@ export async function startWatcher(
 	checkpointPaths?: ReadonlySet<string>,
 	eligibility?: WatcherCheckpointEligibilityStore,
 	caseInsensitiveOverride?: boolean,
+	signal?: AbortSignal,
 ): Promise<() => void> {
+	const assertActive = () => {
+		if (signal?.aborted) throw watcherStartupAborted();
+	};
 	const actual = await realpath(root);
 	const allowed = await Promise.all(allowedRoots.map((r) => realpath(r)));
 	if (!allowed.some((base) => actual === base || actual.startsWith(`${base}${sep}`)))
 		throw new Error("watcher root is not allowlisted");
+	assertActive();
 	const caseInsensitive = caseInsensitiveOverride ?? isCaseInsensitiveVolume(actual);
 	const actualKey = watcherPathKey(actual, caseInsensitive);
 	// Match declared checkpoints by their real parent so a symlinked root spelling
@@ -106,6 +123,7 @@ export async function startWatcher(
 	if (checkpointPaths) {
 		for (const path of checkpointPaths) {
 			const located = await locateCheckpoint(path);
+			assertActive();
 			baselines.set(path, fingerprint(located?.stat));
 		}
 	}
@@ -117,12 +135,28 @@ export async function startWatcher(
 			if (eligibility.get(path) !== undefined) continue;
 			let present = false;
 			if (canonicalCheckpoint(path)) present = (await locateCheckpoint(path)) !== undefined;
+			assertActive();
 			seed[path] = present ? "settled" : "armed";
 		}
 		eligibility.set(seed);
 	}
 	const timers = new Map<string, ReturnType<typeof setTimeout>>();
 	let stopped = false;
+	let closed = false;
+	let startupSweep: ReturnType<typeof setTimeout> | undefined;
+	let watch: { close(): void } | undefined;
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		stopped = true;
+		if (startupSweep !== undefined) {
+			clearTimeout(startupSweep);
+			startupSweep = undefined;
+		}
+		for (const timer of timers.values()) clearTimeout(timer);
+		timers.clear();
+		watch?.close();
+	};
 	const schedule = (path: string) => {
 		if (stopped) return;
 		if (checkpointPaths && eligibility?.get(path) === "settled") return;
@@ -133,10 +167,10 @@ export async function startWatcher(
 			key,
 			setTimeout(() => {
 				timers.delete(key);
-				if (stopped) return;
+				if (stopped || signal?.aborted) return;
 				if (checkpointPaths && eligibility?.get(path) === "settled") return;
-				const receipt = fire(path);
-				if (checkpointPaths && eligibility && receipt !== null) eligibility.set({ [path]: "settled" });
+				const result = fire(path);
+				if (checkpointPaths && eligibility && checkpointAdmitted(path, result)) eligibility.set({ [path]: "settled" });
 			}, debounceMs),
 		);
 	};
@@ -144,13 +178,13 @@ export async function startWatcher(
 	// filename) and its watcher stream starts asynchronously. Reconcile every declared
 	// checkpoint against its activation baseline so missed path events are still delivered.
 	const reconcileCheckpoints = async (skip?: string) => {
-		if (!checkpointPaths || stopped) return;
+		if (!checkpointPaths || stopped || signal?.aborted) return;
 		const candidates = [...checkpointPaths].filter((path) => path !== skip && eligibility?.get(path) !== "settled");
 		await Promise.all(
 			candidates.map(async (path) => {
 				const located = await locateCheckpoint(path);
 				const next = fingerprint(located?.stat);
-				if (stopped) return;
+				if (stopped || signal?.aborted) return;
 				if (next === baselines.get(path)) return;
 				baselines.set(path, next);
 				if (!located || located.stat.isSymbolicLink()) return;
@@ -158,7 +192,8 @@ export async function startWatcher(
 			}),
 		);
 	};
-	const watch = (await import("node:fs")).watch(actual, async (_event, filename) => {
+	watch = (await import("node:fs")).watch(actual, async (_event, filename) => {
+		if (stopped || signal?.aborted) return;
 		if (!filename) {
 			if (checkpointPaths) await reconcileCheckpoints();
 			return;
@@ -212,7 +247,7 @@ export async function startWatcher(
 	});
 	// One startup sweep covers creations written before the macOS FSEvents stream
 	// started; later reconciliations happen on the watcher's own events.
-	const startupSweep = checkpointPaths
+	startupSweep = checkpointPaths
 		? setTimeout(
 				() => {
 					void reconcileCheckpoints();
@@ -220,24 +255,27 @@ export async function startWatcher(
 				Math.min(Math.max(debounceMs, 100), 250),
 			)
 		: undefined;
-	// Reconcile declared checkpoints created while no watcher was listening.
-	if (checkpointPaths && eligibility) {
-		const recovered: Record<string, WatcherCheckpointEligibility> = {};
-		for (const path of checkpointPaths) {
-			if (eligibility.get(path) !== "armed" || !canonicalCheckpoint(path)) continue;
-			const located = await locateCheckpoint(path);
-			if (!located || located.stat.isSymbolicLink()) continue;
-			if (stopped) break;
-			if (fire(path) === null) continue;
-			recovered[path] = "settled";
+	try {
+		// Reconcile declared checkpoints created while no watcher was listening.
+		assertActive();
+		if (checkpointPaths && eligibility) {
+			const recovered: Record<string, WatcherCheckpointEligibility> = {};
+			for (const path of checkpointPaths) {
+				assertActive();
+				if (eligibility.get(path) !== "armed" || !canonicalCheckpoint(path)) continue;
+				const located = await locateCheckpoint(path);
+				assertActive();
+				if (!located || located.stat.isSymbolicLink()) continue;
+				if (stopped) break;
+				if (!checkpointAdmitted(path, fire(path))) continue;
+				recovered[path] = "settled";
+			}
+			eligibility.set(recovered);
 		}
-		eligibility.set(recovered);
+		assertActive();
+		return close;
+	} catch (error) {
+		close();
+		throw error;
 	}
-	return () => {
-		stopped = true;
-		if (startupSweep !== undefined) clearTimeout(startupSweep);
-		for (const timer of timers.values()) clearTimeout(timer);
-		timers.clear();
-		watch.close();
-	};
 }

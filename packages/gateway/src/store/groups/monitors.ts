@@ -31,7 +31,7 @@ export class WebhookIdempotencyConflict extends Error {
 	}
 }
 
-function receiptKey(scope: "webhook" | "callback", monitorId: string, key: string): string {
+function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
 	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
 }
 
@@ -539,9 +539,21 @@ export class MonitorsGroup {
 		return this.#admit(tx, "callback", key, row, false);
 	}
 
+	/**
+	 * Native checkpoint admission uses its own receipt scope so webhook idempotency keys
+	 * can never collide with or suppress a checkpoint admission.
+	 */
+	nativeAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "native", key, row, true);
+	}
+
 	#admit(
 		tx: WriteTx,
-		scope: "webhook" | "callback",
+		scope: "webhook" | "callback" | "native",
 		key: string,
 		row: Parameters<MonitorsGroup["eventCreate"]>[1],
 		conflictOnPayload: boolean,

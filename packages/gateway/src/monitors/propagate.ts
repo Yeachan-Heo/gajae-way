@@ -606,12 +606,18 @@ export class MonitorPropagator {
 		return this.#database.monitors.webhookReceipt(monitorId, key);
 	}
 
-	submit(monitorId: string, eventType: string, payload: unknown, idempotencyKey?: string): string {
+	submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotencyKey?: string,
+		scope: "webhook" | "native" = "webhook",
+	): string {
 		return this.#submit(
 			monitorId,
 			eventType,
 			payload,
-			idempotencyKey === undefined ? undefined : { scope: "webhook", key: idempotencyKey },
+			idempotencyKey === undefined ? undefined : { scope, key: idempotencyKey },
 		);
 	}
 
@@ -640,7 +646,7 @@ export class MonitorPropagator {
 		payload: unknown,
 		idempotency?:
 			| {
-					readonly scope: "webhook" | "callback";
+					readonly scope: "webhook" | "callback" | "native";
 					readonly key: string;
 					readonly recordContext?: (tx: WriteTx) => void;
 			  }
@@ -664,7 +670,9 @@ export class MonitorPropagator {
 			const admitted = idempotency
 				? idempotency.scope === "callback"
 					? this.#database.monitors.callbackAdmit(tx, idempotency.key, row)
-					: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
+					: idempotency.scope === "native"
+						? this.#database.monitors.nativeAdmit(tx, idempotency.key, row)
+						: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
 				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
 			idempotency?.recordContext?.(tx);
 			return admitted;

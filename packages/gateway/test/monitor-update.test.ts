@@ -8,7 +8,7 @@ import { Store } from "../src/store";
 import { coverageEnabledKey } from "../src/store/monitor-coverage";
 import { sessionPortFromScript } from "./session-port.fake";
 
-const at = (hour: number) => `2026-12-01T${String(hour).padStart(2, "0")}:00:00.000Z`;
+const at = (hour: number) => `2030-12-01T${String(hour).padStart(2, "0")}:00:00.000Z`;
 
 test("monitor update changes a cron schedule without replacing identity or event history", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-update-"));
