@@ -2177,6 +2177,15 @@ class OriginActor {
 	#recoveryScanned = false;
 	/** Set during recovery until observer discovery runs, so dispatch cannot outrun it. */
 	#observerDiscoveryPending = false;
+	/**
+	 * Observation start for an origin that was idle when recovery began. A host
+	 * that becomes idle at or after this stamp completed an autonomous run while
+	 * the global snapshot delayed discovery, so its end is replayable evidence.
+	 */
+	#observerDiscoverySince: number | undefined;
+	/** Gateway-owned turn generation; any turn change invalidates idle-stamp evidence. */
+	#observerDiscoveryTurnSerial = 0;
+	#turnSerial = 0;
 	/** The session whose host this origin counts as holding; cleared when that host is ended. */
 	#hostSessionId: string | undefined;
 	/** A signalled host remains counted but cannot be reused until its process exits. */
@@ -3472,6 +3481,7 @@ class OriginActor {
 			if (detached) this.#scheduleRetiredReattach(bound);
 		} else {
 			this.#current = bound;
+			this.#turnSerial++;
 			this.#state = "turn-running";
 		}
 		return bound;
@@ -4008,6 +4018,7 @@ class OriginActor {
 		};
 		tail.beginTurn(opRef);
 		this.#current = current;
+		this.#turnSerial++;
 		this.#state = "turn-running";
 		this.#manager.releaseHostAdmission(this);
 		tail.setTurnRunning(true);
@@ -4811,10 +4822,15 @@ class OriginActor {
 
 	markObserverDiscoveryPending(): void {
 		this.#observerDiscoveryPending = true;
+		// Only an origin already idle with a stored binding can complete an
+		// autonomous run during the snapshot wait without a gateway turn owning it.
+		this.#observerDiscoverySince = this.observerDiscoveryBinding() ? this.#manager.now() : undefined;
+		this.#observerDiscoveryTurnSerial = this.#turnSerial;
 	}
 
 	clearObserverDiscoveryPending(): void {
 		this.#observerDiscoveryPending = false;
+		this.#observerDiscoverySince = undefined;
 	}
 
 	observerDiscoveryBinding(): { sessionId: string; epoch: number } | undefined {
@@ -4831,6 +4847,8 @@ class OriginActor {
 		// Only omits observer discovery. It neither changes binding/host state nor
 		// authorizes retirement, replay, rebind or any other lifecycle operation.
 		if (skipDiscovery && this.observerDiscoveryBinding()) return;
+		const discoverySince = this.#observerDiscoverySince;
+		const discoveryTurnSerial = this.#observerDiscoveryTurnSerial;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
 			if (live.live !== true || live.disowned) return;
@@ -4843,9 +4861,18 @@ class OriginActor {
 				jobs = true;
 			}
 			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
-			if (!jobs && !active) return;
+			// The host entered idle after discovery began while no gateway turn
+			// owned the session: an autonomous run ended during the snapshot wait.
+			const completedWhileDiscovering =
+				!active &&
+				discoverySince !== undefined &&
+				discoveryTurnSerial === this.#turnSerial &&
+				live.activity?.state === "idle" &&
+				live.activity.at >= discoverySince;
+			if (!jobs && !active && !completedWhileDiscovering) return;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
-			if (active) this.#observer!.active = true;
+			if (active || completedWhileDiscovering) this.#observer!.active = true;
+			if (completedWhileDiscovering) this.#observerLifecycle("agent_end");
 			await this.sweepObserver(this.#manager.now());
 		} catch (error) {
 			this.#manager.log(

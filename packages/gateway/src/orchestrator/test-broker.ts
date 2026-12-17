@@ -39,6 +39,7 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 	const jobs = new Map<string, number>();
 	const jobsUnavailable = new Set<string>();
 	const activeRuns = new Set<string>();
+	const activityAt = new Map<string, number>();
 	const submitted: Array<{ sessionId: string; text: string }> = [];
 	let connections = 0;
 	const emit = (relay: Relay, frame: Record<string, unknown>) => {
@@ -298,7 +299,10 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 					live: true,
 					deleted: false,
 					locator: { cwd: repo },
-					activity: { state: activeRuns.has(sessionId!) ? "working" : "idle", at: Date.now() },
+					activity: {
+						state: activeRuns.has(sessionId!) ? "working" : "idle",
+						at: activityAt.get(sessionId!) ?? 0,
+					},
 				},
 			});
 		}
@@ -336,6 +340,7 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 			return response;
 		},
 		startAgentRun: (sessionId: string) => {
+			if (!activeRuns.has(sessionId)) activityAt.set(sessionId, Date.now());
 			activeRuns.add(sessionId);
 			lifecycle(sessionId, { type: "agent_start", sessionId });
 		},
@@ -350,7 +355,7 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 			sessionId: string,
 			options?: { positionedOnly?: boolean; correlation?: { commandId: string; turnId: string }; failed?: boolean },
 		) => {
-			if (!options?.correlation) activeRuns.delete(sessionId);
+			if (!options?.correlation && activeRuns.delete(sessionId)) activityAt.set(sessionId, Date.now());
 			const frame = { type: options?.failed ? "agent_failed" : "agent_end", sessionId, ...options?.correlation };
 			if (options?.positionedOnly)
 				broadcast(sessionId, { type: "event", kind: frame.type, payload: frame, generation: 1, seq: 1 });

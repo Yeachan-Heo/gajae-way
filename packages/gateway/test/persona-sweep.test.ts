@@ -363,6 +363,51 @@ test("observer snapshot: admission during a blocked list keeps active-run discov
 	);
 });
 
+test("observer snapshot: run ending during delayed snapshot discovery keeps the autonomous-run notice", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	// The restarted binding starts with an autonomous run active on its live host.
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Set();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	// The run ends while recovery is waiting for the global snapshot; the later
+	// exact liveness check sees an idle host with no jobs.
+	port.setActivity(sessionId, "idle");
+	gate.resolve();
+	await recovering;
+	await eventually(
+		() => noticeTimers.length === 1,
+		"autonomous run end notice was lost during delayed snapshot discovery",
+	);
+	noticeTimers.shift()!();
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"autonomous run end notice was not enqueued",
+	);
+});
+
 test("observer snapshot: shared sweep-slot deadline expires and falls back to exact reads", async () => {
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port, 2);
