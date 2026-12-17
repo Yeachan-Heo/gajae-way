@@ -1092,6 +1092,36 @@ export class InboxGroup {
 			);
 	}
 
+	/**
+	 * Upserts durable context for a gateway-posted message. Unlike `contextRecord` (which is
+	 * first-write-wins for inbound messages), an editable root's body follows later edits.
+	 */
+	contextUpsert(
+		tx: WriteTx,
+		row: {
+			readonly messageId: string;
+			readonly originKey: string;
+			readonly authorId?: string;
+			readonly authorName?: string;
+			readonly body: string;
+			readonly receivedAt?: string;
+		},
+	): void {
+		this.#db
+			.prepare(
+				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
+			)
+			.run(
+				tx,
+				row.messageId,
+				row.originKey,
+				row.authorId ?? null,
+				row.authorName ?? null,
+				row.body,
+				row.receivedAt ?? new Date().toISOString(),
+			);
+	}
+
 	contextMaintain(
 		tx: WriteTx,
 		now = new Date(),
@@ -1138,6 +1168,7 @@ export class InboxGroup {
 			deleted += batch;
 			if (batch < RETENTION_BATCH_ROWS) break;
 		}
+		this.sweepAliases(tx, RETENTION_BATCH_ROWS);
 		return { expired, deleted };
 	}
 
@@ -1679,5 +1710,53 @@ export class InboxGroup {
 				revision: number;
 			} | null) ?? { expired: 0, truncated: 0, oldest: null, newest: null, revision: 0 }
 		);
+	}
+
+	/**
+	 * Record an alias from a platform message ID to a post/<deliveryId> message.
+	 * Used when delivery.confirm provides platformMessageId to enable thread root lookup
+	 * for messages posted by the gateway (#892).
+	 */
+	recordMessageIdAlias(tx: WriteTx, platformMessageId: string, aliasTarget: string, originKey: string): void {
+		this.#db
+			.prepare(
+				"INSERT INTO message_id_aliases (platform_message_id, alias_target, origin_key) VALUES (?, ?, ?) ON CONFLICT(origin_key, platform_message_id) DO NOTHING",
+			)
+			.run(tx, platformMessageId, aliasTarget, originKey);
+	}
+
+	/**
+	 * Delete aliases whose target row is gone (its 7-day context or delivery retention
+	 * elapsed). Runs in the caller's transaction so a pruned target never leaves a
+	 * dangling alias behind.
+	 */
+	sweepAliases(tx: WriteTx, batch = RETENTION_BATCH_ROWS): number {
+		return this.#db
+			.prepare(
+				`DELETE FROM message_id_aliases WHERE rowid IN (
+					SELECT a.rowid FROM message_id_aliases a
+					WHERE NOT EXISTS (
+						SELECT 1 FROM conversation_context c
+						WHERE c.origin_key = a.origin_key AND c.message_id = a.alias_target
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM deliveries d
+						WHERE d.origin_key = a.origin_key AND 'post/' || d.delivery_id = a.alias_target
+					)
+					LIMIT ?
+				)`,
+			)
+			.run(tx, batch).changes;
+	}
+
+	/**
+	 * Look up the alias target for a platform message ID, returning the post/<deliveryId>
+	 * message ID if one exists, or undefined if no alias is found.
+	 */
+	lookupMessageIdAlias(platformMessageId: string, originKey: string): string | undefined {
+		const row = this.#db
+			.prepare("SELECT alias_target FROM message_id_aliases WHERE platform_message_id = ? AND origin_key = ?")
+			.get(platformMessageId, originKey) as { alias_target: string } | null;
+		return row?.alias_target;
 	}
 }

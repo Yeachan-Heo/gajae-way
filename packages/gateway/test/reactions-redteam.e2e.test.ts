@@ -735,7 +735,9 @@ test("RT-TOKEN-03 every malformed token sends the reply verbatim exactly once", 
 	const { client, database } = await gateway(malformed);
 	for (const [index] of malformed.entries()) {
 		await humanMessage(client, `c${index}`, `m${index}`);
-		await Bun.sleep(120);
+		// Socket writes don't signal turn completion. Keep each scripted reply in its own turn.
+		for (let attempt = 0; attempt < 400 && textEvents(client.frames).length <= index; attempt++) await Bun.sleep(5);
+		expect(textEvents(client.frames)).toHaveLength(index + 1);
 	}
 	await settle();
 	const texts = textEvents(client.frames).map((frame) => frame.payload.text);

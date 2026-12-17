@@ -79,9 +79,11 @@ test("a ledger replay of an applied part re-confirms without a platform call", a
 	await live.deliver(part());
 	await live.deliver(part({ deliveryId: "d2", text: "two" }));
 	await live.close("turn");
-	// The turn ended but d2's confirm may have been lost: the replay is answered.
+	// The turn ended but d2's confirm may have been lost: the replay is answered
+	// with the original live message so the caller can confirm its platform id.
 	expect(await live.deliver(part({ deliveryId: "d2", text: "[recovered - may be a duplicate] two" }))).toEqual({
 		kind: "replayed",
+		message: { channel: "C1", ts: "1.001", text: "one\n\ntwo" },
 	});
 	expect(api.updates).toHaveLength(1);
 });
@@ -179,7 +181,10 @@ test("close drains an opening post and queued edits before sealing and preservin
 	await closing;
 	expect(await late).toEqual({ kind: "untracked" });
 	expect(api.updates.map((update) => update[2])).toEqual(["one\n\ntwo", "one\n\ntwo\n\nthree"]);
-	expect(await live.deliver(part({ deliveryId: "d2", text: "replayed" }))).toEqual({ kind: "replayed" });
+	expect(await live.deliver(part({ deliveryId: "d2", text: "replayed" }))).toEqual({
+		kind: "replayed",
+		message: { channel: "C1", ts: "1.001", text: "one\n\ntwo\n\nthree" },
+	});
 	expect(api.updates).toHaveLength(2);
 });
 
@@ -209,7 +214,10 @@ test("close waits for a failed in-flight edit and keeps applied parts replayable
 	expect(error).toBeInstanceOf(Error);
 	expect((error as Error).message).toBe("edit failed");
 	await closing;
-	expect(await live.deliver(part())).toEqual({ kind: "replayed" });
+	expect(await live.deliver(part())).toEqual({
+		kind: "replayed",
+		message: { channel: "C1", ts: "1.001", text: "one" },
+	});
 	expect(await live.deliver(part({ deliveryId: "d2", text: "two" }))).toEqual({ kind: "untracked" });
 });
 
@@ -300,9 +308,15 @@ test("settleSlackDelivery folds a streaming turn into one message", async () => 
 	expect(api.posts).toEqual([["C1", "starting", undefined]]);
 	expect(api.updates.map((update) => update[2])).toEqual(["starting\n\nmiddle", "starting\n\nmiddle\n\ndone"]);
 	expect(gateway.requests).toEqual([
-		{ verb: "delivery.confirm", params: { deliveryId: "d1" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "d2" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "d3" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:1.001" } },
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "d2", platformMessageId: "C1:1.001", contextText: "starting\n\nmiddle" },
+		},
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "d3", platformMessageId: "C1:1.001", contextText: "starting\n\nmiddle\n\ndone" },
+		},
 	]);
 });
 
@@ -322,7 +336,48 @@ test("settleSlackDelivery posts normally when the tracker declines", async () =>
 	);
 	expect(api.posts).toEqual([["C1", "answer", undefined]]);
 	expect(api.updates).toEqual([]);
-	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: "C1:1.001" } },
+	]);
+});
+
+test("a reconnect replay confirms with the original live platform id when the first confirmation was not processed", async () => {
+	const api = new LiveApi();
+	const live = tracker(api);
+	const gateway = new Gateway();
+	let dropped = false;
+	const request = gateway.request.bind(gateway);
+	gateway.request = async <T = unknown>(verb: string, params?: unknown): Promise<T> => {
+		if (verb === "delivery.confirm" && !dropped) {
+			dropped = true;
+			throw new Error("connection reset before confirmation");
+		}
+		return request<T>(verb, params);
+	};
+	await settleSlackDelivery(
+		gateway,
+		api,
+		delivery({ text: "starting", deliveryId: "d1", final: false }),
+		console,
+		undefined,
+		undefined,
+		live,
+	);
+	gateway.requests.length = 0;
+	// Reconnect replays the same delivery; the tracker already applied it.
+	await settleSlackDelivery(
+		gateway,
+		api,
+		delivery({ text: "[recovered - may be a duplicate] starting", deliveryId: "d1", final: false }),
+		console,
+		undefined,
+		undefined,
+		live,
+	);
+	expect(api.posts).toEqual([["C1", "starting", undefined]]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:1.001" } },
+	]);
 });
 
 test("a live opening that posts one chunk before a definite refusal fails ambiguously", async () => {
@@ -437,5 +492,33 @@ test("every chunk of a long live opening is reported as it lands, even when a la
 	expect(landed).toEqual([
 		{ channel: "C1", ts: "1.001", text: expect.any(String) },
 		{ channel: "C1", ts: "1.002", text: expect.any(String) },
+	]);
+});
+
+test("a long top-level live opening confirms every chunk id as a possible thread root", async () => {
+	const api = new LiveApi();
+	const live = tracker(api);
+	const gateway = new Gateway();
+	const long = "x".repeat(SLACK_MESSAGE_LIMIT + 10);
+	const outcome = await settleSlackDelivery(
+		gateway,
+		api,
+		delivery({ text: long, deliveryId: "d1", final: false }),
+		console,
+		undefined,
+		undefined,
+		live,
+	);
+	expect(outcome).toBeUndefined();
+	expect(api.posts).toHaveLength(2);
+	expect(gateway.requests).toEqual([
+		{
+			verb: "delivery.confirm",
+			params: {
+				deliveryId: "d1",
+				platformMessageId: "C1:1.002",
+				platformMessageIds: ["C1:1.001", "C1:1.002"],
+			},
+		},
 	]);
 });

@@ -105,6 +105,8 @@ test("RT-SLACK-21 mention-open engages and persona markup is escaped at Slack bo
 	expect(f.posts).toEqual([["C1", "&lt;script&gt;&amp;", "1.0"]]);
 	await waitFor(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
+	const [delivery] = f.database.outbox.rows();
+	expect(f.database.inbox.lookupMessageIdAlias("C1:9.0", "slack/channel/C1")).toBe(`post/${delivery?.delivery_id}`);
 });
 
 test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Telegram", async () => {
