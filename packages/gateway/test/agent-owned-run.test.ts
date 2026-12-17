@@ -34,7 +34,7 @@ async function until(predicate: () => boolean) {
 	for (let n = 0; n < 900 && !predicate(); n++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
 }
-async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 128) {
+async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 128, seed = "seed") {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-agent-run-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -98,7 +98,7 @@ async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 1
 				engagement: { mentioned: false, group: false, authorId: ORIGIN.peerId },
 			},
 		});
-	chat("seed");
+	chat(seed);
 	await until(() => !!db.bindings.getSessionRecord(KEY)?.sessionId);
 	const sessionId = db.bindings.getSessionRecord(KEY)!.sessionId;
 	host.setRunningJobs(sessionId, jobs);
@@ -137,6 +137,15 @@ async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 1
 		tailRunner,
 	};
 }
+
+test("delayed notices use the completed human turn, not later internal reports", async () => {
+	const seed = "작업을 부탁합니다";
+	const f = await fixture(0, "완료", 128, seed);
+	f.wake();
+	await until(() => f.notices().length === 1);
+	expect(f.notices()[0]!.body).toContain("[게이트웨이 알림]");
+	expect(f.db.inbox.latestHumanBody(KEY)).toBe(seed);
+});
 
 test("autonomous end with jobs=0 enqueues one internal report and re-prompts through normal delivery", async () => {
 	const f = await fixture();
