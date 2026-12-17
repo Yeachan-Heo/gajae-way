@@ -9635,6 +9635,102 @@ test("#712 Finding 2: restart reconciles only unconfirmed directives and complet
 	expect(f.job("active").attempts[0]).toMatchObject({ opRef: result.opRef, endState: "completed" });
 });
 
+test("#712 review: accepted-then-lost steer replays the same persisted clientRef", async () => {
+	const f = await fixture();
+	const result = await started(f, "active");
+	const steer = f.port.steer.bind(f.port);
+	f.port.steer = async (input) => {
+		await steer(input);
+		throw new Error("lost steer receipt");
+	};
+	const added = await f.manager.directive({ action: "add", text: "Accepted before the receipt was lost." });
+	expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
+	expect(f.port.steers).toHaveLength(1);
+	const clientRef = f.port.steers[0]!.clientRef;
+	f.port.steer = steer;
+	await f.restart();
+	expect(f.port.steers).toHaveLength(2);
+	expect(f.port.steers[1]!.clientRef).toBe(clientRef);
+	expect(f.port.steers[1]!.text).toContain("Accepted before the receipt was lost.");
+	await f.restart();
+	expect(f.port.steers).toHaveLength(2);
+	expect(f.port.sends).toHaveLength(1);
+	f.port.complete(result.opRef, "done");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+});
+
+test("#712 review: accepted initial prompt with a lost receipt does not duplicate directives as steer", async () => {
+	const f = await fixture();
+	await f.manager.directive({ action: "add", text: "Standing directive in the initial prompt." });
+	const send = f.port.send.bind(f.port);
+	const status = f.port.status.bind(f.port);
+	let statusUnavailable = true;
+	f.port.send = async (input) => {
+		await send(input);
+		throw new Error("lost send receipt");
+	};
+	f.port.status = async (input) => {
+		if (statusUnavailable) throw new Error("status unavailable");
+		return await status(input);
+	};
+	await expect(f.manager.start({ name: "active", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_acceptance_uncertain" },
+	});
+	const opRef = f.job("active").attempts[0]!.opRef;
+	statusUnavailable = false;
+	f.port.send = send;
+	f.port.status = status;
+	await f.restart();
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(1);
+	f.port.complete(opRef, "done");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+});
+
+test("#712 review: legacy attempts without delivery provenance never receive a duplicate steer", async () => {
+	const f = await fixture();
+	await f.manager.directive({ action: "add", text: "Legacy standing directive." });
+	const result = await started(f, "active");
+	const prefix = `work_delivery:${result.opRef}:`;
+	for (const key of f.db.core.metaKeysInRange(prefix, `${prefix}\uffff`)) f.db.core.metaDelete(key);
+	await f.restart();
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(1);
+});
+
+test("#712 review: accepted hold-open attempt reconciles directives with unknown liveness and retries when it clears", async () => {
+	const f = await fixture();
+	const result = await started(f, "active");
+	const steer = f.port.steer.bind(f.port);
+	f.port.steer = async (input) => {
+		await steer(input);
+		throw new Error("directive transport unavailable");
+	};
+	const added = await f.manager.directive({ action: "add", text: "Pending during unknown liveness." });
+	expect(added.propagated).toEqual([{ name: "active", steered: false, reason: "steer_acceptance_uncertain" }]);
+	expect(f.port.steers).toHaveLength(1);
+	const clientRef = f.port.steers[0]!.clientRef;
+	f.port.liveness = async () => ({ live: undefined, disowned: false });
+	await f.restart();
+	expect(f.port.steers.length).toBeGreaterThanOrEqual(2);
+	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
+	expect(f.job("active").state).toBe("awaiting_operator");
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.db.work.workAttemptOpen()).toHaveLength(1);
+	f.port.steer = steer;
+	f.port.liveness = async () => ({ live: true, disowned: false });
+	const missed = added.directives[0]!;
+	await until(() => {
+		const raw = f.db.core.metaGet(`work_delivery:${result.opRef}:${missed.id}`);
+		return raw !== undefined && JSON.parse(raw).state === "confirmed";
+	});
+	const steered = f.port.steers.length;
+	expect(f.port.steers.every((entry) => entry.clientRef === clientRef)).toBe(true);
+	await f.restart();
+	expect(f.port.steers).toHaveLength(steered);
+	expect(f.port.sends).toHaveLength(1);
+});
+
 test("#712 Finding 3: persisted short directive IDs remain removable after restart", async () => {
 	const f = await fixture();
 	const directive = {

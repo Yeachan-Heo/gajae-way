@@ -193,12 +193,21 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
+	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
+	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
 	goneSince?: number;
 	/** First positive live=false inspect while terminal/missing status remains readable. */
 	receiptDeadSince?: number;
 	/** Monotonic even when multiple execution frames share the same clock tick. */
 	activityVersion?: number;
+}
+type DirectiveDeliveryState = "pending" | "uncertain" | "confirmed";
+type DirectiveDeliveryProvenance = "initial" | "steer" | "legacy";
+interface DirectiveDeliveryRecord {
+	readonly state: DirectiveDeliveryState;
+	readonly provenance: DirectiveDeliveryProvenance;
+	readonly clientRef: string;
 }
 interface Waiter {
 	readonly owner: object;
@@ -487,7 +496,7 @@ export class WorkLaneManager {
 			};
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
-			const prefix = `work_delivery:${opRef}:`;
+			const prefix = `${DELIVERY_KEY_PREFIX}${opRef}:`;
 			this.#db.core.metaDeleteRange(tx, prefix, `${prefix}\uffff`);
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
 			if (settled.runtime.decision === "reported" && admission?.kind === "persona") {
@@ -1381,7 +1390,7 @@ export class WorkLaneManager {
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
 		const standing = this.#activeDirectives(runtime);
-		this.#markDelivery(opRef, standing, "pending");
+		this.#writeDelivery(opRef, standing, { state: "pending", provenance: "initial", clientRef: opRef });
 		try {
 			const receipt = await this.#port.send({
 				sessionId: runtime.sessionId,
@@ -1436,7 +1445,11 @@ export class WorkLaneManager {
 			this.#live();
 			throw workError("work send acceptance uncertain", "send_acceptance_uncertain", runtime);
 		}
-		this.#markDelivery(opRef, standing, accepted ? "confirmed" : "uncertain");
+		this.#writeDelivery(opRef, standing, {
+			state: accepted ? "confirmed" : "uncertain",
+			provenance: "initial",
+			clientRef: opRef,
+		});
 		// Detect provably undelivered sends: transport_unavailable AND session has no record of the operation
 		// AND broker-reported activity is idle AND session has no accepted command/user turn for this clientRef.
 		// Missing/unreported activity counts as NOT idle (per #779 rule).
@@ -1848,8 +1861,14 @@ export class WorkLaneManager {
 		const attempts = new Map<string, string>();
 		for (const runtime of this.#db.work.workAttemptOpen(1000)) {
 			if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
-			if (directiveApplies(directive, laneDirectiveScope(runtime)))
-				attempts.set(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length), runtime.opRef);
+			if (!directiveApplies(directive, laneDirectiveScope(runtime))) continue;
+			attempts.set(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length), runtime.opRef);
+			if (!this.#readDelivery(runtime.opRef, directive.id))
+				this.#writeDelivery(runtime.opRef, [directive], {
+					state: "pending",
+					provenance: "steer",
+					clientRef: newOpRef("work-steer"),
+				});
 		}
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
 		for (const [name, opRef] of attempts) {
@@ -1908,37 +1927,123 @@ export class WorkLaneManager {
 		const scope = laneDirectiveScope(runtime);
 		return this.#directives().filter((directive) => directiveApplies(directive, scope));
 	}
-	#markDelivery(opRef: string, directives: WorkDirective[], state: "pending" | "uncertain" | "confirmed"): void {
-		if (!directives.length || this.#db.work.workAttemptGet(opRef)?.settledAt) return;
-		for (const { id } of directives) this.#db.core.metaSet(`work_delivery:${opRef}:${id}`, state);
+	#deliveryKey(opRef: string, directiveId: string): string {
+		return `${DELIVERY_KEY_PREFIX}${opRef}:${directiveId}`;
+	}
+	#readDelivery(opRef: string, directiveId: string): DirectiveDeliveryRecord | undefined {
+		const raw = this.#db.core.metaGet(this.#deliveryKey(opRef, directiveId));
+		if (raw === undefined) return undefined;
+		try {
+			const value = JSON.parse(raw) as Partial<DirectiveDeliveryRecord>;
+			if (
+				(value.state === "pending" || value.state === "uncertain" || value.state === "confirmed") &&
+				(value.provenance === "initial" || value.provenance === "steer" || value.provenance === "legacy") &&
+				typeof value.clientRef === "string"
+			)
+				return value as DirectiveDeliveryRecord;
+		} catch {
+			/* Corrupt provenance is treated as legacy/uncertain delivery. */
+		}
+		return undefined;
+	}
+	#writeDelivery(opRef: string, directives: readonly WorkDirective[], record: DirectiveDeliveryRecord): void {
+		if (!directives.length) return;
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		if (!runtime || runtime.settledAt) return;
+		const value = JSON.stringify(record);
+		for (const { id } of directives) this.#db.core.metaSet(this.#deliveryKey(opRef, id), value);
+	}
+	#hasActionableDelivery(opRef: string, accepted: boolean): boolean {
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		if (!runtime || runtime.settledAt) return false;
+		return this.#activeDirectives(runtime).some(({ id }) => {
+			const delivery = this.#readDelivery(opRef, id);
+			if (!delivery || delivery.state === "confirmed") return false;
+			if (delivery.provenance === "steer") return true;
+			return delivery.provenance === "initial" && accepted;
+		});
 	}
 	async #deliverDirectives(
 		name: string,
 		opRef: string,
 		directives: WorkDirective[],
 		mode: "new" | "recovery_reconciliation",
+		accepted?: boolean,
 	) {
-		const missing = directives.filter(
-			({ id }) => this.#db.core.metaGet(`work_delivery:${opRef}:${id}`) !== "confirmed",
-		);
-		if (!missing.length) return { steered: true } as const;
-		this.#markDelivery(opRef, missing, "pending");
-		try {
-			const result = await this.#steerAttempt(name, opRef, directiveText(missing, mode));
-			if (result.steered) this.#markDelivery(opRef, missing, "confirmed");
-			return result;
-		} catch (error) {
-			this.#markDelivery(opRef, missing, "uncertain");
-			throw error;
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		if (!runtime || runtime.settledAt) return { steered: false, reason: "no_open_attempt" } as const;
+		const acceptedEvidence = accepted ?? hasAcceptanceEvidence(runtime);
+		const groups = new Map<string, WorkDirective[]>();
+		let reason: string | undefined;
+		for (const directive of directives) {
+			let delivery = this.#readDelivery(opRef, directive.id);
+			if (!delivery) {
+				if (mode === "new") {
+					delivery = { state: "pending", provenance: "steer", clientRef: newOpRef("work-steer") };
+					this.#writeDelivery(opRef, [directive], delivery);
+				} else {
+					// Legacy attempts predate delivery provenance. Their directives may already
+					// have been delivered in the initial prompt or steered, so recovery must
+					// not issue a fresh steer under a new clientRef.
+					this.#writeDelivery(opRef, [directive], {
+						state: "uncertain",
+						provenance: "legacy",
+						clientRef: "",
+					});
+					reason ??= "delivery_uncertain";
+					continue;
+				}
+			}
+			if (delivery.state === "confirmed") continue;
+			if (delivery.provenance === "initial") {
+				if (acceptedEvidence) this.#writeDelivery(opRef, [directive], { ...delivery, state: "confirmed" });
+				else {
+					if (delivery.state !== "uncertain")
+						this.#writeDelivery(opRef, [directive], { ...delivery, state: "uncertain" });
+					reason ??= "delivery_uncertain";
+				}
+				continue;
+			}
+			if (delivery.provenance === "legacy") {
+				reason ??= "delivery_uncertain";
+				continue;
+			}
+			if (!delivery.clientRef) {
+				this.#writeDelivery(opRef, [directive], { ...delivery, state: "uncertain", provenance: "legacy" });
+				reason ??= "delivery_uncertain";
+				continue;
+			}
+			const group = groups.get(delivery.clientRef);
+			if (group) group.push(directive);
+			else groups.set(delivery.clientRef, [directive]);
 		}
+		if (!groups.size) return reason ? ({ steered: false, reason } as const) : ({ steered: true } as const);
+		let last: { steered: true; clientRef?: string } | { steered: false; reason: string } = { steered: true };
+		for (const [clientRef, group] of groups) {
+			const delivery: DirectiveDeliveryRecord = { state: "pending", provenance: "steer", clientRef };
+			this.#writeDelivery(opRef, group, delivery);
+			try {
+				const result = await this.#steerAttempt(name, opRef, directiveText(group, mode), clientRef);
+				if (result.steered) this.#writeDelivery(opRef, group, { ...delivery, state: "confirmed" });
+				else reason ??= result.reason;
+				last = result;
+			} catch (error) {
+				this.#writeDelivery(opRef, group, { ...delivery, state: "uncertain" });
+				throw error;
+			}
+		}
+		return reason ? ({ steered: false, reason } as const) : last;
 	}
-	async #reconcileDirectivesForAttempt(runtime: WorkAttemptRuntime): Promise<void> {
+	async #reconcileDirectivesForAttempt(
+		runtime: WorkAttemptRuntime,
+		accepted = hasAcceptanceEvidence(runtime),
+	): Promise<void> {
 		const active = this.#activeDirectives(runtime);
 		if (!active.length) return;
 		const name = runtime.sessionKey.slice(WORK_SESSION_PREFIX.length);
 		// Public steer waits on this recovery. Target only the attempt we adopted.
 		try {
-			const result = await this.#deliverDirectives(name, runtime.opRef, active, "recovery_reconciliation");
+			const result = await this.#deliverDirectives(name, runtime.opRef, active, "recovery_reconciliation", accepted);
 			if (result.steered) return;
 		} catch {
 			// Uncertain delivery must not prevent observation of the live attempt.
@@ -1961,7 +2066,12 @@ export class WorkLaneManager {
 		this.#live();
 		return this.#steerAttempt(name, captured.opRef, text);
 	}
-	#steerAttempt(name: string, opRef: string, text: string): Promise<WorkSteerResult> {
+	#steerAttempt(
+		name: string,
+		opRef: string,
+		text: string,
+		clientRef = newOpRef("work-steer"),
+	): Promise<WorkSteerResult> {
 		return this.#port.runExclusive(workSessionKey(name), async (): Promise<WorkSteerResult> => {
 			this.#live();
 			const current = this.#job(name, true)!;
@@ -1972,7 +2082,6 @@ export class WorkLaneManager {
 					jobId: current.jobId,
 				});
 			const runtime = this.#db.work.workAttemptGet(open.opRef);
-			const clientRef = newOpRef("work-steer");
 			if (!runtime || !this.#binding(runtime) || runtime.terminal)
 				throw workError(
 					"work steer acceptance uncertain",
@@ -2499,6 +2608,21 @@ export class WorkLaneManager {
 			runtime =
 				(Object.keys(patch).length > 0 ? this.#updateAttempt(runtime.opRef, runtime.version, patch) : undefined) ??
 				runtime;
+			if (
+				status &&
+				provesAcceptance(status) &&
+				(!runtime.terminal || unresolvedTerminalReceipt(runtime.terminal)) &&
+				this.#hasActionableDelivery(runtime.opRef, true)
+			) {
+				const now = this.#now();
+				if (observer.directiveRetryAt === undefined || now >= observer.directiveRetryAt) {
+					await this.#reconcileDirectivesForAttempt(runtime, true);
+					if (!this.#writeCurrent(observer)) return;
+					observer.directiveRetryAt = this.#hasActionableDelivery(runtime.opRef, true)
+						? now + DIRECTIVE_RETRY_MS
+						: undefined;
+				}
+			}
 			if (!runtime.terminal) return;
 		}
 		if (unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined) {
@@ -3524,11 +3648,12 @@ export class WorkLaneManager {
 				}
 				// Restart/generation recovery must use the same execution proof and
 				// continuous-death grace as a live observer, never one inspect verdict.
+				const acceptedEvidence = hasAcceptanceEvidence(runtime) || (status !== undefined && provesAcceptance(status));
 				if (terminalStillRunning && this.#binding(runtime) && this.#writeCurrent(observer)) {
 					this.#attach(observer);
 					// Reconcile any directives that may have been added after the attempt started
 					// but before recovery, in case the gateway crashed during directive delivery
-					await this.#reconcileDirectivesForAttempt(runtime);
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
 					this.#schedule(observer, 0);
 					continue;
 				}
@@ -3546,7 +3671,7 @@ export class WorkLaneManager {
 					this.#attach(observer);
 					// Reconcile any directives that may have been added after the attempt started
 					// but before recovery, in case the gateway crashed during directive delivery
-					await this.#reconcileDirectivesForAttempt(runtime);
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
 					this.#schedule(observer, 0);
 					continue;
 				}
@@ -3562,6 +3687,10 @@ export class WorkLaneManager {
 					// correlated lifecycle/idle proof or continuously fenced host death.
 					this.#holdOpenExecution(observer);
 					this.#attach(observer);
+					// Accepted hold-open attempts are non-replayable, but pending directive
+					// delivery still reconciles once the bound session is reachable; the
+					// observer retries without turning delivery uncertainty into confirmation.
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
 					this.#schedule(observer, 0);
 					continue;
 				}
@@ -3765,6 +3894,8 @@ function makeRuntime(
 const WORK_SESSION_PREFIX = "work/task/";
 const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
+const DELIVERY_KEY_PREFIX = "work_delivery:";
+const DIRECTIVE_RETRY_MS = 250;
 const DIRECTIVE_ID = /^wd-(?:[0-9a-f]{8}|[0-9a-f]{32})$/;
 const MAX_DIRECTIVE_CHARS = 2_000;
 const MAX_DIRECTIVES_PER_SCOPE = 50;
