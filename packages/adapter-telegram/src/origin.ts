@@ -36,7 +36,7 @@ export function telegramMessageOrigin(message: TelegramMessageOriginShape): Orig
 			parentId: chatId,
 		};
 	}
-	if (message.chat.type === "group" || message.chat.type === "supergroup") {
+	if (message.chat.type === "group" || message.chat.type === "supergroup" || message.chat.type === "channel") {
 		return { platform: "telegram", kind: "channel", conversationId: chatId };
 	}
 	throw new Error(`Unsupported Telegram chat type: ${message.chat.type}`);

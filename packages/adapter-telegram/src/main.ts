@@ -1072,18 +1072,25 @@ export function describeTelegramCallback(
 	const declaresTopic = update.message.is_topic_message === true;
 	const hasThread = update.message.message_thread_id !== undefined;
 	const inaccessible = !(update.message.date > 0);
-	if (
-		(chat.type === "group" || chat.type === "supergroup") &&
-		(inaccessible || declaresTopic !== hasThread || (chat.is_forum === true && !declaresTopic && !hasThread))
-	)
-		return undefined;
+	const isGroupChat = chat.type === "group" || chat.type === "supergroup";
+	if (isGroupChat) {
+		// Topic flags must agree whenever present. An inaccessible message carries no
+		// trustworthy topic metadata, so a forum chat remains ambiguous and is rejected;
+		// ordinary groups and non-forum supergroups route by chat/message_id alone.
+		if (declaresTopic !== hasThread) return undefined;
+		if (chat.is_forum === true && (inaccessible || (!declaresTopic && !hasThread))) return undefined;
+	}
 	let origin: OriginRef;
 	try {
 		origin = telegramMessageOrigin({
 			chat,
 			from: update.from,
-			is_topic_message: update.message.is_topic_message,
-			message_thread_id: update.message.message_thread_id,
+			...(inaccessible
+				? {}
+				: {
+						is_topic_message: update.message.is_topic_message,
+						message_thread_id: update.message.message_thread_id,
+					}),
 		});
 	} catch {
 		return undefined;
