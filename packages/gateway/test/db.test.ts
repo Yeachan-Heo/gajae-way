@@ -256,13 +256,13 @@ test("adds last_error to existing deliveries without touching their state (#171)
 	}
 });
 
-test("schema 50 fences native continuous checkpoint state after migration", async () => {
+test("schema 51 fences native continuous checkpoint state and preserves open events across versions", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-native-fence-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const database = await Store.open(path);
 		const registry = new MonitorRegistry(database);
-		registry.add({
+		const monitor = registry.add({
 			name: "native-fence",
 			trigger: {
 				kind: "script",
@@ -273,17 +273,34 @@ test("schema 50 fences native continuous checkpoint state after migration", asyn
 			eventTypes: ["poll"],
 			continuousCoverage: true,
 		});
-		expect(database.schemaVersion).toBe(50);
+		const openEventId = crypto.randomUUID();
+		database.transaction((tx) =>
+			database.monitors.eventCreate(tx, {
+				eventId: openEventId,
+				monitorId: monitor.monitorId,
+				eventType: "poll",
+				payloadJson: JSON.stringify({
+					stdout: "batch",
+					coverage: { from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" },
+				}),
+				firedAt: "2030-12-01T01:00:00.000Z",
+			}),
+		);
+		expect(database.schemaVersion).toBe(51);
 		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		// The admitted base supports schema 50 and refuses newer versions.
+		expect(database.schemaVersion).toBeGreaterThan(50);
 		database.close();
-		const older = new Database(path);
-		older.exec("DELETE FROM schema_migrations WHERE version > 49");
-		expect(older.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 49 });
-		older.close();
+		const baseView = new Database(path);
+		expect(baseView.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 51 });
+		// A schema-50 database carrying native checkpoint state still upgrades in place with its open event intact.
+		baseView.exec("DELETE FROM schema_migrations WHERE version > 50");
+		baseView.close();
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(50);
-			expect(migrated.monitors.rows()).toHaveLength(1);
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(new MonitorRegistry(migrated).list().map((record) => record.monitorId)).toEqual([monitor.monitorId]);
+			expect(migrated.monitors.eventGet(openEventId)?.stage).toBe("admitted");
 		} finally {
 			migrated.close();
 		}

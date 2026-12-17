@@ -1414,6 +1414,124 @@ test("watcher coverage checkpoints reject case-fold aliases on case-insensitive 
 	}
 });
 
+test("watcher coverage checkpoints reject Unicode normalization aliases on case-insensitive volumes", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-unicode-alias-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-unicode-root-")));
+	homes.push(root);
+	const store = await Store.open(join(home, "gateway.db"));
+	stores.push(store);
+	const registry = new MonitorRegistry(store);
+	const nfc = join(root, "caf\u00e9");
+	const nfd = join(root, "cafe\u0301");
+	const spy = spyOn(watcherPath, "isCaseInsensitiveVolume").mockReturnValue(true);
+	try {
+		expect(() =>
+			registry.add({
+				name: "unicode-alias",
+				eventTypes: ["poll"],
+				continuousCoverage: true,
+				trigger: {
+					kind: "watcher",
+					root,
+					coverageCheckpoints: [
+						{ source: nfc, from: at(1), to: at(2) },
+						{ source: nfd, from: at(2), to: at(3) },
+					],
+				},
+			}),
+		).toThrow("unique");
+		const monitor = registry.add({
+			name: "unicode-admission",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source: nfc, from: at(1), to: at(2) }],
+			},
+		});
+		const calls: Array<{ payload: unknown }> = [];
+		const propagator = {
+			submit: (_monitorId: string, _eventType: string, payload: unknown) => {
+				calls.push({ payload });
+				return crypto.randomUUID();
+			},
+		} as unknown as MonitorPropagator;
+		expect(submitCheckpoint(registry, propagator, monitor, nfd, { caseInsensitiveOverride: true })).toBeTruthy();
+		expect(calls).toEqual([{ payload: { path: nfc, coverage: { from: at(1), to: at(2) } } }]);
+		expect(submitCheckpoint(registry, propagator, monitor, nfd, { caseInsensitiveOverride: false })).toBeNull();
+	} finally {
+		spy.mockRestore();
+	}
+});
+
+test("watcher startup refusal commits obligation and refused marker atomically across interruption", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-refusal-atomic-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-refusal-root-")));
+	homes.push(root);
+	const path = join(home, "gateway.db");
+	let store = await Store.open(path);
+	stores.push(store);
+	const source = join(root, "ready");
+	const monitor = new MonitorRegistry(store).add({
+		name: "watcher-atomic-refusal",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "watcher",
+			root,
+			coverageCheckpoints: [{ source, from: at(1), to: at(2) }],
+		},
+	});
+	const calls: unknown[] = [];
+	const propagator = {
+		submit: (...args: unknown[]) => {
+			calls.push(args);
+			return crypto.randomUUID();
+		},
+	};
+	const makeRuntime = (registry: MonitorRegistry) =>
+		new MonitorRuntime({ watcherRoots: [root] } as never, registry, propagator as never);
+	const first = makeRuntime(new MonitorRegistry(store));
+	await first.start();
+	await first.stop();
+	store.close();
+	stores.splice(stores.indexOf(store), 1);
+	await writeFile(source, "ready");
+	store = await Store.open(path);
+	stores.push(store);
+	const registry = new MonitorRegistry(store);
+	const realSet = registry.setWatcherCheckpointStates.bind(registry);
+	let interrupt = true;
+	const setSpy = spyOn(registry, "setWatcherCheckpointStates").mockImplementation((monitorId, updates) => {
+		if (interrupt && Object.values(updates).includes("refused")) {
+			interrupt = false;
+			throw new Error("simulated crash after refusal commit");
+		}
+		return realSet(monitorId, updates);
+	});
+	try {
+		const interrupted = makeRuntime(registry);
+		await interrupted.start();
+		await interrupted.stop();
+		// The obligation and refused marker committed together even though persistence of the
+		// in-memory update was interrupted; a later restart must not duplicate the obligation.
+		expect(registry.watcherCheckpointStates(monitor.monitorId)).toEqual({ [source]: "refused" });
+		expect(store.monitors.coverage(monitor.monitorId).gaps).toHaveLength(1);
+		expect(store.monitors.eventRows()).toHaveLength(1);
+		const restarted = makeRuntime(new MonitorRegistry(store));
+		await restarted.start();
+		await restarted.stop();
+		expect(store.monitors.coverage(monitor.monitorId).gaps).toHaveLength(1);
+		expect(store.monitors.eventRows()).toHaveLength(1);
+		expect(calls).toEqual([]);
+	} finally {
+		setSpy.mockRestore();
+	}
+});
+
 test("watcher checkpoint admissions bind each alias to its own interval", async () => {
 	const home = await mkdtemp(join(tmpdir(), "watcher-alias-admission-"));
 	homes.push(home);

@@ -390,7 +390,7 @@ test("native checkpoint receipts are isolated from webhook idempotency receipts"
 		});
 		const source = "batch";
 		const key = createHash("sha256")
-			.update(JSON.stringify(["script", source, "changed"]))
+			.update(JSON.stringify(["script", source]))
 			.digest("hex");
 		propagator.submit(monitor.monitorId, "changed", { revision: 1 }, `native:${key}`);
 		const webhookReceipt = database.monitors.webhookReceipt(monitor.monitorId, `native:${key}`);
@@ -450,7 +450,7 @@ test("native checkpoint receipt conflicts surface instead of returning unmatched
 			emit: () => {},
 		});
 		const key = createHash("sha256")
-			.update(JSON.stringify(["script", "batch", "changed"]))
+			.update(JSON.stringify(["script", "batch"]))
 			.digest("hex");
 		propagator.submit(
 			monitor.monitorId,
@@ -473,7 +473,7 @@ test("native checkpoint receipt conflicts surface instead of returning unmatched
 	}
 });
 
-test("native checkpoint receipts bind the source to the admitted event type across updates", async () => {
+test("native checkpoint receipts keep source identity stable across eventTypes updates", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "native-receipt-eventtype-"));
 	cleanups.push(() => rm(directory, { recursive: true, force: true }));
 	const database = await Store.open(join(directory, "gateway.db"));
@@ -507,10 +507,10 @@ test("native checkpoint receipts bind the source to the admitted event type acro
 		const updated = registry.update({ monitorId: monitor.monitorId, eventTypes: ["second"] });
 		if (!updated) throw new Error("expected updated monitor");
 		const secondId = submitCheckpoint(registry, propagator, updated, "batch");
-		expect(secondId).toBeTruthy();
-		expect(secondId).not.toBe(firstId);
-		expect(submitCheckpoint(registry, propagator, updated, "batch")).toBe(secondId);
-		expect(database.monitors.eventRows()).toHaveLength(2);
+		expect(secondId).toBe(firstId);
+		expect(submitCheckpoint(registry, propagator, updated, "batch")).toBe(firstId);
+		expect(database.monitors.eventRows()).toHaveLength(1);
+		expect(database.monitors.coverage(monitor.monitorId).pending).toHaveLength(1);
 	} finally {
 		propagator?.dispose();
 		database.close();

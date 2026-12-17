@@ -665,6 +665,32 @@ export class MonitorRegistry {
 		);
 	}
 
+	/**
+	 * Refuse an armed watcher checkpoint and record its unresolved obligation atomically.
+	 * A crash between the two writes cannot leave an armed checkpoint with a duplicate obligation.
+	 */
+	refuseWatcherCheckpoint(
+		monitorId: string,
+		source: string,
+		obligation: MonitorCoverageObligation,
+	): string | undefined {
+		return this.#database.transaction((tx) => {
+			const states = parseWatcherCheckpointStates(this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)));
+			if (states[source] !== "armed") return undefined;
+			const eventId = this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			});
+			states[source] = "refused";
+			this.#database.core.metaSet(monitorWatcherMetaKey(monitorId), JSON.stringify(states));
+			return eventId;
+		});
+	}
+
 	recordCronSkip(
 		monitorId: string,
 		skip: { count: number; oldest: string; newest: string },

@@ -263,18 +263,19 @@ export async function startWatcher(
 		// admit it as trusted evidence and persist an explicit refusal/obligation instead.
 		assertActive();
 		if (checkpointPaths && eligibility) {
-			const refused: Record<string, WatcherCheckpointEligibility> = {};
 			for (const path of checkpointPaths) {
 				assertActive();
 				if (eligibility.get(path) !== "armed" || !canonicalCheckpoint(path)) continue;
 				const located = await locateCheckpoint(path);
 				assertActive();
-				if (!located || located.stat.isSymbolicLink()) continue;
 				if (stopped) break;
+				// The listener is live during startup recovery; a checkpoint that settled or was
+				// admitted while this lookup was pending must keep its live state.
+				if (eligibility.get(path) !== "armed") continue;
+				if (!located || located.stat.isSymbolicLink()) continue;
 				untrustedStartup?.(path);
-				refused[path] = "refused";
+				eligibility.set({ [path]: "refused" });
 			}
-			eligibility.set(refused);
 		}
 		assertActive();
 		return close;

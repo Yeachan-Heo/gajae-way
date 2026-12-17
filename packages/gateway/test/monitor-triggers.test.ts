@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
 import * as nodeFs from "node:fs";
+import * as nodeFsPromises from "node:fs/promises";
 import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -532,6 +533,43 @@ test("watcher exact matching does not recover a pre-existing case-variant checkp
 	}
 });
 
+test("watcher checkpoint matching folds Unicode normalization aliases on case-insensitive volumes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-unicode-")));
+	try {
+		const declared = join(root, "caf\u00e9");
+		const actualFile = join(root, "cafe\u0301");
+		const fired: string[] = [];
+		const states: Record<string, "armed" | "settled"> = { [declared]: "armed" };
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+			{
+				get: (source) => states[source],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			true,
+		);
+		try {
+			await writeFile(actualFile, "ready");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([declared]);
+			expect(states).toEqual({ [declared]: "settled" });
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("watcher startup recovery refuses armed checkpoints present after downtime", async () => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
 	const rejected = join(root, "rejected");
@@ -571,6 +609,62 @@ test("watcher startup recovery refuses armed checkpoints present after downtime"
 		expect(states).toEqual({ [rejected]: "refused", [admitted]: "refused" });
 	} finally {
 		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher startup scan preserves a checkpoint that settles during a pending lookup", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-startup-race-")));
+	const source = join(root, "ready");
+	const states: Record<string, "armed" | "settled" | "refused"> = { [source]: "armed" };
+	const refused: string[] = [];
+	const lookupStarted = Promise.withResolvers<void>();
+	const releaseLookup = Promise.withResolvers<unknown>();
+	const realLstat = nodeFsPromises.lstat;
+	let sourceLookups = 0;
+	const lstatSpy = spyOn(nodeFsPromises, "lstat").mockImplementation(((path: unknown, ...rest: unknown[]) => {
+		if (String(path) === source) {
+			sourceLookups++;
+			if (sourceLookups === 2) {
+				lookupStarted.resolve();
+				return releaseLookup.promise;
+			}
+		}
+		return (realLstat as (...args: unknown[]) => unknown)(path, ...rest);
+	}) as never);
+	try {
+		const started = startWatcher(
+			root,
+			[root],
+			() => "receipt",
+			5,
+			new Set([source]),
+			{
+				get: (path) => states[path],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			undefined,
+			undefined,
+			(path) => {
+				refused.push(path);
+			},
+		);
+		await lookupStarted.promise;
+		await writeFile(source, "ready");
+		for (let i = 0; i < 200 && states[source] !== "settled"; i++) await Bun.sleep(10);
+		expect(states[source]).toBe("settled");
+		releaseLookup.resolve(await realLstat(source));
+		const stop = await started;
+		try {
+			expect(refused).toEqual([]);
+			expect(states[source]).toBe("settled");
+		} finally {
+			stop();
+		}
+	} finally {
+		lstatSpy.mockRestore();
 		await rm(root, { recursive: true, force: true });
 	}
 });

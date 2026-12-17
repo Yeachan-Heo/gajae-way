@@ -64,8 +64,10 @@ function submitCheckpointAdmission(
 		return eventId === null ? null : { eventId, checkpointSource: checkpoint.source };
 	}
 	const payload = trigger.kind === "watcher" ? { path: identity, coverage } : { stdout: identity, coverage };
+	// Receipt identity is the persistent source identity, not the current event type, so an
+	// eventTypes update cannot re-admit a source that was already consumed.
 	const key = createHash("sha256")
-		.update(JSON.stringify([trigger.kind, identity, eventType]))
+		.update(JSON.stringify([trigger.kind, identity]))
 		.digest("hex");
 	const eventId = propagator.submit(monitorId, eventType, payload, `native:${key}`, "native");
 	return { eventId, checkpointSource: checkpoint.source };
@@ -292,7 +294,7 @@ export class MonitorRuntime {
 					if (!monitor.continuousCoverage || monitor.trigger.kind !== "watcher") return;
 					const checkpoint = monitor.trigger.coverageCheckpoints?.find(({ source }) => source === path);
 					if (!checkpoint) return;
-					this.#registry.recordCoverageObligation(monitor.monitorId, {
+					this.#registry.refuseWatcherCheckpoint(monitor.monitorId, checkpoint.source, {
 						eventType,
 						payload: {
 							path: checkpoint.source,

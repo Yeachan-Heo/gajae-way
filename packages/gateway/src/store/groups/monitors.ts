@@ -585,8 +585,11 @@ export class MonitorsGroup {
 		this.#core.assertActive(tx);
 		if (!/^[\x21-\x7e]{1,256}$/.test(key)) throw new Error("invalid idempotency key");
 		const metaKey = receiptKey(scope, row.monitorId, key);
+		const canonicalPayload = canonicalJson(JSON.parse(row.payloadJson));
+		// Native receipt identity is the consumed source; an eventTypes update must not
+		// turn a repeated checkpoint into a new event or a payload-conflict failure.
 		const hash = createHash("sha256")
-			.update(JSON.stringify([row.eventType, canonicalJson(JSON.parse(row.payloadJson))]))
+			.update(JSON.stringify(scope === "native" ? [canonicalPayload] : [row.eventType, canonicalPayload]))
 			.digest("hex");
 		const stored = this.#core.metaGet(metaKey);
 		if (stored !== undefined) {

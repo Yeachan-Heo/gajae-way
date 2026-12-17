@@ -64,7 +64,10 @@ export function isCaseInsensitiveVolume(path: string): boolean {
 }
 
 export function watcherPathKey(path: string, caseInsensitive: boolean): string {
-	return caseInsensitive ? path.toLowerCase() : path;
+	if (!caseInsensitive) return path;
+	// Case-insensitive macOS filesystems also fold canonically equivalent Unicode names;
+	// normalize before lowercasing so NFC/NFD spellings identify the same checkpoint.
+	return path.normalize("NFC").toLowerCase().normalize("NFC");
 }
 
 export function sameWatcherPath(left: string, right: string, caseInsensitive: boolean): boolean {
