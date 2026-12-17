@@ -1089,7 +1089,7 @@ async function runRestartStackWithLease(
 		command: readonly string[],
 		runOptions?: {
 			readonly allowFailure?: boolean;
-			readonly afterSettled?: (outcome: ServiceCommandOutcome) => void;
+			readonly afterSettled?: (outcome: ServiceCommandOutcome) => void | Promise<void>;
 			readonly onTimedOut?: () => Promise<void>;
 		},
 	): Promise<ServiceCommandOutcome> => {
@@ -1101,7 +1101,7 @@ async function runRestartStackWithLease(
 			if (error instanceof RestartOperationIndeterminateError) mutation.managerUnsettled = true;
 			throw error;
 		}
-		runOptions?.afterSettled?.(outcome);
+		await runOptions?.afterSettled?.(outcome);
 		// Keep the lease until the manager command settles; a pending owner restart
 		// can then take over without racing the operation already in flight.
 		assertNotSuperseded();
@@ -1295,25 +1295,36 @@ async function runRestartStackWithLease(
 						"--lease-wait-ms",
 						"35000",
 					];
-					const provisionOutcome = await runServiceCommand(provisionCommand);
+					const provisionOutcome = await runServiceCommand(provisionCommand, {
+						afterSettled: async (outcome) => {
+							if (outcome.kind !== "exited") return;
+							const status = outcome.status;
+							step.agentSync = {
+								command: provisionCommand,
+								exitStatus: status,
+								...(status === 1 || status === 3
+									? { error: `broker-agent provision exited with status ${status}` }
+									: status === 4
+										? { error: "broker_agent_unrecoverable" }
+										: {}),
+							};
+							if (status === 4) {
+								delete step.command;
+								step.exitStatus = 4;
+								step.result = "failed";
+								step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
+								// Provisioning can leave the broker stopped even after a rejected
+								// bootout. Persist that independent obligation before supersession
+								// can throw, without treating the stop as accepted mutation evidence.
+								markBrokerRecoveryRequired(receipt, step.detail, now);
+								await writeReceipt(options.home, receipt);
+							}
+						},
+					});
 					if (provisionOutcome.kind !== "exited")
 						throw new RestartOperationIndeterminateError(describeCommandFailure(provisionCommand, provisionOutcome));
 					const provisionStatus = provisionOutcome.status;
-					step.agentSync = {
-						command: provisionCommand,
-						exitStatus: provisionStatus,
-						...(provisionStatus === 1 || provisionStatus === 3
-							? { error: `broker-agent provision exited with status ${provisionStatus}` }
-							: provisionStatus === 4
-								? { error: "broker_agent_unrecoverable" }
-								: {}),
-					};
-					if (provisionStatus === 4) {
-						delete step.command;
-						step.exitStatus = 4;
-						step.result = "failed";
-						step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
-					} else if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
+					if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
 						const startCommand = serviceBootstrapCommand(options, platform, step.label);
 						step.command = startCommand;
 						issuedAt = now();
@@ -1343,7 +1354,7 @@ async function runRestartStackWithLease(
 								step.detail = `${step.detail ?? "broker start verification failed"}; ${describeCommandFailure(startCommand, startOutcome)}`;
 							}
 						}
-					} else {
+					} else if (provisionStatus !== 4) {
 						delete step.command;
 						step.exitStatus = provisionStatus;
 						step.result = "failed";
