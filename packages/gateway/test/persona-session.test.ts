@@ -3252,8 +3252,22 @@ test("an internal report turn that ends on an awaited tool result settles silent
 	expect(logs.some((line) => line.includes("no_assistant_text_for_terminal"))).toBe(false);
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 	expect(port.workerOutputReads.filter((read) => read.opRef === first.opRef).length).toBeLessThanOrEqual(1);
-	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0]));
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
 	expect(port.sends).toHaveLength(1);
+});
+
+test("a recorded yield is re-derived after its relay evidence was lost, without resend advice (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port);
+	// A previous gateway classified the yield and stopped before settling the trigger.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([first.sessionId, 0, first.opRef]));
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "recorded yield did not settle");
+	expect(terminal).toEqual(["[SILENT]"]);
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("reason=recorded"))).toBe(true);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 });
 
 test("a run cancelled right after a tool result is not a yield: its lost reply is still reported (#993)", async () => {

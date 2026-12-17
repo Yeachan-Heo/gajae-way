@@ -49,6 +49,7 @@ export function testOnlyBrokerDependencies(
 	const reverseReplies = new Map<string, (frame: Record<string, unknown>) => void>();
 	const jobs = new Map<string, number>();
 	const jobsUnavailable = new Set<string>();
+	const activityUnavailable = new Set<string>();
 	const activeRuns = new Set<string>();
 	const submitted: Array<{ sessionId: string; text: string }> = [];
 	let connections = 0;
@@ -356,7 +357,9 @@ export function testOnlyBrokerDependencies(
 					live: true,
 					deleted: false,
 					locator: { cwd: repo },
-					activity: { state: activeRuns.has(sessionId!) ? "working" : "idle", at: Date.now() },
+					...(activityUnavailable.has(sessionId!)
+						? {}
+						: { activity: { state: activeRuns.has(sessionId!) ? "working" : "idle", at: Date.now() } }),
 				},
 			});
 		}
@@ -399,6 +402,11 @@ export function testOnlyBrokerDependencies(
 		},
 		setRunningJobs: (sessionId: string, count: number) => {
 			jobs.set(sessionId, count);
+		},
+		/** `inspect` reports the session live but omits its activity, as for a missing or malformed state. */
+		setActivityUnavailable: (sessionId: string, unavailable: boolean) => {
+			if (unavailable) activityUnavailable.add(sessionId);
+			else activityUnavailable.delete(sessionId);
 		},
 		setJobsUnavailable: (sessionId: string, unavailable: boolean) => {
 			if (unavailable) jobsUnavailable.add(sessionId);

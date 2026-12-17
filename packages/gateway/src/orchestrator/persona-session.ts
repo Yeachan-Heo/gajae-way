@@ -519,15 +519,33 @@ function terminalTextMissKey(opRef: string): string {
 
 /**
  * A turn of this origin yielded to background work, so the runtime's own
- * continuation still owes the conversation a report. Durable so a continuation
- * that finishes while the gateway is down is still reported once (#993).
+ * continuation still owes the conversation a report. Durable so a restart can
+ * both re-derive the yield of a turn it has not settled yet and report a
+ * continuation that finished while the gateway was down, once (#993).
  */
 function agentRunOwedKey(originKey: string): string {
 	return `agent_run_owed:${originKey}`;
 }
 
-function agentRunOwedValue(sessionId: string, epoch: number): string {
-	return JSON.stringify([sessionId, epoch]);
+function agentRunOwedValue(sessionId: string, epoch: number, opRef: string): string {
+	return JSON.stringify([sessionId, epoch, opRef]);
+}
+
+/** The yielded turn's op-ref when `value` is owed by this session and epoch. */
+function agentRunOwedOpRef(value: string | undefined, sessionId: string, epoch: number): string | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return Array.isArray(parsed) &&
+			parsed.length === 3 &&
+			parsed[0] === sessionId &&
+			parsed[1] === epoch &&
+			typeof parsed[2] === "string"
+			? parsed[2]
+			: undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 const ESCALATION_NOTICE_PREFIX = "escalation-notice:";
@@ -1060,6 +1078,8 @@ type AgentRunObserver = {
 	active?: boolean;
 	lost?: boolean;
 	noticeTimer?: unknown;
+	/** Recovered for a settled yield whose continuation may have finished unobserved (#993). */
+	owed?: boolean;
 };
 
 export interface PersonaSessionManagerOptions {
@@ -4860,11 +4880,10 @@ class OriginActor {
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
 		const owedKey = agentRunOwedKey(this.originKey);
 		const owed = this.#manager.database.core.metaGet(owedKey);
-		const owedHere =
-			owed !== undefined &&
-			binding?.sessionId !== undefined &&
-			owed === agentRunOwedValue(binding.sessionId, binding.epoch);
-		if (owed !== undefined && !owedHere) this.#manager.database.core.metaDelete(owedKey);
+		const owedOpRef = binding?.sessionId ? agentRunOwedOpRef(owed, binding.sessionId, binding.epoch) : undefined;
+		if (owed !== undefined && owedOpRef === undefined) this.#manager.database.core.metaDelete(owedKey);
+		// An unsettled yielded turn re-derives its yield when it recovers; observation starts once it settles.
+		const owedHere = owedOpRef !== undefined && this.#manager.database.inbox.turnRow(owedOpRef)?.turn_state === "done";
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
@@ -4881,12 +4900,7 @@ class OriginActor {
 			if (!jobs && !active && !owedHere) return;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active) this.#observer!.active = true;
-			else if (owedHere && !jobs) {
-				// A yielded turn's continuation finished while no gateway was watching:
-				// nothing is left running to observe, so report it now (#993).
-				this.#observer!.firstEndAt = this.#manager.now();
-				this.#observer!.batchId = randomUUID();
-			}
+			if (owedHere) this.#observer!.owed = true;
 			await this.sweepObserver(this.#manager.now());
 		} catch (error) {
 			this.#manager.log(
@@ -5005,8 +5019,14 @@ class OriginActor {
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
 		const coalesced = this.#manager.database.transaction((tx) => {
+			// The report is owed once the yielded turn settled; an unsettled one still needs the marker.
 			const owedKey = agentRunOwedKey(this.originKey);
-			if (this.#manager.database.core.metaGet(owedKey) === agentRunOwedValue(observer.sessionId, observer.epoch))
+			const owedOpRef = agentRunOwedOpRef(
+				this.#manager.database.core.metaGet(owedKey),
+				observer.sessionId,
+				observer.epoch,
+			);
+			if (owedOpRef !== undefined && this.#manager.database.inbox.turnRow(owedOpRef)?.turn_state === "done")
 				this.#manager.database.core.metaDelete(owedKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
@@ -5069,6 +5089,21 @@ class OriginActor {
 			}
 			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current)
 				this.#observerLifecycle("agent_end");
+			if (
+				observer.owed &&
+				observer.firstEndAt === undefined &&
+				!observer.active &&
+				!running &&
+				live?.activity?.state === "idle" &&
+				!this.#current
+			) {
+				// A yielded turn's continuation finished while no gateway was watching:
+				// the host is affirmatively idle with no jobs left, so report it now.
+				// Unknown activity is not idle; keep observing instead (#993).
+				observer.owed = false;
+				observer.firstEndAt = now;
+				observer.batchId = randomUUID();
+			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */
 		}
@@ -5928,8 +5963,6 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
-		/** Set when this turn yielded to background work: the continuation's report is still owed (#993). */
-		let yieldedToBackground = false;
 		try {
 			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
 				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
@@ -5980,12 +6013,17 @@ class OriginActor {
 						);
 					}
 				}
+				const yieldRecorded =
+					agentRunOwedOpRef(
+						this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+						bound.sessionId,
+						bound.epoch,
+					) === bound.turn.opRef;
 				if (
 					text === undefined &&
 					report.status.receiptState === "missing" &&
 					report.status.outcome?.reason === "end_turn" &&
-					bound.tailTerminalObserved &&
-					bound.endedAtToolBoundary === true &&
+					((bound.tailTerminalObserved && bound.endedAtToolBoundary === true) || yieldRecorded) &&
 					!bound.retired &&
 					this.#current === bound
 				) {
@@ -5993,12 +6031,17 @@ class OriginActor {
 					// reply after it: the run yielded to background work, so no receipt will
 					// ever arrive. Probing for one and then asking the user to resend would
 					// invite a duplicate of work that is still running (#993). The observer
-					// armed at settlement owns the report; the durable marker committed with
-					// the settlement survives a gateway restart.
+					// armed at settlement owns the report. The marker is durable before any
+					// settlement effect, so a restart that lost the relay evidence still
+					// recognises this yield and reports its continuation.
 					this.#manager.log(
-						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=tool_boundary`,
+						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${yieldRecorded ? "recorded" : "tool_boundary"}`,
 					);
-					yieldedToBackground = true;
+					if (!yieldRecorded)
+						this.#manager.database.core.metaSet(
+							agentRunOwedKey(this.originKey),
+							agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
+						);
 					text = YIELDED_TURN_TEXT;
 				} else if (text === undefined) {
 					const now = this.#manager.now();
@@ -6133,11 +6176,6 @@ class OriginActor {
 						bound.turn.opRef,
 						bound.retired && !bound.answerWanted ? "retired" : "no_delivery",
 					);
-					if (changed === 1 && yieldedToBackground)
-						this.#manager.database.core.metaSet(
-							agentRunOwedKey(this.originKey),
-							agentRunOwedValue(bound.sessionId, bound.epoch),
-						);
 					if (
 						changed === 1 &&
 						!bound.retired &&

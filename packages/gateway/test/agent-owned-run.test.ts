@@ -542,6 +542,33 @@ test("a continuation that finishes while the gateway is down is reported after r
 	expect(f.replies()).toHaveLength(1);
 }, 15_000);
 
+test("an owed continuation is not reported while the host's activity is unknown (#993)", async () => {
+	let yields = 0;
+	let onYield = () => {};
+	const f = await fixture(0, "최종 보고", 128, "seed", (prompt) => {
+		if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+		yields++;
+		onYield();
+		return "task";
+	});
+	onYield = () => f.host.setRunningJobs(f.sessionId, 2);
+	f.wake();
+	await until(() => f.notices()[0]?.turn_state === "done");
+	await f.restart(() => {
+		// The reviews are done, but inspect cannot say whether the continuation still runs.
+		f.host.setRunningJobs(f.sessionId, 0);
+		f.host.setActivityUnavailable(f.sessionId, true);
+	});
+	await until(() => f.logs.some((line) => line.includes("agent_run_observer_open") && line.includes("reason=recover")));
+	await Bun.sleep(100);
+	expect(f.notices()).toHaveLength(1);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+	await f.restart(() => f.host.setActivityUnavailable(f.sessionId, false));
+	await until(() => f.replies().length === 1);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+}, 15_000);
+
 test("a SILENT re-prompt answer does not invent any delivery", async () => {
 	const f = await fixture(0, "[SILENT]");
 	f.wake();
