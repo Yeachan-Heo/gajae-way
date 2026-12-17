@@ -1080,6 +1080,8 @@ type AgentRunObserver = {
 	noticeTimer?: unknown;
 	/** Recovered for a settled yield whose continuation may have finished unobserved (#993). */
 	owed?: boolean;
+	/** The pending end was inferred from an idle host, not observed; it is confirmed before reporting. */
+	inferredEnd?: boolean;
 };
 
 export interface PersonaSessionManagerOptions {
@@ -4982,6 +4984,7 @@ class OriginActor {
 		}
 		observer.active = false;
 		observer.lost = false;
+		observer.inferredEnd = false;
 		observer.tail?.setObserving(true);
 		observer.firstEndAt ??= this.#manager.now();
 		observer.batchId ??= randomUUID();
@@ -4998,6 +5001,19 @@ class OriginActor {
 				),
 			);
 		}, AGENT_RUN_NOTICE_DELAY_MS);
+	}
+
+	/** The host reports itself idle with no running jobs; unknown evidence is not done. */
+	async #hostAffirmativelyDone(sessionId: string): Promise<boolean> {
+		try {
+			const [live, jobs] = await Promise.all([
+				this.#manager.port.liveness?.({ sessionId, repo: this.#manager.repo }),
+				this.#manager.port.runningJobs?.({ sessionId, repo: this.#manager.repo }),
+			]);
+			return live?.activity?.state === "idle" && jobs !== undefined && jobs.length === 0;
+		} catch {
+			return false;
+		}
 	}
 
 	/** The yielded turn still has a trigger to settle; a pruned row settled long ago (#993). */
@@ -5027,6 +5043,19 @@ class OriginActor {
 			}
 		} catch {
 			/* An unavailable job report must not indefinitely suppress the notice. */
+		}
+		if (observer.inferredEnd && !(await this.#hostAffirmativelyDone(observer.sessionId))) {
+			// The continuation may have started unseen after the end was inferred:
+			// keep the debt and the gap, and let a later sweep infer again (#993).
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=inferred_end_unconfirmed`,
+			);
+			observer.inferredEnd = false;
+			observer.firstEndAt = undefined;
+			observer.batchId = undefined;
+			observer.owed = true;
+			observer.lost = true;
+			return;
 		}
 		const owedKey = agentRunOwedKey(this.originKey);
 		const owedOpRef = agentRunOwedOpRef(
@@ -5131,6 +5160,7 @@ class OriginActor {
 				observer.owed = false;
 				observer.active = true;
 				this.#observerLifecycle("agent_end");
+				observer.inferredEnd = true;
 			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */

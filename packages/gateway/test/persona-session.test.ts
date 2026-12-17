@@ -3270,8 +3270,8 @@ test("a recorded yield is re-derived after its relay evidence was lost, without 
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 });
 
-for (const lateStart of [false, true])
-	test(`a gateway restart between yield classification and settlement settles the recorded yield (lateStart=${lateStart}) (#993)`, async () => {
+for (const continuation of ["none", "late_start", "unseen_start"] as const)
+	test(`a gateway restart between yield classification and settlement settles the recorded yield (continuation=${continuation}) (#993)`, async () => {
 		const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 		const { logs, terminal, failures, first } = await wedgedHarness(port);
 		await manager!.stop();
@@ -3326,7 +3326,22 @@ for (const lateStart of [false, true])
 		await manager.sweepIdleHosts();
 		expect(noticeTimers).toHaveLength(1);
 		expect(enqueued()).toBe(false);
-		if (lateStart) {
+		if (continuation === "unseen_start") {
+			// The continuation starts in the reattachment gap: no agent_start arrives,
+			// but the host is working when the provisional end would be reported.
+			port.setActivity(first.sessionId, "working");
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.some((line) => line.includes("reason=inferred_end_unconfirmed")),
+				"the provisional end was not rechecked",
+			);
+			expect(enqueued()).toBe(false);
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+		}
+		if (continuation === "late_start") {
 			// The inferred end is only provisional: the continuation starts within the
 			// notice delay and its own lifecycle carries the single report.
 			const tail = port.tailsOf(first.sessionId).at(-1)!;
