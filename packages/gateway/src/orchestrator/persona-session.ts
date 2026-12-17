@@ -1078,9 +1078,7 @@ type AgentRunObserver = {
 	active?: boolean;
 	lost?: boolean;
 	noticeTimer?: unknown;
-	/** Recovered for a settled yield whose continuation may have finished unobserved (#993). */
-	owed?: boolean;
-	/** The pending end was inferred from an idle host, not observed; it is confirmed before reporting. */
+	/** The pending end was inferred from host state, not observed; an owed report confirms it first (#993). */
 	inferredEnd?: boolean;
 };
 
@@ -4910,11 +4908,8 @@ class OriginActor {
 			if (!jobs && !active && !owedHere) return;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active) this.#observer!.active = true;
-			if (owedHere) {
-				// Nothing was watching while the gateway was down.
-				this.#observer!.owed = true;
-				this.#observer!.lost = true;
-			}
+			// Nothing was watching while the gateway was down.
+			if (owedHere) this.#observer!.lost = true;
 			await this.sweepObserver(this.#manager.now());
 		} catch (error) {
 			this.#manager.log(
@@ -4967,7 +4962,7 @@ class OriginActor {
 		if (closed) observer.tail = undefined;
 	}
 
-	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false): void {
+	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false, inferred = false): void {
 		const observer = this.#observer;
 		if (!observer) return;
 		if (kind === "agent_start") {
@@ -4984,7 +4979,7 @@ class OriginActor {
 		}
 		observer.active = false;
 		observer.lost = false;
-		observer.inferredEnd = false;
+		observer.inferredEnd = inferred;
 		observer.tail?.setObserving(true);
 		observer.firstEndAt ??= this.#manager.now();
 		observer.batchId ??= randomUUID();
@@ -5001,6 +4996,16 @@ class OriginActor {
 				),
 			);
 		}, AGENT_RUN_NOTICE_DELAY_MS);
+	}
+
+	/** A settled yield of this observer's session still owes its continuation report (#993). */
+	#owesReport(observer: AgentRunObserver): boolean {
+		const opRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+			observer.sessionId,
+			observer.epoch,
+		);
+		return opRef !== undefined && !this.#owedTurnUnsettled(opRef);
 	}
 
 	/** The host reports itself idle with no running jobs; unknown evidence is not done. */
@@ -5044,16 +5049,19 @@ class OriginActor {
 		} catch {
 			/* An unavailable job report must not indefinitely suppress the notice. */
 		}
-		if (observer.inferredEnd && !(await this.#hostAffirmativelyDone(observer.sessionId))) {
-			// The continuation may have started unseen after the end was inferred:
-			// keep the debt and the gap, and let a later sweep infer again (#993).
+		if (
+			observer.inferredEnd &&
+			this.#owesReport(observer) &&
+			!(await this.#hostAffirmativelyDone(observer.sessionId))
+		) {
+			// The owed continuation may have started unseen after the end was
+			// inferred: keep the debt and the gap, and let a later sweep infer again (#993).
 			this.#manager.log(
 				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=inferred_end_unconfirmed`,
 			);
 			observer.inferredEnd = false;
 			observer.firstEndAt = undefined;
 			observer.batchId = undefined;
-			observer.owed = true;
 			observer.lost = true;
 			return;
 		}
@@ -5095,7 +5103,6 @@ class OriginActor {
 		});
 		observer.firstEndAt = undefined;
 		observer.batchId = undefined;
-		observer.owed = false;
 		this.#manager.log(
 			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${observer.sessionId}${coalesced ? "" : ` messageId=${messageId}`}`,
 		);
@@ -5141,34 +5148,24 @@ class OriginActor {
 				observer.active = true;
 				observer.tail?.setObserving(true);
 			}
-			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current) {
-				const owed = observer.owed;
-				this.#observerLifecycle("agent_end");
-				// Owed debt is only consumed by a confirmed end: a chained continuation
-				// can still start unseen before the notice comes due (#993).
-				if (owed) {
-					observer.owed = false;
-					observer.inferredEnd = true;
-				}
-			}
+			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current)
+				this.#observerLifecycle("agent_end", false, true);
 			if (
-				observer.owed &&
 				(!observer.tail || observer.lost) &&
 				observer.firstEndAt === undefined &&
 				!observer.active &&
 				!running &&
 				live?.activity?.state === "idle" &&
-				!this.#current
+				!this.#current &&
+				this.#owesReport(observer)
 			) {
 				// A yielded turn's continuation may have run while nothing was watching
 				// (downtime or a relay gap): the host is affirmatively idle with no jobs
 				// left, so infer its end. Unknown activity is not idle. The inferred end
 				// goes through the notice delay, so a continuation that is only about to
 				// start supersedes it with its own lifecycle (#993).
-				observer.owed = false;
 				observer.active = true;
-				this.#observerLifecycle("agent_end");
-				observer.inferredEnd = true;
+				this.#observerLifecycle("agent_end", false, true);
 			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */
@@ -6600,20 +6597,18 @@ class OriginActor {
 				!bound.detached && bound.brokerGeneration === this.#manager.brokerGeneration ? bound.tail : undefined,
 				"settled",
 			);
-			// The yield's continuation report is owed through this observer, so a
-			// relay gap that swallows its lifecycle can still be inferred (#993).
+			// Settled from status without a relay: nothing has watched this session,
+			// so the owed continuation may already have run unseen (#993).
 			if (
+				!this.#observer?.tail &&
+				this.#observer &&
 				agentRunOwedOpRef(
 					this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
 					bound.sessionId,
 					bound.epoch,
-				) === bound.turn.opRef &&
-				this.#observer
-			) {
-				this.#observer.owed = true;
-				// Settled from status without a relay: nothing has watched this session.
-				if (!this.#observer.tail) this.#observer.lost = true;
-			}
+				) === bound.turn.opRef
+			)
+				this.#observer.lost = true;
 			const early = bound.earlyAgentRunLifecycle ?? [];
 			bound.earlyAgentRunLifecycle = undefined;
 			// Evidence received from this broker generation stays valid after its relay

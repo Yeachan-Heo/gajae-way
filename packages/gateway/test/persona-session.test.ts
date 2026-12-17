@@ -3270,7 +3270,7 @@ test("a recorded yield is re-derived after its relay evidence was lost, without 
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 });
 
-for (const continuation of ["none", "late_start", "unseen_start"] as const)
+for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_unseen_start"] as const)
 	test(`a gateway restart between yield classification and settlement settles the recorded yield (continuation=${continuation}) (#993)`, async () => {
 		const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 		const { logs, terminal, failures, first } = await wedgedHarness(port);
@@ -3348,6 +3348,36 @@ for (const continuation of ["none", "late_start", "unseen_start"] as const)
 			await eventually(
 				() => logs.filter((line) => line.includes("reason=inferred_end_unconfirmed")).length === 2,
 				"the working-to-idle end was not rechecked",
+			);
+			expect(enqueued()).toBe(false);
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+		}
+		if (continuation === "jobs_then_unseen_start") {
+			// The provisional end comes due while a job still runs. The relay then
+			// drops, a sweep sees work and then idle again (a fresh gap inference),
+			// and the last job's continuation starts unseen before that notice is due.
+			const job = [{ id: "late-review", type: "task", label: "review" }] as const;
+			port.hostJobs.set(first.sessionId, job);
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.some((line) => line.includes("agent_run_notice_deferred") && line.includes("jobs=1")),
+				"the provisional end did not wait for the job",
+			);
+			await port.tailsOf(first.sessionId).at(-1)!.close();
+			port.setActivity(first.sessionId, "working");
+			await manager.sweepIdleHosts();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+			port.hostJobs.set(first.sessionId, []);
+			port.setActivity(first.sessionId, "working");
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.some((line) => line.includes("reason=inferred_end_unconfirmed")),
+				"the re-inferred end was not rechecked",
 			);
 			expect(enqueued()).toBe(false);
 			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
