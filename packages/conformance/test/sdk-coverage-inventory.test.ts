@@ -67,6 +67,11 @@ function harvest(pattern: RegExp): Set<string> {
 }
 
 describe("sdk-coverage-inventory", () => {
+	test("internal agent-run notices are not SDK events", () => {
+		expect(EVENTS_V01).not.toContain("gateway.notice.agent_run");
+		expect(EVENTS_V01).not.toContain("notice.agent_run");
+	});
+
 	test("every catalog verb is implemented by the gateway", () => {
 		const referenced = harvest(VERB_LITERAL_RE);
 		const missing = VERBS_V01.filter((verb) => !referenced.has(verb));

@@ -137,6 +137,7 @@ test("census handles pre-v36 database without work_journal table", async () => {
 	try {
 		// Remove v36 migration to simulate pre-v36 database
 		raw.exec("DROP TABLE work_journal");
+		raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 		raw.exec("DELETE FROM schema_migrations WHERE version >= 36");
 		raw.close();
 		// Census should still work and report null/0 for journal metrics
@@ -148,4 +149,17 @@ test("census handles pre-v36 database without work_journal table", async () => {
 			raw.close();
 		} catch {}
 	}
+});
+
+test("census reports page_count, freelist_count, and freelistByteSize", async () => {
+	const f = await fixture();
+	const raw = new Database(f.path, { readonly: true });
+	const pageSize = raw.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size ?? 4096;
+	raw.close();
+
+	const report = await runCensus(f.config);
+
+	expect(report.pageCount).toBeGreaterThan(0);
+	expect(report.freelistCount).toBeGreaterThanOrEqual(0);
+	expect(report.freelistByteSize).toBe(report.freelistCount * pageSize);
 });

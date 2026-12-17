@@ -1,7 +1,12 @@
 import type { OriginRef } from "@gajae-gateway/protocol";
 
 export interface TelegramMessageOriginShape {
-	readonly chat: { readonly id: number | string; readonly type: string; readonly title?: string };
+	readonly chat: {
+		readonly id: number | string;
+		readonly type: string;
+		readonly title?: string;
+		readonly is_forum?: boolean;
+	};
 	readonly from?: {
 		readonly id: number | string;
 		readonly username?: string;
@@ -31,7 +36,7 @@ export function telegramMessageOrigin(message: TelegramMessageOriginShape): Orig
 			parentId: chatId,
 		};
 	}
-	if (message.chat.type === "group" || message.chat.type === "supergroup") {
+	if (message.chat.type === "group" || message.chat.type === "supergroup" || message.chat.type === "channel") {
 		return { platform: "telegram", kind: "channel", conversationId: chatId };
 	}
 	throw new Error(`Unsupported Telegram chat type: ${message.chat.type}`);
