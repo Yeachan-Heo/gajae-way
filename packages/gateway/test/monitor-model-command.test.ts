@@ -236,6 +236,48 @@ describe("applyMonitorModelCommand", () => {
 		});
 	});
 
+	test("selector-looking profile names are escaped so every advertised choice round-trips", async () => {
+		await withRegistry([{ name: "hourly-digest" }], async (ctx) => {
+			await Bun.write(
+				join(ctx.agentDir, "models.yml"),
+				"profiles:\n  'x/y': {}\n  'model:x': {}\n  'default': {}\n  'preset:z': {}\n  'cheap-fast': {}\n",
+			);
+			const monitorId = ctx.monitors[0]?.monitorId as string;
+			const shown = await applyMonitorModelCommand("/monitor model hourly-digest", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+				providerModels: ["z-ai/glm-5.3"],
+			});
+			const choices = shown.text.split("choices: ")[1]?.split(", ") ?? [];
+			expect(choices).toContain("preset:x/y");
+			expect(choices).toContain("preset:model:x");
+			expect(choices).toContain("preset:default");
+			expect(choices).toContain("preset:preset:z");
+			expect(choices).toContain("cheap-fast");
+			expect(choices).not.toContain("x/y");
+			expect(choices).not.toContain("model:x");
+			expect(choices).not.toContain("default");
+			expect(choices).not.toContain("preset:z");
+
+			for (const [label, expected] of [
+				["preset:x/y", "x/y"],
+				["preset:model:x", "model:x"],
+				["preset:default", "default"],
+				["preset:preset:z", "preset:z"],
+				["cheap-fast", "cheap-fast"],
+			] as const) {
+				const selected = await applyMonitorModelCommand(`/monitor model hourly-digest ${label}`, {
+					registry: ctx.registry,
+					agentDir: ctx.agentDir,
+					configModel: { preset: "base" },
+				});
+				expect(selected.changed?.model).toEqual({ preset: expected });
+				expect(ctx.registry.get(monitorId)?.model).toEqual({ preset: expected });
+			}
+		});
+	});
+
 	test("a receipt persistence failure rolls back the model update atomically", async () => {
 		await withRegistry([{ name: "hourly-digest", model: "z-ai/glm-5.3" }], async (ctx) => {
 			const monitorId = ctx.monitors[0]?.monitorId as string;
@@ -397,6 +439,9 @@ async function withMonitorGateway<T>(
 
 const SLACK_ORIGIN = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
 const as = (authorId: string) => ({ mentioned: true, group: true, authorId });
+let freshSlackSequence = 0;
+const freshSlackMessageId = (channel = "C1") =>
+	`${channel}:${Math.floor(Date.now() / 1000)}.${String(++freshSlackSequence).padStart(6, "0")}`;
 
 test("/monitor model over chat.send shows, updates and clears a monitor's model for the owner", async () => {
 	await withMonitorGateway(async ({ request, replyText, database, monitors }) => {
@@ -564,6 +609,47 @@ test("a pruned base-version Slack /monitor row is still not replayed as a monito
 		expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: true } });
 		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
 		expect(database.outbox.list().filter((row) => row.originKey === "slack/channel/C1")).toHaveLength(0);
+	});
+});
+
+test("a base-swept Slack message with no durable marker is not replayed as a monitor mutation", async () => {
+	await withMonitorGateway(async ({ request, database, monitors }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		const messageId = "C1:902.0";
+		const legacyOrigin = {
+			platform: "slack",
+			kind: "thread",
+			conversationId: messageId,
+			parentId: "C1",
+		} as const;
+		const legacyKey = originKey(legacyOrigin);
+		database.transaction((tx) => {
+			expect(
+				database.inbox.enqueue(tx, {
+					messageId,
+					originKey: legacyKey,
+					originRefJson: JSON.stringify(legacyOrigin),
+					body: "<@UBOT> /monitor model hourly-digest cheap-fast",
+					engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: OWNER_ID }),
+				}),
+			).toBe(true);
+			database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
+			expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+		});
+		// The base-version sweep deleted completed Slack rows without writing a marker.
+		database.core.metaDelete(`slack-swept:${messageId}`);
+		expect(database.inbox.messageExists(messageId)).toBe(false);
+		expect(database.inbox.slackSweptOrigin(messageId)).toBeUndefined();
+		const response = await request("base-swept-slack", "chat.send", {
+			origin: legacyOrigin,
+			messageId,
+			text: `/monitor model ${target.name} cheap-fast`,
+			engagement: as(OWNER_ID),
+		});
+		expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: true } });
+		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+		expect(database.outbox.list()).toHaveLength(0);
 	});
 });
 
@@ -1028,7 +1114,7 @@ test("a crash before the reply does not let a replayed model change overwrite a 
 			};
 			const params = {
 				origin: SLACK_ORIGIN,
-				messageId: "C1:950.0",
+				messageId: freshSlackMessageId(),
 				text: `/monitor model ${target.name} default`,
 				engagement: as(OWNER_ID),
 			};
@@ -1049,7 +1135,7 @@ test("a replayed /monitor command reuses its persisted outcome and delivery iden
 	await withMonitorGateway(async ({ request, replyText, database, monitors, client }) => {
 		const target = monitors[0];
 		if (!target) throw new Error("missing fixture monitor");
-		const messageId = "C1:900.0";
+		const messageId = freshSlackMessageId();
 		const params = {
 			origin: SLACK_ORIGIN,
 			messageId,

@@ -2953,6 +2953,22 @@ async function sendChat(
 			});
 			return;
 		}
+		// A pre-/monitor Slack binary handled such a message as ordinary chat and its
+		// older sweep deleted the inbox row without a durable marker. Messages older
+		// than the upgrade cutover are legacy history, not a fresh command.
+		if (receiptKey && inboundMessageId && origin.platform === "slack") {
+			const legacyCutoffMs = options.database.inbox.slackMonitorCommandLegacyCutoffMs();
+			const messageTimestampMs = slackMessageTimestampMs(inboundMessageId);
+			if (legacyCutoffMs !== undefined && messageTimestampMs !== undefined && messageTimestampMs < legacyCutoffMs) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { turnId: null, engaged: true },
+				});
+				return;
+			}
+		}
 		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
 		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
 		const turnId = crypto.randomUUID();
@@ -5393,6 +5409,14 @@ function isDiscordSnowflake(value: string): boolean {
 /** A Slack platform message id is `channel:ts`; synthetic trigger ids (`slash-…`, `edit:…`) never thread. */
 function isSlackMessageId(value: string): boolean {
 	return /^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(value);
+}
+
+/** Slack message ids carry the message's Unix-seconds timestamp after the channel id. */
+function slackMessageTimestampMs(messageId: string): number | undefined {
+	const match = /^[^:]+:(\d+\.\d+)$/.exec(messageId);
+	if (!match?.[1]) return undefined;
+	const seconds = Number(match[1]);
+	return Number.isFinite(seconds) ? seconds * 1000 : undefined;
 }
 
 /**

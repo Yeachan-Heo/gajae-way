@@ -396,8 +396,12 @@ test("Slack passes /monitor model through as a text command and honors owner aut
 			ts,
 			text,
 		});
+		const slackSeconds = Math.floor(Date.now() / 1000);
+		const firstTs = `${slackSeconds}.000100`;
+		const secondTs = `${slackSeconds}.000200`;
+		const thirdTs = `${slackSeconds}.000300`;
 
-		await event(message("1.0", "<@UBOT> /monitor model hourly-digest cheap-fast"));
+		await event(message(firstTs, "<@UBOT> /monitor model hourly-digest cheap-fast"));
 		await eventually(() => api.posts.length === 1);
 		expect(api.posts[0]).toEqual({
 			channel: "C1",
@@ -405,12 +409,12 @@ test("Slack passes /monitor model through as a text command and honors owner aut
 		});
 		expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toEqual({ preset: "cheap-fast" });
 
-		await event(message("2.0", "<@UBOT> /monitor model hourly-digest default", "U2"));
+		await event(message(secondTs, "<@UBOT> /monitor model hourly-digest default", "U2"));
 		await Bun.sleep(20);
 		expect(api.posts).toHaveLength(1);
 		expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toEqual({ preset: "cheap-fast" });
 
-		await event(message("3.0", "<@UBOT> /monitor model hourly-digest default"));
+		await event(message(thirdTs, "<@UBOT> /monitor model hourly-digest default"));
 		await eventually(() => api.posts.length === 2);
 		expect(api.posts[1]).toEqual({
 			channel: "C1",
@@ -428,7 +432,7 @@ test("Slack passes /monitor model through as a text command and honors owner aut
 		adapter = undefined;
 
 		const replayApi = new CommandApi();
-		replayApi.history.push(message("1.0", "<@UBOT> /monitor model hourly-digest cheap-fast"));
+		replayApi.history.push(message(firstTs, "<@UBOT> /monitor model hourly-digest cheap-fast"));
 		const replayCursorPath = join(home, "recovery-replay.json");
 		await Bun.write(
 			replayCursorPath,
@@ -528,6 +532,53 @@ test("Slack passes /monitor model through as a text command and honors owner aut
 			legacyAdapter?.recovery.stop();
 			legacyAdapter?.gateway.stop();
 			await legacyClient?.close();
+		}
+
+		// A base-version sweep could delete the completed row without leaving any
+		// durable marker. Recovery from a lagging cursor still must not turn this
+		// historical top-level mention answered in its thread into a mutation.
+		const sweptApi = new CommandApi();
+		sweptApi.history.push(message("5.0", "<@UBOT> /monitor model hourly-digest cheap-fast"));
+		const sweptCursorPath = join(home, "recovery-base-swept-replay.json");
+		await Bun.write(
+			sweptCursorPath,
+			JSON.stringify({ recoveredThrough: { C1: "0.0" }, knownDms: {}, quarantined: {}, deadLetters: [] }),
+		);
+		const sweptSocket = new CommandSocket();
+		let sweptAdapter: Awaited<ReturnType<typeof startSlackAdapter>> | undefined;
+		let sweptClient: GajaewayClient | undefined;
+		try {
+			sweptAdapter = await startSlackAdapter(
+				{
+					botToken: "xoxb-test",
+					appToken: "xapp-test",
+					botTokenFile: "bot",
+					appTokenFile: "app",
+					configPath: join(home, "adapter-slack.json"),
+					gatewaySocket: config.socketPath,
+				},
+				{
+					api: sweptApi,
+					connectGateway: async () => {},
+					recoveryCursorPath: sweptCursorPath,
+					socketFactory: () => {
+						queueMicrotask(() => sweptSocket.onopen?.({}));
+						return sweptSocket;
+					},
+				},
+			);
+			sweptAdapter.gateway.onConnected = undefined;
+			sweptAdapter.recovery.stop();
+			sweptClient = await GajaewayClient.connectSocket(config.socketPath);
+			sweptAdapter.gateway.adoptClient(sweptClient);
+			expect(await sweptAdapter.recoverMissedMessages()).toBe(true);
+			expect(sweptApi.posts).toHaveLength(0);
+			expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toBeUndefined();
+		} finally {
+			sweptAdapter?.socket.stop();
+			sweptAdapter?.recovery.stop();
+			sweptAdapter?.gateway.stop();
+			await sweptClient?.close();
 		}
 	} finally {
 		adapter?.socket.stop();

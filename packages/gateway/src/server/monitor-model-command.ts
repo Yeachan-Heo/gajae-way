@@ -1,7 +1,7 @@
 import type { MonitorRecord } from "@gajae-gateway/protocol";
 import type { MonitorRegistry } from "../monitors/registry";
 import type { GjcModelSelection } from "../store/groups/bindings";
-import { describeSelection, listModelChoices, parseModelArgument } from "./model-command";
+import { describeSelection, listModelChoiceOptions, type ModelChoice, parseModelArgument } from "./model-command";
 
 /** What `/monitor` needs from the gateway; narrowed so the parser can be exercised without a server. */
 export interface MonitorModelCommandContext {
@@ -84,12 +84,24 @@ function effectiveModel(monitor: MonitorRecord, context: MonitorModelCommandCont
 }
 
 const USAGE =
-	"usage: `/monitor model <name|id> [<preset-or-selector>|default]` (select a preset named default as `preset:default`)";
+	"usage: `/monitor model <name|id> [<preset-or-selector>|default]` (escape ambiguous presets as `preset:<name>`)";
 const DEFAULT_MODEL_LABEL = "default model";
 
-/** A preset named `default` must be advertised with its parser escape; bare `default` clears the override. */
-function monitorChoiceLabel(choice: string): string {
-	return choice === "default" ? "preset:default" : choice;
+/**
+ * Advertise every choice with a label the parser maps back to the same selection:
+ * bare `default` clears the override, `x/y` parses as a model selector, and
+ * `model:`/`preset:` prefixes change the interpretation. Genuine model
+ * selectors stay bare unless they need a `model:` escape to round-trip.
+ */
+function monitorChoiceLabel(choice: ModelChoice): string {
+	const parsed = parseModelArgument(choice.value);
+	if (choice.kind === "selector") {
+		if (typeof parsed === "string" && parsed === choice.value) return choice.value;
+		return `model:${choice.value}`;
+	}
+	if (choice.value === "default") return "preset:default";
+	if (typeof parsed !== "string" && !("error" in parsed) && parsed.preset === choice.value) return choice.value;
+	return `preset:${choice.value}`;
 }
 
 function notFound(target: string): MonitorModelCommandOutcome {
@@ -108,7 +120,7 @@ async function describeMonitor(
 	const current = monitor.model ? describeSelection(monitor.model) : DEFAULT_MODEL_LABEL;
 	if (context.sharedOrigin)
 		return { text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**.` };
-	const choices = await listModelChoices(context.agentDir, context.configModel, context.providerModels ?? []);
+	const choices = await listModelChoiceOptions(context.agentDir, context.configModel, context.providerModels ?? []);
 	const choiceText = choices.length ? choices.map(monitorChoiceLabel).join(", ") : "(none)";
 	return {
 		text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**. choices: ${choiceText}`,

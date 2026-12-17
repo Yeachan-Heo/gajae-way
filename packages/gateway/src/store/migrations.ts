@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 46;
+export const LATEST_SCHEMA_VERSION = 47;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1038,6 +1038,17 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(46, new Date().toISOString());
+		});
+	}
+	if (current < 47) {
+		// The `/monitor` command lands at schema 47. Its cutover timestamp is this
+		// migration's applied_at; older Slack messages may have been swept by a
+		// pre-/monitor binary without a durable identity marker and must not replay as
+		// fresh monitor mutations.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(47, new Date().toISOString());
 		});
 	}
 }
