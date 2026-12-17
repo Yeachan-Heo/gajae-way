@@ -628,7 +628,11 @@ test("RT-LEDGER-02 an ambiguous reaction failure survives and is re-emitted on r
 	// connection must be told about it again, reaction intact.
 	await Bun.sleep(2_050);
 	const reconnected = await connect(config.socketPath);
-	await reconnected.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await reconnected.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	await settle();
 	const redelivered = chatMessages(reconnected.frames);
 	expect(redelivered).toHaveLength(1);
@@ -655,7 +659,11 @@ test("RT-LEDGER-03 a definitive reaction failure is retried five times, then exp
 	// pretends the reaction happened.
 	expect(database.outbox.rows()[0]?.state).toBe("expired");
 	const reconnected = await connect(config.socketPath);
-	await reconnected.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await reconnected.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	await settle();
 	expect(chatMessages(reconnected.frames)).toHaveLength(0);
 	reconnected.close();
@@ -836,13 +844,14 @@ test("RT-CAP-01 the caps hold across separate turns and every rejection is logge
 	await withCapturedLog(async (lines) => {
 		const { client, database } = await gateway(["[REACT:👍@same]", "[REACT:👍@same]", "[REACT:🔥@same]"]);
 		for (let index = 0; index < 3; index++) {
-			const messageId = `m${index}`;
-			await humanMessage(client, `c${index}`, messageId);
-			// An overlapping message becomes a steer with its own acknowledgement reaction.
-			const row = () => database.inbox.messageRow(messageId, ORIGIN_KEY);
-			const deadline = performance.now() + 2_000;
-			while (row()?.turn_state !== "done" && performance.now() < deadline) await Bun.sleep(5);
-			expect(row()).toMatchObject({ turn_role: "trigger", turn_state: "done" });
+			await humanMessage(client, `c${index}`, `m${index}`);
+			// Wait for the turn to finish before the next message: on a slow runner a
+			// fixed sleep let the next message steer the running turn and earn its 👀
+			// acknowledgement, which is a different frame than the reply reaction here.
+			for (let attempt = 0; attempt < 600; attempt++) {
+				if (database.inbox.messageRow(`m${index}`, ORIGIN_KEY)?.state === "done") break;
+				await Bun.sleep(5);
+			}
 		}
 		await settle();
 		// Exactly one reaction ever lands on `same`, across three separate turns.

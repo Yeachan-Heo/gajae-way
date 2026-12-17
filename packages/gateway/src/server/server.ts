@@ -20,6 +20,7 @@ import {
 	isShutupToken,
 	isSilentOutput,
 	LOOPBACK_ORIGIN,
+	MAX_FRAME_BYTES,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -27,6 +28,8 @@ import {
 	negotiate,
 	OPS_CYCLE_DEFAULT_LIMIT,
 	OPS_CYCLE_MAX_LIMIT,
+	OPS_HOLDS_DEFAULT_LIMIT,
+	OPS_HOLDS_MAX_LIMIT,
 	OrderedFrameWriter,
 	type OriginPlatform,
 	type OriginRef,
@@ -47,6 +50,10 @@ import {
 	type RequestFrame,
 	reactionAllowlistDescription,
 	resolveReactionEmoji,
+	SESSION_LIST_DEFAULT_LIMIT,
+	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
+	SESSION_LIST_MAX_LIMIT,
+	SESSION_LIST_MAX_RESPONSE_BYTES,
 	validateOriginRef,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
@@ -59,7 +66,7 @@ import {
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { DeliveryService } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, DeliveryService } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -80,7 +87,7 @@ import {
 	FunctionalReadiness,
 } from "../functional-readiness";
 import { ACTION_GUARD_SYSTEM_NOTICE } from "../guard/action-guard";
-import { SECRET_GUARD_SYSTEM_NOTICE, SecretGuard, secretSourcesFromEnv } from "../guard/secret-guard";
+import { redactionLine, SECRET_GUARD_SYSTEM_NOTICE, SecretGuard, secretSourcesFromEnv } from "../guard/secret-guard";
 import { autolinkCorpus } from "../memory/autolink";
 import { MemoryClosureQueue } from "../memory/closure";
 import { DEFAULT_DEBLOAT_BYTE_THRESHOLD } from "../memory/debloat";
@@ -92,7 +99,7 @@ import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
-import { RuntimeCycleProjector } from "../ops/cycle";
+import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
@@ -121,6 +128,7 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
@@ -138,7 +146,8 @@ import {
 	terminalDeliveryIds,
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
-import type { ExpiredDeliveryRow } from "../store/groups/outbox";
+import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
+import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -233,6 +242,12 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	adapterDeclared?: boolean;
+	/**
+	 * Chat platform the adapter declared on hello. Used to route ledger replays
+	 * to the adapter that can actually deliver them; undefined for untyped clients.
+	 */
+	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -349,6 +364,8 @@ export interface GatewayServerOptions {
 	readonly personaNow?: () => number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
+	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
+	readonly reconcileIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
@@ -629,29 +646,24 @@ async function releaseOrTransferRestartDrain(runtime: Runtime, restartId: string
 	return (await runtime.personaSessions.cancelRestartDrain(restartId)) ? "cancelled" : "not_active";
 }
 
-async function waitForRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): Promise<void> {
+// Reconnect replays the durable outbox. Only a live dispatch needs time to ACK;
+// neither the age of the original reply nor a drain is evidence of failure.
+function awaitingRestartAck(delivery: DeliveryRow, now: number): boolean {
+	return delivery.state === "inflight" && now - Date.parse(delivery.updatedAt) < ACK_TIMEOUT_MS;
+}
+
+// Register before actor settlement, but wait only in the aggregate drain so
+// live replies reach the same deadline diagnostics as pre-drain deliveries.
+function trackRestartTerminalDelivery(runtime: Runtime, terminalDeliveryId: string | null): void {
 	const deliveryIds = terminalDeliveryId === null ? [] : terminalDeliveryIds(terminalDeliveryId);
 	if (deliveryIds.length === 0) return;
 	for (const id of deliveryIds) runtime.restartTerminalDeliveryIds.add(id);
-	let probeFailureLogged = false;
-	while (!runtime.stopping) {
-		try {
-			const deliveries = runtime.delivery.getMany(deliveryIds);
-			const settled =
-				deliveries.length === deliveryIds.length &&
-				deliveries.every((delivery) => delivery.state === "confirmed" || delivery.state === "expired");
-			for (const delivery of deliveries)
-				if (delivery.state === "confirmed" || delivery.state === "expired")
-					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-			if (settled) return;
-		} catch (error) {
-			if (!probeFailureLogged) {
-				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
-				probeFailureLogged = true;
-			}
-		}
-		if (!runtime.personaSessions.restartDrainActive) return;
-		await Bun.sleep(25);
+	try {
+		for (const delivery of runtime.delivery.getMany(deliveryIds))
+			if (delivery.state === "confirmed" || delivery.state === "expired")
+				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
+	} catch (error) {
+		console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
 	}
 }
 
@@ -660,10 +672,6 @@ async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Stor
 	let probeFailureLogged = false;
 	try {
 		for (const id of database.outbox.unsettledTerminalDeliveryIds()) runtime.restartTerminalDeliveryIds.add(id);
-		const deliveries = runtime.delivery.getMany([...runtime.restartTerminalDeliveryIds]);
-		for (const delivery of deliveries)
-			if (delivery.state === "confirmed" || delivery.state === "expired")
-				runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
 	} catch (error) {
 		console.error(`restart terminal delivery index failed: ${diagnostic(error)}`);
 		return false;
@@ -672,12 +680,22 @@ async function waitForRestartTerminalDeliveries(runtime: Runtime, database: Stor
 		const deliveryIds = [...runtime.restartTerminalDeliveryIds];
 		if (deliveryIds.length === 0) return true;
 		try {
+			const now = Date.now();
 			const deliveries = runtime.delivery.getMany(deliveryIds);
 			for (const delivery of deliveries)
 				if (delivery.state === "confirmed" || delivery.state === "expired")
 					runtime.restartTerminalDeliveryIds.delete(delivery.deliveryId);
-			if (deliveries.length === deliveryIds.length && deliveries.every((delivery) => delivery.state === "confirmed"))
-				return true;
+			const ready =
+				deliveries.length === deliveryIds.length && !deliveries.some((delivery) => awaitingRestartAck(delivery, now));
+			if (ready || Date.now() >= deadline) {
+				for (const delivery of deliveries) {
+					if (!runtime.restartTerminalDeliveryIds.has(delivery.deliveryId)) continue;
+					console.warn(
+						`restart terminal delivery ${ready ? "deferred" : "unsettled"}: deliveryId=${safeDiagnosticField(delivery.deliveryId)} state=${delivery.state} adapter=${safeDiagnosticField(delivery.originKey.split("/")[0] ?? "unknown")} attempts=${delivery.attempts}`,
+					);
+				}
+				return ready;
+			}
 		} catch (error) {
 			if (!probeFailureLogged) {
 				console.error(`restart terminal delivery probe failed: ${diagnostic(error)}`);
@@ -725,8 +743,9 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 	}
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitors.reconcile();
 	await runtime.monitorRuntime.start();
+	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
+	void runtime.monitors.reconcile();
 	let stopping = false;
 	let stopPromise: Promise<void> | undefined;
 	let listener: ReturnType<typeof Bun.listen>;
@@ -850,8 +869,10 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitors.reconcile();
-	void runtime.monitorRuntime.start();
+	void runtime.monitorRuntime
+		.start()
+		.then(() => runtime.monitors.reconcile())
+		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
 		decoder: new FrameDecoder(),
@@ -990,6 +1011,29 @@ const idleResetMismatchesLogged = new Set<string>();
  * it ends only the host and preserves the session history. Loopback and monitor
  * origins, active turns, and rows with no bound GJC session are never reset.
  */
+/** Bound restart timeout diagnostics well below the protocol frame limit. */
+export function formatRestartDrainBlockerDetail(
+	blockers: readonly {
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sessionId: string | null;
+		readonly escalated: boolean;
+		readonly heldForMs?: number;
+	}[],
+): string {
+	if (blockers.length === 0) return "persona turn delivery was not confirmed before the restart drain deadline";
+	const samples = blockers
+		.slice(0, 5)
+		.map(
+			(hold) =>
+				`origin=${hold.originKey} opRef=${hold.opRef} session=${hold.sessionId ?? "none"} reason=${hold.escalated ? "stale_escalated_retired_hold" : "unsettled_turn"} heldMs=${hold.heldForMs ?? "unknown"}`,
+		);
+	let sample = samples.join("; ");
+	if (sample.length > 1200) sample = `${sample.slice(0, 1200)}...`;
+	const omitted = blockers.length - samples.length;
+	return `persona turn delivery was not confirmed before the restart drain deadline; blocking ${blockers.length} hold(s): ${sample}${omitted > 0 ? `; +${omitted} more hold(s)` : ""}${blockers.some((hold) => hold.escalated) ? " (run: gajaeway ops holds for the full list)" : ""}`;
+}
+
 export async function sweepIdleSessions(
 	runtime: Pick<Runtime, "config" | "personaSessions">,
 	database: Pick<Store, "bindings">,
@@ -1031,6 +1075,9 @@ export async function sweepIdleSessions(
 
 function createRuntime(options: GatewayServerOptions): Runtime {
 	const sessionPort = options.sessionPort;
+	// One sweep read bound for every periodic sweep in this process (persona,
+	// observers, work lanes, lane retirement, monitors).
+	const sweep = new SweepLimiter();
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
@@ -1072,6 +1119,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const personaSessions = new PersonaSessionManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		instanceId: options.database.instanceId,
 		repo: workspace,
 		brokerAgentDir: options.broker?.agentDir,
@@ -1197,6 +1245,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		database: options.database,
 		registry,
 		sessionPort,
+		sweep,
 		memory,
 		delivery,
 		ownerTarget: options.config.ownerTarget,
@@ -1243,6 +1292,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const lanes = new LaneGovernor({
 		database: options.database,
 		sessionPort,
+		sweep,
 		laneRoot: options.config.home,
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
@@ -1250,6 +1300,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		lanes,
 		gajaewayHome: options.config.home,
 		serviceDirectory: getServiceDirectory(),
@@ -1263,25 +1314,26 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 	});
-	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
-	// The persona sweep and the lane sweep are independent: each skips a tick only
-	// while its own previous run is unsettled, so a slow one never holds the other.
+	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
+		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
+	});
+	// Each chain runs at most once at a time: a sweep still in flight when the
+	// next tick fires is not started a second time (the slow sweep is the load).
 	const personaReconcile = skipWhileInFlight(
 		async () => {
 			await personaSessions.recover();
 			await personaSessions.sweepIdleHosts();
-			await sweepIdleSessions(runtime, options.database);
+			await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
 		},
-		() => console.error("persona recovery sweep skipped: the previous one is still running"),
+		() => console.info("reconcile_sweep_skipped subsystem=persona reason=in_flight"),
 	);
 	const laneReconcile = skipWhileInFlight(
 		async () => {
 			await work.recover();
 			await lanes.sweep();
-			// Also release dead/disowned lanes via reconciliation
-			await lanes.retireAllDead();
+			await sweep.run(async () => await lanes.retireAllDead());
 		},
-		() => console.error("lane recovery/sweep skipped: the previous one is still running"),
+		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
 	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
@@ -1290,7 +1342,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
 		);
 		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
-	}, 60_000);
+	}, options.reconcileIntervalMs ?? 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
 			// The age TTL runs with or without an adapter: an unsettled row must reach
@@ -1578,6 +1630,9 @@ async function handleFrame(
 			// as its own application's owners (issue #862). Kept per connection:
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
+			connection.adapterDeclared = reportedAdapter !== undefined;
+			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.adapterPlatform = reportedAdapter.platform;
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1615,8 +1670,17 @@ async function handleFrame(
 				}
 			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
-			for (const payload of sweep.payloads)
+			for (const payload of sweep.payloads) {
+				// Only replay deliveries for the platform this connection verified on
+				// hello. Untyped and mismatched connections must not receive another
+				// platform's delivery or refresh its ACK/retry clock.
+				if (connection.adapterPlatform === undefined || payload.origin.platform !== connection.adapterPlatform)
+					continue;
+				// Refresh the ledger before writing: restart.prepare must treat this
+				// replayed reply as actively in flight until confirmed or ACK timeout.
+				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+			}
 			return;
 		}
 		if (frame.type === "request") {
@@ -1624,6 +1688,10 @@ async function handleFrame(
 			await handleRequest(connection, frame, options, runtime, stop);
 		}
 	} catch (error) {
+		if (error instanceof CoverageInputError && frame.type === "request") {
+			writeError(connection, new ProtocolError("invalid_params", error.message), frame.id);
+			return;
+		}
 		// Non-protocol failures are sanitized on the wire and in daemon logs: SDK
 		// envelopes can carry provider text containing credentials.
 		if (!(error instanceof ProtocolError))
@@ -1798,11 +1866,13 @@ async function handleRequest(
 					runtime.restartDrainOwners.delete(restartId);
 					throw new ProtocolError("gateway_shutting_down", "gateway stopped before persona turns drained");
 				}
-				if (outcome === "timed_out")
-					throw new ProtocolError(
-						"verb_failed",
-						"persona turn delivery was not confirmed before the restart drain deadline",
-					);
+				if (outcome === "timed_out") {
+					// The cancel status must say WHAT refused the drain (#859): the
+					// receipt carries the blocker category; `ops holds` only lists
+					// escalated holds, not ordinary unsettled turns.
+					const blockers = runtime.personaSessions.lastDrainBlockers;
+					throw new ProtocolError("verb_failed", formatRestartDrainBlockerDetail(blockers));
+				}
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -1990,6 +2060,27 @@ async function handleRequest(
 						: request.verb === "work.status"
 							? await runtime.work.status(request.params)
 							: await runtime.work.steer(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.progress": {
+			// Read-only: never routed through work.status's broker query or work.steer.
+			// Transcript text is lane output, so it gets the same redaction as chat.
+			const counts: Record<string, number> = {};
+			const result = await runtime.work.progress(
+				request.params,
+				(text) => {
+					const redaction = runtime.secretGuard.redactProgress(text);
+					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+					return redaction.text;
+				},
+				(fields) => {
+					const redaction = runtime.secretGuard.redactFields(fields);
+					for (const [kind, count] of Object.entries(redaction.counts)) counts[kind] = (counts[kind] ?? 0) + count;
+					return redaction;
+				},
+			);
+			if (Object.keys(counts).length > 0) console.warn(redactionLine("work.progress", counts));
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2188,12 +2279,7 @@ async function handleRequest(
 					"invalid_params",
 					`ops.cycle has ${result.sessionsTotal} sessions; request limit/offset paging to retrieve a complete session list`,
 				);
-			connection.write({
-				v: PROFILE_VERSION,
-				type: "response",
-				id: request.id,
-				result,
-			});
+			connection.write(cycleResponse(request.id, result));
 			return;
 		}
 		case "ops.integrity":
@@ -2204,15 +2290,73 @@ async function handleRequest(
 				result: integrityDatabase(options.database.core),
 			});
 			return;
+		case "ops.holds": {
+			const value = request.params === undefined ? {} : request.params;
+			if (typeof value !== "object" || value === null || Array.isArray(value))
+				throw new ProtocolError("invalid_params", "ops.holds parameters must be an object");
+			const { limit = OPS_HOLDS_DEFAULT_LIMIT, offset = 0 } = value as { limit?: unknown; offset?: unknown };
+			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > OPS_HOLDS_MAX_LIMIT)
+				throw new ProtocolError("invalid_params", `limit must be an integer from 1 to ${OPS_HOLDS_MAX_LIMIT}`);
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
+			const result = await runtime.personaSessions.listHoldPage(offset, limit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "session.list": {
-			const sessions = options.database.bindings.sessionRows().map((row) => ({
-				origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
-				createdAt: row.created_at,
-				lastActivityAt: row.last_activity_at,
-				epoch: row.epoch,
-				bootstrap: bootstrapProjection(row),
-			}));
-			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { sessions } });
+			// Paged and filtered in SQL before serialization (#814): the unpaged list
+			// outgrew the 1 MiB frame, so even `sessions list --limit 5` failed.
+			const value = request.params ?? {};
+			if (typeof value !== "object" || value === null || Array.isArray(value))
+				throw new ProtocolError("invalid_params", "session.list parameters must be an object");
+			const {
+				limit = SESSION_LIST_DEFAULT_LIMIT,
+				offset = 0,
+				originKey: key,
+			} = value as { limit?: unknown; offset?: unknown; originKey?: unknown };
+			if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > SESSION_LIST_MAX_LIMIT)
+				throw new ProtocolError("invalid_params", `limit must be an integer from 1 to ${SESSION_LIST_MAX_LIMIT}`);
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "offset must be a non-negative integer");
+			if (key !== undefined && (typeof key !== "string" || !key))
+				throw new ProtocolError("invalid_params", "originKey must be a non-empty string");
+			const paged = "limit" in value || "offset" in value;
+			const readPage = (offset: number) =>
+				options.database.bindings.sessionPage({
+					limit,
+					offset,
+					...(key === undefined ? {} : { originKey: key as string }),
+				});
+			let page = readPage(offset);
+			const sessions: unknown[] = [];
+			const response = {
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { total: page.total, offset, sessions },
+			} as const;
+			// Include the response envelope and echoed request ID in both paged and
+			// unpaged sizing so a near-limit ID cannot produce an unencodable page.
+			let bytes = Buffer.byteLength(JSON.stringify(response));
+			do {
+				for (const row of page.rows) {
+					const session = {
+						origin: row.origin_ref_json ? JSON.parse(row.origin_ref_json) : LOOPBACK_ORIGIN,
+						createdAt: row.created_at,
+						lastActivityAt: row.last_activity_at,
+						epoch: row.epoch,
+						bootstrap: bootstrapProjection(row),
+					};
+					bytes += Buffer.byteLength(JSON.stringify(session)) + (sessions.length ? 1 : 0);
+					if (paged && sessions.length > 0 && bytes > SESSION_LIST_MAX_RESPONSE_BYTES) break;
+					if (bytes > MAX_FRAME_BYTES)
+						throw new ProtocolError("invalid_params", "session.list exceeds one frame; specify limit and offset");
+					sessions.push(session);
+				}
+				if (paged || sessions.length >= page.total) break;
+				page = readPage(sessions.length);
+			} while (page.rows.length);
+			connection.write(response);
 			return;
 		}
 		case "session.modelChoices": {
@@ -2377,6 +2521,9 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.inspect": {
+			const offset = (request.params as { coverageOffset?: unknown } | undefined)?.coverageOffset ?? 0;
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "invalid coverageOffset");
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
@@ -2406,9 +2553,22 @@ async function handleRequest(
 					monitor,
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
+					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
 				},
 			});
+			return;
+		}
+		case "monitor.coverage.resolve": {
+			if (connection.adapterDeclared)
+				throw new ProtocolError("unauthorized", "monitor.coverage.resolve is not available to adapter connections");
+			const params = request.params as
+				| { monitorId: string; claimId: string; from: string; to: string; evidence: string }
+				| undefined;
+			if (!params || typeof params.monitorId !== "string" || !runtime.registry.get(params.monitorId))
+				throw new ProtocolError("invalid_params", "unknown monitorId");
+			options.database.transaction((tx) => options.database.monitors.resolveCoverage(tx, params.monitorId, params));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { done: true } });
 			return;
 		}
 		case "monitor.test": {
@@ -2417,6 +2577,13 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "monitor.test requires monitorId");
 			const monitor = runtime.registry.get(params.monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
+			// Test submissions are synthetic evidence: a declared adapter must not be
+			// able to mint coverage claims that subtract real gaps.
+			if (connection.adapterDeclared && monitor.continuousCoverage)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.test is not available to adapter connections for continuous-coverage monitors",
+				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
 				// biome-ignore lint/style/noNonNullAssertion: monitor.eventTypes is guaranteed to be non-empty when monitor exists
@@ -2738,6 +2905,7 @@ async function sendChat(
 				text?: unknown;
 				images?: unknown;
 				messageId?: unknown;
+				recovery?: unknown;
 				receivedAt?: unknown;
 				voice?: unknown;
 				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown; replyTo?: { messageId?: unknown } };
@@ -3054,6 +3222,41 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
+	// Discord history returns the original ID even when only an edit triggered a turn.
+	// Both adapter paths render the same text, so match that revision, not every future edit.
+	// Older Discord adapters omit `recovery` during cursor replay; derive the
+	// completed edit identity unconditionally so a replayed edit still dedupes.
+	const recoveredEditId =
+		origin.platform === "discord" && inboundMessageId && params.text
+			? messageEditId(inboundMessageId, params.text)
+			: undefined;
+	const discordDuplicate = (id: string, edit = false): boolean =>
+		sweptDuplicate(id) || ((edit || params.recovery === true) && options.database.inbox.discordCompleted(key, id));
+	const duplicate = (id: string): boolean =>
+		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
+	if (origin.platform === "discord" && inboundMessageId) {
+		if (duplicate(inboundMessageId)) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -3161,6 +3364,9 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// A sweep can run while the speech gate is awaited.
+			if (origin.platform === "discord" && duplicate(messageId))
+				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
@@ -3644,7 +3850,6 @@ async function createInboundTurnLifecycle(
 	// Stable per origin: the persona actor sends it only when the session's
 	// context may not hold it. The bootstrap and a changed-AGENTS.md section are
 	// one-shot and ride their own send.
-	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
 		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
@@ -4651,7 +4856,7 @@ async function createInboundTurnLifecycle(
 	};
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
-		if (nonLoopback) await waitForRestartTerminalDelivery(runtime, terminalDeliveryId);
+		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
 		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does
@@ -4664,7 +4869,25 @@ async function createInboundTurnLifecycle(
 		text: turnText,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
-		...(sessionBootstrap ? { sessionBootstrap } : {}),
+		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),
+		...(agentsMdSection ? { agentsMdSection } : {}),
+		// The epoch's bootstrap went in once. If the session compacts before this
+		// send, the actor asks for it again so the summary is not all that is left
+		// of the origin's channel record and rules index.
+		...(bootstrap
+			? {}
+			: {
+					rebuildSessionBootstrap: async () =>
+						(
+							await buildSessionBootstrap({
+								home: runtime.config.home,
+								origin,
+								epoch: input.epoch,
+								engagement,
+								config: runtime.config,
+							})
+						).text,
+				}),
 		...(effectiveModel ? { effectiveModel } : {}),
 		...(runtime.config.serviceTier ? { effectiveServiceTier: runtime.config.serviceTier } : {}),
 		contextMessageIds: new Set(contextMessageIds),
@@ -4758,9 +4981,10 @@ function bootstrapProjection(row: {
 	const strings = (value: string): readonly string[] => {
 		try {
 			const parsed = JSON.parse(value);
-			return Array.isArray(parsed) && parsed.every((item) => typeof item === "string")
-				? parsed
-				: ["projection_corrupt"];
+			if (!Array.isArray(parsed) || !parsed.every((item) => typeof item === "string")) return ["projection_corrupt"];
+			// One row must stay small whatever a bootstrap recorded: count the rest, do not send it.
+			const kept = parsed.slice(0, SESSION_LIST_MAX_BOOTSTRAP_ITEMS).map((item) => utf8Prefix(item, 256));
+			return parsed.length > kept.length ? [...kept, `(${parsed.length - kept.length} more omitted)`] : kept;
 		} catch {
 			return ["projection_corrupt"];
 		}

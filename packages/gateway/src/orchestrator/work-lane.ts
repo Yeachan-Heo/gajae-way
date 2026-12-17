@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
@@ -13,9 +13,12 @@ import {
 	parseOriginKey,
 	WORK_REFUSAL_CODES as refusalCodes,
 	validateOriginRef,
+	WORK_PROGRESS_DEFAULT_LIMIT,
+	WORK_PROGRESS_MAX_LIMIT,
 	type WorkDirective,
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
+	type WorkProgressResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -66,7 +69,7 @@ import {
 import type { WriteTx } from "../store/tx";
 import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./broker";
 import { isEmbeddedModuleDir } from "./embedded-module";
-import { readFailedTransportCause } from "./failed-turn-evidence";
+import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
 import { GIT_COMMAND_TIMEOUT_MS, runGit } from "./git-command";
 import {
 	type LaneForceRetireReason,
@@ -79,10 +82,19 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
+import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
+import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
 /** Consecutive failed reconciliations between authority re-checks through recovery. */
+/** Attempt end states recorded without broker-confirmed terminality (mirrors LaneGovernor). */
+const UNPROVEN_ATTEMPT_END_STATES = new Set([
+	"attempt_ended",
+	"terminal_uncertain",
+	"terminal_missing_receipt",
+	"failed",
+]);
 const FAILURES_PER_READOPTION = 8;
 /** Ceiling for the failure backoff between reconciliation polls. */
 const MAX_FAILURE_BACKOFF_MS = 30_000;
@@ -212,6 +224,8 @@ export interface CheckStatusSnapshot {
 }
 
 export interface CheckStatusClient {
+	/** Only clients that rely on a named Git remote can rule out retries without one. */
+	readonly requiresGitRemote?: boolean;
 	/**
 	 * Snapshot the PR for `headSha`, preferring `prNumber` when supplied and
 	 * `branchName` when several exact-head PRs are available. Returns null only
@@ -242,6 +256,8 @@ export interface WorkLaneManagerOptions {
 	readonly notifyPersona?: (originKey: string) => void;
 	readonly deliverFallback?: (payload: ChatMessagePayload) => void;
 	readonly brokerGeneration?: () => number;
+	/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
+	readonly sweep?: SweepLimiter;
 	readonly pollMs?: number;
 	readonly waitTimeoutMs?: number;
 	/** How long consecutive host-gone verdicts must persist before a live observer settles `host_lost`. */
@@ -322,6 +338,7 @@ export class WorkLaneManager {
 	readonly #options: WorkLaneManagerOptions;
 	readonly #db: Store;
 	readonly #port: SessionPort;
+	readonly #sweep: SweepLimiter;
 	readonly #observers = new Map<string, Observer>();
 	/** Includes dropped observers no longer reachable through #observers. */
 	readonly #observerDisposals = new Set<Promise<void>>();
@@ -347,6 +364,7 @@ export class WorkLaneManager {
 		this.#options = options;
 		this.#db = options.database;
 		this.#port = options.port;
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		options.lanes.setRecoveryGate(() => this.recover());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
@@ -818,7 +836,7 @@ export class WorkLaneManager {
 				origin: callerPersona,
 				...(triggerMessageId ? { triggerMessageId } : {}),
 			};
-			console.error(
+			console.info(
 				`work_parent_resolved verb=${mode} name=${input.name} source=session kind=${mode === "start" ? "persona" : "none"}`,
 			);
 			return parent;
@@ -830,7 +848,7 @@ export class WorkLaneManager {
 			const resolved = this.#monitorTargetParent(callerMonitor);
 			const monitorLabel = callerMonitor.parentId ? ` monitor=${callerMonitor.parentId}` : "";
 			if ("parent" in resolved) {
-				console.error(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
+				console.info(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
 				return resolved.parent;
 			}
 			fallback = ` fallback=monitor_${resolved.reason}${monitorLabel}`;
@@ -853,7 +871,7 @@ export class WorkLaneManager {
 						origin: structuredClone(owner),
 						...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
 					};
-					console.error(
+					console.info(
 						`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
 					);
 					return parent;
@@ -862,7 +880,7 @@ export class WorkLaneManager {
 				/* Invalid owner origins cannot become report targets. */
 			}
 		}
-		console.error(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
+		console.info(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
 		return null;
 	}
 	#monitorTargetParent(monitorOrigin: OriginRef): { readonly parent: WorkParent } | { readonly reason: string } {
@@ -1124,6 +1142,19 @@ export class WorkLaneManager {
 				reasonCode: "lane_base_already_bound",
 				name: input.name,
 			});
+		if (job?.lane.repository !== undefined) {
+			// Base-version repo lanes could persist a lexical path through a symlinked
+			// lanes directory before the host rejected that cwd. Canonicalize the
+			// stored path before binding or retrying so the host receives the real path.
+			const canonicalWorktreePath = canonicalPathIncludingMissing(job.lane.worktreePath);
+			if (canonicalWorktreePath !== job.lane.worktreePath) {
+				assertOutsideServiceDirectory(this.#options.serviceDirectory, canonicalWorktreePath, input.name);
+				job = Object.freeze({
+					...job,
+					lane: Object.freeze({ ...job.lane, worktreePath: canonicalWorktreePath }),
+				});
+			}
+		}
 		if (!job && input.cwd === undefined && input.repo === undefined)
 			throw new ProtocolError("invalid_params", "work lane requires cwd or repo", {
 				reasonCode: "repo_or_cwd_required",
@@ -1224,6 +1255,7 @@ export class WorkLaneManager {
 		input = { ...input, cwd: worktreePath };
 		let bindAttemptStarted = false;
 		let worktreePersisted = false;
+		let bindFailureCause: string | undefined;
 		let binding: Awaited<ReturnType<SessionPort["bind"]>>;
 		try {
 			// Each try re-takes the admission lock and re-checks capacity, so a
@@ -1231,6 +1263,7 @@ export class WorkLaneManager {
 			// Only an unavailable broker is retried; every other bind failure is final.
 			const bindFailed = (error: unknown): ProtocolError => {
 				const cause = workBindFailureCause(error);
+				bindFailureCause = cause;
 				console.error(
 					`work_bind_failed name=${input.name} origin=${sessionKey} cwd=${worktreePath} cause=${cause} error=${workBindFailureMessage(error)}`,
 				);
@@ -1268,6 +1301,7 @@ export class WorkLaneManager {
 				throw isBrokerUnavailable(error) ? bindFailed(error) : error;
 			});
 		} catch (error) {
+			if (bindAttemptStarted) this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error));
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -1648,6 +1682,128 @@ export class WorkLaneManager {
 		};
 	}
 	/**
+	 * Read-only lane progress (#814): durable job state plus the tail of the
+	 * lane's saved session transcript. It is the answer to "how is the lane
+	 * going". Unlike {@link status} it makes no broker call, and unlike
+	 * {@link steer} it never reaches the lane: no prompt, no steer, no activity
+	 * touch, no write of any kind. Every returned string has passed `redact`.
+	 */
+	async progress(
+		params: unknown,
+		redact: (text: string) => string,
+		redactFields?: (fields: readonly string[]) => {
+			readonly fields: readonly string[];
+			readonly counts: Readonly<Record<string, number>>;
+		},
+	): Promise<WorkProgressResult> {
+		const { name, limit } = parseProgressParams(params);
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				turnStartedAt: null,
+				toolInFlight: null,
+				assistantTexts: [],
+				toolCalls: [],
+			};
+		return this.#port.runExclusive(workSessionKey(name), () => this.#progressLocked(name, limit, redact, redactFields));
+	}
+
+	async #progressLocked(
+		name: string,
+		limit: number,
+		redact: (text: string) => string,
+		redactFields:
+			| ((fields: readonly string[]) => {
+					readonly fields: readonly string[];
+					readonly counts: Readonly<Record<string, number>>;
+			  })
+			| undefined,
+	): Promise<WorkProgressResult> {
+		const empty = { turnStartedAt: null, toolInFlight: null, assistantTexts: [], toolCalls: [] } as const;
+		const existing = this.#job(name);
+		const admission = !existing || existing.attempts.length === 0 ? this.#admissions.get(name) : undefined;
+		if (admission)
+			return {
+				name,
+				jobId: laneJobIdentity(name).jobId,
+				state: admission.failedAt === undefined ? "admitting" : "admission_failed",
+				sessionId: "",
+				lastActivityAt: null,
+				attempt: null,
+				transcript: { status: "unavailable", reason: "no_session" },
+				...empty,
+			};
+		const job = existing ?? this.#job(name, true)!;
+		const key = workSessionKey(name);
+		const attempt = job.attempts.at(-1);
+		// A retired lane has no binding, but its last attempt's transcript still tells how it went.
+		const sessionId = this.#db.bindings.getSessionRecord(key)?.sessionId || attempt?.sessionId || "";
+		const snapshot = {
+			name,
+			jobId: job.jobId,
+			state: job.state,
+			sessionId,
+			lastActivityAt: this.#db.bindings.workLaneRows().find((row) => row.origin_key === key)?.last_activity_at ?? null,
+			attempt: attempt
+				? {
+						opRef: attempt.opRef,
+						startedAt: attempt.startedAt,
+						...(attempt.endedAt ? { endedAt: attempt.endedAt } : {}),
+						...(attempt.endState ? { endState: attempt.endState } : {}),
+					}
+				: null,
+		};
+		if (!sessionId) return { ...snapshot, transcript: { status: "unavailable", reason: "no_session" }, ...empty };
+		// The transcript lives under the broker authority's agent dir, the same one failed-turn evidence reads.
+		const path = await locateSavedTranscript(this.#db.bindings.authority?.canonicalAgentDir, sessionId);
+		if (path === undefined)
+			return { ...snapshot, transcript: { status: "unavailable", reason: "not_found" }, ...empty };
+		let tail: Awaited<ReturnType<typeof readTranscriptTail>>;
+		try {
+			tail = await readTranscriptTail(path, { limit, redact, ...(redactFields ? { redactFields } : {}) });
+		} catch {
+			return { ...snapshot, transcript: { status: "unavailable", reason: "unreadable" }, ...empty };
+		}
+		// `attempt.endedAt` is the gateway observation, not broker-confirmed
+		// termination: an attempt that ended without a terminal receipt may still
+		// have an operation running on the broker. Without making a broker call,
+		// expose that uncertainty instead of labeling the call settled.
+		const ended = attempt !== undefined && attempt.endedAt !== undefined;
+		const confirmed = ended && attempt.endState !== undefined && !UNPROVEN_ATTEMPT_END_STATES.has(attempt.endState);
+		const settled = attempt === undefined || confirmed;
+		const unconfirmed = ended && !confirmed;
+		return {
+			...snapshot,
+			transcript: {
+				status: "ok",
+				bytes: tail.bytes,
+				scannedBytes: tail.scannedBytes,
+				complete: tail.complete,
+				skippedRows: tail.skippedRows,
+			},
+			turnStartedAt: tail.turnStartedAt,
+			toolInFlight: settled
+				? null
+				: tail.toolInFlight && unconfirmed
+					? { ...tail.toolInFlight, status: "unknown" }
+					: tail.toolInFlight,
+			assistantTexts: tail.assistantTexts,
+			toolCalls: settled
+				? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "no_result" } : call))
+				: unconfirmed
+					? tail.toolCalls.map((call) => (call.status === "running" ? { ...call, status: "unknown" } : call))
+					: tail.toolCalls,
+		};
+	}
+	/**
 	 * Standing operator directives (#604). They are stored durably, prepended to
 	 * every later attempt of a matching lane, and steered into matching lanes that
 	 * are running when one is added, so a mid-conversation prohibition reaches
@@ -1843,7 +1999,9 @@ export class WorkLaneManager {
 		observer.timer = setTimeout(() => {
 			observer.timer = undefined;
 			if (!this.#current(observer)) return;
-			observer.task = this.#tick(observer)
+			// Observer polling is a sweep: its CLI reads share the process-wide sweep read bound.
+			observer.task = this.#sweep
+				.run(() => this.#tick(observer))
 				.then(
 					() => {
 						this.#failures.delete(opRef);
@@ -2481,6 +2639,7 @@ export class WorkLaneManager {
 					facts.branch &&
 					facts.branch !== "HEAD" &&
 					facts.pushed !== false &&
+					!facts.noCheckRepository &&
 					checks === undefined &&
 					this.#options.checkStatusClient
 				) {
@@ -2572,7 +2731,7 @@ export class WorkLaneManager {
 					: settled.parent?.kind === "lane"
 						? `lane:${settled.parent.name}`
 						: "none";
-			console.error(`work_report decision=${settled.decision} parent=${parentLabel} reportId=${settled.reportId}`);
+			console.info(`work_report decision=${settled.decision} parent=${parentLabel} reportId=${settled.reportId}`);
 			if (settled.parent?.kind === "lane" && settled.decision === "reported")
 				console.error(
 					`lane_report_transition id=${settled.reportId} parent=${settled.parent.name} from=none to=pending reason=admitted`,
@@ -2840,6 +2999,28 @@ export class WorkLaneManager {
 			this.#db.work.putLaneJob(inner, { ...job, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(job) });
 		if (tx) write(tx);
 		else this.#db.transaction(write);
+	}
+	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
+	#holdFailedBind(name: string, cause: string): void {
+		try {
+			const current = this.#job(name);
+			if (!current || current.attempts.length > 0) return;
+			if (current.state === "done" || current.state === "aborted" || current.state === "disposed") return;
+			const at = this.#at();
+			this.#putJob(name, {
+				...current,
+				state: "awaiting_operator",
+				updatedAt: at,
+				escalations: [
+					...current.escalations,
+					`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
+				].slice(-32),
+			});
+		} catch (error) {
+			console.error(
+				`work_bind_hold_write_failed name=${name} reason=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+			);
+		}
 	}
 	async #drainLaneReports(parentName: string): Promise<void> {
 		if (this.#stopped) return;
@@ -3241,7 +3422,7 @@ export class WorkLaneManager {
 				let status: PromptStatusBody | undefined;
 				let statusError: unknown;
 				try {
-					status = await this.#query(runtime, observer.tail);
+					status = await this.#sweep.run(() => this.#query(runtime, observer.tail));
 				} catch (error) {
 					/* Liveness decides whether authority can be recovered. */
 					statusError = error;
@@ -3299,7 +3480,10 @@ export class WorkLaneManager {
 				}
 				let live: { live: boolean | undefined; disowned: boolean } = { live: undefined, disowned: false };
 				try {
-					live = (await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd })) ?? live;
+					live =
+						(await this.#sweep.run(
+							async () => await this.#port.liveness?.({ sessionId: runtime.sessionId, repo: runtime.cwd }),
+						)) ?? live;
 				} catch {
 					/* Indeterminate authority is not a replay permit. */
 				}
@@ -3554,6 +3738,28 @@ function parseName(params: unknown): string {
 	const name = (params as { name?: unknown } | null)?.name;
 	if (typeof name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) invalid("name");
 	return name;
+}
+function parseProgressParams(params: unknown): { name: string; limit: number } {
+	if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
+	// Socket access and callerSessionId do not distinguish a persona from an
+	// operator. Keep only the verifier on the gateway (and in its children).
+	const verifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	const { operatorToken } = params as { operatorToken?: unknown };
+	if (
+		!verifier ||
+		!/^[a-f0-9]{64}$/i.test(verifier) ||
+		typeof operatorToken !== "string" ||
+		!/^[a-f0-9]{64}$/i.test(operatorToken) ||
+		!timingSafeEqual(createHash("sha256").update(operatorToken).digest(), Buffer.from(verifier, "hex"))
+	)
+		throw new ProtocolError("unauthorized", "work.progress requires a valid operator token");
+	for (const field of Object.keys(params))
+		if (field !== "name" && field !== "limit" && field !== "operatorToken") invalid(field);
+	const name = parseName(params);
+	const { limit = WORK_PROGRESS_DEFAULT_LIMIT } = params as { limit?: unknown };
+	if (typeof limit !== "number" || !Number.isSafeInteger(limit) || limit < 1 || limit > WORK_PROGRESS_MAX_LIMIT)
+		invalid("limit");
+	return { name, limit };
 }
 
 function laneReportClaimHash(reportId: string, claimSeq: number): string {
@@ -4112,6 +4318,7 @@ async function collectRepoFacts(
 			branch?: string;
 			/** true/false when known; null when remote probes were unavailable. */
 			pushed?: boolean | null;
+			noCheckRepository?: boolean;
 			/** Known branch head shared by every configured push URL. */
 			remoteHeadSha?: string;
 			/** null: no PR has this exact head; absent: not pushed, no client, or the lookup failed. */
@@ -4144,7 +4351,17 @@ async function collectRepoFacts(
 				.map((url) => url.trim())
 				.filter(Boolean);
 			if (pushUrlsResult.exitCode !== 0) {
+				// A direct URL push leaves no named remote. Only rule out lookup
+				// retries, not publication, when the client needs a remote.
 				result.pushed = null;
+				if (pushUrlsResult.exitCode === 2 && checkClient?.requiresGitRemote) {
+					try {
+						const remotes = await runGit(["-C", worktreePath, "remote"], { timeoutMs: timeouts.local });
+						result.noCheckRepository = remotes.exitCode === 0 && remotes.stdout.trim() === "";
+					} catch {
+						// A failed listing cannot rule out another remote.
+					}
+				}
 			} else if (pushUrls.length === 0) {
 				result.pushed = false;
 			} else {
@@ -4270,14 +4487,14 @@ async function createWorktreeFromRepo(
 ): Promise<CreatedRepoWorktree> {
 	const absoluteLaneRoot = resolve(laneRoot);
 	const lanesDir = join(absoluteLaneRoot, "lanes");
-	const worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
+	let worktreePath = managedLaneWorktreePath(absoluteLaneRoot, laneName);
 	const isRemote = isGitRemoteUrl(repo);
 	let sourceRepository = repo;
 	let sourceHasOrigin = false;
 	const repositoryPath = managedLaneRepositoryPath(absoluteLaneRoot, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 	assertOutsideServiceDirectory(serviceDirectory, repositoryPath, laneName);
-	const { mkdir, rm } = await import("node:fs/promises");
+	const { mkdir, realpath, rm } = await import("node:fs/promises");
 	let ownsRepositoryPath = false;
 	let ownsWorktreePath = false;
 	let worktreeAddAttempted = false;
@@ -4285,6 +4502,11 @@ async function createWorktreeFromRepo(
 
 	try {
 		await mkdir(lanesDir, { recursive: true });
+		// Follow a symlinked lanes directory so the bound cwd is the host's
+		// canonical path instead of a path the session host silently rewrites (#975).
+		const canonicalLanesDir = await realpath(lanesDir);
+		worktreePath = join(canonicalLanesDir, Buffer.from(laneName, "utf8").toString("hex"));
+		assertOutsideServiceDirectory(serviceDirectory, worktreePath, laneName);
 		try {
 			await mkdir(worktreePath);
 		} catch (error) {

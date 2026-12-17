@@ -143,6 +143,7 @@ test("chat.progress without tail frames for >90s still yields periodic progress 
 		onStop: () => database.close(),
 	});
 	let socket: Awaited<ReturnType<typeof Bun.connect>> | undefined;
+	let turnCompleted = false;
 	const frames: any[] = [];
 	try {
 		let buffered = "";
@@ -172,11 +173,12 @@ test("chat.progress without tail frames for >90s still yields periodic progress 
 			})}\n`,
 		);
 		await eventually(() => port.sends.length === 1, "turn was not sent");
-		// Clear initial frames and count from here
+		// Count new heartbeats after the turn has started.
 		const progressFramesBefore = frames.filter((f) => f.event === "chat.progress").length;
-		// Wait for >90s worth of heartbeats (but with a short actual wait using test intervals)
-		// Collect progress frames over 100ms to simulate >90s of periodic heartbeats
-		await Bun.sleep(100);
+		await eventually(
+			() => frames.filter((f) => f.event === "chat.progress" && !f.payload.final).length >= progressFramesBefore + 2,
+			"multiple periodic heartbeats without tail activity not emitted",
+		);
 		const progressFramesAfter = frames.filter((f) => f.event === "chat.progress").length;
 		// Should have multiple progress frames even without tail activity
 		expect(progressFramesAfter).toBeGreaterThan(progressFramesBefore);
@@ -191,11 +193,14 @@ test("chat.progress without tail frames for >90s still yields periodic progress 
 		// Now send final to clean up
 		const send = port.sends[0]!;
 		port.complete(send.opRef, "done");
+		turnCompleted = true;
 		await eventually(
 			() => frames.some((f) => f.event === "chat.progress" && f.payload.final),
 			"final progress not emitted",
 		);
 	} finally {
+		const send = port.sends[0];
+		if (send && !turnCompleted) port.complete(send.opRef, "done");
 		socket?.end();
 		await server.stop();
 		await rm(home, { recursive: true, force: true });
