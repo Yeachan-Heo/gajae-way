@@ -1084,7 +1084,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
 	const inbound = new Map<string, InboundContext>();
-	const delivery = new DeliveryService(options.database);
+	const secretGuard =
+		options.secretGuard ??
+		new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home));
+	const delivery = new DeliveryService(options.database, (text) =>
+		redactContextText(secretGuard, text, "delivery.context"),
+	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const registry = new MonitorRegistry(options.database);
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
@@ -1514,9 +1519,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
-		secretGuard:
-			options.secretGuard ??
-			new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home)),
+		secretGuard,
 	};
 	try {
 		restartNotices.resumeAfterBoot();
@@ -1555,25 +1558,38 @@ function settleMonitorBatch(database: Store, deliveryId: string, stage: MonitorE
  * `post/<delivery id>` context row, not also as a confirmed delivery - so this
  * reads context rows WITH posts (the judge path uses recentInbound instead).
  */
+function redactContextText(secretGuard: Pick<SecretGuard, "redactProgress">, text: string, event: string): string {
+	if (!text) return text;
+	const redaction = secretGuard.redactProgress(text);
+	if (Object.keys(redaction.counts).length > 0) console.warn(redactionLine(event, redaction.counts));
+	return redaction.text;
+}
+
 function recentConversation(
 	store: Store,
 	originKey: string,
 	limit: number,
 	sinceIso: string,
+	redactBody: (body: string) => string,
 ): Array<{ id?: string; at: string; author: string; body: string }> {
-	const inbound = store.inbox.recentContext(originKey, limit, sinceIso);
+	const inbound = store.inbox
+		.recentContext(originKey, limit, sinceIso)
+		.map((row) => ({ ...row, body: redactBody(row.body) }));
 	const floorAt = [store.inbox.contextFloorAt(originKey) ?? "", sinceIso].sort().at(-1) ?? sinceIso;
 	const replies = store.outbox
 		.confirmedConversation(originKey, floorAt, limit)
 		.map((row) => {
 			const text = (JSON.parse(row.payload_json) as { text?: unknown }).text;
-			return { at: row.created_at, author: "you", body: typeof text === "string" ? text : "" };
+			return { at: row.created_at, author: "you", body: typeof text === "string" ? redactBody(text) : "" };
 		})
 		.filter((row) => row.body.length > 0);
 	return [...inbound, ...replies].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
 }
 
-function fileDeliveryContext(delivery: DeliveryRow):
+function fileDeliveryContext(
+	delivery: DeliveryRow,
+	redactBody: (text: string) => string,
+):
 	| {
 			messageId: string;
 			originKey: string;
@@ -1593,12 +1609,17 @@ function fileDeliveryContext(delivery: DeliveryRow):
 		messageId: `post/${delivery.deliveryId}`,
 		originKey: delivery.originKey,
 		authorName: "you",
-		body: payload.text,
+		body: redactBody(payload.text),
 		receivedAt: delivery.createdAt,
 	};
 }
 
-function repairPostContextInConfirm(store: Store, tx: WriteTx, delivery: DeliveryRow): void {
+function repairPostContextInConfirm(
+	store: Store,
+	tx: WriteTx,
+	delivery: DeliveryRow,
+	redactBody: (text: string) => string,
+): void {
 	if (!isPostDeliveryId(delivery.deliveryId)) return;
 	const messageId = `post/${delivery.deliveryId}`;
 	if (store.inbox.contextRowByMessage(delivery.originKey, messageId)) return;
@@ -1613,7 +1634,7 @@ function repairPostContextInConfirm(store: Store, tx: WriteTx, delivery: Deliver
 		messageId,
 		originKey: delivery.originKey,
 		authorName: "you (posted here from another conversation)",
-		body: text,
+		body: redactBody(text),
 		receivedAt: delivery.createdAt,
 	});
 }
@@ -1651,6 +1672,7 @@ function recordConfirmedDeliveryRoots(
 		readonly platformMessageIds?: readonly string[];
 		readonly contextText?: string;
 	},
+	redactBody: (text: string) => string,
 ): void {
 	const ids = new Set<string>();
 	if (params.platformMessageId) ids.add(params.platformMessageId);
@@ -1662,15 +1684,18 @@ function recordConfirmedDeliveryRoots(
 		if (id === params.platformMessageId) primaryTarget = target;
 		store.inbox.recordMessageIdAlias(tx, id, target, delivery.originKey);
 	}
-	if (params.contextText !== undefined && params.contextText.length > 0) {
-		const target = primaryTarget ?? `post/${delivery.deliveryId}`;
-		store.inbox.contextUpsert(tx, {
-			messageId: target,
-			originKey: delivery.originKey,
-			authorName: "you",
-			body: params.contextText,
-			receivedAt: delivery.createdAt,
-		});
+	if (params.contextText !== undefined) {
+		const body = redactBody(params.contextText);
+		if (body.length > 0) {
+			const target = primaryTarget ?? `post/${delivery.deliveryId}`;
+			store.inbox.contextUpsert(tx, {
+				messageId: target,
+				originKey: delivery.originKey,
+				authorName: "you",
+				body,
+				receivedAt: delivery.createdAt,
+			});
+		}
 	}
 }
 
@@ -1683,6 +1708,7 @@ function confirmAndSettleMonitorDelivery(
 		readonly platformMessageIds?: readonly string[];
 		readonly contextText?: string;
 	} = {},
+	redactBody: (text: string) => string = (text) => text,
 ): "unknown" | "transitioned" | "already_terminal" {
 	return store.transaction((tx) => {
 		const delivery = store.outbox.get(deliveryId);
@@ -1691,19 +1717,19 @@ function confirmAndSettleMonitorDelivery(
 			if (delivery.state === "confirmed") {
 				// A late adapter confirmation (e.g. Slack's own file_share event after upload.confirm)
 				// may attach the platform message id to an already-confirmed delivery.
-				recordConfirmedDeliveryRoots(store, tx, delivery, rootParams);
-				const fileContext = fileDeliveryContext(delivery);
+				recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
+				const fileContext = fileDeliveryContext(delivery, redactBody);
 				if (fileContext) store.inbox.contextRecord(tx, fileContext);
-				repairPostContextInConfirm(store, tx, delivery);
+				repairPostContextInConfirm(store, tx, delivery, redactBody);
 				store.monitors.settleForTurn(tx, delivery.turnId, stage);
 			}
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
-		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams);
-		const fileContext = fileDeliveryContext(delivery);
+		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
+		const fileContext = fileDeliveryContext(delivery, redactBody);
 		if (fileContext) store.inbox.contextRecord(tx, fileContext);
-		repairPostContextInConfirm(store, tx, delivery);
+		repairPostContextInConfirm(store, tx, delivery, redactBody);
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";
 	});
@@ -2063,11 +2089,17 @@ async function handleRequest(
 				? params.platformMessageIds.filter((value): value is string => typeof value === "string" && value.length > 0)
 				: undefined;
 			const contextText = typeof params?.contextText === "string" ? params.contextText : undefined;
-			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered", {
-				...(platformMessageId ? { platformMessageId } : {}),
-				...(platformMessageIds ? { platformMessageIds } : {}),
-				...(contextText !== undefined ? { contextText } : {}),
-			});
+			const confirmOutcome = confirmAndSettleMonitorDelivery(
+				options.database,
+				id,
+				"delivered",
+				{
+					...(platformMessageId ? { platformMessageId } : {}),
+					...(platformMessageIds ? { platformMessageIds } : {}),
+					...(contextText !== undefined ? { contextText } : {}),
+				},
+				(text) => redactContextText(runtime.secretGuard, text, "delivery.context"),
+			);
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
 			if (confirmOutcome === "transitioned") {
@@ -3801,6 +3833,7 @@ async function createInboundTurnLifecycle(
 	const userText = row.body;
 	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
 	const nonLoopback = origin.platform !== "loopback";
+	const redactPromptContext = (text: string): string => redactContextText(runtime.secretGuard, text, "prompt.context");
 	const engagement = row.engagement_json
 		? (JSON.parse(row.engagement_json) as {
 				mentioned?: boolean;
@@ -3895,7 +3928,9 @@ async function createInboundTurnLifecycle(
 
 			if (rootRow) {
 				threadRootMessageId = rootRow.message_id;
-				const escapedBody = escapeUntrustedContentDelimiters(redactHistoricalAttachments(rootRow.body));
+				const escapedBody = escapeUntrustedContentDelimiters(
+					redactPromptContext(redactHistoricalAttachments(rootRow.body)),
+				);
 				const escapedAuthorName = escapeUntrustedContentDelimiters(rootRow.author_name ?? "unknown");
 				const escapedAuthorId = escapeUntrustedContentDelimiters(rootRow.author_id ?? "?");
 				const escapedMessageId = escapeUntrustedContentDelimiters(rootRow.message_id);
@@ -3907,7 +3942,7 @@ async function createInboundTurnLifecycle(
 			.filter((entry) => entry.message_id !== threadRootMessageId)
 			.map(
 				(entry) =>
-					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactHistoricalAttachments(entry.body), 4000)}`,
+					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactPromptContext(redactHistoricalAttachments(entry.body)), 4000)}`,
 			);
 		const omitted = prepared.expiredCount + prepared.truncatedCount;
 		const omittedRange =
@@ -3928,6 +3963,7 @@ async function createInboundTurnLifecycle(
 					key,
 					RECENT_HISTORY_MAX,
 					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+					redactPromptContext,
 				)
 			: [];
 		const inWindowIds = new Set(prepared.selectedMessageIds);
@@ -3957,13 +3993,15 @@ async function createInboundTurnLifecycle(
 					...lines,
 				]
 			: lines;
-		const header = `${recentBlock}${
-			allContextLines.length
-				? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
-				: droppedNote
-					? `${droppedNote}\n`
-					: ""
-		}`;
+		const header = redactPromptContext(
+			`${recentBlock}${
+				allContextLines.length
+					? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
+					: droppedNote
+						? `${droppedNote}\n`
+						: ""
+			}`,
+		);
 		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
 	}
 	if (promptImages.length > 0) {
@@ -4113,6 +4151,7 @@ async function createInboundTurnLifecycle(
 				key,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+				redactPromptContext,
 			),
 		);
 		// No author identity on the relayed row: nobody in the target conversation
@@ -4122,7 +4161,7 @@ async function createInboundTurnLifecycle(
 				messageId: handoffMessageId(key, relaySourceMessageId, relay.originKey),
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
-				body: renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest }),
+				body: redactPromptContext(renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
 			}),
 		);
@@ -4180,7 +4219,7 @@ async function createInboundTurnLifecycle(
 				messageId: wakeId,
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
-				body: renderWakeTurn({ provenance, sourcePlace: place, summary: line.summary }),
+				body: redactPromptContext(renderWakeTurn({ provenance, sourcePlace: place, summary: line.summary })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
 			});
 			if (!accepted) return { accepted, auditIntentId: undefined };

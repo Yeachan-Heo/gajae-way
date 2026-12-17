@@ -61,8 +61,10 @@ export function buildDeliveryPayload(
 
 export class DeliveryService {
 	readonly #store: Store;
-	constructor(store: Store) {
+	readonly #redactContext: (text: string) => string;
+	constructor(store: Store, redactContext: (text: string) => string = (text) => text) {
 		this.#store = store;
+		this.#redactContext = redactContext;
 	}
 	prepare(
 		turnId: string,
@@ -141,6 +143,7 @@ export class DeliveryService {
 	): ChatMessagePayload | undefined {
 		const payload = buildDeliveryPayload(turnId, origin, text, deliveryId, undefined, false);
 		if (!payload) return undefined;
+		const contextBody = this.#redactContext(text);
 		const created = this.#store.transaction((tx) => {
 			const inserted = this.#store.outbox.create(tx, {
 				deliveryId,
@@ -152,7 +155,7 @@ export class DeliveryService {
 				messageId: `post/${deliveryId}`,
 				originKey: originKey(origin),
 				authorName,
-				body: text,
+				body: contextBody,
 			});
 			return inserted;
 		});
@@ -174,7 +177,7 @@ export class DeliveryService {
 			messageId,
 			originKey: row.originKey,
 			authorName: REPAIRED_POST_AUTHOR,
-			body: text,
+			body: this.#redactContext(text),
 			receivedAt: row.createdAt,
 		});
 	}

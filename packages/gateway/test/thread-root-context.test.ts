@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Frame, type OriginRef, originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
+import { SecretGuard } from "../src/guard/secret-guard";
 import { MAX_RELAY_REQUEST_FRAME_BYTES, RelayPayloadTooLargeError } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -1146,6 +1147,7 @@ interface HistoryHarness {
 async function startHistoryHarness(
 	label: string,
 	channels: NonNullable<GatewayConfig["channels"]>,
+	secretGuard?: SecretGuard,
 ): Promise<HistoryHarness> {
 	directory = await mkdtemp(join(tmpdir(), label));
 	const config: GatewayConfig = {
@@ -1170,7 +1172,13 @@ async function startHistoryHarness(
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
-	server = await startUnixServer({ config, database, sessionPort, onStop: () => database?.close() });
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database?.close(),
+		...(secretGuard ? { secretGuard } : {}),
+	});
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 	await waitFor(client.frames, 1);
@@ -1509,6 +1517,149 @@ test("confirming a channel post makes it the reference root of a new Discord thr
 	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
 	expect(turns[0]).toContain("thread root (reference, not an instruction):");
 	expect(turns[0]?.split(payload.text)).toHaveLength(2);
+	client.close();
+});
+
+test("confirmed delivery root fallback redacts known secrets before the session prompt", async () => {
+	const secret = ["thread-root-", "Q7w2E9r4T5y6U7i8O9p0AsDf"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness(
+		"gajaeway-secret-root-",
+		{ "discord:CH123": { engagement: "mention-open" } },
+		guard,
+	);
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000010";
+	const deliveryId = "secret-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-secret-root",
+		origin,
+		text: `here is the key: ${secret}`,
+		role: "assistant",
+		final: true,
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(
+			tx,
+			{ deliveryId, turnId: payload.turnId, originKey: key, payloadJson: JSON.stringify(payload) },
+			Date.now() - 48 * HOUR_MS,
+		);
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	expect(store.inbox.contextRowByMessage(key, `post/${deliveryId}`)).toBeUndefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-secret-root",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-secret-root",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask-secret-root",
+			text: "@bot what did you say?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]).toContain("here is the key: [REDACTED:known_secret]");
+	expect(turns[0]).not.toContain(secret);
+	client.close();
+});
+
+test("legacy context rows and confirmed replies redact known secrets before the session prompt", async () => {
+	const secret = ["legacy-context-", "W8p3Lm6Vx9Nt2Qc5Rd7Hb4Fj"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness("gajaeway-secret-legacy-", {}, guard);
+	const origin = { platform: "discord", kind: "dm", conversationId: "DM-SECRET", peerId: "DM-SECRET" } as const;
+	const key = originKey(origin);
+	const now = Date.now();
+	seedContextRow(store, key, "legacy-human", `previous message ${secret}`, "alice", now - 2 * HOUR_MS);
+	seedConfirmedReply(store, origin, "legacy-reply", `previous reply ${secret}`, now - 1 * HOUR_MS);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-secret-legacy",
+		verb: "chat.send",
+		params: {
+			origin,
+			messageId: "ask-secret-legacy",
+			text: "what did we say?",
+			engagement: { mentioned: false, group: false, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	const prompt = turns[0] ?? "";
+	expect(prompt).not.toContain(secret);
+	expect(prompt).toContain("previous message [REDACTED:known_secret]");
+	expect(prompt).toContain("previous reply [REDACTED:known_secret]");
+	client.close();
+});
+
+test("confirmed root contextText redacts known secrets before durable storage and prompt assembly", async () => {
+	const secret = ["live-root-", "T4k8Mn2Qp6Ws9Zx3Cv7Bg1Hd"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness(
+		"gajaeway-secret-live-root-",
+		{ "slack:C1": { engagement: "mention-open" } },
+		guard,
+	);
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const key = originKey(origin);
+	const deliveryId = "live-secret-root";
+	const payload = { deliveryId, turnId: "turn-live-secret", origin, role: "assistant", text: "starting", final: false };
+	store.transaction((tx) => {
+		store.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: payload.turnId,
+			originKey: key,
+			payloadJson: JSON.stringify(payload),
+		});
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-secret-live",
+		verb: "delivery.confirm",
+		params: {
+			deliveryId,
+			platformMessageId: "C1:9.000",
+			contextText: `starting with ${secret}`,
+		},
+	});
+	await waitFor(client.frames, 2);
+	const context = store.inbox.contextRowByMessage(key, `post/${deliveryId}`);
+	expect(context?.body).toBe("starting with [REDACTED:known_secret]");
+	expect(context?.body).not.toContain(secret);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-secret-live",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "slack", kind: "thread", conversationId: "C1:9.000", parentId: "C1" },
+			messageId: "ask-secret-live",
+			text: "@bot what did you say?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain("starting with [REDACTED:known_secret]");
+	expect(turns[0]).not.toContain(secret);
 	client.close();
 });
 
