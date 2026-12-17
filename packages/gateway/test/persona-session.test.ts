@@ -3238,6 +3238,176 @@ test("case B with no transcript settles with one notice after the recovery windo
 	expect(port.sends).toHaveLength(1);
 });
 
+test("an internal report turn that ends on an awaited tool result settles silently without probing (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.emitTool(first.sessionId, { toolName: "task", args: { tasks: [{ id: "Review", await: true }] } });
+	port.emitToolEnd(first.sessionId, "task");
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "yielded turn did not settle");
+	expect(terminal).toEqual(["[SILENT]"]);
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes(first.opRef))).toBe(true);
+	expect(logs.some((line) => line.includes("no_assistant_text_for_terminal"))).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
+	expect(port.workerOutputReads.filter((read) => read.opRef === first.opRef).length).toBeLessThanOrEqual(1);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0]));
+	expect(port.sends).toHaveLength(1);
+});
+
+test("a run cancelled right after a tool result is not a yield: its lost reply is still reported (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, first } = await wedgedHarness(port, "lane_report");
+	port.emitTool(first.sessionId, { toolName: "bash" });
+	port.emitToolEnd(first.sessionId, "bash");
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", {
+		outcome: { kind: "stopped", reason: "cancelled" },
+		receiptState: "missing",
+	});
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"a cancelled run was not held for recovery",
+	);
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("internal update");
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded"))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+test("a tool-boundary end whose receipt exists is not a yield: its late answer is delivered once (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.emitTool(first.sessionId, { toolName: "bash" });
+	port.emitToolEnd(first.sessionId, "bash");
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "");
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"a present receipt with pending output was not held for recovery",
+	);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded"))).toBe(false);
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late durable answer");
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "the late answer did not settle");
+	expect(terminal).toEqual(["late durable answer"]);
+	expect(failures).toEqual([]);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
+test("agent-owned lifecycle buffered before the turn's relay dies is still reported (#993)", async () => {
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	await harness(port, {}, (line) => logs.push(line));
+	enqueue("dead-relay-early", "start background work");
+	await manager!.notifyInbound(KEY);
+	const send = port.sends[0]!;
+	const tail = port.tailsOf(send.sessionId)[0]!;
+	tail.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false });
+	tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => logs.filter((line) => line.startsWith("agent_run_lifecycle_buffered ")).length === 2,
+		"the early agent-owned pair was not buffered",
+	);
+	// The relay dies before the owned terminal frame: the turn settles by status.
+	port.complete(send.opRef, "working");
+	port.killRelay(send.opRef);
+	await eventually(() => manager!.state(KEY) === "idle", "the turn did not settle after relay death");
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_autonomous_end ")),
+		"the buffered continuation was dropped",
+	);
+});
+
+test("agent-owned lifecycle buffered before a broker-generation fence is never replayed (#993)", async () => {
+	const port = new ScriptedSessionPort();
+	const logs: string[] = [];
+	let generation = 0;
+	await harness(port, {}, (line) => logs.push(line), { brokerGeneration: () => generation });
+	enqueue("fenced-early", "start background work");
+	await manager!.notifyInbound(KEY);
+	const send = port.sends[0]!;
+	const start = { kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false } as const;
+	port.tailsOf(send.sessionId)[0]!.emit(start);
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_lifecycle_buffered ")),
+		"the early agent-owned start was not buffered",
+	);
+	generation = 1;
+	await manager!.onBrokerGeneration(1);
+	expect(logs.some((line) => line.startsWith("broker_generation_fenced "))).toBe(true);
+	port.complete(send.opRef, "working");
+	await manager!.reconcile(KEY);
+	await eventually(() => manager!.state(KEY) === "idle", "the fenced turn did not settle");
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_observer_open ")),
+		"no observer was armed at settlement",
+	);
+	// The new broker's tail reports an end with no start of its own: the stale
+	// buffered start must not have marked the observer active.
+	const tail = port.tailsOf(send.sessionId).at(-1)!;
+	tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_unattributed_end ")),
+		"the end was not treated as unattributed",
+	);
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(false);
+});
+
+test("an assistant message after the last tool result is not a yield: a lost reply still gets the resend notice", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, first } = await wedgedHarness(port);
+	port.emitTool(first.sessionId, { toolName: "read" });
+	port.emitToolEnd(first.sessionId, "read");
+	// The final assistant message carried no reportable text and its receipt never arrives.
+	port.emitAssistant(first.sessionId, "", "final-empty", first.opRef);
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"a lost final reply was not held for recovery",
+	);
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("Send the request again");
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded"))).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable") && line.includes("notice=resend"))).toBe(
+		true,
+	);
+});
+
+test("an internal report turn whose reply is genuinely lost never asks the user to resend (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { clock, logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(
+		() => logs.some((line) => line.includes("reason=no_assistant_text_for_terminal") && line.includes(first.opRef)),
+		"terminal_ok with pending output was not held",
+	);
+	clock.offsetMs = OLD_IDLE_REGISTRY_AGE_MS + MINUTE;
+	await manager!.tick(KEY);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("done");
+	expect(terminal).toHaveLength(1);
+	expect(terminal[0]).toContain("[turn completed]");
+	expect(terminal[0]).toContain("internal update");
+	expect(terminal[0]).not.toContain("Send the request again");
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable") && line.includes("notice=internal"))).toBe(
+		true,
+	);
+	expect(port.sends).toHaveLength(1);
+});
+
 test("terminal text recovery is bounded by attempts and rechecks, then stops", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { terminal, first } = await caseB(port);

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import type { GatewayHoldReport, PromptImage } from "@gajae-gateway/protocol";
+import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -118,6 +118,14 @@ const STATUS_RECHECK_MAX_MS = 5_000;
  */
 const TERMINAL_TEXT_RECOVERY_WINDOW_MS = 60_000;
 const TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS = 12;
+/**
+ * Settles an operation that yielded to background work without writing a reply.
+ * The runtime ends a run that launched `await: true` jobs (or folded a tool into
+ * the background) right after the tool results, with no final assistant message:
+ * that operation owes no text. Its continuation is a separate agent-owned run
+ * that the agent-run observer reports, so this turn posts nothing (#993).
+ */
+const YIELDED_TURN_TEXT = SILENCE_TOKENS[0];
 const HOST_TERMINATION_RECHECK_MS = 1_000;
 /**
  * A transcript row is judged against the turn's dispatch floor with this much
@@ -507,6 +515,19 @@ function relayUnavailableTrackerKey(opRef: string): string {
  */
 function terminalTextMissKey(opRef: string): string {
 	return `terminal_text_miss:${opRef}`;
+}
+
+/**
+ * A turn of this origin yielded to background work, so the runtime's own
+ * continuation still owes the conversation a report. Durable so a continuation
+ * that finishes while the gateway is down is still reported once (#993).
+ */
+function agentRunOwedKey(originKey: string): string {
+	return `agent_run_owed:${originKey}`;
+}
+
+function agentRunOwedValue(sessionId: string, epoch: number): string {
+	return JSON.stringify([sessionId, epoch]);
 }
 
 const ESCALATION_NOTICE_PREFIX = "escalation-notice:";
@@ -2126,6 +2147,14 @@ type BoundTurn = PersonaTurnIdentity & {
 	staleOutput?: { count: number; firstAt: number; lastAt: number };
 	/** Last assistant message the owned relay delivered for THIS turn (correlation-fenced by the handle). */
 	lastAssistantText?: string;
+	/**
+	 * The newest content the owned relay delivered for this turn was a tool
+	 * result, with no assistant message after it. A run only ends there when it
+	 * yields to background work instead of answering (#993).
+	 */
+	endedAtToolBoundary?: boolean;
+	/** Uncorrelated (agent-owned) lifecycle boundaries that arrived before this turn armed its successor observer. */
+	earlyAgentRunLifecycle?: Array<"agent_start" | "agent_end" | "agent_failed">;
 	/** A tool ran during this turn; replaying its trigger could repeat external side effects. */
 	hadToolActivity: boolean;
 	/** A permission request may already have displayed an approval panel for this turn. */
@@ -3560,6 +3589,8 @@ class OriginActor {
 			await bound.tail?.close();
 			if (this.#stopped || this.#manager.stopped) return;
 			bound.detached = true;
+			// Lifecycle buffered from the fenced tail belongs to a broker that is gone.
+			bound.earlyAgentRunLifecycle = undefined;
 			this.#manager.log(
 				`broker_generation_fenced originKey=${this.originKey} epoch=${bound.epoch} oldGeneration=${bound.brokerGeneration} generation=${generation}`,
 				"warn",
@@ -4827,6 +4858,13 @@ class OriginActor {
 	async recoverObserver(): Promise<void> {
 		if (this.#observer || this.#current) return;
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owed = this.#manager.database.core.metaGet(owedKey);
+		const owedHere =
+			owed !== undefined &&
+			binding?.sessionId !== undefined &&
+			owed === agentRunOwedValue(binding.sessionId, binding.epoch);
+		if (owed !== undefined && !owedHere) this.#manager.database.core.metaDelete(owedKey);
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
@@ -4840,9 +4878,15 @@ class OriginActor {
 				jobs = true;
 			}
 			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
-			if (!jobs && !active) return;
+			if (!jobs && !active && !owedHere) return;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active) this.#observer!.active = true;
+			else if (owedHere && !jobs) {
+				// A yielded turn's continuation finished while no gateway was watching:
+				// nothing is left running to observe, so report it now (#993).
+				this.#observer!.firstEndAt = this.#manager.now();
+				this.#observer!.batchId = randomUUID();
+			}
 			await this.sweepObserver(this.#manager.now());
 		} catch (error) {
 			this.#manager.log(
@@ -4961,6 +5005,9 @@ class OriginActor {
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
 		const coalesced = this.#manager.database.transaction((tx) => {
+			const owedKey = agentRunOwedKey(this.originKey);
+			if (this.#manager.database.core.metaGet(owedKey) === agentRunOwedValue(observer.sessionId, observer.epoch))
+				this.#manager.database.core.metaDelete(owedKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
@@ -5100,7 +5147,24 @@ class OriginActor {
 									this.#observer.generation === generation)
 							)
 								this.#observerLifecycle(kind, correlated);
-							else
+							else if (
+								!observer &&
+								!correlated &&
+								owns(this.#current) &&
+								!this.#current.detached &&
+								this.#current.sessionId === sessionId &&
+								this.#current.epoch === epoch &&
+								this.#current.brokerGeneration === generation
+							) {
+								// An agent-owned run can start right after the current run yields,
+								// before the owned terminal frame settles the turn and arms the
+								// observer. Keep its lifecycle for that observer instead of
+								// dropping the continuation's report (#993).
+								this.#current.earlyAgentRunLifecycle = [...(this.#current.earlyAgentRunLifecycle ?? []), kind];
+								this.#manager.log(
+									`agent_run_lifecycle_buffered origin=${this.originKey} session=${sessionId} kind=${kind}`,
+								);
+							} else
 								this.#manager.log(
 									`agent_run_observer_lost origin=${this.originKey} session=${sessionId} reason=lifecycle_discarded kind=${kind}`,
 									"warn",
@@ -5236,6 +5300,17 @@ class OriginActor {
 			);
 			return undefined;
 		}
+	}
+
+	/**
+	 * A platform message started this turn or was confirmed steered into it. Only
+	 * then can a lost reply be answered by sending the request again; a steer still
+	 * awaiting its outcome may yet become fresh input of its own.
+	 */
+	#humanRequestInTurn(opRef: string): boolean {
+		return this.#manager.database.inbox
+			.turnRows(opRef)
+			.some((row) => row.source === "platform" && (row.turn_role === "trigger" || row.turn_state === "done"));
 	}
 
 	/** True while `bound` is still this actor's current or retired turn and the actor runs. */
@@ -5515,6 +5590,8 @@ class OriginActor {
 			if (!bound.stallHostTerminated && !bound.stallHostTerminating && (!frame.idle || ownedTerminalFrame(frame)))
 				this.#clearStallReconciliation(bound);
 			if (frame.assistantText && !frame.steerEcho) bound.lastAssistantText = frame.assistantText;
+			if (frame.rawKind === "tool_execution_end") bound.endedAtToolBoundary = true;
+			else if (frame.rawKind === "message_end" && frame.payload.role === "assistant") bound.endedAtToolBoundary = false;
 			if (frame.rawKind === "tool_execution_start" || frame.payload.toolCallStarted === true)
 				bound.hadToolActivity = true;
 			if (frame.rawKind === "tool_execution_start")
@@ -5851,6 +5928,8 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		/** Set when this turn yielded to background work: the continuation's report is still owed (#993). */
+		let yieldedToBackground = false;
 		try {
 			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
 				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
@@ -5901,7 +5980,27 @@ class OriginActor {
 						);
 					}
 				}
-				if (text === undefined) {
+				if (
+					text === undefined &&
+					report.status.receiptState === "missing" &&
+					report.status.outcome?.reason === "end_turn" &&
+					bound.tailTerminalObserved &&
+					bound.endedAtToolBoundary === true &&
+					!bound.retired &&
+					this.#current === bound
+				) {
+					// The owned relay saw the run end, uncancelled, on a tool result with no
+					// reply after it: the run yielded to background work, so no receipt will
+					// ever arrive. Probing for one and then asking the user to resend would
+					// invite a duplicate of work that is still running (#993). The observer
+					// armed at settlement owns the report; the durable marker committed with
+					// the settlement survives a gateway restart.
+					this.#manager.log(
+						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=tool_boundary`,
+					);
+					yieldedToBackground = true;
+					text = YIELDED_TURN_TEXT;
+				} else if (text === undefined) {
 					const now = this.#manager.now();
 					// The window is a limit on how long the turn may hold, not on how long
 					// this process may live: recover the first miss from durable state so a
@@ -5927,15 +6026,18 @@ class OriginActor {
 						this.#scheduleStatusRecheck(bound);
 						return;
 					}
+					const requested = this.#humanRequestInTurn(bound.turn.opRef);
 					this.#manager.log(
-						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs}`,
+						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
 						"warn",
 					);
 					// The operation completed, so silence is not a valid answer: settle its
 					// trigger with one notice instead of holding the turn forever.
+					// A turn no human request took part in gets no resend advice: repeating
+					// an internal event could duplicate work (#993).
 					const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
 					text = this.#manager.renderLocalizedNotice(
-						"turn.completed.text_unrecoverable",
+						requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
 						undefined,
 						triggerRow ?? undefined,
 						this.originKey,
@@ -6031,6 +6133,11 @@ class OriginActor {
 						bound.turn.opRef,
 						bound.retired && !bound.answerWanted ? "retired" : "no_delivery",
 					);
+					if (changed === 1 && yieldedToBackground)
+						this.#manager.database.core.metaSet(
+							agentRunOwedKey(this.originKey),
+							agentRunOwedValue(bound.sessionId, bound.epoch),
+						);
 					if (
 						changed === 1 &&
 						!bound.retired &&
@@ -6370,13 +6477,20 @@ class OriginActor {
 			bound.epoch === this.#epoch() &&
 			!bound.stallHostTerminated &&
 			!bound.stallHostTerminating;
-		if (observing)
+		if (observing) {
 			this.#armObserver(
 				bound.sessionId,
 				bound.epoch,
 				!bound.detached && bound.brokerGeneration === this.#manager.brokerGeneration ? bound.tail : undefined,
 				"settled",
 			);
+			const early = bound.earlyAgentRunLifecycle ?? [];
+			bound.earlyAgentRunLifecycle = undefined;
+			// Evidence received from this broker generation stays valid after its relay
+			// died; a generation fence already discarded anything older.
+			if (bound.brokerGeneration === this.#manager.brokerGeneration)
+				for (const kind of early) this.#observerLifecycle(kind);
+		}
 		try {
 			if (!observing) await bound.tail?.close();
 		} catch (error) {
