@@ -31,8 +31,8 @@ export class WebhookIdempotencyConflict extends Error {
 	}
 }
 
-function webhookReceiptKey(monitorId: string, key: string): string {
-	return `monitor_webhook_receipt:${JSON.stringify([monitorId, key])}`;
+function receiptKey(scope: "webhook" | "callback", monitorId: string, key: string): string {
+	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
 }
 
 // Canonicalize parsed JSON, including nested objects, without changing array order.
@@ -507,7 +507,7 @@ export class MonitorsGroup {
 	}
 
 	webhookReceipt(monitorId: string, key: string): WebhookAdmissionReceipt | undefined {
-		const stored = this.#core.metaGet(webhookReceiptKey(monitorId, key));
+		const stored = this.#core.metaGet(receiptKey("webhook", monitorId, key));
 		if (stored === undefined) return undefined;
 		const { eventId } = JSON.parse(stored) as { eventId: string };
 		return { eventId, state: "admitted" };
@@ -519,16 +519,38 @@ export class MonitorsGroup {
 		key: string,
 		row: Parameters<MonitorsGroup["eventCreate"]>[1],
 	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "webhook", key, row, true);
+	}
+
+	/**
+	 * Idempotent callback admission: the source event receipt and event row land in
+	 * one transaction, and a retried source event returns the already-admitted event.
+	 */
+	callbackAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "callback", key, row, false);
+	}
+
+	#admit(
+		tx: WriteTx,
+		scope: "webhook" | "callback",
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+		conflictOnPayload: boolean,
+	): { eventId: string; created: boolean; skippedBy?: string } {
 		this.#core.assertActive(tx);
 		if (!/^[\x21-\x7e]{1,256}$/.test(key)) throw new Error("invalid idempotency key");
-		const metaKey = webhookReceiptKey(row.monitorId, key);
+		const metaKey = receiptKey(scope, row.monitorId, key);
 		const hash = createHash("sha256")
 			.update(JSON.stringify([row.eventType, canonicalJson(JSON.parse(row.payloadJson))]))
 			.digest("hex");
 		const stored = this.#core.metaGet(metaKey);
 		if (stored !== undefined) {
-			const receipt = JSON.parse(stored) as { eventId: string; hash: string };
-			if (receipt.hash !== hash) throw new WebhookIdempotencyConflict();
+			const receipt = JSON.parse(stored) as { eventId: string; hash?: string };
+			if (conflictOnPayload && receipt.hash !== hash) throw new WebhookIdempotencyConflict();
 			return { eventId: receipt.eventId, created: false };
 		}
 		const skippedBy = this.eventCreate(tx, row);

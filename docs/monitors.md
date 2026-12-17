@@ -96,7 +96,7 @@ For Telegram inline buttons in an open adapter chat, declare `"callback"` and bi
 }
 ```
 
-These buttons need not represent pending coordinator questions, so they use `engagement.callback`, not `engagement.panel_response`. An authorized press without a matching enabled subscription is context only. Multiple matches are rejected; admission failures return an error for retry. Each callback event carries:
+These buttons need not represent pending coordinator questions, so they use `engagement.callback`, not `engagement.panel_response`. An authorized press without a matching enabled subscription is context only. Multiple matches are rejected; admission failures return an error for retry. A callback is admitted idempotently by its stable source event id, so a retried press does not emit duplicate monitor work. Each callback event carries:
 
 - `data` — the button's data payload (platform-specific string, usually a verb or action identifier)
 - `messageId` — the platform message id where the button was clicked

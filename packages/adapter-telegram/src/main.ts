@@ -844,17 +844,19 @@ export class TelegramAdapter {
 		if (!Number.isSafeInteger(update.update_id)) throw new Error("Telegram update_id must be a safe integer");
 		if (this.state.updateId !== undefined && update.update_id <= this.state.updateId) return false;
 		// An inbound callback_query: a user pressed an inline button.
-		// Answer it immediately (even if rejected/offline) so the client stops spinning.
-		const callback = describeTelegramCallback(update.callback_query, this.botUserId);
-		if (callback) {
+		// Answer every callback immediately by id, before routeability filtering,
+		// so unsupported or rejected callbacks do not pin the client or update cursor.
+		if (update.callback_query) {
 			// Dismissing Telegram's spinner does not confirm gateway admission.
-			if (bot && update.callback_query) {
+			if (bot) {
 				try {
 					await bot.answerCallbackQuery(update.callback_query.id);
 				} catch {
 					console.warn("Failed to acknowledge callback_query");
 				}
 			}
+			const callback = describeTelegramCallback(update.callback_query, this.botUserId);
+			if (!callback) return this.state.acceptUpdate(update.update_id);
 			const chatId =
 				callback.origin.kind === "dm"
 					? callback.origin.conversationId
@@ -998,6 +1000,7 @@ export interface TelegramReactionEvent {
  * When forwarded to the gateway, it becomes engagement.callback — not a turn.
  */
 export interface TelegramCallbackEvent {
+	readonly sourceEventId: string;
 	readonly origin: OriginRef;
 	readonly targetMessageId: string;
 	readonly data: string;
@@ -1061,27 +1064,42 @@ function emojiReactions(reactions: readonly TelegramReactionType[]): string[] {
 export function describeTelegramCallback(
 	update: TelegramCallbackQuery | undefined,
 	botUserId: string,
-): { origin: OriginRef; targetMessageId: string; data: string; engagement: EngagementContext } | undefined {
-	if (!update?.data || !update.message) return undefined;
+): TelegramCallbackEvent | undefined {
+	if (!update?.id || !update.data || !update.message) return undefined;
 	const actorId = String(update.from?.id ?? "");
 	if (!actorId || actorId === botUserId) return undefined;
-	const origin = telegramMessageOrigin({
-		chat: update.message.chat,
-		from: update.from,
-		is_topic_message: update.message.is_topic_message,
-		message_thread_id: update.message.message_thread_id,
-	});
+	const chat = update.message.chat;
+	const declaresTopic = update.message.is_topic_message === true;
+	const hasThread = update.message.message_thread_id !== undefined;
+	const inaccessible = !(update.message.date > 0);
+	if (
+		(chat.type === "group" || chat.type === "supergroup") &&
+		(inaccessible || declaresTopic !== hasThread || (chat.is_forum === true && !declaresTopic && !hasThread))
+	)
+		return undefined;
+	let origin: OriginRef;
+	try {
+		origin = telegramMessageOrigin({
+			chat,
+			from: update.from,
+			is_topic_message: update.message.is_topic_message,
+			message_thread_id: update.message.message_thread_id,
+		});
+	} catch {
+		return undefined;
+	}
 	const authorName = update.from?.username ?? update.from?.first_name;
 	return {
+		sourceEventId: update.id,
 		origin,
-		targetMessageId: telegramInboundMessageId(update.message.chat.id, update.message.message_id),
+		targetMessageId: telegramInboundMessageId(chat.id, update.message.message_id),
 		data: update.data,
 		engagement: {
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: actorId,
 			...(authorName ? { authorName } : {}),
-			...(update.message.chat.title ? { channelLabel: update.message.chat.title } : {}),
+			...(chat.title ? { channelLabel: chat.title } : {}),
 		},
 	};
 }

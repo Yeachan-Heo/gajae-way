@@ -1292,6 +1292,8 @@ export interface EngagementCallbackParams {
 	readonly targetMessageId: string;
 	/** Button data as the platform reports it; callback_query.data for Telegram. */
 	readonly data: string;
+	/** Stable platform id of this callback event for idempotent admission. */
+	readonly sourceEventId?: string;
 	readonly engagement: EngagementContext;
 }
 

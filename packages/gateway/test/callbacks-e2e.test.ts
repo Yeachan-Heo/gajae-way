@@ -320,16 +320,17 @@ test("callback event payload includes data, messageId, origin, and author", asyn
 	expect(callbackEvent.payload.eventType).toBe("callback");
 });
 
-async function press(client: Client, authorId = "456") {
+async function press(client: Client, authorId = "456", sourceEventId: string = crypto.randomUUID()) {
+	const id = `press-${crypto.randomUUID()}`;
 	await client.send({
 		v: "0.1",
 		type: "request",
-		id: "press",
+		id,
 		verb: "engagement.callback",
-		params: { origin: ORIGIN, targetMessageId: "123:999", data: "approve", engagement: { authorId } },
+		params: { origin: ORIGIN, targetMessageId: "123:999", data: "approve", sourceEventId, engagement: { authorId } },
 	});
 	for (let i = 0; i < 200; i++) {
-		const reply = client.frames.find((frame) => frame.id === "press");
+		const reply = client.frames.find((frame) => frame.id === id);
 		if (reply) return reply;
 		await Bun.sleep(5);
 	}
@@ -388,6 +389,48 @@ test("admission failure reaches the adapter instead of recorded success", async 
 	try {
 		expect((await press(client)).error?.code).toBe("verb_failed");
 		expect(monitorEvents(client.frames)).toHaveLength(0);
+	} finally {
+		failure.mockRestore();
+	}
+});
+
+test("a retried callback source event is admitted once and returns the prior result", async () => {
+	const { client, database } = await gateway();
+	const monitor = new MonitorRegistry(database).add(spec);
+	const first = await press(client, "456", "telegram-update-5");
+	const second = await press(client, "456", "telegram-update-5");
+	expect(first.result).toEqual({ recorded: true, engaged: false });
+	expect(second.result).toEqual(first.result);
+	await Bun.sleep(200);
+	const callbackEvents = monitorEvents(client.frames).filter(
+		(e) => e.payload.monitorId === monitor.monitorId && e.payload.eventType === "callback",
+	);
+	expect(callbackEvents).toHaveLength(1);
+	expect(database.monitors.eventRows()).toHaveLength(1);
+});
+
+test("failed callback admission rolls back the source receipt for a safe retry", async () => {
+	const { client, database } = await gateway();
+	const monitor = new MonitorRegistry(database).add(spec);
+	const original = database.monitors.eventCreate.bind(database.monitors);
+	let failNext = true;
+	const failure = spyOn(database.monitors, "eventCreate").mockImplementation((tx, row) => {
+		if (failNext) {
+			failNext = false;
+			throw new Error("admission failed");
+		}
+		return original(tx, row);
+	});
+	try {
+		expect((await press(client, "456", "telegram-update-6")).error?.code).toBe("verb_failed");
+		expect(monitorEvents(client.frames)).toHaveLength(0);
+		expect((await press(client, "456", "telegram-update-6")).result).toEqual({ recorded: true, engaged: false });
+		await Bun.sleep(200);
+		const callbackEvents = monitorEvents(client.frames).filter(
+			(e) => e.payload.monitorId === monitor.monitorId && e.payload.eventType === "callback",
+		);
+		expect(callbackEvents).toHaveLength(1);
+		expect(database.monitors.eventRows()).toHaveLength(1);
 	} finally {
 		failure.mockRestore();
 	}

@@ -31,6 +31,7 @@ test("asks Telegram for callback_query updates while keeping plain messages and 
 test("describes a callback_query on a bot message", () => {
 	const callback = describeTelegramCallback(callbackUpdate(555, "approve:light"), "900");
 	expect(callback).toEqual({
+		sourceEventId: "callback_1",
 		origin: { platform: "telegram", kind: "dm", conversationId: "22", peerId: "44" },
 		targetMessageId: "22:555",
 		data: "approve:light",
@@ -95,6 +96,7 @@ test("handleUpdate reports a callback_query as engagement and answers it immedia
 		expect(accepted).toBe(true);
 		expect(requests.map((request) => request.verb)).toEqual(["engagement.callback"]);
 		expect(requests[0]?.params).toEqual({
+			sourceEventId: "callback_1",
 			origin: { platform: "telegram", kind: "dm", conversationId: "22", peerId: "44" },
 			targetMessageId: "22:555",
 			data: "approve:light",
@@ -336,6 +338,7 @@ test("callback in a forum topic preserves the topic origin", async () => {
 		"900",
 	);
 	expect(callback).toEqual({
+		sourceEventId: "callback_1",
 		origin: {
 			platform: "telegram",
 			kind: "topic",
@@ -346,6 +349,144 @@ test("callback in a forum topic preserves the topic origin", async () => {
 		data: "approve:light",
 		engagement: { mentioned: false, group: true, authorId: "44", authorName: "caller" },
 	});
+});
+
+test("acknowledges and consumes a channel callback without pinning the update cursor", async () => {
+	const home = await temporaryHome();
+	try {
+		const state = await TelegramAdapterState.load(home);
+		const adapter = new TelegramAdapter(
+			state,
+			"agent",
+			"900",
+			{ chats: { "-100123": { engagement: "open" } } },
+			{ save: async () => Promise.reject(new Error("callback never carries an attachment")) },
+		);
+		const answered: string[] = [];
+		const bot = { answerCallbackQuery: async (id: string) => void answered.push(id) };
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const update = {
+			update_id: 7,
+			callback_query: {
+				...callbackUpdate(555, "approve:light"),
+				message: {
+					message_id: 555,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: -100123, type: "channel" },
+				},
+			},
+		} as any;
+		expect(await adapter.handleUpdate(mockGateway(requests), update, bot)).toBe(true);
+		expect(answered).toEqual(["callback_1"]);
+		expect(requests).toHaveLength(0);
+		expect(state.updateId).toBe(7);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test.each([
+	["missing data", { ...callbackUpdate(555, ""), id: "callback_no_data" }],
+	["no message", { id: "callback_no_message", from: { id: 44 }, chat_instance: "x", data: "approve" }],
+	["bot-authored callback", { ...callbackUpdate(555, "approve:light"), id: "callback_bot", from: { id: 900 } }],
+])("acknowledges every unrouteable callback before filtering: %s", async (_label, callbackQuery) => {
+	const home = await temporaryHome();
+	try {
+		const state = await TelegramAdapterState.load(home);
+		const adapter = new TelegramAdapter(
+			state,
+			"agent",
+			"900",
+			{ chats: { "22": { engagement: "open" } } },
+			{ save: async () => Promise.reject(new Error("callback never carries an attachment")) },
+		);
+		const answered: string[] = [];
+		const bot = { answerCallbackQuery: async (id: string) => void answered.push(id) };
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		expect(
+			await adapter.handleUpdate(mockGateway(requests), { update_id: 8, callback_query: callbackQuery } as any, bot),
+		).toBe(true);
+		expect(answered).toEqual([callbackQuery.id]);
+		expect(requests).toHaveLength(0);
+		expect(state.updateId).toBe(8);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("does not infer a parent-chat origin when callback topic identity is unavailable", async () => {
+	const inaccessible = {
+		...callbackUpdate(555, "approve:light"),
+		message: {
+			message_id: 555,
+			date: 0,
+			chat: { id: -100123, type: "supergroup" },
+		},
+	};
+	expect(describeTelegramCallback(inaccessible, "900")).toBeUndefined();
+	expect(
+		describeTelegramCallback(
+			{
+				...callbackUpdate(555, "approve:light"),
+				message: {
+					message_id: 555,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: -100123, type: "supergroup", is_forum: true },
+				},
+			},
+			"900",
+		),
+	).toBeUndefined();
+	expect(
+		describeTelegramCallback(
+			{
+				...callbackUpdate(555, "approve:light"),
+				message: {
+					message_id: 555,
+					date: 0,
+					chat: { id: -100123, type: "supergroup", is_forum: true },
+					is_topic_message: true,
+				},
+			},
+			"900",
+		),
+	).toBeUndefined();
+	expect(
+		describeTelegramCallback(
+			{
+				...callbackUpdate(555, "approve:light"),
+				message: {
+					message_id: 555,
+					date: Math.floor(Date.now() / 1000),
+					chat: { id: -100123, type: "supergroup" },
+					is_topic_message: true,
+				},
+			},
+			"900",
+		),
+	).toBeUndefined();
+	const home = await temporaryHome();
+	try {
+		const state = await TelegramAdapterState.load(home);
+		const adapter = new TelegramAdapter(
+			state,
+			"agent",
+			"900",
+			{ chats: { "-100123": { engagement: "open" } } },
+			{ save: async () => Promise.reject(new Error("callback never carries an attachment")) },
+		);
+		const answered: string[] = [];
+		const bot = { answerCallbackQuery: async (id: string) => void answered.push(id) };
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		expect(
+			await adapter.handleUpdate(mockGateway(requests), { update_id: 9, callback_query: inaccessible } as any, bot),
+		).toBe(true);
+		expect(answered).toEqual(["callback_1"]);
+		expect(requests).toHaveLength(0);
+		expect(state.updateId).toBe(9);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
 });
 
 function callbackUpdate(messageId: number, data: string): TelegramCallbackQuery {

@@ -1,7 +1,12 @@
 import type { OriginRef } from "@gajae-gateway/protocol";
 
 export interface TelegramMessageOriginShape {
-	readonly chat: { readonly id: number | string; readonly type: string; readonly title?: string };
+	readonly chat: {
+		readonly id: number | string;
+		readonly type: string;
+		readonly title?: string;
+		readonly is_forum?: boolean;
+	};
 	readonly from?: {
 		readonly id: number | string;
 		readonly username?: string;
