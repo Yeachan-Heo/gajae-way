@@ -585,7 +585,9 @@ test("real Slack turn deliveries share the progress turn and fold into a live re
 			undefined,
 			live,
 		);
-		expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: messages[0].deliveryId } }]);
+		expect(requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: messages[0].deliveryId, platformMessageId: "C1:9.0" } },
+		]);
 		expect(posts).toHaveLength(1);
 		expect(updates).toHaveLength(2);
 	} finally {
