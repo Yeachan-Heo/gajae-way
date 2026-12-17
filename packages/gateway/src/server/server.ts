@@ -2921,6 +2921,19 @@ async function sendChat(
 			if (delivery) broadcastDelivery(runtime, delivery);
 			return;
 		}
+		// Before `/monitor` was extracted as a command, an addressed message was
+		// persisted as ordinary chat under its mention-thread origin. A recovered
+		// Slack message from that version must be acknowledged as already accepted,
+		// not reinterpreted as a fresh monitor mutation.
+		if (receiptKey && inboundMessageId && options.database.inbox.messageExists(inboundMessageId)) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
 		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
 		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
 		const outcome = await applyMonitorModelCommand(userText, {

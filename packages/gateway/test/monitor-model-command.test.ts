@@ -5,7 +5,9 @@ import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
 import { type MonitorRecord, monitorSessionOrigin, originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
-import { MonitorRegistry } from "../src/monitors/registry";
+import { DeliveryService } from "../src/delivery/delivery";
+import { MonitorPropagator } from "../src/monitors/propagate";
+import { MonitorRegistry, monitorPendingSessionResetKey } from "../src/monitors/registry";
 import { applyMonitorModelCommand } from "../src/server/monitor-model-command";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -415,6 +417,7 @@ test("clearing a monitor override without a gateway default recreates its bound 
 			expect(await replyText("clear")).toContain("preset cheap-fast → default model");
 			expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "", epoch: 1 });
 			expect(registry.get(target.monitorId)?.model).toBeUndefined();
+			expect(database.core.metaGet(monitorPendingSessionResetKey(target.monitorId))).toBeUndefined();
 		},
 		{ model: null },
 	);
@@ -439,6 +442,141 @@ test("clearing an override equal to the gateway default leaves its bound session
 		await replyText("clear");
 		expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "old-session", epoch: 0 });
 	});
+});
+
+test("a base-version Slack message already persisted as chat is not applied as a fresh /monitor mutation", async () => {
+	await withMonitorGateway(async ({ request, database, monitors }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		const legacyOrigin = {
+			platform: "slack",
+			kind: "thread",
+			conversationId: "C1:900.0",
+			parentId: "C1",
+		} as const;
+		database.transaction((tx) => {
+			expect(
+				database.inbox.enqueue(tx, {
+					messageId: "C1:900.0",
+					originKey: originKey(legacyOrigin),
+					originRefJson: JSON.stringify(legacyOrigin),
+					body: "<@UBOT> /monitor model hourly-digest cheap-fast",
+					engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: OWNER_ID }),
+				}),
+			).toBe(true);
+		});
+		const response = await request("legacy", "chat.send", {
+			origin: SLACK_ORIGIN,
+			messageId: "C1:900.0",
+			text: `/monitor model ${target.name} cheap-fast`,
+			engagement: as(OWNER_ID),
+		});
+		expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: true } });
+		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+		expect(database.outbox.list().filter((row) => row.originKey === "slack/channel/C1")).toHaveLength(0);
+	});
+});
+
+test("an interrupted model clear recovers every bound session origin before monitor dispatch", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-reset-recovery-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	let restarted: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(home, "gateway.db"));
+		const agentDir = join(home, "agent");
+		await Bun.write(join(agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n");
+		const workspace = join(home, "workspace");
+		const port = new ScriptedSessionPort({
+			onBind: (input) => `session-${input.originKey}-${input.epoch}`,
+			onSend: async (input, scripted) => {
+				const events = JSON.parse(input.text.match(/\[.*\]$/s)?.[0] ?? "[]") as Array<{ eventId: string }>;
+				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recorded" }))));
+			},
+		});
+		attachTestBrokerOwnership(database, port, agentDir);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "digest",
+			trigger: { kind: "cron", schedule: "0 9 * * *" },
+			eventTypes: ["digest.one", "digest.two"],
+			enabled: true,
+			burstPolicy: "serialize",
+		});
+		const authority = { canonicalAgentDir: agentDir, identity: `gjc:${agentDir}` };
+		const firstKey = originKey(monitorSessionOrigin(monitor.monitorId, "digest.one"));
+		const secondKey = originKey(monitorSessionOrigin(monitor.monitorId, "digest.two"));
+		for (const [key, sessionId] of [
+			[firstKey, "old-session-one"],
+			[secondKey, "old-session-two"],
+		] as const) {
+			database.transaction((tx) => {
+				const recorded = database?.bindings.recordOwnedBinding(tx, {
+					authority,
+					sessionId,
+					originKey: key,
+					epoch: 0,
+					repo: workspace,
+				});
+				if (!recorded) throw new Error("session seed lost to an epoch change");
+			});
+		}
+		registry.update({ monitorId: monitor.monitorId, model: { preset: "cheap-fast" } });
+		const memory = { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} };
+		const makePropagator = () =>
+			new MonitorPropagator({
+				database: database as Store,
+				registry,
+				sessionPort: port,
+				memory: memory as never,
+				delivery: new DeliveryService(database as Store),
+				emit: () => {},
+				repo: workspace,
+			});
+		propagator = makePropagator();
+		const outcome = await applyMonitorModelCommand(`/monitor model ${monitor.name} default`, {
+			registry,
+			agentDir,
+		});
+		expect(outcome.recreateSessions?.monitorId).toBe(monitor.monitorId);
+		expect(database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId))).toBe("true");
+
+		// Simulate a crash after rotating the first origin: the reset intent must survive.
+		const originalRunExclusive = port.runExclusive.bind(port);
+		let interrupted = false;
+		port.runExclusive = async (key, work) => {
+			if (key === secondKey && !interrupted) {
+				interrupted = true;
+				throw new Error("simulated interruption");
+			}
+			return originalRunExclusive(key, work);
+		};
+		await expect(propagator.recreateMonitorSessions(monitor.monitorId, "model_default_changed")).rejects.toThrow(
+			"simulated interruption",
+		);
+		expect(database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId))).toBe("true");
+		expect(database.bindings.getSessionRecord(firstKey)).toMatchObject({ sessionId: "", epoch: 1 });
+		expect(database.bindings.getSessionRecord(secondKey)).toMatchObject({ sessionId: "old-session-two", epoch: 0 });
+		port.runExclusive = originalRunExclusive;
+
+		// A fresh process recovers the pending reset before dispatching its event.
+		restarted = makePropagator();
+		await restarted.submitAwaitable(monitor.monitorId, "digest.two", { ok: true });
+		expect(database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId))).toBeUndefined();
+		expect(database.bindings.getSessionRecord(firstKey)).toMatchObject({ sessionId: "", epoch: 1 });
+		expect(database.bindings.getSessionRecord(secondKey)).toMatchObject({
+			sessionId: `session-${secondKey}-1`,
+			epoch: 1,
+		});
+		expect(port.binds.at(-1)).toMatchObject({ originKey: secondKey, epoch: 1 });
+		expect(port.binds.at(-1)?.model).toBeUndefined();
+		expect(port.models).toHaveLength(0);
+	} finally {
+		await propagator?.drain();
+		await restarted?.drain();
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
 });
 
 test("a replayed /monitor command reuses its persisted outcome and delivery identity", async () => {

@@ -151,7 +151,15 @@ export async function applyMonitorModelCommand(
 	const beforeEffective = effectiveModel(monitor, context);
 
 	if (selectionToken === "default") {
-		const updated = context.registry.update({ monitorId: monitor.monitorId, model: undefined });
+		// Clearing an explicit override while no gateway default exists can only
+		// unset the model by replacing bound sessions. Persist that reset intent
+		// in the same transaction as the override clear so an interruption before
+		// rotation is recovered instead of stranding sessions on the old model.
+		const pendingSessionReset = beforeEffective !== undefined && context.configModel === undefined;
+		const updated = context.registry.update(
+			{ monitorId: monitor.monitorId, model: undefined },
+			{ pendingSessionReset },
+		);
 		if (!updated) return notFound(target);
 		const afterEffective = effectiveModel(updated, context);
 		const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);

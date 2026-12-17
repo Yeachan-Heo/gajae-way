@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { originKey } from "@gajae-gateway/protocol";
 import { type SlackHistoryPage, SlackWebApi } from "../../adapter-slack/src/api";
 import { type SlackInboundMessage, startSlackAdapter } from "../../adapter-slack/src/main";
 import type { WebSocketLike } from "../../adapter-slack/src/socket";
@@ -468,6 +469,65 @@ test("Slack passes /monitor model through as a text command and honors owner aut
 			replayAdapter?.recovery.stop();
 			replayAdapter?.gateway.stop();
 			await replayClient?.close();
+		}
+
+		// A base-version adapter persisted this message as ordinary chat under its
+		// mention-thread origin. After an adapter restart, head recovery must not
+		// reinterpret the same message id as a fresh monitor mutation.
+		const legacyOrigin = { platform: "slack", kind: "thread", conversationId: "C1:4.0", parentId: "C1" } as const;
+		database.transaction((tx) => {
+			expect(
+				database.inbox.enqueue(tx, {
+					messageId: "C1:4.0",
+					originKey: originKey(legacyOrigin),
+					originRefJson: JSON.stringify(legacyOrigin),
+					body: "<@UBOT> /monitor model hourly-digest cheap-fast",
+					engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U1" }),
+				}),
+			).toBe(true);
+		});
+		const legacyApi = new CommandApi();
+		legacyApi.history.push(message("4.0", "<@UBOT> /monitor model hourly-digest cheap-fast"));
+		const legacyCursorPath = join(home, "recovery-legacy-replay.json");
+		await Bun.write(
+			legacyCursorPath,
+			JSON.stringify({ recoveredThrough: { C1: "0.0" }, knownDms: {}, quarantined: {}, deadLetters: [] }),
+		);
+		const legacySocket = new CommandSocket();
+		let legacyAdapter: Awaited<ReturnType<typeof startSlackAdapter>> | undefined;
+		let legacyClient: GajaewayClient | undefined;
+		try {
+			legacyAdapter = await startSlackAdapter(
+				{
+					botToken: "xoxb-test",
+					appToken: "xapp-test",
+					botTokenFile: "bot",
+					appTokenFile: "app",
+					configPath: join(home, "adapter-slack.json"),
+					gatewaySocket: config.socketPath,
+				},
+				{
+					api: legacyApi,
+					connectGateway: async () => {},
+					recoveryCursorPath: legacyCursorPath,
+					socketFactory: () => {
+						queueMicrotask(() => legacySocket.onopen?.({}));
+						return legacySocket;
+					},
+				},
+			);
+			legacyAdapter.gateway.onConnected = undefined;
+			legacyAdapter.recovery.stop();
+			legacyClient = await GajaewayClient.connectSocket(config.socketPath);
+			legacyAdapter.gateway.adoptClient(legacyClient);
+			expect(await legacyAdapter.recoverMissedMessages()).toBe(true);
+			expect(legacyApi.posts).toHaveLength(0);
+			expect(new MonitorRegistry(database).get(monitor.monitorId)?.model).toBeUndefined();
+		} finally {
+			legacyAdapter?.socket.stop();
+			legacyAdapter?.recovery.stop();
+			legacyAdapter?.gateway.stop();
+			await legacyClient?.close();
 		}
 	} finally {
 		adapter?.socket.stop();
