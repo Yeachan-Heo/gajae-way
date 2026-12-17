@@ -718,13 +718,14 @@ async function runRestartStackWithLease(
 		await writeReceipt(options.home, receipt);
 	}
 	let gatewayRestarted = false;
+	let skipDrainRpcAssert = false;
 	const assertRestartDrain = async (): Promise<void> => {
 		if (restartDrain?.superseded.aborted)
 			throw restartDrain.superseded.reason instanceof Error
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
 		try {
-			if (restartDrain !== undefined && !gatewayRestarted) await restartDrain.assertActive();
+			if (restartDrain !== undefined && !gatewayRestarted && !skipDrainRpcAssert) await restartDrain.assertActive();
 		} catch (error) {
 			// Prepare rejects as soon as an owner is pending, before the gateway
 			// sends its superseded event. Yield via cancel() without starting recovery.
@@ -815,6 +816,10 @@ async function runRestartStackWithLease(
 	let brokerStopSucceeded = false;
 	/** Drain error that occurred after broker stop (used to decide on recovery). */
 	let drainRejectionError: RestartDrainRejectedError | undefined;
+	/** Only a recovered broker failure keeps the remaining stack steps runnable. */
+	let skipRemainingSteps = false;
+	/** A recovered broker step still leaves the restart receipt failed at the end. */
+	let brokerRecoveredContinuation = false;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -877,7 +882,7 @@ async function runRestartStackWithLease(
 	}
 
 	for (const step of receipt.steps) {
-		if (receipt.state !== "running") {
+		if (skipRemainingSteps) {
 			step.result = "skipped";
 			continue;
 		}
@@ -1100,6 +1105,19 @@ async function runRestartStackWithLease(
 				}
 			}
 
+			if (step.label === "dev.gajaeway.broker" && step.brokerRecoveryState === "recovered") {
+				// The new broker runs on the flipped pin. Leaving the old gateway
+				// beside it makes the stack unusable, so finish the remaining
+				// restarts without relying on the replaced gateway's drain RPC.
+				// Keep the receipt running until the gateway restarts so the new
+				// process inherits the durable drain fence at boot.
+				skipDrainRpcAssert = true;
+				brokerRecoveredContinuation = true;
+				receipt.state = "running";
+			} else {
+				skipRemainingSteps = true;
+			}
+
 			// Restore the pin only when the broker step failed before it started the
 			// new broker (stop, provision, or start command failure); once the
 			// start command succeeded the new broker runs on the flipped pin, so a
@@ -1124,8 +1142,10 @@ async function runRestartStackWithLease(
 				}
 			}
 		}
+		if (receipt.state === "indeterminate") skipRemainingSteps = true;
 		await writeReceipt(options.home, receipt);
 	}
+	if (brokerRecoveredContinuation && receipt.state === "running") receipt.state = "failed";
 	if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
 	await writeReceipt(options.home, receipt);
 	return receipt;

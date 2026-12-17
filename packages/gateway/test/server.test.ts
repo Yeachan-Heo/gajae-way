@@ -2422,6 +2422,72 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	client.close();
 });
 
+test("repeated restart prepare verifies the existing drain without re-entering the active-turn wait", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-recheck-ready-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	console.info = (line: unknown) => void infos.push(String(line));
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-once",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-once");
+		expect(client.frames.find((frame) => frame.id === "prepare-once")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-recheck",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 120_000 },
+		});
+		await client.waitForFrame("prepare-recheck");
+		expect(client.frames.find((frame) => frame.id === "prepare-recheck")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		expect(infos.filter((line) => line.includes("persona_restart_drain_started id=ready-recheck"))).toHaveLength(1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-recheck",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "ready-recheck" },
+		});
+		await client.waitForFrame("cancel-recheck");
+		expect(client.frames.find((frame) => frame.id === "cancel-recheck")?.result).toEqual({ cancelled: true });
+	} finally {
+		console.info = originalInfo;
+		client.close();
+	}
+});
+
 test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
 	const config: GatewayConfig = {

@@ -1852,7 +1852,12 @@ async function handleRequest(
 			runtime.restartDrainOwners.set(restartId, connection);
 			try {
 				const deadline = Date.now() + waitMs;
-				let outcome = await runtime.personaSessions.drainForRestart(restartId, waitMs);
+				// A repeated prepare for the same live drain only re-verifies the
+				// existing drain; re-entering the active-turn wait can block on
+				// broker-dependent recovery probes after the broker stopped.
+				const alreadyDrained =
+					runtime.personaSessions.restartDrainId === restartId && runtime.personaSessions.restartDrainDrained;
+				let outcome = alreadyDrained ? "drained" : await runtime.personaSessions.drainForRestart(restartId, waitMs);
 				if (
 					outcome === "drained" &&
 					!(await waitForRestartTerminalDeliveries(runtime, options.database, Math.max(0, deadline - Date.now())))

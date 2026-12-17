@@ -1220,6 +1220,7 @@ export class PersonaSessionManager {
 	#retiredHoldAbandonMs: number;
 	#draining = false;
 	#restartDrainId: string | undefined;
+	#restartDrainDrained = false;
 	#stopped = false;
 
 	constructor(options: PersonaSessionManagerOptions) {
@@ -1324,6 +1325,11 @@ export class PersonaSessionManager {
 
 	get restartDrainId(): string | undefined {
 		return this.#restartDrainId;
+	}
+
+	/** True once the current restart drain completed its active-turn wait. */
+	get restartDrainDrained(): boolean {
+		return this.#restartDrainId !== undefined && this.#restartDrainDrained;
 	}
 
 	get onReverseRequest(): PersonaSessionManagerOptions["onReverseRequest"] {
@@ -1806,6 +1812,7 @@ export class PersonaSessionManager {
 			throw new Error(`restart drain already owned by ${this.#restartDrainId}`);
 		const firstEntry = this.#restartDrainId === undefined;
 		this.#restartDrainId = restartId;
+		this.#restartDrainDrained = false;
 		const deadline = Date.now() + waitMs;
 		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
@@ -1833,6 +1840,7 @@ export class PersonaSessionManager {
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
 			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
+				this.#restartDrainDrained = true;
 				this.#log(`persona_restart_drain_ready id=${restartId}`);
 				return "drained";
 			}
@@ -1852,6 +1860,7 @@ export class PersonaSessionManager {
 	async cancelRestartDrain(restartId: string): Promise<boolean> {
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = undefined;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_cancelled id=${restartId}`);
 		this.#observeRestartDrain("cancel", () => this.#onRestartDrainCancelled?.(restartId));
 		for (const actor of this.#actors.values())
@@ -1868,6 +1877,7 @@ export class PersonaSessionManager {
 		if (!/^[A-Za-z0-9_-]{1,128}$/.test(nextRestartId)) throw new Error("invalid restart id");
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = nextRestartId;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_transferred from=${restartId} to=${nextRestartId}`);
 		this.#observeRestartDrain("transfer", () => this.#onRestartDrainTransferred?.(restartId, nextRestartId));
 		return true;
