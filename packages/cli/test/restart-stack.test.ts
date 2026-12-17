@@ -401,18 +401,17 @@ test("a timed-out launchd command retains the drain until explicit operator reco
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "fake-bin");
 	await mkdir(binDir);
-	const pidPath = join(home, "child.pid");
 	const launchctl = join(binDir, "launchctl");
-	await writeFile(launchctl, `#!/bin/sh\nprintf '%s\\n' "$$" > "$RESTART_CHILD_PID"\nexec /bin/sleep 30\n`);
+	await writeFile(launchctl, "#!/bin/sh\nexec /bin/sleep 30\n");
 	await chmod(launchctl, 0o755);
 	const host = await fakeHost({ home });
 	const previousPath = process.env.PATH;
-	const previousPidPath = process.env.RESTART_CHILD_PID;
+	// The timeout can fire before the shell runs even its first instruction.
+	const spawn = spyOn(Bun, "spawn");
 	let cancelled = false;
 	let closed = false;
 	try {
 		process.env.PATH = `${binDir}:${previousPath ?? ""}`;
-		process.env.RESTART_CHILD_PID = pidPath;
 		const receipt = await runRestartStack({
 			...host.options,
 			id: "launchd-command-timeout",
@@ -433,8 +432,11 @@ test("a timed-out launchd command retains the drain until explicit operator reco
 		expect(receipt.detail).toContain("launchd operation could not be confirmed");
 		expect(cancelled).toBe(false);
 		expect(closed).toBe(true);
-		const childPid = Number(await Bun.file(pidPath).text());
-		expect(() => process.kill(childPid, 0)).toThrow();
+		const index = spawn.mock.calls.findIndex(([cmd]) => Array.isArray(cmd) && cmd[0] === "launchctl");
+		expect(index).toBeGreaterThanOrEqual(0);
+		const child = spawn.mock.results[index]?.value as Bun.Subprocess;
+		expect(child.pid).toBeGreaterThan(0);
+		expect(() => process.kill(child.pid, 0)).toThrow();
 		expect(await leaseHeld(home, "update")).toBe(false);
 		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 		const recovered = await recoverRestartStack({
@@ -446,8 +448,7 @@ test("a timed-out launchd command retains the drain until explicit operator reco
 	} finally {
 		if (previousPath === undefined) delete process.env.PATH;
 		else process.env.PATH = previousPath;
-		if (previousPidPath === undefined) delete process.env.RESTART_CHILD_PID;
-		else process.env.RESTART_CHILD_PID = previousPidPath;
+		spawn.mockRestore();
 		await host.close();
 		await cleanup();
 	}
