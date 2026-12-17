@@ -16,7 +16,7 @@ import {
 	RETIRED_HOLD_PARKED_PROBE_MS,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../src/orchestrator/persona-session";
-import { RelayClosedError } from "../src/orchestrator/tail-runner";
+import { RelayClosedError, RelayRequestTimeoutError } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 import { ScriptedSessionPort, type ScriptedTailHandle } from "./session-port.fake";
 
@@ -99,6 +99,10 @@ async function heldOrigin(
 		noticeReceipt?: () => EscalationNoticeReceipt;
 		/** Process-exit evidence for the held session's host (default: none). */
 		hostExited?: boolean;
+		/** Seed the current-version bind provenance marker (default: true). */
+		provenance?: boolean;
+		/** Persist a send attempt (default: true). */
+		attempted?: boolean;
 	},
 ) {
 	if (!options.reuseHome) home = await mkdtemp(join(tmpdir(), "gajaeway-unresolved-hold-"));
@@ -129,7 +133,8 @@ async function heldOrigin(
 			sessionId: binding.sessionId,
 			dispatchedAt: sentAt,
 		});
-		expect(db.inbox.markSendAttempted(tx, heldOpRef, [], sentAt)).toBe(true);
+		if (options.provenance !== false) db.core.metaSet(`retired-hold-activity-provenance:${heldOpRef}`, "1");
+		if (options.attempted !== false) expect(db.inbox.markSendAttempted(tx, heldOpRef, [], sentAt)).toBe(true);
 	});
 	port.setSessionState(binding.sessionId, { live: options.live });
 	port.setHostIncarnation(binding.sessionId, "linux:1001");
@@ -684,6 +689,16 @@ for (const probe of ["status", "hostExited"] as const) {
 			).resolves.toBe("ran");
 			// Nothing was cached from the unfinished probe: the next drain probes again.
 			const before = probe === "status" ? statusReads : exitReads;
+			if (probe === "status") {
+				// A still-pending status read may yet record active producer evidence,
+				// so restart readiness remains fenced until it settles.
+				await expect(f.manager.drainForRestart("deadline-drain", 50)).resolves.toBe("timed_out");
+				expect(statusReads).toBe(before);
+				release.resolve();
+				await Bun.sleep(0);
+				// Let the blocked verdict cache expire before retrying.
+				await clock.advance(MINUTE);
+			}
 			await expect(f.manager.drainForRestart("deadline-drain", 1_000)).resolves.toBe("drained");
 			expect(probe === "status" ? statusReads : exitReads).toBe(before + 1);
 		} finally {
@@ -1251,9 +1266,10 @@ test("a disowned session id is not proof its host exited: the hold stays open pa
 		};
 		await clock.advance(MINUTE);
 		await f.manager.reconcile(f.originKey);
-		const mark = f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`);
-		expect(mark).toBeDefined();
+		expect(f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`)).toBeDefined();
 		// The broker stops serving the id; a detached host may still be running it.
+		const mark2 = f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`);
+		expect(mark2).toBeDefined();
 		const liveness = f.port.liveness.bind(f.port);
 		f.port.liveness = async (input) =>
 			input.sessionId === f.binding.sessionId ? { live: undefined, disowned: true } : await liveness(input);
@@ -1262,7 +1278,7 @@ test("a disowned session id is not proof its host exited: the hold stays open pa
 			await f.manager.reconcile(f.originKey);
 		}
 		expect(f.db.core.metaGet(`retired-hold-parked:${f.heldOpRef}`)).toBeUndefined();
-		expect(f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`)).toBe(mark);
+		expect(f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`)).toBe(mark2);
 		expect(f.logs.some((line) => line.startsWith("retired_hold_parked "))).toBe(false);
 	} finally {
 		await f.manager.stop();
@@ -1842,6 +1858,156 @@ test("relay unavailable escalation measures time from the first failure, not the
 	}
 });
 
+test("a torn relay is not retried for status until it reconnects, and the outage logs once (#969)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("relay-down-epoch", { heldForMs: MINUTE, live: true, clock });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		const handle = [...f.port.getTailHandles(f.binding.sessionId)][0] as ScriptedTailHandle | undefined;
+		expect(handle).toBeDefined();
+		const status = f.port.status.bind(f.port);
+		let relayReads = 0;
+		let cliReads = 0;
+		f.port.status = async (input) => {
+			if (input.opRef !== f.heldOpRef) return await status(input);
+			if (input.relay) {
+				relayReads++;
+				throw new RelayClosedError(f.binding.sessionId, "relay unavailable", false);
+			}
+			cliReads++;
+			return await status(input);
+		};
+		const unavailableLogs = () =>
+			f.logs.filter((line) => line.startsWith("status_relay_unavailable ") && line.includes(`opRef=${f.heldOpRef}`));
+		for (let i = 0; i < 5; i++) {
+			await clock.advance(30_000);
+			await f.manager.reconcile(f.originKey);
+		}
+		expect(relayReads).toBe(1);
+		expect(cliReads).toBeGreaterThanOrEqual(5);
+		expect(unavailableLogs()).toHaveLength(1);
+		// The relay evidence streak (#766) still starts at the first failure.
+		expect(f.db.core.metaGet(`relay_unavailable:${f.heldOpRef}`)).toBeDefined();
+
+		// A reconnect under a new epoch earns exactly one more relay attempt.
+		handle!.reconnect();
+		for (let i = 0; i < 3; i++) {
+			await clock.advance(30_000);
+			await f.manager.reconcile(f.originKey);
+		}
+		expect(relayReads).toBe(2);
+		// Same streak: the tracker was never cleared, so no second log line.
+		expect(unavailableLogs()).toHaveLength(1);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a timed-out relay status read is retried on the next sweep instead of skipping the epoch (#969)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("relay-down-timeout", { heldForMs: MINUTE, live: true, clock });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		const status = f.port.status.bind(f.port);
+		let relayReads = 0;
+		let cliReads = 0;
+		let relayMode: "timeout" | "ok" = "timeout";
+		f.port.status = async (input) => {
+			if (input.opRef !== f.heldOpRef) return await status(input);
+			if (input.relay) {
+				relayReads++;
+				// A slow reply leaves the stream open: this is not a closure.
+				if (relayMode === "timeout")
+					throw new RelayRequestTimeoutError(f.binding.sessionId, `gw-${relayReads}`, 300_000);
+				return await status(input);
+			}
+			cliReads++;
+			return await status(input);
+		};
+		const trackerKey = `relay_unavailable:${f.heldOpRef}`;
+		const unavailableLogs = () =>
+			f.logs.filter((line) => line.startsWith("status_relay_unavailable ") && line.includes(`opRef=${f.heldOpRef}`));
+
+		await clock.advance(30_000);
+		await f.manager.reconcile(f.originKey);
+		expect(relayReads).toBeGreaterThan(0);
+		expect(cliReads).toBeGreaterThanOrEqual(1);
+		const firstTs = f.db.core.metaGet(trackerKey);
+		expect(firstTs).toBeDefined();
+		expect(unavailableLogs()).toHaveLength(1);
+
+		// A successful relay read clears the outage evidence; the next sweep probes the relay again.
+		relayMode = "ok";
+		const readsBeforeSuccess = relayReads;
+		await clock.advance(30_000);
+		await f.manager.reconcile(f.originKey);
+		expect(relayReads).toBeGreaterThan(readsBeforeSuccess);
+		expect(f.db.core.metaGet(trackerKey)).toBeUndefined();
+		expect(unavailableLogs()).toHaveLength(1);
+
+		// A second outage starts a fresh streak with a new timestamp and a second warning.
+		relayMode = "timeout";
+		const readsBeforeSecondOutage = relayReads;
+		await clock.advance(30_000);
+		await f.manager.reconcile(f.originKey);
+		expect(relayReads).toBeGreaterThan(readsBeforeSecondOutage);
+		const secondTs = f.db.core.metaGet(trackerKey);
+		expect(secondTs).toBeDefined();
+		expect(Number.parseInt(secondTs!, 10)).toBeGreaterThan(Number.parseInt(firstTs!, 10));
+		expect(unavailableLogs()).toHaveLength(2);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a bound turn whose stream is lost without a dead notice still records relay outage evidence (#969)", async () => {
+	const clock = new VirtualClock();
+	const heldMs = 10 * MINUTE;
+	const f = await heldOrigin("relay-stream-lost", { heldForMs: heldMs, live: true, clock });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		const trackerKey = `relay_unavailable:${f.heldOpRef}`;
+		expect(f.db.core.metaGet(trackerKey)).toBeUndefined();
+		const handle = [...f.port.getTailHandles(f.binding.sessionId)][0] as ScriptedTailHandle | undefined;
+		expect(handle).toBeDefined();
+		// The stream is gone and no reopen, lost, or dead notice arrives: the epoch is undefined.
+		handle!.disconnect();
+		const status = f.port.status.bind(f.port);
+		let relayReads = 0;
+		f.port.status = async (input) => {
+			if (input.opRef !== f.heldOpRef) return await status(input);
+			if (input.relay) {
+				relayReads++;
+				throw new Error("relay probe without a stream");
+			}
+			return await status(input);
+		};
+		await clock.advance(30_000);
+		const lostAt = clock.managerOptions().now();
+		await f.manager.reconcile(f.originKey);
+		// A scheduled recheck may observe the loss first; either way the streak starts before this sweep.
+		const recorded = f.db.core.metaGet(trackerKey);
+		expect(recorded).toBeDefined();
+		expect(Number.parseInt(recorded!, 10)).toBeLessThanOrEqual(lostAt);
+		expect(relayReads).toBe(0);
+		expect(f.logs.filter((line) => line.startsWith("status_relay_unavailable "))).toHaveLength(1);
+		// CLI in_flight alone would suppress the hold forever; the loss evidence escalates it.
+		for (let i = 0; i < 11; i++) {
+			for (let j = 0; j < 2; j++) {
+				await clock.advance(30_000);
+				await f.manager.reconcile(f.originKey);
+			}
+		}
+		expect(f.notices).toHaveLength(1);
+		expect(f.notices[0]?.reason).toBe(UNRESOLVED_HOLD_ESCALATED);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
 test("a dead relay (onRelayDead) followed only by CLI-only status probes still escalates after unresolvedHoldMs (#766)", async () => {
 	const clock = new VirtualClock();
 	const heldMs = 10 * MINUTE; // Hold will escalate after 10 minutes
@@ -2175,3 +2341,927 @@ for (const [label, operationRef] of [
 		});
 	}
 }
+
+/** The #859 shape: a stale escalated retired hold whose status is forever unreadable. */
+function staleHold(f: Awaited<ReturnType<typeof heldOrigin>>): void {
+	f.port.attachTail = async () => {
+		throw endpointStale();
+	};
+	f.port.status = async () => {
+		throw endpointStale();
+	};
+}
+
+test("a stale escalated retired hold past retiredHoldAbandonMs drains and its marker stays durable (#859)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("restart-drain-stale-aged", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeDefined();
+		expect(f.notices).toHaveLength(1);
+		// The abandonment window must elapse before the drain may pass: the user
+		// was told at escalation, but the fence stays inside retiredHoldAbandonMs.
+		await expect(f.manager.drainForRestart("stale-aged-early-drain", 20)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("stale-aged-early-drain")).resolves.toBe(true);
+		await sweepMinutes(clock, f.manager, f.originKey, 121);
+		const mark = f.db.core.metaGet(`retired-hold-dead-since:${f.heldOpRef}`);
+		expect(mark).toBeDefined();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		// A send-attempted unknown hold still requires positive host-exit proof;
+		// only then may the aged drain pass.
+		await expect(f.manager.drainForRestart("stale-aged-drain", 20)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("stale-aged-drain")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("stale-aged-exit-drain", 20)).resolves.toBe("drained");
+		// The drain exempts, it never settles: recovery must still readopt the hold
+		// from its durable marker and pending trigger after the restart.
+		expect(f.db.inbox.turnRow(f.heldOpRef)).toMatchObject({ state: "pending", turn_state: "bound" });
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		await f.manager.stop();
+		const restarted = f.startManager();
+		try {
+			await restarted.recover();
+			expect(f.logs.some((line) => line.includes("reason=unresolved_hold_readopted"))).toBe(true);
+			// A readopted detached hold on a dead host whose status stays unreadable
+			// must still exempt past its bound (the bound is durable, not per-actor).
+			await expect(restarted.drainForRestart("readopted-stale-drain", 20)).resolves.toBe("drained");
+			expect(f.port.sendAttempts).toHaveLength(0);
+		} finally {
+			await restarted.stop();
+		}
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("an aged send-attempted unknown hold blocks drain until producer exit (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("restart-drain-send-attempted", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		await sweepMinutes(clock, f.manager, f.originKey, 121);
+		// A lost ACK may still have a live producer on a restart that kills its
+		// process mid-flight: the aged exemption must require positive host exit.
+		await expect(f.manager.drainForRestart("attempted-aged", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("attempted-aged")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("attempted-exit", 35)).resolves.toBe("drained");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a timed-out drain names blocking holds without settling them (#859)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("restart-drain-report", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		await expect(f.manager.drainForRestart("reported-drain", 20)).resolves.toBe("timed_out");
+		// The cancel status names the blocking origin and opRef without probing again.
+		const blockers = f.manager.lastDrainBlockers;
+		expect(blockers).toHaveLength(1);
+		expect(blockers[0]).toMatchObject({
+			originKey: f.originKey,
+			opRef: f.heldOpRef,
+			sessionId: f.binding.sessionId,
+			escalated: true,
+			wouldBlockDrain: true,
+		});
+		expect(blockers[0]!.heldForMs).toBeDefined();
+
+		// The operator list shows the same hold, and a stale-status exemption is
+		// not reported as drain-blocking once its bound elapsed.
+		await sweepMinutes(clock, f.manager, f.originKey, 121);
+		await expect(f.manager.cancelRestartDrain("reported-drain")).resolves.toBe(true);
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds).toHaveLength(1);
+		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, escalated: true, wouldBlockDrain: true });
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("aged-reported-drain", 20)).resolves.toBe("drained");
+
+		expect(f.db.inbox.turnRow(f.heldOpRef)?.turn_state).not.toBe("done");
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		expect(f.port.sendAttempts.filter((send) => send.opRef === f.heldOpRef)).toHaveLength(0);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("durable hold pages bound serialized data and only probe the requested page", async () => {
+	const f = await heldOrigin("page", { heldForMs: 11 * MINUTE, live: false, newerMessage: false });
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		for (const opRef of ["000-a", "000-b"]) {
+			const originKey = `loopback/loopback/${opRef}`;
+			const receivedAt = new Date().toISOString();
+			f.db.transaction((tx) => {
+				f.db.inbox.enqueue(tx, { messageId: opRef, originKey, originRefJson: "{}", body: "held", receivedAt });
+				f.db.inbox.bindTurn(tx, {
+					messageId: opRef,
+					originKey,
+					epoch: 0,
+					opRef,
+					sessionId: "s".repeat(300_000),
+					dispatchedAt: receivedAt,
+				});
+				f.db.core.metaSet(`escalated-hold:${opRef}`, "1");
+			});
+		}
+		let probes = 0;
+		f.port.status = async () => {
+			probes++;
+			throw endpointStale();
+		};
+		const first = await f.manager.listHoldPage(0, 20);
+		expect(first.holds.map((h) => h.opRef)).toEqual(["000-a"]);
+		expect(first.nextOffset).toBe(1);
+		expect((await f.manager.listHoldPage(1, 1)).nextOffset).toBe(2);
+		expect(probes).toBe(0);
+		const last = await f.manager.listHoldPage(2, 1);
+		expect(last.holds.map((h) => h.opRef)).toEqual([f.heldOpRef]);
+		expect(last.nextOffset).toBeUndefined();
+		expect(probes).toBe(1);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a lost ACK escalated in flight still requires exit after restart and aging (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("lost-ack-escalation", {
+		heldForMs: 11 * MINUTE,
+		live: true,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	// Dispatch m-next normally, but lose the receipt after admission.
+	f.db.transaction((tx) => f.db.inbox.turnComplete(tx, f.heldOpRef, "no_delivery"));
+	const opRef = personaTurnOpRef("hold-test", f.originKey, 0, "m-next");
+	f.port.send = async (input) => {
+		input.beforeWrite?.();
+		f.port.seedAcceptedSend(input);
+		throw new Error("ACK lost after admission");
+	};
+	const status = f.port.status.bind(f.port);
+	f.port.status = async (input) => {
+		if (input.relay) throw new RelayClosedError(input.sessionId, "relay unavailable", false);
+		const report = await status(input);
+		// Only the CLI probe that triggers escalation sees the running operation.
+		if (report.status.status === "in_flight") staleHold(f);
+		return report;
+	};
+	f.port.unknownOps.add(opRef);
+	try {
+		await f.manager.notifyInbound(f.originKey);
+		await f.manager.reconcile(f.originKey);
+		await clock.advance(11 * MINUTE);
+		expect(f.db.inbox.turnRow(opRef)?.turn_state).toBe("bound");
+		expect(f.db.core.metaGet(`relay_unavailable:${opRef}`)).toBeDefined();
+		expect(f.db.core.metaGet(`escalated-hold:${opRef}`)).toBeUndefined();
+		f.port.unknownOps.delete(opRef);
+		await f.manager.reconcile(f.originKey);
+		expect(f.db.inbox.turnRow(opRef)?.turn_state).toBe("bound");
+		expect(f.db.core.metaGet(`escalated-hold:${opRef}`)).toBe("1");
+	} finally {
+		await f.manager.stop();
+	}
+	const restarted = f.startManager();
+	try {
+		await restarted.recover();
+		await clock.advance(121 * MINUTE);
+		await expect(restarted.drainForRestart("lost-ack", 35)).resolves.toBe("timed_out");
+		await expect(restarted.cancelRestartDrain("lost-ack")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		// The persisted active fence survives host exit until a matching terminal report.
+		await expect(restarted.drainForRestart("lost-ack-hot-exit", 35)).resolves.toBe("timed_out");
+		await expect(restarted.cancelRestartDrain("lost-ack-hot-exit")).resolves.toBe(true);
+		f.port.status = async () => ({
+			operationRef: opRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		await expect(restarted.drainForRestart("lost-ack-terminal", 35)).resolves.toBe("drained");
+	} finally {
+		await restarted.stop();
+	}
+});
+
+test("legacy accepted hold restores the active fence and requires matching terminal evidence", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("legacy-accepted", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	// Legacy recovery persisted accepted after observing a nonterminal producer
+	// status, without recording the newer durable fence metadata.
+	f.db.transaction((tx) => {
+		expect(f.db.inbox.turnAccept(tx, f.heldOpRef)).toBe(true);
+		f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+		f.db.bindings.rotateEpoch(tx, f.originKey);
+	});
+	staleHold(f);
+	try {
+		expect((await f.manager.listHoldPage(0, 1)).holds).toMatchObject([
+			{ opRef: f.heldOpRef, turnState: "accepted", wouldBlockDrain: true },
+		]);
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		// A matching terminal observation plus host-exit proof is reflected in the
+		// diagnostic result without clearing the durable active fence.
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		f.port.setHostExited(f.binding.sessionId, true);
+		expect((await f.manager.listHoldPage(0, 20)).holds[0]).toMatchObject({
+			opRef: f.heldOpRef,
+			wouldBlockDrain: false,
+		});
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		f.port.setHostExited(f.binding.sessionId, false);
+		await clock.advance(121 * MINUTE);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("timed_out");
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("legacy")).resolves.toBe(true);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("legacy", 35)).resolves.toBe("drained");
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+for (const evidence of ["accepted", "mismatch", "pending"] as const) {
+	test(`aged hold fails closed on ${evidence} evidence (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`aged-${evidence}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		staleHold(f);
+		try {
+			await f.manager.recover();
+			await clock.advance(121 * MINUTE);
+			let probes = 0;
+			f.port.status = async () => {
+				probes++;
+				if (evidence === "pending") return new Promise<never>(() => {});
+				if (evidence === "mismatch")
+					return { operationRef: "another", status: { status: "unknown" }, summaryCompleted: false };
+				if (probes > 1) throw endpointStale();
+				return { operationRef: f.heldOpRef, status: { status: "accepted" }, summaryCompleted: false };
+			};
+			await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
+			if (evidence === "pending") expect(probes).toBe(1);
+			if (evidence === "accepted") {
+				expect(probes).toBeGreaterThan(1);
+				expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
+				f.port.status = async () => ({
+					operationRef: f.heldOpRef,
+					status: { status: "terminal_ok" },
+					summaryCompleted: true,
+				});
+				await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("timed_out");
+				f.port.setHostExited(f.binding.sessionId, true);
+				await expect(f.manager.drainForRestart("probe", 35)).resolves.toBe("drained");
+			}
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+test("late active evidence on an aged hold blocks an unreadable drain retry (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("aged-late-active-probe", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		await clock.advance(121 * MINUTE);
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let probes = 0;
+		let completed = false;
+		f.port.status = async () => {
+			probes++;
+			if (probes > 1) throw endpointStale();
+			await promise;
+			completed = true;
+			return { operationRef: f.heldOpRef, status: { status: "in_flight" }, summaryCompleted: false };
+		};
+		await expect(f.manager.drainForRestart("late-active-first", 35)).resolves.toBe("timed_out");
+		expect(probes).toBe(1);
+		expect(completed).toBe(false);
+		await expect(f.manager.cancelRestartDrain("late-active-first")).resolves.toBe(true);
+		// An unreadable retry must not overtake the still-pending active response;
+		// while it is outstanding, restarts stay fenced without a second status read.
+		await expect(f.manager.drainForRestart("late-active-overlap", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		expect(probes).toBe(1);
+		await expect(f.manager.cancelRestartDrain("late-active-overlap")).resolves.toBe(true);
+		resolve();
+		await until(() => completed);
+		const beforeRetry = probes;
+		await expect(f.manager.drainForRestart("late-active-retry", 35)).resolves.toBe("timed_out");
+		expect(probes).toBeGreaterThan(beforeRetry);
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a timed-out ops.holds probe keeps restart readiness fenced until it settles (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("hold-probe-pending", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		await clock.advance(121 * MINUTE);
+		const { promise, resolve } = Promise.withResolvers<void>();
+		let statusCalls = 0;
+		f.port.status = async () => {
+			statusCalls++;
+			if (statusCalls === 1) {
+				await promise;
+				return { operationRef: f.heldOpRef, status: { status: "in_flight" }, summaryCompleted: false };
+			}
+			return { operationRef: f.heldOpRef, status: { status: "unknown" }, summaryCompleted: false };
+		};
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
+		expect(statusCalls).toBe(1);
+		// The diagnostic probe is still pending: a quick unknown report plus host exit
+		// must not declare readiness while active evidence may still arrive.
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("hold-probe-pending", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("hold-probe-pending")).resolves.toBe(true);
+		resolve();
+		await until(() => f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`) === "active");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("hold-probe-settled", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("hold-probe-settled")).resolves.toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("restart drain blocks a durable active fence left by an unadopted recovery hold (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("unadopted-active-fence", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "in_flight" },
+			summaryCompleted: false,
+		});
+		await f.manager.recover();
+		expect(f.db.inbox.nonterminalTurns(f.originKey)).toHaveLength(1);
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		await expect(f.manager.drainForRestart("unadopted-active", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("unadopted-active")).resolves.toBe(true);
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: true,
+		});
+		await expect(f.manager.drainForRestart("unadopted-terminal", 35)).resolves.toBe("drained");
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("ordinary active recovery stamps legacy escalated holds (#860)", async () => {
+	const f = await heldOrigin("legacy-active", { heldForMs: 11 * MINUTE, live: true, newerMessage: false });
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+	try {
+		await f.manager.recover();
+		expect(Number(f.db.core.metaGet(`retired-hold-first-seen:${f.heldOpRef}`))).toBeGreaterThan(0);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+for (const active of ["accepted", "in_flight"] as const) {
+	test(`operator hold retains ${active} across inspect and endpoint failure (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`operator-${active}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		f.db.core.metaSet(`escalated-hold:${f.heldOpRef}`, "1");
+		staleHold(f);
+		f.port.inspect = async () => {
+			throw endpointStale();
+		};
+		let reads = 0;
+		f.port.status = async () => {
+			if (reads++) throw endpointStale();
+			return { operationRef: f.heldOpRef, status: { status: active }, summaryCompleted: false };
+		};
+		try {
+			await f.manager.recover();
+			expect(f.logs).toContainEqual(expect.stringContaining("reason=unresolved_hold_readopted"));
+			await clock.advance(121 * MINUTE);
+			await expect(f.manager.drainForRestart("operator-drain", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+for (const active of ["accepted", "in_flight"] as const) {
+	test(`declined operator hold preserves ${active} producer evidence for aged drain (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`declined-hold-${active}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: active },
+			summaryCompleted: false,
+		});
+		f.port.attachTail = async () => {
+			throw endpointStale();
+		};
+		try {
+			await f.manager.recover();
+			// Escalation reads the same active status again and declines to rotate a
+			// live producer, but the observation must stay durable.
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeUndefined();
+			expect(f.logs.some((line) => line.startsWith("recovery_hold_escalated"))).toBe(false);
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "unknown" },
+				summaryCompleted: false,
+			});
+			await f.manager.recover();
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+			await sweepMinutes(clock, f.manager, f.originKey, 121);
+			await expect(f.manager.drainForRestart("declined-hold", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			await expect(f.manager.cancelRestartDrain("declined-hold")).resolves.toBe(true);
+			f.port.setHostExited(f.binding.sessionId, true);
+			await expect(f.manager.drainForRestart("declined-hold-exit", 35)).resolves.toBe("timed_out");
+			await expect(f.manager.cancelRestartDrain("declined-hold-exit")).resolves.toBe(true);
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "terminal_ok" },
+				summaryCompleted: false,
+			});
+			await expect(f.manager.drainForRestart("declined-hold-terminal", 35)).resolves.toBe("drained");
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+for (const source of ["drain", "reconcile"] as const) {
+	test(`active evidence from ${source} survives the age cutoff (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`cutoff-${source}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		staleHold(f);
+		try {
+			await f.manager.recover();
+			await clock.advance(119 * MINUTE);
+			let reads = 0;
+			f.port.status = async () => {
+				reads++;
+				return { operationRef: f.heldOpRef, status: { status: "in_flight" }, summaryCompleted: false };
+			};
+			if (source === "drain") {
+				await expect(f.manager.drainForRestart("before", 35)).resolves.toBe("timed_out");
+				await f.manager.cancelRestartDrain("before");
+			} else {
+				// Status succeeds but the relay remains detached.
+				await expect(f.manager.reconcile(f.originKey)).rejects.toMatchObject({ code: "endpoint_stale" });
+			}
+			expect(reads).toBeGreaterThan(0);
+			f.port.status = async () => {
+				throw endpointStale();
+			};
+			await clock.advance(2 * MINUTE);
+			await expect(f.manager.drainForRestart("after", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+test("ops.holds diagnostics do not persist producer evidence that later blocks drain (#860)", async () => {
+	const f = await heldOrigin("observational-holds", { heldForMs: 11 * MINUTE, live: false, newerMessage: false });
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "in_flight" },
+			summaryCompleted: false,
+		});
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds[0]).toMatchObject({ opRef: f.heldOpRef, wouldBlockDrain: true });
+		// The diagnostic probe must preserve the only matching active observation:
+		// later unknown status plus host exit cannot drain without terminal evidence.
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("observational-held-after-unknown", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("observational-held-after-unknown")).resolves.toBe(true);
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("an aged in_flight hold is reported as blocking in both lastDrainBlockers and ops.holds (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("aged-inflight-reporting", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		// First drain attempt: status unreadable, hold blocks.
+		await expect(f.manager.drainForRestart("aged-inflight-report-drain", 20)).resolves.toBe("timed_out");
+		// Advance past the age threshold.
+		await clock.advance(121 * MINUTE);
+		// Now make the status readable as in_flight (host revived).
+		f.port.status = async (input) => {
+			if (input.opRef === f.heldOpRef) {
+				return {
+					operationRef: f.heldOpRef,
+					status: { status: "in_flight" as const },
+					summaryCompleted: false,
+				};
+			}
+			throw endpointStale();
+		};
+		// Cancel the first drain before trying again.
+		expect((await f.manager.listHoldPage(0, 20)).holds[0]?.wouldBlockDrain).toBe(true);
+		await expect(f.manager.cancelRestartDrain("aged-inflight-report-drain")).resolves.toBe(true);
+		// Second drain attempt: status now shows in_flight (host revived).
+		// Drain times out because hold still blocks (cached verdict says blocked).
+		await expect(f.manager.drainForRestart("aged-inflight-report-drain-2", 20)).resolves.toBe("timed_out");
+		// Verify lastDrainBlockers reports the aged in_flight hold as blocking
+		const blockers = f.manager.lastDrainBlockers;
+		expect(blockers).toHaveLength(1);
+		expect(blockers[0]).toMatchObject({
+			originKey: f.originKey,
+			opRef: f.heldOpRef,
+			escalated: true,
+			wouldBlockDrain: true,
+		});
+		// Verify ops.holds also reports it as blocking (even without fresh probe)
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds).toHaveLength(1);
+		expect(holds[0]).toMatchObject({
+			opRef: f.heldOpRef,
+			escalated: true,
+			wouldBlockDrain: true,
+		});
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("a fresh, live unsettled turn still blocks the restart drain past any bound (#859)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("restart-drain-fresh-live", {
+		heldForMs: 11 * MINUTE,
+		live: true,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	f.port.seedAcceptedSend({ sessionId: f.binding.sessionId, repo: "", text: "", opRef: f.heldOpRef });
+	try {
+		await f.manager.recover();
+		// Still tracked, still readable, nothing stale about it: escalation never
+		// happened and the op keeps reporting in_flight.
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeUndefined();
+		expect(f.db.inbox.turnRow(f.heldOpRef)?.turn_state).toBe("accepted");
+		const drain = f.manager.drainForRestart("fresh-live-drain", 1_000);
+		const outcome = await Promise.race([drain.then((value) => value), Bun.sleep(250).then(() => "pending")]);
+		expect(outcome).toBe("pending");
+		await expect(drain).resolves.toBe("timed_out");
+		expect(f.answers).toHaveLength(0);
+		expect(f.db.inbox.turnRow(f.heldOpRef)?.turn_state).toBe("accepted");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("an aged escalated hold whose status is in_flight still blocks the drain (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("restart-drain-aged-inflight", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		// First drain attempt: status unreadable, hold blocks.
+		await expect(f.manager.drainForRestart("aged-inflight-drain", 20)).resolves.toBe("timed_out");
+		// Advance past the age threshold.
+		await clock.advance(121 * MINUTE);
+		// Now make the status readable as in_flight (host revived).
+		// Keep attachTail as failing (detached hold), but make status readable.
+		f.port.status = async (input) => {
+			if (input.opRef === f.heldOpRef) {
+				return {
+					operationRef: f.heldOpRef,
+					status: { status: "in_flight" as const },
+					summaryCompleted: false,
+				};
+			}
+			throw endpointStale();
+		};
+		// Second drain attempt: status now shows in_flight (host revived).
+		// Even though the hold is now aged, the latest probe found it in_flight (live).
+		// The drain must still timeout, it cannot skip the hold just because it's old.
+		await expect(f.manager.drainForRestart("aged-inflight-drain", 20)).resolves.toBe("timed_out");
+		// Verify the hold is still escalated (not exempted just for being old).
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		// Verify reporting: even though aged, an in_flight hold must report as wouldBlockDrain: true
+		const blockers = f.manager.lastDrainBlockers;
+		expect(blockers).toHaveLength(1);
+		expect(blockers[0]).toMatchObject({
+			originKey: f.originKey,
+			opRef: f.heldOpRef,
+			escalated: true,
+			wouldBlockDrain: true,
+		});
+		// Verify ops.holds also reports it as wouldBlockDrain: true
+		const { holds } = await f.manager.listHoldPage(0, 20);
+		expect(holds).toHaveLength(1);
+		expect(holds[0]).toMatchObject({
+			opRef: f.heldOpRef,
+			escalated: true,
+			wouldBlockDrain: true,
+		});
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+test("legacy bound hold restores the active fence and requires matching terminal evidence (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("legacy-bound-provenance", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+		provenance: false,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		expect(f.db.core.metaGet(`retired-hold-activity-provenance:${f.heldOpRef}`)).toBeUndefined();
+		// Base drain probes observed accepted/in-flight status without persisting
+		// evidence; a legacy bound trigger must restore the active fence.
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		await clock.advance(121 * MINUTE);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("legacy-bound-aged", 35)).resolves.toBe("timed_out");
+		expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+		await expect(f.manager.cancelRestartDrain("legacy-bound-aged")).resolves.toBe(true);
+		f.port.setHostExited(f.binding.sessionId, true);
+		await expect(f.manager.drainForRestart("legacy-bound-exit", 35)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("legacy-bound-exit")).resolves.toBe(true);
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "terminal_ok" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("legacy-bound-terminal", 35)).resolves.toBe("drained");
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+	} finally {
+		await f.manager.stop();
+	}
+});
+
+for (const observed of ["accepted", "in_flight", "terminal_ok"] as const) {
+	test(`fresh escalation probe persists ${observed} evidence for aged drain (#860)`, async () => {
+		const clock = new VirtualClock();
+		const f = await heldOrigin(`fresh-probe-${observed}`, {
+			heldForMs: 11 * MINUTE,
+			live: false,
+			newerMessage: false,
+			clock,
+			retiredHoldAbandonMs: 120 * MINUTE,
+		});
+		let reads = 0;
+		f.port.status = async () => {
+			reads++;
+			return {
+				operationRef: f.heldOpRef,
+				status: { status: reads === 1 ? "unknown" : observed },
+				summaryCompleted: false,
+			};
+		};
+		f.port.attachTail = async () => {
+			throw endpointStale();
+		};
+		try {
+			// First recovery reads unknown, then the escalation's fresh probe sees the
+			// operation's evidence and declines to rotate. That evidence must persist.
+			await f.manager.recover();
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBeUndefined();
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe(
+				observed === "terminal_ok" ? "terminal" : "active",
+			);
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "unknown" },
+				summaryCompleted: false,
+			});
+			await f.manager.recover();
+			expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+			await sweepMinutes(clock, f.manager, f.originKey, 121);
+			await expect(f.manager.drainForRestart("fresh-probe", 35)).resolves.toBe("timed_out");
+			expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			await expect(f.manager.cancelRestartDrain("fresh-probe")).resolves.toBe(true);
+			f.port.setHostExited(f.binding.sessionId, true);
+			if (observed === "terminal_ok") {
+				await expect(f.manager.drainForRestart("fresh-probe-exit", 35)).resolves.toBe("drained");
+			} else {
+				await expect(f.manager.drainForRestart("fresh-probe-active-fence", 35)).resolves.toBe("timed_out");
+				expect(f.manager.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+				await expect(f.manager.cancelRestartDrain("fresh-probe-active-fence")).resolves.toBe(true);
+				f.port.status = async () => ({
+					operationRef: f.heldOpRef,
+					status: { status: "terminal_ok" },
+					summaryCompleted: false,
+				});
+				await expect(f.manager.drainForRestart("fresh-probe-terminal", 35)).resolves.toBe("drained");
+				expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+			}
+		} finally {
+			await f.manager.stop();
+		}
+	});
+}
+
+test("recovered hold restores the durable active fence until matching terminal evidence (#860)", async () => {
+	const clock = new VirtualClock();
+	const f = await heldOrigin("recovered-active-fence", {
+		heldForMs: 11 * MINUTE,
+		live: false,
+		newerMessage: false,
+		clock,
+		retiredHoldAbandonMs: 120 * MINUTE,
+	});
+	staleHold(f);
+	try {
+		await f.manager.recover();
+		expect(f.db.core.metaGet(`escalated-hold:${f.heldOpRef}`)).toBe("1");
+		f.port.status = async () => ({
+			operationRef: f.heldOpRef,
+			status: { status: "in_flight" },
+			summaryCompleted: false,
+		});
+		await expect(f.manager.drainForRestart("persist-active", 35)).resolves.toBe("timed_out");
+		await expect(f.manager.cancelRestartDrain("persist-active")).resolves.toBe(true);
+		expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+		await f.manager.stop();
+		const restarted = f.startManager();
+		try {
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "unknown" },
+				summaryCompleted: false,
+			});
+			await restarted.recover();
+			await clock.advance(121 * MINUTE);
+			f.port.setHostExited(f.binding.sessionId, true);
+			await expect(restarted.drainForRestart("recovered-active-unknown", 35)).resolves.toBe("timed_out");
+			expect(restarted.lastDrainBlockers[0]?.opRef).toBe(f.heldOpRef);
+			await expect(restarted.cancelRestartDrain("recovered-active-unknown")).resolves.toBe(true);
+			f.port.status = async () => ({
+				operationRef: "another-op",
+				status: { status: "terminal_ok" },
+				summaryCompleted: false,
+			});
+			await expect(restarted.drainForRestart("recovered-active-mismatch", 35)).resolves.toBe("timed_out");
+			await expect(restarted.cancelRestartDrain("recovered-active-mismatch")).resolves.toBe(true);
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("active");
+			f.port.status = async () => ({
+				operationRef: f.heldOpRef,
+				status: { status: "terminal_ok" },
+				summaryCompleted: false,
+			});
+			await expect(restarted.drainForRestart("recovered-active-terminal", 35)).resolves.toBe("drained");
+			expect(f.db.core.metaGet(`retired-hold-requires-exit:${f.heldOpRef}`)).toBe("terminal");
+		} finally {
+			await restarted.stop();
+		}
+	} finally {
+		await f.manager.stop();
+	}
+});
