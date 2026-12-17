@@ -224,6 +224,7 @@ for (const state of ["bound", "accepted"] as const) {
 		raw.exec(
 			"ALTER TABLE inbound_messages DROP COLUMN send_attempted_at; ALTER TABLE inbound_messages DROP COLUMN send_context_json",
 		);
+		raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 		raw.exec("DELETE FROM schema_migrations WHERE version >= 39");
 		raw.close();
 

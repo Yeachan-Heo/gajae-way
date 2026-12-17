@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -541,6 +541,13 @@ test("cursor file survives an interrupted persist without truncation", async () 
 	expect(await loadRecoveryCursors(path)).toEqual(cursorState({ c: "777" }));
 });
 
+const gateways: ReconnectingGateway[] = [];
+
+afterEach(() => {
+	// Unref'ed retries still run while other suites are active, logging and recreating cursor files.
+	for (const gateway of gateways.splice(0)) gateway.cancelRecoveryRetry();
+});
+
 /** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
 function wiredGateway(
 	channel: RecoverableChannel,
@@ -550,7 +557,7 @@ function wiredGateway(
 	getBotUser: () => unknown = () => bot,
 	prepareImages?: typeof prepareDiscordImages,
 ): ReconnectingGateway {
-	return new ReconnectingGateway(
+	const gateway = new ReconnectingGateway(
 		"socket",
 		{ channels: { fetch: async () => channel } },
 		{ tokenFile: "token", token: "redacted", configPath: "config", channels } as never,
@@ -564,6 +571,8 @@ function wiredGateway(
 		undefined,
 		prepareImages,
 	);
+	gateways.push(gateway);
+	return gateway;
 }
 
 /**
@@ -806,6 +815,20 @@ test("an unclassifiable failure never advances the cursor and is never dead-lett
 	const state = await loadRecoveryCursors(cursorPath);
 	expect(BigInt(state.recoveredThrough["channel-1"] ?? "0") < BigInt(inbound.id)).toBe(true);
 	expect(state.deadLetters).toEqual([]);
+});
+
+test("cancelling recovery prevents a pending retry from fetching after teardown", async () => {
+	const channel = fakeChannel([message(snowflakeFromTimestamp(Date.now() - 60_000))]);
+	let botUser: unknown;
+	const cursorPath = join(home, "cancel-retry", "recovery-cursor.json");
+	const gateway = wiredGateway(channel, { request: async () => ({}) }, cursorPath, { "channel-1": {} }, () => botUser);
+	await gateway.recoverMissedMessages();
+	expect(gateway.recoveryRetryPending).toBe(true);
+	gateway.cancelRecoveryRetry();
+	botUser = bot;
+	await settle(RECOVERY_RETRY_BASE_MS + 200);
+	expect(gateway.recoveryRetryPending).toBe(false);
+	expect(channel.fetches).toHaveLength(0);
 });
 
 test("a scheduled retry that cannot proceed reschedules itself", async () => {

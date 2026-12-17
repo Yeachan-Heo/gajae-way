@@ -22,6 +22,8 @@ export interface Column<T> {
 	readonly name: string;
 	/** Raw value used verbatim by `--json` projection. */
 	readonly value: (row: T, index: number) => unknown;
+	/** Optional table-only presentation; never changes JSON projection. */
+	readonly display?: (row: T, index: number) => unknown;
 }
 
 export interface ListOptions {
@@ -99,7 +101,9 @@ export function renderTable<T>(
 ): string[] {
 	if (columns.length === 0) return ["(no columns)"];
 	const header = columns.map((column) => headerLabel(column.name));
-	const body = entries.map((entry) => columns.map((column) => formatCell(column.value(entry.row, entry.index))));
+	const body = entries.map((entry) =>
+		columns.map((column) => formatCell((column.display ?? column.value)(entry.row, entry.index))),
+	);
 	if (body.length === 0) return [header.join("  "), "(none)"];
 	const widths = header.map((cell, index) =>
 		Math.max(cell.length, ...body.map((row) => (row[index] as string).length)),
@@ -158,8 +162,26 @@ export const MONITOR_COLUMNS: readonly Column<MonitorListRow>[] = [
 		},
 	},
 	{ name: "events", value: (row) => [...row.monitor.eventTypes] },
+	{
+		name: "publication",
+		value: (row) => {
+			const pub = row.monitor.publication;
+			if (!pub) return null;
+			if (pub.kind === "none") return "none";
+			if (pub.kind === "owner") return "owner";
+			if (pub.kind === "target" && pub.target) return originKey(pub.target.origin);
+			return null;
+		},
+	},
 	{ name: "target", value: (row) => (row.monitor.channelTarget ? originKey(row.monitor.channelTarget.origin) : null) },
-	{ name: "reportTo", value: (row) => (row.monitor.reportTo ? originKey(row.monitor.reportTo) : null) },
+	{
+		name: "reportTo",
+		value: (row) => (row.monitor.reportTo ? originKey(row.monitor.reportTo) : null),
+		display: ({ monitor }) => {
+			if (monitor.reportTo === undefined && monitor.channelTarget) return "review";
+			return monitor.reportTo ? originKey(monitor.reportTo) : null;
+		},
+	},
 	{ name: "contextRollTokens", value: (row) => row.monitor.contextRollTokens ?? null },
 	{ name: "enabled", value: (row) => row.monitor.enabled },
 ];
