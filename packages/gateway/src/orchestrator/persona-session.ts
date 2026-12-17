@@ -3846,7 +3846,7 @@ class OriginActor {
 			}
 			return false;
 		}
-		this.#resolveOwedOnGatewayExit(sessionId);
+		this.#reportOwedOnHostExit(sessionId, "gateway_exit");
 		if (this.#observer?.sessionId === sessionId) await this.#closeObserver("host_terminated");
 		if (this.#hostSessionId === sessionId) this.#hostSessionId = undefined;
 		this.#manager.hostFreed();
@@ -4914,7 +4914,7 @@ class OriginActor {
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
-			if (live.live === false) this.#reportOwedOnHostGone(binding.sessionId, binding.epoch);
+			if (live.live === false) this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
 			if (live.live !== true || live.disowned) return;
 			let jobs = false;
 			try {
@@ -5019,36 +5019,34 @@ class OriginActor {
 	}
 
 	/**
-	 * The host exited while a settled yield still owed its continuation's report.
+	 * The bound host exited while a settled yield still owed its continuation's
+	 * report: on its own (`host_gone`) or ended by the gateway (`gateway_exit`).
 	 * The continuation may have written its answer before the exit, and the
-	 * session resumes from that history: report now, which consumes the debt so
-	 * it no longer pins the dead host (#993). A host the gateway is stopping is
-	 * not a spontaneous exit: #resolveOwedOnGatewayExit settles that debt.
+	 * session resumes from that history, so report now. That consumes the debt
+	 * durably, and it no longer pins the dead host (#993). A spontaneous-looking
+	 * exit of a host the gateway is stopping is reported by that stop's
+	 * confirmation instead.
 	 */
-	#reportOwedOnHostGone(sessionId: string, epoch: number): void {
-		if (this.#hostStopping(sessionId)) return;
+	#reportOwedOnHostExit(sessionId: string, reason: "host_gone" | "gateway_exit"): void {
+		if (reason === "host_gone" && this.#hostStopping(sessionId)) return;
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		if (binding?.sessionId !== sessionId) return;
 		const opRef = agentRunOwedOpRef(
 			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
 			sessionId,
-			epoch,
+			binding.epoch,
 		);
 		if (opRef === undefined || this.#owedTurnUnsettled(opRef)) return;
-		this.#enqueueAgentRunReport(sessionId, randomUUID(), true, "host_gone");
-	}
-
-	/**
-	 * The gateway ended the bound host to unblock a turn of its own, which
-	 * resumes the session with its history: that turn answers for whatever the
-	 * yield's continuation got done, so the debt is settled, not reported (#993).
-	 */
-	#resolveOwedOnGatewayExit(sessionId: string): void {
-		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
-		if (binding?.sessionId !== sessionId) return;
-		const owedKey = agentRunOwedKey(this.originKey);
-		const opRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), sessionId, binding.epoch);
-		if (opRef === undefined || this.#owedTurnUnsettled(opRef)) return;
-		this.#manager.database.core.metaDelete(owedKey);
-		this.#manager.log(`agent_run_owed_resolved origin=${this.originKey} session=${sessionId} reason=gateway_exit`);
+		if (!this.#manager.database.bindings.getOriginByKey(this.originKey)) {
+			// Nowhere to report to: the debt can never be paid, so it must not pin the host.
+			this.#manager.database.core.metaDelete(agentRunOwedKey(this.originKey));
+			this.#manager.log(
+				`agent_run_owed_dropped origin=${this.originKey} session=${sessionId} reason=${reason} detail=no_bound_origin`,
+				"warn",
+			);
+			return;
+		}
+		this.#enqueueAgentRunReport(sessionId, randomUUID(), true, reason);
 	}
 
 	/** A settled yield of this observer's session still owes its continuation report (#993). */
@@ -5198,7 +5196,7 @@ class OriginActor {
 		try {
 			const live = await this.#manager.port.liveness?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
 			if (live?.live === false || live?.disowned) {
-				if (live.live === false) this.#reportOwedOnHostGone(observer.sessionId, observer.epoch);
+				if (live.live === false) this.#reportOwedOnHostExit(observer.sessionId, "host_gone");
 				await this.#closeObserver("host_terminated");
 				return;
 			}
@@ -5614,7 +5612,7 @@ class OriginActor {
 		}
 		// Persist before observer, tail, status or lifecycle cleanup can yield.
 		if (!persistStalledExit(this.#manager.database, bound.stallExitOwner ?? exitOwner, result.outcome)) return false;
-		this.#resolveOwedOnGatewayExit(bound.sessionId);
+		this.#reportOwedOnHostExit(bound.sessionId, "gateway_exit");
 		const firstHostTermination = !bound.stallHostTerminated;
 		bound.stallHostTerminated = true;
 		if (this.#observer?.sessionId === bound.sessionId) await this.#closeObserver("host_terminated");
@@ -5790,8 +5788,26 @@ class OriginActor {
 		// only wakes a status reconcile. Treating it as tail evidence settled the turn
 		// with its last mid-work line as the answer (#228).
 		const ownedTerminal = ownedTerminalFrame(frame);
-		if (ownedTerminal && !bound.tailEvidenceUnavailable) bound.tailTerminalObserved = true;
+		if (ownedTerminal && !bound.tailEvidenceUnavailable) {
+			bound.tailTerminalObserved = true;
+			if (frame.rawKind === "agent_end" && bound.endedAtToolBoundary === true) this.#recordToolBoundaryEnd(bound);
+		}
 		if (ownedTerminal || frame.idle) await this.#reconcileBound(bound);
+	}
+
+	/**
+	 * The run ended on a tool result with no reply after it: a likely yield to
+	 * background work (#993). Persist that provenance before settlement can
+	 * await, so a gateway that stops first still recognises the yield on
+	 * recovery; settlement re-checks the receipt and deletes it for a non-yield.
+	 * Another settled yield's unreported debt is never overwritten.
+	 */
+	#recordToolBoundaryEnd(bound: BoundTurn): void {
+		if (bound.retired || this.#current !== bound) return;
+		const owedKey = agentRunOwedKey(this.originKey);
+		if (agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), bound.sessionId, bound.epoch) !== undefined)
+			return;
+		this.#manager.database.core.metaSet(owedKey, agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef));
 	}
 
 	async #onStall(
@@ -6139,6 +6155,7 @@ class OriginActor {
 						);
 					}
 				}
+				const toolBoundaryEnd = bound.tailTerminalObserved && bound.endedAtToolBoundary === true;
 				const yieldRecorded =
 					agentRunOwedOpRef(
 						this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
@@ -6148,7 +6165,7 @@ class OriginActor {
 				if (
 					report.status.receiptState === "missing" &&
 					report.status.outcome?.reason === "end_turn" &&
-					((bound.tailTerminalObserved && bound.endedAtToolBoundary === true) || yieldRecorded) &&
+					(toolBoundaryEnd || yieldRecorded) &&
 					!bound.retired &&
 					this.#current === bound
 				) {
@@ -6158,10 +6175,10 @@ class OriginActor {
 					// invite a duplicate of work that is still running (#993). Progress text
 					// the run wrote before its tools is still its reply; otherwise it posts
 					// nothing. The observer armed at settlement owns the continuation's
-					// report. The marker is durable before any settlement effect, so a
+					// report. The marker is durable from the tool-boundary end, so a
 					// restart that lost the relay evidence still recognises this yield.
 					this.#manager.log(
-						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${yieldRecorded ? "recorded" : "tool_boundary"} text=${text === undefined ? "none" : "interim"}`,
+						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${toolBoundaryEnd ? "tool_boundary" : "recorded"} text=${text === undefined ? "none" : "interim"}`,
 					);
 					if (!yieldRecorded)
 						this.#manager.database.core.metaSet(
@@ -7191,7 +7208,7 @@ class OriginActor {
 		}
 		// No awaited cleanup may precede the durable confirmation.
 		if (bound && !persistStalledExit(this.#manager.database, exitOwner, result.outcome)) return;
-		this.#resolveOwedOnGatewayExit(sessionId);
+		this.#reportOwedOnHostExit(sessionId, "gateway_exit");
 		if (this.#observer?.sessionId === sessionId) await this.#closeObserver("host_terminated");
 		this.#hostTerminatingSessionId = undefined;
 		if (this.#hostSessionId === sessionId) this.#hostSessionId = undefined;

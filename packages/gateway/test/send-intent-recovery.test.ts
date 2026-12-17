@@ -240,8 +240,16 @@ for (const owed of [false, true])
 	test(`a host that stays busy without progress during pre-send wait is ended and the turn answered on a resumed host (#687)${owed ? ", settling an owed yield report (#993)" : ""}`, async () => {
 		const f = await fixture(owed ? "busy-stalled-owed" : "busy-stalled");
 		// A settled yield owes its continuation's report; the busy host may be running it.
-		if (owed)
+		if (owed) {
 			f.db.core.metaSet(`agent_run_owed:${f.originKey}`, JSON.stringify([f.binding.sessionId, 0, "gw-p-yielded"]));
+			f.db.transaction((tx) =>
+				f.db.bindings.touch(
+					tx,
+					f.originKey,
+					JSON.stringify({ platform: "loopback", kind: "loopback", conversationId: "busy-stalled-owed" }),
+				),
+			);
+		}
 		let stalled = 0;
 		const refused = new Set<string>();
 		const port = f.port;
@@ -276,11 +284,11 @@ for (const owed of [false, true])
 			await until(() => f.db.inbox.turnRow(retried!.opRef)?.turn_state === "done");
 			expect(f.db.inbox.turnRow(wedged!.opRef)).toBeUndefined();
 			if (owed) {
-				// The resumed turn answers for the continuation: the gateway's own stop is not reported as an exit.
+				// The gateway's own stop reports the owed continuation once, never again as a spontaneous exit.
 				expect(f.db.core.metaGet(`agent_run_owed:${f.originKey}`)).toBeUndefined();
-				expect(
-					f.logs.some((line) => line.startsWith("agent_run_owed_resolved") && line.includes("reason=gateway_exit")),
-				).toBe(true);
+				expect(f.logs.some((line) => /^agent_run_notice_(enqueued|coalesced) .*reason=gateway_exit/.test(line))).toBe(
+					true,
+				);
 				expect(f.logs.some((line) => line.includes("reason=host_gone"))).toBe(false);
 			}
 		} finally {

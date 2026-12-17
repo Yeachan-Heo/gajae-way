@@ -3256,6 +3256,56 @@ test("an internal report turn that ends on an awaited tool result settles silent
 	expect(port.sends).toHaveLength(1);
 });
 
+test("a gateway that stops between a tool-boundary end and settlement still recovers the yield (#993)", async () => {
+	class UnobservedStatusPort extends WedgedSessionPort {
+		unknown = true;
+		override async status(input: Parameters<WedgedSessionPort["status"]>[0]) {
+			const report = await super.status(input);
+			return this.unknown ? { ...report, status: { status: "unknown" as const } } : report;
+		}
+	}
+	const port = new UnobservedStatusPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port);
+	port.emitTool(first.sessionId, { toolName: "task", args: { tasks: [{ id: "Review", await: true }] } });
+	port.emitToolEnd(first.sessionId, "task");
+	port.pending.add(first.opRef);
+	// The run yields, but its status is not readable before this gateway stops.
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_owed:${KEY}`) !== undefined,
+		"the tool-boundary end was not recorded",
+	);
+	expect(database!.inbox.turnRow(first.opRef)?.turn_state).toBe("accepted");
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
+	await manager!.stop();
+	port.unknown = false;
+	manager = new PersonaSessionManager({
+		database: database!,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onTerminal: ({ text }) => {
+				terminal.push(text);
+			},
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "the yield was held");
+	expect(terminal).toEqual(["[SILENT]"]);
+	expect(failures).toEqual([]);
+	expect(
+		logs.some((line) => line.includes("reason=operation_uncertain") || line.includes("terminal_missing_receipt")),
+	).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("reason=recorded"))).toBe(true);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
+});
+
 test("a recorded yield is re-derived after its relay evidence was lost, without resend advice (#993)", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { logs, terminal, failures, first } = await wedgedHarness(port);
@@ -7520,16 +7570,19 @@ for (const [outcome, owed] of [
 			attaches++;
 			return await attach(input);
 		};
-		// An earlier yield still owes its continuation's report when the gateway cuts the host off.
+		// An earlier yield still owes its continuation's report when the gateway cuts the host off:
+		// the cutoff reports it rather than dropping it.
 		if (owed) database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
 		await active.tick(KEY);
 		await active.reconcile(KEY);
 		expect(exited).toBe(true);
 		if (owed) {
 			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
-			expect(
-				f.logs.some((line) => line.startsWith("agent_run_owed_resolved") && line.includes("reason=gateway_exit")),
-			).toBe(true);
+			expect(f.logs.some((line) => /^agent_run_notice_(enqueued|coalesced) .*reason=gateway_exit/.test(line))).toBe(
+				true,
+			);
+			// The rest covers the observer's own debounce, which reports nothing.
+			return;
 		}
 		expect(f.logs.some((line) => line.startsWith("stalled_turn_post_stop_status_unavailable "))).toBe(true);
 		expect(database!.inbox.turnRow(joined.opRef)).toMatchObject({
