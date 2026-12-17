@@ -203,6 +203,12 @@ export interface EngagementContext {
 	 * real mention; the gateway still applies the configured mode and audience.
 	 */
 	readonly replyTo?: ReplyContext;
+	/**
+	 * Author trust set by the Slack adapter and honored only for Slack origins: "guest"
+	 * for Slack guests and Slack Connect strangers, "unverified" when the author lookup
+	 * failed. Subject to the gateway's `slack.guestPolicy`.
+	 */
+	readonly trust?: "member" | "guest" | "unverified";
 }
 
 export interface PromptImage {
@@ -217,6 +223,8 @@ export interface ChatSendParams {
 	readonly images?: readonly PromptImage[];
 	/** Stable platform message id for idempotent live/backfill ingestion. */
 	readonly messageId?: string;
+	/** Discord backfill may acknowledge a completed message despite changed image bytes. */
+	readonly recovery?: boolean;
 	/** Platform event time, when available; ordering and age policy use this value. */
 	readonly receivedAt?: string;
 	/** Required for non-loopback origins; the gateway applies engagement policy. */
@@ -446,7 +454,37 @@ export interface SessionRecallResult {
 	readonly snippets: readonly RecallSnippet[];
 }
 
+/**
+ * One page of `session.list`, oldest `createdAt` first. Paged and filtered on
+ * the gateway because a home accumulates a session row per conversation and
+ * work lane without bound, and the full projection outgrows the 1 MiB frame
+ * (#814): a client-side `--limit` never shrinks the response. Specify `limit`
+ * or `offset` (including zero) to accept a partial list. Without either, the
+ * gateway returns the complete listing if it fits one frame, or an error.
+ */
+export interface SessionListParams {
+	/** 1..SESSION_LIST_MAX_LIMIT; defaults to SESSION_LIST_DEFAULT_LIMIT. */
+	readonly limit?: number;
+	/** Rows to skip; defaults to 0. */
+	readonly offset?: number;
+	/** Only the session with this canonical origin key (`sessions inspect <key>`). */
+	readonly originKey?: string;
+}
+export const SESSION_LIST_DEFAULT_LIMIT = 100;
+export const SESSION_LIST_MAX_LIMIT = 500;
+/** Bootstrap section/diagnostic entries returned per session; the rest is counted, not sent. */
+export const SESSION_LIST_MAX_BOOTSTRAP_ITEMS = 16;
+/**
+ * Serialized bytes of one page's sessions. A page stops early at this budget
+ * (always holding at least one row), so continue from `offset + sessions.length`.
+ */
+export const SESSION_LIST_MAX_RESPONSE_BYTES = 512 * 1024;
+
 export interface SessionListResult {
+	/** Matching session rows in the home, not just this page. */
+	readonly total: number;
+	/** The requested offset; this page may hold fewer than `limit` rows (byte budget). */
+	readonly offset: number;
 	readonly sessions: readonly {
 		readonly origin: OriginRef;
 		readonly createdAt: string;
@@ -580,7 +618,34 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+export interface MonitorCoverageInterval {
+	from: string;
+	to: string;
+}
+export interface MonitorCoverageClaim extends MonitorCoverageInterval {
+	claimId: string;
+	evidence: string;
+	actor: "socket-peer" | "monitor";
+	eventType?: string;
+}
+export interface MonitorCoverageState {
+	pending: Array<{ eventId: string; eventType: string; interval: MonitorCoverageInterval }>;
+	gaps: Array<{
+		eventId: string;
+		eventType: string;
+		interval: MonitorCoverageInterval;
+		remaining: MonitorCoverageInterval[];
+		reason: string;
+		openedAt: string;
+		escalated: boolean;
+		claims: MonitorCoverageClaim[];
+	}>;
+	claims: MonitorCoverageClaim[];
+}
+
 export interface MonitorSpec {
+	/** Explicit payload.coverage intervals are continuously owed until verified. */
+	readonly continuousCoverage?: boolean;
 	readonly name: string;
 	readonly trigger: TriggerSpec;
 	/** Declared event types this monitor may emit (spec fact 19). */
@@ -709,7 +774,7 @@ export interface MonitorEventRecord {
 	readonly eventType: string;
 	readonly firedAt: string;
 	readonly stage: string;
-	/** For a `skipped` event: the in-flight predecessor that held the monitor's slot (issue #83). */
+	/** For a `skipped` event: the event ID of the in-flight predecessor blocking overlap or the newer scheduled successor covering this slot. */
 	readonly skippedBy?: string;
 	/** Historical authority hold; stage remains the recorded historical stage. */
 	readonly quarantined?: boolean;
@@ -893,6 +958,79 @@ export interface WorkStatusResult {
  * applies to the lanes that conversation started; one added outside any
  * conversation (the host operator) applies to every lane.
  */
+/**
+ * Read-only lane progress (#814): the tail of the lane's saved session
+ * transcript, never a prompt or steer. It answers "how is the lane going"
+ * without reaching the lane, so the lane's current turn, its steer queue and
+ * its transcript are left exactly as they were. Changing what a lane does is
+ * `work.steer`; the two never share a verb.
+ */
+export interface WorkProgressParams {
+	readonly name: string;
+	/** Operator-only credential; never supplied by persona or lane sessions. */
+	readonly operatorToken: string;
+	/** 1..WORK_PROGRESS_MAX_LIMIT assistant texts and tool calls each; defaults to WORK_PROGRESS_DEFAULT_LIMIT. */
+	readonly limit?: number;
+}
+export const WORK_PROGRESS_DEFAULT_LIMIT = 5;
+export const WORK_PROGRESS_MAX_LIMIT = 20;
+/** Characters kept per assistant text block after redaction. */
+export const WORK_PROGRESS_TEXT_MAX_CHARS = 600;
+/** Characters kept per tool-call intent (`_i`) after redaction. */
+export const WORK_PROGRESS_INTENT_MAX_CHARS = 160;
+
+export interface WorkProgressToolCall {
+	readonly name: string;
+	/** The call's `_i` intent, redacted and truncated. */
+	readonly intent?: string;
+	readonly at: string | null;
+	/**
+	 * `ok`/`error` from the saved tool result; `running` when no result is saved
+	 * yet and nothing newer happened in the session; `no_result` when the session
+	 * moved on without saving one (an aborted call); `unknown` when a skipped
+	 * newer row may have contained the result.
+	 */
+	readonly status: "ok" | "error" | "running" | "no_result" | "unknown";
+}
+
+export interface WorkProgressText {
+	readonly at: string | null;
+	/** Redacted, then cut to WORK_PROGRESS_TEXT_MAX_CHARS. */
+	readonly text: string;
+	readonly truncated: boolean;
+}
+
+export interface WorkProgressResult {
+	readonly name: string;
+	readonly jobId: string;
+	readonly state: string;
+	/** The session whose transcript was read: the bound session, else the last attempt's. */
+	readonly sessionId: string;
+	readonly lastActivityAt: string | null;
+	readonly attempt: WorkStatusResult["attempt"];
+	readonly transcript:
+		| {
+				readonly status: "ok";
+				/** Transcript size when it was read; bytes appended later are not part of this view. */
+				readonly bytes: number;
+				/** Bytes read back from the end; bounded, never the whole file. */
+				readonly scannedBytes: number;
+				/** False when the bounded scan ended before the turn start and every requested item were found. */
+				readonly complete: boolean;
+				/** Rows not shown: malformed, or too large to buffer. */
+				readonly skippedRows: number;
+		  }
+		| { readonly status: "unavailable"; readonly reason: "no_session" | "not_found" | "unreadable" };
+	/** Time of the newest user message (the prompt or a later steer) in the scanned tail. */
+	readonly turnStartedAt: string | null;
+	/** The newest tool call that has no saved result and nothing newer after it. */
+	readonly toolInFlight: WorkProgressToolCall | null;
+	/** Oldest first. */
+	readonly assistantTexts: readonly WorkProgressText[];
+	/** Oldest first. */
+	readonly toolCalls: readonly WorkProgressToolCall[];
+}
+
 export interface WorkDirectiveParams {
 	readonly action: "add" | "list" | "remove";
 	/** The directive text (add). */
@@ -1304,6 +1442,48 @@ export interface OpsCycleParams {
 export const OPS_CYCLE_DEFAULT_LIMIT = 100;
 export const OPS_CYCLE_MAX_LIMIT = 500;
 
+/**
+ * One durable escalated hold an operator can inspect (`ops.holds`) (#859).
+ * Mirrors the gateway's drain-blocking analysis: `wouldBlockDrain` holds are
+ * the ones refusing `ops restart-stack`; the others are exempt by proven host
+ * exit and recover after a restart. The probe preserves matching accepted or
+ * in-flight producer evidence in durable restart-safety state so a later
+ * unknown-status drain stays fenced until a matching terminal report, while
+ * terminal observations are computed for display without clearing the fence.
+ */
+export interface GatewayHoldReport {
+	readonly originKey: string;
+	readonly opRef: string;
+	readonly sessionId: string | null;
+	readonly triggerState: "pending" | "done" | "other";
+	readonly turnState: string | null;
+	/** Elapsed milliseconds since the hold was first durably observed; undefined when unstampable. */
+	readonly heldForMs?: number;
+	readonly escalated: boolean;
+	readonly parked: boolean;
+	/** Elapsed milliseconds since the hold's host was first read not live. */
+	readonly deadForMs?: number;
+	/** The escalation notice was confirmed delivered: the user was told. */
+	readonly noticeConfirmed: boolean;
+	readonly wouldBlockDrain: boolean;
+}
+
+export const OPS_HOLDS_DEFAULT_LIMIT = 20;
+export const OPS_HOLDS_MAX_LIMIT = 20;
+
+export interface OpsHoldsParams {
+	/** 1..OPS_HOLDS_MAX_LIMIT; defaults to OPS_HOLDS_DEFAULT_LIMIT. */
+	readonly limit?: number;
+	/** Scan offset to resume; defaults to 0. */
+	readonly offset?: number;
+}
+
+export interface OpsHoldsResult {
+	readonly holds: readonly GatewayHoldReport[];
+	/** Resume here when present, including after an empty budget-limited page. */
+	readonly nextOffset?: number;
+}
+
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1347,6 +1527,32 @@ export interface OpsCycleResult {
 	}[];
 	/** Origins with user messages unanswered past the silence threshold; non-empty raises `origin_silent`. */
 	readonly silentOrigins: readonly SilentOriginView[];
+	/**
+	 * Metadata-only bounded snapshot, not a complete ledger or semantic completion proof.
+	 * At most 100 receipts / 64 KiB JSON; held first, then newest checkedAt, then stable key.
+	 * Oversized items are omitted whole. Projection compaction never deletes durable evidence
+	 * or replay-suppression keys; omitted receipts remain retained, including unresolved holds.
+	 */
+	readonly inboxReconciliations: readonly {
+		readonly messageId: string;
+		readonly originKey: string;
+		readonly opRef: string;
+		readonly sourceEpoch: number;
+		readonly checkedAt: string;
+		readonly outcome: "delivered" | "requeued" | "held";
+		readonly semanticCompletion: "unverified";
+		readonly reason: string;
+		readonly nextCheckAt: null;
+		readonly intervention: string | null;
+		readonly owner: string | null;
+		readonly evidence: {
+			readonly sessionId: string | null;
+			readonly turnState: string | null;
+			readonly sendAttempted: boolean;
+			readonly promptJournalPresent: boolean;
+			readonly terminalDeliveryIds: readonly string[];
+		};
+	}[];
 	/** Delivery ledger census across all states. */
 	readonly deliveries: {
 		readonly pending: number;
@@ -1435,7 +1641,7 @@ export interface VerbCatalogV01 {
 	"delivery.confirm": { params: DeliveryConfirmParams; result: { readonly settled: true } };
 	"delivery.fail": { params: DeliveryFailParams; result: { readonly recorded: true } };
 	"session.recall": { params: SessionRecallParams; result: SessionRecallResult };
-	"session.list": { params: undefined; result: SessionListResult };
+	"session.list": { params: SessionListParams | undefined; result: SessionListResult };
 	"session.modelChoices": { params: SessionModelChoicesParams; result: SessionModelChoicesResult };
 	"memory.audit": { params: undefined; result: MemoryOperationAccepted };
 	"memory.autolink": { params: undefined; result: MemoryOperationAccepted };
@@ -1453,16 +1659,28 @@ export interface VerbCatalogV01 {
 		};
 	};
 	"monitor.inspect": {
-		params: { readonly monitorId: string };
+		params: { readonly monitorId: string; readonly coverageOffset?: number };
 		result: {
 			readonly monitor: MonitorRecord;
 			readonly schedule: MonitorScheduleProjection;
 			readonly recentEvents: readonly MonitorEventRecord[];
+			/** Optional for compatible gateways predating coverage support. */
+			readonly coverage?: MonitorCoverageState & { nextOffset?: number };
 			/** Present once a cron catch-up sweep has refused slots under its age/count policy. */
 			readonly catchUp?: MonitorCatchUpDiagnostic;
 		};
 	};
 	"monitor.test": { params: MonitorTestParams; result: { readonly eventId: string } };
+	"monitor.coverage.resolve": {
+		params: {
+			readonly monitorId: string;
+			readonly claimId: string;
+			readonly from: string;
+			readonly to: string;
+			readonly evidence: string;
+		};
+		result: { readonly done: true };
+	};
 	"monitor.settle": {
 		params: { readonly eventId: string };
 		result: MonitorEventOperatorResult;
@@ -1483,6 +1701,7 @@ export interface VerbCatalogV01 {
 
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
+	"work.progress": { params: WorkProgressParams; result: WorkProgressResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
 	"work.retire": { params: WorkRetireParams; result: WorkRetireResult };
@@ -1492,6 +1711,7 @@ export interface VerbCatalogV01 {
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
+	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
 
 	"ops.cycle": { params: OpsCycleParams | undefined; result: OpsCycleResult };
 }
@@ -1526,6 +1746,7 @@ export const VERBS_V01 = [
 	"monitor.update",
 	"monitor.list",
 	"monitor.inspect",
+	"monitor.coverage.resolve",
 	"monitor.test",
 	"monitor.settle",
 	"monitor.retry",
@@ -1537,6 +1758,7 @@ export const VERBS_V01 = [
 	"work.run",
 	"work.start",
 	"work.status",
+	"work.progress",
 	"work.steer",
 	"work.jobs",
 	"work.retire",
@@ -1548,6 +1770,7 @@ export const VERBS_V01 = [
 	"gateway.reloadConfig",
 	"ops.slo",
 	"ops.cycle",
+	"ops.holds",
 ] as const;
 export const EVENTS_V01 = [
 	"chat.message",

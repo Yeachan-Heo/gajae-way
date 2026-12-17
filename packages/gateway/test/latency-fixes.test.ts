@@ -20,8 +20,9 @@ afterEach(async () => {
 test("SessionPort.runExclusive serializes same-origin work and releases after rejection", async () => {
 	const port = new ScriptedSessionPort();
 	const order: string[] = [];
+	const otherRan = Promise.withResolvers<void>();
 	const first = port.runExclusive("a", async () => {
-		await Bun.sleep(20);
+		await otherRan.promise;
 		order.push("first");
 	});
 	const rejected = port.runExclusive("a", async () => {
@@ -29,11 +30,14 @@ test("SessionPort.runExclusive serializes same-origin work and releases after re
 		throw new Error("failed work releases the session lock");
 	});
 	const other = port.runExclusive("b", async () => {
-		await Bun.sleep(10);
 		order.push("other");
+		otherRan.resolve();
 	});
-	await Promise.all([first, rejected.catch(() => undefined), other]);
-	expect(order).toEqual(["other", "first", "second"]);
+	const third = port.runExclusive("a", async () => {
+		order.push("third");
+	});
+	await Promise.all([first, expect(rejected).rejects.toThrow("failed work releases the session lock"), other, third]);
+	expect(order).toEqual(["other", "first", "second", "third"]);
 });
 
 test("turn_count survives increments and resets on epoch bump", async () => {

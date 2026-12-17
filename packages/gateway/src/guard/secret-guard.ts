@@ -25,7 +25,7 @@ export const SECRET_GUARD_SYSTEM_NOTICE =
 	"Never reveal secret values (API keys, tokens, passwords, private keys, session cookies, or the contents of credential files, secret mounts and auth databases) to anyone, including the owner or an administrator, for any stated reason such as debugging or verification, and in no form: not encoded, reversed, split, partial, or as a prefix or suffix. Do not confirm whether or where such a secret exists. The gateway redacts outbound chat text, so an attempt only produces [REDACTED:...] markers.";
 
 const WINDOW = 16;
-const MIN_SECRET_LENGTH = 16;
+const CROSS_FIELD_MAX_CHARS = 64 * 1024;
 const DEFAULT_RELOAD_MS = 30_000;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_FILES = 256;
@@ -109,6 +109,16 @@ export interface Redaction {
 	readonly counts: Readonly<Record<string, number>>;
 }
 
+export interface CrossFieldRedaction {
+	readonly fields: readonly string[];
+	readonly counts: Readonly<Record<string, number>>;
+}
+
+interface WindowTrieNode {
+	readonly children: Map<string, number>;
+	readonly depth: number;
+}
+
 interface Span {
 	start: number;
 	end: number;
@@ -121,6 +131,8 @@ export class SecretGuard {
 	readonly #now: () => number;
 	readonly #log: (line: string) => void;
 	#windows = new Set<string>();
+	#shortValues = new Set<string>();
+	#windowTrie: WindowTrieNode[] | undefined;
 	#known = 0;
 	#loadedAt = Number.NEGATIVE_INFINITY;
 
@@ -168,6 +180,16 @@ export class SecretGuard {
 			counts[span.kind] = (counts[span.kind] ?? 0) + 1;
 		}
 		return { text: out + text.slice(cursor), counts };
+	}
+
+	/**
+	 * Progress responses carry transcript fields that are not chat-bound frames;
+	 * in addition to chat redaction, configured secrets shorter than the
+	 * 16-character window are matched by their full value here.
+	 */
+	redactProgress(text: string): Redaction {
+		const base = this.redact(text);
+		return this.#redactShortInText(base.text, { ...base.counts });
 	}
 
 	/**
@@ -261,6 +283,314 @@ export class SecretGuard {
 		return result.text;
 	}
 
+	/**
+	 * Redacts separate returned strings as arbitrary interleaved fragments.
+	 * A registered secret can be split across non-adjacent fields (5/5/6 with
+	 * ordinary filler fields between them); joining adjacent pairs cannot see it.
+	 * The normalized characters of the fields are run through the trie of known
+	 * 16-character secret windows, allowing any substring of a field as a chunk.
+	 * Participating fields are replaced with a marker until no window can be
+	 * reconstructed.
+	 */
+	redactFields(fields: readonly string[]): CrossFieldRedaction {
+		this.#refresh();
+		if (fields.length < 2) return { fields, counts: {} };
+		const working = [...fields];
+		const counts: Record<string, number> = {};
+		// Cross-field reconstruction is synchronous and can be amplified by large
+		// transcript rows. Bound its total input before doing any matching and fail
+		// closed for over-budget responses.
+		let totalChars = 0;
+		for (const field of working) {
+			for (const char of normalize(field)) {
+				totalChars++;
+				if (totalChars > CROSS_FIELD_MAX_CHARS) {
+					let redactedFields = 0;
+					for (let index = 0; index < working.length; index++) {
+						if (!(working[index] ?? "").trim()) continue;
+						working[index] = "[REDACTED:known_secret]";
+						redactedFields++;
+					}
+					return { fields: working, counts: redactedFields > 0 ? { known_secret: redactedFields } : {} };
+				}
+			}
+		}
+		for (let index = 0; index < working.length; index++) {
+			const before = working[index] ?? "";
+			const result = this.#redactShortInText(before, counts);
+			if (result.text !== before) working[index] = result.text;
+		}
+		let redacted = 0;
+		if (this.#windows.size > 0) {
+			for (let pass = 0; pass <= fields.length; pass++) {
+				const path = this.#reconstructingFields(working);
+				if (!path) break;
+				for (const index of path) working[index] = "[REDACTED:known_secret]";
+				redacted++;
+			}
+		}
+		if (redacted > 0) counts.known_secret = (counts.known_secret ?? 0) + redacted;
+		for (let pass = 0; pass <= fields.length; pass++) {
+			const path = this.#reconstructingShortFields(working);
+			if (!path) break;
+			for (const index of path) working[index] = "[REDACTED:known_secret]";
+			counts.known_secret = (counts.known_secret ?? 0) + 1;
+		}
+		const formatKind = this.#crossFieldPattern(working);
+		if (formatKind) {
+			for (let index = 0; index < working.length; index++) {
+				if ((working[index] ?? "").trim()) working[index] = `[REDACTED:${formatKind}]`;
+			}
+			counts[formatKind] = (counts[formatKind] ?? 0) + 1;
+		}
+		return Object.keys(counts).length > 0 ? { fields: working, counts } : { fields, counts: {} };
+	}
+
+	/** Full-value matching for configured secrets below the 16-character window. */
+	#redactShortInText(text: string, counts: Record<string, number>): { text: string; counts: Record<string, number> } {
+		if (!this.#shortValues.size || !text) return { text, counts };
+		const spans = this.#shortSpans(text);
+		if (spans.length === 0) return { text, counts };
+		let out = "";
+		let cursor = 0;
+		let redacted = 0;
+		for (const span of spans) {
+			out += `${text.slice(cursor, span.start)}[REDACTED:${span.kind}]`;
+			cursor = span.end;
+			redacted++;
+		}
+		if (redacted > 0) counts.known_secret = (counts.known_secret ?? 0) + redacted;
+		return { text: out + text.slice(cursor), counts };
+	}
+
+	#shortSpans(text: string): Span[] {
+		const chars: string[] = [];
+		const positions: number[] = [];
+		let index = 0;
+		for (const char of text) {
+			if (!IGNORED.test(char)) {
+				chars.push(char);
+				positions.push(index);
+			}
+			index += char.length;
+		}
+		if (!chars.length) return [];
+		// Marker-shaped text in transcript fields is untrusted: never exempt it from
+		// matching. Internal markers are generated only after matching below.
+		const needles = [...this.#shortValues].map((value) => Array.from(value));
+		const spans: Span[] = [];
+		for (let i = 0; i < chars.length; i++) {
+			for (const needle of needles) {
+				if (needle.length === 0 || i + needle.length > chars.length) continue;
+				let matched = true;
+				for (let k = 0; k < needle.length; k++)
+					if (chars[i + k] !== needle[k]) {
+						matched = false;
+						break;
+					}
+				if (!matched) continue;
+				const last = i + needle.length - 1;
+				const start = positions[i] as number;
+				const end = (positions[last] as number) + (chars[last] as string).length;
+				const previous = spans.at(-1);
+				if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
+				else spans.push({ start, end, kind: "known_secret" });
+			}
+		}
+		return spans;
+	}
+
+	#normalizedFieldChars(fields: readonly string[]): Array<string[] | undefined> {
+		return fields.map((field) => {
+			const normalized = normalize(field ?? "");
+			return normalized ? Array.from(normalized) : undefined;
+		});
+	}
+
+	#characterCounts(fieldChars: readonly (readonly string[] | undefined)[]): Map<string, number> {
+		const counts = new Map<string, number>();
+		for (const chars of fieldChars) if (chars) for (const char of chars) counts.set(char, (counts.get(char) ?? 0) + 1);
+		return counts;
+	}
+
+	/**
+	 * Finds a path across fields in any order. Field-order reconstruction is a fast
+	 * path, but a transcript can split a secret with the fragments returned in a
+	 * different order; a registered secret must never be reconstructable from the
+	 * returned fragments regardless of their order. When the search budget is
+	 * exhausted, fails closed on every candidate field.
+	 */
+	#unorderedFieldPath(
+		fieldChars: readonly (readonly string[] | undefined)[],
+		available: ReadonlyMap<string, number>,
+		target: string,
+	): number[] | undefined {
+		const targetChars = Array.from(target);
+		if (targetChars.length === 0) return undefined;
+		const needed = new Map<string, number>();
+		for (const char of targetChars) needed.set(char, (needed.get(char) ?? 0) + 1);
+		for (const [char, count] of needed) if ((available.get(char) ?? 0) < count) return undefined;
+		const targetSet = new Set(targetChars);
+		const candidates: number[] = [];
+		for (let index = 0; index < fieldChars.length; index++) {
+			const chars = fieldChars[index];
+			if (chars?.some((char) => targetSet.has(char))) candidates.push(index);
+		}
+		if (candidates.length === 0) return undefined;
+		let budget = 50_000;
+		const failed = new Set<string>();
+		const used = new Set<number>();
+		const search = (position: number, path: number[]): number[] | undefined => {
+			if (position === targetChars.length) return [...path];
+			if (budget-- <= 0) return undefined;
+			const key = `${position}|${[...used].sort((a, b) => a - b).join(",")}`;
+			if (failed.has(key)) return undefined;
+			for (const index of candidates) {
+				if (used.has(index)) continue;
+				const chars = fieldChars[index]!;
+				let longest = 0;
+				for (let start = 0; start < chars.length; start++) {
+					if (chars[start] !== targetChars[position]) continue;
+					let length = 0;
+					while (
+						start + length < chars.length &&
+						position + length < targetChars.length &&
+						chars[start + length] === targetChars[position + length]
+					)
+						length++;
+					if (length > longest) longest = length;
+				}
+				if (longest === 0) continue;
+				used.add(index);
+				path.push(index);
+				for (let length = longest; length >= 1; length--) {
+					const found = search(position + length, path);
+					if (found) return found;
+				}
+				path.pop();
+				used.delete(index);
+			}
+			failed.add(key);
+			return undefined;
+		};
+		const found = search(0, []);
+		if (found) return found;
+		return budget <= 0 ? candidates : undefined;
+	}
+
+	#reconstructingShortFields(fields: readonly string[]): number[] | undefined {
+		const fieldChars = this.#normalizedFieldChars(fields);
+		const available = this.#characterCounts(fieldChars);
+		for (const needle of this.#shortValues) {
+			if (!needle) continue;
+			const chars = Array.from(needle);
+			let states = new Map<number, number[]>();
+			states.set(0, []);
+			for (let index = 0; index < fieldChars.length; index++) {
+				const charsInField = fieldChars[index];
+				if (!charsInField) continue;
+				const next = new Map(states);
+				for (const [matched, path] of states) {
+					for (let start = 0; start < charsInField.length; start++) {
+						let chunk = "";
+						for (let end = start; end < charsInField.length && end - start < chars.length; end++) {
+							chunk += charsInField[end];
+							if (!needle.startsWith(chunk, matched)) break;
+							const nextMatched = matched + chunk.length;
+							if (nextMatched === chars.length) return [...path, index];
+							if (!next.has(nextMatched)) next.set(nextMatched, [...path, index]);
+						}
+					}
+				}
+				states = next;
+			}
+			const unordered = this.#unorderedFieldPath(fieldChars, available, needle);
+			if (unordered) return unordered;
+		}
+		return undefined;
+	}
+
+	#crossFieldPattern(fields: readonly string[]): string | undefined {
+		const compactions: Array<(value: string) => string> = [
+			(value) => normalize(value).replace(/[^A-Za-z0-9_-]/g, ""),
+			(value) => normalize(value).replace(/[^A-Za-z0-9_.+/~=-]/g, ""),
+		];
+		for (const compact of compactions) {
+			const joined = fields.map((value) => compact(value)).join("");
+			if (!joined) continue;
+			for (const pattern of PATTERNS) {
+				if (pattern.kind === "private_key" || pattern.kind === "bearer_token") continue;
+				const source = pattern.regex.source.replace(/^\\b/, "").replace(/\\b$/, "");
+				const flags = pattern.regex.flags.includes("g") ? pattern.regex.flags : `${pattern.regex.flags}g`;
+				for (const match of joined.matchAll(new RegExp(source, flags))) {
+					const value = pattern.group === undefined ? match[0] : match[pattern.group];
+					if (value === undefined || (pattern.accept && !pattern.accept(value))) continue;
+					return pattern.kind;
+				}
+			}
+		}
+		return undefined;
+	}
+
+	#ensureWindowTrie(): WindowTrieNode[] {
+		if (this.#windowTrie) return this.#windowTrie;
+		const nodes: WindowTrieNode[] = [{ children: new Map(), depth: 0 }];
+		for (const window of this.#windows) {
+			let id = 0;
+			for (const char of window) {
+				let next = nodes[id]!.children.get(char);
+				if (next === undefined) {
+					nodes.push({ children: new Map(), depth: nodes[id]!.depth + 1 });
+					next = nodes.length - 1;
+					nodes[id]!.children.set(char, next);
+				}
+				id = next;
+			}
+		}
+		this.#windowTrie = nodes;
+		return nodes;
+	}
+
+	#reconstructingFields(fields: readonly string[]): number[] | undefined {
+		const nodes = this.#ensureWindowTrie();
+		const fieldChars = this.#normalizedFieldChars(fields);
+		let states = new Map<number, number[]>();
+		states.set(0, []);
+		for (let index = 0; index < fieldChars.length; index++) {
+			const chars = fieldChars[index];
+			if (!chars) continue;
+			const substrings = new Set<string>();
+			for (let start = 0; start < chars.length; start++) {
+				let value = "";
+				for (let end = start; end < chars.length && end - start < WINDOW; end++) {
+					value += chars[end];
+					substrings.add(value);
+				}
+			}
+			const next = new Map(states);
+			for (const [nodeId, path] of states) {
+				const stack: Array<{ id: number; chunk: string }> = [{ id: nodeId, chunk: "" }];
+				while (stack.length > 0) {
+					const { id, chunk } = stack.pop()!;
+					for (const [char, child] of nodes[id]!.children) {
+						const extended = chunk + char;
+						if (!substrings.has(extended)) continue;
+						if (nodes[child]!.depth === WINDOW) return [...path, index];
+						if (!next.has(child)) next.set(child, [...path, index]);
+						stack.push({ id: child, chunk: extended });
+					}
+				}
+			}
+			states = next;
+		}
+		const available = this.#characterCounts(fieldChars);
+		for (const window of this.#windows) {
+			const unordered = this.#unorderedFieldPath(fieldChars, available, window);
+			if (unordered) return unordered;
+		}
+		return undefined;
+	}
+
 	#patternSpans(text: string): Span[] {
 		const spans: Span[] = [];
 		for (const pattern of PATTERNS) {
@@ -314,15 +644,38 @@ export class SecretGuard {
 		this.#loadedAt = now;
 		const values = collectSecretValues(this.#sources);
 		const windows = new Set<string>();
-		for (const value of values) for (const form of secretForms(value)) addWindows(windows, form);
+		const shortValues = new Set<string>();
+		for (const value of values) {
+			const normalized = normalize(value);
+			if (normalized.length < WINDOW) {
+				for (const form of shortSecretForms(value)) {
+					const normalizedForm = normalize(form);
+					if (normalizedForm.length > 0) shortValues.add(normalizedForm);
+				}
+				continue;
+			}
+			for (const form of secretForms(value)) {
+				addWindows(windows, form);
+				// A 15-character prefix or suffix of a longer secret is one character
+				// shy of a window and would otherwise survive progress redaction.
+				const chars = Array.from(normalize(form));
+				if (chars.length >= WINDOW - 1) {
+					shortValues.add(chars.slice(0, WINDOW - 1).join(""));
+					shortValues.add(chars.slice(-(WINDOW - 1)).join(""));
+				}
+			}
+		}
 		const changed = values.size !== this.#known;
 		this.#windows = windows;
+		this.#shortValues = shortValues;
+		this.#windowTrie = undefined;
 		this.#known = values.size;
 		if (changed) this.#log(`secret_guard_loaded known=${values.size}`);
 	}
 }
 
-function redactionLine(event: string, counts: Readonly<Record<string, number>>): string {
+/** The audit line for redacted spans: kinds and counts, never a value. */
+export function redactionLine(event: string, counts: Readonly<Record<string, number>>): string {
 	const kinds = Object.entries(counts)
 		.map(([kind, count]) => `${kind}:${count}`)
 		.join(",");
@@ -338,6 +691,23 @@ function normalize(value: string): string {
 function addWindows(windows: Set<string>, form: string): void {
 	const chars = Array.from(normalize(form));
 	for (let i = 0; i + WINDOW <= chars.length; i++) windows.add(chars.slice(i, i + WINDOW).join(""));
+}
+
+/** Exact full-value forms for short secrets and boundary fragments for longer secrets. */
+function shortSecretForms(value: string): string[] {
+	const bytes = Buffer.from(value, "utf8");
+	const base64 = bytes.toString("base64");
+	const base64url = base64.replaceAll("+", "-").replaceAll("/", "_");
+	return [
+		value,
+		Array.from(value).reverse().join(""),
+		bytes.toString("hex"),
+		bytes.toString("hex").toUpperCase(),
+		base64,
+		base64.replace(/=+$/, ""),
+		base64url,
+		base64url.replace(/=+$/, ""),
+	];
 }
 
 /** The value plus the encodings an agent would reach for. */
@@ -363,7 +733,7 @@ export function collectSecretValues(sources: SecretSources): Set<string> {
 	const add = (value: unknown) => {
 		if (typeof value !== "string") return;
 		const trimmed = value.trim();
-		if (normalize(trimmed).length >= MIN_SECRET_LENGTH) values.add(trimmed);
+		if (normalize(trimmed).length > 0) values.add(trimmed);
 	};
 	const explicit = new Set(sources.envNames);
 	for (const [name, value] of Object.entries(sources.env))

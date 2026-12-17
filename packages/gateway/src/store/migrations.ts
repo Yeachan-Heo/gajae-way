@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 46;
+export const LATEST_SCHEMA_VERSION = 47;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1033,6 +1033,14 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 46) {
+		// Coverage state lives in meta. Fence binaries that ignore its obligations.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(46, new Date().toISOString());
+		});
+	}
+	if (current < 47) {
 		host.withTransaction(() => {
 			host.database.execute(`
 				CREATE TABLE IF NOT EXISTS message_id_aliases (
@@ -1042,7 +1050,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(46, new Date().toISOString());
+				.run(47, new Date().toISOString());
 		});
 	}
 }

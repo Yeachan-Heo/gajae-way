@@ -5,7 +5,7 @@ import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/pro
 import type { GatewayConfig } from "../config";
 import { resolveChannelPolicy } from "../engagement/policy";
 import { captureRoot, initializeMemory, mapMatchesIndexPolicy } from "../memory/doctrine";
-import { loadRegistry, NAVIGATION_SOURCE_MAX_BYTES } from "../memory/registry";
+import { loadRegistry, NAVIGATION_SOURCE_MAX_BYTES, RULES_INDEX_PATH } from "../memory/registry";
 import { redactSecrets } from "../orchestrator/rebind";
 
 export const SESSION_BOOTSTRAP_MAX_BYTES = 8 * 1024;
@@ -474,7 +474,7 @@ export async function buildSessionBootstrap(input: {
 			? [`trigger-author-server-tag: ${boundedLine(input.engagement.authorServerTag, 40)}`]
 			: []),
 		`known-participant-ids: ${knownParticipantIds.slice(0, 32).join(", ") || "none configured"}`,
-		"idempotency: This section has a stable identity for this origin epoch. If the same bootstrap-id appears again after a failed attempt, do not restate or re-apply it; continue the current request normally.",
+		"idempotency: This section has a stable identity for this origin epoch. If the same bootstrap-id appears again after a failed attempt or a context compaction, do not restate or re-apply it; continue the current request normally.",
 	];
 	candidates.push({
 		name: "Current conversation metadata",
@@ -535,7 +535,7 @@ export async function buildSessionBootstrap(input: {
 		if (group) {
 			eligibleLinks.clear();
 			for (const path of safeLinks) {
-				if (path === "ops/rules/index.md") {
+				if (path === RULES_INDEX_PATH) {
 					eligibleLinks.add(path);
 					continue;
 				}
@@ -636,14 +636,14 @@ export async function buildSessionBootstrap(input: {
 	try {
 		const rules = await readNavigationSection(
 			resolved.memory,
-			"ops/rules/index.md",
+			RULES_INDEX_PATH,
 			"Operating rules index",
 			resolved.allowed,
 		);
 		candidates.push(rules.section);
-		if (rules.rejected > 0) diagnostics.push(`ops/rules/index.md links rejected: ${rules.rejected}`);
+		if (rules.rejected > 0) diagnostics.push(`${RULES_INDEX_PATH} links rejected: ${rules.rejected}`);
 	} catch (error) {
-		diagnostics.push(`ops/rules/index.md: ${diagnosticCode(error)}`);
+		diagnostics.push(`${RULES_INDEX_PATH}: ${diagnosticCode(error)}`);
 	}
 
 	if (mapText) {
