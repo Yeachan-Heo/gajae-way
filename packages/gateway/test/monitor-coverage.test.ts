@@ -1,5 +1,5 @@
 import { afterEach, expect, spyOn, test } from "bun:test";
-import { mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
@@ -185,6 +185,103 @@ test("watcher checkpoints recover after downtime and ignore stale pre-activation
 		expect(calls).toHaveLength(1);
 	} finally {
 		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoints under a symlink root admit live events and recover after restart", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-symlink-"));
+	homes.push(home);
+	const realRoot = await realpath(await mkdtemp(join(tmpdir(), "watcher-symlink-root-")));
+	homes.push(realRoot);
+	const linkRoot = join(home, "root-link");
+	await symlink(realRoot, linkRoot);
+	const liveLexical = join(linkRoot, "live");
+	const liveCanonical = join(realRoot, "live");
+	const recoveryLexical = join(linkRoot, "recovered");
+	const recoveryCanonical = join(realRoot, "recovered");
+	const path = join(home, "gateway.db");
+	let store = await Store.open(path);
+	stores.push(store);
+	try {
+		const monitor = new MonitorRegistry(store).add({
+			name: "symlink-watcher",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root: linkRoot,
+				coverageCheckpoints: [
+					{ source: liveLexical, from: at(1), to: at(2) },
+					{ source: recoveryLexical, from: at(2), to: at(3) },
+				],
+			},
+		});
+		expect(monitor.trigger.kind).toBe("watcher");
+		if (monitor.trigger.kind === "watcher") {
+			expect(monitor.trigger.root).toBe(realRoot);
+			expect(monitor.trigger.coverageCheckpoints?.map(({ source }) => source)).toEqual([
+				liveCanonical,
+				recoveryCanonical,
+			]);
+		}
+		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
+			[liveCanonical]: "armed",
+			[recoveryCanonical]: "armed",
+		});
+		const calls: Array<{ monitorId: string; eventType: string; payload: unknown }> = [];
+		const propagator = {
+			submit: (monitorId: string, eventType: string, payload: unknown) => {
+				calls.push({ monitorId, eventType, payload });
+				return crypto.randomUUID();
+			},
+		};
+		const makeRuntime = (database: Store) =>
+			new MonitorRuntime({ watcherRoots: [linkRoot] } as never, new MonitorRegistry(database), propagator as never);
+		const first = makeRuntime(store);
+		await first.start();
+		try {
+			await writeFile(liveLexical, "live");
+			for (let i = 0; i < 200 && calls.length < 1; i++) await Bun.sleep(10);
+		} finally {
+			await first.stop();
+		}
+		expect(calls).toEqual([
+			{
+				monitorId: monitor.monitorId,
+				eventType: "poll",
+				payload: { path: liveCanonical, coverage: { from: at(1), to: at(2) } },
+			},
+		]);
+		store.close();
+		stores.splice(stores.indexOf(store), 1);
+		await writeFile(recoveryLexical, "recovered");
+		store = await Store.open(path);
+		stores.push(store);
+		const second = makeRuntime(store);
+		await second.start();
+		await second.stop();
+		expect(calls).toEqual([
+			{
+				monitorId: monitor.monitorId,
+				eventType: "poll",
+				payload: { path: liveCanonical, coverage: { from: at(1), to: at(2) } },
+			},
+			{
+				monitorId: monitor.monitorId,
+				eventType: "poll",
+				payload: { path: recoveryCanonical, coverage: { from: at(2), to: at(3) } },
+			},
+		]);
+		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
+			[liveCanonical]: "settled",
+			[recoveryCanonical]: "settled",
+		});
+	} finally {
+		const index = stores.indexOf(store);
+		if (index >= 0) {
+			store.close();
+			stores.splice(index, 1);
+		}
 	}
 });
 

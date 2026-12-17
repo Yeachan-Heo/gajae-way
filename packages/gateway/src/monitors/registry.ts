@@ -1,5 +1,5 @@
-import { lstatSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
 import {
 	eventTypeOrigin,
 	isChatPlatform,
@@ -71,6 +71,56 @@ function parseWatcherCheckpointStates(raw: string | undefined): Record<string, W
 	}
 }
 
+/** Resolve symlinks in the longest existing prefix so missing paths still share one spelling. */
+function canonicalPath(path: string): string {
+	const resolved = resolve(path);
+	const missing: string[] = [];
+	let current = resolved;
+	while (true) {
+		try {
+			const actual = realpathSync(current);
+			return missing.length ? join(actual, ...missing.reverse()) : actual;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return resolved;
+			const parent = dirname(current);
+			if (parent === current) return resolved;
+			missing.push(basename(current));
+			current = parent;
+		}
+	}
+}
+
+/** Canonicalize only the checkpoint's parent so a symlinked checkpoint leaf stays a leaf identity. */
+function canonicalWatcherCheckpointSource(source: string): string {
+	if (resolve(source) !== source) return source;
+	const parent = dirname(source);
+	const canonicalParent = canonicalPath(parent);
+	return canonicalParent === parent ? source : join(canonicalParent, basename(source));
+}
+
+function normalizeWatcherTrigger(trigger: TriggerSpec): TriggerSpec {
+	if (
+		!trigger ||
+		typeof trigger !== "object" ||
+		trigger.kind !== "watcher" ||
+		typeof trigger.root !== "string" ||
+		!Array.isArray(trigger.coverageCheckpoints)
+	)
+		return trigger;
+	const root = canonicalPath(trigger.root);
+	let changed = root !== trigger.root;
+	const coverageCheckpoints = trigger.coverageCheckpoints.map((checkpoint) => {
+		if (!checkpoint || typeof checkpoint !== "object" || typeof checkpoint.source !== "string") return checkpoint;
+		const source = canonicalWatcherCheckpointSource(checkpoint.source);
+		if (source === checkpoint.source) return checkpoint;
+		changed = true;
+		return { ...checkpoint, source };
+	});
+	if (!changed) return trigger;
+	return { ...trigger, root, coverageCheckpoints };
+}
+
 /** A pre-existing checkpoint path is stale; only paths absent at activation may be recovered later. */
 function watcherCheckpointEligibility(source: string): WatcherCheckpointEligibility {
 	try {
@@ -108,14 +158,15 @@ export class MonitorRegistry {
 		this.#database = database;
 	}
 	add(spec: MonitorSpec): MonitorRecord {
-		validateSpec(spec);
-		if (spec.trigger.kind === "cron") validateCronSchedule(spec.trigger.schedule, spec.trigger.timezone);
+		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
+		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
+		if (normalizedTrigger.kind === "cron") validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
 		const trigger: TriggerSpec =
-			spec.trigger.kind === "webhook"
-				? { ...spec.trigger, route: crypto.randomUUID() }
-				: spec.trigger.kind === "cron"
-					? { ...spec.trigger, timezone: spec.trigger.timezone ?? localTimezone() }
-					: spec.trigger;
+			normalizedTrigger.kind === "webhook"
+				? { ...normalizedTrigger, route: crypto.randomUUID() }
+				: normalizedTrigger.kind === "cron"
+					? { ...normalizedTrigger, timezone: normalizedTrigger.timezone ?? localTimezone() }
+					: normalizedTrigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
 		const record: MonitorRecord = {
@@ -267,6 +318,7 @@ export class MonitorRegistry {
 				if (!schedule.trim()) throw new Error("monitor schedule is required");
 				trigger = { ...current.trigger, schedule };
 			}
+			trigger = normalizeWatcherTrigger(trigger);
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
@@ -572,13 +624,14 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 		const source = checkpoint.source;
 		if (spec.trigger.kind === "script" && source !== source.trim())
 			throw new Error("monitor script coverage checkpoint source must be trimmed");
+		const identity = spec.trigger.kind === "watcher" ? canonicalWatcherCheckpointSource(source) : source;
 		if (spec.trigger.kind === "watcher") {
-			const root = resolve(spec.trigger.root);
-			if (resolve(source) !== source || source === root || dirname(source) !== root)
+			const root = canonicalPath(spec.trigger.root);
+			if (resolve(source) !== source || identity === root || dirname(identity) !== root)
 				throw new Error("monitor watcher coverage checkpoint source must be a direct child of the watcher root");
 		}
-		if (sources.has(source)) throw new Error("monitor coverage checkpoint source must be unique");
-		sources.add(source);
+		if (sources.has(identity)) throw new Error("monitor coverage checkpoint source must be unique");
+		sources.add(identity);
 		if (
 			spec.trigger.kind === "cron" &&
 			(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(source) ||
