@@ -168,7 +168,11 @@ export class MonitorRegistry {
 	}
 	update(
 		params: MonitorUpdateParams,
-		options: { readonly pendingSessionReset?: boolean } = {},
+		options: {
+			readonly pendingSessionReset?: boolean;
+			/** Runs inside the update transaction, after all mutations and before commit. */
+			readonly beforeCommit?: (updated: MonitorRecord) => void;
+		} = {},
 	): MonitorRecord | undefined {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
@@ -241,6 +245,7 @@ export class MonitorRegistry {
 			else this.#database.core.metaDelete(reportToKey);
 			if (options.pendingSessionReset)
 				this.#database.core.metaSet(monitorPendingSessionResetKey(current.monitorId), "true");
+			options.beforeCommit?.(updated);
 			return updated;
 		});
 	}

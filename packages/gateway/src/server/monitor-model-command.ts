@@ -11,6 +11,12 @@ export interface MonitorModelCommandContext {
 	readonly providerModels?: readonly string[];
 	/** Shared channels must not expose the owner's private model-choice inventory. */
 	readonly sharedOrigin?: boolean;
+	/**
+	 * Persists the command's message-ID idempotency receipt. For monitor-mutating
+	 * commands this runs inside the same store transaction as the registry update,
+	 * so a crash cannot leave a model change without its replay guard.
+	 */
+	readonly persistReceipt?: (outcome: MonitorModelCommandOutcome) => void;
 }
 
 export interface MonitorModelCommandOutcome {
@@ -77,8 +83,14 @@ function effectiveModel(monitor: MonitorRecord, context: MonitorModelCommandCont
 	return (monitor.model as GjcModelSelection | undefined) ?? context.configModel;
 }
 
-const USAGE = "usage: `/monitor model <name|id> [<preset-or-selector>|default]`";
+const USAGE =
+	"usage: `/monitor model <name|id> [<preset-or-selector>|default]` (select a preset named default as `preset:default`)";
 const DEFAULT_MODEL_LABEL = "default model";
+
+/** A preset named `default` must be advertised with its parser escape; bare `default` clears the override. */
+function monitorChoiceLabel(choice: string): string {
+	return choice === "default" ? "preset:default" : choice;
+}
 
 function notFound(target: string): MonitorModelCommandOutcome {
 	return { text: `monitor not found: ${target}` };
@@ -97,7 +109,7 @@ async function describeMonitor(
 	if (context.sharedOrigin)
 		return { text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**.` };
 	const choices = await listModelChoices(context.agentDir, context.configModel, context.providerModels ?? []);
-	const choiceText = choices.length ? choices.join(", ") : "(none)";
+	const choiceText = choices.length ? choices.map(monitorChoiceLabel).join(", ") : "(none)";
 	return {
 		text: `🦞 monitor **${monitor.name}** (${monitor.monitorId}) model: **${current}**. choices: ${choiceText}`,
 	};
@@ -113,14 +125,18 @@ export async function applyMonitorModelCommand(
 	text: string,
 	context: MonitorModelCommandContext,
 ): Promise<MonitorModelCommandOutcome> {
+	const finish = (outcome: MonitorModelCommandOutcome): MonitorModelCommandOutcome => {
+		context.persistReceipt?.(outcome);
+		return outcome;
+	};
 	const tokens = text
 		.slice("/monitor".length)
 		.trim()
 		.split(/\s+/)
 		.filter((token) => token !== "");
-	if (tokens[0] !== "model") return { text: USAGE };
+	if (tokens[0] !== "model") return finish({ text: USAGE });
 	const body = tokens.slice(1);
-	if (!body.length) return { text: USAGE };
+	if (!body.length) return finish({ text: USAGE });
 
 	const monitors = context.registry.list();
 	const resolve = (target: string): MonitorRecord[] => {
@@ -133,18 +149,18 @@ export async function applyMonitorModelCommand(
 	// before the last token is taken as a model selection.
 	const wholeTarget = body.join(" ");
 	const wholeMatches = resolve(wholeTarget);
-	if (wholeMatches.length > 1) return ambiguous(wholeTarget, wholeMatches);
+	if (wholeMatches.length > 1) return finish(ambiguous(wholeTarget, wholeMatches));
 	if (wholeMatches.length === 1) {
 		// biome-ignore lint/style/noNonNullAssertion: length checked above
-		return await describeMonitor(wholeMatches[0]!, context);
+		return finish(await describeMonitor(wholeMatches[0]!, context));
 	}
-	if (body.length === 1) return notFound(body[0] ?? "");
+	if (body.length === 1) return finish(notFound(body[0] ?? ""));
 
 	const selectionToken = body[body.length - 1] ?? "";
 	const target = body.slice(0, -1).join(" ");
 	const matches = resolve(target);
-	if (matches.length === 0) return notFound(target);
-	if (matches.length > 1) return ambiguous(target, matches);
+	if (matches.length === 0) return finish(notFound(target));
+	if (matches.length > 1) return finish(ambiguous(target, matches));
 	// biome-ignore lint/style/noNonNullAssertion: length checked above
 	const monitor = matches[0]!;
 	const before = monitor.model ? describeSelection(monitor.model) : DEFAULT_MODEL_LABEL;
@@ -153,40 +169,65 @@ export async function applyMonitorModelCommand(
 	if (selectionToken === "default") {
 		// Clearing an explicit override while no gateway default exists can only
 		// unset the model by replacing bound sessions. Persist that reset intent
-		// in the same transaction as the override clear so an interruption before
-		// rotation is recovered instead of stranding sessions on the old model.
+		// and the command receipt in the same transaction as the override clear so
+		// an interruption cannot strand sessions or replay the old mutation.
 		const pendingSessionReset = beforeEffective !== undefined && context.configModel === undefined;
+		let outcome: MonitorModelCommandOutcome | undefined;
 		const updated = context.registry.update(
 			{ monitorId: monitor.monitorId, model: undefined },
-			{ pendingSessionReset },
+			{
+				pendingSessionReset,
+				beforeCommit: (updated) => {
+					const afterEffective = effectiveModel(updated, context);
+					const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);
+					const recreateSessions = beforeEffective !== undefined && afterEffective === undefined ? updated : undefined;
+					const next: MonitorModelCommandOutcome = {
+						text: `🦞 monitor **${updated.name}**: ${before} → ${DEFAULT_MODEL_LABEL}`,
+						changed: updated,
+						...(effectiveModelChanged ? { effectiveModelChanged: true } : {}),
+						...(recreateSessions ? { recreateSessions } : {}),
+					};
+					outcome = next;
+					context.persistReceipt?.(next);
+				},
+			},
 		);
-		if (!updated) return notFound(target);
-		const afterEffective = effectiveModel(updated, context);
-		const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);
-		const recreateSessions = beforeEffective !== undefined && afterEffective === undefined ? updated : undefined;
-		return {
-			text: `🦞 monitor **${updated.name}**: ${before} → ${DEFAULT_MODEL_LABEL}`,
-			changed: updated,
-			...(effectiveModelChanged ? { effectiveModelChanged: true } : {}),
-			...(recreateSessions ? { recreateSessions } : {}),
-		};
+		if (!updated) return finish(notFound(target));
+		if (!outcome) throw new Error("monitor update committed without an outcome");
+		return outcome;
 	}
 
 	const parsed = parseModelArgument(selectionToken);
 	if (typeof parsed !== "string" && "error" in parsed)
-		return { text: `could not read that selection (${parsed.error}). ${USAGE}` };
+		return finish({ text: `could not read that selection (${parsed.error}). ${USAGE}` });
+	let receiptAttempted = false;
 	try {
-		const updated = context.registry.update({ monitorId: monitor.monitorId, model: parsed });
-		if (!updated) return notFound(target);
-		const afterEffective = effectiveModel(updated, context);
-		const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);
-		return {
-			text: `🦞 monitor **${updated.name}**: ${before} → ${describeSelection(parsed)}`,
-			changed: updated,
-			...(effectiveModelChanged ? { effectiveModelChanged: true } : {}),
-		};
+		let outcome: MonitorModelCommandOutcome | undefined;
+		const updated = context.registry.update(
+			{ monitorId: monitor.monitorId, model: parsed },
+			{
+				beforeCommit: (updated) => {
+					receiptAttempted = true;
+					const afterEffective = effectiveModel(updated, context);
+					const effectiveModelChanged = !sameModelSelection(beforeEffective, afterEffective);
+					const next: MonitorModelCommandOutcome = {
+						text: `🦞 monitor **${updated.name}**: ${before} → ${describeSelection(parsed)}`,
+						changed: updated,
+						...(effectiveModelChanged ? { effectiveModelChanged: true } : {}),
+					};
+					outcome = next;
+					context.persistReceipt?.(next);
+				},
+			},
+		);
+		if (!updated) return finish(notFound(target));
+		if (!outcome) throw new Error("monitor update committed without an outcome");
+		return outcome;
 	} catch (error) {
+		// A receipt persistence failure happened inside the update transaction and
+		// rolled it back; surface it instead of retrying receipt storage outside.
+		if (receiptAttempted) throw error;
 		const reason = error instanceof Error ? error.message : String(error);
-		return { text: `could not update monitor ${monitor.name}: ${reason}` };
+		return finish({ text: `could not update monitor ${monitor.name}: ${reason}` });
 	}
 }

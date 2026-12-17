@@ -158,6 +158,10 @@ export class InboxGroup {
 		return this.#core.metaGet(`discord-swept:${messageId}`);
 	}
 
+	slackSweptOrigin(messageId: string): string | undefined {
+		return this.#core.metaGet(`slack-swept:${messageId}`);
+	}
+
 	discordSweptStarterParent(messageId: string): string | undefined {
 		return this.#core.metaGet(`discord-starter-parent:${messageId}`);
 	}
@@ -1458,7 +1462,12 @@ export class InboxGroup {
 		}[];
 		// Recovery can lag indefinitely. Commit identity evidence with the deletion, never the payload.
 		for (const row of deleted) {
-			if (row.source !== "platform" || !row.origin_key.startsWith("discord/")) continue;
+			if (row.source !== "platform") continue;
+			if (row.origin_key.startsWith("slack/")) {
+				this.#core.metaSet(`slack-swept:${row.message_id}`, row.origin_key);
+				continue;
+			}
+			if (!row.origin_key.startsWith("discord/")) continue;
 			this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
 			// Discord assigns a public thread the ID of its starter in parent history.
 			// Visibility is not part of the canonical origin key.

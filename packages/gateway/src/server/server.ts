@@ -2924,8 +2924,14 @@ async function sendChat(
 		// Before `/monitor` was extracted as a command, an addressed message was
 		// persisted as ordinary chat under its mention-thread origin. A recovered
 		// Slack message from that version must be acknowledged as already accepted,
-		// not reinterpreted as a fresh monitor mutation.
-		if (receiptKey && inboundMessageId && options.database.inbox.messageExists(inboundMessageId)) {
+		// not reinterpreted as a fresh monitor mutation, even after inbox retention
+		// pruned its row and left only the sweep's durable identity marker.
+		if (
+			receiptKey &&
+			inboundMessageId &&
+			(options.database.inbox.messageExists(inboundMessageId) ||
+				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined)
+		) {
 			connection.write({
 				v: PROFILE_VERSION,
 				type: "response",
@@ -2936,39 +2942,41 @@ async function sendChat(
 		}
 		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
 		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
+		const turnId = crypto.randomUUID();
+		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
 		const outcome = await applyMonitorModelCommand(userText, {
 			registry: runtime.registry,
 			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
 			configModel: runtime.config.model,
 			providerModels,
 			sharedOrigin,
+			...(receiptKey && deliveryId
+				? {
+						persistReceipt: (outcome) => {
+							const stored = {
+								text: outcome.text,
+								turnId,
+								deliveryId,
+								...(replyToMessageId ? { replyToMessageId } : {}),
+								...(outcome.changed
+									? {
+											effect: {
+												monitorId: outcome.changed.monitorId,
+												model: outcome.changed.model ?? null,
+												effectiveModelChanged: outcome.effectiveModelChanged === true,
+												recreatedSessions: Boolean(outcome.recreateSessions),
+											},
+										}
+									: {}),
+							};
+							options.database.core.metaSet(receiptKey, JSON.stringify(stored));
+						},
+					}
+				: {}),
 		});
 		if (outcome.recreateSessions)
 			await runtime.monitors.recreateMonitorSessions(outcome.recreateSessions.monitorId, "model_default_changed");
 		if (outcome.changed && outcome.effectiveModelChanged) void runtime.monitorRuntime.refresh();
-		const turnId = crypto.randomUUID();
-		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
-		if (receiptKey && deliveryId) {
-			const stored = {
-				text: outcome.text,
-				turnId,
-				deliveryId,
-				...(replyToMessageId ? { replyToMessageId } : {}),
-				...(outcome.changed
-					? {
-							effect: {
-								monitorId: outcome.changed.monitorId,
-								model: outcome.changed.model ?? null,
-								effectiveModelChanged: outcome.effectiveModelChanged === true,
-								recreatedSessions: Boolean(outcome.recreateSessions),
-							},
-						}
-					: {}),
-			};
-			options.database.transaction(() => {
-				options.database.core.metaSet(receiptKey, JSON.stringify(stored));
-			});
-		}
 		const payload = {
 			turnId,
 			origin,

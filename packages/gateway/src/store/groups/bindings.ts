@@ -1,5 +1,6 @@
 import { realpathSync } from "node:fs";
 import { isAbsolute, normalize } from "node:path";
+import { type OriginRef, parseOriginKey } from "@gajae-gateway/protocol";
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
@@ -123,6 +124,23 @@ export class BindingsGroup {
 			epoch: number;
 		} | null;
 		return row ? { sessionId: row.gjc_session_id, epoch: row.epoch } : undefined;
+	}
+
+	/** Every persisted monitor/eventtype session origin owned by one monitor, including removed event types. */
+	monitorSessionOrigins(monitorId: string): OriginRef[] {
+		const rows = this.#db
+			.prepare("SELECT origin_key FROM sessions WHERE origin_key LIKE 'monitor/eventtype/%'")
+			.all() as Array<{ origin_key: string }>;
+		const origins: OriginRef[] = [];
+		for (const row of rows) {
+			try {
+				const origin = parseOriginKey(row.origin_key);
+				if (origin.platform === "monitor" && origin.parentId === monitorId) origins.push(origin);
+			} catch {
+				// A non-canonical legacy key cannot belong to any monitor's session map.
+			}
+		}
+		return origins;
 	}
 
 	getOriginByKey(originKey: string): Record<string, unknown> | undefined {

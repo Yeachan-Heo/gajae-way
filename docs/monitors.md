@@ -247,6 +247,8 @@ A monitor's `model` field can be changed from chat without editing its spec by h
 /monitor model <name-or-id> default               # clear the override (inherit the gateway default)
 ```
 
+Bare `default` clears the override. To select a profile literally named `default`, use `preset:default`; the show reply advertises that escape as `preset:default`.
+
 The command uses the same owner gate as `/model` and the same `MonitorRegistry.update` path as `monitor.update` / `gajaeway monitors update --json`. An ambiguous name is not applied and the reply lists the matching monitor ids.
 
 ## CLI

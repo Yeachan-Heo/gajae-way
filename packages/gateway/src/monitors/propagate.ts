@@ -493,11 +493,19 @@ export class MonitorPropagator {
 			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
 			return;
 		}
+		const origins = new Map<string, OriginRef>();
 		const eventTypes = new Set<string>(monitor.eventTypes);
 		eventTypes.add(CATCH_ALL_EVENT_ORIGIN.conversationId);
 		for (const eventType of eventTypes) {
 			const origin = monitorOriginForEvent(monitor, eventType);
-			const key = originKey(origin);
+			origins.set(originKey(origin), origin);
+		}
+		// Also sweep persisted origins for event types removed from the monitor:
+		// re-adding a type must not resurrect a session that still holds the old model.
+		for (const origin of this.#database.bindings.monitorSessionOrigins(monitor.monitorId)) {
+			origins.set(originKey(origin), origin);
+		}
+		for (const [key, origin] of origins) {
 			await this.#sessionPort.runExclusive(key, async () => {
 				if (
 					options.requirePending &&

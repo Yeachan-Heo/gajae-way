@@ -204,6 +204,53 @@ describe("applyMonitorModelCommand", () => {
 			expect(outcome.changed).toBeUndefined();
 		});
 	});
+
+	test("a profile named default is advertised as preset:default and still selectable", async () => {
+		await withRegistry([{ name: "hourly-digest" }], async (ctx) => {
+			await Bun.write(join(ctx.agentDir, "models.yml"), "profiles:\n  default: {}\n  cheap-fast: {}\n");
+			const monitorId = ctx.monitors[0]?.monitorId as string;
+			const shown = await applyMonitorModelCommand("/monitor model hourly-digest", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+			});
+			const choices = shown.text.split("choices: ")[1]?.split(", ") ?? [];
+			expect(choices).toContain("preset:default");
+			expect(choices).not.toContain("default");
+
+			const selected = await applyMonitorModelCommand("/monitor model hourly-digest preset:default", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+			});
+			expect(selected.changed?.model).toEqual({ preset: "default" });
+			expect(ctx.registry.get(monitorId)?.model).toEqual({ preset: "default" });
+
+			const cleared = await applyMonitorModelCommand("/monitor model hourly-digest default", {
+				registry: ctx.registry,
+				agentDir: ctx.agentDir,
+				configModel: { preset: "base" },
+			});
+			expect(cleared.changed?.model).toBeUndefined();
+			expect(ctx.registry.get(monitorId)?.model).toBeUndefined();
+		});
+	});
+
+	test("a receipt persistence failure rolls back the model update atomically", async () => {
+		await withRegistry([{ name: "hourly-digest", model: "z-ai/glm-5.3" }], async (ctx) => {
+			const monitorId = ctx.monitors[0]?.monitorId as string;
+			await expect(
+				applyMonitorModelCommand("/monitor model hourly-digest cheap-fast", {
+					registry: ctx.registry,
+					agentDir: ctx.agentDir,
+					persistReceipt: () => {
+						throw new Error("receipt store failed");
+					},
+				}),
+			).rejects.toThrow("receipt store failed");
+			expect(ctx.registry.get(monitorId)?.model).toBe("z-ai/glm-5.3");
+		});
+	});
 });
 
 async function connect(
@@ -238,6 +285,7 @@ async function withMonitorGateway<T>(
 		client: Awaited<ReturnType<typeof connect>>;
 		database: Store;
 		monitors: MonitorRecord[];
+		port: ScriptedSessionPort;
 		request: (id: string, verb: string, params?: unknown) => Promise<Record<string, unknown>>;
 		replyText: (id: string) => Promise<string>;
 		seedSession: (key: string, sessionId: string, epoch?: number) => void;
@@ -331,7 +379,7 @@ async function withMonitorGateway<T>(
 			const frame = frames.at(-1) as { payload?: { text?: string } } | undefined;
 			return String(frame?.payload?.text ?? "");
 		};
-		return await body({ client: connected, database, monitors, request, replyText, seedSession });
+		return await body({ client: connected, database, monitors, port, request, replyText, seedSession });
 	} finally {
 		client?.close();
 		try {
@@ -477,6 +525,112 @@ test("a base-version Slack message already persisted as chat is not applied as a
 	});
 });
 
+test("a pruned base-version Slack /monitor row is still not replayed as a monitor mutation", async () => {
+	await withMonitorGateway(async ({ request, database, monitors }) => {
+		const target = monitors[0];
+		if (!target) throw new Error("missing fixture monitor");
+		const messageId = "C1:901.0";
+		const legacyOrigin = {
+			platform: "slack",
+			kind: "thread",
+			conversationId: messageId,
+			parentId: "C1",
+		} as const;
+		const legacyKey = originKey(legacyOrigin);
+		database.transaction((tx) => {
+			expect(
+				database.inbox.enqueue(tx, {
+					messageId,
+					originKey: legacyKey,
+					originRefJson: JSON.stringify(legacyOrigin),
+					body: "<@UBOT> /monitor model hourly-digest cheap-fast",
+					engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: OWNER_ID }),
+				}),
+			).toBe(true);
+			database.inbox.discardBefore(tx, legacyKey, "2100-01-01T00:00:00.000Z");
+			expect(database.inbox.sweep(tx, { historyCutoff: "2100-01-01T00:00:00.000Z", batch: 10 })).toBe(1);
+		});
+		expect(database.inbox.messageExists(messageId)).toBe(false);
+		const response = await request("legacy-pruned", "chat.send", {
+			origin: SLACK_ORIGIN,
+			messageId,
+			text: `/monitor model ${target.name} cheap-fast`,
+			engagement: as(OWNER_ID),
+		});
+		expect(response).toMatchObject({ type: "response", result: { turnId: null, engaged: true } });
+		expect(new MonitorRegistry(database).get(target.monitorId)?.model).toBeUndefined();
+		expect(database.outbox.list().filter((row) => row.originKey === "slack/channel/C1")).toHaveLength(0);
+	});
+});
+
+test("clearing a model rotates persisted session origins for removed event types", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-reset-removed-"));
+	let database: Store | undefined;
+	let propagator: MonitorPropagator | undefined;
+	try {
+		database = await Store.open(join(home, "gateway.db"));
+		const agentDir = join(home, "agent");
+		await Bun.write(join(agentDir, "models.yml"), "profiles:\n  cheap-fast: {}\n");
+		const workspace = join(home, "workspace");
+		const port = new ScriptedSessionPort();
+		attachTestBrokerOwnership(database, port, agentDir);
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "digest",
+			trigger: { kind: "cron", schedule: "0 9 * * *" },
+			eventTypes: ["digest.one", "digest.retired"],
+			enabled: true,
+		});
+		const authority = { canonicalAgentDir: agentDir, identity: `gjc:${agentDir}` };
+		const keptKey = originKey(monitorSessionOrigin(monitor.monitorId, "digest.one"));
+		const retiredKey = originKey(monitorSessionOrigin(monitor.monitorId, "digest.retired"));
+		for (const [key, sessionId] of [
+			[keptKey, "old-kept"],
+			[retiredKey, "old-retired"],
+		] as const) {
+			database.transaction((tx) => {
+				const recorded = database?.bindings.recordOwnedBinding(tx, {
+					authority,
+					sessionId,
+					originKey: key,
+					epoch: 0,
+					repo: workspace,
+				});
+				if (!recorded) throw new Error("session seed lost to an epoch change");
+			});
+		}
+		registry.update({
+			monitorId: monitor.monitorId,
+			eventTypes: ["digest.one"],
+			model: { preset: "cheap-fast" },
+		});
+		const memory = { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} };
+		propagator = new MonitorPropagator({
+			database: database as Store,
+			registry,
+			sessionPort: port,
+			memory: memory as never,
+			delivery: new DeliveryService(database as Store),
+			emit: () => {},
+			repo: workspace,
+		});
+		const outcome = await applyMonitorModelCommand(`/monitor model ${monitor.name} default`, {
+			registry,
+			agentDir,
+		});
+		expect(outcome.recreateSessions?.monitorId).toBe(monitor.monitorId);
+		expect(database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId))).toBe("true");
+		await propagator.recreateMonitorSessions(monitor.monitorId, "model_default_changed", { requirePending: true });
+		for (const key of [keptKey, retiredKey])
+			expect(database.bindings.getSessionRecord(key)).toMatchObject({ sessionId: "", epoch: 1 });
+		expect(database.core.metaGet(monitorPendingSessionResetKey(monitor.monitorId))).toBeUndefined();
+	} finally {
+		await propagator?.drain();
+		database?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("an interrupted model clear recovers every bound session origin before monitor dispatch", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-model-reset-recovery-"));
 	let database: Store | undefined;
@@ -577,6 +731,38 @@ test("an interrupted model clear recovers every bound session origin before moni
 		database?.close();
 		await rm(home, { recursive: true, force: true });
 	}
+});
+
+test("a crash before the reply does not let a replayed model change overwrite a newer model", async () => {
+	await withMonitorGateway(
+		async ({ request, database, monitors, port, seedSession }) => {
+			const target = monitors[0];
+			if (!target) throw new Error("missing fixture monitor");
+			const registry = new MonitorRegistry(database);
+			registry.update({ monitorId: target.monitorId, model: { preset: "cheap-fast" } });
+			const key = originKey(monitorSessionOrigin(target.monitorId, "digest.hourly"));
+			seedSession(key, "old-session");
+			const originalRunExclusive = port.runExclusive.bind(port);
+			port.runExclusive = async () => {
+				throw new Error("simulated crash before reply");
+			};
+			const params = {
+				origin: SLACK_ORIGIN,
+				messageId: "C1:950.0",
+				text: `/monitor model ${target.name} default`,
+				engagement: as(OWNER_ID),
+			};
+			await request("crash", "chat.send", params);
+			port.runExclusive = originalRunExclusive;
+			expect(registry.get(target.monitorId)?.model).toBeUndefined();
+
+			registry.update({ monitorId: target.monitorId, model: "z-ai/glm-5.3" });
+			const replay = await request("replay", "chat.send", params);
+			expect(replay).toMatchObject({ type: "response", result: { engaged: true } });
+			expect(registry.get(target.monitorId)?.model).toBe("z-ai/glm-5.3");
+		},
+		{ model: null },
+	);
 });
 
 test("a replayed /monitor command reuses its persisted outcome and delivery identity", async () => {
