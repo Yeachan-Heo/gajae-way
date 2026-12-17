@@ -13,7 +13,7 @@ import {
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
 import { resolveLaneReportOrigin, workAttemptDeliveryId } from "../src/store/groups/work";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -1541,4 +1541,54 @@ test("#924 Slack thread parent changes within one channel are logged with trigge
 		triggerMessageId: secondTrigger,
 	});
 	await silencePersona(f, secondPersona.opRef);
+});
+
+test("#924 processed silent Slack lane report keeps channel session origin aligned for idle reset", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_idle_reset" };
+	const key = originKey(origin);
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_idle_reset": { engagement: "open", audience: "all" } },
+	});
+	const persona = await startPersonaTurn(f, origin, "C_idle_reset:1700000000.000001");
+	const lane = await startLane(f, "slack-idle-reset", persona.sessionId);
+	expect(lane.error).toBeUndefined();
+	await silencePersona(f, persona.opRef);
+	const runtime = (await settleLane(f, lane.result.opRef, "[SILENT]"))!;
+	expect(runtime.decision).toBe("reported");
+	const reportSend = await eventually(
+		() =>
+			f.port.sends.find((send) =>
+				f.database.inbox.turnRows(send.opRef).some((row) => row.message_id === runtime.reportId),
+			),
+		Boolean,
+		"Slack silent lane report wake",
+	);
+	const reportRow = f.database.inbox.turnRows(reportSend!.opRef).find((row) => row.message_id === runtime.reportId)!;
+	expect(reportRow.origin_key).toBe(key);
+	expect(JSON.parse(reportRow.origin_ref_json)).toMatchObject({ kind: "thread", parentId: "C_idle_reset" });
+	f.port.complete(reportSend!.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(reportSend!.opRef),
+		(row) => row?.turn_state === "done",
+		"processed Slack silent lane report turn",
+	);
+	const sessionRow = f.database.bindings.sessionIdentityRows().find((row) => row.origin_key === key)!;
+	expect(JSON.parse(sessionRow.origin_ref_json!)).toEqual(origin);
+	const resets: Array<{ key: string; originRefJson: string }> = [];
+	const rotated = await sweepIdleSessions(
+		{
+			config: { sessions: { idleResetMs: 60_000 } },
+			personaSessions: {
+				state: () => "idle",
+				reset: async (resetKey: string, originRefJson: string) => {
+					resets.push({ key: resetKey, originRefJson });
+				},
+			},
+		} as never,
+		f.database,
+		Date.now() + 24 * 60 * 60 * 1000,
+	);
+	expect(rotated).toContain(key);
+	expect(resets).toContainEqual({ key, originRefJson: JSON.stringify(origin) });
 });
