@@ -1850,6 +1850,7 @@ test("#968: restart preserves pending submission retry backoff before dispatch",
 	await eventually(() => terminal.length === 1 && manager!.state(KEY) === "idle", "restarted retry did not complete");
 
 	expect(port.sends).toHaveLength(2);
+	expect(port.sends[1]!.sendDeadlineAtMs).toBe(61_000);
 	expect(terminal).toEqual(["answer after restart"]);
 	expect(failures).toEqual([]);
 });
@@ -1896,6 +1897,106 @@ test("#968: restart after the submission retry deadline reports one failure with
 	expect(failures).toEqual([
 		"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
 	]);
+});
+
+test("#968: expiry failure notice retries after callback rejection without host status", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, {
+		...timing,
+		submissionRetryDelayMs: 5_000,
+	});
+	enqueue("expiry-notice-retry", "expiry-notice-retry");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "expired retry timer was not scheduled");
+	await manager!.stop();
+	timers.clear();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	let noticeAttempts = 0;
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 5_000,
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				noticeAttempts++;
+				if (noticeAttempts === 1) throw new Error("notice delivery failed");
+				failures.push(error.message);
+			},
+		}),
+	});
+	clock.now += 70_000;
+	await manager.recover();
+	await eventually(
+		() => manager!.state(KEY) === "idle" && failures.length === 1,
+		"expiry notice did not retry after rejection",
+	);
+
+	expect(noticeAttempts).toBe(2);
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toEqual([
+		"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+	]);
+});
+
+test("#968: automatic epoch rotation preserves the submission retry deadline and budget and clears metadata after settlement", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onBind: (input) => `session-e${input.epoch}`,
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, {
+		...timing,
+		submissionRetryDelayMs: 5_000,
+	});
+	enqueue("rotation-retry", "rotation-retry");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "retry timer was not scheduled");
+	expect(port.sends).toHaveLength(1);
+	database!.transaction((tx) => database!.bindings.rotateEpoch(tx, KEY));
+	for (let step = 0; step < 10 && failures.length === 0; step++)
+		await fireNextManualTimer(timers, clock, port, failures);
+	await eventually(
+		() => manager!.state(KEY) === "idle" && failures.length === 1,
+		"rotated submission retry did not settle",
+	);
+
+	// Three retries were written before the preserved 60s deadline expired at 61s.
+	expect(port.sends).toHaveLength(4);
+	expect(failures).toHaveLength(1);
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:rotation-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:rotation-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:rotation-retry`)).toBeUndefined();
+});
+
+test("#968: reset discard clears pending submission retry metadata", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	await harness(port, { failure: () => {} }, undefined, { ...timing, submissionRetryDelayMs: 5_000 });
+	enqueue("discard-retry", "discard-retry");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "retry timer was not scheduled");
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:discard-retry`)).toBe("1");
+	await manager!.reset(KEY, JSON.stringify(ORIGIN), new Date(Date.now() + 60_000).toISOString());
+
+	expect(database!.core.metaGet(`submission_retry_attempt:${KEY}:discard-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_started_at:${KEY}:discard-retry`)).toBeUndefined();
+	expect(database!.core.metaGet(`submission_retry_next_at:${KEY}:discard-retry`)).toBeUndefined();
 });
 
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {

@@ -2031,8 +2031,83 @@ test("send surfaces `busy` once the bounded wait is exhausted, never having sent
 	await expect(
 		port.send({ sessionId: "sdk-1", repo, text: "hi", opRef: "gw-p-busy2", busyWaitMs: 5_000 }),
 	).rejects.toThrow(/busy/);
-	// Attempts at 0s, 2s, 4s, 6s; the 6s refusal lands past the 5s deadline and surfaces.
-	expect(sends).toBe(4);
+	// Attempts at 0s, 2s, 4s; the retry after 4s would write past the 5s deadline, so it stops.
+	expect(sends).toBe(3);
+});
+
+test("send enforces an absolute deadline across busy re-arms and never writes after expiry", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "busy-absolute-deadline",
+		epoch: 0,
+	});
+	let clock = 0;
+	let sends = 0;
+	const relay = scriptedRelay(() => {
+		sends++;
+		if (sends <= 3) return { ok: false, error: { code: "busy", message: "busy" } };
+		return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+	});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo }),
+		now: () => clock,
+		sleep: async (ms) => {
+			clock += ms;
+		},
+	});
+	await expect(
+		port.send({
+			sessionId: "sdk-1",
+			repo,
+			text: "hi",
+			opRef: "gw-p-busy-deadline",
+			busyWaitMs: 600_000,
+			sendDeadlineAtMs: 5_000,
+		}),
+	).rejects.toThrow(/busy|deadline/);
+	// The fourth write would occur at 6s, after the absolute 5s deadline.
+	expect(sends).toBe(3);
+});
+
+test("send rejects before any prompt write when the absolute deadline already elapsed", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo,
+		originKey: "busy-expired-deadline",
+		epoch: 0,
+	});
+	let sends = 0;
+	const relay = scriptedRelay(() => {
+		sends++;
+		return { ok: true, result: { commandId: "c", turnId: "t", accepted: true } };
+	});
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("unexpected command");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo }),
+		now: () => 5_000,
+	});
+	await expect(
+		port.send({ sessionId: "sdk-1", repo, text: "hi", opRef: "gw-p-busy-expired", sendDeadlineAtMs: 5_000 }),
+	).rejects.toThrow(/deadline/);
+	expect(sends).toBe(0);
 });
 
 async function busyHostFixture(originKey: string) {

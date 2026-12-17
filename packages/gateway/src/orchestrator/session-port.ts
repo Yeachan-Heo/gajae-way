@@ -331,6 +331,8 @@ export interface SessionSendInput {
 	readonly codingRegister?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
+	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
+	readonly sendDeadlineAtMs?: number;
 	/**
 	 * How long a `busy` host may show no progress (activity stamp and transcript
 	 * unchanged) before the wait gives up with `SessionBusyStalledError` (#687).
@@ -1593,6 +1595,11 @@ export class BrokerSessionPort implements SessionPort {
 		this.#assertOwned(input);
 		assertValidOpRef(input.opRef);
 		if (input.text.trim().length === 0) throw new OpRefError("prompt text must not be empty");
+		if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
+			throw new GjcCliError("gjc sdk turn.prompt submission deadline expired", 0, "", {
+				code: "submission_deadline_expired",
+				refused: true,
+			});
 		const text = renderPrompt(input.systemPreamble, input.text);
 		// `turn.prompt` is not idempotent at the broker (a reused clientRef is
 		// refused), so the gateway journals it: intent before the relay call,
@@ -1683,26 +1690,41 @@ export class BrokerSessionPort implements SessionPort {
 		const stallMs = input.busyStallMs ?? DEFAULT_SESSIONS_BUSY_STALL_MS;
 		// A configured stall bound is always reachable: the busy wait outlasts it
 		// by one sample, so a wedged host is replaced rather than requeued forever.
-		const deadline =
+		const configuredDeadline =
 			this.#now() +
 			Math.max(
 				input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS,
 				input.busyStallMs === undefined ? 0 : input.busyStallMs + BUSY_PROGRESS_SAMPLE_MS,
 			);
+		const deadline =
+			input.sendDeadlineAtMs === undefined ? configuredDeadline : Math.min(configuredDeadline, input.sendDeadlineAtMs);
 		let waited = false;
 		let submission = intent;
+		let lastBusyError: unknown;
 		// Progress evidence while the host refuses with `busy` (#687): a host that
 		// claims to be busy but never moves its activity stamp or transcript is
 		// wedged, and waiting it out would block the origin until the deadline.
 		let progress: string | undefined;
 		let progressAt = this.#now();
 		let nextSampleAt = 0;
+		const throwDeadlineExpired = (releasePending: boolean): never => {
+			if (releasePending) this.#releaseOperation(intent);
+			if (lastBusyError !== undefined) throw lastBusyError;
+			throw new GjcCliError("gjc sdk turn.prompt submission deadline expired", 0, "", {
+				code: "submission_deadline_expired",
+				refused: true,
+			});
+		};
 		for (;;) {
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
+			if (retryingBusy && this.#now() >= deadline) throwDeadlineExpired(false);
+			if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
+				throwDeadlineExpired(!retryingBusy);
 			if (retryingBusy) {
 				// Never rearm a refusal after expiry. Once armed, the journal
 				// requires a write attempt even if the observation budget runs out.
 				await observe(() => Promise.resolve());
+				if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs) throwDeadlineExpired(false);
 				submission = this.#database.transaction((tx) =>
 					this.#database.bindings.rearmBrokerPromptOperation(tx, this.#authority, submission),
 				);
@@ -1715,6 +1737,9 @@ export class BrokerSessionPort implements SessionPort {
 				this.#releaseOperation(intent);
 				throw error;
 			}
+			if (retryingBusy && this.#now() >= deadline) throwDeadlineExpired(false);
+			if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
+				throwDeadlineExpired(!retryingBusy);
 			let response: RelayResponse;
 			try {
 				response = await observe(
@@ -1779,6 +1804,7 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			// Preserve the authenticated non-acceptance before deliberately waiting.
 			// A crash here must not look like a possibly accepted submission.
+			lastBusyError = error;
 			this.#completeOperation(submission, BROKER_PROMPT_BUSY_REFUSAL);
 			const sampledAt = this.#now();
 			if (sampledAt >= nextSampleAt) {
