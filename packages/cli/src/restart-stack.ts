@@ -67,7 +67,7 @@ export interface RestartStep {
 	binaryModifiedAt?: string;
 	agentSync?: { readonly command: readonly string[]; readonly exitStatus: number; readonly error?: string };
 	detail?: string;
-	/** Broker outage required full-stack operator recovery while the old gateway drain remained fenced. */
+	/** Broker outage required full-stack operator recovery while the restart drain remained fenced. */
 	brokerRecoveryState?: "recovery_required";
 	/** Reason the broker stopped outage needs operator recovery. */
 	brokerRecoveryReason?: string;
@@ -515,10 +515,16 @@ const SERVICE_LEASES: Partial<Record<string, LeaseName>> = {
 	"adapter-telegram": "adapter-telegram",
 };
 
-function serviceStopCommand(platform: ServicePlatform, uid: number | undefined): readonly string[] {
-	if (platform === "linux") return ["systemctl", "--user", "stop", BROKER_UNIT];
+function serviceStopCommand(
+	platform: ServicePlatform,
+	uid: number | undefined,
+	label = "dev.gajaeway.broker",
+): readonly string[] {
+	const spec = serviceSpecs().find((candidate) => candidate.label === label);
+	if (spec === undefined) throw new Error(`unknown service label: ${label}`);
+	if (platform === "linux") return ["systemctl", "--user", "stop", systemdUnitName(spec)];
 	const target = uid ?? process.getuid?.() ?? 0;
-	return ["launchctl", "bootout", `gui/${target}/dev.gajaeway.broker`];
+	return ["launchctl", "bootout", `gui/${target}/${label}`];
 }
 
 function serviceBootstrapCommand(
@@ -536,8 +542,9 @@ function serviceBootstrapCommand(
 }
 /**
  * Runs the ordered restart, verifying each service before the next command,
- * and persists the receipt after every transition. The first service that is
- * stale or missing aborts the remainder.
+ * and persists the receipt after every transition. Once an update stops the
+ * broker, replace the whole stack or stop the unverified gateway; never resume
+ * an old gateway against a partially replaced broker.
  */
 export async function runRestartStack(options: RunRestartOptions): Promise<RestartReceipt> {
 	let lease: Lease;
@@ -610,6 +617,16 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		const receipt = await readRestartReceipt(options.home);
 		if (receipt === undefined || (receipt.state !== "running" && receipt.state !== "indeterminate"))
 			throw new Error("restart-stack has no interrupted or indeterminate drain to recover");
+		// The last receipt write can predate a successful broker stop/start. An
+		// interrupted prepared broker step cannot prove the old gateway is safe.
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		const brokerRecoveryRequired =
+			(brokerStep?.brokerRecoveryState === "recovery_required" ||
+				(receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped")) &&
+			!receipt.steps.some((step) => step.label === "dev.gajaeway.gateway" && step.result === "ok");
+		const recoveryError =
+			"full-stack broker recovery requires stopping the unverified gateway before releasing its drain";
+		if (brokerRecoveryRequired && (await leaseHeld(options.home, "gateway"))) throw new Error(recoveryError);
 		if (receipt.platform === "linux") {
 			const jobs = await systemdJobs();
 			if (jobs === undefined) throw new Error("could not verify systemd jobs; restart drain remains held");
@@ -632,6 +649,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		}
 		if (client !== undefined) {
 			try {
+				if (brokerRecoveryRequired) throw new Error(recoveryError);
 				const result = await client.request<{ cancelled: boolean }>("gateway.restart.cancel", {
 					restartId: receipt.id,
 				});
@@ -753,10 +771,13 @@ async function runRestartStackWithLease(
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
 	};
+	/** A successful update stop commits us to replacement, not another broker-dependent drain RPC. */
+	let brokerStopSucceeded = false;
 	const assertRestartDrain = async (): Promise<void> => {
 		assertNotSuperseded();
 		try {
-			if (restartDrain !== undefined && !mutation.gatewayVerified) await restartDrain.assertActive();
+			if (restartDrain !== undefined && !brokerStopSucceeded && !mutation.gatewayVerified)
+				await restartDrain.assertActive();
 		} catch (error) {
 			assertNotSuperseded();
 			throw error instanceof Error ? error : new Error(String(error));
@@ -797,12 +818,10 @@ async function runRestartStackWithLease(
 		command: readonly string[],
 		runOptions?: {
 			readonly allowFailure?: boolean;
-			readonly drain?: "full" | "superseded";
 			readonly afterSettled?: (status: number) => void;
 		},
 	): Promise<number> => {
-		if (runOptions?.drain === "superseded") assertNotSuperseded();
-		else await assertRestartDrain();
+		await assertRestartDrain();
 		const status = await runSettledCommand(command);
 		runOptions?.afterSettled?.(status);
 		// Keep the lease until the manager command settles; a pending owner restart
@@ -836,8 +855,7 @@ async function runRestartStackWithLease(
 	let previousPinVersion: string | undefined;
 	/** True once the broker step's start command for the new broker has succeeded. */
 	let brokerStepStartedNewBroker = false;
-	/** True once the broker stop command for an update has succeeded. */
-	let brokerStopSucceeded = false;
+	let replacementHalted = false;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -899,219 +917,277 @@ async function runRestartStackWithLease(
 		}
 	}
 
-	for (const step of receipt.steps) {
-		if (receipt.state !== "running") {
-			step.result = "skipped";
-			continue;
-		}
-		try {
+	try {
+		for (const step of receipt.steps) {
+			if (restartDrain?.superseded.aborted) {
+				receipt.state = "indeterminate";
+				receipt.detail ??= "gateway restart drain was superseded by an owner restart";
+				if (brokerStopSucceeded && !mutation.gatewayVerified) markBrokerRecoveryRequired(receipt, receipt.detail, now);
+			}
+			// A failed dependent must not strand the old gateway after a committed
+			// broker replacement. Preserve the failure while finishing the stack.
 			if (
-				step.label === "dev.gajaeway.broker" &&
-				!(await Bun.file(homeLayout(options.home).brokerProvisionManifest).exists())
+				restartDrain?.superseded.aborted ||
+				replacementHalted ||
+				(receipt.state !== "running" && !brokerStopSucceeded)
 			) {
 				step.result = "skipped";
-				step.detail = "broker agent is not provisioned";
-				await writeReceipt(options.home, receipt);
 				continue;
 			}
-			const installed = await isInstalled(step.label);
-			if (!installed) {
-				step.result = "skipped";
-				step.detail = "service is not installed";
-				await writeReceipt(options.home, receipt);
-				continue;
-			}
-			// An installed unit can still be unable to start: an adapter whose
-			// `adapter-<platform>.json` is absent exits on the credential read, and
-			// launchd KeepAlive turns that into a crash loop. Skip it the same way an
-			// uninstalled service is skipped — the rule `gajaeway update` already
-			// applies when it renders adapter units — so one unconfigured adapter
-			// cannot abort the rest of the sequence.
-			const adapterSpec = serviceSpecs().find((candidate) => candidate.label === step.label);
-			const adapterConfig = adapterSpec === undefined ? undefined : adapterConfigPath(options.home, adapterSpec.id);
-			if (adapterConfig !== undefined && !(await Bun.file(adapterConfig).exists())) {
-				step.result = "skipped";
-				step.detail = "adapter is not configured";
-				await writeReceipt(options.home, receipt);
-				continue;
-			}
+			try {
+				if (
+					step.label === "dev.gajaeway.broker" &&
+					!(await Bun.file(homeLayout(options.home).brokerProvisionManifest).exists())
+				) {
+					step.result = "skipped";
+					step.detail = "broker agent is not provisioned";
+					await writeReceipt(options.home, receipt);
+					continue;
+				}
+				const installed = await isInstalled(step.label);
+				if (!installed) {
+					step.result = "skipped";
+					step.detail = "service is not installed";
+					await writeReceipt(options.home, receipt);
+					continue;
+				}
+				// An installed unit can still be unable to start: an adapter whose
+				// `adapter-<platform>.json` is absent exits on the credential read, and
+				// launchd KeepAlive turns that into a crash loop. Skip it the same way an
+				// uninstalled service is skipped — the rule `gajaeway update` already
+				// applies when it renders adapter units — so one unconfigured adapter
+				// cannot abort the rest of the sequence.
+				const adapterSpec = serviceSpecs().find((candidate) => candidate.label === step.label);
+				const adapterConfig = adapterSpec === undefined ? undefined : adapterConfigPath(options.home, adapterSpec.id);
+				if (adapterConfig !== undefined && !(await Bun.file(adapterConfig).exists())) {
+					step.result = "skipped";
+					step.detail = "adapter is not configured";
+					await writeReceipt(options.home, receipt);
+					continue;
+				}
 
-			if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
-				const stopCommand = serviceStopCommand(platform, options.uid);
-				const stopStatus = await runServiceCommand(stopCommand, {
-					afterSettled: (status) => {
-						brokerStopSucceeded = status === 0;
-						if (status === 0) mutation.brokerMutated = true;
-					},
-				});
-				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
-					throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
-				// An absent launchd job permits normal provisioning, but a failed
-				// bootout is not evidence that this update stopped the broker.
-				if (stopStatus !== 0) brokerStopSucceeded = false;
-
-				const provisionCommand = [
-					join(binDir, "gajaeway-gateway"),
-					"broker-agent",
-					"provision",
-					"--mode",
-					"update",
-					"--lease-wait-ms",
-					"35000",
-				];
-				const provisionStatus = await runServiceCommand(provisionCommand, {
-					// A successful broker stop begins the controlled outage interval: the old
-					// gateway cannot revalidate broker-dependent turn evidence until the
-					// replacement broker is verified, but the drain fence and its
-					// supersession signal remain in force.
-					drain: brokerStopSucceeded ? "superseded" : "full",
-				});
-				step.agentSync = {
-					command: provisionCommand,
-					exitStatus: provisionStatus,
-					...(provisionStatus === 1 || provisionStatus === 3
-						? { error: `broker-agent provision exited with status ${provisionStatus}` }
-						: provisionStatus === 4
-							? { error: "broker_agent_unrecoverable" }
-							: {}),
-				};
-				if (provisionStatus === 4) {
-					delete step.command;
-					step.exitStatus = 4;
-					step.result = "failed";
-					step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
-				} else if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
-					const startCommand = serviceBootstrapCommand(options, platform, step.label);
-					step.command = startCommand;
-					issuedAt = now();
-					const startStatus = await runServiceCommand(startCommand, {
-						drain: brokerStopSucceeded ? "superseded" : "full",
+				if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
+					const stopCommand = serviceStopCommand(platform, options.uid);
+					const stopStatus = await runServiceCommand(stopCommand, {
 						afterSettled: (status) => {
-							if (status === 0) {
+							brokerStopSucceeded = status === 0;
+							if (status === 0) mutation.brokerMutated = true;
+						},
+					});
+					if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
+						throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
+					// An absent launchd job permits normal provisioning, but a failed
+					// bootout is not evidence that this update stopped the broker.
+					if (stopStatus !== 0) brokerStopSucceeded = false;
+
+					const provisionCommand = [
+						join(binDir, "gajaeway-gateway"),
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						"--lease-wait-ms",
+						"35000",
+					];
+					const provisionStatus = await runServiceCommand(provisionCommand);
+					step.agentSync = {
+						command: provisionCommand,
+						exitStatus: provisionStatus,
+						...(provisionStatus === 1 || provisionStatus === 3
+							? { error: `broker-agent provision exited with status ${provisionStatus}` }
+							: provisionStatus === 4
+								? { error: "broker_agent_unrecoverable" }
+								: {}),
+					};
+					if (provisionStatus === 4) {
+						delete step.command;
+						step.exitStatus = 4;
+						step.result = "failed";
+						step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
+					} else if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
+						const startCommand = serviceBootstrapCommand(options, platform, step.label);
+						step.command = startCommand;
+						issuedAt = now();
+						const startStatus = await runServiceCommand(startCommand, {
+							afterSettled: (status) => {
+								if (status === 0) {
+									brokerStepStartedNewBroker = true;
+									mutation.brokerMutated = true;
+								}
+							},
+						});
+						step.exitStatus = startStatus;
+						if (startStatus !== 0) {
+							step.result = "failed";
+							step.detail = `${startCommand.join(" ")} exited with status ${startStatus}`;
+						} else {
+							// The new broker start command succeeded; every later step runs on
+							// the flipped pin, so the pin must not roll back (#876).
+							brokerStepStartedNewBroker = true;
+							mutation.brokerMutated = true;
+							await verifyStep(step, issuedAt);
+						}
+					} else {
+						delete step.command;
+						step.exitStatus = provisionStatus;
+						step.result = "failed";
+						step.detail = `broker-agent provision exited with unexpected status ${provisionStatus}`;
+					}
+				} else {
+					if (step.command !== undefined) {
+						if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
+						const markBrokerStart = (status: number): void => {
+							if (step.label === "dev.gajaeway.broker" && status === 0) {
 								brokerStepStartedNewBroker = true;
 								mutation.brokerMutated = true;
 							}
-						},
-					});
-					step.exitStatus = startStatus;
-					if (startStatus !== 0) {
-						step.result = "failed";
-						step.detail = `${startCommand.join(" ")} exited with status ${startStatus}`;
-					} else {
-						// The new broker start command succeeded; every later step runs on
-						// the flipped pin, so the pin must not roll back (#876).
-						brokerStepStartedNewBroker = true;
-						mutation.brokerMutated = true;
-						await verifyStep(step, issuedAt);
-						if (step.result === "ok") {
-							// Full drain validation resumes as soon as the replacement broker
-							// is verified, even when no later service is installed (#990).
-							await assertRestartDrain();
+						};
+						issuedAt = now();
+						let command = step.command;
+						let status = await runServiceCommand(command, { afterSettled: markBrokerStart });
+						if (status !== 0 && platform === "darwin" && (await probe(step.label)) === undefined) {
+							command = serviceBootstrapCommand(options, platform, step.label);
+							step.command = command;
+							issuedAt = now();
+							status = await runServiceCommand(command, { afterSettled: markBrokerStart });
 						}
-					}
-				} else {
-					delete step.command;
-					step.exitStatus = provisionStatus;
-					step.result = "failed";
-					step.detail = `broker-agent provision exited with unexpected status ${provisionStatus}`;
-				}
-			} else {
-				if (step.command !== undefined) {
-					if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
-					const markBrokerStart = (status: number): void => {
-						if (step.label === "dev.gajaeway.broker" && status === 0) {
+						step.exitStatus = status;
+						if (status !== 0) {
+							step.result = "failed";
+							step.detail = `${command.join(" ")} exited with status ${status}`;
+						} else if (step.label === "dev.gajaeway.broker") {
+							// The broker start command succeeded; every later step runs on
+							// the flipped pin, so the pin must not roll back (#876, #883).
 							brokerStepStartedNewBroker = true;
 							mutation.brokerMutated = true;
 						}
-					};
-					issuedAt = now();
-					let command = step.command;
-					let status = await runServiceCommand(command, { afterSettled: markBrokerStart });
-					if (status !== 0 && platform === "darwin" && (await probe(step.label)) === undefined) {
-						command = serviceBootstrapCommand(options, platform, step.label);
-						step.command = command;
-						issuedAt = now();
-						status = await runServiceCommand(command, { afterSettled: markBrokerStart });
 					}
-					step.exitStatus = status;
-					if (status !== 0) {
-						step.result = "failed";
-						step.detail = `${command.join(" ")} exited with status ${status}`;
-					} else if (step.label === "dev.gajaeway.broker") {
-						// The broker start command succeeded; every later step runs on
-						// the flipped pin, so the pin must not roll back (#876, #883).
-						brokerStepStartedNewBroker = true;
-						mutation.brokerMutated = true;
-					}
+					if (step.result === "pending") await verifyStep(step, issuedAt);
 				}
-				if (step.result === "pending") await verifyStep(step, issuedAt);
+			} catch (error) {
+				step.result = "failed";
+				step.detail = error instanceof Error ? error.message : String(error);
+				if (error instanceof RestartOperationIndeterminateError) {
+					receipt.state = "indeterminate";
+					receipt.detail ??= step.detail;
+					replacementHalted = true;
+				}
 			}
-		} catch (error) {
-			step.result = "failed";
-			step.detail = error instanceof Error ? error.message : String(error);
-			if (error instanceof RestartOperationIndeterminateError) {
-				receipt.state = "indeterminate";
-				receipt.detail = step.detail;
+			if (step.label === "dev.gajaeway.gateway" && step.result === "ok") mutation.gatewayVerified = true;
+			if (brokerStopSucceeded && step.agentSync?.error !== undefined && step.result === "ok") {
+				// Recoverable provisioning failures permit a coherent restart, but
+				// successful process verification must not erase the failed agent sync.
+				markBrokerRecoveryRequired(receipt, step.agentSync.error, now);
 			}
-		}
-		if (step.label === "dev.gajaeway.gateway" && step.result === "ok") mutation.gatewayVerified = true;
-		if (
-			gatewayRestartAttempted &&
-			step.label === "dev.gajaeway.gateway" &&
-			step.result !== "ok" &&
-			receipt.state !== "indeterminate"
-		) {
-			receipt.state = "indeterminate";
-			receipt.detail = `gateway restart did not verify; operator recovery is required: ${step.detail ?? "unknown outcome"}`;
-		}
-		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
-			receipt.state = step.result === "stale" ? "stale" : "failed";
-
-			// Restore the pin only when the broker step failed before it started the
-			// new broker (stop, provision, or start command failure); once the
-			// start command succeeded the new broker runs on the flipped pin, so a
-			// later failure must not roll the pin back (#876).
 			if (
-				pinFlippedVersion !== undefined &&
-				previousPinVersion !== undefined &&
-				receipt.state === "failed" &&
-				step.label === "dev.gajaeway.broker" &&
-				!brokerStepStartedNewBroker
+				gatewayRestartAttempted &&
+				step.label === "dev.gajaeway.gateway" &&
+				step.result !== "ok" &&
+				receipt.state !== "indeterminate"
 			) {
-				try {
-					await flipGjcPin({ home: options.home, version: previousPinVersion });
-					if (step.detail !== undefined) {
-						step.detail = `${step.detail}; gjc pin restored to ${previousPinVersion}`;
-					}
-					pinFlippedVersion = undefined;
-				} catch (restoreError) {
-					if (step.detail !== undefined) {
-						step.detail = `${step.detail}; gjc pin restoration failed: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+				receipt.state = "indeterminate";
+				receipt.detail = `gateway restart did not verify; operator recovery is required: ${step.detail ?? "unknown outcome"}`;
+			}
+			if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
+				receipt.state = step.result === "stale" ? "stale" : "failed";
+				if (brokerStopSucceeded)
+					receipt.detail ??= `${step.detail ?? "service replacement failed"}; full-stack operator recovery is required`;
+
+				// Restore the pin only when the broker step failed before it started the
+				// new broker (stop, provision, or start command failure); once the
+				// start command succeeded the new broker runs on the flipped pin, so a
+				// later failure must not roll the pin back (#876).
+				if (
+					pinFlippedVersion !== undefined &&
+					previousPinVersion !== undefined &&
+					receipt.state === "failed" &&
+					step.label === "dev.gajaeway.broker" &&
+					!brokerStepStartedNewBroker
+				) {
+					try {
+						await flipGjcPin({ home: options.home, version: previousPinVersion });
+						if (step.detail !== undefined) {
+							step.detail = `${step.detail}; gjc pin restored to ${previousPinVersion}`;
+						}
+						pinFlippedVersion = undefined;
+					} catch (restoreError) {
+						if (step.detail !== undefined) {
+							step.detail = `${step.detail}; gjc pin restoration failed: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+						}
 					}
 				}
 			}
+			if (
+				step.result !== "ok" &&
+				step.result !== "skipped" &&
+				!mutation.gatewayVerified &&
+				(brokerStopSucceeded || (receipt.drainPrepared === true && brokerStepStartedNewBroker))
+			) {
+				markBrokerRecoveryRequired(receipt, step.detail ?? receipt.detail ?? "unknown outcome", now);
+			}
+			if (
+				brokerStopSucceeded &&
+				step.result !== "ok" &&
+				(step.label === "dev.gajaeway.broker" || step.label === "dev.gajaeway.gateway")
+			)
+				replacementHalted = true;
+			await writeReceipt(options.home, receipt);
 		}
 		if (
-			step.result !== "ok" &&
-			step.result !== "skipped" &&
-			!mutation.gatewayVerified &&
-			(brokerStopSucceeded || (receipt.drainPrepared === true && brokerStepStartedNewBroker))
+			receipt.state === "running" &&
+			(receipt.drainPrepared === true || brokerStopSucceeded) &&
+			mutation.brokerMutated &&
+			!mutation.gatewayVerified
 		) {
-			markBrokerRecoveryRequired(receipt, step.detail ?? receipt.detail ?? "unknown outcome", now);
+			markBrokerRecoveryRequired(receipt, "broker step completed without a verified replacement gateway", now);
 		}
+		if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
 		await writeReceipt(options.home, receipt);
+		return receipt;
+	} catch (error) {
+		if (brokerStopSucceeded && !mutation.gatewayVerified)
+			markBrokerRecoveryRequired(receipt, error instanceof Error ? error.message : String(error), now);
+		throw error;
+	} finally {
+		if (brokerStopSucceeded && !mutation.gatewayVerified && !restartDrain?.superseded.aborted) {
+			// This also covers persistence/probe errors outside a service command.
+			// Recovery markers alone do not make an old gateway safe to serve.
+			markBrokerRecoveryRequired(receipt, receipt.detail ?? "replacement gateway did not verify", now);
+			try {
+				await stopAndVerify("dev.gajaeway.gateway");
+				receipt.detail = `${receipt.detail}; unverified gateway stopped`;
+			} catch (error) {
+				receipt.detail = `${receipt.detail}; fail-closed gateway stop did not verify: ${error instanceof Error ? error.message : String(error)}`;
+				if (!restartDrain?.superseded.aborted) {
+					// If the manager cannot stop the old gateway, remove the other
+					// half of the unsafe pair rather than leave the new broker serving it.
+					try {
+						await stopAndVerify("dev.gajaeway.broker");
+						receipt.detail = `${receipt.detail}; replacement broker stopped`;
+					} catch (stopError) {
+						receipt.detail = `${receipt.detail}; fail-closed broker stop did not verify: ${stopError instanceof Error ? stopError.message : String(stopError)}`;
+					}
+				}
+			}
+			try {
+				await writeReceipt(options.home, receipt);
+			} catch (error) {
+				console.error(`restart-stack fail-closed receipt persistence failed id=${options.id} detail=${String(error)}`);
+			}
+		}
 	}
-	if (
-		receipt.state === "running" &&
-		receipt.drainPrepared === true &&
-		mutation.brokerMutated &&
-		!mutation.gatewayVerified
-	) {
-		markBrokerRecoveryRequired(receipt, "broker step completed without a verified replacement gateway", now);
+
+	async function stopAndVerify(label: string): Promise<void> {
+		const command = serviceStopCommand(platform, options.uid, label);
+		const status = await runServiceCommand(command);
+		const deadline = now() + timeoutMs;
+		for (;;) {
+			assertNotSuperseded();
+			if ((await probe(label)) === undefined) return;
+			if (now() >= deadline) throw new Error(`${label} still active after ${command.join(" ")} (status ${status})`);
+			await sleep(pollMs);
+		}
 	}
-	if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
-	await writeReceipt(options.home, receipt);
-	return receipt;
 
 	async function verifyStep(step: RestartStep, since: number): Promise<void> {
 		const spec = serviceSpecs().find((candidate) => candidate.label === step.label);
@@ -1121,8 +1197,10 @@ async function runRestartStackWithLease(
 		const binaryModifiedAt = leaseName === undefined ? undefined : await modifiedAt(binary);
 		const deadline = now() + timeoutMs;
 		for (;;) {
+			assertNotSuperseded();
 			const running = await probe(step.label);
 			const owner = leaseName === undefined ? undefined : await readLeaseOwner(options.home, leaseName);
+			assertNotSuperseded();
 			if (running !== undefined) step.pid = running.pid;
 
 			if (leaseName !== undefined) {
