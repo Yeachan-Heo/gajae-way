@@ -13,6 +13,7 @@ import {
 	effectiveRestartState,
 	launchRestartStack,
 	parseSystemdJobs,
+	type RestartReceipt,
 	readRestartReceipt,
 	recoverRestartStack,
 	renderRestartReceipt,
@@ -4518,6 +4519,270 @@ test("receipt persistence failure after broker verification retains the old gate
 	} finally {
 		await gatewayLease?.release();
 		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	1, 3,
+] as const)("verified gateway reattaches and releases its drain after a broker sync warning status %s", async (provisionStatus) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	let reattachAttempts = 0;
+	let replacementCancelled = false;
+	let originalCancelled = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: `update-broker-sync-warning-${provisionStatus}`,
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("provision")) return provisionStatus;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				return host.options.runner(command);
+			},
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					reattachAttempts++;
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							replacementCancelled = true;
+						},
+						close: async () => {},
+					};
+				}
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {
+						originalCancelled = true;
+					},
+					close: async () => {},
+				};
+			},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.agentSync?.error).toBe(`broker-agent provision exited with status ${provisionStatus}`);
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.detail).toContain(`broker-agent provision exited with status ${provisionStatus}`);
+		expect(reattachAttempts).toBe(1);
+		expect(replacementCancelled).toBe(true);
+		expect(originalCancelled).toBe(false);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+const legacyFailedBrokerReceipt = (overrides: {
+	readonly id: string;
+	readonly brokerRecoveryState: "recovery_required" | "not_attempted";
+	readonly brokerDetail: string;
+}): RestartReceipt => ({
+	id: overrides.id,
+	trigger: "update",
+	state: "failed",
+	drainPrepared: true,
+	platform: "darwin",
+	requestedAt: "2026-12-17T00:00:00.000Z",
+	steps: [
+		{
+			label: "dev.gajaeway.broker",
+			result: "failed",
+			exitStatus: 4,
+			detail: overrides.brokerDetail,
+			agentSync: {
+				command: [
+					join(BIN_DIR, "gajaeway-gateway"),
+					"broker-agent",
+					"provision",
+					"--mode",
+					"update",
+					"--lease-wait-ms",
+					"35000",
+				],
+				exitStatus: 4,
+				error: "broker_agent_unrecoverable",
+			},
+			brokerRecoveryState: overrides.brokerRecoveryState,
+			brokerRecoveryReason:
+				overrides.brokerRecoveryState === "not_attempted"
+					? "failure was not a drain-rejection error"
+					: overrides.brokerDetail,
+		},
+		{ label: "dev.gajaeway.gateway", result: "skipped" },
+	],
+});
+
+test("launcher and worker preserve a legacy failed receipt requiring broker recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const fixture = legacyFailedBrokerReceipt({
+		id: "legacy-recovery-required",
+		brokerRecoveryState: "recovery_required",
+		brokerDetail: "broker restore failed; full-stack operator recovery is required",
+	});
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-legacy-recovery" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const gatewayLease = await acquireLease(home, "gateway");
+		try {
+			await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+				"full-stack broker recovery requires stopping the unverified gateway",
+			);
+			expect(await readRestartReceipt(home)).toEqual(fixture);
+		} finally {
+			await gatewayLease.release();
+		}
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.detail).toContain("operator recovered");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("launcher retains the exact legacy stopped-broker failed receipt until full-stack recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const fixture = legacyFailedBrokerReceipt({
+		id: "legacy-stopped-broker",
+		brokerRecoveryState: "not_attempted",
+		brokerDetail: "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+	});
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-stopped-broker" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("legacy gateway transfer-only unknown_verb keeps a committed handoff fenced and recoverable", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	const drainController = new AbortController();
+	let brokerLease: Lease | undefined;
+	let brokerRunning = true;
+	let fallbackCancelCalls = 0;
+	let drainClosed = false;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "legacy-transfer-committed",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					brokerRunning = true;
+					return 0;
+				}
+				if (command.at(-1)?.includes("dev.gajaeway.adapter-discord"))
+					drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && !brokerRunning ? STOPPED : { pid: process.pid }),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 1_000,
+			pollMs: 100,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly)
+						throw new ProtocolError("unknown_verb", "unknown verb: gateway.restart.transfer");
+					fallbackCancelCalls++;
+					return "cancelled";
+				},
+				close: async () => {
+					drainClosed = true;
+				},
+			}),
+		});
+		expect(fallbackCancelCalls).toBe(0);
+		expect(drainClosed).toBe(true);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("does not support transfer-only restart-drain handoff");
+		expect(receipt.detail).toContain("committed broker replacement remains fenced");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("legacy gateway transfer-only unknown_verb completes an uncommitted handoff through legacy cancel", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, installed: async (label) => label === "dev.gajaeway.adapter-discord" });
+	const superseded = new AbortController();
+	let fallbackCancelCalls = 0;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "legacy-transfer-uncommitted",
+			runner: async (command) => {
+				const status = await host.options.runner(command);
+				superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly)
+						throw new ProtocolError("unknown_verb", "unknown verb: gateway.restart.transfer");
+					fallbackCancelCalls++;
+					return "transferred";
+				},
+				close: async () => {},
+			}),
+		});
+		expect(fallbackCancelCalls).toBe(1);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.steps.some((step) => step.brokerRecoveryState !== undefined)).toBe(false);
+	} finally {
+		await host.close();
 		await cleanup();
 	}
 });

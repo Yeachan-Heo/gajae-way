@@ -4625,6 +4625,24 @@ test.each([
 			],
 		}),
 	],
+	[
+		"legacy stopped-broker failed receipt",
+		JSON.stringify({
+			id: "fenced-evidence",
+			state: "failed",
+			drainPrepared: true,
+			steps: [
+				{
+					label: "dev.gajaeway.broker",
+					result: "failed",
+					detail: "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+					brokerRecoveryState: "not_attempted",
+					brokerRecoveryReason: "failure was not a drain-rejection error",
+				},
+				{ label: "dev.gajaeway.gateway", result: "skipped" },
+			],
+		}),
+	],
 ] as const)("gateway keeps the restart drain fenced for %s evidence", async (_label, receiptContent) => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-fenced-restart-evidence-"));
 	const config: GatewayConfig = {
@@ -7615,6 +7633,99 @@ for (const state of ["running", "indeterminate"] as const) {
 		}
 	});
 }
+
+test("gateway startup inherits the exact legacy failed receipt documenting a stopped broker", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-legacy-stopped-broker-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const legacyReceipt = {
+		id: "legacy-stopped-broker",
+		trigger: "update",
+		state: "failed",
+		drainPrepared: true,
+		platform: "darwin",
+		requestedAt: "2026-12-17T00:00:00.000Z",
+		steps: [
+			{
+				label: "dev.gajaeway.broker",
+				result: "failed",
+				exitStatus: 4,
+				detail: "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+				agentSync: {
+					command: [
+						"/opt/gajaeway/bin/gajaeway-gateway",
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						"--lease-wait-ms",
+						"35000",
+					],
+					exitStatus: 4,
+					error: "broker_agent_unrecoverable",
+				},
+				brokerRecoveryState: "not_attempted",
+				brokerRecoveryReason: "failure was not a drain-rejection error",
+			},
+			{ label: "dev.gajaeway.gateway", result: "skipped" },
+		],
+	};
+	await writeFile(join(directory, "restart-stack.json"), JSON.stringify(legacyReceipt), { mode: 0o600 });
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "held", verb: "gateway.status" });
+		await client.waitForFrame("held");
+		const held = client.frames.find((frame) => frame.id === "held")?.result.readiness;
+		expect(held.ready).toBe(false);
+		expect(held.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(held.failure.detail).toContain("id=legacy-stopped-broker");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "legacy-stopped-broker", waitMs: 0 },
+		});
+		await client.waitForFrame("reattach");
+		expect(client.frames.find((frame) => frame.id === "reattach")?.result).toEqual({ ready: true, drained: true });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "legacy-stopped-broker" },
+		});
+		await client.waitForFrame("cancel");
+		expect(client.frames.find((frame) => frame.id === "cancel")?.result).toEqual({ cancelled: false });
+		client.send({ v: "0.1", type: "request", id: "still-held", verb: "gateway.status" });
+		await client.waitForFrame("still-held");
+		const stillHeld = client.frames.find((frame) => frame.id === "still-held")?.result.readiness;
+		expect(stillHeld.ready).toBe(false);
+		expect(stillHeld.failure).toMatchObject({ code: "restart_drain_held" });
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
 
 test("sweep bounds: a persona sweep still in flight is not started again by the next tick", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-reconcile-sweep-"));

@@ -618,6 +618,46 @@ const noBrokerReplacementEvidence = (state: BrokerReplacementEvidence["state"]):
 	gatewayVerified: false,
 });
 
+type ReceiptRecord = Record<string, unknown>;
+
+function brokerReceiptStep(receipt: ReceiptRecord): ReceiptRecord | undefined {
+	if (!Array.isArray(receipt.steps)) return undefined;
+	for (const step of receipt.steps) {
+		if (typeof step !== "object" || step === null) continue;
+		const entry = step as ReceiptRecord;
+		if (entry.label === "dev.gajaeway.broker") return entry;
+	}
+	return undefined;
+}
+
+function receiptHasVerifiedGateway(receipt: ReceiptRecord): boolean {
+	if (!Array.isArray(receipt.steps)) return false;
+	return receipt.steps.some((step) => {
+		if (typeof step !== "object" || step === null) return false;
+		const entry = step as ReceiptRecord;
+		return entry.label === "dev.gajaeway.gateway" && entry.result === "ok";
+	});
+}
+
+/** Base receipts could record a stopped broker as a terminal failed step with recovery not attempted. */
+function legacyStoppedBrokerFailure(receipt: ReceiptRecord, brokerStep: ReceiptRecord | undefined): boolean {
+	if (receipt.state !== "failed" || brokerStep === undefined) return false;
+	if (brokerStep.result !== "failed" || brokerStep.brokerRecoveryState !== "not_attempted") return false;
+	const detail = `${typeof brokerStep.detail === "string" ? brokerStep.detail : ""}\n${typeof receipt.detail === "string" ? receipt.detail : ""}`;
+	const agentSync = brokerStep.agentSync;
+	const agentSyncError =
+		typeof agentSync === "object" && agentSync !== null && !Array.isArray(agentSync)
+			? (agentSync as ReceiptRecord).error
+			: undefined;
+	return detail.includes("broker left stopped") || agentSyncError === "broker_agent_unrecoverable";
+}
+
+function receiptRequiresBrokerRecoveryFence(receipt: ReceiptRecord): boolean {
+	const brokerStep = brokerReceiptStep(receipt);
+	if (brokerStep === undefined || receiptHasVerifiedGateway(receipt)) return false;
+	return brokerStep.brokerRecoveryState === "recovery_required" || legacyStoppedBrokerFailure(receipt, brokerStep);
+}
+
 /** Matches the CLI's conservative committed-broker classification (gateway verified exempts). */
 function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string): BrokerReplacementEvidence {
 	if (typeof receipt !== "object" || receipt === null || Array.isArray(receipt))
@@ -629,7 +669,6 @@ function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string):
 	if (steps === undefined) return noBrokerReplacementEvidence("matching");
 	if (!Array.isArray(steps)) return noBrokerReplacementEvidence("unreadable");
 	let brokerStep: Record<string, unknown> | undefined;
-	let brokerRecoveryMarker = false;
 	let brokerVerified = false;
 	let gatewayVerified = false;
 	for (const step of steps) {
@@ -637,12 +676,13 @@ function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string):
 		const entry = step as Record<string, unknown>;
 		if (entry.label === "dev.gajaeway.broker") {
 			brokerStep = entry;
-			if (entry.brokerRecoveryState === "recovery_required") brokerRecoveryMarker = true;
 			if (entry.result === "ok") brokerVerified = true;
 		} else if (entry.label === "dev.gajaeway.gateway" && entry.result === "ok") {
 			gatewayVerified = true;
 		}
 	}
+	const brokerRecoveryMarker =
+		brokerStep?.brokerRecoveryState === "recovery_required" || legacyStoppedBrokerFailure(record, brokerStep);
 	const preparedBroker = record.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
 	// Only an explicitly finalized failed/stale replacement with a terminal
 	// failed/stale broker step proves no broker mutation was committed. Missing,
@@ -738,17 +778,16 @@ function restoreCommittedRestartDrain(runtime: Runtime, restartId: string, recov
 	console.error(`committed restart drain restore failed id=${restartId} original=${recoveryId} reason=${reason}`);
 }
 
+function parsedReceiptKeepsDrain(receipt: ReceiptRecord): boolean {
+	if (receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true)) return true;
+	if (receipt.state !== "failed" && receipt.state !== "stale") return false;
+	return receiptRequiresBrokerRecoveryFence(receipt);
+}
+
 function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
 	try {
-		const receipt = JSON.parse(readFileSync(join(home, "restart-stack.json"), "utf8")) as {
-			id?: unknown;
-			state?: unknown;
-			drainPrepared?: unknown;
-		};
-		return (
-			receipt.id === restartId &&
-			(receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
-		);
+		const receipt = JSON.parse(readFileSync(join(home, "restart-stack.json"), "utf8")) as ReceiptRecord;
+		return receipt.id === restartId && parsedReceiptKeepsDrain(receipt);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
 		// A corrupt receipt cannot prove the service-manager operation settled.
@@ -758,15 +797,9 @@ function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
 
 function persistedRestartDrainId(home: string): string | undefined {
 	try {
-		const receipt = JSON.parse(readFileSync(join(home, "restart-stack.json"), "utf8")) as {
-			id?: unknown;
-			state?: unknown;
-			drainPrepared?: unknown;
-		};
+		const receipt = JSON.parse(readFileSync(join(home, "restart-stack.json"), "utf8")) as ReceiptRecord;
 		if (typeof receipt.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.id)) return undefined;
-		if (receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
-			return receipt.id;
-		return undefined;
+		return parsedReceiptKeepsDrain(receipt) ? receipt.id : undefined;
 	} catch {
 		return undefined;
 	}
