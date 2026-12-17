@@ -12,7 +12,7 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 	try {
 		const fresh = await Store.open(path);
 		try {
-			expect(fresh.schemaVersion).toBe(46);
+			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		} finally {
 			fresh.close();
 		}
@@ -28,7 +28,7 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 		for (let reopen = 0; reopen < 2; reopen++) {
 			const upgraded = await Store.open(path);
 			try {
-				expect(upgraded.schemaVersion).toBe(46);
+				expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 				expect(upgraded.core.metaGet("monitor_continuous_coverage:existing")).toBe("true");
 			} finally {
 				upgraded.close();
@@ -38,8 +38,12 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 		const persisted = new Database(path, { readonly: true });
 		try {
 			// Old binaries read this same maximum before allowing any migrations or work.
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 46 });
-			expect(persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 46").get()).toEqual({
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(
+				persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?").get(LATEST_SCHEMA_VERSION),
+			).toEqual({
 				count: 1,
 			});
 		} finally {

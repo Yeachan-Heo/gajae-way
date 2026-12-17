@@ -378,11 +378,12 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson?: string | null;
 			contextRollTokens?: number | null;
+			changeOnlyPolicy?: boolean;
 		},
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitors (monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -400,6 +401,7 @@ export class MonitorsGroup {
 				row.serviceTier,
 				row.procedureFilesJson ?? null,
 				row.contextRollTokens ?? null,
+				row.changeOnlyPolicy ? 1 : 0,
 			);
 	}
 
@@ -418,10 +420,11 @@ export class MonitorsGroup {
 		service_tier: string | null;
 		procedure_files_json: string | null;
 		context_roll_tokens: number | null;
+		change_only_policy: number;
 	}> {
 		return this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors ORDER BY created_at",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy FROM monitors ORDER BY created_at",
 			)
 			.all() as Array<{
 			monitor_id: string;
@@ -438,13 +441,14 @@ export class MonitorsGroup {
 			service_tier: string | null;
 			procedure_files_json: string | null;
 			context_roll_tokens: number | null;
+			change_only_policy: number;
 		}>;
 	}
 
 	row(monitorId: string): ReturnType<MonitorsGroup["rows"]>[number] | undefined {
 		return (this.#db
 			.prepare(
-				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens FROM monitors WHERE monitor_id = ?",
+				"SELECT monitor_id, name, trigger_json, event_types_json, burst_policy, overlap, channel_target_json, enabled, created_at, instruction, model_json, service_tier, procedure_files_json, context_roll_tokens, change_only_policy FROM monitors WHERE monitor_id = ?",
 			)
 			.get(monitorId) ?? undefined) as ReturnType<MonitorsGroup["rows"]>[number] | undefined;
 	}
@@ -472,12 +476,13 @@ export class MonitorsGroup {
 			serviceTier: string | null;
 			procedureFilesJson: string | null;
 			contextRollTokens: number | null;
+			changeOnlyPolicy?: boolean;
 		},
 	): boolean {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ? WHERE monitor_id = ?",
+					"UPDATE monitors SET name = ?, trigger_json = ?, event_types_json = ?, burst_policy = ?, channel_target_json = ?, enabled = ?, instruction = ?, model_json = ?, service_tier = ?, procedure_files_json = ?, context_roll_tokens = ?, change_only_policy = ? WHERE monitor_id = ?",
 				)
 				.run(
 					tx,
@@ -492,6 +497,7 @@ export class MonitorsGroup {
 					row.serviceTier,
 					row.procedureFilesJson,
 					row.contextRollTokens,
+					row.changeOnlyPolicy ? 1 : 0,
 					row.id,
 				).changes > 0
 		);
@@ -806,6 +812,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		note: string,
 		noDelivery = false,
 		now = Date.now(),
+		fact?: { readonly factKey: string; readonly revision: string },
 	): boolean {
 		const leasePredicate =
 			leaseId === ""
@@ -831,7 +838,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		this.authoredOutputCreate(tx, eventId, note);
+		this.authoredOutputCreate(tx, eventId, note, fact);
 		return true;
 	}
 
@@ -1218,13 +1225,18 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		}>;
 	}
 
-	authoredOutputCreate(tx: WriteTx, eventId: string, outputText: string): void {
+	authoredOutputCreate(
+		tx: WriteTx,
+		eventId: string,
+		outputText: string,
+		fact?: { readonly factKey: string; readonly revision: string },
+	): void {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		this.#db
 			.prepare(
-				"INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
 			)
-			.run(tx, eventId, outputText, new Date().toISOString());
+			.run(tx, eventId, outputText, new Date().toISOString(), fact?.factKey ?? null, fact?.revision ?? null);
 	}
 
 	eventFencedSetProcedure(
@@ -1253,6 +1265,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				output_text: string;
 			} | null
 		)?.output_text;
+	}
+
+	authoredFact(eventId: string): { factKey: string; revision: string } | undefined {
+		const row = this.#db.prepare("SELECT fact_key, revision FROM authored_outputs WHERE event_id = ?").get(eventId) as {
+			fact_key: string | null;
+			revision: string | null;
+		} | null;
+		if (!row || row.fact_key === null || row.revision === null) return undefined;
+		return { factKey: row.fact_key, revision: row.revision };
 	}
 
 	failure(eventId: string): MonitorFailureRow | undefined {
