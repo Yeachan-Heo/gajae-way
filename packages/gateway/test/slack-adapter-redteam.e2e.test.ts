@@ -115,16 +115,15 @@ test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Teleg
 		"[REACT:✅]",
 	);
 	await f.adapter.requestInbound("C1:1.0", origin, "check", engagement);
-	await settle();
+	await eventually(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.reactions).toEqual([["C1", "1.0", "white_check_mark"]]);
-	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
 	await f.client.request("chat.send", {
 		origin: { platform: "telegram", kind: "channel", conversationId: "C2" },
 		messageId: "2",
 		text: "check",
 		engagement,
 	});
-	await settle();
+	await eventually(() => f.database.inbox.messageRow("2", "telegram/channel/C2")?.turn_state === "done");
 	expect(f.turns).toHaveLength(2);
 	expect(
 		f.database.outbox

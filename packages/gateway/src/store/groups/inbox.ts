@@ -881,6 +881,20 @@ export class InboxGroup {
 			.all(opRef) as InboundMessageRow[];
 	}
 
+	/** Delayed notices need human language even after the triggering turn has settled. */
+	latestHumanBody(originKey: string): string | undefined {
+		const row = this.#db
+			.prepare(
+				`SELECT body FROM inbound_messages
+				WHERE origin_key = ? AND source = 'platform'
+					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
+					AND ${REPLAYABLE_INBOUND}
+				ORDER BY received_at DESC, rowid DESC LIMIT 1`,
+			)
+			.get(originKey) as { body: string } | null;
+		return row?.body;
+	}
+
 	nonterminalTurns(originKey: string, epoch?: number): readonly InboundTurn[] {
 		type Row = {
 			origin_key: string;
