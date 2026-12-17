@@ -15,7 +15,8 @@ export async function startScript(
 	if (!(executable === root || executable.startsWith(`${root}${sep}`)))
 		throw new Error("script executable is outside allowlist");
 	const guard = new ActionGuard();
-	const verdict = guard.checkCommand(command.join(" "));
+	const cmd = [executable, ...command.slice(1)];
+	const verdict = guard.checkCommand(cmd);
 	if ("refused" in verdict) throw new Error(verdict.reason);
 	let running = false;
 	let queued = false;
@@ -27,7 +28,7 @@ export async function startScript(
 		running = true;
 		try {
 			const child = Bun.spawn({
-				cmd: [executable, ...command.slice(1)],
+				cmd,
 				stdout: "pipe",
 				stderr: "ignore",
 				env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },

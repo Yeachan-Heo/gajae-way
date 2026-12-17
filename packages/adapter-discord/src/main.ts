@@ -1947,8 +1947,12 @@ export class ReconnectingGateway {
 			}
 			const options = {
 				clientName: "adapter-discord",
+				adapterPlatform: "discord",
 				requiredCapabilities: ["chat.images"],
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
+				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
+				// mediaDirectories, so report them on every hello to enable the hint.
+				...(this.config.mediaDirectories?.length ? { adapterMediaDirectories: this.config.mediaDirectories } : {}),
 				onRetry: (attempt: number, delayMs: number, error: unknown) =>
 					console.warn(
 						`gateway_socket_waiting client=adapter-discord path=${this.socketPath} attempt=${attempt} retry_in_ms=${delayMs} detail=${error instanceof Error ? error.message : String(error)}`,
@@ -2647,6 +2651,7 @@ export class ReconnectingGateway {
 					text,
 					engagement,
 					messageId,
+					recovery: true,
 					...(images?.length ? { images } : {}),
 				});
 				return "acked";
