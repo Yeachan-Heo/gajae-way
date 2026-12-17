@@ -9,6 +9,7 @@ import { canonicalWatcherCheckpointSource, type MonitorRegistry } from "./regist
 import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
 import { startScript } from "./triggers/script";
 import { startWatcher } from "./triggers/watcher";
+import { isCaseInsensitiveVolume, sameWatcherPath } from "./triggers/watcher-path";
 import { startWebhook, type WebhookMonitor } from "./triggers/webhook";
 
 type Stop = () => void;
@@ -24,6 +25,7 @@ export function submitCheckpoint(
 	propagator: MonitorPropagator,
 	snapshot: MonitorRecord,
 	source: string,
+	options: { caseInsensitiveOverride?: boolean } = {},
 ): string | null {
 	const { monitorId } = snapshot;
 	const current = registry.get(monitorId);
@@ -39,9 +41,16 @@ export function submitCheckpoint(
 		return null;
 	const trigger = current.trigger;
 	if (trigger.kind === "webhook") return null;
-	const identity = trigger.kind === "watcher" ? canonicalWatcherCheckpointSource(source) : source;
-	const checkpoint = trigger.coverageCheckpoints?.find((entry) => entry.source === identity);
+	const requestedIdentity = trigger.kind === "watcher" ? canonicalWatcherCheckpointSource(source) : source;
+	const caseInsensitive =
+		trigger.kind === "watcher" ? (options.caseInsensitiveOverride ?? isCaseInsensitiveVolume(trigger.root)) : false;
+	const checkpoint = trigger.coverageCheckpoints?.find((entry) =>
+		trigger.kind === "watcher"
+			? sameWatcherPath(entry.source, requestedIdentity, caseInsensitive)
+			: entry.source === requestedIdentity,
+	);
 	if (!checkpoint) return null;
+	const identity = trigger.kind === "watcher" ? checkpoint.source : requestedIdentity;
 	const coverage = { from: checkpoint.from, to: checkpoint.to };
 	if (trigger.kind === "cron")
 		return propagator.submitSlot(monitorId, eventType, { at: identity, coverage }, new Date(identity));

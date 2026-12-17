@@ -1,5 +1,6 @@
 import { lstat, realpath } from "node:fs/promises";
 import { dirname, resolve, sep } from "node:path";
+import { isCaseInsensitiveVolume, watcherPathKey } from "./watcher-path";
 
 export type WatcherCheckpointEligibility = "armed" | "settled";
 export type WatcherFireResult = string | null;
@@ -16,13 +17,21 @@ export async function startWatcher(
 	debounceMs = 100,
 	checkpointPaths?: ReadonlySet<string>,
 	eligibility?: WatcherCheckpointEligibilityStore,
+	caseInsensitiveOverride?: boolean,
 ): Promise<() => void> {
 	const actual = await realpath(root);
 	const allowed = await Promise.all(allowedRoots.map((r) => realpath(r)));
 	if (!allowed.some((base) => actual === base || actual.startsWith(`${base}${sep}`)))
 		throw new Error("watcher root is not allowlisted");
+	const caseInsensitive = caseInsensitiveOverride ?? isCaseInsensitiveVolume(actual);
+	const actualKey = watcherPathKey(actual, caseInsensitive);
+	const checkpointByKey = checkpointPaths
+		? new Map([...checkpointPaths].map((path) => [watcherPathKey(path, caseInsensitive), path] as const))
+		: undefined;
 	const canonicalCheckpoint = (path: string) =>
-		resolve(path) === path && path.startsWith(`${actual}${sep}`) && dirname(path) === actual;
+		resolve(path) === path &&
+		watcherPathKey(dirname(path), caseInsensitive) === actualKey &&
+		watcherPathKey(path, caseInsensitive) !== actualKey;
 	// Record a durable baseline before the listener exists, so files already present at
 	// activation stay stale while later creations remain recoverable after a restart.
 	if (checkpointPaths && eligibility) {
@@ -46,11 +55,16 @@ export async function startWatcher(
 	let stopped = false;
 	const watcher = (await import("node:fs")).watch(actual, async (_event, filename) => {
 		if (!filename) return;
-		const path = resolve(actual, filename.toString());
-		if (checkpointPaths && !checkpointPaths.has(path)) return;
+		const eventPath = resolve(actual, filename.toString());
+		let path = eventPath;
+		if (checkpointPaths) {
+			const matched = checkpointByKey?.get(watcherPathKey(eventPath, caseInsensitive));
+			if (!matched) return;
+			path = matched;
+		}
 		if (checkpointPaths && eligibility?.get(path) === "settled") return;
 		try {
-			if ((await lstat(path)).isSymbolicLink()) return;
+			if ((await lstat(eventPath)).isSymbolicLink()) return;
 		} catch {
 			return;
 		}

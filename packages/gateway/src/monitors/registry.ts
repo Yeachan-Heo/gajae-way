@@ -250,7 +250,14 @@ export class MonitorRegistry {
 			try {
 				record = this.#record(row);
 			} catch (error) {
-				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable: false });
+				let loadable = false;
+				try {
+					this.#record(row, false);
+					loadable = true;
+				} catch {
+					loadable = false;
+				}
+				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable });
 				continue;
 			}
 			records.push(record);
@@ -272,11 +279,12 @@ export class MonitorRegistry {
 		}
 		return { records, invalid };
 	}
-	#record(row: ReturnType<Store["monitors"]["rows"]>[number]): MonitorRecord {
+	#record(row: ReturnType<Store["monitors"]["rows"]>[number], checkCoverageCheckpoints = true): MonitorRecord {
 		return rowToRecord(
 			row,
 			this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)),
 			this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
+			checkCoverageCheckpoints,
 		);
 	}
 	get(monitorId: string): MonitorRecord | undefined {
@@ -300,8 +308,15 @@ export class MonitorRegistry {
 		if (schedule === undefined && Object.keys(patch).length === 0) throw new Error("monitor update requires a change");
 
 		return this.#database.transaction((tx) => {
-			const current = this.get(monitorId);
-			if (!current) return undefined;
+			const row = this.#database.monitors.row(monitorId);
+			if (!row) return undefined;
+			let current: MonitorRecord;
+			try {
+				// A checkpoint that no longer validates must not make the row unrepairable.
+				current = this.#record(row, false);
+			} catch {
+				return undefined;
+			}
 			let trigger = current.trigger;
 			if (patch.trigger !== undefined) {
 				if (!patch.trigger || typeof patch.trigger !== "object") throw new Error("invalid monitor trigger");
@@ -319,6 +334,10 @@ export class MonitorRegistry {
 				trigger = { ...current.trigger, schedule };
 			}
 			trigger = normalizeWatcherTrigger(trigger);
+			// Capture the effective zone like add(), so persisted checkpoint slots keep matching
+			// even if the gateway restarts in another local timezone or with a different TZ.
+			if (trigger.kind === "cron" && trigger.timezone === undefined)
+				trigger = { ...trigger, timezone: localTimezone() };
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
@@ -497,6 +516,7 @@ function rowToRecord(
 	row: ReturnType<Store["monitors"]["rows"]>[number],
 	reportToJson: string | undefined,
 	continuousCoverage: boolean,
+	checkCoverageCheckpoints = true,
 ): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
 	const record: MonitorRecord = {
@@ -518,11 +538,11 @@ function rowToRecord(
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
 		createdAt: row.created_at,
 	};
-	validateSpec(record);
+	validateSpec(record, { checkCoverageCheckpoints });
 	return record;
 }
 
-export function validateSpec(spec: MonitorSpec): void {
+export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoints?: boolean } = {}): void {
 	if (spec.continuousCoverage !== undefined && typeof spec.continuousCoverage !== "boolean")
 		throw new Error("monitor continuousCoverage must be a boolean");
 	if (!spec || typeof spec.name !== "string" || !spec.name.trim()) throw new Error("monitor name is required");
@@ -551,7 +571,7 @@ export function validateSpec(spec: MonitorSpec): void {
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
-	validateCoverageCheckpoints(spec);
+	if (options.checkCoverageCheckpoints !== false) validateCoverageCheckpoints(spec);
 	if (spec.channelTarget) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);

@@ -329,6 +329,108 @@ test("watcher checkpoints debounce independently and ignore unrelated writes", a
 	}
 });
 
+test("watcher checkpoint matching follows case-insensitive volume semantics and ignores symlink leaves", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-")));
+	try {
+		const declared = join(root, "READY");
+		const actualFile = join(root, "ready");
+		const fired: string[] = [];
+		const states: Record<string, "armed" | "settled"> = { [declared]: "armed" };
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+			{
+				get: (source) => states[source],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			true,
+		);
+		try {
+			await writeFile(actualFile, "ready");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([declared]);
+			expect(states).toEqual({ [declared]: "settled" });
+		} finally {
+			stop();
+		}
+
+		const declaredLink = join(root, "LINK");
+		const link = join(root, "link");
+		const target = join(root, "target");
+		await writeFile(target, "target");
+		const linkFired: string[] = [];
+		const linkStates: Record<string, "armed" | "settled"> = { [declaredLink]: "armed" };
+		const stopLink = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				linkFired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declaredLink]),
+			{
+				get: (source) => linkStates[source],
+				set: (updates) => {
+					Object.assign(linkStates, updates);
+				},
+			},
+			true,
+		);
+		try {
+			await symlink(target, link);
+			await Bun.sleep(100);
+			expect(linkFired).toEqual([]);
+			expect(linkStates).toEqual({ [declaredLink]: "armed" });
+		} finally {
+			stopLink();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoint matching stays exact on case-sensitive volumes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-sensitive-")));
+	try {
+		const declared = join(root, "READY");
+		const exact = join(root, "exact");
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared, exact]),
+			undefined,
+			false,
+		);
+		try {
+			await writeFile(join(root, "ready"), "variant");
+			await Bun.sleep(80);
+			expect(fired).toEqual([]);
+			await writeFile(exact, "exact");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([exact]);
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("watcher recovery persists settled only on confirmed admission or identical receipt", async () => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
 	const rejected = join(root, "rejected");

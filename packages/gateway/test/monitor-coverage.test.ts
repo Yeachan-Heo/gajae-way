@@ -285,6 +285,71 @@ test("watcher checkpoints under a symlink root admit live events and recover aft
 	}
 });
 
+test("watcher checkpoint admission matches case-insensitive volume identities without resolving symlink leaves", async () => {
+	const home = await mkdtemp(join(tmpdir(), "watcher-admission-case-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-admission-root-")));
+	homes.push(root);
+	const store = await Store.open(join(home, "gateway.db"));
+	stores.push(store);
+	const registry = new MonitorRegistry(store);
+	const declared = join(root, "READY");
+	const monitor = registry.add({
+		name: "case-admission",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "watcher",
+			root,
+			coverageCheckpoints: [{ source: declared, from: at(1), to: at(2) }],
+		},
+	});
+	const calls: Array<{ monitorId: string; eventType: string; payload: unknown }> = [];
+	const propagator = {
+		submit: (monitorId: string, eventType: string, payload: unknown) => {
+			calls.push({ monitorId, eventType, payload });
+			return crypto.randomUUID();
+		},
+	} as unknown as MonitorPropagator;
+	const variant = join(root, "ready");
+	expect(submitCheckpoint(registry, propagator, monitor, variant, { caseInsensitiveOverride: false })).toBeNull();
+	expect(calls).toEqual([]);
+	expect(submitCheckpoint(registry, propagator, monitor, variant, { caseInsensitiveOverride: true })).toBeTruthy();
+	expect(calls).toEqual([
+		{
+			monitorId: monitor.monitorId,
+			eventType: "poll",
+			payload: { path: declared, coverage: { from: at(1), to: at(2) } },
+		},
+	]);
+
+	const target = join(root, "target");
+	await writeFile(target, "target");
+	const linkDeclared = join(root, "LINK");
+	const linkMonitor = registry.add({
+		name: "case-admission-link",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "watcher",
+			root,
+			coverageCheckpoints: [{ source: linkDeclared, from: at(2), to: at(3) }],
+		},
+	});
+	await symlink(target, join(root, "link"));
+	calls.length = 0;
+	expect(
+		submitCheckpoint(registry, propagator, linkMonitor, join(root, "link"), { caseInsensitiveOverride: true }),
+	).toBeTruthy();
+	expect(calls).toEqual([
+		{
+			monitorId: linkMonitor.monitorId,
+			eventType: "poll",
+			payload: { path: linkDeclared, coverage: { from: at(2), to: at(3) } },
+		},
+	]);
+});
+
 test("coverage source history preserves __proto__ alongside other sources", async () => {
 	const f = await fixture();
 	const registry = new MonitorRegistry(f.store);
