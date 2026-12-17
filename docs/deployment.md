@@ -236,6 +236,25 @@ Provisioning uses the `broker` lease and journaled generations under `broker/pro
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.
 
+### GitHub access for work lanes
+
+With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private
+`GH_CONFIG_DIR` under `$GAJAEWAY_HOME/lane-gh/` keyed by the SHA-256 of the lane
+name. They do not inherit `GH_TOKEN` or `GITHUB_TOKEN`. Provision a separate bot
+identity there for authenticated PR operations. The owning conversation keeps
+its normal environment. Drain pre-upgrade live lanes first: an already running
+host cannot acquire a new environment by reconnecting to the gateway.
+
+The gateway puts `gh` and `git` wrappers first on the lane's `PATH` to reject
+PR merges, auto-merge requests and pushes to `main` or `dev`. Use explicit
+feature destinations such as `git push origin HEAD:refs/heads/my-feature`.
+Opaque API inputs and ambiguous pushes can be refused even for benign operations.
+These checks prevent mistakes, not hostile execution: a same-user process can
+change `PATH`, run other clients or use accessible credentials over the network.
+Git credential helpers and SSH are not isolated. For enforcement use a separate
+OS identity and bot credentials without merge rights, with server-side branch
+rules that the bot cannot bypass.
+
 ## Docker Compose
 
 The repository includes a `compose.yaml` for containerized deployment with persistent volumes and health checks.

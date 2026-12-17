@@ -626,6 +626,7 @@ test("work.start retries when the broker restarts before a cold-created session 
 		throw new Error(`unexpected command ${args.join(" ")}`);
 	};
 	const brokerPort = new BrokerSessionPort({
+		gatewayHome: f.gajaewayHome,
 		database: f.db,
 		authority,
 		cli,
@@ -714,6 +715,7 @@ test("managed repo cold binding retains its worktree across a broker readiness t
 			throw new Error(`unexpected command ${args.join(" ")}`);
 		};
 		const brokerPort = new BrokerSessionPort({
+			gatewayHome: f.gajaewayHome,
 			database: f.db,
 			authority,
 			cli,

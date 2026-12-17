@@ -27,6 +27,7 @@ import {
 	TranscriptIncompleteError,
 } from "@gajae-gateway/subsession";
 import { DEFAULT_SESSIONS_BUSY_STALL_MS, type GjcModelSelection, type GjcServiceTier } from "../config";
+import { installLaneGuard } from "../guard/gh-guard";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	BROKER_PROMPT_BUSY_REFUSAL,
@@ -577,6 +578,8 @@ export class SessionBusyStalledError extends Error {
 }
 
 export interface BrokerSessionPortOptions {
+	/** Required for work hosts; other origins do not install lane tools. */
+	readonly gatewayHome?: string;
 	readonly database: Store;
 	readonly cli: CliRunner;
 	readonly tailRunner: TailRunner;
@@ -685,6 +688,7 @@ type SignaledHost = {
  * transport: it neither discovers an endpoint nor opens an authenticated socket.
  */
 export class BrokerSessionPort implements SessionPort {
+	readonly #gatewayHome?: string;
 	readonly #database: Store;
 	readonly #cli: CliRunner;
 	readonly #tailRunner: TailRunner;
@@ -696,6 +700,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #authority: BrokerAuthority;
 
 	constructor(options: BrokerSessionPortOptions) {
+		this.#gatewayHome = options.gatewayHome;
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
 		this.#database.bindings.assertAuthority(this.#authority);
@@ -765,6 +770,14 @@ export class BrokerSessionPort implements SessionPort {
 		return pending;
 	}
 
+	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
+	#launchEnvironment(originKey: string) {
+		const prefix = "work/task/";
+		if (!originKey.startsWith(prefix)) return undefined;
+		if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
+		return installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+	}
+
 	async #bind(input: SessionBindInput): Promise<SessionBinding> {
 		this.#database.bindings.assertAuthority(this.#authority);
 		if (!Number.isSafeInteger(input.epoch) || input.epoch < 0)
@@ -787,7 +800,10 @@ export class BrokerSessionPort implements SessionPort {
 				if (typeof createdRepo !== "string")
 					throw new Error("pending session.create intent does not contain a valid workspace");
 				this.#assertOwned({ sessionId: existing.sessionId, repo: createdRepo });
-				if (pendingCreate.requestJson !== sessionCreateInput(input.repo, input.model)) {
+				if (
+					pendingCreate.requestJson !==
+					sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey))
+				) {
 					assertControlAllowed("session.close", { operatorApproval: true });
 					try {
 						await this.#closeSessionOperation(existing.sessionId);
@@ -895,7 +911,7 @@ export class BrokerSessionPort implements SessionPort {
 		// completes leaves the intent pending; retries replay an ambiguous create
 		// or wait on its durably recorded binding. Release it only after the
 		// binding is ready, so a later bind never inherits an unfinished create.
-		const requestJson = sessionCreateInput(input.repo, input.model);
+		const requestJson = sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey));
 		let intent = this.#beginOperation(
 			"session.create",
 			createScope(input),
@@ -1563,6 +1579,7 @@ export class BrokerSessionPort implements SessionPort {
 							sessionId: input.sessionId,
 							sessionPath,
 							cwd: input.repo,
+							...this.#launchEnvironment(input.originKey),
 							readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
 						}),
 					]),
@@ -1573,15 +1590,32 @@ export class BrokerSessionPort implements SessionPort {
 				// A refused request never restored anything. Every other failure -
 				// including the CLI's `operation_failed` (outcome unknown), which is
 				// also how it reports a broker invalid_input - is settled by inspect.
-				if (sdkErrorCode(error) === "invalid_input" || sdkErrorCode(error) === "idempotency_conflict")
-					throw sanitizeSdkFailure(error);
+				// An idempotency conflict is different: an earlier request under this
+				// key (for example a base-version resume without lane env) may have
+				// completed and made the session live. Let the post-request liveness
+				// read reconcile that host before the caller considers replacement.
+				if (sdkErrorCode(error) === "invalid_input") throw sanitizeSdkFailure(error);
 				failure = error;
 			}
 			const resumed = await this.#readLiveness(input);
 			if (!resumable(resumed) || resumed.live !== true) {
+				if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict") {
+					// The conflicting request did not run; a prior request under this key
+					// may still have left a host behind. Until liveness proves the session
+					// dead (or gone), replacing it could orphan that host.
+					if (resumed.live !== false && !resumed.disowned && resumed.deleted !== true)
+						throw new GjcCliUnavailableError(`session.resume conflict for ${input.sessionId} has unresolved liveness`);
+					console.info(
+						`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=${resumed.live}`,
+					);
+				}
 				if (failure !== undefined) throw sanitizeSdkFailure(failure);
 				throw new Error(`session.resume did not restore live authority for ${input.sessionId}`);
 			}
+			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict")
+				console.info(
+					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
+				);
 		}
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
@@ -3269,9 +3303,14 @@ function createScope(input: SessionBindInput): string {
 	return JSON.stringify([input.originKey, input.epoch]);
 }
 
-function sessionCreateInput(repo: string, model: GjcModelSelection | undefined): string {
+function sessionCreateInput(
+	repo: string,
+	model: GjcModelSelection | undefined,
+	environment: ReturnType<typeof installLaneGuard> | undefined,
+): string {
 	return JSON.stringify({
 		cwd: repo,
+		...environment,
 		// A fresh session host boots the full agent (~10s measured on the persona
 		// host); the runtime's 10s default readiness cutoff turns a slow-but-healthy
 		// cold start into spawn_failed. Use the maximum budget: create is idempotent

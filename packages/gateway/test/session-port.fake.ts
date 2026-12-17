@@ -111,6 +111,7 @@ export async function createOwnedSessionFixture(
 		throw new Error(`unexpected creation fixture command ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: authority.canonicalAgentDir,
 		database,
 		authority,
 		cli: run,
