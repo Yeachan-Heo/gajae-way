@@ -7232,6 +7232,21 @@ async function agentObserverFixture() {
 	};
 }
 
+test("an owed marker whose trigger was pruned does not hold back agent-run reports (#993)", async () => {
+	const f = await agentObserverFixture();
+	// Retention removed the long-settled yielded trigger; its marker survived.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, "gw-p-pruned"]));
+	f.end();
+	await eventually(() => f.noticeTimers.size === 1, "notice debounce was not armed");
+	f.fireNotice();
+	await eventually(
+		() => f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"the report was held back by a pruned trigger",
+	);
+	expect(f.logs.some((line) => line.includes("reason=yield_unsettled"))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+});
+
 test("an agent-run report waits for an unsettled yielded turn, then consumes its debt (#993)", async () => {
 	const f = await agentObserverFixture();
 	enqueue("yielded-turn", "continue the work");

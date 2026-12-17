@@ -4883,7 +4883,7 @@ class OriginActor {
 		const owedOpRef = binding?.sessionId ? agentRunOwedOpRef(owed, binding.sessionId, binding.epoch) : undefined;
 		if (owed !== undefined && owedOpRef === undefined) this.#manager.database.core.metaDelete(owedKey);
 		// An unsettled yielded turn re-derives its yield when it recovers; observation starts once it settles.
-		const owedHere = owedOpRef !== undefined && this.#manager.database.inbox.turnRow(owedOpRef)?.turn_state === "done";
+		const owedHere = owedOpRef !== undefined && !this.#owedTurnUnsettled(owedOpRef);
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
@@ -4988,6 +4988,12 @@ class OriginActor {
 		}, AGENT_RUN_NOTICE_DELAY_MS);
 	}
 
+	/** The yielded turn still has a trigger to settle; a pruned row settled long ago (#993). */
+	#owedTurnUnsettled(opRef: string): boolean {
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return row !== undefined && row.turn_state !== "done";
+	}
+
 	async #noticeAgentRun(observer: AgentRunObserver): Promise<void> {
 		if (this.#hostStopping(observer.sessionId)) {
 			await this.#closeObserver("host_terminated");
@@ -5016,7 +5022,7 @@ class OriginActor {
 			observer.sessionId,
 			observer.epoch,
 		);
-		if (owedOpRef !== undefined && this.#manager.database.inbox.turnRow(owedOpRef)?.turn_state !== "done") {
+		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) {
 			// The yielded turn has not settled (its settlement failed and will be
 			// retried): report once it has, so the report consumes its debt (#993).
 			this.#manager.log(
