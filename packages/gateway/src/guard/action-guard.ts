@@ -1,16 +1,19 @@
 import { homedir } from "node:os";
-import { resolve, sep } from "node:path";
+import { basename, resolve, sep } from "node:path";
 
 export type ActionGuardMode = "permissive" | "restricted";
 export type ActionGuardResult =
 	| { readonly allowed: true }
-	| { readonly refused: true; readonly floor: "unrecoverable" | "path-scope"; readonly reason: string };
+	| {
+			readonly refused: true;
+			readonly floor: "unrecoverable" | "path-scope" | "gjc-direct-spawn";
+			readonly reason: string;
+	  };
 
 /**
- * Gateway-side command floors. P1 does not execute commands in the gateway;
- * gjc receives the same notice as a system clause. These predicates are kept
- * here for the P4 execution hook, where they remain unoverridable regardless
- * of configured guard mode.
+ * The monitor script launcher checks resolved argv before spawning in either
+ * guard mode. Persona turns receive ACTION_GUARD_SYSTEM_NOTICE as guidance;
+ * their tool commands do not pass through this checker.
  */
 export class ActionGuard {
 	readonly #home: string;
@@ -25,11 +28,18 @@ export class ActionGuard {
 		this.#gajaewayHome = resolve(options.gajaewayHome ?? process.env.GAJAEWAY_HOME ?? `${this.#home}/.gajaeway`);
 	}
 
-	checkCommand(command: string): ActionGuardResult {
+	checkCommand(input: string | readonly string[]): ActionGuardResult {
+		const command = typeof input === "string" ? input : input.join(" ");
 		if (isUnrecoverable(command))
 			return { refused: true, floor: "unrecoverable", reason: "unrecoverable command floor" };
 		if (violatesPathScope(command, this.#home, this.#gajaewayHome))
 			return { refused: true, floor: "path-scope", reason: "recursive deletion path is outside permitted scope" };
+		if (typeof input === "string" ? spawnsGjcDirectly(input) : launchesGjc(input))
+			return {
+				refused: true,
+				floor: "gjc-direct-spawn",
+				reason: "gjc sessions must be launched through gajaeway work.start",
+			};
 		return { allowed: true };
 	}
 }
@@ -64,4 +74,55 @@ function violatesPathScope(command: string, home: string, gajaewayHome: string):
 
 function within(path: string, parent: string): boolean {
 	return path === parent || path.startsWith(`${parent}${sep}`);
+}
+
+// Recognize simple shell lists, keeping quoted arguments (including work payloads)
+// intact. This is not a shell interpreter: no expansions, substitutions or eval.
+function spawnsGjcDirectly(command: string): boolean {
+	const argv: string[] = [];
+	for (const [token] of command.matchAll(/'[^']*'|"(?:\\.|[^"\\])*"|[;&|\n]|[^\s;&|'"]+/g)) {
+		if (/^[;&|\n]$/.test(token)) {
+			if (launchesGjc(argv)) return true;
+			argv.length = 0;
+		} else {
+			argv.push(token.startsWith("'") || token.startsWith('"') ? token.slice(1, -1) : token);
+		}
+	}
+	return launchesGjc(argv);
+}
+
+const nonSpawning = new Set(["state", "version", "help", "accounts", "setup", "skill", "move"]);
+const nonSpawningFlags = new Set(["-v", "--version", "-h", "--help"]);
+
+function launchesGjc(argv: readonly string[]): boolean {
+	let i = 0;
+	while (/^[A-Za-z_]\w*=/.test(argv[i] ?? "")) i++;
+	if (argv[i] === "exec") i++;
+	const executable = basename(argv[i++] ?? "");
+	if (executable === "gjc") return spawnsSession(argv, i);
+
+	// Only inspect the wrapped command, not arbitrary arguments or later commands.
+	if (executable === "tmux") {
+		if (!["new-session", "new-window", "send-keys"].includes(argv[i++] ?? "")) return false;
+	} else if (executable !== "screen" && executable !== "nohup" && executable !== "setsid") return false;
+
+	while (argv[i]?.startsWith("-")) {
+		const option = argv[i++] ?? "";
+		if (option === "--") break;
+		if (executable === "tmux" && /^-[centsxy]$/.test(option)) i++;
+		if (executable === "screen" && /^-[cSt]$/.test(option)) i++;
+	}
+	const target = argv[i] ?? "";
+	// tmux also accepts a whole shell command in one argument.
+	if (executable === "tmux" && /\s/.test(target)) return spawnsGjcDirectly(target);
+	return basename(target) === "gjc" && spawnsSession(argv, i + 1);
+}
+
+function spawnsSession(argv: readonly string[], i: number): boolean {
+	const arg = argv[i];
+	if (arg === "sdk") return argv[i + 1] === "session" && argv[i + 2] === "create";
+	// Only explicitly verified non-spawning flags are safe; unknown flags such as
+	// --tmux (with or without a prompt) can launch a standalone session.
+	if (arg?.startsWith("-")) return !nonSpawningFlags.has(arg);
+	return !arg || !nonSpawning.has(arg);
 }
