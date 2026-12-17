@@ -36,9 +36,14 @@ test("local CI reads the repository Bun pin from an active workflow", () => {
 	expect(`bun@${pin}`).toBe(JSON.parse(read("package.json")).packageManager);
 });
 
-test("dependency updates target dev and use the Bun lockfile ecosystem", () => {
-	const config = Bun.YAML.parse(read(".github/dependabot.yml")) as { updates: unknown[] };
-	expect(config.updates).toContainEqual(
-		expect.objectContaining({ "package-ecosystem": "bun", "target-branch": "dev" }),
-	);
+test("READMEs link the active CI workflows and document their branch coverage", () => {
+	for (const file of ["README.md", "README.ko.md"]) {
+		const readme = read(file);
+		expect(readme).not.toContain("build.yml");
+		expect(readme).toContain('<a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml">');
+		expect(readme).toContain('src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml/badge.svg"');
+		expect(readme).toContain("[`ci.yml`](.github/workflows/ci.yml)");
+		expect(readme).toContain("[`dev-ci.yml`](.github/workflows/dev-ci.yml)");
+		for (const branch of ["main", "dev", "v*"]) expect(readme).toContain(`\`${branch}\``);
+	}
 });
