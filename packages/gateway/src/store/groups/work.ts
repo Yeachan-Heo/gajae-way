@@ -968,12 +968,19 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
 						);
 					}
-					const refused =
-						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
-					// Keep the staged output open for the reconciliation loop to retry.
-					if (silent && refused) return undefined;
-					decision = refused ? "fallback" : "reported";
-					if (refused) fallbackPayload = admission.fallbackPayload;
+					if (silent && !checks.personaSessionExists) {
+						// A proven-silent report has no chat route, and an unbound persona
+						// parent has no inbound destination; settle deterministically instead
+						// of retrying a report that can never be admitted.
+						decision = "suppressed";
+					} else {
+						const refused =
+							Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
+						// Keep the staged output open for the reconciliation loop to retry.
+						if (silent && refused) return undefined;
+						decision = refused ? "fallback" : "reported";
+						if (refused) fallbackPayload = admission.fallbackPayload;
+					}
 				} else {
 					workAssert(draft.parent.kind === "lane");
 					const report = admission.report;

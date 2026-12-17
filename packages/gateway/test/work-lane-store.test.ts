@@ -1112,6 +1112,50 @@ describe("work attempt durable transactions", () => {
 		expect(reopened.outbox.rows()).toHaveLength(0);
 	});
 
+	test("silent persona report without a bound session settles suppressed from its base version", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row },
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("suppressed");
+		expect(result.runtime.version).toBe(staged.version + 1);
+		expect(result.runtime.settledAt).toBe(END);
+		expect(f.database.work.laneJobJson(f.runtime.jobId)).toContain(END);
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(false);
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
 	test("output claims persist three-read budget; stale/wrong proof and oversized excerpt fail closed", async () => {
 		const f = await fixture();
 		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));

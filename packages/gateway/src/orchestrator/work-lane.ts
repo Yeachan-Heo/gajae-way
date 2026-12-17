@@ -650,10 +650,13 @@ export class WorkLaneManager {
 			decision = "wake_unaccepted";
 		} else if (runtime.output.knownSilence !== null) {
 			// A live parent destination keeps the internal report retryable. Once a
-			// nested parent is finished or unavailable, settle suppressed deterministically.
+			// persona parent is unbound or a nested parent is finished or unavailable,
+			// settle suppressed deterministically.
 			if (
 				runtime.parent !== null &&
-				(runtime.parent.kind === "persona" || this.#db.work.laneParentAvailable(runtime.parent.name))
+				(runtime.parent.kind === "persona"
+					? this.#db.bindings.getSessionRecord(runtime.parent.originKey) !== undefined
+					: this.#db.work.laneParentAvailable(runtime.parent.name))
 			)
 				return false;
 			decision = "suppressed";
