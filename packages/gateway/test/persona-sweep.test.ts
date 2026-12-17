@@ -457,6 +457,101 @@ test("observer snapshot: closed host after a run ends during delayed discovery k
 	expect(closed).toBeGreaterThan(enqueued);
 });
 
+test("observer snapshot: resumed work after snapshot capture is observed rather than closed as completed", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	let completedAt = 0;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return inactiveSnapshot([sessionId], completedAt);
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	completedAt = Date.now();
+	port.setActivity(sessionId, "idle", completedAt);
+	// The same session resumes new work before the snapshot evidence is consumed.
+	port.setActivity(sessionId, "working", completedAt + 1);
+	gate.resolve();
+	await recovering;
+	expect(readsFor(port, sessionId)).toContain(`liveness:${sessionId}`);
+	expect(readsFor(port, sessionId)).toContain(`jobs:${sessionId}`);
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "resumed work was not observed").toBeDefined();
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(() => noticeTimers.length === 1, "later autonomous-run end was not observed");
+	noticeTimers.shift()!();
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"later autonomous-run end notice was not enqueued",
+	);
+});
+
+test("observer snapshot: running jobs after snapshot capture defer completion", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	let completedAt = 0;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return inactiveSnapshot([sessionId], completedAt);
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	completedAt = Date.now();
+	port.setActivity(sessionId, "idle", completedAt);
+	port.hostJobs.set(sessionId, [{ id: "background-job", type: "task", label: "still running" }]);
+	gate.resolve();
+	await recovering;
+	expect(readsFor(port, sessionId)).toContain(`liveness:${sessionId}`);
+	expect(readsFor(port, sessionId)).toContain(`jobs:${sessionId}`);
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+	await eventually(() => noticeTimers.length === 1, "snapshot completion did not schedule a bounded notice");
+	noticeTimers.shift()!();
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_deferred ")),
+		"running jobs did not defer the snapshot completion notice",
+	);
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+});
+
 test("observer snapshot: an inactive snapshot still consumes completion evidence from the discovery wait", async () => {
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port, 1);
@@ -497,7 +592,9 @@ test("observer snapshot: an inactive snapshot still consumes completion evidence
 		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
 		"inactive snapshot skipped completion evidence from the discovery wait",
 	);
-	expect(port.scopes.filter((entry) => entry.startsWith("liveness:") && entry.endsWith(":sweep"))).toEqual([]);
+	// Snapshot evidence is revalidated by an exact liveness read before completion.
+	expect(readsFor(port, sessionId)).toContain(`liveness:${sessionId}`);
+	expect(port.scopes).toContain(`liveness:${sessionId}:sweep`);
 	const enqueued = logs.findIndex((line) => line.startsWith("agent_run_notice_enqueued "));
 	const closed = logs.findIndex(
 		(line) => line.includes("agent_run_observer_closed") && line.includes("reason=host_terminated"),
@@ -576,6 +673,38 @@ test("observer snapshot: unknown non-exclusive liveness keeps discovery pending 
 	port.observerSnapshot = async () => new Map();
 	await manager!.recover();
 	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(true);
+});
+
+test("observer snapshot: same-origin dispatch does not wait behind the shared snapshot read slot", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "idle");
+	let slotHeld = false;
+	const slotGate = Promise.withResolvers<void>();
+	// Model production's background snapshot read occupying the shared slot.
+	port.observerSnapshot = async () => {
+		return await manager!.sweepLimiter.read(async () => {
+			slotHeld = true;
+			await slotGate.promise;
+			return new Map();
+		});
+	};
+	const recovering = manager!.recover();
+	await eventually(() => slotHeld, "snapshot did not hold the shared read slot");
+	enqueueAt(origin!, "same-origin-during-snapshot", "hello");
+	const dispatch = manager!.notifyInbound(origin!.key).then(() => "dispatched");
+	const outcome = await Promise.race([dispatch, Bun.sleep(200).then(() => "blocked")]);
+	slotGate.resolve();
+	await Promise.all([recovering, dispatch]);
+	expect(outcome).toBe("dispatched");
+	expect(port.sends.some((send) => send.text === "hello")).toBe(true);
+	expect(port.scopes.some((entry) => entry.startsWith("liveness:") && entry.endsWith(":interactive"))).toBe(true);
+	await eventually(
+		() => database!.inbox.turnRow(port.sends.at(-1)!.opRef) !== undefined,
+		"same-origin dispatch did not bind the turn",
+	);
 });
 
 test("observer snapshot: shared sweep-slot deadline expires and falls back to exact reads", async () => {

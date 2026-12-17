@@ -4294,8 +4294,10 @@ class OriginActor {
 		// global snapshot is still pending. Observe it before dispatch takes the
 		// origin's mailbox forward, or its end event would reach the current tail
 		// with no observer and the current-turn guard would hide the later probe.
+		// Dispatch is interactive work: keep this probe in the current scope
+		// (usually outside sweep) instead of queueing behind a sweep read slot.
 		if (stored && this.#observerDiscoveryPending && !this.#observer && !this.#current) {
-			const settled = await this.#manager.sweepLimiter.run(async () => await this.recoverObserver());
+			const settled = await this.recoverObserver();
 			if (settled) this.clearObserverDiscoveryPending();
 		}
 		let bound: InboundMessageRow;
@@ -5392,15 +5394,12 @@ class OriginActor {
 		const owedHere = owedOpRef !== undefined && !this.#owedTurnUnsettled(owedOpRef);
 		if (!binding?.sessionId) return true;
 		const snapshotCompletion = this.#observerDiscoveryCompletionFor(binding);
-		if (snapshotCompletion) {
-			if (await this.#completeObserverDiscovery(binding)) this.#observerDiscoveryCompleted = undefined;
-			return this.#observerDiscoveryCompleted === undefined;
-		}
 		if (!this.#manager.port.liveness) return true;
-		// Only omits observer discovery. It neither changes binding/host state nor
-		// authorizes retirement, replay, rebind or any other lifecycle operation.
-		// A settled owed report still needs exact host-exit recovery.
-		if (skipDiscovery && !owedHere && this.observerDiscoveryBinding()) return true;
+		// Snapshot completion is only a reason not to skip exact discovery: current
+		// liveness, activity and running jobs are revalidated below before any
+		// completion is synthesized or persisted. A session that resumed into new
+		// work after the list was captured must be observed, not closed.
+		if (skipDiscovery && !snapshotCompletion && !owedHere && this.observerDiscoveryBinding()) return true;
 		const discoverySince = this.#observerDiscoverySince;
 		const discoveryTurnSerial = this.#observerDiscoveryTurnSerial;
 		try {
@@ -5435,7 +5434,7 @@ class OriginActor {
 			} catch {
 				jobs = true;
 			}
-			if (!jobs && !active && !completedWhileDiscovering && !owedHere) return true;
+			if (!jobs && !active && !completedWhileDiscovering && !owedHere && !snapshotCompletion) return true;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active || completedWhileDiscovering) this.#observer!.active = true;
 			if (completedWhileDiscovering) this.#observerLifecycle("agent_end");
