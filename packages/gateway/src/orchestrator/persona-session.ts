@@ -5050,14 +5050,15 @@ class OriginActor {
 			/* An unavailable job report must not indefinitely suppress the notice. */
 		}
 		if (
-			observer.inferredEnd &&
+			(observer.inferredEnd || observer.lost || !observer.tail) &&
 			this.#owesReport(observer) &&
 			!(await this.#hostAffirmativelyDone(observer.sessionId))
 		) {
-			// The owed continuation may have started unseen after the end was
-			// inferred: keep the debt and the gap, and let a later sweep infer again (#993).
+			// The end was inferred, or the relay has dropped since: a continuation of
+			// the owed yield may have started unseen. Keep the debt and the gap, and
+			// let a later sweep infer the end again (#993).
 			this.#manager.log(
-				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=inferred_end_unconfirmed`,
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=end_unconfirmed`,
 			);
 			observer.inferredEnd = false;
 			observer.firstEndAt = undefined;

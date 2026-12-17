@@ -3270,7 +3270,13 @@ test("a recorded yield is re-derived after its relay evidence was lost, without 
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 });
 
-for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_unseen_start"] as const)
+for (const continuation of [
+	"none",
+	"late_start",
+	"unseen_start",
+	"jobs_then_unseen_start",
+	"observed_end_then_gap",
+] as const)
 	test(`a gateway restart between yield classification and settlement settles the recorded yield (continuation=${continuation}) (#993)`, async () => {
 		const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 		const { logs, terminal, failures, first } = await wedgedHarness(port);
@@ -3332,7 +3338,7 @@ for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_uns
 			port.setActivity(first.sessionId, "working");
 			for (const work of noticeTimers.splice(0)) work();
 			await eventually(
-				() => logs.some((line) => line.includes("reason=inferred_end_unconfirmed")),
+				() => logs.some((line) => line.includes("reason=end_unconfirmed")),
 				"the provisional end was not rechecked",
 			);
 			expect(enqueued()).toBe(false);
@@ -3346,7 +3352,7 @@ for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_uns
 			port.setActivity(first.sessionId, "working");
 			for (const work of noticeTimers.splice(0)) work();
 			await eventually(
-				() => logs.filter((line) => line.includes("reason=inferred_end_unconfirmed")).length === 2,
+				() => logs.filter((line) => line.includes("reason=end_unconfirmed")).length === 2,
 				"the working-to-idle end was not rechecked",
 			);
 			expect(enqueued()).toBe(false);
@@ -3376,7 +3382,7 @@ for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_uns
 			port.setActivity(first.sessionId, "working");
 			for (const work of noticeTimers.splice(0)) work();
 			await eventually(
-				() => logs.some((line) => line.includes("reason=inferred_end_unconfirmed")),
+				() => logs.some((line) => line.includes("reason=end_unconfirmed")),
 				"the re-inferred end was not rechecked",
 			);
 			expect(enqueued()).toBe(false);
@@ -3385,7 +3391,7 @@ for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_uns
 			await manager.sweepIdleHosts();
 			expect(noticeTimers).toHaveLength(1);
 		}
-		if (continuation === "late_start") {
+		if (continuation === "late_start" || continuation === "observed_end_then_gap") {
 			// The inferred end is only provisional: the continuation starts within the
 			// notice delay and its own lifecycle carries the single report.
 			const tail = port.tailsOf(first.sessionId).at(-1)!;
@@ -3396,6 +3402,22 @@ for (const continuation of ["none", "late_start", "unseen_start", "jobs_then_uns
 			expect(enqueued()).toBe(false);
 			tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
 			await eventually(() => noticeTimers.length === 1, "the real end did not arm the notice");
+			if (continuation === "observed_end_then_gap") {
+				// The observed end launched more awaited work; the relay drops and the
+				// next continuation starts unseen before the notice comes due.
+				await port.tailsOf(first.sessionId).at(-1)!.close();
+				port.setActivity(first.sessionId, "working");
+				for (const work of noticeTimers.splice(0)) work();
+				await eventually(
+					() => logs.some((line) => line.includes("reason=end_unconfirmed")),
+					"the observed end was not rechecked after the relay dropped",
+				);
+				expect(enqueued()).toBe(false);
+				expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+				port.setActivity(first.sessionId, "idle");
+				await manager.sweepIdleHosts();
+				expect(noticeTimers).toHaveLength(1);
+			}
 		}
 		for (const work of noticeTimers.splice(0)) work();
 		await eventually(enqueued, "the owed continuation was not reported");
