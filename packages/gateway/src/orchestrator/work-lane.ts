@@ -6,6 +6,8 @@ import {
 	type ChatMessagePayload,
 	isSilentOutput,
 	isWorkRefusalCause,
+	type MonitorChannelTarget,
+	type MonitorPublication,
 	type OriginRef,
 	originKey,
 	type PromptStatusBody,
@@ -193,12 +195,21 @@ interface Observer {
 	wakeRequested?: boolean;
 	touchedAt?: number;
 	turnEndObservedAt?: string;
+	/** Earliest next directive reconciliation retry while delivery remains unconfirmed. */
+	directiveRetryAt?: number;
 	/** First of an unbroken run of host-gone verdicts; any other observation resets it. */
 	goneSince?: number;
 	/** First positive live=false inspect while terminal/missing status remains readable. */
 	receiptDeadSince?: number;
 	/** Monotonic even when multiple execution frames share the same clock tick. */
 	activityVersion?: number;
+}
+type DirectiveDeliveryState = "pending" | "uncertain" | "confirmed";
+type DirectiveDeliveryProvenance = "initial" | "steer" | "legacy";
+interface DirectiveDeliveryRecord {
+	readonly state: DirectiveDeliveryState;
+	readonly provenance: DirectiveDeliveryProvenance;
+	readonly clientRef: string;
 }
 interface Waiter {
 	readonly owner: object;
@@ -425,6 +436,19 @@ export class WorkLaneManager {
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches);
+			if (runtime.mode !== "historical") {
+				// Delivery intent is committed with the attempt record: a crash before the
+				// send must not leave an open attempt with applicable directives but no
+				// provenance, which recovery would otherwise classify as legacy.
+				const delivery: DirectiveDeliveryRecord = {
+					state: "pending",
+					provenance: "initial",
+					clientRef: runtime.opRef,
+				};
+				const value = JSON.stringify(delivery);
+				for (const { id } of this.#activeDirectives(runtime))
+					this.#db.core.metaSet(this.#deliveryKey(runtime.opRef, id), value);
+			}
 			if (runtime.successorOf) {
 				const source = this.#job(runtime.successorOf.name, true)!;
 				this.#putJob(
@@ -487,6 +511,8 @@ export class WorkLaneManager {
 			};
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
+			const prefix = `${DELIVERY_KEY_PREFIX}${opRef}:`;
+			this.#db.core.metaDeleteRange(tx, prefix, `${prefix}\uffff`);
 			this.#refreshWorkSession(tx, settled.runtime, settled.runtime.settledAt!);
 			if (settled.runtime.decision === "reported" && admission?.kind === "persona") {
 				workAssert(
@@ -841,59 +867,102 @@ export class WorkLaneManager {
 			);
 			return parent;
 		}
-		// A monitor turn reports to the conversation its monitor delivers to; an
+		// A monitor turn reports to the conversation its monitor publishes to; an
 		// unusable target falls back to the owner with the reason on the log line.
+		// An explicit publication:none suppresses external reporting rather than
+		// falling back to the owner.
 		let fallback = "";
 		if (callerMonitor) {
 			const resolved = this.#monitorTargetParent(callerMonitor);
 			const monitorLabel = callerMonitor.parentId ? ` monitor=${callerMonitor.parentId}` : "";
 			if ("parent" in resolved) {
-				console.info(`work_parent_resolved verb=start name=${input.name} source=monitor kind=persona${monitorLabel}`);
+				console.info(`work_parent_resolved verb=${mode} name=${input.name} source=monitor kind=persona${monitorLabel}`);
 				return resolved.parent;
+			}
+			if (resolved.noFallback) {
+				console.info(
+					`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none fallback=monitor_${resolved.reason}${monitorLabel}`,
+				);
+				return null;
 			}
 			fallback = ` fallback=monitor_${resolved.reason}${monitorLabel}`;
 		}
 		const owner = this.#options.ownerTarget?.();
 		if (owner) {
-			try {
-				validateOriginRef(owner);
-				if (PERSONA_PARENT_PLATFORMS.includes(owner.platform)) {
-					// Capture trigger message ID from the ownerTarget's origin for threading
-					let ownerTriggerMessageId: string | undefined;
-					const ownerOriginKey = originKey(owner);
-					const ownerNonterminalTurns = this.#db.inbox.nonterminalTurns(ownerOriginKey);
-					if (ownerNonterminalTurns.length > 0) {
-						ownerTriggerMessageId = ownerNonterminalTurns[0]?.triggerMessageId;
-					}
-					const parent: WorkParent = {
-						kind: "persona",
-						originKey: ownerOriginKey,
-						origin: structuredClone(owner),
-						...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
-					};
-					console.info(
-						`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
-					);
-					return parent;
-				}
-			} catch {
-				/* Invalid owner origins cannot become report targets. */
+			const parent = this.#personaParentForOwner(owner);
+			if (parent) {
+				console.info(
+					`work_parent_resolved verb=${mode} name=${input.name} source=owner kind=${mode === "start" ? "persona" : "none"}${fallback}`,
+				);
+				return parent;
 			}
 		}
 		console.info(`work_parent_resolved verb=${mode} name=${input.name} source=none kind=none${fallback}`);
 		return null;
 	}
-	#monitorTargetParent(monitorOrigin: OriginRef): { readonly parent: WorkParent } | { readonly reason: string } {
+	#personaParentForOwner(owner: OriginRef): WorkParent | null {
+		try {
+			validateOriginRef(owner);
+			if (!PERSONA_PARENT_PLATFORMS.includes(owner.platform)) return null;
+			// Capture trigger message ID from the ownerTarget's origin for threading
+			let ownerTriggerMessageId: string | undefined;
+			const ownerOriginKey = originKey(owner);
+			const ownerNonterminalTurns = this.#db.inbox.nonterminalTurns(ownerOriginKey);
+			if (ownerNonterminalTurns.length > 0) {
+				ownerTriggerMessageId = ownerNonterminalTurns[0]?.triggerMessageId;
+			}
+			return {
+				kind: "persona",
+				originKey: ownerOriginKey,
+				origin: structuredClone(owner),
+				...(ownerTriggerMessageId ? { triggerMessageId: ownerTriggerMessageId } : {}),
+			};
+		} catch {
+			/* Invalid owner origins cannot become report targets. */
+			return null;
+		}
+	}
+	#monitorTargetParent(
+		monitorOrigin: OriginRef,
+	): { readonly parent: WorkParent } | { readonly reason: string; readonly noFallback?: boolean } {
 		// Event-type sessions from before #177 are not scoped to one monitor.
 		if (!monitorOrigin.parentId) return { reason: "id_missing" };
-		const targetJson = this.#db.monitors.channelTargetJson(monitorOrigin.parentId);
-		if (targetJson === undefined) return { reason: "not_found" };
-		if (targetJson === null) return { reason: "no_channel_target" };
+		const row = this.#db.monitors.row(monitorOrigin.parentId);
+		if (!row) return { reason: "not_found" };
+		let publication: MonitorPublication | null = null;
+		if (row.publication_json !== null) {
+			try {
+				publication = JSON.parse(row.publication_json) as MonitorPublication;
+			} catch {
+				return { reason: "publication_invalid", noFallback: true };
+			}
+			if (!publication || typeof publication !== "object" || typeof publication.kind !== "string")
+				return { reason: "publication_invalid", noFallback: true };
+		}
+		if (publication?.kind === "none") return { reason: "publication_none", noFallback: true };
+		if (publication?.kind === "owner") {
+			const owner = this.#options.ownerTarget?.();
+			const parent = owner ? this.#personaParentForOwner(owner) : null;
+			if (!parent) return { reason: "owner_target_unavailable", noFallback: true };
+			return { parent };
+		}
 		let target: OriginRef;
-		try {
-			target = validateOriginRef((JSON.parse(targetJson) as { origin: OriginRef }).origin);
-		} catch {
-			return { reason: "channel_target_invalid" };
+		if (publication?.kind === "target") {
+			if (!publication.target || typeof publication.target !== "object")
+				return { reason: "publication_target_invalid", noFallback: true };
+			try {
+				target = validateOriginRef(publication.target.origin);
+			} catch {
+				return { reason: "channel_target_invalid" };
+			}
+		} else {
+			if (row.channel_target_json === null) return { reason: "no_channel_target" };
+			try {
+				const candidate = JSON.parse(row.channel_target_json) as MonitorChannelTarget;
+				target = validateOriginRef(candidate.origin);
+			} catch {
+				return { reason: "channel_target_invalid" };
+			}
 		}
 		if (!PERSONA_PARENT_PLATFORMS.includes(target.platform)) return { reason: "channel_target_not_chat" };
 		return { parent: { kind: "persona", originKey: originKey(target), origin: target } };
@@ -1378,12 +1447,14 @@ export class WorkLaneManager {
 		let refusalCode: string | undefined;
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
+		const standing = this.#activeDirectives(runtime);
+		this.#writeDelivery(opRef, standing, { state: "pending", provenance: "initial", clientRef: opRef });
 		try {
 			const receipt = await this.#port.send({
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: this.#withDirectives(input.text, context.parent),
+				text: standing.length ? `${directiveText(standing, "standing")}\n\n${input.text}` : input.text,
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(notice ? { systemPreamble: notice.text } : {}),
 				codingRegister: true,
@@ -1432,6 +1503,11 @@ export class WorkLaneManager {
 			this.#live();
 			throw workError("work send acceptance uncertain", "send_acceptance_uncertain", runtime);
 		}
+		this.#writeDelivery(opRef, standing, {
+			state: accepted ? "confirmed" : "uncertain",
+			provenance: "initial",
+			clientRef: opRef,
+		});
 		// Detect provably undelivered sends: transport_unavailable AND session has no record of the operation
 		// AND broker-reported activity is idle AND session has no accepted command/user turn for this clientRef.
 		// Missing/unreported activity counts as NOT idle (per #779 rule).
@@ -1839,23 +1915,33 @@ export class WorkLaneManager {
 					reasonCode: "directive_limit",
 				},
 			);
-		const directive: WorkDirective = {
-			id: `wd-${randomUUID().slice(0, 8)}`,
-			scope,
-			text: text.trim(),
-			createdAt: this.#at(),
-		};
-		this.#db.core.metaSet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`, JSON.stringify(directive));
-		const names = new Set<string>();
-		for (const runtime of this.#db.work.workAttemptOpen(1000)) {
-			if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
-			if (directiveApplies(directive, laneDirectiveScope(runtime.parent)))
-				names.add(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length));
-		}
+		// Persist the directive and every matching open attempt's steer intent in one
+		// transaction. A crash cannot leave a persisted directive without delivery
+		// metadata that recovery would conservatively skip forever.
+		const { directive, attempts } = this.#db.transaction(() => {
+			const inserted = this.#insertDirective(scope, text.trim());
+			const targets = new Map<string, string>();
+			for (const runtime of this.#db.work.workAttemptOpen(1000)) {
+				if (!runtime.sessionKey.startsWith(WORK_SESSION_PREFIX)) continue;
+				if (!directiveApplies(inserted, laneDirectiveScope(runtime))) continue;
+				targets.set(runtime.sessionKey.slice(WORK_SESSION_PREFIX.length), runtime.opRef);
+				this.#writeDelivery(runtime.opRef, [inserted], {
+					state: "pending",
+					provenance: "steer",
+					clientRef: stableDirectiveSteerRef(runtime.opRef, inserted.id),
+				});
+			}
+			return { directive: inserted, attempts: targets };
+		});
 		const propagated: { name: string; steered: boolean; reason?: string }[] = [];
-		for (const name of names) {
+		for (const [name, opRef] of attempts) {
 			try {
-				const result = await this.steer({ name, text: directiveText([directive], "new") });
+				await this.recover();
+				if (this.#db.core.metaGet(`${DIRECTIVE_KEY_PREFIX}${directive.id}`) === undefined) {
+					propagated.push({ name, steered: false, reason: "directive_removed" });
+					continue;
+				}
+				const result = await this.#deliverDirectives(name, opRef, [directive], "new");
 				propagated.push(result.steered ? { name, steered: true } : { name, steered: false, reason: result.reason });
 			} catch (error) {
 				const reason =
@@ -1869,6 +1955,16 @@ export class WorkLaneManager {
 			`work_directive_added id=${directive.id} scope=${scope} lanes=${propagated.length} steered=${propagated.filter((lane) => lane.steered).length}`,
 		);
 		return { directives: visible(), propagated };
+	}
+	#insertDirective(scope: string, text: string): WorkDirective {
+		for (let attempt = 0; attempt < 10; attempt++) {
+			// Keep newly persisted IDs within the base binary's 8-hex removal validator
+			// so a rollback can still remove them; collisions retry under metaInsert.
+			const id = `wd-${randomUUID().slice(0, 8)}`;
+			const directive = { id, scope, text, createdAt: this.#at() };
+			if (this.#db.core.metaInsert(`${DIRECTIVE_KEY_PREFIX}${id}`, JSON.stringify(directive))) return directive;
+		}
+		throw new ProtocolError("verb_failed", "cannot generate unique directive ID");
 	}
 	#directiveScope(callerSessionId: string | undefined): string {
 		const callerOrigin = callerSessionId ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
@@ -1892,10 +1988,146 @@ export class WorkLaneManager {
 		}
 		return directives.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
 	}
-	#withDirectives(text: string, parent: WorkParent | null): string {
-		const scope = laneDirectiveScope(parent);
-		const active = this.#directives().filter((directive) => directiveApplies(directive, scope));
-		return active.length === 0 ? text : `${directiveText(active, "standing")}\n\n${text}`;
+	#activeDirectives(runtime: WorkAttemptRuntime): WorkDirective[] {
+		const scope = laneDirectiveScope(runtime);
+		return this.#directives().filter((directive) => directiveApplies(directive, scope));
+	}
+	#deliveryKey(opRef: string, directiveId: string): string {
+		return `${DELIVERY_KEY_PREFIX}${opRef}:${directiveId}`;
+	}
+	#readDelivery(opRef: string, directiveId: string): DirectiveDeliveryRecord | undefined {
+		const raw = this.#db.core.metaGet(this.#deliveryKey(opRef, directiveId));
+		if (raw === undefined) return undefined;
+		try {
+			const value = JSON.parse(raw) as Partial<DirectiveDeliveryRecord>;
+			if (
+				(value.state === "pending" || value.state === "uncertain" || value.state === "confirmed") &&
+				(value.provenance === "initial" || value.provenance === "steer" || value.provenance === "legacy") &&
+				typeof value.clientRef === "string"
+			)
+				return value as DirectiveDeliveryRecord;
+		} catch {
+			/* Corrupt provenance is treated as legacy/uncertain delivery. */
+		}
+		return undefined;
+	}
+	#writeDelivery(opRef: string, directives: readonly WorkDirective[], record: DirectiveDeliveryRecord): void {
+		if (!directives.length) return;
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		if (!runtime || runtime.settledAt) return;
+		const value = JSON.stringify(record);
+		for (const { id } of directives) this.#db.core.metaSet(this.#deliveryKey(opRef, id), value);
+	}
+	#hasActionableDelivery(opRef: string, accepted: boolean): boolean {
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		if (!runtime || runtime.settledAt) return false;
+		return this.#activeDirectives(runtime).some(({ id }) => {
+			const delivery = this.#readDelivery(opRef, id);
+			if (!delivery || delivery.state === "confirmed") return false;
+			if (delivery.provenance === "steer") return true;
+			return delivery.provenance === "initial" && accepted;
+		});
+	}
+	async #deliverDirectives(
+		name: string,
+		opRef: string,
+		directives: WorkDirective[],
+		mode: "new" | "recovery_reconciliation",
+		accepted?: boolean,
+	) {
+		const runtime = this.#db.work.workAttemptGet(opRef);
+		if (!runtime || runtime.settledAt) return { steered: false, reason: "no_open_attempt" } as const;
+		const acceptedEvidence = accepted ?? hasAcceptanceEvidence(runtime);
+		const groups = new Map<string, WorkDirective[]>();
+		let reason: string | undefined;
+		for (const directive of directives) {
+			let delivery = this.#readDelivery(opRef, directive.id);
+			if (!delivery) {
+				if (mode === "new") {
+					delivery = {
+						state: "pending",
+						provenance: "steer",
+						clientRef: stableDirectiveSteerRef(opRef, directive.id),
+					};
+					this.#writeDelivery(opRef, [directive], delivery);
+				} else if (legacyDirectiveCouldNotHaveReceived(runtime, directive)) {
+					// Upgrade recovery: base work.run persisted no parent and scoped
+					// directives by parent only, so a scoped directive matching the
+					// persisted conversation authorization provably never reached it.
+					delivery = {
+						state: "pending",
+						provenance: "steer",
+						clientRef: stableDirectiveSteerRef(opRef, directive.id),
+					};
+					this.#writeDelivery(opRef, [directive], delivery);
+				} else {
+					// Legacy attempts predate delivery provenance. Their directives may already
+					// have been delivered in the initial prompt or steered, so recovery must
+					// not issue a fresh steer under a new clientRef.
+					this.#writeDelivery(opRef, [directive], {
+						state: "uncertain",
+						provenance: "legacy",
+						clientRef: "",
+					});
+					reason ??= "delivery_uncertain";
+					continue;
+				}
+			}
+			if (delivery.state === "confirmed") continue;
+			if (delivery.provenance === "initial") {
+				if (acceptedEvidence) this.#writeDelivery(opRef, [directive], { ...delivery, state: "confirmed" });
+				else {
+					if (delivery.state !== "uncertain")
+						this.#writeDelivery(opRef, [directive], { ...delivery, state: "uncertain" });
+					reason ??= "delivery_uncertain";
+				}
+				continue;
+			}
+			if (delivery.provenance === "legacy") {
+				reason ??= "delivery_uncertain";
+				continue;
+			}
+			if (!delivery.clientRef) {
+				this.#writeDelivery(opRef, [directive], { ...delivery, state: "uncertain", provenance: "legacy" });
+				reason ??= "delivery_uncertain";
+				continue;
+			}
+			const group = groups.get(delivery.clientRef);
+			if (group) group.push(directive);
+			else groups.set(delivery.clientRef, [directive]);
+		}
+		if (!groups.size) return reason ? ({ steered: false, reason } as const) : ({ steered: true } as const);
+		let last: { steered: true; clientRef?: string } | { steered: false; reason: string } = { steered: true };
+		for (const [clientRef, group] of groups) {
+			const delivery: DirectiveDeliveryRecord = { state: "pending", provenance: "steer", clientRef };
+			this.#writeDelivery(opRef, group, delivery);
+			try {
+				const result = await this.#steerAttempt(name, opRef, directiveText(group, mode), clientRef);
+				if (result.steered) this.#writeDelivery(opRef, group, { ...delivery, state: "confirmed" });
+				else reason ??= result.reason;
+				last = result;
+			} catch (error) {
+				this.#writeDelivery(opRef, group, { ...delivery, state: "uncertain" });
+				throw error;
+			}
+		}
+		return reason ? ({ steered: false, reason } as const) : last;
+	}
+	async #reconcileDirectivesForAttempt(
+		runtime: WorkAttemptRuntime,
+		accepted = hasAcceptanceEvidence(runtime),
+	): Promise<void> {
+		const active = this.#activeDirectives(runtime);
+		if (!active.length) return;
+		const name = runtime.sessionKey.slice(WORK_SESSION_PREFIX.length);
+		// Public steer waits on this recovery. Target only the attempt we adopted.
+		try {
+			const result = await this.#deliverDirectives(name, runtime.opRef, active, "recovery_reconciliation", accepted);
+			if (result.steered) return;
+		} catch {
+			// Uncertain delivery must not prevent observation of the live attempt.
+		}
+		console.error(`work_directive_recovery_unconfirmed opRef=${runtime.opRef} lane=${name}`);
 	}
 	async steer(params: unknown): Promise<WorkSteerResult> {
 		const name = parseName(params);
@@ -1911,22 +2143,29 @@ export class WorkLaneManager {
 			});
 		await this.recover();
 		this.#live();
+		return this.#steerAttempt(name, captured.opRef, text);
+	}
+	#steerAttempt(
+		name: string,
+		opRef: string,
+		text: string,
+		clientRef = newOpRef("work-steer"),
+	): Promise<WorkSteerResult> {
 		return this.#port.runExclusive(workSessionKey(name), async (): Promise<WorkSteerResult> => {
 			this.#live();
 			const current = this.#job(name, true)!;
 			const open = current.attempts.at(-1);
-			if (open?.opRef !== captured.opRef || open.endedAt !== undefined)
+			if (open?.opRef !== opRef || open.endedAt !== undefined)
 				throw new ProtocolError("invalid_params", "no open attempt to steer", {
 					reasonCode: "no_open_attempt",
-					jobId: job.jobId,
+					jobId: current.jobId,
 				});
 			const runtime = this.#db.work.workAttemptGet(open.opRef);
-			const clientRef = newOpRef("work-steer");
 			if (!runtime || !this.#binding(runtime) || runtime.terminal)
 				throw workError(
 					"work steer acceptance uncertain",
 					"steer_acceptance_uncertain",
-					{ ...open, jobId: job.jobId },
+					{ ...open, jobId: current.jobId },
 					clientRef,
 				);
 			try {
@@ -2448,6 +2687,21 @@ export class WorkLaneManager {
 			runtime =
 				(Object.keys(patch).length > 0 ? this.#updateAttempt(runtime.opRef, runtime.version, patch) : undefined) ??
 				runtime;
+			if (
+				status &&
+				provesAcceptance(status) &&
+				(!runtime.terminal || unresolvedTerminalReceipt(runtime.terminal)) &&
+				this.#hasActionableDelivery(runtime.opRef, true)
+			) {
+				const now = this.#now();
+				if (observer.directiveRetryAt === undefined || now >= observer.directiveRetryAt) {
+					await this.#reconcileDirectivesForAttempt(runtime, true);
+					if (!this.#writeCurrent(observer)) return;
+					observer.directiveRetryAt = this.#hasActionableDelivery(runtime.opRef, true)
+						? now + DIRECTIVE_RETRY_MS
+						: undefined;
+				}
+			}
 			if (!runtime.terminal) return;
 		}
 		if (unresolvedTerminalReceipt(runtime.terminal) && runtime.turnEndObservedAt === undefined) {
@@ -3496,8 +3750,12 @@ export class WorkLaneManager {
 				}
 				// Restart/generation recovery must use the same execution proof and
 				// continuous-death grace as a live observer, never one inspect verdict.
+				const acceptedEvidence = hasAcceptanceEvidence(runtime) || (status !== undefined && provesAcceptance(status));
 				if (terminalStillRunning && this.#binding(runtime) && this.#writeCurrent(observer)) {
 					this.#attach(observer);
+					// Reconcile any directives that may have been added after the attempt started
+					// but before recovery, in case the gateway crashed during directive delivery
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
 					this.#schedule(observer, 0);
 					continue;
 				}
@@ -3513,6 +3771,9 @@ export class WorkLaneManager {
 				if (!this.#current(observer)) continue;
 				if (live.live === true && !live.disowned && this.#binding(runtime)) {
 					this.#attach(observer);
+					// Reconcile any directives that may have been added after the attempt started
+					// but before recovery, in case the gateway crashed during directive delivery
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
 					this.#schedule(observer, 0);
 					continue;
 				}
@@ -3528,6 +3789,10 @@ export class WorkLaneManager {
 					// correlated lifecycle/idle proof or continuously fenced host death.
 					this.#holdOpenExecution(observer);
 					this.#attach(observer);
+					// Accepted hold-open attempts are non-replayable, but pending directive
+					// delivery still reconciles once the bound session is reachable; the
+					// observer retries without turning delivery uncertainty into confirmation.
+					await this.#reconcileDirectivesForAttempt(runtime, acceptedEvidence);
 					this.#schedule(observer, 0);
 					continue;
 				}
@@ -3731,26 +3996,51 @@ function makeRuntime(
 const WORK_SESSION_PREFIX = "work/task/";
 const OWNER_DIRECTIVE_SCOPE = "owner";
 const DIRECTIVE_KEY_PREFIX = "work_directive:";
-const DIRECTIVE_ID = /^wd-[0-9a-f]{8}$/;
+const DELIVERY_KEY_PREFIX = "work_delivery:";
+const DIRECTIVE_RETRY_MS = 250;
+// New IDs stay 8-hex for rollback compatibility with the base removal validator;
+// 32-hex remains accepted so intermediate persisted IDs can still be removed.
+const DIRECTIVE_ID = /^wd-(?:[0-9a-f]{8}|[0-9a-f]{32})$/;
 const MAX_DIRECTIVE_CHARS = 2_000;
 const MAX_DIRECTIVES_PER_SCOPE = 50;
 
-/** The persona conversation a lane answers to, or `owner` for lanes started outside one. */
-function laneDirectiveScope(parent: WorkParent | null): string {
-	if (parent?.kind === "persona") return parent.originKey;
-	if (parent?.kind === "lane" && parent.root) return parent.root.originKey;
-	return OWNER_DIRECTIVE_SCOPE;
+/** work.run retains its caller's ownership but has no report parent. */
+function laneDirectiveScope(runtime: WorkAttemptRuntime): string {
+	const owner = runtimeAuthorizationOwner(runtime);
+	return owner?.kind === "persona" ? owner.originKey : (owner?.rootOriginKey ?? OWNER_DIRECTIVE_SCOPE);
 }
 
 function directiveApplies(directive: WorkDirective, laneScope: string): boolean {
 	return directive.scope === OWNER_DIRECTIVE_SCOPE || directive.scope === laneScope;
 }
 
-function directiveText(directives: readonly WorkDirective[], kind: "standing" | "new"): string {
+function stableDirectiveSteerRef(opRef: string, directiveId: string): string {
+	const digest = createHash("sha256").update(`${opRef}\0${directiveId}`).digest("hex").slice(0, 32);
+	return `gw-work-steer-${digest}`;
+}
+
+/**
+ * Upgrade proof: the base binary derived directive scope from the persisted
+ * parent only. work.run persisted no parent but kept its conversation owner in
+ * authorizationOwner, so scoped directives that now match the owner could not
+ * have been delivered in its initial prompt or by a base steer.
+ */
+function legacyDirectiveCouldNotHaveReceived(runtime: WorkAttemptRuntime, directive: WorkDirective): boolean {
+	if (runtime.mode !== "run" || runtimeAuthorizationOwner(runtime) === null) return false;
+	const scope = laneDirectiveScope(runtime);
+	return scope !== OWNER_DIRECTIVE_SCOPE && directive.scope === scope;
+}
+
+function directiveText(
+	directives: readonly WorkDirective[],
+	kind: "standing" | "new" | "recovery_reconciliation",
+): string {
 	const lead =
 		kind === "new"
 			? "[New standing directive from your operator. It overrides your task from now on: follow it before your next tool call, and stop any step that violates it.]"
-			: "[Standing directives from your operator. They override anything in the task below; follow them for the whole lane.]";
+			: kind === "recovery_reconciliation"
+				? "[Standing directives from your operator (re-delivered after gateway restart). They override anything in the task; follow them for the whole lane.]"
+				: "[Standing directives from your operator. They override anything in the task below; follow them for the whole lane.]";
 	return [lead, ...directives.map((directive) => `- (${directive.id}) ${directive.text}`)].join("\n");
 }
 

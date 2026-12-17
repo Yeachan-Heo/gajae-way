@@ -54,6 +54,9 @@ SQLite records one active private broker authority and immutable gateway-created
 | `broker_cutovers` | `bindings` | `store/groups/bindings.ts` |
 | `broker_operations` | `bindings` | `store/groups/bindings.ts` |
 | `deliveries` | `outbox` | `store/groups/outbox.ts` |
+| `monitor_delivered_facts` | `outbox` | `store/groups/outbox.ts` |
+| `monitor_delivery_facts` | `outbox` | `store/groups/outbox.ts` |
+| `monitor_fact_reservations` | `outbox` | `store/groups/outbox.ts` |
 | `inbound_messages` | `inbox` | `store/groups/inbox.ts` |
 | `thread_mutes` | `inbox` | `store/groups/inbox.ts` |
 | `cross_session_watches` | `inbox` | `store/groups/inbox.ts` |
@@ -73,7 +76,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 47 (monitor coverage accounting and origin-scoped platform message aliases for thread roots). Context row IDs survive VACUUM, the broker operation journal admits the idle-fenced `session.close_if_idle` kind, and the schema still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 50 (monitor coverage accounting, explicit publication choice for monitor external delivery, opt-in monitor change-only publication policy, persisted authored facts, outbox fact reservations/confirmations/associations, and origin-scoped platform message aliases for thread roots). Context row IDs survive VACUUM, the broker operation journal admits the idle-fenced `session.close_if_idle` kind, and the schema still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
 
 ### Transaction boundary
 

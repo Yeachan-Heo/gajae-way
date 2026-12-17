@@ -621,6 +621,8 @@ export type MonitorServiceTier =
  */
 export interface MonitorChannelTarget {
 	readonly origin: OriginRef;
+	/** Explicit inbound Telegram callback binding, in chatId:messageId form. */
+	readonly callbackMessageId?: string;
 	/**
 	 * Platform user ids pinged at the start of every delivered note, as `<@id>`.
 	 * Discord and Slack targets only.
@@ -628,6 +630,16 @@ export interface MonitorChannelTarget {
 	readonly mentionUserIds?: readonly string[];
 }
 
+/**
+ * Explicit publication choice for monitor authored output.
+ * - `none`: no external publication (via adapter callbacks or outbox admission), even with global owner.
+ * - `owner`: publish to the global owner target when configured.
+ * - `target`: publish to an explicitly named channel target.
+ */
+export type MonitorPublication =
+	| { readonly kind: "none" }
+	| { readonly kind: "owner" }
+	| { readonly kind: "target"; readonly target: MonitorChannelTarget };
 export interface MonitorCoverageInterval {
 	from: string;
 	to: string;
@@ -673,6 +685,13 @@ export interface MonitorSpec {
 	/** Channel target for authored output: at most one (spec fact 7). */
 	readonly channelTarget?: MonitorChannelTarget | null;
 	/**
+	 * Explicit publication choice for this monitor's authored output.
+	 * Defaults to inferring from channelTarget for backward compatibility:
+	 * - channelTarget present -> { kind: "target", target: channelTarget }
+	 * - channelTarget null/absent -> { kind: "owner" }
+	 */
+	readonly publication?: MonitorPublication;
+	/**
 	 * Per-monitor execution instruction handed to the authoring turn. Without it
 	 * a monitor's session only learns that an event fired, so it can do nothing
 	 * but write a receipt note. Free text, bounded length; the JSON-array
@@ -696,8 +715,15 @@ export interface MonitorSpec {
 	 * seeded with the monitor digest. Unset means never roll on context size.
 	 */
 	readonly contextRollTokens?: number;
-	/** Inject each reportable authored result as an internal report into this conversation session. */
+	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin as it changes. Set an origin to pin it, or null to suppress internal reports. */
 	readonly reportTo?: OriginRef | null;
+	/**
+	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
+	 * The authoring turn should provide structured `factKey` and `revision` fields in each
+	 * JSON response entry when enabled. Pending and last confirmed revisions are
+	 * suppressed per monitor, target origin and fact. See issue #930.
+	 */
+	readonly changeOnlyPolicy?: boolean;
 	readonly enabled?: boolean;
 }
 
@@ -1295,6 +1321,29 @@ export interface EngagementPanelResponseResult {
 }
 
 /**
+ * Inbound callback (engagement.callback): user pressed an inline button on a message,
+ * usually with a data payload. This is engagement metadata and NEVER a turn: it is
+ * recorded as conversation context for the next engaged turn to read, and it does
+ * not wake the persona. `engaged` is therefore always false.
+ */
+export interface EngagementCallbackParams {
+	readonly origin: OriginRef;
+	/** Platform id of the message that carried the button. */
+	readonly targetMessageId: string;
+	/** Button data as the platform reports it; callback_query.data for Telegram. */
+	readonly data: string;
+	/** Stable platform id of this callback event for idempotent admission. */
+	readonly sourceEventId?: string;
+	readonly engagement: EngagementContext;
+}
+
+export interface EngagementCallbackResult {
+	readonly recorded: boolean;
+	/** Always false: a callback is metadata, never a turn. */
+	readonly engaged: false;
+}
+
+/**
  * Operator runtime-cycle projection (ops.cycle): a read-only, snapshot view of
  * where every runtime cycle currently stands — durable inbound dispatch,
  * delivery settlement, memory closure, monitor settlement — plus per-session
@@ -1633,6 +1682,10 @@ export interface VerbCatalogV01 {
 		params: { readonly restartId: string; readonly waitMs?: number };
 		result: { readonly ready: true; readonly drained: boolean };
 	};
+	"gateway.restart.terminalDeliveries": {
+		params: { readonly restartId?: string; readonly waitMs?: number };
+		result: { readonly ready: true };
+	};
 	"gateway.restart.cancel": {
 		params: { readonly restartId: string };
 		result: { readonly cancelled: boolean; readonly transferred?: boolean };
@@ -1657,7 +1710,7 @@ export interface VerbCatalogV01 {
 	"memory.autolink": { params: undefined; result: MemoryOperationAccepted };
 	"memory.status": { params: { readonly opRef: string }; result: MemoryOperationStatusResult };
 	"memory.search": { params: MemorySearchParams; result: MemorySearchResult };
-	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string } };
+	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string; readonly reportTo?: OriginRef | null } };
 	"monitor.update": { params: MonitorUpdateParams; result: { readonly monitorId: string } };
 	"monitor.list": {
 		params: undefined;
@@ -1719,6 +1772,7 @@ export interface VerbCatalogV01 {
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
+	"engagement.callback": { params: EngagementCallbackParams; result: EngagementCallbackResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
 	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
@@ -1739,6 +1793,7 @@ export const VERBS_V01 = [
 	"gateway.status",
 	"gateway.shutdown",
 	"gateway.restart.prepare",
+	"gateway.restart.terminalDeliveries",
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
 	"chat.send",
@@ -1776,6 +1831,7 @@ export const VERBS_V01 = [
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
+	"engagement.callback",
 	"engagement.panel_response",
 	"gateway.reloadConfig",
 	"ops.slo",

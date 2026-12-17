@@ -1,11 +1,14 @@
+import { isDeepStrictEqual } from "node:util";
 import {
 	eventTypeOrigin,
 	isChatPlatform,
 	type MonitorChannelTarget,
 	type MonitorInvalidRecord,
+	type MonitorPublication,
 	type MonitorRecord,
 	type MonitorSpec,
 	type MonitorUpdateParams,
+	type OriginRef,
 	OriginRefError,
 	parseOriginKey,
 	type TriggerSpec,
@@ -19,6 +22,27 @@ import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron"
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
+const monitorReportToProvenanceMetaKey = (monitorId: string) => `monitor_report_to_provenance:${monitorId}`;
+
+type ReportToProvenance = "follow" | "null";
+
+function defaultReportTo(target: MonitorSpec["channelTarget"]): OriginRef | undefined {
+	const origin = target?.origin;
+	return origin && (isChatPlatform(origin.platform) || origin.platform === "loopback") ? origin : undefined;
+}
+
+// Persist only base-gateway-readable JSON in monitor_report_to: an origin object, or null for an explicit opt-out.
+// Unknown representations from pre-release drafts are ignored rather than making the monitor unloadable.
+function parseReportToBinding(raw: string | undefined): OriginRef | null | undefined {
+	if (raw === undefined) return undefined;
+	const value: unknown = JSON.parse(raw);
+	if (value === null || typeof value === "object") return value as OriginRef | null;
+	return undefined;
+}
+
+function parseReportToProvenance(raw: string | undefined): ReportToProvenance | undefined {
+	return raw === "follow" || raw === "null" ? raw : undefined;
+}
 
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
@@ -37,9 +61,15 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"reportTo",
 	"enabled",
 	"procedureFiles",
+	"publication",
+	"changeOnlyPolicy",
 ]);
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
+
+function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublication {
+	return target ? { kind: "target", target } : { kind: "owner" };
+}
 
 export class MonitorRegistry {
 	readonly #database: Store;
@@ -57,6 +87,8 @@ export class MonitorRegistry {
 					: spec.trigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
+		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
+		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -64,11 +96,17 @@ export class MonitorRegistry {
 			burstPolicy: spec.burstPolicy ?? "coalesce",
 			overlap: spec.overlap ?? "queue",
 			enabled: spec.enabled ?? true,
+			changeOnlyPolicy: spec.changeOnlyPolicy ?? false,
 			instruction,
 			procedureFiles,
+			reportTo,
+			publication,
 			createdAt: new Date().toISOString(),
 		};
+		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
 		this.#database.transaction((tx) => {
+			const reportToKey = monitorReportToMetaKey(record.monitorId);
+			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
 			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
@@ -84,9 +122,18 @@ export class MonitorRegistry {
 				serviceTier: record.serviceTier ?? null,
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
+				changeOnlyPolicy: record.changeOnlyPolicy,
 			});
-			if (record.reportTo)
-				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
+			if (spec.reportTo !== undefined) {
+				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
+				if (spec.reportTo === null) this.#database.core.metaSet(provenanceKey, "null");
+				else this.#database.core.metaDelete(provenanceKey);
+			} else {
+				this.#database.core.metaSet(provenanceKey, "follow");
+				if (reportTo !== undefined) this.#database.core.metaSet(reportToKey, JSON.stringify(reportTo));
+				else this.#database.core.metaDelete(reportToKey);
+			}
 		});
 		return record;
 	}
@@ -147,16 +194,30 @@ export class MonitorRegistry {
 		return { records, invalid };
 	}
 	#record(row: ReturnType<Store["monitors"]["rows"]>[number]): MonitorRecord {
+		const reportToKey = monitorReportToMetaKey(row.monitor_id);
+		const provenance = parseReportToProvenance(
+			this.#database.core.metaGet(monitorReportToProvenanceMetaKey(row.monitor_id)),
+		);
+		let reportToJson = this.#database.core.metaGet(reportToKey);
+		// A base-gateway update deletes monitor_report_to when reportTo is null; restore it from the marker.
+		if (provenance === "null" && reportToJson !== "null") {
+			reportToJson = "null";
+			this.#database.core.metaSet(reportToKey, reportToJson);
+		}
 		return {
-			...rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id))),
+			...rowToRecord(row, reportToJson, provenance),
 			continuousCoverage: this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
 		};
 	}
 	get(monitorId: string): MonitorRecord | undefined {
+		return this.#read(monitorId)?.record;
+	}
+	#read(monitorId: string) {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
 		try {
-			return this.#record(row);
+			const record = this.#record(row);
+			return { record, publicationJson: row.publication_json };
 		} catch {
 			return undefined;
 		}
@@ -173,8 +234,9 @@ export class MonitorRegistry {
 		if (schedule === undefined && Object.keys(patch).length === 0) throw new Error("monitor update requires a change");
 
 		return this.#database.transaction((tx) => {
-			const current = this.get(monitorId);
-			if (!current) return undefined;
+			const stored = this.#read(monitorId);
+			if (!stored) return undefined;
+			const current = stored.record;
 			let trigger = current.trigger;
 			if (patch.trigger !== undefined) {
 				if (!patch.trigger || typeof patch.trigger !== "object") throw new Error("invalid monitor trigger");
@@ -203,9 +265,54 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
-			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
+			const reportToKey = monitorReportToMetaKey(current.monitorId);
+			const provenanceKey = monitorReportToProvenanceMetaKey(current.monitorId);
+			const storedBinding = this.#database.core.metaGet(reportToKey);
+			const storedProvenance = parseReportToProvenance(this.#database.core.metaGet(provenanceKey));
+			// A routing patch replaces the old choice. Validate both fields when supplied together.
+			const routing =
+				patch.publication !== undefined
+					? { channelTarget: patch.channelTarget ?? null }
+					: patch.channelTarget !== undefined
+						? { publication: legacyPublication(patch.channelTarget) }
+						: {};
+			const reportToChannelTarget =
+				patch.publication !== undefined ? (patch.channelTarget ?? null) : patch.channelTarget;
+			let reportTo = current.reportTo;
+			let binding: { readonly raw: string | null } | undefined;
+			let provenance: ReportToProvenance | null | undefined;
+			if (patch.reportTo !== undefined) {
+				reportTo = patch.reportTo;
+				binding = { raw: JSON.stringify(reportTo) };
+				provenance = reportTo === null ? "null" : null;
+			} else if (Object.hasOwn(patch, "channelTarget") || patch.publication !== undefined) {
+				const followsChannel =
+					storedProvenance === "follow" || (storedBinding === undefined && storedProvenance !== "null");
+				if (followsChannel) {
+					reportTo = defaultReportTo(reportToChannelTarget);
+					binding = { raw: reportTo === undefined ? null : JSON.stringify(reportTo) };
+					provenance = "follow";
+				}
+			}
+			const updated: MonitorRecord = {
+				...current,
+				...patch,
+				...routing,
+				trigger,
+				instruction,
+				procedureFiles,
+				contextRollTokens,
+				reportTo,
+			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			// Never persist the inferred mode as an explicit publication on unrelated edits.
+			const publicationJson =
+				patch.publication !== undefined
+					? JSON.stringify(patch.publication)
+					: patch.channelTarget !== undefined
+						? null
+						: stored.publicationJson;
 			// A changed schedule is checked like a new one; an unchanged stored one is left as it is
 			// (so an operator can still disable or rename a monitor saved before this check).
 			if (updated.trigger.kind === "cron" && (schedule !== undefined || patch.trigger !== undefined))
@@ -223,14 +330,21 @@ export class MonitorRegistry {
 				serviceTier: updated.serviceTier ?? null,
 				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
+				changeOnlyPolicy: updated.changeOnlyPolicy,
 			});
 			if (!persisted) return undefined;
 			const coverageKey = coverageEnabledKey(current.monitorId);
 			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
 			else this.#database.core.metaDelete(coverageKey);
-			const reportToKey = monitorReportToMetaKey(current.monitorId);
-			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
-			else this.#database.core.metaDelete(reportToKey);
+			if (binding !== undefined) {
+				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
+				else this.#database.core.metaSet(reportToKey, binding.raw);
+			}
+			if (provenance !== undefined) {
+				if (provenance === null) this.#database.core.metaDelete(provenanceKey);
+				else this.#database.core.metaSet(provenanceKey, provenance);
+			}
 			return updated;
 		});
 	}
@@ -245,9 +359,11 @@ export class MonitorRegistry {
 	 */
 	remove(monitorId: string): boolean {
 		return this.#database.transaction((tx) => {
+			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -306,8 +422,15 @@ export class MonitorRegistry {
 	}
 }
 
-function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
+function rowToRecord(
+	row: ReturnType<Store["monitors"]["rows"]>[number],
+	reportToJson?: string,
+	reportToProvenance?: ReportToProvenance,
+): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
+	const channelTarget: MonitorChannelTarget | null = row.channel_target_json
+		? JSON.parse(row.channel_target_json)
+		: null;
 	const record: MonitorRecord = {
 		monitorId: row.monitor_id,
 		name: row.name,
@@ -316,14 +439,21 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		eventTypes: JSON.parse(row.event_types_json),
 		burstPolicy: row.burst_policy as MonitorRecord["burstPolicy"],
 		overlap: row.overlap as MonitorRecord["overlap"],
-		channelTarget: row.channel_target_json ? JSON.parse(row.channel_target_json) : null,
+		channelTarget,
 		enabled: Boolean(row.enabled),
 		instruction: row.instruction ?? undefined,
 		model: row.model_json ? JSON.parse(row.model_json) : undefined,
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
-		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
+		reportTo:
+			reportToProvenance === "null"
+				? null
+				: reportToProvenance === "follow"
+					? defaultReportTo(channelTarget)
+					: parseReportToBinding(reportToJson),
+		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
+		changeOnlyPolicy: Boolean(row.change_only_policy),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
@@ -363,14 +493,66 @@ export function validateSpec(spec: MonitorSpec): void {
 		throw new Error(
 			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds (webhook or manual admission); cron, script and watcher bounds are not supported",
 		);
-	if (spec.channelTarget) {
+	if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);
+		const { origin, callbackMessageId } = spec.channelTarget;
+		if (
+			callbackMessageId !== undefined &&
+			(origin.platform !== "telegram" ||
+				typeof callbackMessageId !== "string" ||
+				!/^-?\d+:[1-9]\d*$/.test(callbackMessageId) ||
+				callbackMessageId.split(":")[0] !== (origin.parentId ?? origin.conversationId))
+		)
+			throw new Error("callbackMessageId must be a Telegram chatId:messageId in the target chat");
 	}
 	if (spec.reportTo !== undefined && spec.reportTo !== null) {
 		validateOriginRef(spec.reportTo);
 		if (!isChatPlatform(spec.reportTo.platform) && spec.reportTo.platform !== "loopback")
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
+	}
+	if (spec.publication !== undefined) {
+		if (!spec.publication || typeof spec.publication !== "object" || Array.isArray(spec.publication))
+			throw new Error("monitor publication must be an object");
+		// Reject ambiguous configs where both publication and channelTarget are specified and they conflict.
+		// If only one is specified, that's fine (the other is derived/inferred).
+		// If both are specified and consistent, that's also fine (both point to the same destination).
+		if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
+			// Both are specified. Check if they're consistent.
+			if (
+				spec.publication.kind === "target" &&
+				spec.publication.target &&
+				!isDeepStrictEqual(spec.publication.target, spec.channelTarget)
+			) {
+				throw new Error("monitor publication.target and channelTarget must specify the same destination and audience");
+			}
+			if (spec.publication.kind === "none" || spec.publication.kind === "owner") {
+				// publication is not a target, but channelTarget is specified
+				throw new Error(
+					`monitor publication kind '${spec.publication.kind}' conflicts with specified channelTarget; use publication and remove channelTarget`,
+				);
+			}
+		}
+		if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
+		switch (spec.publication.kind) {
+			case "none":
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'none' must not have a target field");
+				break;
+			case "owner":
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'owner' must not have a target field");
+				break;
+			case "target":
+				if (!spec.publication.target) throw new Error("monitor publication kind 'target' requires a target field");
+				validateOriginRef(spec.publication.target.origin);
+				validateMentionUserIds(spec.publication.target);
+				break;
+			default:
+				throw new Error(`monitor publication has unknown kind: ${(spec.publication as { kind?: unknown }).kind}`);
+		}
 	}
 	if (spec.model !== undefined) {
 		const valid =
@@ -390,6 +572,8 @@ export function validateSpec(spec: MonitorSpec): void {
 		(!Number.isInteger(spec.contextRollTokens) || spec.contextRollTokens < 10_000 || spec.contextRollTokens > 2_000_000)
 	)
 		throw new Error("monitor contextRollTokens is invalid");
+	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
+		throw new Error("monitor changeOnlyPolicy must be a boolean");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)

@@ -34,7 +34,18 @@ async function until(predicate: () => boolean) {
 	for (let n = 0; n < 900 && !predicate(); n++) await Bun.sleep(5);
 	expect(predicate()).toBe(true);
 }
-async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 128, seed = "seed") {
+async function fixture(
+	jobs = 0,
+	noticeReply = "비교표",
+	maxTailProcesses = 128,
+	seed = "seed",
+	awaitedYield?: (
+		prompt: string,
+		sessionId: string,
+		host: ReturnType<typeof testOnlyBrokerDependencies>,
+	) => "task" | "monitor" | undefined,
+	reconcileIntervalMs?: number,
+) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-agent-run-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -48,6 +59,9 @@ async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 1
 	};
 	const host = testOnlyBrokerDependencies({
 		reply: (prompt) => (prompt.includes("[Gateway notice]") ? noticeReply : "stub reply"),
+		...(awaitedYield
+			? { awaitedYield: (prompt: string, sessionId: string) => awaitedYield(prompt, sessionId, host) }
+			: {}),
 	});
 	broker = new GlobalGjcClient({ ...host, agentDir: config.gjc.agentDir, cwd: home });
 	await broker.start();
@@ -76,7 +90,12 @@ async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 1
 	let send = (_value: unknown) => {};
 	const start = async () => {
 		// gjc host/broker intentionally survives gateway shutdown/restart.
-		server = await startUnixServer({ config, database: db, sessionPort: port });
+		server = await startUnixServer({
+			config,
+			database: db,
+			sessionPort: port,
+			...(reconcileIntervalMs ? { reconcileIntervalMs } : {}),
+		});
 		const socket = await Bun.connect({ unix: config.socketPath, socket: { data() {} } });
 		restore.push(() => socket.end());
 		send = (value) => {
@@ -114,9 +133,10 @@ async function fixture(jobs = 0, noticeReply = "비교표", maxTailProcesses = 1
 			)
 			.all(KEY) as Array<{ message_id: string; source: string; body: string; turn_state: string }>;
 	const replies = () => db.outbox.rows().filter((row) => JSON.parse(row.payload_json).text === noticeReply);
-	const restart = async () => {
+	const restart = async (whileDown?: () => void) => {
 		await server!.stop();
 		server = undefined;
+		whileDown?.();
 		await start();
 	};
 	const wake = (options?: Parameters<typeof host.endAgentRun>[1]) => {
@@ -434,6 +454,172 @@ test("a cross-origin tail waiter already blocked before settlement dispatches wh
 	server = undefined;
 	expect(f.tailRunner.activeCount).toBe(0);
 });
+
+for (const [tool, restart] of [
+	["task", false],
+	["monitor", false],
+	["task", true],
+] as const)
+	test(`an internal report turn that yields to an awaited ${tool} posts no resend advice and its continuation is reported once (restart=${restart}) (#993)`, async () => {
+		let yields = 0;
+		let onYield = () => {};
+		const f = await fixture(0, "최종 보고", 128, "seed", (prompt) => {
+			if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+			yields++;
+			onYield();
+			return tool;
+		});
+		// The awaited reviews are still running when the parent operation ends.
+		onYield = () => f.host.setRunningJobs(f.sessionId, 2);
+		f.wake();
+		await until(() => f.notices()[0]?.turn_state === "done");
+		expect(yields).toBe(1);
+		expect(f.logs.some((line) => line.startsWith("terminal_text_yielded "))).toBe(true);
+		expect(f.logs.some((line) => line.startsWith("terminal_text_unrecoverable "))).toBe(false);
+		const texts = () => f.db.outbox.rows().map((row) => String(JSON.parse(row.payload_json).text));
+		expect(texts().some((text) => text.includes("[turn completed]"))).toBe(false);
+		if (restart) {
+			await f.restart();
+			await until(() =>
+				f.logs.some((line) => line.includes("agent_run_observer_open") && line.includes("reason=recover")),
+			);
+		}
+		// The reviews finish and the runtime resumes the parent on its own.
+		f.host.setRunningJobs(f.sessionId, 0);
+		f.wake();
+		await until(() => f.replies().length === 1);
+		expect(f.notices()).toHaveLength(2);
+		expect(f.host.submitted.filter((entry) => entry.text.includes("[Gateway notice]"))).toHaveLength(2);
+		expect(texts().some((text) => text.includes("[turn completed]"))).toBe(false);
+		await Bun.sleep(50);
+		expect(f.replies()).toHaveLength(1);
+	}, 15_000);
+
+test("a continuation that starts and ends before the yielded turn settles is still reported once (#993)", async () => {
+	let yields = 0;
+	// The first turn has no prearmed observer. Its awaited monitor fires at once,
+	// so the runtime resumes the parent in the same burst, right behind the
+	// yielded operation's own agent_end.
+	const f = await fixture(0, "최종 보고", 128, "seed", (prompt, sessionId, host) => {
+		if (prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+		yields++;
+		queueMicrotask(() => {
+			host.startAgentRun(sessionId);
+			host.endAgentRun(sessionId);
+		});
+		return "monitor";
+	});
+	expect(yields).toBe(1);
+	expect(f.logs.some((line) => line.startsWith("terminal_text_yielded "))).toBe(true);
+	await until(() => f.replies().length === 1);
+	expect(f.notices()).toHaveLength(1);
+	expect(f.logs.some((line) => line.startsWith("agent_run_lifecycle_buffered "))).toBe(true);
+	expect(f.logs.some((line) => line.includes("reason=lifecycle_discarded"))).toBe(false);
+	expect(f.db.outbox.rows().some((row) => String(JSON.parse(row.payload_json).text).includes("[turn completed]"))).toBe(
+		false,
+	);
+	await Bun.sleep(50);
+	expect(f.replies()).toHaveLength(1);
+}, 15_000);
+
+test("a continuation that finishes while the gateway is down is reported after restart (#993)", async () => {
+	let yields = 0;
+	let onYield = () => {};
+	const f = await fixture(0, "최종 보고", 128, "seed", (prompt) => {
+		if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+		yields++;
+		onYield();
+		return "task";
+	});
+	onYield = () => f.host.setRunningJobs(f.sessionId, 2);
+	f.wake();
+	await until(() => f.notices()[0]?.turn_state === "done");
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+	await f.restart(() => {
+		// Nobody watches while the reviews finish and the runtime's continuation runs.
+		f.host.setRunningJobs(f.sessionId, 0);
+		f.host.startAgentRun(f.sessionId);
+		f.host.endAgentRun(f.sessionId);
+	});
+	await until(() => f.replies().length === 1);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	await Bun.sleep(50);
+	expect(f.replies()).toHaveLength(1);
+}, 15_000);
+
+test("a continuation whose lifecycle a relay gap swallowed is still reported once (#993)", async () => {
+	let yields = 0;
+	let onYield = () => {};
+	const f = await fixture(
+		0,
+		"최종 보고",
+		128,
+		"seed",
+		(prompt) => {
+			if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+			yields++;
+			onYield();
+			return "task";
+		},
+		50,
+	);
+	onYield = () => f.host.setRunningJobs(f.sessionId, 2);
+	f.wake();
+	await until(() => f.notices()[0]?.turn_state === "done");
+	await Bun.sleep(100);
+	expect(f.notices()).toHaveLength(1);
+	// The relay drops; the reviews finish and the continuation runs and ends unseen.
+	f.host.loseRelays(f.sessionId);
+	f.host.setRunningJobs(f.sessionId, 0);
+	f.wake();
+	await until(() => f.replies().length === 1);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	await Bun.sleep(300);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.replies()).toHaveLength(1);
+}, 15_000);
+
+test("an owed continuation is not reported while the host's activity is unknown, and is reported once (#993)", async () => {
+	let yields = 0;
+	let onYield = () => {};
+	const f = await fixture(
+		0,
+		"최종 보고",
+		128,
+		"seed",
+		(prompt) => {
+			if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+			yields++;
+			onYield();
+			return "task";
+		},
+		50,
+	);
+	onYield = () => f.host.setRunningJobs(f.sessionId, 2);
+	f.wake();
+	await until(() => f.notices()[0]?.turn_state === "done");
+	await f.restart(() => {
+		// The reviews are done, but inspect cannot say whether the continuation still runs.
+		f.host.setRunningJobs(f.sessionId, 0);
+		f.host.setActivityUnavailable(f.sessionId, true);
+	});
+	await until(() => f.logs.some((line) => line.includes("agent_run_observer_open") && line.includes("reason=recover")));
+	await Bun.sleep(200);
+	expect(f.notices()).toHaveLength(1);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+	// The continuation runs and ends in view: its own lifecycle reports it.
+	f.wake();
+	await until(() => f.replies().length === 1);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	// Later idle sweeps owe nothing more.
+	f.host.setActivityUnavailable(f.sessionId, false);
+	await Bun.sleep(300);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.replies()).toHaveLength(1);
+}, 15_000);
 
 test("a SILENT re-prompt answer does not invent any delivery", async () => {
 	const f = await fixture(0, "[SILENT]");

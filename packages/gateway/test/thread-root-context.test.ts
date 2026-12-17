@@ -1663,6 +1663,74 @@ test("confirmed root contextText redacts known secrets before durable storage an
 	client.close();
 });
 
+test("context redaction audit lines use internal event labels", async () => {
+	const secret = ["audit-label-", "H6j9Kp3Wm7Qz2Rx5Ty8Uv1Bn"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness("gajaeway-redaction-labels-", {}, guard);
+	const origin = { platform: "discord", kind: "dm", conversationId: "DM-AUDIT", peerId: "DM-AUDIT" } as const;
+	const key = originKey(origin);
+	const deliveryId = "audit-context";
+	const payload = {
+		deliveryId,
+		turnId: "turn-audit-context",
+		origin,
+		role: "assistant",
+		text: "starting",
+		final: false,
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: payload.turnId,
+			originKey: key,
+			payloadJson: JSON.stringify(payload),
+		});
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	const warnings: string[] = [];
+	const originalWarn = console.warn;
+	console.warn = (...args: unknown[]) => {
+		warnings.push(args.map(String).join(" "));
+	};
+	try {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-audit-context",
+			verb: "delivery.confirm",
+			params: {
+				deliveryId,
+				platformMessageId: "1500000000000000001",
+				contextText: `starting with ${secret}`,
+			},
+		});
+		await waitFor(client.frames, 2);
+		seedContextRow(store, key, "audit-legacy", `previous ${secret}`, "alice", Date.now() - 2 * HOUR_MS);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "ask-audit-context",
+			verb: "chat.send",
+			params: {
+				origin,
+				messageId: "ask-audit-context",
+				text: "what did we say?",
+				engagement: { mentioned: false, group: false, authorId: "owner", authorName: "bellman" },
+			},
+		});
+		for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+		client.close();
+	} finally {
+		console.warn = originalWarn;
+	}
+	expect(turns).toHaveLength(1);
+	expect(warnings).toContain("secret_guard_redacted event=delivery_context kinds=known_secret:1");
+	expect(warnings.some((line) => line === "secret_guard_redacted event=prompt_context kinds=known_secret:1")).toBe(
+		true,
+	);
+	expect(warnings.filter((line) => line.includes("delivery.context"))).toEqual([]);
+});
+
 test("unseeded ordinary reply confirmation resolves its platform message id as thread root", async () => {
 	const { store, client, turns } = await startHistoryHarness("gajaeway-ordinary-root-", {
 		"discord:CH123": { engagement: "mention-open" },

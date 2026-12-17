@@ -161,7 +161,7 @@ test("adds quarantine diagnostics to existing memory intents", async () => {
 
 		const legacy = new Database(path);
 		legacy.exec(
-			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE memory_intents DROP COLUMN quarantine_reason; ALTER TABLE memory_intents DROP COLUMN attempts; ALTER TABLE deliveries DROP COLUMN last_error; DELETE FROM schema_migrations WHERE version >= 23",
+			"DROP TABLE lane_reports; ALTER TABLE inbound_messages DROP COLUMN source; ALTER TABLE memory_intents DROP COLUMN quarantine_reason; ALTER TABLE memory_intents DROP COLUMN attempts; ALTER TABLE deliveries DROP COLUMN last_error; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 23",
 		);
 		legacy.close();
 
@@ -237,7 +237,9 @@ test("adds last_error to existing deliveries without touching their state (#171)
 		current.close();
 
 		const legacy = new Database(path);
-		legacy.exec("ALTER TABLE deliveries DROP COLUMN last_error; DELETE FROM schema_migrations WHERE version >= 26");
+		legacy.exec(
+			"ALTER TABLE deliveries DROP COLUMN last_error; ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version >= 26",
+		);
 		legacy.close();
 
 		const migrated = await Store.open(path);
@@ -376,6 +378,7 @@ test("legacy context floors survive vacuum and future inserts after deleted high
 			CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
 			CREATE INDEX conversation_context_unread ON conversation_context (origin_key, consumed_at, received_at);
 			CREATE INDEX conversation_context_retention ON conversation_context (consumed_at, received_at);
+			ALTER TABLE monitors DROP COLUMN publication_json;
 			DELETE FROM schema_migrations WHERE version >= 45;
 		`);
 		expect(

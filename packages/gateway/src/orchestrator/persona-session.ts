@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { LogLevel } from "@gajae-gateway/log";
-import type { GatewayHoldReport, PromptImage } from "@gajae-gateway/protocol";
+import { type GatewayHoldReport, type PromptImage, SILENCE_TOKENS } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
 	assertValidOpRef,
@@ -118,6 +118,14 @@ const STATUS_RECHECK_MAX_MS = 5_000;
  */
 const TERMINAL_TEXT_RECOVERY_WINDOW_MS = 60_000;
 const TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS = 12;
+/**
+ * Settles an operation that yielded to background work without writing a reply.
+ * The runtime ends a run that launched `await: true` jobs (or folded a tool into
+ * the background) right after the tool results, with no final assistant message:
+ * that operation owes no text. Its continuation is a separate agent-owned run
+ * that the agent-run observer reports, so this turn posts nothing (#993).
+ */
+const YIELDED_TURN_TEXT = SILENCE_TOKENS[0];
 const HOST_TERMINATION_RECHECK_MS = 1_000;
 /**
  * A transcript row is judged against the turn's dispatch floor with this much
@@ -129,10 +137,13 @@ const TURN_FLOOR_SKEW_MS = 2_000;
 const DISPATCH_FAILURE_RETRY_MS = 2_000;
 /**
  * A prompt the host rejected in its submission phase never ran (gjc's
- * AgentBusy wait expired, #424). It is re-sent once after this pause, which
- * gives the still-finishing prior run time to go idle.
+ * AgentBusy wait expired, #424). Re-send with bounded exponential backoff while
+ * the deadline holds, giving a still-finishing prior run time to go idle (#968).
  */
 const SUBMISSION_RETRY_DELAY_MS = 3_000;
+const SUBMISSION_RETRY_DEADLINE_MS = 60_000;
+const SUBMISSION_RETRY_MAX_DELAY_MS = 30_000;
+const MAX_SUBMISSION_RETRY_ATTEMPTS = 4;
 /** Torn steer transports are replayed on the same clientRef this many times before the row is held. */
 const STEER_REPLAY_ATTEMPTS = 2;
 /** Bind failures back off exponentially from DISPATCH_FAILURE_RETRY_MS up to this ceiling. */
@@ -211,8 +222,40 @@ function freshTurnMetaKey(originKey: string, epoch: number, triggerMessageId: st
 	return `fresh_turn_attempt:${originKey}:${epoch}:${triggerMessageId}`;
 }
 
+/**
+ * Marks a fresh-turn counter written by this version. Base versions incremented
+ * only the shared epoch-scoped counter, so an unmarked counter cannot prove a
+ * submission retry and must not be migrated into submission-retry provenance.
+ */
+function freshTurnProvenanceKey(originKey: string, epoch: number, triggerMessageId: string): string {
+	return `fresh_turn_attempt_provenance:${originKey}:${epoch}:${triggerMessageId}`;
+}
+
 function providerTransportRetryMetaKey(originKey: string, epoch: number, triggerMessageId: string): string {
 	return `provider_transport_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+}
+
+function freshTurnAttemptTotalKey(originKey: string, triggerMessageId: string): string {
+	return `fresh_turn_attempt_total:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryAttemptKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_attempt:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryStartedKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_started_at:${originKey}:${triggerMessageId}`;
+}
+
+function submissionRetryNextKey(originKey: string, triggerMessageId: string): string {
+	return `submission_retry_next_at:${originKey}:${triggerMessageId}`;
+}
+
+function clearSubmissionRetryMeta(store: Store, originKey: string, triggerMessageId: string): void {
+	store.core.metaDelete(submissionRetryAttemptKey(originKey, triggerMessageId));
+	store.core.metaDelete(submissionRetryStartedKey(originKey, triggerMessageId));
+	store.core.metaDelete(submissionRetryNextKey(originKey, triggerMessageId));
+	store.core.metaDelete(freshTurnAttemptTotalKey(originKey, triggerMessageId));
 }
 
 function failedTurnKeyPrefix(originKey: string): string {
@@ -228,6 +271,188 @@ function failedTurnResetCapKey(originKey: string): string {
 export function freshTurnAttempt(store: Store, originKey: string, epoch: number, triggerMessageId: string): number {
 	const value = Number.parseInt(store.core.metaGet(freshTurnMetaKey(originKey, epoch, triggerMessageId)) ?? "0", 10);
 	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+interface LegacySubmissionRetryEvidence {
+	readonly attempts: number;
+	readonly startedAt?: number;
+	readonly nextEligibleAt?: number;
+	readonly migratedKeys: readonly string[];
+}
+
+function parseEpochScopedTriggerKey(key: string, prefix: string, triggerMessageId: string): number | undefined {
+	const rest = key.slice(prefix.length);
+	const separator = rest.indexOf(":");
+	if (separator <= 0 || rest.slice(separator + 1) !== triggerMessageId) return undefined;
+	const epochPart = rest.slice(0, separator);
+	if (!/^(0|[1-9]\d*)$/.test(epochPart)) return undefined;
+	const epoch = Number(epochPart);
+	return Number.isSafeInteger(epoch) ? epoch : undefined;
+}
+
+/**
+ * Sums the pre-trigger-scoped shared retry counters across epochs. Older
+ * versions wrote only these epoch-scoped keys, so recovery must account for
+ * them until a trigger-scoped total is durably written.
+ */
+function legacyEpochScopedFreshTurnAttempts(store: Store, originKey: string, triggerMessageId: string): number {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts;
+}
+
+function freshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): number {
+	const raw = store.core.metaGet(freshTurnAttemptTotalKey(originKey, triggerMessageId));
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return value;
+	}
+	return legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+}
+
+function recoverLegacyFreshTurnAttemptTotal(store: Store, originKey: string, triggerMessageId: string): void {
+	const key = freshTurnAttemptTotalKey(originKey, triggerMessageId);
+	const raw = store.core.metaGet(key);
+	if (raw !== undefined) {
+		const value = Number.parseInt(raw, 10);
+		if (Number.isSafeInteger(value) && value >= 0) return;
+	}
+	const legacy = legacyEpochScopedFreshTurnAttempts(store, originKey, triggerMessageId);
+	if (legacy === 0) return;
+	store.transaction((tx) => {
+		store.core.assertActive(tx);
+		const current = store.core.metaGet(key);
+		if (current !== undefined) {
+			const value = Number.parseInt(current, 10);
+			if (Number.isSafeInteger(value) && value >= 0) return;
+		}
+		store.core.metaSet(key, String(legacy));
+	});
+}
+
+/**
+ * Submission retries written before the trigger-scoped metadata key format are
+ * durable proof of a prior submission attempt. Migrate them without guessing
+ * from the shared fresh-turn counter, which also counts pre-send and other
+ * retries.
+ */
+function epochScopedSubmissionRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const attemptPrefix = `submission_retry_attempt:${originKey}:`;
+	let attempts = 0;
+	const epochs: number[] = [];
+	for (const key of store.core.metaKeysInRange(attemptPrefix, `${attemptPrefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, attemptPrefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (!Number.isSafeInteger(value) || value <= 0) continue;
+		attempts += value;
+		epochs.push(epoch);
+	}
+	if (attempts === 0) return undefined;
+	const migratedKeys: string[] = [];
+	let startedAt: number | undefined;
+	let nextEligibleAt: number | undefined;
+	for (const epoch of epochs) {
+		const attemptKey = `submission_retry_attempt:${originKey}:${epoch}:${triggerMessageId}`;
+		const startedKey = `submission_retry_started_at:${originKey}:${epoch}:${triggerMessageId}`;
+		const nextKey = `submission_retry_next_at:${originKey}:${epoch}:${triggerMessageId}`;
+		migratedKeys.push(attemptKey, startedKey, nextKey);
+		const started = Number.parseInt(store.core.metaGet(startedKey) ?? "", 10);
+		if (Number.isSafeInteger(started) && started >= 0)
+			startedAt = startedAt === undefined ? started : Math.min(startedAt, started);
+		const next = Number.parseInt(store.core.metaGet(nextKey) ?? "", 10);
+		if (Number.isSafeInteger(next) && next >= 0)
+			nextEligibleAt = nextEligibleAt === undefined ? next : Math.max(nextEligibleAt, next);
+	}
+	return {
+		attempts,
+		...(startedAt === undefined ? {} : { startedAt }),
+		...(nextEligibleAt === undefined ? {} : { nextEligibleAt }),
+		migratedKeys,
+	};
+}
+
+/** Only an explicit head-created submission marker is durable provenance; unmarked counters are ambiguous. */
+function markedSubmissionFreshRetryEvidence(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+): LegacySubmissionRetryEvidence | undefined {
+	const prefix = `fresh_turn_attempt:${originKey}:`;
+	let attempts = 0;
+	for (const key of store.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+		const epoch = parseEpochScopedTriggerKey(key, prefix, triggerMessageId);
+		if (epoch === undefined) continue;
+		if (store.core.metaGet(freshTurnProvenanceKey(originKey, epoch, triggerMessageId)) !== "submission") continue;
+		const value = Number.parseInt(store.core.metaGet(key) ?? "", 10);
+		if (Number.isSafeInteger(value) && value > 0) attempts += value;
+	}
+	return attempts === 0 ? undefined : { attempts, migratedKeys: [] };
+}
+
+function recoverLegacySubmissionRetry(
+	store: Store,
+	originKey: string,
+	triggerMessageId: string,
+	now: number,
+): number | undefined {
+	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+	const evidence =
+		epochScopedSubmissionRetryEvidence(store, originKey, triggerMessageId) ??
+		markedSubmissionFreshRetryEvidence(store, originKey, triggerMessageId);
+	if (evidence === undefined) return undefined;
+	return store.transaction(() => {
+		if (submissionRetryAttemptCount(store, originKey, triggerMessageId) > 0) return undefined;
+		store.core.metaSet(submissionRetryAttemptKey(originKey, triggerMessageId), String(evidence.attempts));
+		if (submissionRetryStartedAt(store, originKey, triggerMessageId) === undefined)
+			store.core.metaSet(submissionRetryStartedKey(originKey, triggerMessageId), String(evidence.startedAt ?? now));
+		if (
+			evidence.nextEligibleAt !== undefined &&
+			submissionRetryNextEligibleAt(store, originKey, triggerMessageId) === undefined
+		)
+			store.core.metaSet(submissionRetryNextKey(originKey, triggerMessageId), String(evidence.nextEligibleAt));
+		for (const key of evidence.migratedKeys) store.core.metaDelete(key);
+		return evidence.attempts;
+	});
+}
+
+function submissionRetryAttemptCount(store: Store, originKey: string, triggerMessageId: string): number {
+	const value = Number.parseInt(store.core.metaGet(submissionRetryAttemptKey(originKey, triggerMessageId)) ?? "0", 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+}
+
+function submissionRetryStartedAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	const raw = store.core.metaGet(submissionRetryStartedKey(originKey, triggerMessageId));
+	if (raw === undefined) return undefined;
+	const value = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function submissionRetryNextEligibleAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	const raw = store.core.metaGet(submissionRetryNextKey(originKey, triggerMessageId));
+	if (raw === undefined) return undefined;
+	const value = Number.parseInt(raw, 10);
+	return Number.isSafeInteger(value) && value >= 0 ? value : undefined;
+}
+
+function submissionRetryDeadlineAt(store: Store, originKey: string, triggerMessageId: string): number | undefined {
+	if (submissionRetryAttemptCount(store, originKey, triggerMessageId) === 0) return undefined;
+	const startedAt = submissionRetryStartedAt(store, originKey, triggerMessageId);
+	return startedAt === undefined ? undefined : startedAt + SUBMISSION_RETRY_DEADLINE_MS;
+}
+
+function submissionRetryDelayMs(baseDelayMs: number, attempt: number): number {
+	return Math.min(SUBMISSION_RETRY_MAX_DELAY_MS, baseDelayMs * 2 ** Math.max(0, attempt - 1));
 }
 
 function providerTransportRetryAttempt(
@@ -509,6 +734,47 @@ function terminalTextMissKey(opRef: string): string {
 	return `terminal_text_miss:${opRef}`;
 }
 
+/**
+ * The owned relay saw this operation end on a tool result with no reply after
+ * it: provisional evidence of a yield, durable before settlement can await so
+ * a restart still recognises the yield (#993). Per operation, so it never
+ * displaces another yield's owed report.
+ */
+function toolBoundaryEndKey(opRef: string): string {
+	return `tool_boundary_end:${opRef}`;
+}
+
+/**
+ * A turn of this origin yielded to background work, so the runtime's own
+ * continuation still owes the conversation a report. Durable so a restart can
+ * both re-derive the yield of a turn it has not settled yet and report a
+ * continuation that finished while the gateway was down, once (#993).
+ */
+function agentRunOwedKey(originKey: string): string {
+	return `agent_run_owed:${originKey}`;
+}
+
+function agentRunOwedValue(sessionId: string, epoch: number, opRef: string): string {
+	return JSON.stringify([sessionId, epoch, opRef]);
+}
+
+/** The yielded turn's op-ref when `value` is owed by this session and epoch. */
+function agentRunOwedOpRef(value: string | undefined, sessionId: string, epoch: number): string | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		return Array.isArray(parsed) &&
+			parsed.length === 3 &&
+			parsed[0] === sessionId &&
+			parsed[1] === epoch &&
+			typeof parsed[2] === "string"
+			? parsed[2]
+			: undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 const ESCALATION_NOTICE_PREFIX = "escalation-notice:";
 
 /**
@@ -739,11 +1005,19 @@ export function completeInboundTurn(
 		const intentKey = escalationNoticeKey(trigger.origin_key, opRef);
 		if (store.core.metaGet(intentKey) === ESCALATION_NOTICE_REISSUE) store.core.metaDelete(intentKey);
 	}
+	if (trigger && (changed === 1 || store.inbox.turnRow(opRef)?.state === "done"))
+		clearSubmissionRetryMeta(store, trigger.origin_key, trigger.message_id);
 	if (changed === 1) store.core.metaDelete(terminalTextMissKey(opRef));
+	if (changed === 1) store.core.metaDelete(toolBoundaryEndKey(opRef));
 	return changed;
 }
 
-export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): number {
+export function retryInboundTurn(
+	store: Store,
+	tx: WriteTx,
+	opRef: string,
+	options: { readonly provenance?: "submission" | "other" } = {},
+): number {
 	store.core.assertActive(tx);
 	const trigger = store.inbox.turnRow(opRef);
 	if (!trigger || trigger.turn_epoch === null) throw new Error(`turn ${opRef} has no retryable trigger`);
@@ -755,7 +1029,17 @@ export function retryInboundTurn(store: Store, tx: WriteTx, opRef: string): numb
 	const attempt = Number.isSafeInteger(prior) && prior >= 0 ? prior + 1 : 1;
 	const prompt = ownedTurnPrompt(store, opRef);
 	const consumeExit = prompt !== undefined && confirmedStalledExit(store, prompt);
+	// Every requeue consumes the trigger's shared retry budget, across epoch
+	// rotations and regardless of provenance. Read before writing this epoch's
+	// counter so a legacy epoch-scoped total is not counted twice.
+	const sharedAttempt = freshTurnAttemptTotal(store, trigger.origin_key, trigger.message_id) + 1;
 	store.core.metaSet(key, String(attempt));
+	store.core.metaSet(freshTurnAttemptTotalKey(trigger.origin_key, trigger.message_id), String(sharedAttempt));
+	if (options.provenance !== undefined)
+		store.core.metaSet(
+			freshTurnProvenanceKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id),
+			options.provenance,
+		);
 	const changed = store.inbox.turnRequeue(tx, opRef);
 	if (changed > 0 && prompt) store.bindings.abandonBrokerPromptBusyRefusal(tx, prompt);
 	if (changed > 0 && consumeExit) store.core.metaDelete(stalledExitProofKey(opRef));
@@ -770,7 +1054,7 @@ function retryProviderTransportTurn(store: Store, tx: WriteTx, opRef: string): n
 	if (!trigger || trigger.turn_epoch === null) throw new Error(`turn ${opRef} has no retryable trigger`);
 	const retryKey = providerTransportRetryMetaKey(trigger.origin_key, trigger.turn_epoch, trigger.message_id);
 	const previous = providerTransportRetryAttempt(store, trigger.origin_key, trigger.turn_epoch, trigger.message_id);
-	retryInboundTurn(store, tx, opRef);
+	retryInboundTurn(store, tx, opRef, { provenance: "other" });
 	const attempt = previous + 1;
 	store.core.metaSet(retryKey, String(attempt));
 	return attempt;
@@ -1039,6 +1323,8 @@ type AgentRunObserver = {
 	active?: boolean;
 	lost?: boolean;
 	noticeTimer?: unknown;
+	/** The pending end was inferred from host state, not observed; an owed report confirms it first (#993). */
+	inferredEnd?: boolean;
 };
 
 export interface PersonaSessionManagerOptions {
@@ -1218,6 +1504,7 @@ export class PersonaSessionManager {
 	#retiredHoldAbandonMs: number;
 	#draining = false;
 	#restartDrainId: string | undefined;
+	#restartDrainDrained = false;
 	#stopped = false;
 
 	constructor(options: PersonaSessionManagerOptions) {
@@ -1323,6 +1610,11 @@ export class PersonaSessionManager {
 
 	get restartDrainId(): string | undefined {
 		return this.#restartDrainId;
+	}
+
+	/** True once the current restart drain completed its active-turn wait. */
+	get restartDrainDrained(): boolean {
+		return this.#restartDrainId !== undefined && this.#restartDrainDrained;
 	}
 
 	get onReverseRequest(): PersonaSessionManagerOptions["onReverseRequest"] {
@@ -1805,6 +2097,7 @@ export class PersonaSessionManager {
 			throw new Error(`restart drain already owned by ${this.#restartDrainId}`);
 		const firstEntry = this.#restartDrainId === undefined;
 		this.#restartDrainId = restartId;
+		this.#restartDrainDrained = false;
 		const deadline = Date.now() + waitMs;
 		this.#lastDrainBlockers = [];
 		this.#log(`persona_restart_drain_started id=${restartId} waitMs=${waitMs}`);
@@ -1832,6 +2125,7 @@ export class PersonaSessionManager {
 			}
 			if (this.#stopped || this.#restartDrainId !== restartId) return "stopped";
 			if (unsettled !== timedOut && !unsettled.some(Boolean)) {
+				this.#restartDrainDrained = true;
 				this.#log(`persona_restart_drain_ready id=${restartId}`);
 				return "drained";
 			}
@@ -1851,6 +2145,7 @@ export class PersonaSessionManager {
 	async cancelRestartDrain(restartId: string): Promise<boolean> {
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = undefined;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_cancelled id=${restartId}`);
 		this.#observeRestartDrain("cancel", () => this.#onRestartDrainCancelled?.(restartId));
 		for (const actor of this.#actors.values())
@@ -1867,6 +2162,7 @@ export class PersonaSessionManager {
 		if (!/^[A-Za-z0-9_-]{1,128}$/.test(nextRestartId)) throw new Error("invalid restart id");
 		if (this.#restartDrainId !== restartId) return false;
 		this.#restartDrainId = nextRestartId;
+		this.#restartDrainDrained = false;
 		this.#log(`persona_restart_drain_transferred from=${restartId} to=${nextRestartId}`);
 		this.#observeRestartDrain("transfer", () => this.#onRestartDrainTransferred?.(restartId, nextRestartId));
 		return true;
@@ -2126,6 +2422,14 @@ type BoundTurn = PersonaTurnIdentity & {
 	staleOutput?: { count: number; firstAt: number; lastAt: number };
 	/** Last assistant message the owned relay delivered for THIS turn (correlation-fenced by the handle). */
 	lastAssistantText?: string;
+	/**
+	 * The newest content the owned relay delivered for this turn was a tool
+	 * result, with no assistant message after it. A run only ends there when it
+	 * yields to background work instead of answering (#993).
+	 */
+	endedAtToolBoundary?: boolean;
+	/** Uncorrelated (agent-owned) lifecycle boundaries that arrived before this turn armed its successor observer. */
+	earlyAgentRunLifecycle?: Array<"agent_start" | "agent_end" | "agent_failed">;
 	/** A tool ran during this turn; replaying its trigger could repeat external side effects. */
 	hadToolActivity: boolean;
 	/** A permission request may already have displayed an approval panel for this turn. */
@@ -2219,7 +2523,25 @@ class OriginActor {
 			this.#retired.size === 0 &&
 			!this.#observer?.active &&
 			this.#observer?.firstEndAt === undefined &&
-			!this.#stopped
+			!this.#stopped &&
+			!this.#hostOwesReport()
+		);
+	}
+
+	/**
+	 * A yield on this host still owes its continuation's report. The host may be
+	 * running that continuation unseen, so it is never idle until the report is
+	 * enqueued, whatever the observer's transient state (#993).
+	 */
+	#hostOwesReport(): boolean {
+		const sessionId = this.#hostSessionId;
+		return (
+			sessionId !== undefined &&
+			agentRunOwedOpRef(
+				this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+				sessionId,
+				this.#epoch(),
+			) !== undefined
 		);
 	}
 
@@ -2616,6 +2938,7 @@ class OriginActor {
 			nextEpoch = this.#manager.database.bindings.rotateEpoch(tx, this.originKey, originRefJson);
 			setContextFloor(this.#manager.database, tx, this.originKey, floorAt);
 			discarded = this.#manager.database.inbox.discardBefore(tx, this.originKey, floorAt);
+			for (const messageId of discarded) clearSubmissionRetryMeta(this.#manager.database, this.originKey, messageId);
 			clearFailedTurnResetCap(this.#manager.database, tx, this.originKey);
 		});
 		this.#modelRefusalPaused = false;
@@ -2919,7 +3242,7 @@ class OriginActor {
 		const reason = this.#unadmittedReason(turn.opRef, turn.sessionId);
 		if (!reason) return false;
 		const attempt = this.#manager.database.transaction((tx) => {
-			if (!retired) return retryInboundTurn(this.#manager.database, tx, turn.opRef);
+			if (!retired) return retryInboundTurn(this.#manager.database, tx, turn.opRef, { provenance: "other" });
 			completeInboundTurn(this.#manager.database, tx, turn.opRef, "retired");
 			return undefined;
 		});
@@ -3247,6 +3570,11 @@ class OriginActor {
 			this.#logRecoveryHoldOnce(turn, "operation_state_unknown");
 			return;
 		}
+		const recordedYield =
+			status.status.status === "terminal_ok" &&
+			status.status.outcome?.reason === "end_turn" &&
+			status.status.receiptState === "missing" &&
+			this.#yieldRecorded(sessionId, turn.epoch, turn.opRef);
 		const authorityShifted =
 			first.failed ||
 			second.failed ||
@@ -3277,7 +3605,9 @@ class OriginActor {
 			operation: {
 				status: status.status.status,
 				...(status.status.receiptState ? { receiptState: status.status.receiptState } : {}),
-				supervisorState: projectOpState(status.status),
+				// A recorded yield ended without a receipt by design, so its terminal
+				// status is decidable: settle it instead of holding the trigger (#993).
+				supervisorState: recordedYield ? "completed" : projectOpState(status.status),
 			},
 			lane: {
 				// Persona side effects are durable ledger deliveries keyed by tail event;
@@ -3560,6 +3890,8 @@ class OriginActor {
 			await bound.tail?.close();
 			if (this.#stopped || this.#manager.stopped) return;
 			bound.detached = true;
+			// Lifecycle buffered from the fenced tail belongs to a broker that is gone.
+			bound.earlyAgentRunLifecycle = undefined;
 			this.#manager.log(
 				`broker_generation_fenced originKey=${this.originKey} epoch=${bound.epoch} oldGeneration=${bound.brokerGeneration} generation=${generation}`,
 				"warn",
@@ -3649,7 +3981,7 @@ class OriginActor {
 					this.#manager.database.core.metaSet(compactionNoticeKey(this.originKey, opRef), triggerId);
 			}
 			return {
-				attempt: retryInboundTurn(this.#manager.database, tx, opRef),
+				attempt: retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
 				nextEpoch: sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined,
 			};
 		});
@@ -3703,7 +4035,9 @@ class OriginActor {
 	 */
 	async #releaseUnadmittedSend(current: BoundTurn, error: unknown, reason: string): Promise<void> {
 		const { opRef } = current.turn;
-		const attempt = this.#manager.database.transaction((tx) => retryInboundTurn(this.#manager.database, tx, opRef));
+		const attempt = this.#manager.database.transaction((tx) =>
+			retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
+		);
 		this.#current = undefined;
 		this.#state = "idle";
 		try {
@@ -3769,6 +4103,7 @@ class OriginActor {
 			}
 			return false;
 		}
+		this.#reportOwedOnHostExit(sessionId, "gateway_exit");
 		if (this.#observer?.sessionId === sessionId) await this.#closeObserver("host_terminated");
 		if (this.#hostSessionId === sessionId) this.#hostSessionId = undefined;
 		this.#manager.hostFreed();
@@ -3825,6 +4160,30 @@ class OriginActor {
 		await this.#resolveStaleHolds();
 		const trigger = this.#manager.database.inbox.pendingOldest(this.originKey);
 		if (!trigger) return;
+		const recoveredLegacyAttempts = recoverLegacySubmissionRetry(
+			this.#manager.database,
+			this.originKey,
+			trigger.message_id,
+			this.#manager.now(),
+		);
+		if (recoveredLegacyAttempts !== undefined)
+			this.#manager.log(
+				`submission_retry_recovered origin=${this.originKey} epoch=${epoch} message=${trigger.message_id} attempts=${recoveredLegacyAttempts}`,
+				"warn",
+			);
+		recoverLegacyFreshTurnAttemptTotal(this.#manager.database, this.originKey, trigger.message_id);
+		const pendingSubmissionRetry = this.#pendingSubmissionRetryTiming(trigger.message_id);
+		if (pendingSubmissionRetry !== undefined) {
+			const now = this.#manager.now();
+			if (pendingSubmissionRetry.deadlineAtMs !== undefined && now < pendingSubmissionRetry.deadlineAtMs) {
+				const nextAt = pendingSubmissionRetry.nextEligibleAtMs ?? now;
+				const delayMs = Math.max(0, Math.min(nextAt - now, pendingSubmissionRetry.deadlineAtMs - now));
+				if (delayMs > 0) {
+					this.#scheduleDispatchRetry(delayMs);
+					return;
+				}
+			}
+		}
 		const turnAttempt = freshTurnAttempt(this.#manager.database, this.originKey, epoch, trigger.message_id);
 		const providerRetryAttempt = providerTransportRetryAttempt(
 			this.#manager.database,
@@ -3997,6 +4356,10 @@ class OriginActor {
 		this.#state = "turn-running";
 		this.#manager.releaseHostAdmission(this);
 		tail.setTurnRunning(true);
+		if (this.#submissionRetryExpired(trigger.message_id)) {
+			await this.#settleExpiredSubmissionRetry(current);
+			return;
+		}
 		// Session state, rather than a per-send selector, is authoritative for
 		// persona turns. Model selection happens BEFORE send; if it fails, no
 		// prompt can have landed, so holding the BOUND row as an ambiguous send
@@ -4105,7 +4468,7 @@ class OriginActor {
 			await tail.close();
 			const sessionGone = sdkStatusErrorCode(error) === "session_unavailable";
 			const { attempt, nextEpoch } = this.#manager.database.transaction((tx) => {
-				const attempt = retryInboundTurn(this.#manager.database, tx, opRef);
+				const attempt = retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" });
 				const nextEpoch = sessionGone ? this.#manager.database.bindings.rotateEpoch(tx, this.originKey) : undefined;
 				return { attempt, nextEpoch };
 			});
@@ -4134,6 +4497,11 @@ class OriginActor {
 		const expectedRebuild =
 			base.contextLoss !== undefined && !lifecycle.sessionBootstrap && !!lifecycle.rebuildSessionBootstrap;
 		try {
+			const submissionDeadlineAtMs = submissionRetryDeadlineAt(
+				this.#manager.database,
+				this.originKey,
+				trigger.message_id,
+			);
 			const receipt = await this.#manager.port.send({
 				sessionId: binding.sessionId,
 				repo: this.#manager.repo,
@@ -4142,6 +4510,7 @@ class OriginActor {
 				opRef,
 				relay: tail,
 				busyStallMs: this.#manager.busyStallMs,
+				...(submissionDeadlineAtMs === undefined ? {} : { sendDeadlineAtMs: submissionDeadlineAtMs }),
 				...(systemPreamble ? { systemPreamble } : {}),
 				...(base.text !== preamble.text
 					? {
@@ -4213,7 +4582,9 @@ class OriginActor {
 						message: "request was not admitted because no model is selected",
 					},
 				);
-				const attempt = this.#manager.database.transaction((tx) => retryInboundTurn(this.#manager.database, tx, opRef));
+				const attempt = this.#manager.database.transaction((tx) =>
+					retryInboundTurn(this.#manager.database, tx, opRef, { provenance: "other" }),
+				);
 				this.#modelRefusalPaused = true;
 				this.#current = undefined;
 				this.#state = "idle";
@@ -4827,9 +5198,16 @@ class OriginActor {
 	async recoverObserver(): Promise<void> {
 		if (this.#observer || this.#current) return;
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owed = this.#manager.database.core.metaGet(owedKey);
+		const owedOpRef = binding?.sessionId ? agentRunOwedOpRef(owed, binding.sessionId, binding.epoch) : undefined;
+		if (owed !== undefined && owedOpRef === undefined) this.#manager.database.core.metaDelete(owedKey);
+		// An unsettled yielded turn re-derives its yield when it recovers; observation starts once it settles.
+		const owedHere = owedOpRef !== undefined && !this.#owedTurnUnsettled(owedOpRef);
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
+			if (live.live === false) this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
 			if (live.live !== true || live.disowned) return;
 			let jobs = false;
 			try {
@@ -4840,9 +5218,11 @@ class OriginActor {
 				jobs = true;
 			}
 			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
-			if (!jobs && !active) return;
+			if (!jobs && !active && !owedHere) return;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active) this.#observer!.active = true;
+			// Nothing was watching while the gateway was down.
+			if (owedHere) this.#observer!.lost = true;
 			await this.sweepObserver(this.#manager.now());
 		} catch (error) {
 			this.#manager.log(
@@ -4895,7 +5275,7 @@ class OriginActor {
 		if (closed) observer.tail = undefined;
 	}
 
-	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false): void {
+	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false, inferred = false): void {
 		const observer = this.#observer;
 		if (!observer) return;
 		if (kind === "agent_start") {
@@ -4912,6 +5292,7 @@ class OriginActor {
 		}
 		observer.active = false;
 		observer.lost = false;
+		observer.inferredEnd = inferred;
 		observer.tail?.setObserving(true);
 		observer.firstEndAt ??= this.#manager.now();
 		observer.batchId ??= randomUUID();
@@ -4928,6 +5309,66 @@ class OriginActor {
 				),
 			);
 		}, AGENT_RUN_NOTICE_DELAY_MS);
+	}
+
+	/**
+	 * The bound host exited while a settled yield still owed its continuation's
+	 * report: on its own (`host_gone`) or ended by the gateway (`gateway_exit`).
+	 * The continuation may have written its answer before the exit, and the
+	 * session resumes from that history, so report now. That consumes the debt
+	 * durably, and it no longer pins the dead host (#993). A spontaneous-looking
+	 * exit of a host the gateway is stopping is reported by that stop's
+	 * confirmation instead.
+	 */
+	#reportOwedOnHostExit(sessionId: string, reason: "host_gone" | "gateway_exit"): void {
+		if (reason === "host_gone" && this.#hostStopping(sessionId)) return;
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		if (binding?.sessionId !== sessionId) return;
+		const opRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+			sessionId,
+			binding.epoch,
+		);
+		if (opRef === undefined || this.#owedTurnUnsettled(opRef)) return;
+		if (!this.#manager.database.bindings.getOriginByKey(this.originKey)) {
+			// Nowhere to report to: the debt can never be paid, so it must not pin the host.
+			this.#manager.database.core.metaDelete(agentRunOwedKey(this.originKey));
+			this.#manager.log(
+				`agent_run_owed_dropped origin=${this.originKey} session=${sessionId} reason=${reason} detail=no_bound_origin`,
+				"warn",
+			);
+			return;
+		}
+		this.#enqueueAgentRunReport(sessionId, randomUUID(), true, reason);
+	}
+
+	/** A settled yield of this observer's session still owes its continuation report (#993). */
+	#owesReport(observer: AgentRunObserver): boolean {
+		const opRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+			observer.sessionId,
+			observer.epoch,
+		);
+		return opRef !== undefined && !this.#owedTurnUnsettled(opRef);
+	}
+
+	/** The host reports itself idle with no running jobs; unknown evidence is not done. */
+	async #hostAffirmativelyDone(sessionId: string): Promise<boolean> {
+		try {
+			const [live, jobs] = await Promise.all([
+				this.#manager.port.liveness?.({ sessionId, repo: this.#manager.repo }),
+				this.#manager.port.runningJobs?.({ sessionId, repo: this.#manager.repo }),
+			]);
+			return live?.activity?.state === "idle" && jobs !== undefined && jobs.length === 0;
+		} catch {
+			return false;
+		}
+	}
+
+	/** The yielded turn still has a trigger to settle; a pruned row settled long ago (#993). */
+	#owedTurnUnsettled(opRef: string): boolean {
+		const row = this.#manager.database.inbox.turnRow(opRef);
+		return row !== undefined && row.turn_state !== "done";
 	}
 
 	async #noticeAgentRun(observer: AgentRunObserver): Promise<void> {
@@ -4952,15 +5393,55 @@ class OriginActor {
 		} catch {
 			/* An unavailable job report must not indefinitely suppress the notice. */
 		}
+		if (
+			(observer.inferredEnd || observer.lost || !observer.tail) &&
+			this.#owesReport(observer) &&
+			!(await this.#hostAffirmativelyDone(observer.sessionId))
+		) {
+			// The end was inferred, or the relay has dropped since: a continuation of
+			// the owed yield may have started unseen. Keep the debt and the gap, and
+			// let a later sweep infer the end again (#993).
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=end_unconfirmed`,
+			);
+			observer.inferredEnd = false;
+			observer.firstEndAt = undefined;
+			observer.batchId = undefined;
+			observer.lost = true;
+			return;
+		}
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owedOpRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(owedKey),
+			observer.sessionId,
+			observer.epoch,
+		);
+		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) {
+			// The yielded turn has not settled (its settlement failed and will be
+			// retried): report once it has, so the report consumes its debt (#993).
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${observer.sessionId} reason=yield_unsettled`,
+			);
+			return;
+		}
+		this.#enqueueAgentRunReport(observer.sessionId, observer.batchId!, owedOpRef !== undefined, "agent_end");
+		observer.firstEndAt = undefined;
+		observer.batchId = undefined;
+	}
+
+	/** Queue the agent-run report, consuming owed debt in the same transaction. */
+	#enqueueAgentRunReport(sessionId: string, batchId: string, owed: boolean, reason: string): void {
+		const owedKey = agentRunOwedKey(this.originKey);
 		const origin = this.#manager.database.bindings.getOriginByKey(this.originKey);
 		if (!origin) throw new Error("agent run notice has no bound origin");
-		const messageId = `agent-run/${observer.sessionId}/${observer.batchId}`;
+		const messageId = `agent-run/${sessionId}/${batchId}`;
 		const localizedNotice = this.#manager.localizationResolver.render(
 			"notice.agent_run",
 			undefined,
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
 		const coalesced = this.#manager.database.transaction((tx) => {
+			if (owed) this.#manager.database.core.metaDelete(owedKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
@@ -4973,10 +5454,8 @@ class OriginActor {
 			if (!enqueued) throw new Error("agent run notice was not enqueued");
 			return false;
 		});
-		observer.firstEndAt = undefined;
-		observer.batchId = undefined;
 		this.#manager.log(
-			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${observer.sessionId}${coalesced ? "" : ` messageId=${messageId}`}`,
+			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${sessionId}${coalesced ? "" : ` messageId=${messageId}`}${reason === "agent_end" ? "" : ` reason=${reason}`}`,
 		);
 		// Queue admission after this mailbox transition, like work-lane reports.
 		void this.#manager.notifyInbound(this.originKey).catch(() => {});
@@ -5010,6 +5489,7 @@ class OriginActor {
 		try {
 			const live = await this.#manager.port.liveness?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
 			if (live?.live === false || live?.disowned) {
+				if (live.live === false) this.#reportOwedOnHostExit(observer.sessionId, "host_gone");
 				await this.#closeObserver("host_terminated");
 				return;
 			}
@@ -5021,7 +5501,24 @@ class OriginActor {
 				observer.tail?.setObserving(true);
 			}
 			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current)
-				this.#observerLifecycle("agent_end");
+				this.#observerLifecycle("agent_end", false, true);
+			if (
+				(!observer.tail || observer.lost) &&
+				observer.firstEndAt === undefined &&
+				!observer.active &&
+				!running &&
+				live?.activity?.state === "idle" &&
+				!this.#current &&
+				this.#owesReport(observer)
+			) {
+				// A yielded turn's continuation may have run while nothing was watching
+				// (downtime or a relay gap): the host is affirmatively idle with no jobs
+				// left, so infer its end. Unknown activity is not idle. The inferred end
+				// goes through the notice delay, so a continuation that is only about to
+				// start supersedes it with its own lifecycle (#993).
+				observer.active = true;
+				this.#observerLifecycle("agent_end", false, true);
+			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */
 		}
@@ -5100,7 +5597,24 @@ class OriginActor {
 									this.#observer.generation === generation)
 							)
 								this.#observerLifecycle(kind, correlated);
-							else
+							else if (
+								!observer &&
+								!correlated &&
+								owns(this.#current) &&
+								!this.#current.detached &&
+								this.#current.sessionId === sessionId &&
+								this.#current.epoch === epoch &&
+								this.#current.brokerGeneration === generation
+							) {
+								// An agent-owned run can start right after the current run yields,
+								// before the owned terminal frame settles the turn and arms the
+								// observer. Keep its lifecycle for that observer instead of
+								// dropping the continuation's report (#993).
+								this.#current.earlyAgentRunLifecycle = [...(this.#current.earlyAgentRunLifecycle ?? []), kind];
+								this.#manager.log(
+									`agent_run_lifecycle_buffered origin=${this.originKey} session=${sessionId} kind=${kind}`,
+								);
+							} else
 								this.#manager.log(
 									`agent_run_observer_lost origin=${this.originKey} session=${sessionId} reason=lifecycle_discarded kind=${kind}`,
 									"warn",
@@ -5236,6 +5750,17 @@ class OriginActor {
 			);
 			return undefined;
 		}
+	}
+
+	/**
+	 * A platform message started this turn or was confirmed steered into it. Only
+	 * then can a lost reply be answered by sending the request again; a steer still
+	 * awaiting its outcome may yet become fresh input of its own.
+	 */
+	#humanRequestInTurn(opRef: string): boolean {
+		return this.#manager.database.inbox
+			.turnRows(opRef)
+			.some((row) => row.source === "platform" && (row.turn_role === "trigger" || row.turn_state === "done"));
 	}
 
 	/** True while `bound` is still this actor's current or retired turn and the actor runs. */
@@ -5380,6 +5905,7 @@ class OriginActor {
 		}
 		// Persist before observer, tail, status or lifecycle cleanup can yield.
 		if (!persistStalledExit(this.#manager.database, bound.stallExitOwner ?? exitOwner, result.outcome)) return false;
+		this.#reportOwedOnHostExit(bound.sessionId, "gateway_exit");
 		const firstHostTermination = !bound.stallHostTerminated;
 		bound.stallHostTerminated = true;
 		if (this.#observer?.sessionId === bound.sessionId) await this.#closeObserver("host_terminated");
@@ -5515,6 +6041,8 @@ class OriginActor {
 			if (!bound.stallHostTerminated && !bound.stallHostTerminating && (!frame.idle || ownedTerminalFrame(frame)))
 				this.#clearStallReconciliation(bound);
 			if (frame.assistantText && !frame.steerEcho) bound.lastAssistantText = frame.assistantText;
+			if (frame.rawKind === "tool_execution_end") bound.endedAtToolBoundary = true;
+			else if (frame.rawKind === "message_end" && frame.payload.role === "assistant") bound.endedAtToolBoundary = false;
 			if (frame.rawKind === "tool_execution_start" || frame.payload.toolCallStarted === true)
 				bound.hadToolActivity = true;
 			if (frame.rawKind === "tool_execution_start")
@@ -5553,8 +6081,32 @@ class OriginActor {
 		// only wakes a status reconcile. Treating it as tail evidence settled the turn
 		// with its last mid-work line as the answer (#228).
 		const ownedTerminal = ownedTerminalFrame(frame);
-		if (ownedTerminal && !bound.tailEvidenceUnavailable) bound.tailTerminalObserved = true;
+		if (ownedTerminal && !bound.tailEvidenceUnavailable) {
+			bound.tailTerminalObserved = true;
+			if (frame.rawKind === "agent_end" && bound.endedAtToolBoundary === true) this.#recordToolBoundaryEnd(bound);
+		}
 		if (ownedTerminal || frame.idle) await this.#reconcileBound(bound);
+	}
+
+	/**
+	 * The run ended on a tool result with no reply after it: a likely yield to
+	 * background work (#993). Persist that provenance before settlement can
+	 * await, so a gateway that stops first still recognises the yield on
+	 * recovery; settlement re-checks the receipt, and completing the trigger
+	 * clears it.
+	 */
+	#recordToolBoundaryEnd(bound: BoundTurn): void {
+		if (bound.retired || this.#current !== bound) return;
+		this.#manager.database.core.metaSet(toolBoundaryEndKey(bound.turn.opRef), "1");
+	}
+
+	/** A durable marker records that this operation yielded, or likely did (#993). */
+	#yieldRecorded(sessionId: string, epoch: number, opRef: string): boolean {
+		const core = this.#manager.database.core;
+		return (
+			agentRunOwedOpRef(core.metaGet(agentRunOwedKey(this.originKey)), sessionId, epoch) === opRef ||
+			core.metaGet(toolBoundaryEndKey(opRef)) !== undefined
+		);
 	}
 
 	async #onStall(
@@ -5715,6 +6267,13 @@ class OriginActor {
 			await this.#settleLocalPreflightRejection(bound, localRejection);
 			return;
 		}
+		if (
+			!this.#manager.database.inbox.sendAttempted(bound.turn.opRef) &&
+			this.#submissionRetryExpired(bound.turn.triggerMessageId)
+		) {
+			await this.#settleExpiredSubmissionRetry(bound);
+			return;
+		}
 		bound.stallHostTerminated = confirmedStalledExit(this.#manager.database, {
 			opRef: bound.turn.opRef,
 			originKey: this.originKey,
@@ -5851,6 +6410,7 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		let yieldedToBackground = false;
 		try {
 			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
 				this.#manager.database.core.metaSet(bound.bootstrapBaseline.key, bound.bootstrapBaseline.value);
@@ -5901,7 +6461,34 @@ class OriginActor {
 						);
 					}
 				}
-				if (text === undefined) {
+				const toolBoundaryEnd = bound.tailTerminalObserved && bound.endedAtToolBoundary === true;
+				const yieldRecorded = this.#yieldRecorded(bound.sessionId, bound.epoch, bound.turn.opRef);
+				if (
+					report.status.receiptState === "missing" &&
+					report.status.outcome?.reason === "end_turn" &&
+					(toolBoundaryEnd || yieldRecorded) &&
+					!bound.retired &&
+					this.#current === bound
+				) {
+					// The owned relay saw the run end, uncancelled, on a tool result with no
+					// reply after it: the run yielded to background work, so no receipt will
+					// ever arrive. Probing for one and then asking the user to resend would
+					// invite a duplicate of work that is still running (#993). Progress text
+					// the run wrote before its tools is still its reply; otherwise it posts
+					// nothing. The observer armed at settlement owns the continuation's
+					// report. The tool-boundary end is durable before settlement can await,
+					// and the owed marker before any settlement effect, so a restart that
+					// lost the relay evidence still recognises this yield.
+					this.#manager.log(
+						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${toolBoundaryEnd ? "tool_boundary" : "recorded"} text=${text === undefined ? "none" : "interim"}`,
+					);
+					this.#manager.database.core.metaSet(
+						agentRunOwedKey(this.originKey),
+						agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
+					);
+					yieldedToBackground = true;
+					text ??= YIELDED_TURN_TEXT;
+				} else if (text === undefined) {
 					const now = this.#manager.now();
 					// The window is a limit on how long the turn may hold, not on how long
 					// this process may live: recover the first miss from durable state so a
@@ -5927,15 +6514,18 @@ class OriginActor {
 						this.#scheduleStatusRecheck(bound);
 						return;
 					}
+					const requested = this.#humanRequestInTurn(bound.turn.opRef);
 					this.#manager.log(
-						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs}`,
+						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
 						"warn",
 					);
 					// The operation completed, so silence is not a valid answer: settle its
 					// trigger with one notice instead of holding the turn forever.
+					// A turn no human request took part in gets no resend advice: repeating
+					// an internal event could duplicate work (#993).
 					const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
 					text = this.#manager.renderLocalizedNotice(
-						"turn.completed.text_unrecoverable",
+						requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
 						undefined,
 						triggerRow ?? undefined,
 						this.originKey,
@@ -6031,6 +6621,16 @@ class OriginActor {
 						bound.turn.opRef,
 						bound.retired && !bound.answerWanted ? "retired" : "no_delivery",
 					);
+					// A recorded yield whose receipt turned up after all settled with that
+					// answer: nothing is owed for it any more (#993).
+					if (changed === 1 && !yieldedToBackground) {
+						const owedKey = agentRunOwedKey(this.originKey);
+						if (
+							agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), bound.sessionId, bound.epoch) ===
+							bound.turn.opRef
+						)
+							this.#manager.database.core.metaDelete(owedKey);
+					}
 					if (
 						changed === 1 &&
 						!bound.retired &&
@@ -6370,13 +6970,32 @@ class OriginActor {
 			bound.epoch === this.#epoch() &&
 			!bound.stallHostTerminated &&
 			!bound.stallHostTerminating;
-		if (observing)
+		if (observing) {
 			this.#armObserver(
 				bound.sessionId,
 				bound.epoch,
 				!bound.detached && bound.brokerGeneration === this.#manager.brokerGeneration ? bound.tail : undefined,
 				"settled",
 			);
+			// Settled from status without a relay: nothing has watched this session,
+			// so the owed continuation may already have run unseen (#993).
+			if (
+				!this.#observer?.tail &&
+				this.#observer &&
+				agentRunOwedOpRef(
+					this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+					bound.sessionId,
+					bound.epoch,
+				) === bound.turn.opRef
+			)
+				this.#observer.lost = true;
+			const early = bound.earlyAgentRunLifecycle ?? [];
+			bound.earlyAgentRunLifecycle = undefined;
+			// Evidence received from this broker generation stays valid after its relay
+			// died; a generation fence already discarded anything older.
+			if (bound.brokerGeneration === this.#manager.brokerGeneration)
+				for (const kind of early) this.#observerLifecycle(kind);
+		}
 		try {
 			if (!observing) await bound.tail?.close();
 		} catch (error) {
@@ -6403,10 +7022,21 @@ class OriginActor {
 
 	/**
 	 * A submission-phase failure means the host never started the prompt, so
-	 * re-sending it cannot repeat any work. Only the first such failure of a
-	 * live turn that showed nothing is retried; a second one is reported.
+	 * re-sending it cannot repeat any work. Retry only while the turn is still
+	 * within the bounded retry window and attempts; after that, report once.
 	 */
 	#submissionRetryable(bound: BoundTurn, report: StatusReport, evidence: FailedTurnEvidence | undefined): boolean {
+		const sharedAttempts = freshTurnAttemptTotal(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		// Preserve the shared retry budget for non-submission retries (e.g. an
+		// authenticated refusal or stalled-exit replay) before the first submission
+		// retry. The trigger-scoped total survives epoch rotations; any excess over
+		// submission attempts is non-submission budget already consumed.
+		if (sharedAttempts > attempts) return false;
+		if (attempts >= MAX_SUBMISSION_RETRY_ATTEMPTS) return false;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, bound.turn.triggerMessageId);
+		if (attempts > 0 && startedAt !== undefined && this.#manager.now() - startedAt >= SUBMISSION_RETRY_DEADLINE_MS)
+			return false;
 		return (
 			report.status.outcome?.phase === "submission" &&
 			evidence?.reason !== "provider_quota_exhausted" &&
@@ -6415,8 +7045,7 @@ class OriginActor {
 			this.#current === bound &&
 			!bound.replyVisible &&
 			bound.lastAssistantText === undefined &&
-			!bound.openTool &&
-			freshTurnAttempt(this.#manager.database, this.originKey, bound.epoch, bound.turn.triggerMessageId) === 0
+			!bound.openTool
 		);
 	}
 
@@ -6426,17 +7055,109 @@ class OriginActor {
 		bound.tail?.setTurnRunning(false);
 		this.#flushStaleOutput(bound, "unlanded");
 		await bound.tail?.close();
-		const attempt = this.#manager.database.transaction((tx) =>
-			retryInboundTurn(this.#manager.database, tx, bound.turn.opRef),
-		);
+		const attemptKey = submissionRetryAttemptKey(this.originKey, bound.turn.triggerMessageId);
+		const startedAtKey = submissionRetryStartedKey(this.originKey, bound.turn.triggerMessageId);
+		const nextKey = submissionRetryNextKey(this.originKey, bound.turn.triggerMessageId);
+		const now = this.#manager.now();
+		let delayMs = 0;
+		const attempt = this.#manager.database.transaction((tx) => {
+			const next = submissionRetryAttemptCount(this.#manager.database, this.originKey, bound.turn.triggerMessageId) + 1;
+			this.#manager.database.core.metaSet(attemptKey, String(next));
+			const existingStartedAt = submissionRetryStartedAt(
+				this.#manager.database,
+				this.originKey,
+				bound.turn.triggerMessageId,
+			);
+			const startedAt = existingStartedAt ?? now;
+			if (existingStartedAt === undefined) this.#manager.database.core.metaSet(startedAtKey, String(startedAt));
+			const nextEligibleAt = Math.min(
+				now + submissionRetryDelayMs(this.#manager.submissionRetryDelayMs, next),
+				startedAt + SUBMISSION_RETRY_DEADLINE_MS,
+			);
+			delayMs = Math.max(0, nextEligibleAt - now);
+			this.#manager.database.core.metaSet(nextKey, String(nextEligibleAt));
+			retryInboundTurn(this.#manager.database, tx, bound.turn.opRef, { provenance: "submission" });
+			return next;
+		});
 		this.#current = undefined;
 		this.#state = "idle";
 		this.#manager.log(
-			`submission_retry origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} session=${bound.sessionId} attempt=${attempt}`,
+			`submission_retry origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} session=${bound.sessionId} attempt=${attempt} delayMs=${delayMs}`,
 			"warn",
 		);
 		await this.#notifyReleased(bound);
-		this.#scheduleDispatchRetry(this.#manager.submissionRetryDelayMs);
+		this.#scheduleDispatchRetry(delayMs);
+	}
+
+	#submissionRetryAttempt(triggerMessageId: string): number {
+		return submissionRetryAttemptCount(this.#manager.database, this.originKey, triggerMessageId);
+	}
+
+	#pendingSubmissionRetryTiming(
+		triggerMessageId: string,
+	): { readonly deadlineAtMs?: number; readonly nextEligibleAtMs?: number } | undefined {
+		const attempts = this.#submissionRetryAttempt(triggerMessageId);
+		if (attempts === 0) return undefined;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerMessageId);
+		const nextEligibleAtMs = submissionRetryNextEligibleAt(this.#manager.database, this.originKey, triggerMessageId);
+		return {
+			...(startedAt === undefined ? {} : { deadlineAtMs: startedAt + SUBMISSION_RETRY_DEADLINE_MS }),
+			...(nextEligibleAtMs === undefined ? {} : { nextEligibleAtMs }),
+		};
+	}
+
+	#submissionRetryExpired(triggerMessageId: string): boolean {
+		const attempts = this.#submissionRetryAttempt(triggerMessageId);
+		if (attempts === 0) return false;
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerMessageId);
+		if (startedAt === undefined) return false;
+		return this.#manager.now() >= startedAt + SUBMISSION_RETRY_DEADLINE_MS;
+	}
+
+	async #settleExpiredSubmissionRetry(bound: BoundTurn): Promise<void> {
+		const opRef = bound.turn.opRef;
+		const triggerId = bound.turn.triggerMessageId;
+		const attempts = submissionRetryAttemptCount(this.#manager.database, this.originKey, triggerId);
+		const startedAt = submissionRetryStartedAt(this.#manager.database, this.originKey, triggerId);
+		this.#manager.log(
+			`submission_retry_expired origin=${this.originKey} epoch=${bound.epoch} session=${bound.sessionId} opRef=${opRef} attempts=${attempts}${startedAt === undefined ? "" : ` heldMs=${this.#manager.now() - startedAt}`}`,
+			"warn",
+		);
+		bound.tail?.setTurnRunning(false);
+		try {
+			await bound.tail?.close();
+		} catch (closeError) {
+			this.#manager.log(
+				`submission_retry_expired_tail_close_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(closeError)}`,
+				"warn",
+			);
+		}
+		bound.tail = undefined;
+		const error = new GjcRuntimeError(
+			"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+			{
+				code: "submission_retry_expired",
+				message: "the host stayed busy through the retry deadline; send the request again",
+			},
+		);
+		if (!bound.retired || bound.answerWanted) {
+			try {
+				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
+			} catch (noticeError) {
+				this.#manager.log(
+					`submission_retry_expired_notice_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(noticeError)}`,
+					"error",
+				);
+				this.#scheduleStatusRecheck(bound);
+				return;
+			}
+		}
+		const completed = this.#manager.database.transaction((tx) =>
+			completeInboundTurn(this.#manager.database, tx, opRef, "turn_failed"),
+		);
+		await this.#notifySettled(bound);
+		if (completed > 0 || this.#manager.database.inbox.turnRow(opRef)?.turn_state === "done")
+			await this.#settleAfterTerminal(bound);
 	}
 
 	/**
@@ -6890,6 +7611,7 @@ class OriginActor {
 		}
 		// No awaited cleanup may precede the durable confirmation.
 		if (bound && !persistStalledExit(this.#manager.database, exitOwner, result.outcome)) return;
+		this.#reportOwedOnHostExit(sessionId, "gateway_exit");
 		if (this.#observer?.sessionId === sessionId) await this.#closeObserver("host_terminated");
 		this.#hostTerminatingSessionId = undefined;
 		if (this.#hostSessionId === sessionId) this.#hostSessionId = undefined;

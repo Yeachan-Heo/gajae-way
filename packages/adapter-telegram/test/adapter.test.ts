@@ -72,6 +72,11 @@ test("maps private chats, groups, and forum topics to isolated origins", () => {
 		kind: "channel",
 		conversationId: "-20",
 	});
+	expect(telegramMessageOrigin({ chat: { id: -100123, type: "channel" }, from: { id: 11 } })).toEqual({
+		platform: "telegram",
+		kind: "channel",
+		conversationId: "-100123",
+	});
 	expect(telegramMessageOrigin(topicMessage)).toEqual({
 		platform: "telegram",
 		kind: "topic",
