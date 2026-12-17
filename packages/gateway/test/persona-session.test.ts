@@ -7401,6 +7401,18 @@ async function agentObserverFixture() {
 	};
 }
 
+test("a host that still owes a yield's continuation report is never retired as idle (#993)", async () => {
+	const f = await agentObserverFixture();
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
+	f.advance(AGENT_RUN_MAX_MS + 10 * MINUTE);
+	await f.sweep();
+	expect(f.logs.some((line) => line.startsWith("persona_host_retired "))).toBe(false);
+	database!.core.metaDelete(`agent_run_owed:${KEY}`);
+	f.advance(MINUTE);
+	await f.sweep();
+	expect(f.logs.some((line) => line.startsWith("persona_host_retired "))).toBe(true);
+});
+
 test("an owed marker whose trigger was pruned does not hold back agent-run reports (#993)", async () => {
 	const f = await agentObserverFixture();
 	// Retention removed the long-settled yielded trigger; its marker survived.

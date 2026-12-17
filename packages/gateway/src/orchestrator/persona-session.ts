@@ -2268,7 +2268,25 @@ class OriginActor {
 			this.#retired.size === 0 &&
 			!this.#observer?.active &&
 			this.#observer?.firstEndAt === undefined &&
-			!this.#stopped
+			!this.#stopped &&
+			!this.#hostOwesReport()
+		);
+	}
+
+	/**
+	 * A yield on this host still owes its continuation's report. The host may be
+	 * running that continuation unseen, so it is never idle until the report is
+	 * enqueued, whatever the observer's transient state (#993).
+	 */
+	#hostOwesReport(): boolean {
+		const sessionId = this.#hostSessionId;
+		return (
+			sessionId !== undefined &&
+			agentRunOwedOpRef(
+				this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+				sessionId,
+				this.#epoch(),
+			) !== undefined
 		);
 	}
 
