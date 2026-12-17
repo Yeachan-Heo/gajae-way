@@ -2118,6 +2118,7 @@ export class MonitorPropagator {
 							if (!row) continue;
 							const intentId = `monitor-event-intent:${entry.eventId}`;
 							const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
+							const fact = facts.get(entry.eventId);
 							let reportInserted = false;
 							const authoredOk = this.#database.transaction((tx) => {
 								const authored = this.#database.monitors.authorFenced(
@@ -2125,6 +2126,9 @@ export class MonitorPropagator {
 									entry.eventId as string,
 									leaseId,
 									entry.note as string,
+									false,
+									Date.now(),
+									fact,
 								);
 								if (!authored) return false;
 								if (!this.#database.memory.get(intentId))
@@ -3298,6 +3302,7 @@ export class MonitorPropagator {
 				const target = monitor?.channelTarget ?? this.#ownerTarget;
 				let batchId = current.batch_id;
 				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				const storedFact = this.#database.monitors.authoredFact(eventId);
 				// An admitted delivery can still settle after its monitor disappears.
 				if (!monitor && needsDelivery) {
 					if (
@@ -3335,6 +3340,21 @@ export class MonitorPropagator {
 					// cannot settle siblings still missing their delivery.
 					batchId = crypto.randomUUID();
 					const deliveryId = crypto.randomUUID();
+					if (
+						storedFact &&
+						!this.#database.outbox.reserveMonitorFact(
+							tx,
+							deliveryId,
+							monitor.monitorId,
+							originKey(target.origin),
+							storedFact.factKey,
+							storedFact.revision,
+						)
+					) {
+						terminalStage = "authored_no_delivery";
+						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
+						return false;
+					}
 					recovered = monitorDelivery(monitor, target.origin, batchId, deliveryId, storedOutput);
 					this.#database.outbox.enqueue(
 						tx,

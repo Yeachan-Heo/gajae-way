@@ -38,8 +38,12 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 		const persisted = new Database(path, { readonly: true });
 		try {
 			// Old binaries read this same maximum before allowing any migrations or work.
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 47 });
-			expect(persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = 47").get()).toEqual({
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(
+				persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?").get(LATEST_SCHEMA_VERSION),
+			).toEqual({
 				count: 1,
 			});
 		} finally {

@@ -10,6 +10,7 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
 		INSERT INTO monitors VALUES ('existing');
 		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY);
+		CREATE TABLE authored_outputs (event_id TEXT PRIMARY KEY, output_text TEXT NOT NULL, authored_at TEXT NOT NULL);
 		CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
 		CREATE TABLE conversation_context_state (origin_key TEXT PRIMARY KEY, floor_row_id INTEGER NOT NULL DEFAULT 0);
 		INSERT INTO conversation_context_state VALUES ('empty', 120);

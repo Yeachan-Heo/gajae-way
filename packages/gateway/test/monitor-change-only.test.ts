@@ -43,7 +43,10 @@ async function waitFor<T>(read: () => T | undefined, label: string): Promise<T> 
 	throw new Error(`timed out waiting for ${label}`);
 }
 
-async function setupTestGateway(existingMonitorId?: string) {
+async function setupTestGateway(
+	existingMonitorId?: string,
+	seed?: (db: Store, monitor: { readonly monitorId: string }) => void,
+) {
 	if (!existingMonitorId) directory = await mkdtemp(join(tmpdir(), "gajaeway-change-only-"));
 	const config: GatewayConfig = {
 		schemaVersion: 1,
@@ -87,6 +90,7 @@ async function setupTestGateway(existingMonitorId?: string) {
 				burstPolicy: "coalesce",
 			});
 	if (!monitor) throw new Error(`missing persisted monitor ${existingMonitorId}`);
+	seed?.(db, monitor);
 	server = await startUnixServer({ config, database: db, sessionPort, onStop: () => db.close() });
 	const frames: Array<Record<string, unknown>> = [];
 	let buffered = "";
@@ -348,5 +352,40 @@ for (const [label, invalid] of [
 		expect(ctx.db.monitors.eventGet(eventId)?.stage).toBe("failed");
 		expect(ctx.db.monitors.failure(eventId)).toBeDefined();
 		expect(ctx.db.monitors.authoredOutput(eventId)).toBeUndefined();
+		expect(ctx.db.monitors.authoredFact(eventId)).toBeUndefined();
 	});
 }
+
+test("startup recovery reserves a persisted fact, then confirmation suppresses an identical fact", async () => {
+	const entry = fact("42");
+	let seededEventId = "";
+	const ctx = await setupTestGateway(undefined, (db, monitor) => {
+		seededEventId = crypto.randomUUID();
+		db.transaction((tx) => {
+			db.monitors.eventCreate(tx, {
+				eventId: seededEventId,
+				monitorId: monitor.monitorId,
+				eventType: "status.changed",
+				payloadJson: JSON.stringify(entry),
+				firedAt: new Date().toISOString(),
+			});
+			expect(
+				db.monitors.authorFenced(tx, seededEventId, "", entry.note, false, Date.now(), {
+					factKey: entry.factKey,
+					revision: entry.revision,
+				}),
+			).toBe(true);
+		});
+	});
+	const recovered = await waitFor(() => ctx.deliveries()[0], "recovered delivery");
+	expect(JSON.parse(recovered.payload_json).text).toBe(entry.note);
+	expect(ctx.db.monitors.authoredFact(seededEventId)).toEqual({
+		factKey: entry.factKey,
+		revision: entry.revision,
+	});
+	await ctx.confirm(recovered.delivery_id);
+	const [repeat] = await ctx.submit(entry);
+	if (!repeat) throw new Error("expected a repeat observation");
+	expect(ctx.db.monitors.eventGet(repeat)?.stage).toBe("authored_no_delivery");
+	expect(ctx.deliveries()).toHaveLength(1);
+});

@@ -1156,6 +1156,41 @@ describe("monitor add coverage capability", () => {
 		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
 		expect(result.errors).toEqual([]);
 	});
+
+	const changeOnlySpec = {
+		name: "change-only",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		changeOnlyPolicy: true,
+	};
+
+	test("refuses changeOnlyPolicy when the gateway did not negotiate monitor.change-only", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], changeOnlySpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.change-only");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.change-only", async () => {
+		const ordinarySpec = {
+			name: "ordinary",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends changeOnlyPolicy after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.change-only"], changeOnlySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: changeOnlySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
 });
 
 function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {

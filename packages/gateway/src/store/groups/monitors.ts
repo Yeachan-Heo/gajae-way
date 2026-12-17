@@ -812,6 +812,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		note: string,
 		noDelivery = false,
 		now = Date.now(),
+		fact?: { readonly factKey: string; readonly revision: string },
 	): boolean {
 		const leasePredicate =
 			leaseId === ""
@@ -837,7 +838,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
-		this.authoredOutputCreate(tx, eventId, note);
+		this.authoredOutputCreate(tx, eventId, note, fact);
 		return true;
 	}
 
@@ -1224,13 +1225,18 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		}>;
 	}
 
-	authoredOutputCreate(tx: WriteTx, eventId: string, outputText: string): void {
+	authoredOutputCreate(
+		tx: WriteTx,
+		eventId: string,
+		outputText: string,
+		fact?: { readonly factKey: string; readonly revision: string },
+	): void {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		this.#db
 			.prepare(
-				"INSERT INTO authored_outputs (event_id, output_text, authored_at) VALUES (?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
+				"INSERT INTO authored_outputs (event_id, output_text, authored_at, fact_key, revision) VALUES (?, ?, ?, ?, ?) ON CONFLICT(event_id) DO NOTHING",
 			)
-			.run(tx, eventId, outputText, new Date().toISOString());
+			.run(tx, eventId, outputText, new Date().toISOString(), fact?.factKey ?? null, fact?.revision ?? null);
 	}
 
 	eventFencedSetProcedure(
@@ -1259,6 +1265,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				output_text: string;
 			} | null
 		)?.output_text;
+	}
+
+	authoredFact(eventId: string): { factKey: string; revision: string } | undefined {
+		const row = this.#db.prepare("SELECT fact_key, revision FROM authored_outputs WHERE event_id = ?").get(eventId) as {
+			fact_key: string | null;
+			revision: string | null;
+		} | null;
+		if (!row || row.fact_key === null || row.revision === null) return undefined;
+		return { factKey: row.fact_key, revision: row.revision };
 	}
 
 	failure(eventId: string): MonitorFailureRow | undefined {
