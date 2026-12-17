@@ -1646,7 +1646,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								const forced = result.retired && result.forced ? " (forced)" : "";
 								console.log(
 									result.retired
-										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}${result.worktreeKept ? ` worktree_kept=${result.worktreeKept}` : ""}`
+										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}${result.worktreeKept ? ` worktree_kept=${result.worktreeKept}` : ""}${result.ignoredRemoved?.length ? ` ignored_removed=${result.ignoredRemoved.join(",")}` : ""}`
 										: `not retired: ${result.reason}`,
 								);
 								if (!result.retired) process.exitCode = 1;

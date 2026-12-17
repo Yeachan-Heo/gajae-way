@@ -1224,6 +1224,8 @@ export type WorkRetireResult =
 			readonly forced?: boolean;
 			/** Work left on disk because cleanup refused or could not finish after the session closed. */
 			readonly worktreeKept?: string;
+			/** Regenerable ignored build-output roots removed with the worktree. */
+			readonly ignoredRemoved?: readonly string[];
 	  }
 	| { readonly retired: false; readonly sessionKey: string; readonly reason: string };
 
