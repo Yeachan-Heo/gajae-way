@@ -295,6 +295,8 @@ exact source match is ignored, not admitted. Source identity is:
 
 - **Cron:** the scheduled slot's canonical UTC ISO timestamp, such as
   `2026-12-01T02:00:00.000Z`, not its local display time or the time of execution.
+  A declared checkpoint slot skipped by cron catch-up policy is persisted as an
+  unresolved coverage obligation instead of being forgotten with the cursor.
 - **Script:** the entire trimmed stdout token, and only when the script exits 0.
   Configure the source without leading or trailing whitespace.
   Keep diagnostics out of stdout; a failed script does not establish coverage.
@@ -304,9 +306,11 @@ exact source match is ignored, not admitted. Source identity is:
   the watched root; nested checkpoint paths are rejected because the watcher does
   not recursively observe subdirectories. Use that exact path, not a relative
   filename or a symlink alias of the root. Checkpoint eligibility is tracked
-  durably: a declared path created while the gateway is stopped is reconciled on
-  startup, while a path that already existed when the monitor was activated is
-  treated as stale and is never admitted.
+  durably: a declared path that already existed when the monitor was activated is
+  treated as stale and is never admitted. A path created while the gateway was
+  stopped has no observed writer provenance at restart recovery, so it is refused
+  rather than admitted and its declared interval is persisted as an unresolved
+  coverage obligation for verified operator resolution.
 
 Sources are deduplicated per monitor. Treat a source identity and its declared
 interval as immutable and never reuse it for new work, even after restart or a
@@ -388,7 +392,8 @@ evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
 as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
-admissions; rollback requires restoring the corresponding pre-upgrade database.
+admissions, and schema 50 fences older binaries that predate native coverage
+checkpoints; rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects

@@ -65,7 +65,7 @@ function submitCheckpointAdmission(
 	}
 	const payload = trigger.kind === "watcher" ? { path: identity, coverage } : { stdout: identity, coverage };
 	const key = createHash("sha256")
-		.update(JSON.stringify([trigger.kind, identity]))
+		.update(JSON.stringify([trigger.kind, identity, eventType]))
 		.digest("hex");
 	const eventId = propagator.submit(monitorId, eventType, payload, `native:${key}`, "native");
 	return { eventId, checkpointSource: checkpoint.source };
@@ -228,10 +228,26 @@ export class MonitorRuntime {
 						skipped: (skip) => {
 							const oldest = skip.oldest.toISOString();
 							const newest = skip.newest.toISOString();
+							const obligations =
+								monitor.continuousCoverage && monitor.trigger.kind === "cron"
+									? (monitor.trigger.coverageCheckpoints ?? [])
+											.filter(({ source }) => {
+												const at = Date.parse(source);
+												return at >= skip.oldest.getTime() && at <= skip.newest.getTime();
+											})
+											.map(({ source, from, to }) => ({
+												eventType,
+												payload: { at: source, coverage: { from, to } },
+												firedAt: source,
+												code: "cron_catch_up_skipped",
+												detail: `cron coverage checkpoint ${source} was skipped by catch-up policy; its interval remains unverified`,
+											}))
+									: [];
 							this.#registry.recordCronSkip(
 								monitor.monitorId,
 								{ count: skip.count, oldest, newest },
 								(this.#clock?.() ?? new Date()).toISOString(),
+								obligations,
 							);
 							console.error(
 								`monitor_slots_skipped monitor=${monitor.monitorId} count=${skip.count} oldest=${oldest} newest=${newest}`,
@@ -272,6 +288,22 @@ export class MonitorRuntime {
 					: undefined,
 				undefined,
 				signal,
+				(path) => {
+					if (!monitor.continuousCoverage || monitor.trigger.kind !== "watcher") return;
+					const checkpoint = monitor.trigger.coverageCheckpoints?.find(({ source }) => source === path);
+					if (!checkpoint) return;
+					this.#registry.recordCoverageObligation(monitor.monitorId, {
+						eventType,
+						payload: {
+							path: checkpoint.source,
+							coverage: { from: checkpoint.from, to: checkpoint.to },
+						},
+						firedAt: (this.#clock?.() ?? new Date()).toISOString(),
+						code: "watcher_checkpoint_unverified",
+						detail: `watcher coverage checkpoint ${checkpoint.source} was present at restart recovery without observed provenance; its interval remains unverified`,
+					});
+					console.error(`monitor_checkpoint_unverified monitor=${monitor.monitorId} source=${checkpoint.source}`);
+				},
 			);
 			this.#registerStop(stop, signal);
 		}

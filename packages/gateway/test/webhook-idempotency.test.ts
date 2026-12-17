@@ -390,7 +390,7 @@ test("native checkpoint receipts are isolated from webhook idempotency receipts"
 		});
 		const source = "batch";
 		const key = createHash("sha256")
-			.update(JSON.stringify(["script", source]))
+			.update(JSON.stringify(["script", source, "changed"]))
 			.digest("hex");
 		propagator.submit(monitor.monitorId, "changed", { revision: 1 }, `native:${key}`);
 		const webhookReceipt = database.monitors.webhookReceipt(monitor.monitorId, `native:${key}`);
@@ -450,7 +450,7 @@ test("native checkpoint receipt conflicts surface instead of returning unmatched
 			emit: () => {},
 		});
 		const key = createHash("sha256")
-			.update(JSON.stringify(["script", "batch"]))
+			.update(JSON.stringify(["script", "batch", "changed"]))
 			.digest("hex");
 		propagator.submit(
 			monitor.monitorId,
@@ -467,6 +467,50 @@ test("native checkpoint receipt conflicts surface instead of returning unmatched
 		expect(() => submitCheckpoint(registry, propagator as MonitorPropagator, current, "batch")).toThrow(
 			"idempotency key already admitted",
 		);
+	} finally {
+		propagator?.dispose();
+		database.close();
+	}
+});
+
+test("native checkpoint receipts bind the source to the admitted event type across updates", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "native-receipt-eventtype-"));
+	cleanups.push(() => rm(directory, { recursive: true, force: true }));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "native-event-type-update",
+			trigger: {
+				kind: "script",
+				command: ["poll"],
+				intervalMs: 60_000,
+				coverageCheckpoints: [{ source: "batch", from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" }],
+			},
+			eventTypes: ["first"],
+			continuousCoverage: true,
+		});
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "event-session" }),
+				respond: async () => "[SILENT]",
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const firstId = submitCheckpoint(registry, propagator, monitor, "batch");
+		expect(firstId).toBeTruthy();
+		const updated = registry.update({ monitorId: monitor.monitorId, eventTypes: ["second"] });
+		if (!updated) throw new Error("expected updated monitor");
+		const secondId = submitCheckpoint(registry, propagator, updated, "batch");
+		expect(secondId).toBeTruthy();
+		expect(secondId).not.toBe(firstId);
+		expect(submitCheckpoint(registry, propagator, updated, "batch")).toBe(secondId);
+		expect(database.monitors.eventRows()).toHaveLength(2);
 	} finally {
 		propagator?.dispose();
 		database.close();

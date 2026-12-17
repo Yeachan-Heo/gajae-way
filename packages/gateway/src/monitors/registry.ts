@@ -28,7 +28,7 @@ const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monit
 const monitorWatcherMetaKey = (monitorId: string) => `monitor_watcher_checkpoints:${monitorId}`;
 const monitorCoverageSourcesMetaKey = (monitorId: string) => `monitor_coverage_sources:${monitorId}`;
 
-export type WatcherCheckpointEligibility = "armed" | "settled";
+export type WatcherCheckpointEligibility = "armed" | "settled" | "refused";
 type CoverageSourceInterval = { readonly from: string; readonly to: string };
 type CoverageSourceIntervals = Map<string, CoverageSourceInterval>;
 
@@ -67,7 +67,7 @@ function parseWatcherCheckpointStates(raw: string | undefined): Record<string, W
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
 		const states: Record<string, WatcherCheckpointEligibility> = {};
 		for (const [source, value] of Object.entries(parsed as Record<string, unknown>)) {
-			if (value === "armed" || value === "settled") states[source] = value;
+			if (value === "armed" || value === "settled" || value === "refused") states[source] = value;
 		}
 		return states;
 	} catch {
@@ -194,6 +194,14 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"publication",
 	"changeOnlyPolicy",
 ]);
+/** Durable unresolved interval recorded when a native checkpoint cannot be admitted as trusted evidence. */
+export interface MonitorCoverageObligation {
+	readonly eventType: string;
+	readonly payload: unknown;
+	readonly firedAt: string;
+	readonly code: string;
+	readonly detail: string;
+}
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
 
@@ -644,18 +652,42 @@ export class MonitorRegistry {
 		return raw === undefined ? undefined : (JSON.parse(raw) as MonitorCronState);
 	}
 
+	recordCoverageObligation(monitorId: string, obligation: MonitorCoverageObligation): string {
+		return this.#database.transaction((tx) =>
+			this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			}),
+		);
+	}
+
 	recordCronSkip(
 		monitorId: string,
 		skip: { count: number; oldest: string; newest: string },
 		recordedAt: string,
+		obligations: readonly MonitorCoverageObligation[] = [],
 	): MonitorCronState {
-		return this.#database.transaction(() => {
+		return this.#database.transaction((tx) => {
 			const previous = this.cronState(monitorId);
 			const state: MonitorCronState = {
 				cursor: skip.newest,
 				skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
 				lastSkip: { ...skip, recordedAt },
 			};
+			for (const obligation of obligations) {
+				this.#database.monitors.recordCoverageObligation(tx, {
+					monitorId,
+					eventType: obligation.eventType,
+					payloadJson: JSON.stringify(obligation.payload ?? null),
+					firedAt: obligation.firedAt,
+					code: obligation.code,
+					detail: obligation.detail,
+				});
+			}
 			this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
 			return state;
 		});

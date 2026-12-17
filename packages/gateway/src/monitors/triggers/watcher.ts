@@ -2,7 +2,7 @@ import { lstat, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { isCaseInsensitiveVolume, watcherPathKey } from "./watcher-path";
 
-export type WatcherCheckpointEligibility = "armed" | "settled";
+export type WatcherCheckpointEligibility = "armed" | "settled" | "refused";
 export type WatcherFireResult = string | null | { readonly receipt: string | null; readonly checkpointSource?: string };
 
 function checkpointAdmitted(path: string, result: WatcherFireResult): boolean {
@@ -31,6 +31,7 @@ export async function startWatcher(
 	eligibility?: WatcherCheckpointEligibilityStore,
 	caseInsensitiveOverride?: boolean,
 	signal?: AbortSignal,
+	untrustedStartup?: (path: string) => void,
 ): Promise<() => void> {
 	const assertActive = () => {
 		if (signal?.aborted) throw watcherStartupAborted();
@@ -140,6 +141,8 @@ export async function startWatcher(
 		}
 		eligibility.set(seed);
 	}
+	const checkpointClosed = (path: string) =>
+		eligibility !== undefined && eligibility.get(path) !== undefined && eligibility.get(path) !== "armed";
 	const timers = new Map<string, ReturnType<typeof setTimeout>>();
 	let stopped = false;
 	let closed = false;
@@ -159,7 +162,7 @@ export async function startWatcher(
 	};
 	const schedule = (path: string) => {
 		if (stopped) return;
-		if (checkpointPaths && eligibility?.get(path) === "settled") return;
+		if (checkpointPaths && checkpointClosed(path)) return;
 		// Ordinary watchers debounce the whole root; each declared checkpoint is independent.
 		const key = checkpointPaths ? path : actual;
 		clearTimeout(timers.get(key));
@@ -168,7 +171,7 @@ export async function startWatcher(
 			setTimeout(() => {
 				timers.delete(key);
 				if (stopped || signal?.aborted) return;
-				if (checkpointPaths && eligibility?.get(path) === "settled") return;
+				if (checkpointPaths && checkpointClosed(path)) return;
 				const result = fire(path);
 				if (checkpointPaths && eligibility && checkpointAdmitted(path, result)) eligibility.set({ [path]: "settled" });
 			}, debounceMs),
@@ -179,7 +182,7 @@ export async function startWatcher(
 	// checkpoint against its activation baseline so missed path events are still delivered.
 	const reconcileCheckpoints = async (skip?: string) => {
 		if (!checkpointPaths || stopped || signal?.aborted) return;
-		const candidates = [...checkpointPaths].filter((path) => path !== skip && eligibility?.get(path) !== "settled");
+		const candidates = [...checkpointPaths].filter((path) => path !== skip && !checkpointClosed(path));
 		await Promise.all(
 			candidates.map(async (path) => {
 				const located = await locateCheckpoint(path);
@@ -205,7 +208,7 @@ export async function startWatcher(
 				await reconcileCheckpoints();
 				return;
 			}
-			if (eligibility?.get(matched) === "settled") {
+			if (checkpointClosed(matched)) {
 				await reconcileCheckpoints(matched);
 				return;
 			}
@@ -256,10 +259,11 @@ export async function startWatcher(
 			)
 		: undefined;
 	try {
-		// Reconcile declared checkpoints created while no watcher was listening.
+		// A checkpoint present after downtime has no observed writer provenance. Refuse to
+		// admit it as trusted evidence and persist an explicit refusal/obligation instead.
 		assertActive();
 		if (checkpointPaths && eligibility) {
-			const recovered: Record<string, WatcherCheckpointEligibility> = {};
+			const refused: Record<string, WatcherCheckpointEligibility> = {};
 			for (const path of checkpointPaths) {
 				assertActive();
 				if (eligibility.get(path) !== "armed" || !canonicalCheckpoint(path)) continue;
@@ -267,10 +271,10 @@ export async function startWatcher(
 				assertActive();
 				if (!located || located.stat.isSymbolicLink()) continue;
 				if (stopped) break;
-				if (!checkpointAdmitted(path, fire(path))) continue;
-				recovered[path] = "settled";
+				untrustedStartup?.(path);
+				refused[path] = "refused";
 			}
-			eligibility.set(recovered);
+			eligibility.set(refused);
 		}
 		assertActive();
 		return close;

@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 49;
+export const LATEST_SCHEMA_VERSION = 50;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1131,6 +1131,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(49, new Date().toISOString());
+		});
+	}
+	if (current < 50) {
+		host.withTransaction(() => {
+			// Schema 50 fences binaries that predate persisted native continuous-coverage
+			// checkpoints; an older binary refuses this database instead of restart-looping.
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(50, new Date().toISOString());
 		});
 	}
 }

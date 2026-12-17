@@ -46,6 +46,16 @@ function canonicalJson(value: unknown): string {
 	return JSON.stringify(value);
 }
 
+/** Durable unresolved interval recorded without dispatch when evidence is missing or refused. */
+export interface MonitorCoverageObligationRow {
+	readonly monitorId: string;
+	readonly eventType: string;
+	readonly payloadJson: string;
+	readonly firedAt: string;
+	readonly code: string;
+	readonly detail: string;
+}
+
 /** Durable cron catch-up diagnostics for one monitor (issue #157), stored in `meta`. */
 export interface MonitorCronState {
 	/** Newest slot refused under policy; the cursor never re-considers it. */
@@ -253,6 +263,20 @@ export class MonitorsGroup {
 			return false;
 		});
 		saveCoverage(this.#core, monitorId, state);
+	}
+
+	/** Create a terminal event and its coverage gap without dispatch: an explicit unresolved obligation. */
+	recordCoverageObligation(tx: WriteTx, row: MonitorCoverageObligationRow): string {
+		const eventId = crypto.randomUUID();
+		this.eventCreate(tx, {
+			eventId,
+			monitorId: row.monitorId,
+			eventType: row.eventType,
+			payloadJson: row.payloadJson,
+			firedAt: row.firedAt,
+		});
+		this.eventTerminalFail(tx, eventId, row.code, row.detail);
+		return eventId;
 	}
 
 	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {

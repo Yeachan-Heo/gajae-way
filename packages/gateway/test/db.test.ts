@@ -256,6 +256,42 @@ test("adds last_error to existing deliveries without touching their state (#171)
 	}
 });
 
+test("schema 50 fences native continuous checkpoint state after migration", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-native-fence-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const database = await Store.open(path);
+		const registry = new MonitorRegistry(database);
+		registry.add({
+			name: "native-fence",
+			trigger: {
+				kind: "script",
+				command: ["poll"],
+				intervalMs: 60_000,
+				coverageCheckpoints: [{ source: "batch", from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" }],
+			},
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+		});
+		expect(database.schemaVersion).toBe(50);
+		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		database.close();
+		const older = new Database(path);
+		older.exec("DELETE FROM schema_migrations WHERE version > 49");
+		expect(older.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 49 });
+		older.close();
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.schemaVersion).toBe(50);
+			expect(migrated.monitors.rows()).toHaveLength(1);
+		} finally {
+			migrated.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("refuses a database from a newer schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
 	const path = join(directory, "gateway.db");

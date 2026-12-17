@@ -157,17 +157,29 @@ test("watcher checkpoints recover after downtime and ignore stale pre-activation
 		const second = makeRuntime(store);
 		await second.start();
 		await second.stop();
-		expect(calls).toEqual([
-			{
-				monitorId: monitor.monitorId,
+		// The file appeared while the gateway was stopped, so recovery has no observed writer
+		// provenance: do not admit it and do not settle its interval as trusted evidence.
+		expect(calls).toEqual([]);
+		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
+			[source]: "refused",
+		});
+		const refusedCoverage = store.monitors.coverage(monitor.monitorId);
+		expect(refusedCoverage.gaps).toEqual([
+			expect.objectContaining({
 				eventType: "poll",
-				payload: { path: source, coverage: { from: at(1), to: at(2) } },
-			},
+				interval: { from: at(1), to: at(2) },
+				remaining: [{ from: at(1), to: at(2) }],
+				reason: "watcher_checkpoint_unverified",
+			}),
 		]);
+		expect(refusedCoverage.claims).toEqual([]);
+		expect(store.monitors.failure(refusedCoverage.gaps[0]?.eventId ?? "")?.code).toBe("watcher_checkpoint_unverified");
 		const third = makeRuntime(store);
 		await third.start();
 		await third.stop();
-		expect(calls).toHaveLength(1);
+		expect(calls).toEqual([]);
+		expect(store.monitors.coverage(monitor.monitorId).gaps).toHaveLength(1);
+		expect(store.monitors.eventRows()).toHaveLength(1);
 		const staleSource = join(root, "stale");
 		await writeFile(staleSource, "old");
 		const stale = new MonitorRegistry(store).add({
@@ -184,7 +196,9 @@ test("watcher checkpoints recover after downtime and ignore stale pre-activation
 		const fourth = makeRuntime(store);
 		await fourth.start();
 		await fourth.stop();
-		expect(calls).toHaveLength(1);
+		expect(calls).toEqual([]);
+		expect(store.monitors.coverage(stale.monitorId).gaps).toEqual([]);
+		expect(store.monitors.coverage(monitor.monitorId).gaps).toHaveLength(1);
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
@@ -268,16 +282,19 @@ test("watcher checkpoints under a symlink root admit live events and recover aft
 				eventType: "poll",
 				payload: { path: liveCanonical, coverage: { from: at(1), to: at(2) } },
 			},
-			{
-				monitorId: monitor.monitorId,
-				eventType: "poll",
-				payload: { path: recoveryCanonical, coverage: { from: at(2), to: at(3) } },
-			},
 		]);
 		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
 			[liveCanonical]: "settled",
-			[recoveryCanonical]: "settled",
+			[recoveryCanonical]: "refused",
 		});
+		expect(store.monitors.coverage(monitor.monitorId).gaps).toEqual([
+			expect.objectContaining({
+				eventType: "poll",
+				interval: { from: at(2), to: at(3) },
+				remaining: [{ from: at(2), to: at(3) }],
+				reason: "watcher_checkpoint_unverified",
+			}),
+		]);
 	} finally {
 		const index = stores.indexOf(store);
 		if (index >= 0) {
@@ -1336,7 +1353,7 @@ test("stdio monitor.remove waits for initial watcher checkpoint recovery", async
 	const reopened = await Store.open(join(home, "gateway.db"));
 	try {
 		expect(reopened.monitors.row(monitorId)).toBeDefined();
-		expect(new MonitorRegistry(reopened).watcherCheckpointStates(monitorId)).toEqual({ [source]: "settled" });
+		expect(new MonitorRegistry(reopened).watcherCheckpointStates(monitorId)).toEqual({ [source]: "refused" });
 	} finally {
 		reopened.close();
 	}
@@ -1492,6 +1509,53 @@ test("cron coverage checkpoints must be after creation time and durable cursor",
 			},
 		}),
 	).not.toThrow();
+});
+
+test("cron catch-up skipping a configured checkpoint persists an unresolved coverage obligation", async () => {
+	const f = await fixture();
+	const registry = new MonitorRegistry(f.store);
+	const monitor = registry.add({
+		name: "cron-skip-coverage",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: {
+			kind: "cron",
+			schedule: "* * * * *",
+			timezone: "Etc/UTC",
+			coverageCheckpoints: [{ source: at(3), from: at(2), to: at(3) }],
+		},
+	});
+	f.store.transaction((tx) => f.store.monitors.setCreatedAt(tx, monitor.monitorId, at(0)));
+	const runtime = new MonitorRuntime(
+		{} as never,
+		registry,
+		{
+			submit: () => {
+				throw new Error("unexpected submit");
+			},
+			submitSlot: () => {
+				throw new Error("unexpected slot");
+			},
+		} as never,
+		{
+			now: () => new Date(at(5)),
+			catchUp: { maxSlots: 1, maxAgeMs: 2 * 60 * 60 * 1000 },
+		},
+	);
+	await runtime.start();
+	await runtime.stop();
+	const state = f.store.monitors.coverage(monitor.monitorId);
+	expect(registry.cronState(monitor.monitorId)?.cursor).toBe("2030-12-01T04:59:00.000Z");
+	expect(state.gaps).toEqual([
+		expect.objectContaining({
+			eventType: "poll",
+			interval: { from: at(2), to: at(3) },
+			remaining: [{ from: at(2), to: at(3) }],
+			reason: "cron_catch_up_skipped",
+		}),
+	]);
+	expect(state.claims).toEqual([]);
+	expect(f.store.monitors.failure(state.gaps[0]?.eventId ?? "")?.code).toBe("cron_catch_up_skipped");
 });
 
 test("runtime stop joins watcher startup and closes a late-registered closer", async () => {

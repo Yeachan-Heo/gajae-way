@@ -532,36 +532,43 @@ test("watcher exact matching does not recover a pre-existing case-variant checkp
 	}
 });
 
-test("watcher recovery persists settled only on confirmed admission or identical receipt", async () => {
+test("watcher startup recovery refuses armed checkpoints present after downtime", async () => {
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
 	const rejected = join(root, "rejected");
 	const admitted = join(root, "admitted");
 	await Promise.all([writeFile(rejected, "ready"), writeFile(admitted, "ready")]);
-	const states: Record<string, "armed" | "settled"> = {
+	const states: Record<string, "armed" | "settled" | "refused"> = {
 		[rejected]: "armed",
 		[admitted]: "armed",
 	};
 	const eligibility = {
 		get: (source: string) => states[source],
-		set: (updates: Readonly<Record<string, "armed" | "settled">>) => {
+		set: (updates: Readonly<Record<string, "armed" | "settled" | "refused">>) => {
 			Object.assign(states, updates);
 		},
 	};
 	const fired: string[] = [];
+	const refused: string[] = [];
 	const stop = await startWatcher(
 		root,
 		[root],
 		(path) => {
 			fired.push(path);
-			return path === rejected ? null : "identical-receipt";
+			return "receipt";
 		},
 		5,
 		new Set([rejected, admitted]),
 		eligibility,
+		undefined,
+		undefined,
+		(path) => {
+			refused.push(path);
+		},
 	);
 	try {
-		expect(fired.sort()).toEqual([admitted, rejected].sort());
-		expect(states).toEqual({ [rejected]: "armed", [admitted]: "settled" });
+		expect(fired).toEqual([]);
+		expect(refused.sort()).toEqual([admitted, rejected].sort());
+		expect(states).toEqual({ [rejected]: "refused", [admitted]: "refused" });
 	} finally {
 		stop();
 		await rm(root, { recursive: true, force: true });
@@ -572,15 +579,17 @@ test("watcher settles a checkpoint only when its own interval was admitted", asy
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-own-interval-")));
 	const first = join(root, "first");
 	const second = join(root, "second");
-	await Promise.all([writeFile(first, "ready"), writeFile(second, "ready")]);
-	const states: Record<string, "armed" | "settled"> = { [first]: "armed", [second]: "armed" };
+	const states: Record<string, "armed" | "settled" | "refused"> = { [first]: "armed", [second]: "armed" };
+	const fired: string[] = [];
 	const stop = await startWatcher(
 		root,
 		[root],
-		(path) =>
-			path === first
+		(path) => {
+			fired.push(path);
+			return path === first
 				? { receipt: "first-receipt", checkpointSource: first }
-				: { receipt: "shared-receipt", checkpointSource: first },
+				: { receipt: "shared-receipt", checkpointSource: first };
+		},
 		5,
 		new Set([first, second]),
 		{
@@ -591,6 +600,9 @@ test("watcher settles a checkpoint only when its own interval was admitted", asy
 		},
 	);
 	try {
+		await Promise.all([writeFile(first, "ready"), writeFile(second, "ready")]);
+		for (let i = 0; i < 200 && (fired.length < 2 || states[first] !== "settled"); i++) await Bun.sleep(10);
+		expect(fired.sort()).toEqual([first, second].sort());
 		expect(states).toEqual({ [first]: "settled", [second]: "armed" });
 	} finally {
 		stop();
@@ -613,15 +625,13 @@ test("watcher closes its handle when checkpoint recovery fails", async () => {
 			},
 		} as unknown as ReturnType<typeof nodeFs.watch>;
 	}) as never);
-	const states: Record<string, "armed" | "settled"> = { [source]: "armed" };
+	const states: Record<string, "armed" | "settled" | "refused"> = { [source]: "armed" };
 	try {
 		await expect(
 			startWatcher(
 				root,
 				[root],
-				() => {
-					throw new Error("recovery failed");
-				},
+				() => "receipt",
 				5,
 				new Set([source]),
 				{
@@ -629,6 +639,11 @@ test("watcher closes its handle when checkpoint recovery fails", async () => {
 					set: (updates) => {
 						Object.assign(states, updates);
 					},
+				},
+				undefined,
+				undefined,
+				() => {
+					throw new Error("recovery failed");
 				},
 			),
 		).rejects.toThrow("recovery failed");
