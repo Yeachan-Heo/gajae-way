@@ -43,6 +43,7 @@ import type { GjcModelSelection } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
+	isDurablePersonaHoldReason,
 	type LaneReportRow,
 	resolveLaneReportOrigin,
 	terminalEvidence,
@@ -461,6 +462,15 @@ export class WorkLaneManager {
 		});
 	}
 
+	#personaSessionBound(originKey: string): boolean {
+		const record = this.#db.bindings.getSessionRecord(originKey);
+		return record !== undefined && record.sessionId !== "";
+	}
+
+	#personaParentAvailable(originKey: string): boolean {
+		return this.#personaSessionBound(originKey) && !isDurablePersonaHoldReason(this.#options.personaHold?.(originKey));
+	}
+
 	#settleAttempt(
 		opRef: string,
 		expectedVersion: number,
@@ -471,10 +481,13 @@ export class WorkLaneManager {
 		return this.#db.transaction((tx) => {
 			const current = this.#db.work.workAttemptGet(opRef);
 			if (!current || current.version !== expectedVersion || current.settledAt !== null) return undefined;
+			const personaSession =
+				admission?.kind === "persona" ? this.#db.bindings.getSessionRecord(admission.row.originKey) : undefined;
 			const checks = {
 				...(admission?.kind === "persona"
 					? {
-							personaSessionExists: this.#db.bindings.getSessionRecord(admission.row.originKey) !== undefined,
+							personaSessionExists: personaSession !== undefined,
+							personaSessionBound: personaSession !== undefined && personaSession.sessionId !== "",
 							personaMessageExists: this.#db.inbox.messageExists(admission.row.messageId),
 						}
 					: {}),
@@ -661,7 +674,7 @@ export class WorkLaneManager {
 			if (
 				runtime.parent !== null &&
 				(runtime.parent.kind === "persona"
-					? this.#db.bindings.getSessionRecord(runtime.parent.originKey) !== undefined
+					? this.#personaParentAvailable(runtime.parent.originKey)
 					: this.#db.work.laneParentAvailable(runtime.parent.name))
 			)
 				return false;

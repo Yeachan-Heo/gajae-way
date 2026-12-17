@@ -5167,6 +5167,24 @@ test("silent attempt with unbound persona parent settles suppressed deterministi
 	expect(f.notices).toHaveLength(0);
 });
 
+test("silent attempt with rotated empty-ID persona row settles suppressed deterministically", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, originKey(origin)));
+	expect(f.db.bindings.getSessionRecord(originKey(origin))?.sessionId).toBe("");
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.parent).toMatchObject({ kind: "persona", originKey: originKey(origin) });
+	expect(runtime.output.knownSilence).not.toBeNull();
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().attempts[0]?.endedAt).toBe(runtime.settledAt ?? undefined);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
 test("terminal silent attempt with unbound persona parent completes force retirement", async () => {
 	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "broker_wedged" });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
@@ -5181,6 +5199,28 @@ test("terminal silent attempt with unbound persona parent completes force retire
 		raw.close();
 	}
 	expect(f.db.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	const endedAt = new Date().toISOString();
+	expect(f.manager.settleForceRetiredAttempt("a", result.opRef, "session_dead", endedAt)).toBe(true);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.settledAt).toBe(endedAt);
+	expect(f.job().attempts[0]?.endedAt).toBe(endedAt);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true, forced: true });
+});
+
+test("terminal silent attempt with rotated empty-ID persona row completes force retirement", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "broker_wedged" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.knownSilence != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
+	f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, originKey(origin)));
+	expect(f.db.bindings.getSessionRecord(originKey(origin))?.sessionId).toBe("");
 	const endedAt = new Date().toISOString();
 	expect(f.manager.settleForceRetiredAttempt("a", result.opRef, "session_dead", endedAt)).toBe(true);
 	const runtime = f.db.work.workAttemptGet(result.opRef)!;
@@ -5219,6 +5259,44 @@ test("#924 silent report stays open through refusal and retries without chat fal
 	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
 	expect(f.notices).toHaveLength(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#924 durable quarantined_turn hold settles silent attempt suppressed without chat fallback", async () => {
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => "quarantined_turn" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.parent).toMatchObject({ kind: "persona", originKey: originKey(origin) });
+	expect(runtime.output.knownSilence).not.toBeNull();
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().attempts[0]?.endedAt).toBe(runtime.settledAt ?? undefined);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+});
+
+test("#924 terminal silent attempt under durable quarantined_turn hold completes force retirement", async () => {
+	let hold = "broker_wedged";
+	const f = await fixture({ ownerTarget: () => origin, personaHold: () => hold });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const result = await started(f, "a", origin);
+	f.port.complete(result.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(result.opRef)?.output.knownSilence != null);
+	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("undecided");
+	hold = "quarantined_turn";
+	const endedAt = new Date().toISOString();
+	expect(f.manager.settleForceRetiredAttempt("a", result.opRef, "session_dead", endedAt)).toBe(true);
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.settledAt).toBe(endedAt);
+	expect(f.job().attempts[0]?.endedAt).toBe(endedAt);
+	expect(f.db.inbox.messageExists(runtime.reportId)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	f.port.setSessionState(result.sessionId, { live: false });
+	expect(await f.lanes.forceRetire("a")).toMatchObject({ retired: true, forced: true });
 });
 
 test("personaHold broker_wedged selects fallback inside the settlement transaction", async () => {

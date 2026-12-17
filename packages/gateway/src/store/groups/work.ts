@@ -254,6 +254,13 @@ export interface WorkAttemptAdmissionLane {
 	readonly fallbackPayload: ChatMessagePayload | null;
 }
 
+const DURABLE_PERSONA_HOLD_REASONS: ReadonlySet<string> = new Set(["quarantined_turn"]);
+
+/** Holds that cannot clear without breaking immutable broker quarantine or operator recovery. */
+export function isDurablePersonaHoldReason(reason: string | undefined): boolean {
+	return reason !== undefined && DURABLE_PERSONA_HOLD_REASONS.has(reason);
+}
+
 export type WorkAttemptAdmission = WorkAttemptAdmissionPersona | WorkAttemptAdmissionLane;
 export interface WorkAttemptSettleResult {
 	readonly runtime: WorkAttemptRuntime;
@@ -264,6 +271,7 @@ export interface WorkAttemptSettleResult {
 
 export interface WorkAttemptSettleChecks {
 	readonly personaSessionExists?: boolean;
+	readonly personaSessionBound?: boolean;
 	readonly personaMessageExists?: boolean;
 	readonly laneParentAvailable?: boolean;
 }
@@ -975,15 +983,17 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
 						);
 					}
-					if (silent && !checks.personaSessionExists) {
+					const personaBound = checks.personaSessionBound ?? checks.personaSessionExists;
+					if (silent && (!personaBound || isDurablePersonaHoldReason(admission.holdReason))) {
 						// A proven-silent report has no chat route, and an unbound persona
-						// parent has no inbound destination; settle deterministically instead
-						// of retrying a report that can never be admitted.
+						// parent or immutable quarantine hold has no admissible inbound
+						// destination; settle deterministically instead of retrying forever.
 						decision = "suppressed";
 					} else {
 						const refused =
 							Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
-						// Keep the staged output open for the reconciliation loop to retry.
+						// Keep the staged output open for the reconciliation loop to retry
+						// transient refusals without falling back to chat.
 						if (silent && refused) return undefined;
 						decision = refused ? "fallback" : "reported";
 						if (refused) fallbackPayload = admission.fallbackPayload;
