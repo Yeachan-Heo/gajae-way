@@ -1,5 +1,47 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixes
+- **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)
+
+## [0.5.4] - 2026-12-13
+
+### Features
+- **work**: `gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]` (and the `work.dispose` RPC) records an audited terminal disposition for an unbound `awaiting_operator` lane with a settled attempt. It is accounting, not task success or report delivery, and never closes a session; an identical retry returns the original disposition. Migrates the database to schema 44 (#941, #944)
+- **monitors**: An importable producer recipe for change-driven webhooks (`scripts/change-driven-monitor.ts`): it skips a run only on complete trusted proof that nothing changed since a verified processed checkpoint, and records every skip (#940, #948)
+
+### Fixes
+- **gateway**: Reclaim free database pages with incremental vacuum (one-time `VACUUM` on first open, then bounded steps while more than 25% of pages are free), report page and freelist counts in the census, and keep context row ids stable through it, which migrates the database to schema 45; routine retention progress is logged at info level (#678, #680)
+- **gateway**: Once an origin's poisoned-create rotation budget is spent, hold `session.create` (`session_create_held`) instead of sending a new create on every retry (#909)
+- **gateway**: Judge the broker heartbeat by its observed advance on the monotonic clock, so a stepping wall clock no longer makes a healthy broker look stale (#912, #913)
+- **gateway**: Give the dead-session sweep probe its own pool queue budget, so a busy gjc command pool no longer times the probe out before it runs, and keep sweeps from overlapping (#928)
+- **gateway**: Tell Discord sessions which directories the adapter uploads `MEDIA:` files from; the adapter reports its `mediaDirectories` in the hello (#731, #923)
+- **monitors**: Opt-in `Idempotency-Key` for webhooks with a durable admission receipt: a duplicate returns the original event, a changed payload answers 409, and `GET` on the same route reads the receipt (#947, #952)
+- **monitors**: After a binding moved, author a failed turn again only when every member of the original batch has durable no-send evidence for the old session and operation (#910, #918)
+- **monitors**: Validate a cron schedule on write, and skip an invalid stored monitor at start instead of exiting (#724, #726)
+- **memory**: Capture up to 16,000 code points of user and reply text in the daily log and mark any cut with `[cut: N more characters]` (#906)
+- **cli**: `gajaeway work retire <name>` exits 1 when the retirement is refused (#666, #954)
+
+### Docs
+- **monitors**: Evaluate the safety and resident cost of reclaiming idle monitor hosts (#953)
+
+## [0.5.3] - 2026-11-29
+
+### Fixes
+- **gateway**: Include the thread root in a thread's first turn context (#890, #891), and keep a thread open when its root's mention arrived as an edit (#888)
+- **gateway**: Keep confirmed recent replies scoped to their canonical origin when a thread has no root (#900)
+- **gateway**: Hold a saved turn whose result is not a completed authoring turn (refusal, `max_tokens`, cancellation, missing receipt) instead of delivering its body, and probe the given-up backlog one operation per sweep behind a durable cursor so it no longer delays open events (#827)
+- **gateway**: Keep owner identity independent of a channel's `ownerTarget`, falling back to the adapter-reported owners when the target has no peer (#901, #902), and reject explicit owners on non-chat targets (#904)
+- **gateway**: Keep one pre-send compaction barrier per session, and after repeated unresolved runs rotate the epoch to a fresh session with one notice to the origin (#875)
+- **gateway**: An uncorrelated end or idle broadcast no longer resets a turn's stall handling (#879) or extends a request's activity lease (#882)
+- **gateway**: End a preset model failure that is not transient after a bounded number of attempts instead of retrying forever (#895, #896)
+- **gateway**: Retire size-rolled monitor sessions with GJC's idle-fenced `session.close` (`ifIdle: true`); a busy session keeps its retirement record for a later pass. The broker operation journal records the idle-fenced close as its own kind, which migrates the database to schema 43 (#874)
+- **gateway**: Pass `GAJAEWAY_HOME` to broker sessions so `gajaeway` inside a session reaches the live home; `broker.env` may no longer set it, and the broker systemd unit no longer imports `broker.env` (#881)
+- **cli**: Flip the GJC pin only after the broker restart succeeds (#876, #878), and keep the flip when a manual restart started the new broker but its verification failed (#883, #884)
+- **memory**: Index subject-named axes as trees, and report every entry dropped by a cap (#893)
+- **release**: Build release binaries with Bun 1.4.4, because Bun 1.4.0 left darwin-arm64 binaries with invalid signatures that macOS killed on launch (0.4.4 through 0.5.2); every darwin binary is now re-signed, verified, and launched before packaging (#889)
+
 ## [0.5.2] - 2026-11-23
 
 ### Deps
