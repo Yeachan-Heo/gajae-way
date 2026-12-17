@@ -410,7 +410,11 @@ export async function wire(socketPath: string) {
 		},
 	});
 	const send = (value: unknown) => socket.write(`${JSON.stringify(value)}\n`);
-	send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	await eventually(
 		() => frames,
 		(items) => items.some((frame) => frame.type === "negotiated"),

@@ -34,7 +34,7 @@ This restart-required boolean skips only default creation, not the monitor runti
 
 `instruction` is the per-monitor execution instruction. The authoring prompt opens by telling the event session to do the work with its tools before replying, then gives the instruction as the `Task:` line, followed by the built-in maintenance guidance for its event types. The JSON `{eventId, note}` response contract comes last, and the note must report what was actually done and found with at least one concrete evidence marker not already in the event contract (a command result, changed-file path, commit SHA, issue/PR number, URL, or numeric result), not restate the task (#369, #632). The instruction is optional (at most 4000 characters); a monitor without one falls back to the built-in maintenance guidance, and with neither the prompt has no task line and the session only writes a receipt note. Write it as prose sentences, not a tag bundle: it reaches the authoring session verbatim.
 
-Destination and pings are typed fields, never part of the event type or the instruction. `channelTarget.origin` is where authored notes are delivered; `channelTarget.mentionUserIds` (Discord snowflakes or Slack `U…`/`W…` ids; other platforms reject it) are prefixed to every delivered note as `<@id>` by the gateway, so the author never has to remember who to ping. `reportTo` identifies a chat or loopback conversation whose persona session should also receive each reportable authored note as a durable internal report. When a monitor has a `channelTarget` and `reportTo` is not explicitly provided, it defaults to `channelTarget.origin`. Silent outputs and contract-only echoes suppressed by channel delivery are not injected. This is context injection, not a chat delivery: it lets the conversation session know what the separate monitor session did, without posting another message to the channel. To suppress the internal report while keeping channel delivery, explicitly set `reportTo: null`. To inject into a different conversation, explicitly set `reportTo: { platform, kind, conversationId }`. Monitor execution origins are not valid report targets. Keep `eventTypes` short, stable identifiers that are safe to group by.
+Destination and pings are typed fields, never part of the event type or the instruction. `channelTarget.origin` is where authored notes are delivered; `channelTarget.mentionUserIds` (Discord snowflakes or Slack `U…`/`W…` ids; other platforms reject it) are prefixed to every delivered note as `<@id>` by the gateway, so the author never has to remember who to ping. Optional `reportTo` identifies a chat or loopback conversation whose persona session should also receive each reportable authored note as a durable internal report. Silent outputs and contract-only echoes suppressed by channel delivery are not injected. This is context injection, not a chat delivery: it lets the conversation session know what the separate monitor session did, without posting another message to the channel. `reportTo` may match `channelTarget.origin`; omitting it preserves the existing behavior. Monitor execution origins are not valid report targets. Keep `eventTypes` short, stable identifiers that are safe to group by.
 
 `procedureFiles` (optional, at most 8) lists the procedure/doctrine files the monitor follows, relative to `$GAJAEWAY_HOME/workspace` (`memory/ops/...` reaches the memory corpus through the workspace link). The event-type session is long-lived and never re-reads files it saw at session start, so these files are re-read from disk at **every** firing and their current content goes into that firing's authoring prompt. A doctrine edit therefore takes effect on the very next firing, without a session roll or restart. Each file is inlined up to 24 KiB; a larger one is versioned and the session is told to read it from disk. Paths must stay inside the workspace (symlinks may resolve into the memory corpus only); a missing or escaping file is reported, not fatal.
 
@@ -98,6 +98,8 @@ A gateway stop waits a bounded 10 seconds for in-flight authoring turns. A turn 
 The admission log occurs before propagation. Systematic state is held in the gateway database (`monitor_event` stages such as `admitted`, `batched`, `dispatched`, `authored`, `failed`, and the terminal `skipped`); the authored note is separately persisted and fed to the Markdown-memory closure queue. This dual logging preserves both operational history and human-readable memory.
 
 The stale-event reaper only handles events still owing an authoring turn: `admitted`, `batched`, `dispatched`, or `failed`, with no authored output, live lease, or saved authoring-turn pointer. It marks eligible events older than 24 hours (measured from `updated_at`) `failed_no_retry`. Authored events awaiting memory or delivery, including delivery-pending events, are not reaped. Since age is based on `updated_at`, a retry resets the stale-age window; `firedAt` remains the original event/fire time.
+
+Keep the entire JSON report for a batch under 16 KiB of UTF-8, including event IDs and JSON syntax. Summarize long results and link to details. The gateway reads the authoring operation's result, not the session's latest message. If the broker truncates the result, the gateway retains the operation for recovery rather than repeating completed work. A permanently truncated result cannot be delivered through that query.
 
 ## Session context: native compaction and the safety net
 
@@ -173,12 +175,16 @@ Monitor authoring uses the same broker-bound `SessionPort` and its request/respo
 
 ## Burst policies
 
-Burst handling is per monitor and event type. The default is `coalesce`.
+Burst handling is per monitor and event type. The default is `coalesce`. To keep compact reports within the 16 KiB operation-result limit, bursts larger than 200 events are authored in successive turns of at most 200 events each. The full JSON response for each turn must still fit within 16 KiB.
 
 - `coalesce`: collect a short 250 ms batch and author each event together.
 - `dedupe`: retain only distinct JSON payloads in that batch; duplicate arrivals are marked `deduped`.
 - `serialize`: dispatch each event immediately, one submission at a time.
 - `drop`: within an existing short batch, retain the newest event.
+
+For scheduled cron slots, the gateway waits for a prompt result only until the next scheduled fire after the newest slot in the batch, in the configured timezone. Time spent queued for the origin or relay capacity counts against this deadline. A fresh slot already past its deadline can still submit once on available capacity without waiting for the result. If capacity runs out before submission, reconciliation can retry the unsent slot. A turn holding the origin for a full period logs `monitor_origin_blocked` once. The deadline ends the gateway wait, not the host operation: recovery checks the original operation for a completed result without waiting another period. Manual submissions batch separately and retain their existing waits, as do persona and lane turns.
+
+With `overlap: queue` and `burstPolicy: coalesce`, an unattempted scheduled slot that has aged past its next fire while waiting for the origin yields to the newest queued slot of the same monitor and event type in another batch. The older event remains visible as `skipped` with `skipped_by` pointing to its successor. The successor prompt includes `coalescedSlots` (oldest skipped timestamp and count) for one report covering the window. Same-batch catch-up slots retain their individual identities. Use `serialize` to author every admitted slot separately.
 
 ## Webhook ingress security
 
@@ -236,6 +242,68 @@ Bearer authentication is unchanged. For keyed HMAC requests the signed bytes are
 Receipts persist in the existing SQLite `meta` table in the event admission transaction. There is no schema migration, time-based expiry or automatic pruning, including after event-history retention. Records therefore grow with admitted keys. Explicit audited pruning with a producer retention agreement is a follow-up; deleting keys prematurely would permit duplicate admission. Monitor removal revokes its route and does not transfer receipts to a replacement monitor.
 
 ## CLI
+
+### Continuous coverage accounting
+
+Webhook monitors may opt into `continuousCoverage: true` (default false). Every
+admission then requires `payload.coverage` with explicit `from` and `to` bounds,
+for example `{"coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}`.
+Bounds are canonical UTC timestamps and describe a half-open interval `[from,to)`;
+malformed, missing or inverted bounds are rejected before admission. They are a
+producer's coverage contract, not a range inferred from polling time or prose.
+
+`failed` and `failed_no_retry` retain durable gaps, their original intervals,
+failure references, remaining ranges and recovery claims in `monitor.inspect.coverage`.
+On startup and each reconciliation sweep, a terminal successful event for the
+same monitor and event type subtracts only its explicitly declared range. Partial
+coverage splits the remainder. A successful unrelated poll, elapsed time and
+`[SILENT]` alone do not resolve a gap. A bounded poll without a delivery target
+must persist a nonempty, non-silent note to count as success. Otherwise its
+interval remains an unverified gap eligible for escalation and backfill.
+No recovery action or external side effect is replayed by coverage accounting.
+
+Previously reconciled successes also count against later gaps of the same type.
+Recorded socket evidence applies to current and later gaps across event types
+on that monitor, but only within the verified interval.
+Overlap skips and unmet contracts leave gaps, not successful evidence.
+An unresolved `failed_no_retry`, `skipped` or `contract_unmet` gap queues one metadata-only intervention to the
+monitor's configured `reportTo`, atomically with its durable escalation claim.
+Backfill is checked first; a fully reconciled gap produces no intervention.
+Without `reportTo`, the gap stays discoverable and unclaimed. Disabling a monitor
+does not erase already admitted obligations; disabled and non-continuous monitors
+do not acquire new obligations. History and claims remain after resolution.
+
+Removal is blocked until pending work succeeds or its gaps are resolved with
+evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
+claims, and concatenate remaining ranges and claims by gap event ID across pages.
+Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
+admissions; rollback requires restoring the corresponding pre-upgrade database.
+
+The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
+`from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
+conflicting reuse of a claim ID and is idempotent on identical retries.
+Invalid or conflicting claims, invalid `monitor.test` coverage bounds, and
+coverage-blocked `monitor.remove` requests return `invalid_params` with a reason.
+Like
+`monitor.settle`, its trust boundary is the local socket's filesystem permissions
+and hello negotiation, not a separate operator credential. Unlike `monitor.settle`,
+it rejects connections that declared adapter metadata in hello with `unauthorized`,
+before validating parameters or writing coverage claims. This is a guard against
+adapter misuse, not an authenticated operator role: hello metadata is self-reported,
+and omitting adapter metadata does not prove operator identity. Socket access must
+therefore remain restricted to trusted processes.
+The caller is responsible for verifying the referenced
+evidence before asserting bounded backfill or supersession.
+
+Native cron, script and watcher monitors cannot opt in: their current payloads do
+not establish explicit coverage bounds. To migrate a scheduled check, use a
+scheduled external producer that persists its source checkpoint and posts bounded
+payloads to a webhook monitor. Never derive coverage solely from the wall clock.
+A change-driven producer's local skip receipt is not automatically gateway proof;
+unresolved gateway gaps must prevent skipping, or be reconciled with bounded
+verified evidence through the operator RPC. Trusted native scheduled-producer
+bounds remain separate follow-up work.
 
 `monitors add` returns the monitor ID and effective `reportTo` when configured. Omit `reportTo` to follow a chat or loopback delivery target as it changes, specify an origin to pin it, or set it to `null` for one-way notifications. The `monitors list` table shows `review` for a delivery target with no report destination or explicit opt-out. Legacy monitors keep their existing behavior until you set `reportTo` or update their delivery target.
 

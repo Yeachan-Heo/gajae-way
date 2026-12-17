@@ -319,6 +319,7 @@ export interface CronSink {
 /**
  * Cron trigger driven by a durable per-monitor cursor. Every sweep replays all
  * slots since that cursor, bounded by policy rather than a fixed lookback.
+ * The initial sweep admits synchronously before returning; fire must not wait for authoring.
  */
 export function startCron(
 	schedule: string,

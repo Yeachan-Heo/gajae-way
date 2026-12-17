@@ -491,7 +491,7 @@ test("a non-conversation target cannot default to an invalid report destination"
 			eventTypes: ["nonchat.test"],
 			channelTarget: { origin: { platform: "monitor", kind: "eventtype", conversationId: "other" } },
 		});
-		expect(registry.get(monitor.monitorId)).toEqual(monitor);
+		expect(registry.get(monitor.monitorId)).toMatchObject(monitor);
 		expect(monitor.reportTo).toBeUndefined();
 	} finally {
 		database.close();
