@@ -1658,38 +1658,52 @@ export class PersonaSessionManager {
 		const actors: OriginActor[] = [];
 		const candidates = [...origins].map((originKey) => this.#actor(originKey));
 		for (const actor of candidates) actor.markObserverDiscoveryPending();
-		await this.#sweepActors("recover", candidates, async (actor) => {
-			await actor.recover();
-			await actor.reconcile();
-			// Admission is ordinary mailbox work and must proceed even if another origin fails.
-			await sweepControl(async () => await actor.admit());
-			actors.push(actor);
-		});
+		let recoveryFailure: { readonly error: unknown } | undefined;
+		try {
+			await this.#sweepActors("recover", candidates, async (actor) => {
+				await actor.recover();
+				await actor.reconcile();
+				// Admission is ordinary mailbox work and must proceed even if another origin fails.
+				await sweepControl(async () => await actor.admit());
+				actors.push(actor);
+			});
+		} catch (error) {
+			recoveryFailure = { error };
+		}
 		// Recovery and inbox admission never wait for a full-index discovery read.
 		// Capture bindings before the read; an epoch or broker change makes the hint
 		// unusable. This local snapshot is discarded at the end of this pass.
 		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
 		const generation = this.brokerGeneration;
-		const inactive = [...bindings.values()].some(Boolean)
-			? await this.#sweep.run(async () => await this.#port.observerSnapshot?.(), {
-					slotAcquireTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
-				})
-			: undefined;
-		await this.#sweepActors("observer_discovery", actors, async (actor) => {
-			try {
-				const before = bindings.get(actor.originKey);
-				const current = actor.observerDiscoveryBinding();
-				const skipDiscovery =
-					generation === this.brokerGeneration &&
-					before !== undefined &&
-					current?.sessionId === before.sessionId &&
-					current?.epoch === before.epoch &&
-					inactive?.has(before.sessionId) === true;
-				await actor.recoverObserver(skipDiscovery);
-			} finally {
-				actor.clearObserverDiscoveryPending();
-			}
-		});
+		let discoveryFailure: { readonly error: unknown } | undefined;
+		try {
+			const inactive = [...bindings.values()].some(Boolean)
+				? await this.#sweep.run(async () => await this.#port.observerSnapshot?.(), {
+						slotAcquireTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+					})
+				: undefined;
+			await this.#sweepActors("observer_discovery", actors, async (actor) => {
+				try {
+					const before = bindings.get(actor.originKey);
+					const current = actor.observerDiscoveryBinding();
+					const skipDiscovery =
+						generation === this.brokerGeneration &&
+						before !== undefined &&
+						current?.sessionId === before.sessionId &&
+						current?.epoch === before.epoch &&
+						inactive?.has(before.sessionId) === true;
+					await actor.recoverObserver(skipDiscovery);
+				} finally {
+					actor.clearObserverDiscoveryPending();
+				}
+			});
+		} catch (error) {
+			discoveryFailure = { error };
+		}
+		// Observer discovery is best effort for the actors that did recover; the
+		// recovery failure remains the caller-visible failure for this pass.
+		if (recoveryFailure) throw recoveryFailure.error;
+		if (discoveryFailure) throw discoveryFailure.error;
 		// Deferred origins are admitted by their next inbound message or the next sweep.
 	}
 

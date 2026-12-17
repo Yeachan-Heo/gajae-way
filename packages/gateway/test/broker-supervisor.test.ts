@@ -1067,6 +1067,20 @@ test("bounded CLI output stops the child while consuming stdout beyond the byte 
 	}
 });
 
+test("injected CLI runner receives the stdout ceiling and oversized returns still fail", async () => {
+	const seen: Array<{ readonly maxStdoutBytes?: number }> = [];
+	const value = client({
+		command: async (_args, options) => {
+			seen.push({ ...(options?.maxStdoutBytes === undefined ? {} : { maxStdoutBytes: options.maxStdoutBytes }) });
+			return { exitCode: 0, stdout: "A".repeat(64), stderr: "" };
+		},
+	});
+	await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 32 })).rejects.toBeInstanceOf(
+		GjcCliOutputLimitError,
+	);
+	expect(seen).toEqual([{ maxStdoutBytes: 32 }]);
+});
+
 test("relay stdout and stderr are decoded independently: a multibyte character split across stdout chunks survives interleaved stderr and stderr EOF", async () => {
 	// A JSON frame carrying Korean text, cut in the middle of "가" (3 bytes) at a
 	// chunk boundary, with a stderr line delivered between the two halves and

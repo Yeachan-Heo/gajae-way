@@ -865,7 +865,16 @@ export class GlobalGjcClient {
 	): Promise<CliResult> {
 		const remaining = Math.max(1, timeout);
 		if (this.#options.command) {
-			const result = await bounded(this.#options.command(args, { timeoutMs: remaining, priority }), remaining);
+			const result = await bounded(
+				this.#options.command(args, {
+					timeoutMs: remaining,
+					priority,
+					...(maxStdoutBytes === undefined ? {} : { maxStdoutBytes }),
+				}),
+				remaining,
+			);
+			// Defense in depth: the runner must enforce the ceiling while consuming
+			// stdout, but an injected runner that ignores it still cannot return it.
 			if (maxStdoutBytes !== undefined && Buffer.byteLength(result.stdout) > maxStdoutBytes)
 				throw new GjcCliOutputLimitError(maxStdoutBytes);
 			return result;

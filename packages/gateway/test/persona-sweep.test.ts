@@ -460,6 +460,46 @@ test("one recovery failure does not suppress admission of another origin's pendi
 	expect(database!.inbox.pendingOrigins()).toContain(failing.key);
 });
 
+test("one recovery failure still runs observer discovery and keeps the autonomous-run notice", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port, 1);
+	const origin = origins[0]!;
+	const sessionId = port.sends[0]!.sessionId;
+	// The restarted binding still has an autonomous run active on its live host.
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const failing = sweepOrigin(99);
+	enqueueAt(failing, "pending-failure", "binding fails");
+	const bindTurn = database!.inbox.bindTurn.bind(database!.inbox);
+	database!.inbox.bindTurn = (tx, input) => {
+		if (input.originKey === failing.key) throw new Error("injected inbox bind failure");
+		return bindTurn(tx, input);
+	};
+	await expect(manager!.recover()).rejects.toThrow("injected inbox bind failure");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer discovery did not attach a tail for the recovered origin").toBeDefined();
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(() => noticeTimers.length === 1, "autonomous run end notice was lost");
+	noticeTimers.shift()!();
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"autonomous run end notice was not enqueued",
+	);
+});
+
 test("automatic reset retains sweep scope only for retired-host reads", async () => {
 	const port = new CountingReadPort();
 	const [origin] = await restartWithRunningTurns(port, 1);
