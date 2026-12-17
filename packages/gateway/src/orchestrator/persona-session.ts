@@ -5614,6 +5614,7 @@ class OriginActor {
 		}
 		// Persist before observer, tail, status or lifecycle cleanup can yield.
 		if (!persistStalledExit(this.#manager.database, bound.stallExitOwner ?? exitOwner, result.outcome)) return false;
+		this.#resolveOwedOnGatewayExit(bound.sessionId);
 		const firstHostTermination = !bound.stallHostTerminated;
 		bound.stallHostTerminated = true;
 		if (this.#observer?.sessionId === bound.sessionId) await this.#closeObserver("host_terminated");

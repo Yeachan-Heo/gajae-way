@@ -7465,8 +7465,12 @@ test("an agent-run report waits for an unsettled yielded turn, then consumes its
 	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
 });
 
-for (const outcome of ["terminated", "already_gone"] as const)
-	test(`confirmed stalled-host exit (${outcome}) closes an active observer before unavailable post-stop probes`, async () => {
+for (const [outcome, owed] of [
+	["terminated", false],
+	["already_gone", false],
+	["terminated", true],
+] as const)
+	test(`confirmed stalled-host exit (${outcome}) closes an active observer before unavailable post-stop probes${owed ? ", settling an owed yield report (#993)" : ""}`, async () => {
 		const f = await agentObserverFixture();
 		const active = manager!;
 		enqueue("joined-turn", "continue the work");
@@ -7516,9 +7520,17 @@ for (const outcome of ["terminated", "already_gone"] as const)
 			attaches++;
 			return await attach(input);
 		};
+		// An earlier yield still owes its continuation's report when the gateway cuts the host off.
+		if (owed) database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
 		await active.tick(KEY);
 		await active.reconcile(KEY);
 		expect(exited).toBe(true);
+		if (owed) {
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+			expect(
+				f.logs.some((line) => line.startsWith("agent_run_owed_resolved") && line.includes("reason=gateway_exit")),
+			).toBe(true);
+		}
 		expect(f.logs.some((line) => line.startsWith("stalled_turn_post_stop_status_unavailable "))).toBe(true);
 		expect(database!.inbox.turnRow(joined.opRef)).toMatchObject({
 			turn_state: "done",
