@@ -49,7 +49,8 @@ export type RestartState = "queued" | "running" | "ok" | "stale" | "failed" | "i
 export interface RestartDrainLease {
 	readonly superseded: AbortSignal;
 	assertActive(): Promise<void>;
-	cancel(options?: { readonly transferOnly?: boolean }): Promise<void>;
+	/** Injected test seams may return void; real gateway leases resolve cancelled or transferred. */
+	cancel(options?: { readonly transferOnly?: boolean }): Promise<"cancelled" | "transferred"> | Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -552,14 +553,11 @@ async function prepareGatewayRestartDrain(
 			);
 			if (cancelOptions?.transferOnly) {
 				if (result.transferred !== true) throw new Error("gateway did not confirm restart-drain ownership transfer");
-				return;
+				return "transferred";
 			}
-			if (result.cancelled !== true)
-				throw new Error(
-					result.transferred === true
-						? "gateway transferred the restart drain to an owner restart"
-						: "gateway did not confirm restart-drain cancellation",
-				);
+			if (result.cancelled === true) return "cancelled";
+			if (result.transferred === true) return "transferred";
+			throw new Error("gateway did not confirm restart-drain cancellation");
 		},
 		close: async () => {
 			offSuperseded();
@@ -713,9 +711,16 @@ export interface RecoverRestartStackOptions {
 
 function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
 	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	const explicitRecovery = brokerStep?.brokerRecoveryState === "recovery_required";
+	const preparedBroker = receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
+	// Match the gateway classifier: only a finalized failed/stale receipt with a
+	// terminal failed/stale broker step and no explicit marker is uncommitted.
+	const finalizedUncommittedFailure =
+		(receipt.state === "failed" || receipt.state === "stale") &&
+		(brokerStep?.result === "failed" || brokerStep?.result === "stale") &&
+		!explicitRecovery;
 	return (
-		(brokerStep?.brokerRecoveryState === "recovery_required" ||
-			(receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped")) &&
+		(explicitRecovery || (preparedBroker && !finalizedUncommittedFailure)) &&
 		!receipt.steps.some((step) => step.label === "dev.gajaeway.gateway" && step.result === "ok")
 	);
 }
@@ -1044,7 +1049,7 @@ async function runRestartStackWithLease(
 	try {
 		for (const step of receipt.steps) {
 			if (restartDrain?.superseded.aborted) {
-				receipt.state = "indeterminate";
+				if (receipt.state !== "failed" && receipt.state !== "stale") receipt.state = "indeterminate";
 				receipt.detail ??= "gateway restart drain was superseded by an owner restart";
 				if (brokerStopSucceeded && !mutation.gatewayVerified) markBrokerRecoveryRequired(receipt, receipt.detail, now);
 			}
@@ -1507,7 +1512,25 @@ async function releaseRestartDrain(
 	}
 	if (restartDrain !== undefined) {
 		try {
-			await restartDrain.cancel();
+			const outcome = await restartDrain.cancel();
+			if (outcome === "transferred") {
+				const recoveryRequired = brokerRecoveryRequired(receipt);
+				if (recoveryRequired) {
+					markBrokerRecoveryRequired(
+						receipt,
+						receipt.detail ?? "broker replacement handed off before replacement gateway verification",
+						options.now ?? Date.now,
+					);
+				}
+				receipt.state = recoveryRequired ? "indeterminate" : "failed";
+				receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+				receipt.detail =
+					"gateway restart drain was handed off to an owner restart" +
+					(recoveryRequired
+						? "; committed broker replacement remains fenced; full-stack operator recovery is required until the replacement gateway is verified"
+						: "");
+				await writeReceipt(options.home, receipt);
+			}
 		} catch (error) {
 			receipt.state = "indeterminate";
 			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();

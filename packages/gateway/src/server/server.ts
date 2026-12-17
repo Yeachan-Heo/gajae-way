@@ -644,9 +644,16 @@ function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string):
 		}
 	}
 	const preparedBroker = record.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
+	// Only an explicitly finalized failed/stale replacement with a terminal
+	// failed/stale broker step proves no broker mutation was committed. Missing,
+	// corrupt, running, or indeterminate evidence stays conservatively committed.
+	const finalizedUncommittedFailure =
+		(record.state === "failed" || record.state === "stale") &&
+		(brokerStep?.result === "failed" || brokerStep?.result === "stale") &&
+		!brokerRecoveryMarker;
 	return {
 		state: "matching",
-		committed: !gatewayVerified && (brokerRecoveryMarker || preparedBroker),
+		committed: !gatewayVerified && (brokerRecoveryMarker || (preparedBroker && !finalizedUncommittedFailure)),
 		brokerVerified,
 		gatewayVerified,
 	};
