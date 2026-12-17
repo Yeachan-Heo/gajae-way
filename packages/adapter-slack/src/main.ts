@@ -51,6 +51,7 @@ import {
 import {
 	classifyRecoveryFailure,
 	clearAttempt,
+	forgetPendingDeliveryConfirm,
 	loadRecoveryCursors,
 	pruneKnownDms,
 	pruneParticipatedThreads,
@@ -66,6 +67,7 @@ import {
 	recoveryCursorPath,
 	rememberKnownDm,
 	rememberParticipatedThread,
+	rememberPendingDeliveryConfirm,
 	saveRecoveryCursors,
 } from "./recovery";
 import { SlackRootTexts } from "./root-text";
@@ -366,6 +368,8 @@ export interface SlackPostedMessages {
 	settleFileShare?(deliveryId: string): void;
 	/** Drops a share event remembered for an upload that failed. */
 	forgetFileShare?(deliveryId: string): void;
+	/** Retries durable late confirmations after a gateway (re)connect or restart. */
+	flushPending?(): Promise<void>;
 }
 
 export async function settleSlackDelivery(
@@ -453,18 +457,33 @@ export async function settleSlackDelivery(
 				// A fold changes what the live message says.
 				if (outcome.kind === "folded" || outcome.kind === "replayed")
 					posted?.remember(message.origin, outcome.message.channel, outcome.message.ts, outcome.message.text, threadTs);
+				const platformMessageId = slackMessageId(outcome.message.channel, outcome.message.ts);
+				const topLevelIds = outcome.message.topLevel?.length
+					? [
+							...new Set([
+								...outcome.message.topLevel.map((chunk) => slackMessageId(chunk.channel, chunk.ts)),
+								platformMessageId,
+							]),
+						]
+					: [];
 				await gateway.request("delivery.confirm", {
 					deliveryId,
-					platformMessageId: slackMessageId(outcome.message.channel, outcome.message.ts),
+					platformMessageId,
+					...(topLevelIds.length > 1 ? { platformMessageIds: topLevelIds } : {}),
+					...(outcome.kind === "folded" || (outcome.kind === "replayed" && live.hasMultipleParts(message.turnId))
+						? { contextText: outcome.message.text }
+						: {}),
 				});
 				return;
 			}
 		}
 		// Every chunk must stay in the same Slack thread, not just the first chunk.
 		let firstChunkSent: { channel: string; ts: string } | undefined;
+		const topLevelChunkIds: string[] = [];
 		for (const chunk of chunkSlackMessage(text)) {
 			const sent = await api.postMessage(channel, chunk, threadTs);
 			if (!firstChunkSent) firstChunkSent = sent;
+			if (threadTs === undefined) topLevelChunkIds.push(slackMessageId(sent.channel || channel, sent.ts));
 			// Every chunk is recorded for reactions; only the first can be a thread root.
 			posted?.remember(
 				message.origin,
@@ -481,6 +500,7 @@ export async function settleSlackDelivery(
 			platformMessageId: firstChunkSent
 				? slackMessageId(firstChunkSent.channel || channel, firstChunkSent.ts)
 				: undefined,
+			...(topLevelChunkIds.length > 1 ? { platformMessageIds: topLevelChunkIds } : {}),
 		});
 	} catch (error) {
 		await gateway.request("delivery.fail", {
@@ -763,6 +783,7 @@ export class ReconnectingGateway implements GatewayClientLike {
 		// Queued edits first: a backfilled message must not overtake an edit the
 		// user made before the link came back. Recovery starts once they drained.
 		const generation = this.#connectionGeneration;
+		void this.posted?.flushPending?.().catch(() => {});
 		void this.#drainEdits().then(() => {
 			if (this.#client === client && generation === this.#connectionGeneration) this.onConnected?.();
 		});
@@ -1145,8 +1166,10 @@ export async function startSlackAdapter(
 	// Upload returns no ts. A share event can land before the upload answers or after the
 	// delivery was confirmed; both orderings feed the same delivery id -> platform message id link.
 	const fileShareEvents = new Map<string, string>();
+	const pendingFileShareIds = new Map<string, string>();
 	const settledFileDeliveries = new LruSet(10_000);
 	const roots = new SlackRootTexts(api, (text) => normalizeSlackText(text, directory));
+	let flushPendingFileShareConfirms: (() => Promise<void>) | undefined;
 	const posted: SlackPostedMessages = {
 		remember: (origin, channel, ts, text, threadTs) => {
 			rememberOrigin(slackMessageId(channel, ts), origin);
@@ -1160,6 +1183,7 @@ export async function startSlackAdapter(
 		},
 		settleFileShare: (deliveryId) => void settledFileDeliveries.addIfAbsent(deliveryId),
 		forgetFileShare: (deliveryId) => void fileShareEvents.delete(deliveryId),
+		flushPending: () => flushPendingFileShareConfirms?.() ?? Promise.resolve(),
 	};
 	const gateway = new ReconnectingGateway(
 		config.gatewaySocket ?? join(adapterHome(), "gateway.sock"),
@@ -1172,31 +1196,6 @@ export async function startSlackAdapter(
 		live,
 		posted,
 	);
-	// The bot's own file share is never admitted, and its upload returned no ts: Slack's message event
-	// is the first sight of it. Its logical origin comes from the upload that posted it, never from
-	// where it sits; an own share with no recorded upload stays unknown (channel fallback).
-	const rememberOwnFileShare = (message: SlackInboundMessage): void => {
-		const own = message.user === identity.botUserId || (identity.botId && message.bot_id === identity.botId);
-		if (!own || !message.files?.length || !message.channel || !message.ts) return;
-		const messageId = slackMessageId(message.channel, message.ts);
-		if (!parseSlackMessageId(messageId)) return;
-		for (const file of message.files) {
-			const claimed = file.id ? fileShares.claimShare(file.id) : undefined;
-			if (!claimed) continue;
-			rememberOrigin(messageId, claimed.origin);
-			if (!claimed.deliveryId) return;
-			if (settledFileDeliveries.has(claimed.deliveryId)) {
-				void gateway
-					.request("delivery.confirm", { deliveryId: claimed.deliveryId, platformMessageId: messageId })
-					.catch((error: unknown) => log.error(`Slack file share confirm failed: ${errorText(error)}`));
-			} else {
-				fileShareEvents.delete(claimed.deliveryId);
-				fileShareEvents.set(claimed.deliveryId, messageId);
-				if (fileShareEvents.size > 10_000) fileShareEvents.delete(fileShareEvents.keys().next().value as string);
-			}
-			return;
-		}
-	};
 	const ingress = new OrderedIngress();
 	const imageBudget = new ImagePreparationBudget();
 	const prepareImages = (files: SlackFileCarrier["files"]) =>
@@ -1246,6 +1245,86 @@ export async function startSlackAdapter(
 		if (!state) return;
 		const next = change(cursors ?? state);
 		if (next !== (cursors ?? state)) persist(next);
+	};
+	const mutateAndPersist = async (change: (state: RecoveryCursorState) => RecoveryCursorState): Promise<void> => {
+		await mutate(change);
+		await cursorSaves;
+	};
+	let pendingConfirmFlush: Promise<void> | undefined;
+	const flushPendingConfirms = (): Promise<void> => {
+		if (pendingConfirmFlush) return pendingConfirmFlush;
+		pendingConfirmFlush = (async () => {
+			for (;;) {
+				const state = await ensureCursors();
+				if (!state || !gateway.connected) return;
+				const pending = Object.entries(cursors?.pendingDeliveryConfirms ?? state.pendingDeliveryConfirms);
+				if (pending.length === 0) return;
+				let acknowledged = 0;
+				for (const [deliveryId, platformMessageId] of pending) {
+					try {
+						await gateway.request("delivery.confirm", { deliveryId, platformMessageId });
+					} catch (error) {
+						log.error(`Slack file share confirm failed: ${errorText(error)}`);
+						return;
+					}
+					await mutateAndPersist((current) => forgetPendingDeliveryConfirm(current, deliveryId, platformMessageId));
+					const fileId = pendingFileShareIds.get(deliveryId);
+					if (fileId) {
+						pendingFileShareIds.delete(deliveryId);
+						fileShares.ackShare(fileId);
+					}
+					acknowledged += 1;
+				}
+				if (acknowledged === 0) return;
+			}
+		})()
+			.catch((error: unknown) => log.error(`Slack file share confirm flush failed: ${errorText(error)}`))
+			.finally(() => {
+				pendingConfirmFlush = undefined;
+			});
+		return pendingConfirmFlush;
+	};
+	flushPendingFileShareConfirms = flushPendingConfirms;
+	// The bot's own file share is never admitted, and its upload returned no ts: Slack's message event
+	// is the first sight of it. Its logical origin comes from the upload that posted it, never from
+	// where it sits; an own share with no recorded upload stays unknown (channel fallback).
+	const rememberOwnFileShare = (message: SlackInboundMessage): Promise<void> | undefined => {
+		const own = message.user === identity.botUserId || (identity.botId && message.bot_id === identity.botId);
+		if (!own || !message.files?.length || !message.channel || !message.ts) return;
+		const messageId = slackMessageId(message.channel, message.ts);
+		if (!parseSlackMessageId(messageId)) return;
+		return (async () => {
+			for (const file of message.files ?? []) {
+				const claimed = file.id ? fileShares.peekShare(file.id) : undefined;
+				if (!claimed) continue;
+				rememberOrigin(messageId, claimed.origin);
+				if (!claimed.deliveryId) {
+					if (file.id) fileShares.ackShare(file.id);
+					return;
+				}
+				const deliveryId = claimed.deliveryId;
+				if (settledFileDeliveries.has(deliveryId)) {
+					if (file.id) {
+						pendingFileShareIds.set(deliveryId, file.id);
+						if (pendingFileShareIds.size > 500)
+							pendingFileShareIds.delete(pendingFileShareIds.keys().next().value as string);
+					}
+					await mutateAndPersist((state) => rememberPendingDeliveryConfirm(state, deliveryId, messageId));
+					await flushPendingConfirms();
+					const pending = (cursors ?? (await ensureCursors()))?.pendingDeliveryConfirms ?? {};
+					if (pending[deliveryId] !== messageId && file.id) {
+						pendingFileShareIds.delete(deliveryId);
+						fileShares.ackShare(file.id);
+					}
+				} else {
+					fileShareEvents.delete(deliveryId);
+					fileShareEvents.set(deliveryId, messageId);
+					if (fileShareEvents.size > 10_000) fileShareEvents.delete(fileShareEvents.keys().next().value as string);
+					if (file.id) fileShares.ackShare(file.id);
+				}
+				return;
+			}
+		})();
 	};
 	const rememberDm = (message: SlackInboundMessage): Promise<void> => {
 		if (!isSlackDmChannel(message.channel, message.channel_type)) return Promise.resolve();
@@ -1297,7 +1376,10 @@ export async function startSlackAdapter(
 				envelope.subtype === "message_changed" && envelope.message
 					? { ...envelope.message, channel: envelope.channel }
 					: envelope;
-			if (envelope.subtype !== "message_changed") rememberOwnFileShare(message);
+			if (envelope.subtype !== "message_changed") {
+				const fileShare = rememberOwnFileShare(message);
+				if (fileShare) await fileShare;
+			}
 			const admitted = decideInbound(message, identity, directory, config.channels);
 			if (!admitted) return;
 			const messageId = slackMessageId(message.channel, message.ts);
@@ -1449,6 +1531,7 @@ export async function startSlackAdapter(
 	let eventsSuspect: EventsSuspect | undefined;
 	const recoverMissedMessages = async (): Promise<boolean> => {
 		if (!gateway.connected) return false;
+		await flushPendingConfirms();
 		const loaded = await ensureCursors();
 		if (!loaded) return false;
 		const nowMs = now();

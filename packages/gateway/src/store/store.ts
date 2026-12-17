@@ -204,6 +204,7 @@ export class Store {
 			note("monitor_events", monitors.events);
 			note("monitor_slots", monitors.slots);
 			note("deliveries", this.outbox.sweep(tx, cutoffs));
+			note("message_id_aliases", this.inbox.sweepAliases(tx, batch));
 			note("lane_reports", this.work.sweep(tx, cutoffs));
 			let journalDeleted = this.journal.sweep(tx, cutoffs);
 			const remainingBudget = batch - journalDeleted;

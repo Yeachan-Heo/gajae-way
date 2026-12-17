@@ -1594,6 +1594,57 @@ test("a file share event arriving after upload confirmation still attaches the d
 	}
 });
 
+test("a failed late file-share confirmation is retained and replayed after an adapter restart", async () => {
+	const { mkdir, mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
+	const home = await mkdtemp(join(tmpdir(), "slack-file-share-retry-"));
+	const f = await fixture();
+	let restartedAdapter: Awaited<ReturnType<typeof fixture>> | undefined;
+	try {
+		await mkdir(join(home, "retry"));
+		const path = join(home, "retry", "reply.txt");
+		await writeFile(path, "retry");
+		const file = { path: await realpath(path), name: "reply.txt", size: 5 };
+		f.api.uploadFile = async (_channel, _upload, _threadTs, _comment, onReserved?: (fileId: string) => void) => {
+			onReserved?.("F4");
+		};
+		for (const handler of f.client.handlers) handler(delivery({ deliveryId: "retry-file", file }));
+		for (let i = 0; i < 100 && !f.client.requests.some((request) => request.verb === "delivery.confirm"); i++)
+			await Bun.sleep(5);
+		f.client.failure = new Error("gateway unavailable");
+		await f.event({
+			...inbound({ ts: "1700000006.000001", text: "", user: "UBOT" }),
+			subtype: "file_share",
+			files: [{ id: "F4", name: "reply.txt" }],
+		});
+		const persisted = await loadRecoveryCursors(f.recoveryCursorPath);
+		expect(persisted.pendingDeliveryConfirms["retry-file"]).toBe("C1:1700000006.000001");
+		f.socket.stop();
+		f.client.failure = undefined;
+
+		restartedAdapter = await fixture(undefined, { autoRecover: false, recoveryCursorPath: f.recoveryCursorPath });
+		for (
+			let i = 0;
+			i < 200 &&
+			!restartedAdapter.client.requests.some(
+				(request) =>
+					request.verb === "delivery.confirm" &&
+					(request.params as { platformMessageId?: string }).platformMessageId === "C1:1700000006.000001",
+			);
+			i++
+		)
+			await Bun.sleep(5);
+		expect(restartedAdapter.client.requests.filter((request) => request.verb === "delivery.confirm")).toContainEqual({
+			verb: "delivery.confirm",
+			params: { deliveryId: "retry-file", platformMessageId: "C1:1700000006.000001" },
+		});
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).pendingDeliveryConfirms["retry-file"]).toBeUndefined();
+	} finally {
+		f.socket.stop();
+		restartedAdapter?.socket.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("Slack reaction request rejection does not reconnect the healthy client", async () => {
 	const log = spyOn(console, "error").mockImplementation(() => {});
 	try {

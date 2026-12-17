@@ -1642,11 +1642,47 @@ function confirmedDeliveryRootRow(
 	};
 }
 
+function recordConfirmedDeliveryRoots(
+	store: Store,
+	tx: WriteTx,
+	delivery: DeliveryRow,
+	params: {
+		readonly platformMessageId?: string;
+		readonly platformMessageIds?: readonly string[];
+		readonly contextText?: string;
+	},
+): void {
+	const ids = new Set<string>();
+	if (params.platformMessageId) ids.add(params.platformMessageId);
+	for (const id of params.platformMessageIds ?? []) if (typeof id === "string" && id.length > 0) ids.add(id);
+	let primaryTarget: string | undefined;
+	for (const id of ids) {
+		const existing = store.inbox.lookupMessageIdAlias(id, delivery.originKey);
+		const target = existing ?? `post/${delivery.deliveryId}`;
+		if (id === params.platformMessageId) primaryTarget = target;
+		store.inbox.recordMessageIdAlias(tx, id, target, delivery.originKey);
+	}
+	if (params.contextText !== undefined && params.contextText.length > 0) {
+		const target = primaryTarget ?? `post/${delivery.deliveryId}`;
+		store.inbox.contextUpsert(tx, {
+			messageId: target,
+			originKey: delivery.originKey,
+			authorName: "you",
+			body: params.contextText,
+			receivedAt: delivery.createdAt,
+		});
+	}
+}
+
 function confirmAndSettleMonitorDelivery(
 	store: Store,
 	deliveryId: string,
 	stage: "delivered" | "authored",
-	platformMessageId?: string,
+	rootParams: {
+		readonly platformMessageId?: string;
+		readonly platformMessageIds?: readonly string[];
+		readonly contextText?: string;
+	} = {},
 ): "unknown" | "transitioned" | "already_terminal" {
 	return store.transaction((tx) => {
 		const delivery = store.outbox.get(deliveryId);
@@ -1655,8 +1691,7 @@ function confirmAndSettleMonitorDelivery(
 			if (delivery.state === "confirmed") {
 				// A late adapter confirmation (e.g. Slack's own file_share event after upload.confirm)
 				// may attach the platform message id to an already-confirmed delivery.
-				if (platformMessageId)
-					store.inbox.recordMessageIdAlias(tx, platformMessageId, `post/${deliveryId}`, delivery.originKey);
+				recordConfirmedDeliveryRoots(store, tx, delivery, rootParams);
 				const fileContext = fileDeliveryContext(delivery);
 				if (fileContext) store.inbox.contextRecord(tx, fileContext);
 				repairPostContextInConfirm(store, tx, delivery);
@@ -1665,9 +1700,7 @@ function confirmAndSettleMonitorDelivery(
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
-		if (platformMessageId) {
-			store.inbox.recordMessageIdAlias(tx, platformMessageId, `post/${deliveryId}`, delivery.originKey);
-		}
+		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams);
 		const fileContext = fileDeliveryContext(delivery);
 		if (fileContext) store.inbox.contextRecord(tx, fileContext);
 		repairPostContextInConfirm(store, tx, delivery);
@@ -2008,7 +2041,14 @@ async function handleRequest(
 			return;
 		}
 		case "delivery.confirm": {
-			const params = request.params as { deliveryId?: unknown; platformMessageId?: unknown } | undefined;
+			const params = request.params as
+				| {
+						deliveryId?: unknown;
+						platformMessageId?: unknown;
+						platformMessageIds?: unknown;
+						contextText?: unknown;
+				  }
+				| undefined;
 			const id = params?.deliveryId;
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
@@ -2019,7 +2059,15 @@ async function handleRequest(
 			);
 			const authoredEvents = batchEvents.filter((row) => row.stage === "authored").map((row) => row.event_id);
 			const platformMessageId = typeof params?.platformMessageId === "string" ? params.platformMessageId : undefined;
-			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered", platformMessageId);
+			const platformMessageIds = Array.isArray(params?.platformMessageIds)
+				? params.platformMessageIds.filter((value): value is string => typeof value === "string" && value.length > 0)
+				: undefined;
+			const contextText = typeof params?.contextText === "string" ? params.contextText : undefined;
+			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered", {
+				...(platformMessageId ? { platformMessageId } : {}),
+				...(platformMessageIds ? { platformMessageIds } : {}),
+				...(contextText !== undefined ? { contextText } : {}),
+			});
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
 			if (confirmOutcome === "transitioned") {

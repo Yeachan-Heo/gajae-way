@@ -1629,6 +1629,74 @@ test("a file delivery confirms context and a late platform alias resolves as thr
 	client.close();
 });
 
+test("live reply confirms map every chunk and update the root context to the rendered aggregate", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-live-root-", {
+		"slack:C1": { engagement: "mention-open" },
+	});
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const key = originKey(origin);
+	const seedDelivery = (deliveryId: string, text: string) => {
+		const payload = { deliveryId, turnId: "turn-live", origin, role: "assistant", text, final: false };
+		store.transaction((tx) => {
+			store.outbox.enqueue(tx, {
+				deliveryId,
+				turnId: payload.turnId,
+				originKey: key,
+				payloadJson: JSON.stringify(payload),
+			});
+			store.outbox.markInflight(tx, deliveryId);
+		});
+	};
+	seedDelivery("live-1", "starting");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-live-open",
+		verb: "delivery.confirm",
+		params: {
+			deliveryId: "live-1",
+			platformMessageId: "C1:9.000",
+			platformMessageIds: ["C1:8.000", "C1:9.000"],
+		},
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias("C1:8.000", key)).toBe("post/live-1");
+	expect(store.inbox.lookupMessageIdAlias("C1:9.000", key)).toBe("post/live-1");
+
+	seedDelivery("live-2", "middle");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-live-fold",
+		verb: "delivery.confirm",
+		params: {
+			deliveryId: "live-2",
+			platformMessageId: "C1:9.000",
+			contextText: "starting\n\nmiddle",
+		},
+	});
+	await waitFor(client.frames, 3);
+	expect(store.inbox.lookupMessageIdAlias("C1:9.000", key)).toBe("post/live-1");
+	expect(store.inbox.contextRowByMessage(key, "post/live-1")?.body).toBe("starting\n\nmiddle");
+
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-live-root",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "slack", kind: "thread", conversationId: "C1:8.000", parentId: "C1" },
+			messageId: "ask-live-root",
+			text: "@bot what did you say?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]).toContain("starting\n\nmiddle");
+	client.close();
+});
+
 test("platform message ID alias enables thread root lookup for gateway-posted messages", async () => {
 	database = await open();
 	const db = database!;

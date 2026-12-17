@@ -46,6 +46,19 @@ export class SlackFileShares {
 		};
 	}
 
+	/** The origin and delivery id of the live upload that reserved this file id, without consuming it. */
+	peekShare(fileId: string): FileShareClaim | undefined {
+		this.#prune();
+		const entry = this.#pending.get(fileId);
+		if (!entry) return undefined;
+		return { origin: entry.origin, ...(entry.deliveryId === undefined ? {} : { deliveryId: entry.deliveryId }) };
+	}
+
+	/** Drops a claimed share once its gateway confirmation was acknowledged. */
+	ackShare(fileId: string): void {
+		this.#pending.delete(fileId);
+	}
+
 	/** The origin and delivery id of the live upload that reserved this file id, consumed. */
 	claimShare(fileId: string): FileShareClaim | undefined {
 		this.#prune();

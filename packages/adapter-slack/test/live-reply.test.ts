@@ -309,8 +309,14 @@ test("settleSlackDelivery folds a streaming turn into one message", async () => 
 	expect(api.updates.map((update) => update[2])).toEqual(["starting\n\nmiddle", "starting\n\nmiddle\n\ndone"]);
 	expect(gateway.requests).toEqual([
 		{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:1.001" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "d2", platformMessageId: "C1:1.001" } },
-		{ verb: "delivery.confirm", params: { deliveryId: "d3", platformMessageId: "C1:1.001" } },
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "d2", platformMessageId: "C1:1.001", contextText: "starting\n\nmiddle" },
+		},
+		{
+			verb: "delivery.confirm",
+			params: { deliveryId: "d3", platformMessageId: "C1:1.001", contextText: "starting\n\nmiddle\n\ndone" },
+		},
 	]);
 });
 
@@ -486,5 +492,33 @@ test("every chunk of a long live opening is reported as it lands, even when a la
 	expect(landed).toEqual([
 		{ channel: "C1", ts: "1.001", text: expect.any(String) },
 		{ channel: "C1", ts: "1.002", text: expect.any(String) },
+	]);
+});
+
+test("a long top-level live opening confirms every chunk id as a possible thread root", async () => {
+	const api = new LiveApi();
+	const live = tracker(api);
+	const gateway = new Gateway();
+	const long = "x".repeat(SLACK_MESSAGE_LIMIT + 10);
+	const outcome = await settleSlackDelivery(
+		gateway,
+		api,
+		delivery({ text: long, deliveryId: "d1", final: false }),
+		console,
+		undefined,
+		undefined,
+		live,
+	);
+	expect(outcome).toBeUndefined();
+	expect(api.posts).toHaveLength(2);
+	expect(gateway.requests).toEqual([
+		{
+			verb: "delivery.confirm",
+			params: {
+				deliveryId: "d1",
+				platformMessageId: "C1:1.002",
+				platformMessageIds: ["C1:1.001", "C1:1.002"],
+			},
+		},
 	]);
 });
