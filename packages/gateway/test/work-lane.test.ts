@@ -592,6 +592,62 @@ test("#934 recovery backfills a v3 open hold before silent settlement exactly on
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
+test("#945 same-attempt hold refresh updates retained no-target receipt before recovery", async () => {
+	let ownerHeld: string | undefined = "operator hold";
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1, personaHold: () => ownerHeld });
+	const ownerSession = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), ownerSession));
+	const attempt = await started(f);
+	await f.manager.stop();
+	const legacy = { ...f.job(), schemaVersion: 3, state: "awaiting_operator" as const };
+	delete legacy.holdEvents;
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, { ...legacy, laneKey: laneJobIdentity("a").laneKey, json: JSON.stringify(legacy) }),
+	);
+	await f.restart();
+	await f.manager.recover();
+	expect(f.job().holdEvents).toHaveLength(1);
+	const initial = f.job().holdEvents![0]!;
+	expect(initial).toMatchObject({
+		opRef: attempt.opRef,
+		routing: "no_target",
+		execution: "unproven",
+		observationActive: true,
+	});
+	expect(initial.body).toContain("Execution: unproven; observation active");
+	expect(f.job().retainedReports).toEqual([
+		expect.objectContaining({ id: initial.id, state: "retained", body: initial.body }),
+	]);
+	await f.manager.stop();
+	ownerHeld = undefined;
+	f.port.complete(attempt.opRef, "[SILENT]");
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "failed", receiptState: "present", error: { code: "sdk_failed", message: "terminal failure" } },
+		summaryCompleted: true,
+	});
+	await f.restart();
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	const refreshed = f.job().holdEvents![0]!;
+	expect(refreshed).toMatchObject({
+		id: initial.id,
+		opRef: attempt.opRef,
+		routing: "no_target",
+		execution: "ended",
+		observationActive: false,
+	});
+	expect(refreshed.body).toContain("Execution: ended; observation inactive");
+	expect(f.job().retainedReports).toEqual([
+		expect.objectContaining({ id: initial.id, state: "retained", body: refreshed.body }),
+	]);
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	await f.manager.reports({ name: "a", action: "recover", id: initial.id });
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	const recovered = f.db.inbox.pendingOldest(originKey(origin))!;
+	expect(recovered.body).toContain("Execution: ended; observation inactive");
+	expect(recovered.body).not.toContain("Execution: unproven; observation active");
+});
+
 test("#934 unresolved execution keeps observation and fencing with an owned private hold", async () => {
 	const f = await fixture({ pollMs: 1 });
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));

@@ -163,6 +163,13 @@ function retainedReportFromHold(event: LaneHoldEventRecord, originRefJson?: stri
 		...(originRefJson === undefined ? {} : { originRefJson }),
 	};
 }
+function refreshedRetainedReportFromHold(
+	report: RetainedLaneReportRecord,
+	event: LaneHoldEventRecord,
+): RetainedLaneReportRecord {
+	if (report.state !== "retained") return report;
+	return { ...report, ...retainedReportFromHold(event, report.originRefJson) };
+}
 
 /** Reconstruct a captured route only when it still targets the authorized persona origin. */
 function persistedReportOriginRefJson(
@@ -3255,14 +3262,19 @@ export class WorkLaneManager {
 			`[lane ${name}] ${job.state}: Automatic continuation stopped.\nReason: ${reason}\nOwner: ${owner?.kind === "persona" ? owner.originKey : owner?.kind === "lane" ? owner.name : "missing"}\nExecution: ${execution}; observation ${observationActive ? "active" : "inactive"}.\nNext safe action: ${nextAction}${report ? `\nAttempt: ${report}` : ""}`,
 			2048,
 		);
-		if (existing)
+		if (existing) {
+			const event = { ...existing, reason, body: text, execution, observationActive, nextAction };
+			const stored = retainedMap.get(id);
+			if (stored) retainedMap.set(id, refreshedRetainedReportFromHold(stored, event));
+			const refreshedReports = [...retainedMap.values()];
 			return {
 				...retained,
-				holdEvents: [
-					...history.slice(0, -1),
-					{ ...existing, reason, body: text, execution, observationActive, nextAction },
-				],
+				holdEvents: [...history.slice(0, -1), event],
+				...(refreshedReports.length > 0 || retained.retainedReports !== undefined
+					? { retainedReports: refreshedReports }
+					: {}),
 			};
+		}
 		let routing: "admitted" | "no_target" = privateReportId ? "admitted" : "no_target";
 		if (
 			!privateReportId &&
@@ -3346,19 +3358,21 @@ export class WorkLaneManager {
 					console.error(`work_hold_nudge_failed reportId=${id}`);
 				});
 			});
+		const nextRetainedReports =
+			routing === "no_target"
+				? retainedReports.some((report) => report.id === id)
+					? retainedReports.map((report) =>
+							report.id === id ? refreshedRetainedReportFromHold(report, event) : report,
+						)
+					: [
+							...retainedReports,
+							retainedReportFromHold(event, retainedReportOriginRefJson(runtime?.parent ?? null, owner)),
+						]
+				: undefined;
 		return {
 			...retained,
 			holdEvents: [...history, event].slice(-32),
-			...(routing === "no_target"
-				? {
-						retainedReports: retainedReports.some((report) => report.id === id)
-							? retainedReports
-							: [
-									...retainedReports,
-									retainedReportFromHold(event, retainedReportOriginRefJson(runtime?.parent ?? null, owner)),
-								],
-					}
-				: {}),
+			...(nextRetainedReports === undefined ? {} : { retainedReports: nextRetainedReports }),
 		};
 	}
 	async #drainLaneReports(parentName: string): Promise<void> {
