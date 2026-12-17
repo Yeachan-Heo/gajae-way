@@ -506,6 +506,78 @@ test("observer snapshot: an inactive snapshot still consumes completion evidence
 	expect(closed).toBeGreaterThan(enqueued);
 });
 
+test("observer snapshot: an older inactive hint still recovers settled owed-report host exit", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const send = port.sends[0]!;
+	const binding = database!.bindings.getSessionRecord(origin!.key)!;
+	const logs: string[] = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	database!.core.metaSet(`agent_run_owed:${origin!.key}`, JSON.stringify([send.sessionId, binding.epoch, send.opRef]));
+	// The host exited while the gateway was down and the snapshot's idle stamp
+	// predates this discovery pass, so it is not completion evidence.
+	port.setSessionState(send.sessionId, { live: false });
+	port.observerSnapshot = async () => inactiveSnapshot([send.sessionId], 1);
+	await manager!.recover();
+	expect(database!.core.metaGet(`agent_run_owed:${origin!.key}`)).toBeUndefined();
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued ") && line.includes("reason=host_gone"))).toBe(
+		true,
+	);
+	expect(readsFor(port, send.sessionId)).toContain(`liveness:${send.sessionId}`);
+});
+
+test("observer snapshot: unknown non-exclusive liveness keeps discovery pending and owes state intact", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const send = port.sends[0]!;
+	const binding = database!.bindings.getSessionRecord(origin!.key)!;
+	const logs: string[] = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	const owedKey = `agent_run_owed:${origin!.key}`;
+	database!.core.metaSet(owedKey, JSON.stringify([send.sessionId, binding.epoch, send.opRef]));
+	port.setSessionState(send.sessionId, { live: true });
+	port.hostJobs.set(send.sessionId, [{ id: "background-job", type: "task", label: "still running" }]);
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	let idleAt = 0;
+	port.liveness = async () => ({
+		live: undefined,
+		disowned: false,
+		activity: { state: "idle", at: idleAt || 1 },
+	});
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	idleAt = Date.now();
+	gate.resolve();
+	await recovering;
+	expect(logs.some((line) => line.startsWith("agent_run_notice_"))).toBe(false);
+	expect(database!.core.metaGet(owedKey)).toBeDefined();
+	expect(database!.inbox.hasPendingAgentRunNotice(origin!.key)).toBe(false);
+	expect(port.tailsOf(send.sessionId)).toHaveLength(0);
+
+	// Retry the same discovery window: remove the debt so only the retained
+	// completion evidence can enqueue the report after confirmed host exit.
+	database!.core.metaDelete(owedKey);
+	await Bun.sleep(2);
+	port.hostJobs.delete(send.sessionId);
+	port.setSessionState(send.sessionId, { live: false });
+	port.liveness = async () => ({
+		live: false,
+		disowned: false,
+		activity: { state: "idle", at: idleAt },
+	});
+	port.observerSnapshot = async () => new Map();
+	await manager!.recover();
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(true);
+});
+
 test("observer snapshot: shared sweep-slot deadline expires and falls back to exact reads", async () => {
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port, 2);

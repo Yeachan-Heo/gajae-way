@@ -5399,20 +5399,24 @@ class OriginActor {
 		if (!this.#manager.port.liveness) return true;
 		// Only omits observer discovery. It neither changes binding/host state nor
 		// authorizes retirement, replay, rebind or any other lifecycle operation.
-		if (skipDiscovery && this.observerDiscoveryBinding()) return true;
+		// A settled owed report still needs exact host-exit recovery.
+		if (skipDiscovery && !owedHere && this.observerDiscoveryBinding()) return true;
 		const discoverySince = this.#observerDiscoverySince;
 		const discoveryTurnSerial = this.#observerDiscoveryTurnSerial;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
 			const active = live.activity?.state !== undefined && live.activity.state !== "idle";
-			const completedWhileDiscovering = this.#completedWhileDiscovering(
-				live.activity,
-				discoverySince,
-				discoveryTurnSerial,
-			);
-			if (live.live === false) this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
-			if (live.live !== true || live.disowned) {
-				if (!completedWhileDiscovering) return true;
+			const confirmedHostExit = live.live === false && !live.disowned;
+			const confirmedLive = live.live === true && !live.disowned;
+			const completedWhileDiscovering =
+				(confirmedLive || confirmedHostExit) &&
+				this.#completedWhileDiscovering(live.activity, discoverySince, discoveryTurnSerial);
+			if (confirmedHostExit) this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
+			if (!confirmedLive) {
+				// Unknown or non-exclusive liveness is not completion evidence and
+				// keeps discovery pending for retry; disowned or confirmed host exit
+				// leaves no host to discover.
+				if (!completedWhileDiscovering) return confirmedHostExit || live.disowned;
 				this.#observerDiscoveryCompleted = {
 					sessionId: binding.sessionId,
 					epoch: binding.epoch,
