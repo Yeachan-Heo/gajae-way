@@ -1740,8 +1740,43 @@ test("#968: submission-phase failures retry with bounded backoff before one fail
 	expect(database!.inbox.turnRow(last.opRef)).toMatchObject({ state: "done", turn_state: "done" });
 });
 
+function manualRetryTiming(clock: { now: number }) {
+	const timers = new Map<object, { work: () => void; delay: number }>();
+	return {
+		timers,
+		timing: {
+			now: () => clock.now,
+			setTimeout: (work: () => void, delay: number) => {
+				const id = {};
+				timers.set(id, { work, delay });
+				return id;
+			},
+			clearTimeout: (id: unknown) => {
+				timers.delete(id as object);
+			},
+		},
+	};
+}
+
+async function fireNextManualTimer(
+	timers: Map<object, { work: () => void; delay: number }>,
+	clock: { now: number },
+	port: ScriptedSessionPort,
+	failures: string[],
+) {
+	await eventually(() => timers.size > 0 || failures.length > 0, "manual retry timer was not scheduled");
+	if (failures.length > 0) return;
+	const entry = [...timers.entries()].sort((a, b) => a[1].delay - b[1].delay)[0]!;
+	timers.delete(entry[0]);
+	const beforeSends = port.sends.length;
+	clock.now += entry[1].delay;
+	entry[1].work();
+	await eventually(() => port.sends.length > beforeSends || failures.length > 0, "manual retry timer did not progress");
+}
+
 test("#968: submission retries stop at the deadline and report one failure notice", async () => {
 	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
 	const port = new ScriptedSessionPort({
 		onSend: (input, scripted) => {
 			clock.now += 31_000;
@@ -1749,11 +1784,118 @@ test("#968: submission retries stop at the deadline and report one failure notic
 		},
 	});
 	const failures: string[] = [];
-	await harness(port, { failure: (message) => failures.push(message) }, undefined, { now: () => clock.now });
-	await settleFailedInbound(port, "busy-deadline");
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, { ...timing, now: () => clock.now });
+	enqueue("busy-deadline", "busy-deadline");
+	await manager!.notifyInbound(KEY);
+	for (let step = 0; step < 5 && failures.length === 0; step++)
+		await fireNextManualTimer(timers, clock, port, failures);
+	await eventually(() => manager!.state(KEY) === "idle" && failures.length === 1, "deadline failure did not settle");
 
 	expect(port.sends).toHaveLength(3);
 	expect(failures).toHaveLength(1);
+});
+
+test("#968: restart preserves pending submission retry backoff before dispatch", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	let sends = 0;
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => {
+			sends++;
+			if (sends === 1) scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY);
+			else scripted.complete(input.opRef, "answer after restart");
+		},
+	});
+	const failures: string[] = [];
+	const terminal: string[] = [];
+	await harness(
+		port,
+		{ failure: (message) => failures.push(message), terminal: (text) => terminal.push(text) },
+		undefined,
+		{ ...timing, submissionRetryDelayMs: 5_000 },
+	);
+	enqueue("restart-backoff", "restart-backoff");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "retry timer was not scheduled");
+	expect(port.sends).toHaveLength(1);
+	expect(timers.size).toBe(1);
+
+	await manager!.stop();
+	timers.clear();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 5_000,
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onTerminal: ({ text }) => {
+				terminal.push(text);
+			},
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	await eventually(() => timers.size > 0, "recovery did not arm the persisted retry delay");
+	expect(port.sends).toHaveLength(1);
+	expect([...timers.values()].map((timer) => timer.delay)).toEqual([5_000]);
+	await fireNextManualTimer(timers, clock, port, failures);
+	await eventually(() => terminal.length === 1 && manager!.state(KEY) === "idle", "restarted retry did not complete");
+
+	expect(port.sends).toHaveLength(2);
+	expect(terminal).toEqual(["answer after restart"]);
+	expect(failures).toEqual([]);
+});
+
+test("#968: restart after the submission retry deadline reports one failure without sending", async () => {
+	const clock = { now: 1_000 };
+	const { timers, timing } = manualRetryTiming(clock);
+	const port = new ScriptedSessionPort({
+		onSend: (input, scripted) => scripted.fail(input.opRef, "Prompt submission failed.", SUBMISSION_BUSY),
+	});
+	const failures: string[] = [];
+	await harness(port, { failure: (message) => failures.push(message) }, undefined, {
+		...timing,
+		submissionRetryDelayMs: 5_000,
+	});
+	enqueue("restart-expired", "restart-expired");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => timers.size === 1, "expired retry timer was not scheduled");
+	expect(port.sends).toHaveLength(1);
+	await manager!.stop();
+	timers.clear();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		submissionRetryDelayMs: 5_000,
+		...timing,
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	clock.now += 70_000;
+	await manager.recover();
+	await eventually(() => manager!.state(KEY) === "idle" && failures.length === 1, "expired retry did not report");
+
+	expect(port.sends).toHaveLength(1);
+	expect(failures).toEqual([
+		"submission_retry_expired: the host stayed busy through the retry deadline; send the request again",
+	]);
 });
 
 test("#424: a failure outside the submission phase is reported without a re-send", async () => {
