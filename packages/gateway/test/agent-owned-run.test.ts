@@ -548,6 +548,39 @@ test("a continuation that finishes while the gateway is down is reported after r
 	expect(f.replies()).toHaveLength(1);
 }, 15_000);
 
+test("a continuation whose lifecycle a relay gap swallowed is still reported once (#993)", async () => {
+	let yields = 0;
+	let onYield = () => {};
+	const f = await fixture(
+		0,
+		"최종 보고",
+		128,
+		"seed",
+		(prompt) => {
+			if (!prompt.includes("[Gateway notice]") || yields > 0) return undefined;
+			yields++;
+			onYield();
+			return "task";
+		},
+		50,
+	);
+	onYield = () => f.host.setRunningJobs(f.sessionId, 2);
+	f.wake();
+	await until(() => f.notices()[0]?.turn_state === "done");
+	await Bun.sleep(100);
+	expect(f.notices()).toHaveLength(1);
+	// The relay drops; the reviews finish and the continuation runs and ends unseen.
+	f.host.loseRelays(f.sessionId);
+	f.host.setRunningJobs(f.sessionId, 0);
+	f.wake();
+	await until(() => f.replies().length === 1);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.db.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
+	await Bun.sleep(300);
+	expect(f.notices()).toHaveLength(2);
+	expect(f.replies()).toHaveLength(1);
+}, 15_000);
+
 test("an owed continuation is not reported while the host's activity is unknown, and is reported once (#993)", async () => {
 	let yields = 0;
 	let onYield = () => {};

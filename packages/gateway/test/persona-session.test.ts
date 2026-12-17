@@ -3270,6 +3270,40 @@ test("a recorded yield is re-derived after its relay evidence was lost, without 
 	expect(logs.some((line) => line.startsWith("terminal_text_unrecoverable"))).toBe(false);
 });
 
+test("a gateway restart between yield classification and settlement settles the recorded yield (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port);
+	await manager!.stop();
+	// The previous gateway classified the yield and stopped before completing the trigger.
+	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([first.sessionId, 0, first.opRef]));
+	port.pending.add(first.opRef);
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	manager = new PersonaSessionManager({
+		database: database!,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger }) => ({
+			text: trigger.body,
+			onTerminal: ({ text }) => {
+				terminal.push(text);
+			},
+			onFailure: ({ error }) => {
+				failures.push(error.message);
+			},
+		}),
+	});
+	await manager.recover();
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "recorded yield was held");
+	expect(terminal).toEqual(["[SILENT]"]);
+	expect(failures).toEqual([]);
+	expect(
+		logs.some((line) => line.includes("reason=operation_uncertain") || line.includes("terminal_missing_receipt")),
+	).toBe(false);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("reason=recorded"))).toBe(true);
+});
+
 test("a recorded yield whose answer arrives after all delivers it and clears the debt (#993)", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { terminal, failures, first } = await wedgedHarness(port);

@@ -3296,6 +3296,12 @@ class OriginActor {
 			this.#logRecoveryHoldOnce(turn, "operation_state_unknown");
 			return;
 		}
+		const recordedYield =
+			status.status.status === "terminal_ok" &&
+			status.status.outcome?.reason === "end_turn" &&
+			status.status.receiptState === "missing" &&
+			agentRunOwedOpRef(this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)), sessionId, turn.epoch) ===
+				turn.opRef;
 		const authorityShifted =
 			first.failed ||
 			second.failed ||
@@ -3326,7 +3332,9 @@ class OriginActor {
 			operation: {
 				status: status.status.status,
 				...(status.status.receiptState ? { receiptState: status.status.receiptState } : {}),
-				supervisorState: projectOpState(status.status),
+				// A recorded yield ended without a receipt by design, so its terminal
+				// status is decidable: settle it instead of holding the trigger (#993).
+				supervisorState: recordedYield ? "completed" : projectOpState(status.status),
 			},
 			lane: {
 				// Persona side effects are durable ledger deliveries keyed by tail event;
@@ -4900,7 +4908,11 @@ class OriginActor {
 			if (!jobs && !active && !owedHere) return;
 			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			if (active) this.#observer!.active = true;
-			if (owedHere) this.#observer!.owed = true;
+			if (owedHere) {
+				// Nothing was watching while the gateway was down.
+				this.#observer!.owed = true;
+				this.#observer!.lost = true;
+			}
 			await this.sweepObserver(this.#manager.now());
 		} catch (error) {
 			this.#manager.log(
@@ -5104,15 +5116,16 @@ class OriginActor {
 				this.#observerLifecycle("agent_end");
 			if (
 				observer.owed &&
+				(!observer.tail || observer.lost) &&
 				observer.firstEndAt === undefined &&
 				!observer.active &&
 				!running &&
 				live?.activity?.state === "idle" &&
 				!this.#current
 			) {
-				// A yielded turn's continuation finished while no gateway was watching:
-				// the host is affirmatively idle with no jobs left, so report it now.
-				// Unknown activity is not idle; keep observing instead (#993).
+				// A yielded turn's continuation may have run while nothing was watching
+				// (downtime or a relay gap): the host is affirmatively idle with no jobs
+				// left, so report it now. Unknown activity is not idle (#993).
 				observer.owed = false;
 				observer.firstEndAt = now;
 				observer.batchId = randomUUID();
@@ -6547,6 +6560,17 @@ class OriginActor {
 				!bound.detached && bound.brokerGeneration === this.#manager.brokerGeneration ? bound.tail : undefined,
 				"settled",
 			);
+			// The yield's continuation report is owed through this observer, so a
+			// relay gap that swallows its lifecycle can still be inferred (#993).
+			if (
+				agentRunOwedOpRef(
+					this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+					bound.sessionId,
+					bound.epoch,
+				) === bound.turn.opRef &&
+				this.#observer
+			)
+				this.#observer.owed = true;
 			const early = bound.earlyAgentRunLifecycle ?? [];
 			bound.earlyAgentRunLifecycle = undefined;
 			// Evidence received from this broker generation stays valid after its relay
