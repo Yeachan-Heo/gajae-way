@@ -478,18 +478,11 @@ export class WorkLaneManager {
 					!admission.holdReason &&
 					checks.personaSessionExists &&
 					!checks.personaMessageExists;
-				record = this.#recordHold(
-					tx,
-					current.sessionKey.slice("work/task/".length),
-					record,
-					{
-						...current,
-						...patch,
-						decision: current.decision,
-					},
-					admission?.kind === "persona" ? admission.row.body : admission?.report.body,
-					reuse ? current.reportId : undefined,
-				);
+				record = this.#recordHold(tx, current.sessionKey.slice("work/task/".length), record, {
+					runtime: { ...current, ...patch, decision: current.decision },
+					report: admission?.kind === "persona" ? admission.row.body : admission?.report.body,
+					privateReportId: reuse ? current.reportId : undefined,
+				});
 				const event = record.holdEvents?.at(-1);
 				if (reuse && event?.id === current.reportId && admission?.kind === "persona")
 					admission = {
@@ -1776,8 +1769,7 @@ export class WorkLaneManager {
 					terminal =
 						result.operationRef === opRef &&
 						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						(result.status.status === "terminal_ok" || result.status.status === "failed") &&
-						result.status.receiptState === "present";
+						hasTerminalReceipt(result.status);
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
@@ -2745,7 +2737,9 @@ export class WorkLaneManager {
 				reason,
 				runtime.opRef,
 				output,
-				facts,
+				facts?.checkStatus?.status === "red" && (job.state === "awaiting_operator" || job.state === "stalled")
+					? { ...facts, checkStatus: { ...facts.checkStatus, failingChecks: [] } }
+					: facts,
 				runtime.terminal?.status,
 				false,
 				runtime.terminal?.refusalCode,
@@ -3015,7 +3009,13 @@ export class WorkLaneManager {
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const effects = this.#db.transaction((tx): ChecksReportEffects => {
-			this.#putJob(name, settled, tx, text);
+			// Both the diagnostic escalation and ordinary report contain CI-controlled names.
+			// Build the owner prompt independently from typed cycle facts.
+			const holdReason =
+				outcome.kind === "failed"
+					? `awaiting_checks failed: checks=red after ${cycle.retries} re-steers; pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha.slice(0, 12)}`
+					: undefined;
+			this.#putJob(name, settled, tx, { holdReason });
 			// A privately admitted intervention replaces this internal checks
 			// report. Preserve existing sanitized fallback behavior otherwise.
 			if (
@@ -3084,9 +3084,14 @@ export class WorkLaneManager {
 		});
 		return payload;
 	}
-	#putJob(name: string, job: LaneJobRecord, tx?: WriteTx, report?: string): void {
+	#putJob(
+		name: string,
+		job: LaneJobRecord,
+		tx?: WriteTx,
+		hold: { holdReason?: string; runtime?: WorkAttemptRuntime } = {},
+	): void {
 		const write = (inner: WriteTx) => {
-			const record = this.#recordHold(inner, name, job, undefined, report);
+			const record = this.#recordHold(inner, name, job, hold);
 			this.#db.work.putLaneJob(inner, {
 				...record,
 				laneKey: laneJobIdentity(name).laneKey,
@@ -3101,9 +3106,17 @@ export class WorkLaneManager {
 		tx: WriteTx,
 		name: string,
 		job: LaneJobRecord,
-		runtime?: WorkAttemptRuntime,
-		report?: string,
-		privateReportId?: string,
+		{
+			runtime,
+			report,
+			privateReportId,
+			holdReason,
+		}: {
+			runtime?: WorkAttemptRuntime;
+			report?: string;
+			privateReportId?: string;
+			holdReason?: string;
+		},
 	): LaneJobRecord {
 		const json = this.#db.work.laneJobJson(job.jobId);
 		const previous = json === undefined ? undefined : parseLaneJobRecord(json);
@@ -3112,9 +3125,14 @@ export class WorkLaneManager {
 		if (job.state !== "awaiting_operator" && job.state !== "stalled") return retained;
 		const last = job.attempts.at(-1);
 		const existing = previous?.state === job.state ? history.at(-1) : undefined;
-		// Polling and startup never create events for historical holds. Settlement
-		// may enrich a previously emitted uncertain event without re-announcing it.
-		if (previous?.state === job.state && (!existing || !runtime || existing.opRef !== last?.opRef)) return retained;
+		if (previous?.state === job.state) {
+			// Recovery or settlement may backfill a pre-upgrade open attempt.
+			// Never announce completed historical holds or unrelated attempts.
+			const prior = previous.attempts.at(-1);
+			if (!runtime || runtime.opRef !== last?.opRef) return retained;
+			if (existing ? existing.opRef !== runtime.opRef : prior?.opRef !== runtime.opRef || prior.endedAt !== undefined)
+				return retained;
+		}
 		runtime ??= last ? this.#attemptByOpRef(last.opRef) : undefined;
 		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : null;
 		const sequence = existing?.sequence ?? (history.at(-1)?.sequence ?? 0) + 1;
@@ -3122,15 +3140,19 @@ export class WorkLaneManager {
 			.update(JSON.stringify([last?.opRef ?? null, job.state, sequence]))
 			.digest("hex")}`;
 		const id = existing?.id ?? privateReportId ?? workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
-		const execution = runtime?.turnEndObservedAt
-			? ("ended" as const)
-			: runtime?.terminal?.reasonCode === "send_rejected" &&
-					runtime.terminal.refusalCode === "busy" &&
-					!hasAcceptanceEvidence(runtime)
-				? ("not_admitted" as const)
-				: ("unproven" as const);
+		const execution =
+			runtime?.turnEndObservedAt || hasTerminalReceipt(runtime?.terminal?.status)
+				? ("ended" as const)
+				: runtime?.terminal?.reasonCode === "send_rejected" &&
+						runtime.terminal.refusalCode === "busy" &&
+						!hasAcceptanceEvidence(runtime)
+					? ("not_admitted" as const)
+					: ("unproven" as const);
 		const observationActive = last !== undefined && last.endedAt === undefined;
-		const reason = utf8Prefix(sanitizeDiagnostic(job.escalations.at(-1) ?? `lane entered ${job.state}`), 512);
+		const reason = utf8Prefix(
+			sanitizeDiagnostic(holdReason ?? job.escalations.at(-1) ?? `lane entered ${job.state}`),
+			512,
+		);
 		const nextAction =
 			execution === "unproven"
 				? "Reconcile execution and external effects with the owner. Do not replay, resume or take over this checkout without execution-end proof."
@@ -3156,11 +3178,19 @@ export class WorkLaneManager {
 		) {
 			const target = parseOriginKey(owner.originKey);
 			if (target && PERSONA_PARENT_PLATFORMS.includes(target.platform)) {
+				const parent = runtime?.parent;
+				const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
+				const origin = matchingParent?.origin ?? target;
+				// Keys omit visibility. Never allow synthetic thread fallback without explicit public visibility.
+				const deliveryOrigin =
+					origin.platform === "discord" && origin.kind === "thread" && !origin.threadVisibility
+						? { ...origin, threadVisibility: "private" }
+						: origin;
 				workAssert(
 					this.#db.inbox.enqueue(tx, {
 						messageId: id,
 						originKey: owner.originKey,
-						originRefJson: JSON.stringify(target),
+						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
 						body: text,
 						receivedAt: job.updatedAt,
 						source: "lane_report",
@@ -3168,7 +3198,12 @@ export class WorkLaneManager {
 				);
 				routing = "admitted";
 			}
-		} else if (!privateReportId && owner?.kind === "lane" && this.#db.work.laneParentAvailable(owner.name)) {
+		} else if (
+			!privateReportId &&
+			owner?.kind === "lane" &&
+			this.#db.work.laneParentAvailable(owner.name) &&
+			!["awaiting_operator", "stalled"].includes(this.#job(owner.name)!.state)
+		) {
 			// Private control evidence never falls back to the root's public chat.
 			this.#db.work.laneReportInsert(
 				tx,
@@ -3584,7 +3619,21 @@ export class WorkLaneManager {
 					return;
 				}
 				const open = job?.attempts.find((attempt) => attempt.endedAt === undefined);
-				if (!job || !open || this.#db.work.workAttemptGet(open.opRef)) return;
+				if (!job || !open) return;
+				const runtime = this.#db.work.workAttemptGet(open.opRef);
+				if (runtime) {
+					// A held attempt may remain observable indefinitely without settling.
+					if (
+						(job.state === "awaiting_operator" || job.state === "stalled") &&
+						!job.holdEvents?.length &&
+						runtime.settledAt === null &&
+						runtime.jobId === job.jobId &&
+						runtime.sessionKey === workSessionKey(name) &&
+						runtime.sessionId === open.sessionId
+					)
+						this.#putJob(name, job, undefined, { runtime });
+					return;
+				}
 				this.#prepareAttempt(
 					makeRuntime(
 						this.#db,
@@ -4215,13 +4264,13 @@ function safeStatus(status: PromptStatusBody): PromptStatusBody {
 		};
 	return result;
 }
+function hasTerminalReceipt(status?: PromptStatusBody): boolean {
+	return (status?.status === "terminal_ok" || status?.status === "failed") && status.receiptState === "present";
+}
+
 /** Called only after #query has validated the operation and client reference. */
 function provesAcceptance(status: PromptStatusBody): boolean {
-	return (
-		status.status === "accepted" ||
-		status.status === "in_flight" ||
-		((status.status === "terminal_ok" || status.status === "failed") && status.receiptState === "present")
-	);
+	return status.status === "accepted" || status.status === "in_flight" || hasTerminalReceipt(status);
 }
 
 /** Bound the leading excerpt without splitting a Unicode scalar. */
@@ -4352,14 +4401,12 @@ export function reportText(
 		const checkStatus = facts.checkStatus;
 		factsLines.push(`pr=${checkStatus.prNumber}`);
 		const checkStr =
-			checkStatus.status === "green"
-				? "checks=green"
-				: checkStatus.status === "red"
-					? `checks=red(${checkStatus.failingChecks
-							.slice(0, 3)
-							.map((name) => utf8Prefix(name, 96))
-							.join(",")})`
-					: "checks=pending";
+			checkStatus.status === "red" && checkStatus.failingChecks.length
+				? `checks=red(${checkStatus.failingChecks
+						.slice(0, 3)
+						.map((name) => utf8Prefix(name, 96))
+						.join(",")})`
+				: `checks=${checkStatus.status}`;
 		factsLines.push(checkStr);
 		factsLines.push(`prHead=${checkStatus.headSha.slice(0, 12)}`);
 	}
