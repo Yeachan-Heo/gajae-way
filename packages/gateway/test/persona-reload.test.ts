@@ -215,10 +215,13 @@ test("seeded self-ops restart docs carry the escalated-hold drain exception and 
 		const config = await readFile(join(skillRoot, "config-and-restarts.md"), "utf8");
 		for (const body of [service, config]) {
 			expect(body).toContain("detached escalated hold");
+			expect(body).toContain("age bound");
+			expect(body).toContain("`accepted`");
+			expect(body).toContain("`in_flight`");
+			expect(body).toContain("gajaeway ops holds");
 			expect(body).toContain("readopts");
 		}
-		// The exception is scoped: an unproven or live producer still blocks the drain.
-		expect(service).toContain("keeps the hold blocking");
+		expect(service).toContain("keeps the hold blocking until a matching terminal report");
 		expect(config).toContain("still blocks");
 		expect(config).toContain(`The current schema is ${LATEST_SCHEMA_VERSION};`);
 	} finally {

@@ -401,7 +401,7 @@ test("legacy context floors survive vacuum and future inserts after deleted high
 
 		const store = await Store.open(path);
 		try {
-			expect(store.schemaVersion).toBe(45);
+			expect(store.schemaVersion).toBe(46);
 			expect(store.inbox.recentContext(origin, 10, floorAt).map((row) => row.id)).toEqual(["after"]);
 			const window = store.transaction((tx) => store.inbox.contextWindow(tx, origin, "trigger", new Date(floorAt)));
 			expect(window.selectedMessageIds).toEqual(["after"]);
