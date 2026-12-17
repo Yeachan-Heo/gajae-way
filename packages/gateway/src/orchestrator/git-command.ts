@@ -12,6 +12,8 @@ export interface GitCommandResult {
 export interface GitCommandOptions {
 	readonly cwd?: string;
 	readonly timeoutMs?: number;
+	/** Text written to git's stdin, for `--stdin` modes. Without it stdin is closed. */
+	readonly input?: string;
 }
 
 /**
@@ -31,7 +33,7 @@ export async function runGit(args: readonly string[], options: GitCommandOptions
 	const child = Bun.spawn(["git", ...args], {
 		...(options.cwd === undefined ? {} : { cwd: options.cwd }),
 		env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-		stdin: "ignore",
+		stdin: options.input === undefined ? "ignore" : new TextEncoder().encode(options.input),
 		stdout: "pipe",
 		stderr: "pipe",
 		detached: true,

@@ -1222,6 +1222,8 @@ export type WorkRetireResult =
 			readonly sessionId: string;
 			readonly closed: boolean;
 			readonly forced?: boolean;
+			/** Work left on disk because cleanup refused or could not finish after the session closed. */
+			readonly worktreeKept?: string;
 	  }
 	| { readonly retired: false; readonly sessionKey: string; readonly reason: string };
 
