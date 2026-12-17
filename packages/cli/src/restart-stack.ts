@@ -1634,11 +1634,30 @@ export async function launchRestartStack(
 }
 
 async function failLaunch(home: string, receipt: RestartReceipt, detail: string): Promise<void> {
-	receipt.state = "failed";
-	receipt.finishedAt = new Date().toISOString();
-	receipt.detail = detail;
-	for (const step of receipt.steps) step.result = "skipped";
-	await writeReceipt(home, receipt);
+	let lease: Lease;
+	try {
+		lease = await acquireLease(home, "update");
+	} catch {
+		// Another launcher or worker owns the update lease; never overwrite its receipt.
+		return;
+	}
+	try {
+		let current: RestartReceipt | undefined;
+		try {
+			current = await readRestartReceipt(home);
+		} catch {
+			// Unreadable evidence may belong to a committed recovery; leave it untouched.
+			return;
+		}
+		if (current === undefined || current.id !== receipt.id || current.state !== "queued") return;
+		receipt.state = "failed";
+		receipt.finishedAt = new Date().toISOString();
+		receipt.detail = detail;
+		for (const step of receipt.steps) step.result = "skipped";
+		await writeReceipt(home, receipt);
+	} finally {
+		await lease.release();
+	}
 }
 
 async function waitForLauncher(

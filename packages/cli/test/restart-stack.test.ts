@@ -2040,6 +2040,53 @@ test("launchRestartStack releases the update lease when receipt publication fail
 	}
 });
 
+test("a failed supervisor launch does not overwrite a concurrently committed broker recovery receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	let supervisor: Bun.Subprocess | undefined;
+	let worker: ReturnType<typeof runRestartStack> | undefined;
+	try {
+		await expect(
+			launchRestartStack({
+				home,
+				platform: "linux",
+				worker: [process.execPath, "-e", "process.exit(0)"],
+				systemdRun: () => {
+					const child = Bun.spawn(
+						[process.execPath, "-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(23));"],
+						{ stdin: "pipe", stdout: "ignore", stderr: "ignore" },
+					);
+					supervisor = child;
+					worker = runRestartStack({
+						...host.options,
+						id: "concurrent-committed-recovery",
+						trigger: "update",
+						prepareRestartDrain: async () => ({
+							superseded: new AbortController().signal,
+							assertActive: async () => {},
+							cancel: async () => {},
+							close: async () => {},
+						}),
+					});
+					void worker.finally(() => child.stdin?.end()).catch(() => undefined);
+					return child;
+				},
+			}),
+		).rejects.toThrow(/systemd-run exited with status 23/);
+		const committed = await worker;
+		expect(committed?.state).toBe("indeterminate");
+		const brokerStep = committed?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(await readRestartReceipt(home)).toEqual(committed);
+	} finally {
+		await worker?.catch(() => undefined);
+		supervisor?.kill();
+		await supervisor?.exited.catch(() => undefined);
+		await host.close();
+		await cleanup();
+	}
+});
+
 test("restart status reads the persisted lease diagnostics without a gateway connection", async () => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home, stuck: new Set(["dev.gajaeway.admin"]) });
