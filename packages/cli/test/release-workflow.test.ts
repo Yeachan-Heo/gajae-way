@@ -11,7 +11,7 @@ test("release Darwin arm64 runners match the build workflow", async () => {
 		workflow.jobs[job]?.strategy.matrix.include
 			.filter(({ platform, arch }) => platform === "darwin" && arch === "arm64")
 			.map(({ os }) => os);
-	const expected = darwinRunners(await readWorkflow("build"), "test");
+	const expected = darwinRunners(await readWorkflow("ci"), "test");
 	expect(expected).toHaveLength(1);
 	const release = await readWorkflow("release");
 	for (const job of ["verify", "build-binaries"]) {

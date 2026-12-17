@@ -49,6 +49,8 @@ export type RestartState = "queued" | "running" | "ok" | "stale" | "failed" | "i
 export interface RestartDrainLease {
 	readonly superseded: AbortSignal;
 	assertActive(): Promise<void>;
+	/** Re-check terminal delivery acknowledgements without broker-dependent actor drain. */
+	assertTerminalDeliveries?(): Promise<void>;
 	/** Injected test seams may return void; real gateway leases resolve cancelled or transferred. */
 	cancel(options?: { readonly transferOnly?: boolean }): Promise<"cancelled" | "transferred"> | Promise<void>;
 	close(): Promise<void>;
@@ -80,6 +82,8 @@ export interface RestartReceipt {
 	state: RestartState;
 	/** A live Gateway accepted this drain and must remain fenced across its own restart. */
 	drainPrepared?: boolean;
+	/** The replacement gateway holds an inherited drain that has not yet been cancelled; startup and recovery honor this even when state is failed. */
+	drainReleasePending?: boolean;
 	readonly platform: ServicePlatform;
 	readonly requestedAt: string;
 	supervisorPid?: number;
@@ -214,6 +218,11 @@ async function writeReceipt(home: string, receipt: RestartReceipt): Promise<void
 	const temporary = `${path}.${process.pid}.tmp`;
 	await writeFile(temporary, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 	await rename(temporary, path);
+}
+
+function markDrainReleasePending(receipt: RestartReceipt, gatewayRestarted: boolean): void {
+	if (gatewayRestarted && receipt.drainPrepared === true && (receipt.state === "failed" || receipt.state === "stale"))
+		receipt.drainReleasePending = true;
 }
 
 function newReceipt(
@@ -529,6 +538,7 @@ async function prepareGatewayRestartDrain(
 		if (error instanceof ProtocolError && error.code === "unknown_verb") throw error;
 		throw new Error(`gateway restart drain failed: ${error instanceof Error ? error.message : String(error)}`);
 	}
+	let usePrepareForTerminalDeliveries = false;
 	return {
 		superseded: superseded.signal,
 		assertActive: async () => {
@@ -545,6 +555,43 @@ async function prepareGatewayRestartDrain(
 					? superseded.signal.reason
 					: new Error("gateway restart drain was superseded");
 			if (result.ready !== true || result.drained !== true) throw new Error("gateway restart drain ownership was lost");
+		},
+		assertTerminalDeliveries: async () => {
+			const assertNotSuperseded = (): void => {
+				if (superseded.signal.aborted)
+					throw superseded.signal.reason instanceof Error
+						? superseded.signal.reason
+						: new Error("gateway restart drain was superseded");
+			};
+			assertNotSuperseded();
+			if (!usePrepareForTerminalDeliveries) {
+				let dedicated: { ready?: unknown } | undefined;
+				try {
+					dedicated = await client.request<{ ready?: unknown }>("gateway.restart.terminalDeliveries", {
+						restartId,
+						waitMs: RESTART_DRAIN_WAIT_MS,
+					});
+				} catch (error) {
+					if (!(error instanceof ProtocolError && error.code === "unknown_verb")) throw error;
+					// Gateways predating the dedicated RPC still enforce the same
+					// terminal-delivery ACK barrier inside restart prepare once the
+					// broker is restored. Re-check there instead of skipping it.
+					usePrepareForTerminalDeliveries = true;
+				}
+				if (dedicated !== undefined) {
+					assertNotSuperseded();
+					if (dedicated.ready !== true) throw new Error("gateway did not confirm terminal delivery acknowledgements");
+					return;
+				}
+			}
+			assertNotSuperseded();
+			const result = await client.request<{ ready?: unknown; drained?: unknown }>("gateway.restart.prepare", {
+				restartId,
+				waitMs: RESTART_DRAIN_WAIT_MS,
+			});
+			assertNotSuperseded();
+			if (result.ready !== true || result.drained !== true)
+				throw new Error("gateway did not confirm terminal delivery acknowledgements");
 		},
 		cancel: async (cancelOptions) => {
 			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>(
@@ -778,11 +825,12 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 			(receipt.state === "failed" || receipt.state === "stale") &&
 			brokerRecoveryMarker(receipt) &&
 			!gatewayVerified(receipt);
+		const pendingRelease = receipt?.drainReleasePending === true;
 		if (
 			receipt === undefined ||
-			(receipt.state !== "running" && receipt.state !== "indeterminate" && !finalizedRecovery)
+			(receipt.state !== "running" && receipt.state !== "indeterminate" && !finalizedRecovery && !pendingRelease)
 		)
-			throw new Error("restart-stack has no interrupted or indeterminate drain to recover");
+			throw new Error("restart-stack has no interrupted, indeterminate, or pending-release drain to recover");
 		// The last receipt write can predate a successful broker stop/start. An
 		// interrupted prepared broker step cannot prove the old gateway is safe.
 		const recoveryRequired = brokerRecoveryRequired(receipt);
@@ -825,6 +873,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 			);
 		}
 		receipt.state = "failed";
+		delete receipt.drainReleasePending;
 		receipt.finishedAt = new Date().toISOString();
 		receipt.detail = "operator recovered after confirming the service manager has no operation in flight";
 		for (const step of receipt.steps) {
@@ -950,6 +999,26 @@ async function runRestartStackWithLease(
 				await restartDrain.assertActive();
 		} catch (error) {
 			assertNotSuperseded();
+			throw error instanceof Error ? error : new Error(String(error));
+		}
+		assertNotSuperseded();
+	};
+	const assertRestartTerminalDeliveries = async (): Promise<void> => {
+		assertNotSuperseded();
+		try {
+			if (restartDrain !== undefined) {
+				const check = restartDrain.assertTerminalDeliveries;
+				if (check === undefined) return;
+				await check.call(restartDrain);
+			}
+		} catch (error) {
+			assertNotSuperseded();
+			if (
+				error instanceof ProtocolError &&
+				error.code === "verb_failed" &&
+				error.message === "restart drain is being superseded by an owner restart"
+			)
+				throw error;
 			throw error instanceof Error ? error : new Error(String(error));
 		}
 		assertNotSuperseded();
@@ -1283,6 +1352,8 @@ async function runRestartStackWithLease(
 				} else {
 					let startTimeoutDetail: string | undefined;
 					if (step.command !== undefined) {
+						if (brokerStopMayHaveMutated && step.label === "dev.gajaeway.gateway" && !mutation.gatewayVerified)
+							await assertRestartTerminalDeliveries();
 						if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
 						const markBrokerStart = (outcome: ServiceCommandOutcome): void => {
 							if (step.label === "dev.gajaeway.broker" && (acceptedExit(outcome) || outcome.kind === "timed_out")) {
@@ -1386,6 +1457,7 @@ async function runRestartStackWithLease(
 				(step.label === "dev.gajaeway.broker" || step.label === "dev.gajaeway.gateway")
 			)
 				replacementHalted = true;
+			markDrainReleasePending(receipt, mutation.gatewayVerified);
 			await writeReceipt(options.home, receipt);
 		}
 		if (
@@ -1397,6 +1469,7 @@ async function runRestartStackWithLease(
 			markBrokerRecoveryRequired(receipt, "broker step completed without a verified replacement gateway", now);
 		}
 		if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
+		markDrainReleasePending(receipt, mutation.gatewayVerified);
 		await writeReceipt(options.home, receipt);
 		return receipt;
 	} catch (error) {
@@ -1633,6 +1706,7 @@ async function releaseRestartDrain(
 		let attempts = 0;
 		let lastSocketError = "unknown";
 		let reattached: RestartDrainLease | undefined;
+		let drainCancelled = false;
 		try {
 			for (;;) {
 				attempts++;
@@ -1658,6 +1732,7 @@ async function releaseRestartDrain(
 				await sleep(Math.min(retryDelayMs, remainingMs));
 			}
 			const outcome = await reattached.cancel();
+			drainCancelled = outcome !== "transferred";
 			if (outcome === "cancelled" && receipt.state === "indeterminate" && verifiedBrokerSyncWarning(receipt)) {
 				// Preserve the provisioning warning without leaving an inheritable
 				// drain after the fully verified replacement confirmed cancellation.
@@ -1681,11 +1756,17 @@ async function releaseRestartDrain(
 			await closeRestartDrain(reattached, restartId);
 			await closeRestartDrain(restartDrain, restartId);
 		}
+		if (drainCancelled && receipt.drainReleasePending === true) {
+			delete receipt.drainReleasePending;
+			await writeReceipt(options.home, receipt);
+		}
 		return;
 	}
+	let drainCancelled = false;
 	if (restartDrain !== undefined) {
 		try {
 			const outcome = await restartDrain.cancel();
+			drainCancelled = outcome !== "transferred";
 			if (outcome === "transferred") {
 				const recoveryRequired = brokerRecoveryRequired(receipt);
 				if (recoveryRequired) {
@@ -1713,6 +1794,10 @@ async function releaseRestartDrain(
 		}
 	}
 	await closeRestartDrain(restartDrain, restartId);
+	if (drainCancelled && receipt.drainReleasePending === true) {
+		delete receipt.drainReleasePending;
+		await writeReceipt(options.home, receipt);
+	}
 }
 
 async function closeRestartDrain(restartDrain: RestartDrainLease | undefined, restartId: string): Promise<void> {
