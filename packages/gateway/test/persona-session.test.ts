@@ -3337,6 +3337,20 @@ for (const continuation of ["none", "late_start", "unseen_start"] as const)
 			);
 			expect(enqueued()).toBe(false);
 			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
+			// A sweep sees it working, then idle; a chained continuation starts
+			// unseen again before the notice comes due.
+			await manager.sweepIdleHosts();
+			port.setActivity(first.sessionId, "idle");
+			await manager.sweepIdleHosts();
+			expect(noticeTimers).toHaveLength(1);
+			port.setActivity(first.sessionId, "working");
+			for (const work of noticeTimers.splice(0)) work();
+			await eventually(
+				() => logs.filter((line) => line.includes("reason=inferred_end_unconfirmed")).length === 2,
+				"the working-to-idle end was not rechecked",
+			);
+			expect(enqueued()).toBe(false);
+			expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeDefined();
 			port.setActivity(first.sessionId, "idle");
 			await manager.sweepIdleHosts();
 			expect(noticeTimers).toHaveLength(1);

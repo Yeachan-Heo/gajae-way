@@ -5141,8 +5141,16 @@ class OriginActor {
 				observer.active = true;
 				observer.tail?.setObserving(true);
 			}
-			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current)
+			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current) {
+				const owed = observer.owed;
 				this.#observerLifecycle("agent_end");
+				// Owed debt is only consumed by a confirmed end: a chained continuation
+				// can still start unseen before the notice comes due (#993).
+				if (owed) {
+					observer.owed = false;
+					observer.inferredEnd = true;
+				}
+			}
 			if (
 				observer.owed &&
 				(!observer.tail || observer.lost) &&
