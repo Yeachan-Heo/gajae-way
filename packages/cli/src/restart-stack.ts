@@ -952,56 +952,82 @@ async function runRestartStackWithLease(
 		}
 		assertNotSuperseded();
 	};
-	const runSettledCommand = async (command: readonly string[]): Promise<number> => {
+	type ServiceCommandOutcome =
+		| { readonly kind: "exited"; readonly status: number }
+		| {
+				readonly kind: "timed_out";
+				readonly settledByJobs: boolean;
+				readonly status?: number;
+				readonly reason: string;
+		  };
+	const acceptedExit = (outcome: ServiceCommandOutcome): outcome is { readonly kind: "exited"; readonly status: 0 } =>
+		outcome.kind === "exited" && outcome.status === 0;
+	const describeCommandFailure = (command: readonly string[], outcome: ServiceCommandOutcome): string =>
+		outcome.kind === "exited"
+			? `${command.join(" ")} exited with status ${outcome.status}`
+			: `${command.join(" ")} timed out${outcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted exit: ${outcome.reason}`;
+	const runSettledCommand = async (command: readonly string[]): Promise<ServiceCommandOutcome> => {
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
 			timedOut = true;
 			controller.abort();
 		}, commandTimeoutMs);
-		let status: number;
+		let status: number | undefined;
+		let failure: unknown;
 		try {
 			status = await runner(command, { signal: controller.signal });
 		} catch (error) {
-			if (!timedOut) throw error;
-			if (platform === "linux" && isSystemdServiceOperation(command)) {
+			failure = error;
+		} finally {
+			clearTimeout(timeout);
+		}
+		if (!timedOut) {
+			if (failure !== undefined) throw failure;
+			return { kind: "exited", status: status as number };
+		}
+		const reason =
+			failure instanceof Error
+				? failure.message
+				: `command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`;
+		if (platform === "linux" && isSystemdServiceOperation(command)) {
+			if (failure !== undefined) {
 				if (!(await waitForSystemdServiceJobs(command)))
 					throw new RestartOperationIndeterminateError(
 						`systemd operation did not settle after command timeout: ${command.join(" ")}`,
 					);
-				status = 0;
-			} else if (platform === "darwin" && command[0] === "launchctl") {
-				throw new RestartOperationIndeterminateError(
-					`launchd operation could not be confirmed after command timeout: ${command.join(" ")}`,
-				);
-			} else if (error instanceof CommandUnsettledError) {
-				throw new RestartOperationIndeterminateError(error.message);
-			} else throw new Error(`command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`);
-		} finally {
-			clearTimeout(timeout);
+				return { kind: "timed_out", settledByJobs: true, reason };
+			}
+			return { kind: "timed_out", settledByJobs: false, status, reason };
 		}
-		return status;
+		if (platform === "darwin" && command[0] === "launchctl") {
+			throw new RestartOperationIndeterminateError(
+				`launchd operation could not be confirmed after command timeout: ${command.join(" ")}`,
+			);
+		}
+		if (failure instanceof CommandUnsettledError) throw new RestartOperationIndeterminateError(failure.message);
+		throw new Error(`command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`);
 	};
 	const runServiceCommand = async (
 		command: readonly string[],
 		runOptions?: {
 			readonly allowFailure?: boolean;
-			readonly afterSettled?: (status: number) => void;
+			readonly afterSettled?: (outcome: ServiceCommandOutcome) => void;
 		},
-	): Promise<number> => {
+	): Promise<ServiceCommandOutcome> => {
 		await assertRestartDrain();
-		let status: number;
+		let outcome: ServiceCommandOutcome;
 		try {
-			status = await runSettledCommand(command);
+			outcome = await runSettledCommand(command);
 		} catch (error) {
 			if (error instanceof RestartOperationIndeterminateError) mutation.managerUnsettled = true;
 			throw error;
 		}
-		runOptions?.afterSettled?.(status);
+		runOptions?.afterSettled?.(outcome);
 		// Keep the lease until the manager command settles; a pending owner restart
 		// can then take over without racing the operation already in flight.
 		assertNotSuperseded();
-		return status;
+		return outcome;
 	};
 	if (installedBinDir !== undefined) {
 		try {
@@ -1012,7 +1038,14 @@ async function runRestartStackWithLease(
 				env,
 				...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
 				...(options.unitDir === undefined ? {} : { unitDir: options.unitDir }),
-				run: runServiceCommand,
+				run: async (command) => {
+					const outcome = await runServiceCommand(command);
+					if (outcome.kind !== "exited")
+						throw new RestartOperationIndeterminateError(
+							`stale service command timed out without an accepted exit: ${command.join(" ")}: ${outcome.reason}`,
+						);
+					return outcome.status;
+				},
 			});
 		} catch (error) {
 			receipt.state = error instanceof RestartOperationIndeterminateError ? "indeterminate" : "failed";
@@ -1027,8 +1060,8 @@ async function runRestartStackWithLease(
 	let gatewayRestartAttempted = false;
 	let pinFlippedVersion: string | undefined;
 	let previousPinVersion: string | undefined;
-	/** True once the broker step's start command for the new broker has succeeded. */
-	let brokerStepStartedNewBroker = false;
+	/** Accepted or timed-out broker starts may commit replacement before verification. */
+	let brokerReplacementMayHaveStarted = false;
 	let replacementHalted = false;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
@@ -1142,17 +1175,25 @@ async function runRestartStackWithLease(
 
 				if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
 					const stopCommand = serviceStopCommand(platform, options.uid);
-					const stopStatus = await runServiceCommand(stopCommand, {
-						afterSettled: (status) => {
-							brokerStopSucceeded = status === 0;
-							if (status === 0) mutation.brokerMutated = true;
+					const stopOutcome = await runServiceCommand(stopCommand, {
+						afterSettled: (outcome) => {
+							brokerStopSucceeded = acceptedExit(outcome);
+							if (brokerStopSucceeded) mutation.brokerMutated = true;
 						},
 					});
-					if (stopStatus !== 0 && !(platform === "darwin" && isServicePositivelyStopped(await probe(step.label))))
-						throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
+					if (
+						!acceptedExit(stopOutcome) &&
+						!(platform === "darwin" && isServicePositivelyStopped(await probe(step.label)))
+					) {
+						throw new Error(
+							stopOutcome.kind === "exited"
+								? `${stopCommand.join(" ")} exited with status ${stopOutcome.status}`
+								: `${stopCommand.join(" ")} timed out${stopOutcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted stop: ${stopOutcome.reason}`,
+						);
+					}
 					// An absent launchd job permits normal provisioning, but a failed
 					// bootout is not evidence that this update stopped the broker.
-					if (stopStatus !== 0) brokerStopSucceeded = false;
+					if (!acceptedExit(stopOutcome)) brokerStopSucceeded = false;
 
 					const provisionCommand = [
 						join(binDir, "gajaeway-gateway"),
@@ -1163,7 +1204,10 @@ async function runRestartStackWithLease(
 						"--lease-wait-ms",
 						"35000",
 					];
-					const provisionStatus = await runServiceCommand(provisionCommand);
+					const provisionOutcome = await runServiceCommand(provisionCommand);
+					if (provisionOutcome.kind !== "exited")
+						throw new RestartOperationIndeterminateError(describeCommandFailure(provisionCommand, provisionOutcome));
+					const provisionStatus = provisionOutcome.status;
 					step.agentSync = {
 						command: provisionCommand,
 						exitStatus: provisionStatus,
@@ -1182,24 +1226,31 @@ async function runRestartStackWithLease(
 						const startCommand = serviceBootstrapCommand(options, platform, step.label);
 						step.command = startCommand;
 						issuedAt = now();
-						const startStatus = await runServiceCommand(startCommand, {
-							afterSettled: (status) => {
-								if (status === 0) {
-									brokerStepStartedNewBroker = true;
+						const startOutcome = await runServiceCommand(startCommand, {
+							afterSettled: (outcome) => {
+								// A timeout cannot prove that the broker was not replaced. Commit
+								// rollback/fencing protection before supersession can interrupt us.
+								if (acceptedExit(outcome) || outcome.kind === "timed_out") {
+									brokerReplacementMayHaveStarted = true;
 									mutation.brokerMutated = true;
 								}
 							},
 						});
-						step.exitStatus = startStatus;
-						if (startStatus !== 0) {
+						step.exitStatus = startOutcome.status;
+						const startRejected =
+							startOutcome.kind === "exited"
+								? startOutcome.status !== 0
+								: startOutcome.status !== undefined && startOutcome.status !== 0;
+						if (startRejected) {
 							step.result = "failed";
-							step.detail = `${startCommand.join(" ")} exited with status ${startStatus}`;
+							step.detail = describeCommandFailure(startCommand, startOutcome);
 						} else {
-							// The new broker start command succeeded; every later step runs on
-							// the flipped pin, so the pin must not roll back (#876).
-							brokerStepStartedNewBroker = true;
-							mutation.brokerMutated = true;
+							// A settled restart still needs positive process verification before
+							// it can claim the replacement broker started.
 							await verifyStep(step, issuedAt);
+							if (startOutcome.kind === "timed_out" && step.result !== "ok") {
+								step.detail = `${step.detail ?? "broker start verification failed"}; ${describeCommandFailure(startCommand, startOutcome)}`;
+							}
 						}
 					} else {
 						delete step.command;
@@ -1208,35 +1259,43 @@ async function runRestartStackWithLease(
 						step.detail = `broker-agent provision exited with unexpected status ${provisionStatus}`;
 					}
 				} else {
+					let startTimeoutDetail: string | undefined;
 					if (step.command !== undefined) {
 						if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
-						const markBrokerStart = (status: number): void => {
-							if (step.label === "dev.gajaeway.broker" && status === 0) {
-								brokerStepStartedNewBroker = true;
+						const markBrokerStart = (outcome: ServiceCommandOutcome): void => {
+							if (step.label === "dev.gajaeway.broker" && (acceptedExit(outcome) || outcome.kind === "timed_out")) {
+								brokerReplacementMayHaveStarted = true;
 								mutation.brokerMutated = true;
 							}
 						};
 						issuedAt = now();
 						let command = step.command;
-						let status = await runServiceCommand(command, { afterSettled: markBrokerStart });
-						if (status !== 0 && platform === "darwin" && isServicePositivelyStopped(await probe(step.label))) {
+						let outcome = await runServiceCommand(command, { afterSettled: markBrokerStart });
+						if (
+							outcome.kind === "exited" &&
+							outcome.status !== 0 &&
+							platform === "darwin" &&
+							isServicePositivelyStopped(await probe(step.label))
+						) {
 							command = serviceBootstrapCommand(options, platform, step.label);
 							step.command = command;
 							issuedAt = now();
-							status = await runServiceCommand(command, { afterSettled: markBrokerStart });
+							outcome = await runServiceCommand(command, { afterSettled: markBrokerStart });
 						}
-						step.exitStatus = status;
-						if (status !== 0) {
+						step.exitStatus = outcome.status;
+						const rejected =
+							outcome.kind === "exited" ? outcome.status !== 0 : outcome.status !== undefined && outcome.status !== 0;
+						if (rejected) {
 							step.result = "failed";
-							step.detail = `${command.join(" ")} exited with status ${status}`;
-						} else if (step.label === "dev.gajaeway.broker") {
-							// The broker start command succeeded; every later step runs on
-							// the flipped pin, so the pin must not roll back (#876, #883).
-							brokerStepStartedNewBroker = true;
-							mutation.brokerMutated = true;
+							step.detail = describeCommandFailure(command, outcome);
+						} else {
+							if (outcome.kind === "timed_out") startTimeoutDetail = describeCommandFailure(command, outcome);
 						}
 					}
 					if (step.result === "pending") await verifyStep(step, issuedAt);
+					if (startTimeoutDetail !== undefined && step.result !== "ok") {
+						step.detail = `${step.detail ?? "service start verification failed"}; ${startTimeoutDetail}`;
+					}
 				}
 			} catch (error) {
 				step.result = "failed";
@@ -1267,16 +1326,15 @@ async function runRestartStackWithLease(
 				if (brokerStopSucceeded)
 					receipt.detail ??= `${step.detail ?? "service replacement failed"}; full-stack operator recovery is required`;
 
-				// Restore the pin only when the broker step failed before it started the
-				// new broker (stop, provision, or start command failure); once the
-				// start command succeeded the new broker runs on the flipped pin, so a
-				// later failure must not roll the pin back (#876).
+				// Restore the pin only before a broker replacement could have started.
+				// A timed-out start may already run on the new pin, even when process
+				// verification fails; uncertainty must not roll that pin back (#876).
 				if (
 					pinFlippedVersion !== undefined &&
 					previousPinVersion !== undefined &&
 					receipt.state === "failed" &&
 					step.label === "dev.gajaeway.broker" &&
-					!brokerStepStartedNewBroker
+					!brokerReplacementMayHaveStarted
 				) {
 					try {
 						await flipGjcPin({ home: options.home, version: previousPinVersion });
@@ -1295,7 +1353,7 @@ async function runRestartStackWithLease(
 				step.result !== "ok" &&
 				step.result !== "skipped" &&
 				!mutation.gatewayVerified &&
-				(brokerStopSucceeded || (receipt.drainPrepared === true && brokerStepStartedNewBroker))
+				(brokerStopSucceeded || (receipt.drainPrepared === true && brokerReplacementMayHaveStarted))
 			) {
 				markBrokerRecoveryRequired(receipt, step.detail ?? receipt.detail ?? "unknown outcome", now);
 			}
@@ -1353,7 +1411,12 @@ async function runRestartStackWithLease(
 
 	async function stopAndVerify(label: string): Promise<void> {
 		const command = serviceStopCommand(platform, options.uid, label);
-		const status = await runServiceCommand(command);
+		const outcome = await runServiceCommand(command);
+		const acceptedStopExit = acceptedExit(outcome);
+		const stopSummary =
+			outcome.kind === "exited"
+				? `stop command exited with status ${outcome.status}`
+				: `stop command timed out${outcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted exit`;
 		const spec = serviceSpecs().find((candidate) => candidate.label === label);
 		const leaseName = spec === undefined ? undefined : SERVICE_LEASES[spec.id];
 		const deadline = now() + timeoutMs;
@@ -1385,17 +1448,18 @@ async function runRestartStackWithLease(
 			} else if (evidence.kind === "stopped") {
 				// PID zero / launchd waiting may be an automatic-restart delay. Only
 				// an accepted stop suppresses Restart=always / KeepAlive reliably.
-				if (status === 0) return;
-				reason = "manager stop was not accepted; no proof that an automatic restart is suppressed";
+				if (acceptedStopExit) return;
+				reason =
+					outcome.kind === "exited"
+						? "manager stop was not accepted; no proof that an automatic restart is suppressed"
+						: "manager stop timed out without accepted stop evidence; no proof that an automatic restart is suppressed";
 			} else if (evidence.kind === "running") {
 				reason = `${label} still active (pid ${evidence.pid})`;
 			} else {
 				reason = `no positive shutdown evidence: ${evidence.reason}`;
 			}
 			if (now() >= deadline)
-				throw new Error(
-					`${label} shutdown not confirmed after ${command.join(" ")} (stop command exited with status ${status}): ${reason}`,
-				);
+				throw new Error(`${label} shutdown not confirmed after ${command.join(" ")} (${stopSummary}): ${reason}`);
 			await sleep(pollMs);
 		}
 	}

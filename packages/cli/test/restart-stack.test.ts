@@ -4883,6 +4883,594 @@ test("legacy gateway transfer-only unknown_verb completes an uncommitted handoff
 	}
 });
 
+async function installFakeSystemdJobProbe(
+	binDir: string,
+	mode: "empty" | "canceled" | "delayed-empty",
+): Promise<{ readonly argsPath: string }> {
+	const argsPath = join(binDir, "systemctl-args");
+	const canceledPath = join(binDir, "systemd-jobs-canceled");
+	const script =
+		mode === "empty"
+			? `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argsPath}"\nexit 0\n`
+			: mode === "delayed-empty"
+				? `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argsPath}"\ncase " $* " in\n  *" list-jobs "*) sleep 0.2 ;;\nesac\nexit 0\n`
+				: `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argsPath}"\ncase " $* " in\n  *" cancel "*) : > "${canceledPath}" ;;\nesac\ncase " $* " in\n  *" list-jobs "*)\n    if [ -f "${canceledPath}" ]; then exit 0; fi\n    printf ' 42 gajaeway-gateway.service stop running\\n'\n    ;;\nesac\nexit 0\n`;
+	const command = join(binDir, "systemctl");
+	await writeFile(command, script);
+	await chmod(command, 0o755);
+	return { argsPath };
+}
+
+test.each([
+	"empty",
+	"canceled",
+] as const)("Linux timed-out fail-closed gateway stop with %s systemd jobs falls back to the replacement broker", async (jobsMode) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let clock = Date.now();
+	let brokerLease: Lease | undefined;
+	let brokerRunning = false;
+	let gatewayStopTimeouts = 0;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, jobsMode);
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-fail-closed-gateway-stop-timeout-${jobsMode}`,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			commandTimeoutMs: 20,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command.includes("provision")) return 0;
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command[0] === "systemctl" && command.includes("start") && command.includes("gajaeway-broker.service")) {
+					brokerLease = await acquireLease(home, "broker");
+					brokerRunning = true;
+					return 0;
+				}
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-gateway.service"))
+					return 0;
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-gateway.service")) {
+					gatewayStopTimeouts++;
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing gateway stop timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+			["systemctl", "--user", "start", "gajaeway-broker.service"],
+			["systemctl", "--user", "restart", "gajaeway-gateway.service"],
+			["systemctl", "--user", "stop", "gajaeway-gateway.service"],
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+		]);
+		expect(gatewayStopTimeouts).toBe(1);
+		expect(brokerRunning).toBe(false);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("fail-closed gateway stop did not verify");
+		expect(receipt.detail).toContain("stop command timed out after systemd jobs settled without an accepted exit");
+		expect(receipt.detail).toContain("no proof that an automatic restart is suppressed");
+		expect(receipt.detail).toContain("replacement broker stopped");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+		if (jobsMode === "canceled") expect(systemctlArgs).toContain("--user cancel 42");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("Linux timed-out initial broker stop fails closed without provisioning or claiming the broker stopped", async () => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: "linux-update-broker-stop-timeout",
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 10,
+			pollMs: 1,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker stop timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "stop", "gajaeway-broker.service"]]);
+		expect(receipt.state).toBe("failed");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("timed out after systemd jobs settled without an accepted stop");
+		expect(receipt.detail).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(commands.some((command) => command.includes("provision") || command.includes("start"))).toBe(false);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test("Linux timed-out stale service disable fails closed and preserves the unit", async () => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const binDir = join(home, "bin");
+	const unitDir = join(home, "units");
+	const admin = serviceSpecs().find((spec) => spec.id === "admin");
+	if (!admin) throw new Error("admin service spec not found");
+	const stalePath = systemdUnitPath(admin, unitDir);
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(binDir);
+		await mkdir(unitDir);
+		await writeFile(stalePath, "stale systemd unit");
+		await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: "linux-stale-disable-timeout",
+			platform: "linux",
+			binDir,
+			unitDir,
+			env: { ...process.env, HOME: home },
+			commandTimeoutMs: 20,
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (
+					command[0] === "systemctl" &&
+					command.includes("disable") &&
+					command.includes("--now") &&
+					command.includes("gajaeway-admin.service")
+				) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing stale disable timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "disable", "--now", "gajaeway-admin.service"]]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("stale service cleanup failed");
+		expect(receipt.detail).toContain("stale service command timed out without an accepted exit");
+		expect(await Bun.file(stalePath).exists()).toBe(true);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test.each([
+	"MainPID=0",
+	"throws",
+] as const)("Linux timed-out update broker start after an accepted stop preserves the new pin and recovery fence when verification fails with %s", async (probeMode) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let clock = Date.now();
+	let gatewayRunning = true;
+	let cancelled = false;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-update-broker-start-timeout-verify-${probeMode}`,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") {
+					if (probeMode === "throws") throw new Error("broker MainPID verification failed");
+					return STOPPED;
+				}
+				return label === "dev.gajaeway.gateway" && gatewayRunning ? { pid: process.pid } : STOPPED;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service"))
+					return 0;
+				if (command.includes("provision")) return 0;
+				if (command[0] === "systemctl" && command.includes("start") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker start timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), {
+							once: true,
+						});
+					});
+				}
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-gateway.service")) {
+					gatewayRunning = false;
+					return 0;
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+			["systemctl", "--user", "start", "gajaeway-broker.service"],
+			["systemctl", "--user", "stop", "gajaeway-gateway.service"],
+		]);
+		expect(gatewayRunning).toBe(false);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		if (probeMode === "MainPID=0") {
+			expect(brokerStep?.detail).toContain("no running process after restart");
+			expect(brokerStep?.detail).toContain("timed out after systemd jobs settled without an accepted exit");
+		} else {
+			expect(brokerStep?.detail).toContain("broker MainPID verification failed");
+		}
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+		await expect(
+			runRestartStack({
+				home,
+				id: `linux-update-broker-start-timeout-reentry-${probeMode}`,
+				platform: "linux",
+				binDir: BIN_DIR,
+				env: { ...process.env, HOME: home },
+				isServiceInstalled: async () => false,
+				probe: async () => STOPPED,
+				prepareRestartDrain: async () => ({
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {},
+					close: async () => {},
+				}),
+				runner: async (command) => {
+					throw new Error(`unexpected command: ${command.join(" ")}`);
+				},
+			}),
+		).rejects.toThrow("full-stack broker recovery is required before another restart");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test("Linux timed-out manual broker restart with settled empty jobs keeps the new pin, recovery fence, and uncancelled drain", async () => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let clock = Date.now();
+	let cancelled = false;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		const receipt = await runRestartStack({
+			home,
+			id: "linux-manual-broker-restart-timeout",
+			trigger: "manual",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker restart timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), {
+							once: true,
+						});
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "restart", "gajaeway-broker.service"]]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.detail).toContain("no running process after restart");
+		expect(brokerStep?.detail).toContain("timed out after systemd jobs settled without an accepted exit");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test.each([
+	"timeout",
+	"settlement",
+] as const)("Linux timed-out manual broker restart superseded during %s preserves the pin and committed recovery fence with transfer-only handoff", async (timing) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const drainController = new AbortController();
+	const commands: string[][] = [];
+	let supersedeTimer: ReturnType<typeof setTimeout> | undefined;
+	let transferOnlyCalls = 0;
+	let uncommittedCancelCalls = 0;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		await installFakeSystemdJobProbe(fakeBinDir, timing === "settlement" ? "delayed-empty" : "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-manual-broker-timeout-superseded-${timing}`,
+			trigger: "manual",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly) {
+						transferOnlyCalls++;
+						return "transferred";
+					}
+					uncommittedCancelCalls++;
+					return "cancelled";
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker restart timeout signal");
+					return new Promise<number>((_, reject) => {
+						const supersede = () =>
+							drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+						const onAbort = () => {
+							if (timing === "timeout") supersede();
+							else supersedeTimer = setTimeout(supersede, 10);
+							reject(signal.reason ?? new Error("broker restart timed out"));
+						};
+						if (signal.aborted) onAbort();
+						else signal.addEventListener("abort", onAbort, { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "restart", "gajaeway-broker.service"]]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.detail).toContain("committed broker replacement remains fenced");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("superseded");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(transferOnlyCalls).toBe(1);
+		expect(uncommittedCancelCalls).toBe(0);
+		expect(closed).toBe(true);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+	} finally {
+		if (supersedeTimer !== undefined) clearTimeout(supersedeTimer);
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
 test("supervisorArgv escapes the gateway cgroup on systemd without bootout", () => {
 	const worker = ["/opt/bin/gajaeway", "ops", "restart-stack", "--run", "r1"];
 	expect(supervisorArgv("darwin", worker, "/h", "r1")).toEqual(worker);
