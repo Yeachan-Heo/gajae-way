@@ -4949,6 +4949,214 @@ test("gateway releases the restart drain for a recovered-broker receipt with a v
 	}
 });
 
+test("broker provision status 4 after a failed Darwin bootout fences the live and inherited restart drain until gateway verification", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-broker-provision-4-"));
+	const restartId = "broker-provision-4";
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	await mkdir(join(directory, "broker", "provision"), { recursive: true });
+	await writeFile(join(directory, "broker", "provision", "manifest.json"), "{}\n", "utf8");
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "unexpected dispatch during broker provision recovery",
+	});
+	const startGateway = async () => {
+		const database = await Store.open(config.dbPath);
+		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	};
+	await startGateway();
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		let brokerStopped = false;
+		const commands: string[][] = [];
+		const receipt = await runRestartStack({
+			home: directory,
+			id: restartId,
+			gatewaySocketPath: config.socketPath,
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: join(directory, "bin"),
+			env: { ...process.env, HOME: directory },
+			launchAgentsDir: join(directory, "agents"),
+			verifyTimeoutMs: 100,
+			pollMs: 10,
+			binaryModifiedAt: async () => Date.parse("2020-01-01T00:00:00.000Z"),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async (label) =>
+				label === "dev.gajaeway.broker" && !brokerStopped ? { pid: process.pid } : { status: "stopped" as const },
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[0] === "launchctl" && command[1] === "bootout" && command[2] === "gui/501/dev.gajaeway.broker") {
+					brokerStopped = true;
+					return 5;
+				}
+				if (command.includes("provision")) return 4;
+				throw new Error(`unexpected service command during broker provision recovery: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([
+			["launchctl", "bootout", "gui/501/dev.gajaeway.broker"],
+			[
+				join(directory, "bin", "gajaeway-gateway"),
+				"broker-agent",
+				"provision",
+				"--mode",
+				"update",
+				"--lease-wait-ms",
+				"35000",
+			],
+		]);
+		expect(receipt.id).toBe(restartId);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.drainPrepared).toBe(true);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(receipt.detail).toContain(
+			"broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+		);
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBe(4);
+		expect(brokerStep?.detail).toBe(
+			"broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+		);
+		expect(brokerStep?.agentSync?.exitStatus).toBe(4);
+		expect(brokerStep?.agentSync?.error).toBe("broker_agent_unrecoverable");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toBe(brokerStep?.detail);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.gateway")?.result).toBe("skipped");
+		const persisted = await readRestartReceipt(directory);
+		expect(persisted).toEqual(receipt);
+		if (persisted === undefined) throw new Error("broker provision recovery receipt was not persisted");
+
+		// The producer has closed its supervisor socket; a closed owner must not release
+		// the committed fence while the live gateway still lacks a verified replacement.
+		await Bun.sleep(30);
+		client.send({ v: "0.1", type: "request", id: "status-live", verb: "gateway.status" });
+		await client.waitForFrame("status-live");
+		const liveReadiness = client.frames.find((frame) => frame.id === "status-live")?.result.readiness;
+		expect(liveReadiness.ready).toBe(false);
+		expect(liveReadiness.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(liveReadiness.failure.detail).toContain(`id=${restartId}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-live",
+			verb: "gateway.restart.cancel",
+			params: { restartId },
+		});
+		await client.waitForFrame("cancel-live");
+		expect(client.frames.find((frame) => frame.id === "cancel-live")?.result).toEqual({ cancelled: false });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "transfer-live",
+			verb: "gateway.restart.transfer",
+			params: { restartId },
+		});
+		await client.waitForFrame("transfer-live");
+		expect(client.frames.find((frame) => frame.id === "transfer-live")?.result).toEqual({ transferred: false });
+		client.send({ v: "0.1", type: "request", id: "status-live-after", verb: "gateway.status" });
+		await client.waitForFrame("status-live-after");
+		expect(client.frames.find((frame) => frame.id === "status-live-after")?.result.readiness.failure).toMatchObject({
+			code: "restart_drain_held",
+		});
+
+		client.close();
+		client = undefined;
+		await server?.stop();
+		server = undefined;
+		await startGateway();
+		client = await connect(config.socketPath);
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({ v: "0.1", type: "request", id: "status-inherited", verb: "gateway.status" });
+		await client.waitForFrame("status-inherited");
+		const inheritedReadiness = client.frames.find((frame) => frame.id === "status-inherited")?.result.readiness;
+		expect(inheritedReadiness.ready).toBe(false);
+		expect(inheritedReadiness.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(inheritedReadiness.failure.detail).toContain(`id=${restartId}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "reattach-inherited",
+			verb: "gateway.restart.prepare",
+			params: { restartId, waitMs: 0 },
+		});
+		await client.waitForFrame("reattach-inherited");
+		expect(client.frames.find((frame) => frame.id === "reattach-inherited")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-inherited",
+			verb: "gateway.restart.cancel",
+			params: { restartId },
+		});
+		await client.waitForFrame("cancel-inherited");
+		expect(client.frames.find((frame) => frame.id === "cancel-inherited")?.result).toEqual({ cancelled: false });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "transfer-inherited",
+			verb: "gateway.restart.transfer",
+			params: { restartId },
+		});
+		await client.waitForFrame("transfer-inherited");
+		expect(client.frames.find((frame) => frame.id === "transfer-inherited")?.result).toEqual({ transferred: false });
+		client.send({ v: "0.1", type: "request", id: "status-inherited-after", verb: "gateway.status" });
+		await client.waitForFrame("status-inherited-after");
+		expect(
+			client.frames.find((frame) => frame.id === "status-inherited-after")?.result.readiness.failure,
+		).toMatchObject({
+			code: "restart_drain_held",
+		});
+
+		const verifiedReceipt = {
+			...persisted,
+			state: "failed" as const,
+			steps: persisted.steps.map((step) =>
+				step.label === "dev.gajaeway.gateway" ? { ...step, result: "ok" as const } : step,
+			),
+		};
+		await writeFile(join(directory, "restart-stack.json"), JSON.stringify(verifiedReceipt), { mode: 0o600 });
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-verified",
+			verb: "gateway.restart.cancel",
+			params: { restartId },
+		});
+		await client.waitForFrame("cancel-verified");
+		expect(client.frames.find((frame) => frame.id === "cancel-verified")?.result).toEqual({ cancelled: true });
+		client.send({ v: "0.1", type: "request", id: "status-released", verb: "gateway.status" });
+		await client.waitForFrame("status-released");
+		expect(client.frames.find((frame) => frame.id === "status-released")?.result.readiness.failure?.code).not.toBe(
+			"restart_drain_held",
+		);
+	} finally {
+		client?.close();
+		await server?.stop();
+		server = undefined;
+	}
+});
+
 test.each([
 	["times out", "timeout"],
 	["errors", "error"],

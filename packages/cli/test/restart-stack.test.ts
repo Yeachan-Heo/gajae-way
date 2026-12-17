@@ -4798,6 +4798,112 @@ test.each([
 	}
 });
 
+test("Darwin failed bootout with a positively stopped broker and provision exit 4 persists recovery_required and retains the drain", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	let brokerRunning = true;
+	let gatewayLease: Lease | undefined;
+	let activeAssertions = 0;
+	let cancelled = false;
+	let closed = 0;
+	const baseOptions = {
+		home,
+		trigger: "update" as const,
+		platform: "darwin" as const,
+		uid: 501,
+		binDir: BIN_DIR,
+		env: { ...process.env, HOME: home },
+		launchAgentsDir: join(home, "agents"),
+		runner: async (command: readonly string[]) => {
+			commands.push([...command]);
+			if (command[1] === "bootout") {
+				if (command.at(-1)?.endsWith("/dev.gajaeway.gateway"))
+					throw new Error("must not stop the old gateway without accepted stop evidence");
+				if (command.at(-1)?.endsWith("/dev.gajaeway.broker")) {
+					brokerRunning = false;
+					return 3;
+				}
+			}
+			if (command.includes("provision")) return 4;
+			if (command[1] === "bootstrap") throw new Error("must not bootstrap an unrecoverable broker");
+			return 0;
+		},
+		probe: async (label: string) =>
+			label === "dev.gajaeway.broker" ? (brokerRunning ? { pid: process.pid } : STOPPED) : { pid: process.pid },
+		isServiceInstalled: async (label: string) => label === "dev.gajaeway.broker",
+		prepareRestartDrain: async () => ({
+			superseded: new AbortController().signal,
+			assertActive: async () => {
+				activeAssertions++;
+			},
+			cancel: async () => {
+				cancelled = true;
+			},
+			close: async () => {
+				closed++;
+			},
+		}),
+	};
+	try {
+		const receipt = await runRestartStack({ ...baseOptions, id: "darwin-stopped-bootout-provision-4" });
+		expect(commands).toEqual([
+			["launchctl", "bootout", "gui/501/dev.gajaeway.broker"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+		]);
+		expect(activeAssertions).toBe(2);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.drainPrepared).toBe(true);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(receipt.detail).toContain("broker left stopped: broker_agent_unrecoverable");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.detail).not.toContain("replacement broker stopped");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBe(4);
+		expect(brokerStep?.agentSync?.exitStatus).toBe(4);
+		expect(brokerStep?.agentSync?.error).toBe("broker_agent_unrecoverable");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("broker_agent_unrecoverable");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(1);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted).toEqual(receipt);
+		expect(persisted?.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...baseOptions, id: "would-overwrite-unrecoverable" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+
+		gatewayLease = await acquireLease(home, "gateway");
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: false })).rejects.toThrow(
+			"restart-stack recovery requires --confirm-service-manager-settled",
+		);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await gatewayLease.release();
+		gatewayLease = undefined;
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.detail).toContain("operator recovered");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+		expect((await readRestartReceipt(home))?.state).toBe("failed");
+	} finally {
+		await gatewayLease?.release();
+		await cleanup();
+	}
+});
+
 for (const failedService of ["adapter-discord", "admin", "gateway"]) {
 	for (const failure of ["command", "verification"]) {
 		test(`update ${failedService} ${failure} failure ${failedService === "gateway" ? "stops the failed gateway" : "continues the remaining stack"}`, async () => {

@@ -1447,7 +1447,9 @@ async function runRestartStackWithLease(
 				step.result !== "ok" &&
 				step.result !== "skipped" &&
 				!mutation.gatewayVerified &&
-				(brokerStopMayHaveMutated || (receipt.drainPrepared === true && brokerReplacementMayHaveStarted))
+				(brokerStopMayHaveMutated ||
+					(receipt.drainPrepared === true && brokerReplacementMayHaveStarted) ||
+					step.agentSync?.error === "broker_agent_unrecoverable")
 			) {
 				markBrokerRecoveryRequired(receipt, step.detail ?? receipt.detail ?? "unknown outcome", now);
 			}
