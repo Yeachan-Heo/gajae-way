@@ -266,7 +266,9 @@ exact source match is ignored, not admitted. Source identity is:
   Keep diagnostics out of stdout; a failed script does not establish coverage.
 - **Watcher:** each declared path is debounced independently. Use the absolute
   path emitted by the watcher, resolved from the real
-  watched root and the reported filename. Use that exact path, not a relative
+  watched root and the reported filename. A checkpoint must be a direct child of
+  the watched root; nested checkpoint paths are rejected because the watcher does
+  not recursively observe subdirectories. Use that exact path, not a relative
   filename or a symlink alias of the root. Checkpoint eligibility is tracked
   durably: a declared path created while the gateway is stopped is reconciled on
   startup, while a path that already existed when the monitor was activated is

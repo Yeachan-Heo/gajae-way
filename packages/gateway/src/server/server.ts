@@ -558,6 +558,8 @@ interface Runtime {
 	readonly registry: MonitorRegistry;
 	readonly monitors: MonitorPropagator;
 	readonly monitorRuntime: MonitorRuntime;
+	/** Resolves after initial monitor startup and checkpoint recovery on transports that start asynchronously. */
+	monitorStartup: Promise<void>;
 	readonly reconcileTimer: ReturnType<typeof setInterval>;
 	readonly deliverySweepTimer: ReturnType<typeof setInterval>;
 	readonly panelExpirySweepTimer: ReturnType<typeof setInterval>;
@@ -866,9 +868,20 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitorRuntime
-		.start()
-		.then(() => runtime.monitors.reconcile())
+	let monitorStartupFailed = false;
+	const monitorStartup = runtime.monitorRuntime.start().then(
+		() => {},
+		(error: unknown) => {
+			monitorStartupFailed = true;
+			console.error(`gateway monitor startup failed: ${diagnostic(error)}`);
+		},
+	);
+	runtime.monitorStartup = monitorStartup;
+	void monitorStartup
+		.then(() => {
+			if (monitorStartupFailed) return;
+			return runtime.monitors.reconcile();
+		})
 		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
@@ -1480,6 +1493,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		registry,
 		monitors,
 		monitorRuntime,
+		monitorStartup: Promise.resolve(),
 		reconcileTimer,
 		deliverySweepTimer,
 		panelExpirySweepTimer,
@@ -2472,6 +2486,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.add": {
+			await runtime.monitorStartup;
 			const params = request.params as { continuousCoverage?: unknown } | undefined;
 			if (connection.adapterDeclared && params?.continuousCoverage === true)
 				throw new ProtocolError(
@@ -2493,6 +2508,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.update": {
+			await runtime.monitorStartup;
 			const params = request.params as
 				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
 				| undefined;
@@ -2620,6 +2636,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.remove": {
+			await runtime.monitorStartup;
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");

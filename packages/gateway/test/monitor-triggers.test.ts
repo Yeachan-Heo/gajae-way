@@ -309,11 +309,56 @@ test("watcher checkpoints debounce independently and ignore unrelated writes", a
 	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
 	const sources = new Set([join(root, "a"), join(root, "b")]);
 	const paths: string[] = [];
-	const stop = await startWatcher(root, [root], (path) => paths.push(path), 100, sources);
+	const stop = await startWatcher(
+		root,
+		[root],
+		(path) => {
+			paths.push(path);
+			return path;
+		},
+		100,
+		sources,
+	);
 	try {
 		await Promise.all([...sources, join(root, "other")].map((path) => writeFile(path, "ready")));
 		for (let i = 0; i < 100 && paths.length < 2; i++) await Bun.sleep(20);
 		expect(paths.sort()).toEqual([...sources]);
+	} finally {
+		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher recovery persists settled only on confirmed admission or identical receipt", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
+	const rejected = join(root, "rejected");
+	const admitted = join(root, "admitted");
+	await Promise.all([writeFile(rejected, "ready"), writeFile(admitted, "ready")]);
+	const states: Record<string, "armed" | "settled"> = {
+		[rejected]: "armed",
+		[admitted]: "armed",
+	};
+	const eligibility = {
+		get: (source: string) => states[source],
+		set: (updates: Readonly<Record<string, "armed" | "settled">>) => {
+			Object.assign(states, updates);
+		},
+	};
+	const fired: string[] = [];
+	const stop = await startWatcher(
+		root,
+		[root],
+		(path) => {
+			fired.push(path);
+			return path === rejected ? null : "identical-receipt";
+		},
+		5,
+		new Set([rejected, admitted]),
+		eligibility,
+	);
+	try {
+		expect(fired.sort()).toEqual([admitted, rejected].sort());
+		expect(states).toEqual({ [rejected]: "armed", [admitted]: "settled" });
 	} finally {
 		stop();
 		await rm(root, { recursive: true, force: true });
@@ -325,14 +370,22 @@ test("watcher and script honor allowlists and ActionGuard", async () => {
 	const outside = await mkdtemp(join(tmpdir(), "gajaeway-outside-"));
 	try {
 		const paths: string[] = [];
-		const stop = await startWatcher(root, [root], (path) => paths.push(path), 5);
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				paths.push(path);
+				return path;
+			},
+			5,
+		);
 		for (let i = 0; i < 100 && paths.length === 0; i++) {
 			if (i % 10 === 0) await writeFile(join(root, `file-${i}`), "x");
 			await Bun.sleep(20);
 		}
 		stop();
 		expect(paths.length).toBeGreaterThanOrEqual(1);
-		await expect(startWatcher(outside, [root], () => {})).rejects.toThrow();
+		await expect(startWatcher(outside, [root], () => "receipt")).rejects.toThrow();
 		await symlink(join(outside, "target"), join(root, "link"));
 		const script = join(root, "echo.sh");
 		await writeFile(script, "#!/bin/sh\necho payload\n");

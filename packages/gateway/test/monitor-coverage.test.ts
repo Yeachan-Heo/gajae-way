@@ -9,7 +9,7 @@ import { MonitorRuntime, submitCheckpoint } from "../src/monitors/runtime";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { coverageEnabledKey, coveragePage } from "../src/store/monitor-coverage";
-import { sessionPortFromScript } from "./session-port.fake";
+import { initializeTestBrokerAuthority, sessionPortFromScript } from "./session-port.fake";
 
 const homes: string[] = [];
 const stores: Store[] = [];
@@ -79,6 +79,20 @@ test("native checkpoint validation rejects ambiguous sources and untrusted bound
 	expect(() => validate([{ ...checkpoint, source: " batch " }])).toThrow("trimmed");
 	expect(() => validate([{ ...checkpoint, to: at(1) }])).toThrow("increasing");
 	expect(() => validate([checkpoint], false)).toThrow("continuousCoverage");
+});
+
+test("watcher coverage checkpoints must be direct children of the watched root", () => {
+	const root = "/tmp/watcher-root";
+	const spec = (source: string) => ({
+		name: "watch",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: { kind: "watcher" as const, root, coverageCheckpoints: [{ source, from: at(1), to: at(2) }] },
+	});
+	expect(() => validateSpec(spec(join(root, "ready")))).not.toThrow();
+	expect(() => validateSpec(spec(join(root, "nested", "ready")))).toThrow("direct child");
+	expect(() => validateSpec(spec(root))).toThrow("direct child");
+	expect(() => validateSpec(spec("ready"))).toThrow("direct child");
 });
 
 test("cron coverage checkpoints require minute-aligned slots of the configured schedule", () => {
@@ -172,6 +186,56 @@ test("watcher checkpoints recover after downtime and ignore stale pre-activation
 	} finally {
 		await rm(root, { recursive: true, force: true });
 	}
+});
+
+test("coverage source history preserves __proto__ alongside other sources", async () => {
+	const f = await fixture();
+	const registry = new MonitorRegistry(f.store);
+	const trigger = (coverageCheckpoints: Array<{ source: string; from: string; to: string }>) => ({
+		kind: "script" as const,
+		command: ["poll"],
+		intervalMs: 60_000,
+		coverageCheckpoints,
+	});
+	const monitor = registry.add({
+		name: "proto-sources",
+		eventTypes: ["poll"],
+		continuousCoverage: true,
+		trigger: trigger([
+			{ source: "__proto__", from: at(1), to: at(2) },
+			{ source: "other", from: at(1), to: at(2) },
+		]),
+	});
+	const stored = JSON.parse(f.store.core.metaGet(`monitor_coverage_sources:${monitor.monitorId}`) ?? "{}") as Record<
+		string,
+		{ from: string; to: string }
+	>;
+	expect(Object.hasOwn(stored, "__proto__")).toBe(true);
+	expect(Object.hasOwn(stored, "other")).toBe(true);
+	registry.update({
+		monitorId: monitor.monitorId,
+		trigger: trigger([
+			{ source: "__proto__", from: at(1), to: at(2) },
+			{ source: "other", from: at(1), to: at(2) },
+			{ source: "third", from: at(2), to: at(3) },
+		]),
+	});
+	expect(() =>
+		registry.update({
+			monitorId: monitor.monitorId,
+			trigger: trigger([
+				{ source: "__proto__", from: at(1), to: at(3) },
+				{ source: "other", from: at(1), to: at(2) },
+				{ source: "third", from: at(2), to: at(3) },
+			]),
+		}),
+	).toThrow('"__proto__" interval is immutable');
+	const after = JSON.parse(f.store.core.metaGet(`monitor_coverage_sources:${monitor.monitorId}`) ?? "{}") as Record<
+		string,
+		{ from: string; to: string }
+	>;
+	expect(Object.keys(after).sort()).toEqual(["__proto__", "other", "third"]);
+	expect(({} as { polluted?: unknown }).polluted).toBeUndefined();
 });
 
 test("coverage checkpoint sources keep their declared interval across updates", async () => {
@@ -971,5 +1035,145 @@ test("declared adapters cannot add or rewrite continuous-coverage monitors", asy
 	} finally {
 		socket.end();
 		await server.stop();
+	}
+});
+
+test("stdio monitor.remove waits for initial watcher checkpoint recovery", async () => {
+	const home = await mkdtemp(join(tmpdir(), "stdio-watcher-race-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "stdio-watcher-root-")));
+	homes.push(root);
+	const source = join(root, "ready");
+	const database = await Store.open(join(home, "gateway.db"));
+	let monitorId: string;
+	try {
+		initializeTestBrokerAuthority(database, join(home, "agent"));
+		monitorId = new MonitorRegistry(database).add({
+			name: "stdio-race",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source, from: at(1), to: at(2) }],
+			},
+		}).monitorId;
+	} finally {
+		database.close();
+	}
+	// Present now, but added while absent, so startup owns an armed checkpoint recovery.
+	await writeFile(source, "ready");
+	const releaseFile = join(home, "release-startup");
+	const code = `
+		import { existsSync } from "node:fs";
+		import { join } from "node:path";
+		import { startStdioServer } from "./packages/gateway/src/server/server.ts";
+		import { MonitorRuntime } from "./packages/gateway/src/monitors/runtime.ts";
+		import { Store } from "./packages/gateway/src/store/index.ts";
+		import { attachTestBrokerOwnership, sessionPortFromScript } from "./packages/gateway/test/session-port.fake.ts";
+		const home = process.env.RACE_HOME;
+		const config = {
+			schemaVersion: 1,
+			home,
+			configPath: join(home, "config.json"),
+			socketPath: join(home, "gateway.sock"),
+			dbPath: join(home, "gateway.db"),
+			logVerbosity: "info",
+			gjc: { agentDir: join(home, "agent") },
+			watcherRoots: [process.env.RACE_ROOT],
+		};
+		const releaseFile = process.env.RACE_RELEASE;
+		const originalStart = MonitorRuntime.prototype.start;
+		MonitorRuntime.prototype.start = function () {
+			return new Promise((resolve) => {
+				const timer = setInterval(() => {
+					if (!existsSync(releaseFile)) return;
+					clearInterval(timer);
+					resolve(undefined);
+				}, 5);
+			}).then(() => originalStart.call(this));
+		};
+		const database = await Store.open(config.dbPath);
+		const port = sessionPortFromScript({ respond: async () => "[]" });
+		attachTestBrokerOwnership(database, port, join(home, "agent"));
+		startStdioServer({
+			config,
+			database,
+			sessionPort: port,
+			onStop: () => {
+				database.close();
+				process.exit(0);
+			},
+		});
+	`;
+	const child = Bun.spawn([process.execPath, "-e", code], {
+		cwd: join(import.meta.dir, "../../.."),
+		env: {
+			...process.env,
+			RACE_HOME: home,
+			RACE_ROOT: root,
+			RACE_RELEASE: releaseFile,
+		},
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const frames: Array<Record<string, unknown>> = [];
+	let buffer = "";
+	const reading = (async () => {
+		for await (const chunk of child.stdout) {
+			buffer += Buffer.from(chunk).toString();
+			let newline = buffer.indexOf("\n");
+			while (newline >= 0) {
+				const line = buffer.slice(0, newline);
+				buffer = buffer.slice(newline + 1);
+				if (line) frames.push(JSON.parse(line) as Record<string, unknown>);
+				newline = buffer.indexOf("\n");
+			}
+		}
+	})();
+	const stderr = new Response(child.stderr).text();
+	const waitForFrame = async (predicate: (frame: Record<string, unknown>) => boolean, label: string) => {
+		for (let i = 0; i < 1000; i++) {
+			const frame = frames.find(predicate);
+			if (frame) return frame;
+			await Bun.sleep(5);
+		}
+		throw new Error(`missing ${label}: ${JSON.stringify(frames)} ${await stderr}`);
+	};
+	const send = (frame: unknown) => {
+		child.stdin.write(`${JSON.stringify(frame)}\n`);
+		child.stdin.flush();
+	};
+	try {
+		send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitForFrame((frame) => frame.type === "negotiated", "negotiated");
+		child.stdin.write(
+			`${JSON.stringify({ v: "0.1", type: "request", id: "remove", verb: "monitor.remove", params: { monitorId } })}\n${JSON.stringify({ v: "0.1", type: "request", id: "probe", verb: "monitor.list", params: {} })}\n`,
+		);
+		child.stdin.flush();
+		await waitForFrame((frame) => frame.id === "probe", "probe");
+		expect(frames.some((frame) => frame.id === "remove")).toBe(false);
+		await writeFile(releaseFile, "release");
+		expect(await waitForFrame((frame) => frame.id === "remove", "remove")).toMatchObject({
+			type: "error",
+			error: {
+				code: "invalid_params",
+				message: expect.stringContaining("coverage must finish"),
+			},
+		});
+		send({ v: "0.1", type: "request", id: "shutdown", verb: "gateway.shutdown", params: {} });
+		const exit = await Promise.race([child.exited, Bun.sleep(5000).then(() => "timeout" as const)]);
+		expect(exit, await stderr).toBe(0);
+		await reading;
+	} finally {
+		child.kill();
+	}
+	const reopened = await Store.open(join(home, "gateway.db"));
+	try {
+		expect(reopened.monitors.row(monitorId)).toBeDefined();
+		expect(new MonitorRegistry(reopened).watcherCheckpointStates(monitorId)).toEqual({ [source]: "settled" });
+	} finally {
+		reopened.close();
 	}
 });

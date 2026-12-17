@@ -1,4 +1,5 @@
 import { lstatSync } from "node:fs";
+import { dirname, resolve } from "node:path";
 import {
 	eventTypeOrigin,
 	isChatPlatform,
@@ -24,28 +25,35 @@ const monitorWatcherMetaKey = (monitorId: string) => `monitor_watcher_checkpoint
 const monitorCoverageSourcesMetaKey = (monitorId: string) => `monitor_coverage_sources:${monitorId}`;
 
 export type WatcherCheckpointEligibility = "armed" | "settled";
-type CoverageSourceIntervals = Record<string, { readonly from: string; readonly to: string }>;
+type CoverageSourceInterval = { readonly from: string; readonly to: string };
+type CoverageSourceIntervals = Map<string, CoverageSourceInterval>;
 
 function coverageSourceIntervals(trigger: TriggerSpec): CoverageSourceIntervals {
-	if (trigger.kind === "webhook" || !trigger.coverageCheckpoints?.length) return {};
-	return Object.fromEntries(trigger.coverageCheckpoints.map(({ source, from, to }) => [source, { from, to }] as const));
+	const intervals: CoverageSourceIntervals = new Map();
+	if (trigger.kind === "webhook" || !trigger.coverageCheckpoints?.length) return intervals;
+	for (const { source, from, to } of trigger.coverageCheckpoints) intervals.set(source, { from, to });
+	return intervals;
 }
 
 function parseCoverageSourceIntervals(raw: string | undefined): CoverageSourceIntervals {
-	if (!raw) return {};
+	const intervals: CoverageSourceIntervals = new Map();
+	if (!raw) return intervals;
 	try {
 		const parsed: unknown = JSON.parse(raw);
-		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
-		const intervals: CoverageSourceIntervals = {};
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return intervals;
 		for (const [source, value] of Object.entries(parsed as Record<string, unknown>)) {
 			if (!value || typeof value !== "object") continue;
 			const { from, to } = value as { from?: unknown; to?: unknown };
-			if (typeof from === "string" && typeof to === "string") intervals[source] = { from, to };
+			if (typeof from === "string" && typeof to === "string") intervals.set(source, { from, to });
 		}
 		return intervals;
 	} catch {
-		return {};
+		return intervals;
 	}
+}
+
+function serializeCoverageSourceIntervals(intervals: CoverageSourceIntervals): string {
+	return JSON.stringify(Object.fromEntries(intervals));
 }
 
 function parseWatcherCheckpointStates(raw: string | undefined): Record<string, WatcherCheckpointEligibility> {
@@ -141,8 +149,11 @@ export class MonitorRegistry {
 			if (record.reportTo)
 				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
 			const coverageSources = coverageSourceIntervals(record.trigger);
-			if (Object.keys(coverageSources).length)
-				this.#database.core.metaSet(monitorCoverageSourcesMetaKey(record.monitorId), JSON.stringify(coverageSources));
+			if (coverageSources.size)
+				this.#database.core.metaSet(
+					monitorCoverageSourcesMetaKey(record.monitorId),
+					serializeCoverageSourceIntervals(coverageSources),
+				);
 			if (record.continuousCoverage && record.trigger.kind === "watcher") {
 				const states = Object.fromEntries(
 					(record.trigger.coverageCheckpoints ?? []).map(
@@ -278,16 +289,14 @@ export class MonitorRegistry {
 			const storedSources = parseCoverageSourceIntervals(
 				this.#database.core.metaGet(monitorCoverageSourcesMetaKey(current.monitorId)),
 			);
-			const previousSources = Object.keys(storedSources).length
-				? storedSources
-				: coverageSourceIntervals(current.trigger);
+			const previousSources = storedSources.size ? storedSources : coverageSourceIntervals(current.trigger);
 			const nextSources = coverageSourceIntervals(updated.trigger);
-			const immutableSources = { ...previousSources };
-			for (const [source, interval] of Object.entries(nextSources)) {
-				const prior = previousSources[source];
+			const immutableSources = new Map(previousSources);
+			for (const [source, interval] of nextSources) {
+				const prior = previousSources.get(source);
 				if (prior && (prior.from !== interval.from || prior.to !== interval.to))
 					throw new Error(`monitor coverage checkpoint source ${JSON.stringify(source)} interval is immutable`);
-				immutableSources[source] = interval;
+				immutableSources.set(source, interval);
 			}
 			const previousWatcherStates = parseWatcherCheckpointStates(
 				this.#database.core.metaGet(monitorWatcherMetaKey(current.monitorId)),
@@ -335,8 +344,11 @@ export class MonitorRegistry {
 			const reportToKey = monitorReportToMetaKey(current.monitorId);
 			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
 			else this.#database.core.metaDelete(reportToKey);
-			if (Object.keys(immutableSources).length)
-				this.#database.core.metaSet(monitorCoverageSourcesMetaKey(current.monitorId), JSON.stringify(immutableSources));
+			if (immutableSources.size)
+				this.#database.core.metaSet(
+					monitorCoverageSourcesMetaKey(current.monitorId),
+					serializeCoverageSourceIntervals(immutableSources),
+				);
 			if (watcherStatesChanged)
 				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
 			return updated;
@@ -560,6 +572,11 @@ function validateCoverageCheckpoints(spec: MonitorSpec): void {
 		const source = checkpoint.source;
 		if (spec.trigger.kind === "script" && source !== source.trim())
 			throw new Error("monitor script coverage checkpoint source must be trimmed");
+		if (spec.trigger.kind === "watcher") {
+			const root = resolve(spec.trigger.root);
+			if (resolve(source) !== source || source === root || dirname(source) !== root)
+				throw new Error("monitor watcher coverage checkpoint source must be a direct child of the watcher root");
+		}
 		if (sources.has(source)) throw new Error("monitor coverage checkpoint source must be unique");
 		sources.add(source);
 		if (

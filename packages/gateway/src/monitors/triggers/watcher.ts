@@ -1,7 +1,8 @@
 import { lstat, realpath } from "node:fs/promises";
-import { resolve, sep } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 
 export type WatcherCheckpointEligibility = "armed" | "settled";
+export type WatcherFireResult = string | null;
 
 export interface WatcherCheckpointEligibilityStore {
 	get(source: string): WatcherCheckpointEligibility | undefined;
@@ -11,7 +12,7 @@ export interface WatcherCheckpointEligibilityStore {
 export async function startWatcher(
 	root: string,
 	allowedRoots: readonly string[],
-	fire: (path: string) => void,
+	fire: (path: string) => WatcherFireResult,
 	debounceMs = 100,
 	checkpointPaths?: ReadonlySet<string>,
 	eligibility?: WatcherCheckpointEligibilityStore,
@@ -20,7 +21,8 @@ export async function startWatcher(
 	const allowed = await Promise.all(allowedRoots.map((r) => realpath(r)));
 	if (!allowed.some((base) => actual === base || actual.startsWith(`${base}${sep}`)))
 		throw new Error("watcher root is not allowlisted");
-	const canonicalCheckpoint = (path: string) => resolve(path) === path && path.startsWith(`${actual}${sep}`);
+	const canonicalCheckpoint = (path: string) =>
+		resolve(path) === path && path.startsWith(`${actual}${sep}`) && dirname(path) === actual;
 	// Record a durable baseline before the listener exists, so files already present at
 	// activation stay stale while later creations remain recoverable after a restart.
 	if (checkpointPaths && eligibility) {
@@ -62,8 +64,8 @@ export async function startWatcher(
 				timers.delete(key);
 				if (stopped) return;
 				if (checkpointPaths && eligibility?.get(path) === "settled") return;
-				fire(path);
-				if (checkpointPaths && eligibility) eligibility.set({ [path]: "settled" });
+				const receipt = fire(path);
+				if (checkpointPaths && eligibility && receipt !== null) eligibility.set({ [path]: "settled" });
 			}, debounceMs),
 		);
 	});
@@ -78,7 +80,7 @@ export async function startWatcher(
 				continue;
 			}
 			if (stopped) break;
-			fire(path);
+			if (fire(path) === null) continue;
 			recovered[path] = "settled";
 		}
 		eligibility.set(recovered);
