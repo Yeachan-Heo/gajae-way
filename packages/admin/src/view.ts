@@ -325,6 +325,19 @@ function nextFireLabel(monitor: MonitorRecord, schedule: MonitorScheduleProjecti
 	return `in ${formatDuration(Date.parse(next.utc) - now.getTime())} · ${next.local}${timezone} / ${next.utc}`;
 }
 
+function publicationSummary(monitor: MonitorRecord): string | null {
+	const publication = monitor.publication;
+	if (!publication) return null;
+	switch (publication.kind) {
+		case "none":
+			return "none — no external publication";
+		case "owner":
+			return "owner — configured owner target";
+		case "target":
+			return `target — ${originLabel(publication.target.origin)}`;
+	}
+}
+
 function monitorRow(
 	monitor: MonitorRecord,
 	schedule: MonitorScheduleProjection | undefined,
@@ -341,7 +354,9 @@ function monitorRow(
 			trigger: triggerSummary(monitor.trigger),
 			next: monitor.enabled ? nextFireLabel(monitor, schedule, now) : "paused — will not fire",
 			emits: monitor.eventTypes.join(", ") || "no declared types",
-			target: monitor.channelTarget ? originLabel(monitor.channelTarget.origin) : "no channel target",
+			target:
+				publicationSummary(monitor) ??
+				(monitor.channelTarget ? originLabel(monitor.channelTarget.origin) : "no channel target"),
 			outcome: outcome.label,
 			outcomeAge: outcome.at ? "" : "—",
 			id: shortId(monitor.monitorId, 6),
@@ -625,7 +640,9 @@ export async function buildMonitorConsequence(
 			{ label: "Emits", value: monitor.eventTypes.join(", ") || "no declared types" },
 			{
 				label: "Posts to",
-				value: monitor.channelTarget ? originLabel(monitor.channelTarget.origin) : "nowhere — no channel target",
+				value:
+					publicationSummary(monitor) ??
+					(monitor.channelTarget ? originLabel(monitor.channelTarget.origin) : "nowhere — no channel target"),
 			},
 			{
 				label: "History",

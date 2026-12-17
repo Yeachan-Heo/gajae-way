@@ -6,9 +6,12 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
 		INSERT INTO monitors VALUES ('legacy');
-		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
+		INSERT INTO monitors VALUES ('existing');
+		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY);
+		CREATE TABLE authored_outputs (event_id TEXT PRIMARY KEY, output_text TEXT NOT NULL, authored_at TEXT NOT NULL);
 		CREATE TABLE conversation_context (message_id TEXT PRIMARY KEY, origin_key TEXT NOT NULL, author_id TEXT, author_name TEXT, body TEXT NOT NULL, received_at TEXT NOT NULL, consumed_at TEXT);
 		CREATE TABLE conversation_context_state (origin_key TEXT PRIMARY KEY, floor_row_id INTEGER NOT NULL DEFAULT 0);
 		INSERT INTO conversation_context_state VALUES ('empty', 120);
@@ -38,11 +41,14 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 			assertNotQuarantined: () => {},
 		});
 		expect(
-			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 47 ORDER BY version").values(),
-		).toEqual([[44], [45], [46], [47]]);
-		expect(db.query("SELECT monitor_id, publication_json FROM monitors").all()).toEqual([
-			{ monitor_id: "legacy", publication_json: null },
-		]);
+			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 49 ORDER BY version").values(),
+		).toEqual([[44], [45], [46], [47], [48], [49]]);
+		expect(db.query("SELECT publication_json FROM monitors WHERE monitor_id = 'legacy'").get()).toEqual({
+			publication_json: null,
+		});
+		expect(db.query("SELECT change_only_policy FROM monitors WHERE monitor_id = 'existing'").get()).toEqual({
+			change_only_policy: 0,
+		});
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
 		// With all context pruned, v45 must still advance past the floor independently of the journal.

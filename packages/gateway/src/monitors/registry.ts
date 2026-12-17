@@ -40,6 +40,7 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"enabled",
 	"procedureFiles",
 	"publication",
+	"changeOnlyPolicy",
 ]);
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
@@ -72,6 +73,7 @@ export class MonitorRegistry {
 			burstPolicy: spec.burstPolicy ?? "coalesce",
 			overlap: spec.overlap ?? "queue",
 			enabled: spec.enabled ?? true,
+			changeOnlyPolicy: spec.changeOnlyPolicy ?? false,
 			instruction,
 			procedureFiles,
 			publication,
@@ -95,6 +97,7 @@ export class MonitorRegistry {
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
+				changeOnlyPolicy: record.changeOnlyPolicy,
 			});
 			if (record.reportTo)
 				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
@@ -262,6 +265,7 @@ export class MonitorRegistry {
 				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
+				changeOnlyPolicy: updated.changeOnlyPolicy,
 			});
 			if (!persisted) return undefined;
 			const coverageKey = coverageEnabledKey(current.monitorId);
@@ -284,6 +288,7 @@ export class MonitorRegistry {
 	 */
 	remove(monitorId: string): boolean {
 		return this.#database.transaction((tx) => {
+			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
@@ -365,6 +370,7 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
 		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
 		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
+		changeOnlyPolicy: Boolean(row.change_only_policy),
 		createdAt: row.created_at,
 	};
 	validateSpec(record);
@@ -474,6 +480,8 @@ export function validateSpec(spec: MonitorSpec): void {
 		(!Number.isInteger(spec.contextRollTokens) || spec.contextRollTokens < 10_000 || spec.contextRollTokens > 2_000_000)
 	)
 		throw new Error("monitor contextRollTokens is invalid");
+	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
+		throw new Error("monitor changeOnlyPolicy must be a boolean");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)

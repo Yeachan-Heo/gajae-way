@@ -24,6 +24,10 @@ export const CAPABILITIES = [
 	"chat.images",
 	/** Continuous coverage tracking and inspection on monitors (continuousCoverage). */
 	"monitor.coverage",
+	/** Change-only fact suppression on monitor delivery (changeOnlyPolicy). */
+	"monitor.change-only",
+	/** Explicit monitor publication modes and targets (publication). */
+	"monitor.publication",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];
