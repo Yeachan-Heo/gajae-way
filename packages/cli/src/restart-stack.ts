@@ -79,6 +79,8 @@ export interface RestartReceipt {
 	state: RestartState;
 	/** A live Gateway accepted this drain and must remain fenced across its own restart. */
 	drainPrepared?: boolean;
+	/** The replacement gateway holds an inherited drain that has not yet been cancelled; startup and recovery honor this even when state is failed. */
+	drainReleasePending?: boolean;
 	readonly platform: ServicePlatform;
 	readonly requestedAt: string;
 	supervisorPid?: number;
@@ -211,6 +213,11 @@ async function writeReceipt(home: string, receipt: RestartReceipt): Promise<void
 	const temporary = `${path}.${process.pid}.tmp`;
 	await writeFile(temporary, `${JSON.stringify(receipt, null, 2)}\n`, { mode: 0o600 });
 	await rename(temporary, path);
+}
+
+function markDrainReleasePending(receipt: RestartReceipt, gatewayRestarted: boolean): void {
+	if (gatewayRestarted && receipt.drainPrepared === true && (receipt.state === "failed" || receipt.state === "stale"))
+		receipt.drainReleasePending = true;
 }
 
 function newReceipt(
@@ -593,8 +600,11 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 	const lease = await acquireLease(options.home, "update");
 	try {
 		const receipt = await readRestartReceipt(options.home);
-		if (receipt === undefined || (receipt.state !== "running" && receipt.state !== "indeterminate"))
-			throw new Error("restart-stack has no interrupted or indeterminate drain to recover");
+		if (
+			receipt === undefined ||
+			(receipt.state !== "running" && receipt.state !== "indeterminate" && receipt.drainReleasePending !== true)
+		)
+			throw new Error("restart-stack has no interrupted, indeterminate, or pending-release drain to recover");
 		if (receipt.platform === "linux") {
 			const jobs = await systemdJobs();
 			if (jobs === undefined) throw new Error("could not verify systemd jobs; restart drain remains held");
@@ -630,6 +640,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 			);
 		}
 		receipt.state = "failed";
+		delete receipt.drainReleasePending;
 		receipt.finishedAt = new Date().toISOString();
 		receipt.detail = "operator recovered after confirming the service manager has no operation in flight";
 		for (const step of receipt.steps)
@@ -1143,10 +1154,12 @@ async function runRestartStackWithLease(
 			}
 		}
 		if (receipt.state === "indeterminate") skipRemainingSteps = true;
+		markDrainReleasePending(receipt, gatewayRestarted);
 		await writeReceipt(options.home, receipt);
 	}
 	if (brokerRecoveredContinuation && receipt.state === "running") receipt.state = "failed";
 	if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
+	markDrainReleasePending(receipt, gatewayRestarted);
 	await writeReceipt(options.home, receipt);
 	return receipt;
 
@@ -1234,6 +1247,7 @@ async function releaseRestartDrain(
 		let attempts = 0;
 		let lastSocketError = "unknown";
 		let reattached: RestartDrainLease | undefined;
+		let drainCancelled = false;
 		try {
 			for (;;) {
 				attempts++;
@@ -1259,6 +1273,7 @@ async function releaseRestartDrain(
 				await sleep(Math.min(retryDelayMs, remainingMs));
 			}
 			await reattached.cancel();
+			drainCancelled = true;
 		} catch (error) {
 			receipt.state = "indeterminate";
 			receipt.finishedAt = new Date().toISOString();
@@ -1269,11 +1284,17 @@ async function releaseRestartDrain(
 			await closeRestartDrain(reattached, restartId);
 			await closeRestartDrain(restartDrain, restartId);
 		}
+		if (drainCancelled && receipt.drainReleasePending === true) {
+			delete receipt.drainReleasePending;
+			await writeReceipt(options.home, receipt);
+		}
 		return;
 	}
+	let drainCancelled = false;
 	if (restartDrain !== undefined) {
 		try {
 			await restartDrain.cancel();
+			drainCancelled = true;
 		} catch (error) {
 			receipt.state = "indeterminate";
 			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
@@ -1283,6 +1304,10 @@ async function releaseRestartDrain(
 		}
 	}
 	await closeRestartDrain(restartDrain, restartId);
+	if (drainCancelled && receipt.drainReleasePending === true) {
+		delete receipt.drainReleasePending;
+		await writeReceipt(options.home, receipt);
+	}
 }
 
 async function closeRestartDrain(restartDrain: RestartDrainLease | undefined, restartId: string): Promise<void> {

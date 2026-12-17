@@ -15,6 +15,7 @@ import {
 	readRestartReceipt,
 	recoverRestartStack,
 	renderRestartReceipt,
+	restartReceiptPath,
 	runRestartStack,
 	supervisorArgv,
 } from "../src/restart-stack";
@@ -2213,6 +2214,8 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 	let postStopAsserts = 0;
 	let clock = Date.now() - 60_000;
 	let gatewayReceiptAtRestart: Awaited<ReturnType<typeof readRestartReceipt>>;
+	let reattachReceiptAtRelease: Awaited<ReturnType<typeof readRestartReceipt>>;
+	let reattachCancels = 0;
 
 	try {
 		const receipt = await runRestartStack({
@@ -2270,13 +2273,17 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 			verifyTimeoutMs: 5_000,
 			pollMs: 1_000,
 			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
-				if (prepareOptions?.mode === "reattach")
+				if (prepareOptions?.mode === "reattach") {
+					reattachReceiptAtRelease = await readRestartReceipt(home);
 					return {
 						superseded: new AbortController().signal,
 						assertActive: async () => {},
-						cancel: async () => {},
+						cancel: async () => {
+							reattachCancels++;
+						},
 						close: async () => {},
 					};
+				}
 				return {
 					superseded: new AbortController().signal,
 					assertActive: async () => {
@@ -2295,6 +2302,8 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 			receipt,
 			commands,
 			gatewayReceiptAtRestart,
+			reattachReceiptAtRelease,
+			reattachCancels,
 			postStopAsserts,
 			currentLink,
 			newVersion,
@@ -2316,7 +2325,7 @@ async function runLinuxPostStopProvisionTimeout(options: { gatewayFails?: boolea
 test("post-stop provision assertion timeout on Linux systemd recovers the broker and finishes gateway and adapter restarts", async () => {
 	const fixture = await runLinuxPostStopProvisionTimeout();
 	try {
-		const { receipt, commands, gatewayReceiptAtRestart } = fixture;
+		const { receipt, commands, gatewayReceiptAtRestart, reattachReceiptAtRelease, home } = fixture;
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
 		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
@@ -2333,6 +2342,12 @@ test("post-stop provision assertion timeout on Linux systemd recovers the broker
 			gatewayReceiptAtRestart?.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState,
 		).toBe("recovered");
 		expect(receipt.state).toBe("failed");
+		// The failed receipt stays recovery-eligible until the replacement gateway confirms drain cancel.
+		expect(reattachReceiptAtRelease?.state).toBe("failed");
+		expect(reattachReceiptAtRelease?.drainReleasePending).toBe(true);
+		expect(fixture.reattachCancels).toBe(1);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect((await readRestartReceipt(home))?.drainReleasePending).toBeUndefined();
 		expect(gatewayStep?.result).toBe("ok");
 		expect(adapterStep?.result).toBe("ok");
 		expect(fixture.postStopAsserts).toBe(1);
@@ -2359,6 +2374,31 @@ test("gateway restart failure during recovered-broker continuation becomes indet
 	} finally {
 		await fixture.releaseLeases();
 		await fixture.cleanup();
+	}
+});
+
+test("recoverRestartStack accepts a failed receipt with a pending drain release", async () => {
+	const { home, cleanup } = await tempHome();
+	try {
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: "failed-pending-release",
+				trigger: "update",
+				state: "failed",
+				drainPrepared: true,
+				drainReleasePending: true,
+				platform: "darwin",
+				requestedAt: new Date().toISOString(),
+				steps: [],
+			}),
+		);
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.drainReleasePending).toBeUndefined();
+		expect((await readRestartReceipt(home))?.drainReleasePending).toBeUndefined();
+	} finally {
+		await cleanup();
 	}
 });
 

@@ -605,10 +605,13 @@ function restartReceiptKeepsDrain(home: string, restartId?: string): boolean {
 			id?: unknown;
 			state?: unknown;
 			drainPrepared?: unknown;
+			drainReleasePending?: unknown;
 		};
 		return (
 			receipt.id === restartId &&
-			(receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+			(receipt.state === "indeterminate" ||
+				receipt.drainReleasePending === true ||
+				(receipt.state === "running" && receipt.drainPrepared === true))
 		);
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
@@ -623,9 +626,14 @@ function persistedRestartDrainId(home: string): string | undefined {
 			id?: unknown;
 			state?: unknown;
 			drainPrepared?: unknown;
+			drainReleasePending?: unknown;
 		};
 		if (typeof receipt.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(receipt.id)) return undefined;
-		if (receipt.state === "indeterminate" || (receipt.state === "running" && receipt.drainPrepared === true))
+		if (
+			receipt.state === "indeterminate" ||
+			receipt.drainReleasePending === true ||
+			(receipt.state === "running" && receipt.drainPrepared === true)
+		)
 			return receipt.id;
 		return undefined;
 	} catch {

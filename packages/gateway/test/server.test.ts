@@ -6362,8 +6362,12 @@ test("status reports each connected client's generation and flags an adapter old
 	anonymous.close();
 });
 
-for (const state of ["running", "indeterminate"] as const) {
-	test(`#713: an inherited ${state} restart drain stays held and is reported until it is recovered`, async () => {
+for (const fixture of [
+	{ state: "running" as const, label: "running", drainReleasePending: false },
+	{ state: "indeterminate" as const, label: "indeterminate", drainReleasePending: false },
+	{ state: "failed" as const, label: "failed pending release", drainReleasePending: true },
+]) {
+	test(`#713: an inherited ${fixture.label} restart drain stays held and is reported until it is recovered`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-inherited-drain-"));
 		const config: GatewayConfig = {
 			schemaVersion: 1,
@@ -6377,9 +6381,16 @@ for (const state of ["running", "indeterminate"] as const) {
 		};
 		const stackPath = join(directory, "restart-stack.json");
 		// The supervisor that wrote this receipt is gone; that alone never releases the fence.
-		await writeFile(stackPath, JSON.stringify({ id: "inherited-drain", state, drainPrepared: true }), {
-			mode: 0o600,
-		});
+		await writeFile(
+			stackPath,
+			JSON.stringify({
+				id: "inherited-drain",
+				state: fixture.state,
+				drainPrepared: true,
+				...(fixture.drainReleasePending ? { drainReleasePending: true } : {}),
+			}),
+			{ mode: 0o600 },
+		);
 		const database = await Store.open(config.dbPath);
 		const sessionPort = sessionPortFromResponder({
 			bind: (key, epoch) => bindWorkFixture(key, epoch),
