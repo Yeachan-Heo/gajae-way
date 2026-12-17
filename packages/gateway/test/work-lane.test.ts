@@ -1069,12 +1069,15 @@ test("proven original silence suppresses chat before prefix and UTF8 clipping, a
 	const result = await started(f, "a", origin);
 	f.port.complete(result.opRef, "[SILENT]");
 	await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt !== null);
-	expect(f.db.work.workAttemptGet(result.opRef)?.output.knownSilence).toMatchObject({
+	const runtime = f.db.work.workAttemptGet(result.opRef)!;
+	expect(runtime.output.proof).toMatchObject({
 		opRef: result.opRef,
 		source: "turn.result",
 		fullness: "original",
 	});
-	expect(f.db.work.workAttemptGet(result.opRef)?.decision).toBe("reported");
+	expect(runtime.output.knownSilence).toBeNull();
+	expect(runtime.output.reportedSilence).toBe(true);
+	expect(runtime.decision).toBe("reported");
 	await f.restart();
 	expect(f.db.inbox.messageExists(f.db.work.workAttemptGet(result.opRef)!.reportId)).toBe(true);
 	expect(f.notices).toHaveLength(0);
@@ -1096,8 +1099,10 @@ for (const [label, text] of [
 		f.port.complete(result.opRef, text);
 		await until(() => f.db.work.workAttemptGet(result.opRef)?.settledAt != null);
 		const runtime = f.db.work.workAttemptGet(result.opRef)!;
-		expect(runtime.output.disposition).toBe("silent");
-		expect(runtime.output.knownSilence).toMatchObject({
+		expect(runtime.output.disposition).toBe("unavailable");
+		expect(runtime.output.reportedSilence).toBe(true);
+		expect(runtime.output.knownSilence).toBeNull();
+		expect(runtime.output.proof).toMatchObject({
 			opRef: result.opRef,
 			sessionId: result.sessionId,
 			epoch: runtime.epoch,
@@ -1107,7 +1112,6 @@ for (const [label, text] of [
 			clientRef: result.opRef,
 			byteLength: Buffer.byteLength(text),
 		});
-		expect(runtime.output.knownSilence).toEqual(runtime.output.proof);
 		expect(runtime.output.excerpt).toBe(utf8Prefix(text));
 		if (label === "beyond excerpt") expect(runtime.output.excerpt).not.toContain("[SILENT]");
 		expect(runtime.decision).toBe("reported");
@@ -1115,7 +1119,7 @@ for (const [label, text] of [
 		expect(f.notices).toHaveLength(0);
 		expect(f.db.outbox.rows()).toHaveLength(0);
 		await f.restart();
-		expect(f.db.work.workAttemptGet(result.opRef)?.output.knownSilence).toEqual(runtime.output.knownSilence);
+		expect(f.db.work.workAttemptGet(result.opRef)?.output).toEqual(runtime.output);
 		expect(f.notices).toHaveLength(0);
 		expect(f.db.outbox.rows()).toHaveLength(0);
 	});
@@ -7334,7 +7338,9 @@ for (const mode of ["run", "no-target", "silent"] as const) {
 			await until(() => f.job().state === "awaiting_checks");
 			const runtime = f.db.work.workAttemptGet(opRef)!;
 			if (mode === "silent") {
-				expect(runtime.output.knownSilence).not.toBeNull();
+				expect(runtime.decision).toBe("reported");
+				expect(runtime.output.reportedSilence).toBe(true);
+				expect(runtime.output.knownSilence).toBeNull();
 				expect(f.db.inbox.messageExists(runtime.reportId)).toBe(true);
 			} else expect(runtime.parent).toBeNull();
 			// Only the attempt itself may notify; checks must not generate a second report.

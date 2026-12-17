@@ -525,7 +525,9 @@ for (const [scenario, text] of [
 		expect(
 			after.inbound.filter((row) => row.source === "lane_report" && row.message_id === before.reportId),
 		).toHaveLength(1);
-		expect(after.runtimes[0].output.knownSilence).toEqual(before.output.knownSilence);
+		expect(after.runtimes[0].output.knownSilence).toBeNull();
+		expect(after.runtimes[0].output.reportedSilence).toBe(true);
+		expect(after.runtimes[0].output.proof).toEqual(before.output.knownSilence);
 		expect(after.runtimes[0].output.excerpt).toBe(before.output.excerpt);
 		expect(after.deliveries).toHaveLength(0);
 		await client.request("work.status", { name: "crash" });

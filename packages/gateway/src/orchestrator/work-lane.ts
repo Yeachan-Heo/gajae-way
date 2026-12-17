@@ -143,15 +143,21 @@ function authorizationOwner(parent: WorkParent | null): WorkAuthorizationOwner |
 	if (parent.kind === "persona") return { kind: "persona", originKey: parent.originKey };
 	return { kind: "lane", name: parent.name, rootOriginKey: parent.root?.originKey ?? null };
 }
+function reportParentIdentity(parent: WorkParent | null): string {
+	if (!parent) return "none";
+	if (parent.kind === "lane") return `lane:${parent.name}:${parent.root?.originKey ?? "none"}`;
+	try {
+		const resolved = JSON.parse(resolveLaneReportOrigin(parent, JSON.stringify(parent.origin))) as OriginRef;
+		return `persona:${originKey(resolved)}`;
+	} catch {
+		return `persona:${parent.originKey}`;
+	}
+}
 function sameReportParent(left: WorkParent | null, right: WorkParent | null): boolean {
-	if (!left || !right) return left === right;
-	if (left.kind === "persona") return right.kind === "persona" && left.originKey === right.originKey;
-	return right.kind === "lane" && left.name === right.name && left.root?.originKey === right.root?.originKey;
+	return reportParentIdentity(left) === reportParentIdentity(right);
 }
 function reportParentLabel(parent: WorkParent | null): string {
-	if (!parent) return "none";
-	if (parent.kind === "persona") return `persona:${parent.originKey}`;
-	return `lane:${parent.name}:${parent.root?.originKey ?? "none"}`;
+	return reportParentIdentity(parent);
 }
 function runtimeAuthorizationOwner(runtime: WorkAttemptRuntime): WorkAuthorizationOwner | null {
 	return runtime.authorizationOwner === undefined ? authorizationOwner(runtime.parent) : runtime.authorizationOwner;
@@ -2692,7 +2698,9 @@ export class WorkLaneManager {
 		const settled = settleAwaitingChecks(job, at, outcome);
 		const last = job.attempts.at(-1);
 		const runtime = last ? this.#attemptByOpRef(last.opRef) : undefined;
-		const parent = runtime?.output.knownSilence === null ? runtime.parent : null;
+		const silentAttempt =
+			runtime !== undefined && (runtime.output.knownSilence !== null || runtime.output.reportedSilence === true);
+		const parent = runtime && !silentAttempt ? runtime.parent : null;
 		const text = checksReportText(name, cycle, outcome, facts);
 		const reportRef = newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);

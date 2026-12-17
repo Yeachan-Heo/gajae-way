@@ -91,6 +91,12 @@ export interface WorkAttemptOutput {
 	readonly proof: WorkAttemptOutputProof | null;
 	/** Proven original attempt-final silence survives output loss and ledger pruning. */
 	readonly knownSilence: WorkAttemptOutputProof | null;
+	/**
+	 * Set on a settled silent attempt whose internal no-text report was admitted.
+	 * The settled record clears knownSilence and uses an unavailable disposition so
+	 * older same-schema binaries can still validate and read it.
+	 */
+	readonly reportedSilence?: true;
 	/** Transport failure details for failed attempts with terminal_missing_receipt. */
 	readonly transportCause?: {
 		readonly kind: string;
@@ -505,6 +511,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(Number.isSafeInteger(proof.byteLength) && proof.byteLength >= 0);
 		for (const id of [proof.turnId, proof.commandId]) workAssert(id === undefined || workString(id));
 	}
+	workAssert(output.reportedSilence === undefined || output.reportedSilence === true);
 	workAssert(output.disposition !== "available" || (output.proof !== null && output.excerpt !== null));
 	workAssert(output.disposition !== "silent" || output.knownSilence !== null);
 	workAssert(
@@ -521,11 +528,11 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(value.decision === "undecided" ? value.settledAt === null : workTime(value.settledAt));
 	if (value.decision !== "undecided") {
 		workAssert(value.terminal !== null && output.disposition !== "pending");
-		workAssert(!["reported", "fallback"].includes(value.decision) || value.parent !== null);
-		if (output.knownSilence !== null) {
-			workAssert(value.decision !== "fallback");
-			if (value.decision === "reported") workAssert(output.disposition === "silent");
-		}
+		workAssert(
+			!["reported", "fallback"].includes(value.decision) || (value.parent !== null && output.knownSilence === null),
+		);
+		if (output.reportedSilence === true)
+			workAssert(value.decision === "reported" && output.disposition === "unavailable" && output.proof !== null);
 		workAssert(
 			value.decision !== "fallback" ||
 				value.parent?.kind === "persona" ||
@@ -1016,7 +1023,20 @@ export class WorkGroup {
 			}
 		}
 
-		const next: WorkAttemptRuntime = { ...draft, decision };
+		const settledOutput =
+			decision === "reported" && draft.output.knownSilence !== null
+				? {
+						...draft.output,
+						disposition: "unavailable" as const,
+						knownSilence: null,
+						reportedSilence: true as const,
+					}
+				: draft.output;
+		const next: WorkAttemptRuntime = {
+			...draft,
+			decision,
+			...(settledOutput !== draft.output ? { output: settledOutput } : {}),
+		};
 		validateWorkRuntime(next, this.instanceId);
 		this.#workValidateHistory(next, record);
 		const previous = this.#workHistory(current);

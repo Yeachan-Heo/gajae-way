@@ -1203,8 +1203,10 @@ test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to it
 	const runtime = f.database.work.workAttemptGet(work.opRef)!;
 	try {
 		expect(runtime.decision).toBe("reported");
-		expect(runtime.output.disposition).toBe("silent");
-		expect(runtime.output.knownSilence).not.toBe(null);
+		expect(runtime.output.disposition).toBe("unavailable");
+		expect(runtime.output.knownSilence).toBeNull();
+		expect(runtime.output.reportedSilence).toBe(true);
+		expect(runtime.output.proof).not.toBeNull();
 		// Verify the report reaches the parent as internal lane-report (not chat)
 		const reportRow = await eventually(
 			() => f.database.inbox.turnRows(persona.opRef),
@@ -1397,4 +1399,59 @@ test("#924 Ask (2): after attempt ends, restart from different conversation repo
 	expect(f.database.work.workAttemptGet(secondOpRef)?.decision).toBe("reported");
 	await silencePersona(f, thread3Persona.opRef);
 	await silencePersona(f, thread4Persona.opRef);
+});
+
+// Issue #924 Ask (2): Slack channel turns with distinct trigger threads have distinct report destinations.
+test("#924 Slack thread parent changes within one channel are logged with trigger identity", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_parent_change" };
+	const firstTrigger = "C_parent_change:1700000000.000001";
+	const secondTrigger = "C_parent_change:1700000000.000002";
+	const firstDestination = originKey({
+		platform: "slack",
+		kind: "thread",
+		conversationId: firstTrigger,
+		parentId: origin.conversationId,
+	});
+	const secondDestination = originKey({
+		platform: "slack",
+		kind: "thread",
+		conversationId: secondTrigger,
+		parentId: origin.conversationId,
+	});
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_parent_change": { engagement: "open", audience: "all" } },
+	});
+	const firstPersona = await startPersonaTurn(f, origin, firstTrigger);
+	const firstLane = await startLane(f, "slack-parent-change", firstPersona.sessionId);
+	expect(firstLane.error).toBeUndefined();
+	expect(f.database.work.workAttemptGet(firstLane.result.opRef)?.parent).toEqual({
+		kind: "persona",
+		originKey: originKey(origin),
+		origin,
+		triggerMessageId: firstTrigger,
+	});
+	await silencePersona(f, firstPersona.opRef);
+	await settleLane(f, firstLane.result.opRef, "first slack result");
+	const firstReport = await eventually(
+		() => f.port.sends.find((send) => send.text.includes("[Internal report from another Gajae session")),
+		Boolean,
+		"first Slack parent report wake",
+	);
+	await silencePersona(f, firstReport!.opRef);
+	const secondPersona = await startPersonaTurn(f, origin, secondTrigger);
+	const { value: secondLane, lines: parentLines } = await captureParentLog(() =>
+		startLane(f, "slack-parent-change", secondPersona.sessionId),
+	);
+	expect(secondLane.error).toBeUndefined();
+	expect(parentLines).toContain(
+		`work_parent_changed name=slack-parent-change from=persona:${firstDestination} to=persona:${secondDestination}`,
+	);
+	expect(f.database.work.workAttemptGet(secondLane.result.opRef)?.parent).toEqual({
+		kind: "persona",
+		originKey: originKey(origin),
+		origin,
+		triggerMessageId: secondTrigger,
+	});
+	await silencePersona(f, secondPersona.opRef);
 });
