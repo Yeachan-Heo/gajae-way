@@ -7413,19 +7413,16 @@ test("a host that still owes a yield's continuation report is never retired as i
 	expect(f.logs.some((line) => line.startsWith("persona_host_retired "))).toBe(true);
 });
 
-test("a host that exits with an owed report drops the debt and frees its slot (#993)", async () => {
+test("a host that exits with an owed report reports it, consuming the debt (#993)", async () => {
 	const f = await agentObserverFixture();
 	database!.core.metaSet(`agent_run_owed:${KEY}`, JSON.stringify([f.send.sessionId, 0, f.send.opRef]));
-	// The host process is gone, and the yield's background work with it.
+	// The host exits; the continuation may have written its answer to the saved history first.
 	f.port.setSessionState(f.send.sessionId, { live: false });
 	await f.sweep();
 	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
-	expect(f.logs.some((line) => line.startsWith("agent_run_owed_dropped ") && line.includes("reason=host_gone"))).toBe(
-		true,
-	);
-	f.advance(AGENT_RUN_MAX_MS + 10 * MINUTE);
-	await f.sweep();
-	expect(f.logs.some((line) => line.startsWith("persona_host_retired "))).toBe(true);
+	expect(
+		f.logs.some((line) => line.startsWith("agent_run_notice_enqueued ") && line.includes("reason=host_gone")),
+	).toBe(true);
 });
 
 test("an owed marker whose trigger was pruned does not hold back agent-run reports (#993)", async () => {

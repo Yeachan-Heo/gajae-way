@@ -4913,7 +4913,7 @@ class OriginActor {
 		if (!binding?.sessionId || !this.#manager.port.liveness) return;
 		try {
 			const live = await this.#manager.port.liveness({ sessionId: binding.sessionId, repo: this.#manager.repo });
-			if (live.live === false || live.disowned) this.#dropOwedReport(binding.sessionId, binding.epoch);
+			if (live.live === false || live.disowned) this.#reportOwedOnHostGone(binding.sessionId, binding.epoch);
 			if (live.live !== true || live.disowned) return;
 			let jobs = false;
 			try {
@@ -5018,15 +5018,19 @@ class OriginActor {
 	}
 
 	/**
-	 * The host is gone, and the yield's background work and continuation with it:
-	 * nothing is left to report, and the debt must not pin a dead host (#993).
+	 * The host exited while a settled yield still owed its continuation's report.
+	 * The continuation may have written its answer before the exit, and the
+	 * session resumes from that history: report now, which consumes the debt so
+	 * it no longer pins the dead host (#993).
 	 */
-	#dropOwedReport(sessionId: string, epoch: number): void {
-		const owedKey = agentRunOwedKey(this.originKey);
-		const opRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), sessionId, epoch);
+	#reportOwedOnHostGone(sessionId: string, epoch: number): void {
+		const opRef = agentRunOwedOpRef(
+			this.#manager.database.core.metaGet(agentRunOwedKey(this.originKey)),
+			sessionId,
+			epoch,
+		);
 		if (opRef === undefined || this.#owedTurnUnsettled(opRef)) return;
-		this.#manager.database.core.metaDelete(owedKey);
-		this.#manager.log(`agent_run_owed_dropped origin=${this.originKey} session=${sessionId} reason=host_gone`, "warn");
+		this.#enqueueAgentRunReport(sessionId, randomUUID(), true, "host_gone");
 	}
 
 	/** A settled yield of this observer's session still owes its continuation report (#993). */
@@ -5111,16 +5115,24 @@ class OriginActor {
 			);
 			return;
 		}
+		this.#enqueueAgentRunReport(observer.sessionId, observer.batchId!, owedOpRef !== undefined, "agent_end");
+		observer.firstEndAt = undefined;
+		observer.batchId = undefined;
+	}
+
+	/** Queue the agent-run report, consuming owed debt in the same transaction. */
+	#enqueueAgentRunReport(sessionId: string, batchId: string, owed: boolean, reason: string): void {
+		const owedKey = agentRunOwedKey(this.originKey);
 		const origin = this.#manager.database.bindings.getOriginByKey(this.originKey);
 		if (!origin) throw new Error("agent run notice has no bound origin");
-		const messageId = `agent-run/${observer.sessionId}/${observer.batchId}`;
+		const messageId = `agent-run/${sessionId}/${batchId}`;
 		const localizedNotice = this.#manager.localizationResolver.render(
 			"notice.agent_run",
 			undefined,
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
 		const coalesced = this.#manager.database.transaction((tx) => {
-			if (owedOpRef !== undefined) this.#manager.database.core.metaDelete(owedKey);
+			if (owed) this.#manager.database.core.metaDelete(owedKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
@@ -5133,10 +5145,8 @@ class OriginActor {
 			if (!enqueued) throw new Error("agent run notice was not enqueued");
 			return false;
 		});
-		observer.firstEndAt = undefined;
-		observer.batchId = undefined;
 		this.#manager.log(
-			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${observer.sessionId}${coalesced ? "" : ` messageId=${messageId}`}`,
+			`agent_run_notice_${coalesced ? "coalesced" : "enqueued"} origin=${this.originKey} session=${sessionId}${coalesced ? "" : ` messageId=${messageId}`}${reason === "agent_end" ? "" : ` reason=${reason}`}`,
 		);
 		// Queue admission after this mailbox transition, like work-lane reports.
 		void this.#manager.notifyInbound(this.originKey).catch(() => {});
@@ -5170,7 +5180,7 @@ class OriginActor {
 		try {
 			const live = await this.#manager.port.liveness?.({ sessionId: observer.sessionId, repo: this.#manager.repo });
 			if (live?.live === false || live?.disowned) {
-				this.#dropOwedReport(observer.sessionId, observer.epoch);
+				this.#reportOwedOnHostGone(observer.sessionId, observer.epoch);
 				await this.#closeObserver("host_terminated");
 				return;
 			}
