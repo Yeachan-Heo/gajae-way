@@ -6084,7 +6084,6 @@ class OriginActor {
 						bound.epoch,
 					) === bound.turn.opRef;
 				if (
-					text === undefined &&
 					report.status.receiptState === "missing" &&
 					report.status.outcome?.reason === "end_turn" &&
 					((bound.tailTerminalObserved && bound.endedAtToolBoundary === true) || yieldRecorded) &&
@@ -6094,12 +6093,13 @@ class OriginActor {
 					// The owned relay saw the run end, uncancelled, on a tool result with no
 					// reply after it: the run yielded to background work, so no receipt will
 					// ever arrive. Probing for one and then asking the user to resend would
-					// invite a duplicate of work that is still running (#993). The observer
-					// armed at settlement owns the report. The marker is durable before any
-					// settlement effect, so a restart that lost the relay evidence still
-					// recognises this yield and reports its continuation.
+					// invite a duplicate of work that is still running (#993). Progress text
+					// the run wrote before its tools is still its reply; otherwise it posts
+					// nothing. The observer armed at settlement owns the continuation's
+					// report. The marker is durable before any settlement effect, so a
+					// restart that lost the relay evidence still recognises this yield.
 					this.#manager.log(
-						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${yieldRecorded ? "recorded" : "tool_boundary"}`,
+						`terminal_text_yielded origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=${yieldRecorded ? "recorded" : "tool_boundary"} text=${text === undefined ? "none" : "interim"}`,
 					);
 					if (!yieldRecorded)
 						this.#manager.database.core.metaSet(
@@ -6107,7 +6107,7 @@ class OriginActor {
 							agentRunOwedValue(bound.sessionId, bound.epoch, bound.turn.opRef),
 						);
 					yieldedToBackground = true;
-					text = YIELDED_TURN_TEXT;
+					text ??= YIELDED_TURN_TEXT;
 				} else if (text === undefined) {
 					const now = this.#manager.now();
 					// The window is a limit on how long the turn may hold, not on how long

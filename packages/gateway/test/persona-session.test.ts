@@ -3414,6 +3414,20 @@ test("a recorded yield whose answer arrives after all delivers it and clears the
 	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBeUndefined();
 });
 
+test("a yield after pre-tool progress text delivers that text and still records the owed report (#993)", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const { logs, terminal, failures, first } = await wedgedHarness(port, "lane_report");
+	port.emitAssistant(first.sessionId, "Launching the reviews now.", "progress", first.opRef);
+	port.emitTool(first.sessionId, { toolName: "task", args: { tasks: [{ id: "Review", await: true }] } });
+	port.emitToolEnd(first.sessionId, "task");
+	port.completeWithoutAnswerFrame(first.opRef, "", { receiptState: "missing" });
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "yielded turn did not settle");
+	expect(terminal).toEqual(["Launching the reviews now."]);
+	expect(failures).toEqual([]);
+	expect(logs.some((line) => line.startsWith("terminal_text_yielded") && line.includes("text=interim"))).toBe(true);
+	expect(database!.core.metaGet(`agent_run_owed:${KEY}`)).toBe(JSON.stringify([first.sessionId, 0, first.opRef]));
+});
+
 test("a run cancelled right after a tool result is not a yield: its lost reply is still reported (#993)", async () => {
 	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
 	const { clock, logs, terminal, first } = await wedgedHarness(port, "lane_report");
