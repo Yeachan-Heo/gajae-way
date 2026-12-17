@@ -50,6 +50,7 @@ export {
 	type ReconciliationClass,
 	type RepositoryFacts,
 	recordChecksRetry,
+	retainedReportReason,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "./job";

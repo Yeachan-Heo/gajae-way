@@ -72,7 +72,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `memory_intents` | `memory` | `store/groups/memory.ts` |
 | `work_journal` | `journal` | `store/groups/journal.ts` |
 
-The current schema is version 44 (the broker operation journal admits the idle-fenced `session.close_if_idle` kind) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
+The current schema is version 45 (the broker operation journal admits the idle-fenced `session.close_if_idle` kind, and legacy private receipts are promoted into retained lane-job reports) and still contains `broker_quarantine` and `broker_cutovers`. Cross-session watches are owned by the inbox group and migrate in schema 34.
 
 ### Transaction boundary
 
@@ -228,7 +228,7 @@ Hold events are bounded to the most recent 32 entries and exposed in operator op
 
 Private checks holds use the retry count and revision facts rather than CI-controlled check names or diagnostic text. When the captured persona parent matches the authorization owner, direct admissions preserve the full origin, including Discord private-thread visibility and Slack trigger-thread routing.
 
-Undeliverable reports are retained separately from bounded hold history in the journal-backed lane job. `gajaeway work reports <name>` returns only identity, age, routing-failure reason, state and permitted actions, never the private body. Existing `no_target` and nested `undeliverable` records can be inspected without replaying historical work. Intentionally recipient-free attempts and response-only runs are not routing incidents.
+Undeliverable reports are retained separately from bounded hold history in the journal-backed lane job. Lane jobs are schema version 5 so v4 writers reject them instead of dropping retained reports or dispositions; schema migration 45 also promotes legacy undeliverable `lane_reports` rows and `no_target` hold events before retention can prune them. `gajaeway work reports <name>` returns only identity, age, routing-failure reason, state and permitted actions, never the private body. Existing `no_target` and nested `undeliverable` records can be inspected without replaying historical work. Intentionally recipient-free attempts and response-only runs are not routing incidents.
 
 `gajaeway work reports <name> recover <id>` admits once to the original verified owner, with admission and the durable receipt in one transaction. It cannot select another destination or use public fallback. An absent or unverified owner keeps the item retained. `gajaeway work reports <name> resolve <id> <key> "<reason>" "<evidence>"` records an idempotent explicit disposition without claiming task completion or delivery. Resolution and recovery are mutually exclusive. A local socket operator may inspect and resolve; an explicit session must map to the captured owner. CLI calls propagate `GJC_SESSION_ID`. No command grants execution, replay or checkout takeover authority.
 

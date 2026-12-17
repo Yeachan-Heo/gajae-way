@@ -12,6 +12,7 @@ import {
 	closeAttempt,
 	createLaneJobRecord,
 	GjcCliError,
+	LANE_JOB_SCHEMA_VERSION,
 	OpRefRejectedError,
 	parseLaneJobRecord,
 } from "@gajae-gateway/subsession";
@@ -214,6 +215,100 @@ test("#937 nested undeliverable with no valid root remains discoverable and cann
 	});
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#937 rootless no_target hold is retained as unavailable_root", async () => {
+	const f = await fixture();
+	const name = "rootless";
+	const record = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: "work/rootless",
+		worktreePath: f.directory,
+	});
+	const event = {
+		id: `lane-report-${"b".repeat(64)}`,
+		sequence: 1,
+		opRef: null,
+		at: new Date().toISOString(),
+		state: "awaiting_operator" as const,
+		reason: "execution end unproven",
+		body: "private rootless hold",
+		owner: { kind: "lane" as const, name: "parent", rootOriginKey: null },
+		execution: "unproven" as const,
+		observationActive: false,
+		nextAction: "do not replay",
+		routing: "no_target" as const,
+		routingFailure: "owner_unavailable" as const,
+	};
+	const job = { ...record, state: "awaiting_operator" as const, holdEvents: [event] };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...job,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(job),
+		}),
+	);
+	const view = await f.manager.reports({ name });
+	expect(view.reports).toHaveLength(1);
+	expect(view.reports[0]).toMatchObject({
+		id: event.id,
+		reason: "unavailable_root",
+		state: "retained",
+		actions: ["resolve"],
+	});
+	expect(f.job(name).retainedReports).toMatchObject([{ id: event.id, reason: "unavailable_root" }]);
+});
+
+test("#934 legacy no_target holds are copied before 32-entry hold history eviction", async () => {
+	const f = await fixture({ pollMs: 1 });
+	const result = await started(f);
+	await f.manager.stop();
+	const current = f.job();
+	const legacy = Array.from({ length: 32 }, (_, index) => ({
+		id: `lane-report-${(index + 1).toString(16).padStart(64, "0")}`,
+		sequence: index + 1,
+		opRef: null,
+		at: new Date(Date.parse("2026-01-01T00:00:00.000Z") + index * 1_000).toISOString(),
+		state: "awaiting_operator" as const,
+		reason: "execution end unproven",
+		body: `legacy private hold ${index + 1}`,
+		owner: { kind: "lane" as const, name: "parent", rootOriginKey: null },
+		execution: "unproven" as const,
+		observationActive: true,
+		nextAction: "do not replay",
+		routing: "no_target" as const,
+		routingFailure: "owner_unavailable" as const,
+	}));
+	const legacyJob = { ...current, holdEvents: legacy };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...legacyJob,
+			laneKey: laneJobIdentity("a").laneKey,
+			json: JSON.stringify(legacyJob),
+		}),
+	);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await f.restart();
+	await until(() => f.job().state === "awaiting_operator");
+	expect(result.started).toBe(true);
+	const next = f.job();
+	expect(next.holdEvents).toHaveLength(32);
+	expect(next.holdEvents!.some((event) => event.id === legacy[0]!.id)).toBe(false);
+	expect(next.retainedReports).toEqual(
+		expect.arrayContaining([
+			expect.objectContaining({
+				id: legacy[0]!.id,
+				reason: "unavailable_root",
+				state: "retained",
+				owner: legacy[0]!.owner,
+			}),
+		]),
+	);
 });
 
 test("#937 private recovery rollback leaves a recoverable item and disposition requires evidence", async () => {
@@ -427,9 +522,9 @@ test("#934 absent owner records a discoverable routing failure without public fa
 	expect(f.job().holdEvents![0]).toMatchObject({ routing: "no_target", owner: null, routingFailure: "owner_missing" });
 	// Check the actual storage boundary, not the parser's normalized version.
 	const stored = JSON.parse(f.db.work.laneJobJson(f.job().jobId)!);
-	expect(stored.schemaVersion).toBe(4);
+	expect(stored.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 	const upgraded = parseLaneJobRecord(JSON.stringify({ ...stored, schemaVersion: 3 }));
-	expect(upgraded.schemaVersion).toBe(4);
+	expect(upgraded.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 	expect(upgraded.holdEvents).toEqual(stored.holdEvents);
 	expect(f.db.core.collectOpenWork("all").work.laneJobs[0]!.holdEvents).toEqual(f.job().holdEvents);
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);

@@ -55,10 +55,11 @@ export class LaneJobError extends Error {
 /**
  * Wire/storage version of the persisted LaneJobRecord. Version 2 added the
  * optional repository identity; version 3 added the managed repository path.
- * Version 4 prevents older writers from silently dropping private hold receipts.
+ * Version 4 added private hold receipts; version 5 adds retained report
+ * receipts and dispositions so v4 writers cannot silently drop them.
  */
-export const LANE_JOB_SCHEMA_VERSION = 4 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 5 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";
@@ -168,6 +169,12 @@ export type RetainedLaneReport = {
 		readonly priorState: "retained";
 	};
 };
+
+/** Routing-failure reason for a private receipt retained outside hold history. */
+export function retainedReportReason(owner: LaneHoldEvent["owner"]): RetainedLaneReport["reason"] {
+	if (owner === null) return "unauthorized_destination";
+	return owner.kind === "lane" && owner.rootOriginKey === null ? "unavailable_root" : "missing_parent";
+}
 
 export type LaneJobRecord = {
 	readonly disposition?: {

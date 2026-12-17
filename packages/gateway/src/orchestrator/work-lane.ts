@@ -37,6 +37,7 @@ import {
 	OpRefRejectedError,
 	parseLaneJobRecord,
 	recordChecksRetry,
+	retainedReportReason,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
@@ -146,6 +147,30 @@ function authorizationOwner(parent: WorkParent | null): WorkAuthorizationOwner |
 }
 function runtimeAuthorizationOwner(runtime: WorkAttemptRuntime): WorkAuthorizationOwner | null {
 	return runtime.authorizationOwner === undefined ? authorizationOwner(runtime.parent) : runtime.authorizationOwner;
+}
+type LaneHoldEventRecord = NonNullable<LaneJobRecord["holdEvents"]>[number];
+type RetainedLaneReportRecord = NonNullable<LaneJobRecord["retainedReports"]>[number];
+function retainedReportFromHold(event: LaneHoldEventRecord): RetainedLaneReportRecord {
+	return {
+		id: event.id,
+		opRef: event.opRef ?? `hold-${event.id.slice(12)}`,
+		at: event.at,
+		body: event.body,
+		owner: event.owner,
+		reason: retainedReportReason(event.owner),
+		state: "retained",
+	};
+}
+function mergeRetainedReports(
+	...groups: readonly (readonly RetainedLaneReportRecord[] | undefined)[]
+): RetainedLaneReportRecord[] {
+	const merged = new Map<string, RetainedLaneReportRecord>();
+	for (const group of groups)
+		for (const report of group ?? []) {
+			const existing = merged.get(report.id);
+			if (!existing || (existing.state === "retained" && report.state !== "retained")) merged.set(report.id, report);
+		}
+	return [...merged.values()];
 }
 function sameAuthorizationOwner(
 	left: WorkAuthorizationOwner | null | undefined,
@@ -1506,15 +1531,7 @@ export class WorkLaneManager {
 			// Historical records are inspectable, but never trigger automatic replay.
 			for (const event of job.holdEvents ?? []) {
 				if (event.routing !== "no_target" || reports.some((report) => report.id === event.id)) continue;
-				reports.push({
-					id: event.id,
-					opRef: event.opRef ?? `hold-${event.id.slice(12)}`,
-					at: event.at,
-					body: event.body,
-					owner: event.owner,
-					state: "retained",
-					reason: event.owner ? "missing_parent" : "unauthorized_destination",
-				});
+				reports.push(retainedReportFromHold(event));
 			}
 			for (const attempt of job.attempts) {
 				const runtime = this.#attemptByOpRef(attempt.opRef);
@@ -3121,7 +3138,22 @@ export class WorkLaneManager {
 		const json = this.#db.work.laneJobJson(job.jobId);
 		const previous = json === undefined ? undefined : parseLaneJobRecord(json);
 		const history = previous?.holdEvents ?? job.holdEvents ?? [];
-		const retained = history.length ? { ...job, holdEvents: history } : job;
+		const retainedMap = new Map(
+			mergeRetainedReports(job.retainedReports, previous?.retainedReports).map((report) => [report.id, report]),
+		);
+		// Legacy no_target receipts must survive hold-history eviction before it is trimmed.
+		for (const event of history) {
+			if (event.routing !== "no_target" || retainedMap.has(event.id)) continue;
+			retainedMap.set(event.id, retainedReportFromHold(event));
+		}
+		const retainedReports = [...retainedMap.values()];
+		const retained: LaneJobRecord = {
+			...job,
+			...(history.length ? { holdEvents: history } : {}),
+			...(retainedReports.length > 0 || job.retainedReports !== undefined || previous?.retainedReports !== undefined
+				? { retainedReports }
+				: {}),
+		};
 		if (job.state !== "awaiting_operator" && job.state !== "stalled") return retained;
 		const last = job.attempts.at(-1);
 		const existing = previous?.state === job.state ? history.at(-1) : undefined;
@@ -3257,18 +3289,9 @@ export class WorkLaneManager {
 			holdEvents: [...history, event].slice(-32),
 			...(routing === "no_target"
 				? {
-						retainedReports: [
-							...(retained.retainedReports ?? []),
-							{
-								id,
-								opRef: last?.opRef ?? reportRef,
-								at: event.at,
-								body: text,
-								owner,
-								reason: owner === null ? ("unauthorized_destination" as const) : ("missing_parent" as const),
-								state: "retained" as const,
-							},
-						],
+						retainedReports: retainedReports.some((report) => report.id === id)
+							? retainedReports
+							: [...retainedReports, retainedReportFromHold(event)],
 					}
 				: {}),
 		};
