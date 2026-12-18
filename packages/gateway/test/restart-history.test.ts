@@ -1,0 +1,97 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+	GATEWAY_RESTART_HISTORY_LIMIT,
+	gatewayRestartHistoryPath,
+	readGatewayRestartHistory,
+	recordGatewayStart,
+	recordGatewayStop,
+} from "../src/restart-history";
+
+let home = "";
+afterEach(async () => {
+	if (home) await rm(home, { recursive: true, force: true });
+	home = "";
+});
+
+async function tempHome(): Promise<string> {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-restart-history-"));
+	return home;
+}
+
+test("records starts and stops with bounded stop reasons, newest last", async () => {
+	const dir = await tempHome();
+	const first = recordGatewayStart(dir, {
+		bootId: "boot-1",
+		pid: 101,
+		startedAt: "2026-12-17T00:00:00.000Z",
+		now: Date.parse("2026-12-17T00:00:00.000Z"),
+	});
+	expect(first.previous).toBeUndefined();
+	expect(readGatewayRestartHistory(dir)).toEqual([
+		{
+			bootId: "boot-1",
+			pid: 101,
+			startedAt: "2026-12-17T00:00:00.000Z",
+			stoppedAt: null,
+			exitCause: "running",
+			stopReason: null,
+		},
+	]);
+	expect(
+		recordGatewayStop(dir, {
+			pid: 101,
+			exitCause: "owner_restart",
+			stopReason: `owner /restart\n${"x".repeat(400)}`,
+			now: Date.parse("2026-12-17T00:01:00.000Z"),
+		}),
+	).toBe(true);
+	const [stopped] = readGatewayRestartHistory(dir);
+	expect(stopped).toMatchObject({
+		bootId: "boot-1",
+		stoppedAt: "2026-12-17T00:01:00.000Z",
+		exitCause: "owner_restart",
+	});
+	expect(stopped?.stopReason?.startsWith("owner /restart x")).toBe(true);
+	expect(stopped?.stopReason?.length).toBe(300);
+});
+
+test("a still-running predecessor is surfaced as unclean_exit at next boot and old history is bounded", async () => {
+	const dir = await tempHome();
+	const total = GATEWAY_RESTART_HISTORY_LIMIT + 3;
+	for (let index = 0; index < total; index++) {
+		const startedAt = new Date(Date.UTC(2026, 11, 1, 0, index)).toISOString();
+		recordGatewayStart(dir, { bootId: `boot-${index}`, pid: 100 + index, startedAt, now: Date.parse(startedAt) });
+		if (index < total - 2) {
+			recordGatewayStop(dir, {
+				pid: 100 + index,
+				exitCause: "signal",
+				stopReason: "SIGTERM",
+				now: Date.parse(startedAt) + 1_000,
+			});
+		}
+	}
+	const history = readGatewayRestartHistory(dir);
+	expect(history).toHaveLength(GATEWAY_RESTART_HISTORY_LIMIT);
+	expect(history[0]?.bootId).toBe(`boot-${total - GATEWAY_RESTART_HISTORY_LIMIT}`);
+	const predecessor = history.at(-2);
+	expect(predecessor?.bootId).toBe(`boot-${total - 2}`);
+	expect(predecessor?.exitCause).toBe("unclean_exit");
+	expect(predecessor?.stopReason).toContain("without recording a stop");
+	expect(history.at(-1)).toMatchObject({ bootId: `boot-${total - 1}`, exitCause: "running" });
+});
+
+test("a second stop is a no-op and a corrupt history file is treated as absent", async () => {
+	const dir = await tempHome();
+	recordGatewayStart(dir, { bootId: "boot-1", pid: 101, startedAt: "2026-12-17T00:00:00.000Z" });
+	expect(recordGatewayStop(dir, { pid: 101, exitCause: "shutdown", stopReason: "test" })).toBe(true);
+	expect(recordGatewayStop(dir, { pid: 101, exitCause: "signal", stopReason: "ignored" })).toBe(false);
+	expect(readGatewayRestartHistory(dir)[0]?.exitCause).toBe("shutdown");
+
+	await writeFile(gatewayRestartHistoryPath(dir), "{not-json", "utf8");
+	expect(readGatewayRestartHistory(dir)).toEqual([]);
+	await writeFile(gatewayRestartHistoryPath(dir), JSON.stringify([{ nonsense: true }, null]), "utf8");
+	expect(readGatewayRestartHistory(dir)).toEqual([]);
+});

@@ -1153,6 +1153,15 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return this.eventDispatchAttempts(eventId);
 	}
 
+	/** Own shutdown is not an authoring failure; return the attempt to the event's budget. */
+	eventRefundAttempt(tx: WriteTx, eventId: string): void {
+		this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
+			)
+			.run(tx, eventId);
+	}
+
 	eventDispatchAttempts(eventId: string): number {
 		return (
 			(

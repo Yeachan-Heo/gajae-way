@@ -142,6 +142,7 @@ import {
 import { getServiceDirectory, laneLastCommits, utf8Prefix, WorkLaneManager } from "../orchestrator/work-lane";
 import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
+import { readGatewayRestartHistory } from "../restart-history";
 import type { Store } from "../store";
 import {
 	type ConversationContextRow,
@@ -344,7 +345,7 @@ export interface GatewayServerOptions {
 	/** Canonical persona workspace (symlinks resolved); defaults to `<home>/workspace`. */
 	readonly workspace?: string;
 	readonly startedAt?: string;
-	readonly onStop?: () => void | Promise<void>;
+	readonly onStop?: (reason?: string) => void | Promise<void>;
 	readonly persona?: PersonaLoader;
 	/** Durable SLO recorder started only after the Unix socket is listening. */
 	readonly slo?: SloRecorder;
@@ -794,6 +795,9 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
 			runtime.monitorRuntime.cancel();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.monitors.dispose();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
@@ -813,7 +817,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			);
 			listener.stop(true);
 			await settleMemory(runtime);
-			await options.onStop?.();
+			await options.onStop?.(reason);
 		})();
 		return stopPromise;
 	};
@@ -967,6 +971,9 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			runtime.stopBrokerGenerationListener?.();
 			runtime.monitorRuntime.cancel();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.monitors.dispose();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
@@ -981,7 +988,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			await options.broker?.stop();
 			connection.close();
 			await settleMemory(runtime);
-			await options.onStop?.();
+			await options.onStop?.(reason);
 			await connection.settle();
 		})();
 		return stopPromise;
@@ -1868,6 +1875,9 @@ async function handleFrame(
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
+			// Liveness probes only need gateway.status. Skipping the delivery sweep keeps
+			// the probe cheap and free of ledger side effects during incidents (#998).
+			if (connection.client?.name === "gajaeway-cli-status") return;
 			const sweepStartedAt = performance.now();
 			const sweep = (() => {
 				try {
@@ -1962,6 +1972,7 @@ async function handleRequest(
 					pid: process.pid,
 					startedAt: gatewayStartedAt,
 					schemaVersion: options.database.schemaVersion,
+					restartHistory: readGatewayRestartHistory(options.config.home),
 					readiness: (() => {
 						const drainId = runtime.personaSessions.restartDrainId;
 						if (drainId !== undefined) {

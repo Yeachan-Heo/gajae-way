@@ -1293,6 +1293,9 @@ describe("monitor crash-boundary state machine", () => {
 		// The lease is released immediately: the next boot need not wait for the
 		// 10-minute TTL before reclaiming the event.
 		expect(db.monitors.eventLiveLeaseOwner(eventId)).toBeUndefined();
+		// Own shutdown is not an authoring failure: the claimed attempt is refunded
+		// so repeated supervisor restarts cannot exhaust the event's retry budget.
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(0);
 		// The orphaned turn finishing after the stop is fenced out: no authored
 		// output and no stage change from the dead attempt. However, the authoring-turn
 		// pointer is kept so a restart can check the saved turn's status (#743).
@@ -1318,6 +1321,54 @@ describe("monitor crash-boundary state machine", () => {
 		});
 		propagators.push(next);
 		await next.reconcile();
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("repeated shutdown drains refund dispatch attempts so the retry budget is not exhausted (#998)", async () => {
+		let release: (() => void) | undefined;
+		let park = true;
+		let turns = 0;
+		const responder: SessionPortResponder = async (_id, text) => {
+			turns++;
+			if (park) {
+				await new Promise<void>((resolve) => {
+					release = resolve;
+				});
+			}
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		};
+		const { propagator, monitor, database: db, registry } = await harness(responder);
+		const eventId = seedEvent(db, monitor.monitorId, "admitted");
+		let current = propagator;
+		for (let boot = 0; boot < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; boot++) {
+			park = true;
+			turns = 0;
+			const reconcile = current.reconcile();
+			for (let attempt = 0; attempt < 200 && turns === 0; attempt++) await Bun.sleep(5);
+			expect(turns).toBe(1);
+			await current.drain(100);
+			expect(stage(db, eventId)).toBe("failed");
+			expect(db.monitors.failure(eventId)?.code).toBe("gateway_shutdown");
+			expect(db.monitors.eventDispatchAttempts(eventId)).toBe(0);
+			release?.();
+			await reconcile;
+			// The next boot must be able to reclaim the event immediately without
+			// being held back by a shutdown failure that was never its fault.
+			const next = new MonitorPropagator({
+				database: db,
+				registry,
+				sessionPort: fakeSessionPort(responder),
+				memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+				delivery: new DeliveryService(db),
+				emit: () => {},
+			});
+			propagators.push(next);
+			current = next;
+		}
+		// One more boot after MAX attempts still has budget to author normally.
+		park = false;
+		await current.reconcile();
 		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
 	});

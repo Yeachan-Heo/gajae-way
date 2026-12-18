@@ -63,12 +63,39 @@ export interface AdapterOwnersResult {
 	readonly ownerIds?: readonly string[];
 }
 
+export type GatewayRestartExitCause =
+	| "running"
+	| "shutdown"
+	| "owner_restart"
+	| "signal"
+	| "broker_unreachable"
+	| "boot_failure"
+	| "event_loop_stalled"
+	| "uncaught_exception"
+	| "unhandled_rejection"
+	| "unexpected_exit"
+	| "unclean_exit";
+
+/** One gateway process generation in the durable restart history. */
+export interface GatewayRestartRecord {
+	readonly bootId: string;
+	readonly pid: number;
+	readonly startedAt: string;
+	readonly stoppedAt: string | null;
+	readonly exitCause: GatewayRestartExitCause;
+	readonly stopReason: string | null;
+}
+
 export interface GatewayStatusResult {
 	readonly profileVersion: string;
 	readonly capabilities: readonly string[];
 	readonly pid: number;
 	readonly startedAt: string;
 	readonly schemaVersion: number;
+	/** Present on a CLI fallback while the gateway lease is held but the socket is not accepting. */
+	readonly lifecycle?: "starting";
+	/** Most recent gateway process generations, newest last. */
+	readonly restartHistory?: readonly GatewayRestartRecord[];
 	/** Functional health when reported; older gateways may omit this additive field. */
 	readonly readiness?: GatewayReadinessResult;
 	/** Session census (grows in later phases). */

@@ -21,6 +21,7 @@ import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
 import { TailRunner } from "./orchestrator/tail-runner";
 import { PersonaLoader } from "./persona/persona";
+import { recordGatewayStart, recordGatewayStop } from "./restart-history";
 import { type GatewayServer, startStdioServer, startUnixServer } from "./server/server";
 import { Store } from "./store";
 
@@ -96,8 +97,16 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			await gatewayLease.release();
 		}
 	};
+	let restartRecorded = false;
 	try {
 		await assertNoRestoreJournal(config.home);
+		const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+		try {
+			recordGatewayStart(config.home, { pid: process.pid, startedAt: processStartedAt });
+			restartRecorded = true;
+		} catch (error) {
+			console.warn(`gateway restart history could not record start: ${diagnostic(error)}`);
+		}
 
 		const layout = homeLayout(config.home);
 		let executable = options.broker?.executable;
@@ -168,7 +177,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			// gateway reports a start inside that window. Measured on jip-gajae
 			// 2026-09-30: every restart-stack flagged the co-started Discord adapter
 			// `staleGeneration` (adapter 10:44:15.235, boot line 10:44:15.918).
-			const startedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+			const startedAt = processStartedAt;
 			await waitForBroker("start", () => client.start(), options.brokerWait);
 			const supervisor = broker;
 			const tailRunner = new TailRunner({
@@ -186,8 +195,19 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				authority,
 				brokerGeneration: () => supervisor.generation,
 			});
-			const close = async () => {
+			const close = async (reason?: string) => {
 				try {
+					if (restartRecorded) {
+						try {
+							recordGatewayStop(config.home, {
+								pid: process.pid,
+								exitCause: exitCauseForStopReason(reason),
+								stopReason: reason ?? "shutdown",
+							});
+						} catch (error) {
+							console.warn(`gateway restart history could not record stop: ${diagnostic(error)}`);
+						}
+					}
 					await slo.stop();
 				} finally {
 					try {
@@ -238,9 +258,27 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			throw error;
 		}
 	} catch (error) {
+		if (restartRecorded) {
+			try {
+				recordGatewayStop(config.home, {
+					pid: process.pid,
+					exitCause: "boot_failure",
+					stopReason: diagnostic(error),
+				});
+			} catch (historyError) {
+				console.warn(`gateway restart history could not record boot failure: ${diagnostic(historyError)}`);
+			}
+		}
 		await releaseLeases();
 		throw error;
 	}
+}
+
+function exitCauseForStopReason(reason: string | undefined) {
+	if (reason === "broker unreachable") return "broker_unreachable" as const;
+	if (reason === "signal received") return "signal" as const;
+	if (reason?.startsWith("owner /restart")) return "owner_restart" as const;
+	return "shutdown" as const;
 }
 
 function diagnostic(error: unknown): string {

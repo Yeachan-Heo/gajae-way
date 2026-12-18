@@ -1,0 +1,219 @@
+import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { acquireLease } from "@gajae-gateway/home";
+import { probeGatewayStatus, readGatewayStatus } from "../src/gateway-status";
+import {
+	decideHealthcheck,
+	HEALTHCHECK_FAILURE_THRESHOLD,
+	HEALTHCHECK_MAX_RESTARTS_PER_WINDOW,
+	HEALTHCHECK_RESTART_BACKOFF_MS,
+	HEALTHCHECK_RESTART_WINDOW_MS,
+	type HealthcheckState,
+	loadHealthcheckState,
+	runHealthcheck,
+} from "../src/healthcheck";
+
+let directory = "";
+let lease: Awaited<ReturnType<typeof acquireLease>> | undefined;
+afterEach(async () => {
+	await lease?.release();
+	lease = undefined;
+	if (directory) await rm(directory, { recursive: true, force: true });
+	directory = "";
+});
+
+const emptyState: HealthcheckState = { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null };
+
+test("status probe reports a live booting gateway as degraded starting instead of timing out", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-"));
+	lease = await acquireLease(directory, "gateway");
+	const socketPath = join(directory, "gateway.sock");
+	const started = performance.now();
+	const status = await readGatewayStatus(socketPath, directory);
+	expect(performance.now() - started).toBeLessThan(1_000);
+	expect(status).toMatchObject({
+		pid: process.pid,
+		lifecycle: "starting",
+		readiness: { ready: false, state: "degraded", failure: null },
+		sessions: { active: 0 },
+	});
+	expect(status.readiness?.reason).toContain("gateway_starting");
+	const probe = await probeGatewayStatus(socketPath, directory, 1_000);
+	expect(probe.ok).toBe(true);
+	expect(probe.status?.lifecycle).toBe("starting");
+});
+
+test("CLI status emits the starting fallback and healthcheck dry-run as JSON", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-e2e-"));
+	const socketPath = join(directory, "gateway.sock");
+	const statePath = join(directory, "healthcheck.json");
+	const cli = join(import.meta.dir, "../src/main.ts");
+	const cwd = join(import.meta.dir, "../../..");
+	const env = { ...process.env, GAJAEWAY_HOME: directory, GAJAEWAY_HEALTHCHECK_STATE: statePath };
+
+	const cold = Bun.spawn([process.execPath, cli, "healthcheck", "--dry-run", "--json", "--timeout-ms", "100"], {
+		cwd,
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [coldOut, coldErr, coldCode] = await Promise.all([
+		new Response(cold.stdout).text(),
+		new Response(cold.stderr).text(),
+		cold.exited,
+	]);
+	expect(coldCode, coldErr).toBe(0);
+	expect(JSON.parse(coldOut.trim())).toMatchObject({ decision: { action: "wait" }, restarted: false });
+	await expect(readFile(statePath, "utf8")).rejects.toThrow();
+
+	lease = await acquireLease(directory, "gateway");
+	const status = Bun.spawn([process.execPath, cli, "--socket", socketPath, "status"], {
+		cwd,
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [statusOut, statusErr, statusCode] = await Promise.all([
+		new Response(status.stdout).text(),
+		new Response(status.stderr).text(),
+		status.exited,
+	]);
+	expect(statusCode, statusErr).toBe(0);
+	expect(JSON.parse(statusOut.trim())).toMatchObject({ lifecycle: "starting", pid: process.pid });
+});
+
+test("status probe still fails fast when no live lease owns the socket", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-none-"));
+	const probe = await probeGatewayStatus(join(directory, "missing.sock"), directory, 50);
+	expect(probe.ok).toBe(false);
+	expect(probe.error).toBeDefined();
+});
+
+test("healthcheck restarts on the second consecutive failure, then applies cooldown and circuit breaker", () => {
+	const [firstBackoff, secondBackoff] = HEALTHCHECK_RESTART_BACKOFF_MS;
+	let state = emptyState;
+	const now = Date.parse("2026-12-17T00:00:00.000Z");
+
+	const first = decideHealthcheck(state, false, now);
+	expect(first.action).toBe("wait");
+	state = first.state;
+	const second = decideHealthcheck(state, false, now + 1000);
+	expect(second.action).toBe("restart");
+	if (second.action !== "restart") throw new Error("unreachable");
+	expect(second.restartIndex).toBe(1);
+	state = second.state;
+	expect(state.restartTimes).toEqual([now + 1000]);
+
+	const flaky = decideHealthcheck(state, true, now + 2000);
+	expect(flaky.action).toBe("healthy");
+	expect(flaky.state.consecutiveFailures).toBe(0);
+	state = flaky.state;
+
+	// Failures during the post-restart cooldown do not kill the process again.
+	state = decideHealthcheck(state, false, now + 3000).state;
+	const backoff = decideHealthcheck(state, false, now + 4000);
+	expect(backoff.action).toBe("suppress_backoff");
+	if (backoff.action !== "suppress_backoff") throw new Error("unreachable");
+	expect(backoff.nextAllowedAtMs).toBe(now + 1000 + firstBackoff);
+
+	// Once the cooldown passes, the already-met failure threshold permits one restart.
+	const secondRestart = decideHealthcheck(state, false, now + 1000 + firstBackoff);
+	expect(secondRestart.action).toBe("restart");
+	if (secondRestart.action !== "restart") throw new Error("unreachable");
+	expect(secondRestart.restartIndex).toBe(2);
+	state = secondRestart.state;
+
+	const secondRestartAt = now + 1000 + firstBackoff;
+	state = decideHealthcheck(state, false, secondRestartAt + 179_000).state;
+	const longCooldown = decideHealthcheck(state, false, secondRestartAt + 180_000);
+	expect(longCooldown.action).toBe("suppress_backoff");
+	state = longCooldown.state;
+
+	const thirdRestart = decideHealthcheck(state, false, secondRestartAt + secondBackoff);
+	expect(thirdRestart.action).toBe("restart");
+	if (thirdRestart.action !== "restart") throw new Error("unreachable");
+	expect(thirdRestart.restartIndex).toBe(HEALTHCHECK_MAX_RESTARTS_PER_WINDOW);
+	state = thirdRestart.state;
+
+	const thirdRestartAt = secondRestartAt + secondBackoff;
+	state = decideHealthcheck(state, false, thirdRestartAt + 179_000).state;
+	const circuit = decideHealthcheck(state, false, thirdRestartAt + 180_000);
+	expect(circuit.action).toBe("suppress_circuit");
+	if (circuit.action !== "suppress_circuit") throw new Error("unreachable");
+	const oldest = state.restartTimes[0] ?? 0;
+	expect(circuit.retryAtMs).toBe(oldest + HEALTHCHECK_RESTART_WINDOW_MS);
+});
+
+test("runHealthcheck persists failures and bounds restarts even when the restart command fails", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-"));
+	const statePath = join(directory, "healthcheck.json");
+	let now = Date.parse("2026-12-17T00:00:00.000Z");
+	let restartCalls = 0;
+	const failingRestart = async () => {
+		restartCalls++;
+		throw new Error("systemctl unavailable");
+	};
+	const runOnce = () =>
+		runHealthcheck({
+			statePath,
+			probe: async () => false,
+			restart: failingRestart,
+			timeoutMs: 20_000,
+			now: () => now,
+			log: () => {},
+		});
+
+	const first = await runOnce();
+	expect(first.decision.action).toBe("wait");
+	expect(first.restarted).toBe(false);
+	expect((await loadHealthcheckState(statePath)).consecutiveFailures).toBe(1);
+
+	now += 2 * 60_000;
+	await expect(runOnce()).rejects.toThrow("systemctl unavailable");
+	expect(restartCalls).toBe(1);
+	// The attempt is persisted before the restart command runs, so a broken or
+	// hanging restart cannot turn the timer into an unbounded restart loop.
+	const afterFailure = await loadHealthcheckState(statePath);
+	expect(afterFailure.consecutiveFailures).toBe(0);
+	expect(afterFailure.restartTimes).toHaveLength(1);
+
+	now += 60_000;
+	const cooled = await runOnce();
+	expect(cooled.decision.action).toBe("wait");
+	now += 1_000;
+	const suppressed = await runOnce();
+	expect(suppressed.decision.action).toBe("suppress_backoff");
+	expect(restartCalls).toBe(1);
+});
+
+test("runHealthcheck dry-run neither writes state nor calls restart", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-dry-"));
+	const statePath = join(directory, "healthcheck.json");
+	await writeFile(
+		statePath,
+		JSON.stringify({ consecutiveFailures: HEALTHCHECK_FAILURE_THRESHOLD - 1, restartTimes: [], lastSuccessAt: null }),
+	);
+	let restarts = 0;
+	const result = await runHealthcheck({
+		statePath,
+		probe: async () => false,
+		restart: () => {
+			restarts++;
+		},
+		dryRun: true,
+		log: () => {},
+	});
+	expect(result.decision.action).toBe("restart");
+	expect(result.restarted).toBe(false);
+	expect(restarts).toBe(0);
+	expect(JSON.parse(await readFile(statePath, "utf8")).consecutiveFailures).toBe(HEALTHCHECK_FAILURE_THRESHOLD - 1);
+});
+
+test("corrupt healthcheck state is ignored", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-corrupt-"));
+	const statePath = join(directory, "healthcheck.json");
+	await writeFile(statePath, "{bad json", "utf8");
+	expect(await loadHealthcheckState(statePath)).toEqual(emptyState);
+});

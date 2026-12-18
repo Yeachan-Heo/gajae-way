@@ -15,6 +15,7 @@ import { runCensus } from "./ops/census";
 import { runCutover } from "./ops/cutover";
 import { runRestore } from "./ops/restore";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
+import { recordGatewayStop } from "./restart-history";
 
 /**
  * Hard ceiling on an ordered stop. Below the 40s gateway `TimeoutStopSec` the service
@@ -123,7 +124,22 @@ if (command === "config" && args[0] === "check") {
 	// during boot never reaches a later installer. Each exit path below reports
 	// exactly one cause, written synchronously so the last line survives the
 	// process (#182).
-	const reporter = installExitReporter();
+	const reporter = installExitReporter({
+		onReport: (cause, detail) => {
+			// Ordered stops (signal, broker outage, /restart, shutdown) are recorded by
+			// boot's close path with the final stop reason. Crashes and unexplained exits
+			// never reach it, so persist their class here for restart history (#998).
+			if (
+				cause !== "uncaught_exception" &&
+				cause !== "unhandled_rejection" &&
+				cause !== "unexpected_exit" &&
+				cause !== "event_loop_stalled"
+			)
+				return;
+			const stopReason = typeof detail === "string" ? detail : detail instanceof Error ? detail.message : null;
+			recordGatewayStop(gatewayHome(), { pid: process.pid, exitCause: cause, stopReason });
+		},
+	});
 	// A live broker this process cannot reach is a gateway-side fault that only a
 	// restart has ever cleared (#246): exit non-zero and let the service manager
 	// bring up a fresh process instead of claiming health while serving nothing.

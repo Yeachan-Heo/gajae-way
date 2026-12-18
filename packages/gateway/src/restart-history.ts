@@ -1,0 +1,155 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { GatewayRestartExitCause, GatewayRestartRecord } from "@gajae-gateway/protocol";
+
+/** Durable gateway process generation history; bounded so status reads stay O(1). */
+export const GATEWAY_RESTART_HISTORY_FILE = "gateway-restarts.json";
+export const GATEWAY_RESTART_HISTORY_LIMIT = 20;
+const STOP_REASON_MAX = 300;
+
+const EXIT_CAUSES: ReadonlySet<string> = new Set<GatewayRestartExitCause>([
+	"running",
+	"shutdown",
+	"owner_restart",
+	"signal",
+	"broker_unreachable",
+	"boot_failure",
+	"event_loop_stalled",
+	"uncaught_exception",
+	"unhandled_rejection",
+	"unexpected_exit",
+	"unclean_exit",
+]);
+
+export function gatewayRestartHistoryPath(home: string): string {
+	return join(home, GATEWAY_RESTART_HISTORY_FILE);
+}
+
+function cleanReason(value: unknown): string | null {
+	if (typeof value !== "string") return null;
+	const cleaned = value
+		.replace(/[\r\n\0]+/g, " ")
+		.trim()
+		.slice(0, STOP_REASON_MAX);
+	return cleaned.length > 0 ? cleaned : null;
+}
+
+function validRecord(value: unknown): GatewayRestartRecord | undefined {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const row = value as Record<string, unknown>;
+	if (typeof row.bootId !== "string" || row.bootId.length === 0) return undefined;
+	if (typeof row.pid !== "number" || !Number.isSafeInteger(row.pid) || row.pid <= 0) return undefined;
+	if (typeof row.startedAt !== "string" || !Number.isFinite(Date.parse(row.startedAt))) return undefined;
+	if (row.stoppedAt !== null && (typeof row.stoppedAt !== "string" || !Number.isFinite(Date.parse(row.stoppedAt))))
+		return undefined;
+	if (typeof row.exitCause !== "string" || !EXIT_CAUSES.has(row.exitCause)) return undefined;
+	if (row.stopReason !== null && typeof row.stopReason !== "string") return undefined;
+	return {
+		bootId: row.bootId,
+		pid: row.pid,
+		startedAt: row.startedAt,
+		stoppedAt: row.stoppedAt as string | null,
+		exitCause: row.exitCause as GatewayRestartExitCause,
+		stopReason: row.stopReason as string | null,
+	};
+}
+
+/** Reads only valid bounded records; corrupt history is treated as absent, never as authority. */
+export function readGatewayRestartHistory(home: string): GatewayRestartRecord[] {
+	let raw: string;
+	try {
+		raw = readFileSync(gatewayRestartHistoryPath(home), "utf8");
+	} catch {
+		return [];
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!Array.isArray(parsed)) return [];
+		const records = parsed.map(validRecord).filter((row): row is GatewayRestartRecord => row !== undefined);
+		return records.slice(-GATEWAY_RESTART_HISTORY_LIMIT);
+	} catch {
+		return [];
+	}
+}
+
+function writeGatewayRestartHistory(home: string, history: readonly GatewayRestartRecord[]): void {
+	mkdirSync(home, { recursive: true, mode: 0o700 });
+	const path = gatewayRestartHistoryPath(home);
+	const temporary = `${path}.${process.pid}.${randomUUID()}.tmp`;
+	writeFileSync(temporary, JSON.stringify(history.slice(-GATEWAY_RESTART_HISTORY_LIMIT), null, 2), { mode: 0o600 });
+	renameSync(temporary, path);
+}
+
+export interface RecordGatewayStartInput {
+	readonly pid: number;
+	readonly startedAt: string;
+	readonly now?: number;
+	readonly bootId?: string;
+}
+
+export interface RecordGatewayStartResult {
+	readonly bootId: string;
+	readonly history: GatewayRestartRecord[];
+	readonly previous?: GatewayRestartRecord;
+}
+
+/**
+ * Appends the current process generation. A still-running predecessor means it
+ * died without a recorded stop (SIGKILL, OOM, event-loop watchdog), so its
+ * cause is surfaced as `unclean_exit` instead of silently disappearing.
+ */
+export function recordGatewayStart(home: string, input: RecordGatewayStartInput): RecordGatewayStartResult {
+	const nowIso = new Date(input.now ?? Date.now()).toISOString();
+	const history = readGatewayRestartHistory(home);
+	let previous: GatewayRestartRecord | undefined;
+	for (let index = 0; index < history.length; index++) {
+		const entry = history[index];
+		if (entry?.exitCause !== "running") continue;
+		previous = {
+			...entry,
+			stoppedAt: nowIso,
+			exitCause: "unclean_exit",
+			stopReason: "process ended without recording a stop (detected at next boot)",
+		};
+		history[index] = previous;
+	}
+	const bootId = input.bootId ?? randomUUID();
+	history.push({
+		bootId,
+		pid: input.pid,
+		startedAt: input.startedAt,
+		stoppedAt: null,
+		exitCause: "running",
+		stopReason: null,
+	});
+	const bounded = history.slice(-GATEWAY_RESTART_HISTORY_LIMIT);
+	writeGatewayRestartHistory(home, bounded);
+	return { bootId, history: bounded, ...(previous ? { previous } : {}) };
+}
+
+export interface RecordGatewayStopInput {
+	readonly exitCause: Exclude<GatewayRestartExitCause, "running">;
+	readonly stopReason?: string | null;
+	readonly pid?: number;
+	readonly now?: number;
+}
+
+/** Closes the newest running generation; a second call is a harmless no-op. */
+export function recordGatewayStop(home: string, input: RecordGatewayStopInput): boolean {
+	const history = readGatewayRestartHistory(home);
+	for (let index = history.length - 1; index >= 0; index--) {
+		const entry = history[index];
+		if (entry?.exitCause !== "running") continue;
+		if (input.pid !== undefined && entry.pid !== input.pid) continue;
+		history[index] = {
+			...entry,
+			stoppedAt: new Date(input.now ?? Date.now()).toISOString(),
+			exitCause: input.exitCause,
+			stopReason: cleanReason(input.stopReason),
+		};
+		writeGatewayRestartHistory(home, history);
+		return true;
+	}
+	return false;
+}

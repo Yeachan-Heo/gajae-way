@@ -223,7 +223,9 @@ type DispatchFailureCode =
  * does not apply: `session_busy` and the classified prior-run-busy terminal
  * failure sent nothing (and the roll moves the next attempt to a fresh session),
  * while `gateway_shutdown` was this process's own stop (#225: the next boot
- * re-dispatches at once). All still consume the dispatch budget.
+ * re-dispatches at once). `gateway_shutdown` also refunds its dispatch attempt
+ * in `#interruptClaims`, so repeated supervisor restarts cannot exhaust the
+ * retry budget for monitor work that never failed on its own (#998).
  */
 const BACKOFF_EXEMPT_FAILURES: ReadonlySet<string> = new Set<DispatchFailureCode>([
 	"session_busy",
@@ -602,7 +604,7 @@ export class MonitorPropagator {
 				stoppedAt,
 			});
 			this.#database.transaction((tx) => {
-				this.#database.monitors.eventFencedFail(
+				const failed = this.#database.monitors.eventFencedFail(
 					tx,
 					eventId,
 					claim.leaseId,
@@ -611,6 +613,9 @@ export class MonitorPropagator {
 					`dispatch interrupted by gateway shutdown (gateway_shutdown): the authoring turn was still in flight when the gateway stopped at ${stoppedAt}; its session host may outlive this process ${evidence}`,
 					now,
 				);
+				// A controlled stop is not an authoring failure; keep the event's retry budget
+				// intact so repeated healthcheck restarts cannot push it to failed_no_retry.
+				if (failed) this.#database.monitors.eventRefundAttempt(tx, eventId);
 				this.#database.monitors.eventReleaseLease(tx, eventId, claim.leaseId);
 			});
 			console.error(`monitor dispatch interrupted by shutdown: event ${eventId} session=${sessionId ?? "unbound"}`);

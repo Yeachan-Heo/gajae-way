@@ -33,6 +33,8 @@ export {
 	type FunctionalReadinessFailure,
 	type GatewayHoldReport,
 	type GatewayReadinessResult,
+	type GatewayRestartExitCause,
+	type GatewayRestartRecord,
 	type GatewayStatusResult,
 	isShutupToken,
 	isSilenceToken,

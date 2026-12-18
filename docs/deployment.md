@@ -129,6 +129,7 @@ $GAJAEWAY_HOME/
   attachments/telegram/<chat>/  # inbound Telegram photos/files (owner-only, pruned after 7 days)
   gateway.sock
   gateway.db                 # live SQLite WAL/SHM sidecars may also be present
+  gateway-restarts.json      # bounded recent process generations and exit causes (20 max)
   leases/
     gateway                   # permanent flock files; never unlink them
     broker
@@ -599,6 +600,8 @@ If the gate model is unreachable, both steps fail open: the turn runs and the re
 ## Troubleshooting
 
 - **Socket missing:** verify the gateway service, configured socket path, parent permissions, and service log.
+- **Status probe timeouts and restart loops:** use `gajaeway healthcheck --timeout-ms N` for liveness timers instead of an unbounded retry loop around `gajaeway status`. While the gateway lease is live but the socket is not yet accepting (for example, broker wait during boot or orderly shutdown), `gajaeway status` exits 0 with readiness `degraded` and `lifecycle: "starting"`. Healthcheck restarts only on the second consecutive failed probe, applies a cooldown after restarts (5 minutes after the first, 20 minutes after the second), and opens a circuit after 3 restarts in a rolling hour. State is stored under `$XDG_STATE_HOME/gajaeway-healthcheck.json` and can be exercised with `--dry-run` or inspected with `--json`.
+- **Restart history:** `gajaeway status` includes the last 20 gateway process generations from `$GAJAEWAY_HOME/gateway-restarts.json` in `restartHistory`, with each entry's `bootId`, `pid`, `startedAt`, `stoppedAt`, `exitCause` (`signal`, `owner_restart`, `broker_unreachable`, `event_loop_stalled`, `unclean_exit`, and so on), and bounded `stopReason`. A running generation seen at the next boot without a recorded stop is reported as `unclean_exit`.
 - **Every turn fails with an API error:** confirm `gjc` is on the service `PATH` and its model-key environment variables are present. If the log says a model was not found, use an explicit selector (`"model": "provider/model"`) or activate a gjc profile (`"model": { "preset": "profile-name" }`); profile default-role arrays retain gjc's native fallback-chain handling. A poisoned conversation session can be rebound with `/new`.
   Fast/priority processing is independent of the model selector: set `"serviceTier": "priority"` in gateway `config.json`. The gateway applies GJC `service_tier.set` once per persona session before its first prompt (OpenAI `service_tier=priority`; Anthropic fast speed where supported). Use `"model": { "preset": "gpt-heavy" }` to pin the model profile separately.
 - **launchd hangs:** move the working directory, state, `gjc`, and symlink targets out of TCC-protected paths; then send `/new` to sessions created under the old location.
