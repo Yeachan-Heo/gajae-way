@@ -58,6 +58,7 @@ export async function brokerAgentDrift(options: {
 	readonly home: string;
 	readonly agentDir: string;
 	readonly source: string;
+	readonly dataSource?: string;
 }): Promise<BrokerAgentDrift> {
 	return readBrokerAgentDrift(options);
 }
@@ -67,6 +68,7 @@ export function readBrokerAgentDrift(options: {
 	readonly home: string;
 	readonly agentDir: string;
 	readonly source?: string;
+	readonly dataSource?: string;
 }): BrokerAgentDrift {
 	try {
 		const layout = homeLayout(options.home);
@@ -76,7 +78,7 @@ export function readBrokerAgentDrift(options: {
 		const dataSource =
 			options.source === undefined && typeof manifest?.dataSource === "string"
 				? manifest.dataSource
-				: resolveBrokerAgentDataSource(source);
+				: (options.dataSource ?? resolveBrokerAgentDataSource(source));
 		const interrupted = existsSync(join(layout.brokerProvisionDir, "journal.json"));
 		const entries = BROKER_AGENT_ALLOWLIST.map((entry) =>
 			observeEntry(entry, source, dataSource, options.agentDir, manifest?.entries, manifest?.version),

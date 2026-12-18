@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, readFile, readlink, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
 	acquireLease,
 	homeLayout,
@@ -589,9 +589,14 @@ function serviceBootstrapCommand(
 	return ["launchctl", "bootstrap", `gui/${target}`, launchAgentPlistPath(spec, agentsDir)];
 }
 
-async function readBrokerProvisionManifestState(
-	path: string,
-): Promise<{ readonly exists: boolean; readonly version?: number }> {
+interface BrokerProvisionManifestState {
+	readonly exists: boolean;
+	readonly version?: number;
+	readonly source?: string;
+	readonly dataSource?: string;
+}
+
+async function readBrokerProvisionManifestState(path: string): Promise<BrokerProvisionManifestState> {
 	let raw: string;
 	try {
 		raw = await readFile(path, "utf8");
@@ -602,13 +607,36 @@ async function readBrokerProvisionManifestState(
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const version = (parsed as { version?: unknown }).version;
-			if (typeof version === "number") return { exists: true, version };
+			const record = parsed as { version?: unknown; source?: unknown; dataSource?: unknown };
+			return {
+				exists: true,
+				...(typeof record.version === "number" ? { version: record.version } : {}),
+				...(typeof record.source === "string" && record.source.length > 0 ? { source: record.source } : {}),
+				...(typeof record.dataSource === "string" && record.dataSource.length > 0
+					? { dataSource: record.dataSource }
+					: {}),
+			};
 		}
 	} catch {
 		// An unreadable manifest cannot prove a filtered version 3 database exists.
 	}
 	return { exists: true };
+}
+
+async function validateBrokerProvisionPaths(
+	state: BrokerProvisionManifestState | undefined,
+): Promise<{ readonly source: string; readonly dataSource: string } | undefined> {
+	const source = state?.source;
+	const dataSource = state?.dataSource;
+	if (source === undefined || dataSource === undefined) return undefined;
+	if (!isAbsolute(source) || !isAbsolute(dataSource)) return undefined;
+	try {
+		const [sourceInfo, dataSourceInfo] = await Promise.all([stat(source), stat(dataSource)]);
+		if (!sourceInfo.isDirectory() || !dataSourceInfo.isDirectory()) return undefined;
+	} catch {
+		return undefined;
+	}
+	return { source, dataSource };
 }
 /**
  * Runs the ordered restart, verifying each service before the next command,
@@ -1019,6 +1047,12 @@ async function runRestartStackWithLease(
 
 			const legacyBrokerMigration = brokerManifest?.version === 2;
 			if (step.label === "dev.gajaeway.broker" && (receipt.trigger === "update" || legacyBrokerMigration)) {
+				const provisionPaths = await validateBrokerProvisionPaths(brokerManifest);
+				if ((brokerManifest?.version === 2 || brokerManifest?.version === 3) && provisionPaths === undefined) {
+					throw new Error(
+						`broker manifest version ${brokerManifest.version} is missing a valid source and dataSource; restore the manifest or run \`gajaeway setup --broker-agent --from <dir>\` before provisioning`,
+					);
+				}
 				const stopCommand = serviceStopCommand(platform, options.uid);
 				const stopStatus = await runServiceCommand(stopCommand);
 				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
@@ -1033,6 +1067,9 @@ async function runRestartStackWithLease(
 					"provision",
 					"--mode",
 					"update",
+					...(provisionPaths === undefined
+						? []
+						: ["--from", provisionPaths.source, "--data-source", provisionPaths.dataSource]),
 					"--lease-wait-ms",
 					"35000",
 				];

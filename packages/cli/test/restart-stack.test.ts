@@ -1259,7 +1259,15 @@ test("manual broker restarts do not run provisioning", async () => {
 test("manual restart migrates a legacy v2 broker manifest before starting the broker", async () => {
 	const { home, cleanup } = await tempHome();
 	const manifestPath = join(home, "broker", "provision", "manifest.json");
-	await writeFile(manifestPath, `${JSON.stringify({ version: 2 })}\n`, { mode: 0o600 });
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		manifestPath,
+		`${JSON.stringify({ version: 2, genId: "legacy", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
 	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	let running = true;
 	const commands: string[][] = [];
@@ -1301,6 +1309,20 @@ test("manual restart migrates a legacy v2 broker manifest before starting the br
 		expect(receipt.state).toBe("ok");
 		const brokerStep = receipt.steps[0];
 		expect(brokerStep?.agentSync?.exitStatus).toBe(0);
+		const provision = commands.find((command) => command.includes("provision"));
+		expect(provision).toEqual([
+			join(BIN_DIR, "gajaeway-gateway"),
+			"broker-agent",
+			"provision",
+			"--mode",
+			"update",
+			"--from",
+			source,
+			"--data-source",
+			dataSource,
+			"--lease-wait-ms",
+			"35000",
+		]);
 		expect(
 			commands.map((command) => (command.includes("provision") ? "provision" : (command[1] ?? command[0]))),
 		).toEqual(["bootout", "provision", "bootstrap"]);
@@ -1315,9 +1337,15 @@ test.each([
 	1, 3,
 ] as const)("manual restart leaves a legacy v2 broker stopped after recoverable provisioning status %s", async (provisionStatus) => {
 	const { home, cleanup } = await tempHome();
-	await writeFile(join(home, "broker", "provision", "manifest.json"), `${JSON.stringify({ version: 2 })}\n`, {
-		mode: 0o600,
-	});
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 2, genId: "legacy", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
 	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	let running = true;
 	const commands: string[][] = [];
@@ -1356,6 +1384,52 @@ test.each([
 		expect(brokerStep?.agentSync?.exitStatus).toBe(provisionStatus);
 	} finally {
 		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	"missing fields",
+	"missing directories",
+] as const)("manual restart refuses legacy v2 migration with an explicit recovery requirement when paths are %s", async (kind) => {
+	const { home, cleanup } = await tempHome();
+	const manifestPath = join(home, "broker", "provision", "manifest.json");
+	const source = join(home, "absent-gjc-agent");
+	const dataSource = join(home, "absent-gjc-data");
+	const manifest =
+		kind === "missing fields" ? { version: 2 } : { version: 2, genId: "legacy", source, dataSource, entries: {} };
+	await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`, { mode: 0o600 });
+	const brokerLease = await acquireLease(home, "broker");
+	const commands: string[][] = [];
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: `manual-legacy-v2-invalid-${kind}`,
+			trigger: "manual",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("failed");
+		expect(commands).toEqual([]);
+		const brokerStep = receipt.steps[0];
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("missing a valid source and dataSource");
+		expect(brokerStep?.detail).toContain("gajaeway setup --broker-agent --from <dir>");
+		expect(brokerStep?.agentSync).toBeUndefined();
+	} finally {
+		await brokerLease.release();
 		await cleanup();
 	}
 });

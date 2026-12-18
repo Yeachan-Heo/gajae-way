@@ -92,27 +92,23 @@ function rotatingCredentialKey(row: Record<string, unknown>): string {
 /**
  * Merge rotating OAuth credentials from an existing broker agent.db into the staged copy.
  * A version 3 manifest is durable provenance that the broker database was provisioned with
- * rotating OAuth rows filtered out, so rows still present there belong to the broker. A
- * version 2 manifest has no per-row provenance: a full-copy operator row whose value was
- * later rotated or deleted is indistinguishable from a broker login, so discard every
- * rotating OAuth row and require re-authentication on the broker.
+ * rotating OAuth rows filtered out, so rows still present there belong to the broker. Without
+ * valid version 3 provenance (a version 2 manifest or no manifest at all), a full-copy operator
+ * row whose value was later rotated or deleted is indistinguishable from a broker login, so
+ * discard every rotating OAuth row and require re-authentication on the broker.
  */
 export interface MergeRotatingOAuthCredentialsOptions {
-	readonly legacyMigration?: boolean;
+	/** True only when valid version 3 provenance proves broker ownership of existing rows. */
+	readonly preserveBrokerOwnedRows?: boolean;
 }
 
 export function mergeRotatingOAuthCredentials(
 	brokerDbPath: string,
 	stagedDbPath: string,
 	sourceDbPath: string,
-	legacyMigrationArgument: boolean | string | MergeRotatingOAuthCredentialsOptions = false,
+	options: MergeRotatingOAuthCredentialsOptions = {},
 ): void {
-	const legacyMigration =
-		typeof legacyMigrationArgument === "boolean"
-			? legacyMigrationArgument
-			: typeof legacyMigrationArgument === "string"
-				? true
-				: legacyMigrationArgument.legacyMigration === true;
+	const preserveBrokerOwnedRows = options.preserveBrokerOwnedRows === true;
 	const brokerDb = new Database(brokerDbPath, { readonly: true });
 	const sourceDb = new Database(sourceDbPath, { readonly: true });
 	try {
@@ -121,7 +117,7 @@ export function mergeRotatingOAuthCredentials(
 			let brokerRows = selectRotatingOAuthRows(brokerDb);
 			if (brokerRows.length === 0) return;
 
-			if (legacyMigration) {
+			if (!preserveBrokerOwnedRows) {
 				// Ambiguous legacy row: absence from the current operator source does not prove
 				// broker ownership because the copied operator row may have rotated or been deleted.
 				return;
@@ -190,6 +186,8 @@ export function credentialFingerprint(path: string): string {
 /**
  * Fingerprint auth_credentials, optionally filtering out rotating OAuth rows.
  * When filtered=true, excludes rows for ROTATING_OAUTH_PROVIDERS with credential_type='oauth'.
+ * For legacy schemas without credential_type, every row for those providers is excluded, matching
+ * snapshotAgentDbWithoutRotatingCredentials.
  */
 export function credentialFingerprintFiltered(path: string, filtered: boolean): string {
 	const database = new Database(path, { readonly: true });
@@ -202,14 +200,12 @@ export function credentialFingerprintFiltered(path: string, filtered: boolean): 
 		let query = `SELECT * FROM auth_credentials`;
 		if (filtered) {
 			const hasCredentialType = columns.some((col) => col.name === "credential_type");
-			if (hasCredentialType) {
-				// Exclude rotating OAuth rows by checking if NOT (provider in rotating set AND type='oauth')
-				// Build dynamic WHERE clause for all rotating providers
-				const conditions = Array.from(ROTATING_OAUTH_PROVIDERS)
-					.map((provider) => `(provider = '${provider.replaceAll("'", "''")}' AND credential_type = 'oauth')`)
-					.join(" OR ");
-				query += ` WHERE NOT (${conditions})`;
-			}
+			const providers = Array.from(ROTATING_OAUTH_PROVIDERS)
+				.map((provider) => `'${provider.replaceAll("'", "''")}'`)
+				.join(", ");
+			query += hasCredentialType
+				? ` WHERE COALESCE(provider, '') NOT IN (${providers}) OR COALESCE(credential_type, '') <> 'oauth'`
+				: ` WHERE COALESCE(provider, '') NOT IN (${providers})`;
 		}
 
 		query += ` ORDER BY ${quotedColumns.join(", ")}`;

@@ -75,6 +75,8 @@ export interface ProvisionBrokerAgentOptions {
 	readonly home: string;
 	readonly agentDir: string;
 	readonly source: string;
+	/** Explicit agent.db source root, used when a manifest records a dataSource differing from source. */
+	readonly dataSource?: string;
 	readonly mode: BrokerAgentProvisionMode;
 	readonly lease: Lease;
 	/** Fault seam used by process-crash tests; production callers leave this unset. */
@@ -144,7 +146,8 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 	});
 	const homeReal = await realpath(home);
 	const targetReal = await realpath(agentDir).catch(() => agentDir);
-	const dataSource = resolveBrokerAgentDataSource(source);
+	const dataSource =
+		options.dataSource === undefined ? resolveBrokerAgentDataSource(source) : resolve(options.dataSource);
 	const dataSourceReal = await realpath(dataSource).catch(() => sourceReal);
 	if (
 		pathsOverlap(sourceReal, targetReal) ||
@@ -187,14 +190,18 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 	if (live.state === "live") throw new BrokerAgentError("broker_still_running", `pid=${live.pid}`);
 	await recoverProvision(home, agentDir, options.lease);
 	const previousManifest = await readManifest(layout.brokerProvisionManifest);
-	const legacyCredentials = previousManifest?.version === 2;
+	// Only a valid version 3 manifest proves the existing broker database was provisioned with
+	// rotating OAuth rows filtered. A version 2 manifest or an absent manifest leaves any existing
+	// rotating rows ambiguous, so discard them instead of blessing them with v3 provenance.
+	const preserveBrokerOwnedRows = previousManifest?.version === 3;
+	const legacyCredentials = !preserveBrokerOwnedRows;
 
-	const drift = await brokerAgentDrift({ home, agentDir, source });
+	const drift = await brokerAgentDrift({ home, agentDir, source, dataSource });
 	const selected = BROKER_AGENT_ALLOWLIST.filter((entry) => {
 		if (!sourcePresence.get(entry.name)) return false;
 		if (options.mode === "force") return true;
-		// Version 2 manifests used full credential fingerprints and may describe a broker database
-		// containing legacy operator copies, so always re-stage agent.db to migrate them.
+		// Legacy or missing-provenance manifests may describe a broker database containing legacy
+		// operator copies, so always re-stage agent.db to migrate them.
 		if (legacyCredentials && entry.name === "agent.db") return true;
 		const state = drift.entries.find((item) => item.name === entry.name)?.state;
 		return state === "source_changed" || state === "missing_copy";
@@ -233,7 +240,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 				stagePath,
 				filteredCredentials,
 				brokerPath,
-				entry.name === "agent.db" && legacyCredentials,
+				entry.name === "agent.db" && preserveBrokerOwnedRows,
 			);
 			// For sqlite entries, fingerprint source and copy over the same row set: rotating OAuth rows are
 			// never synced (the copy holds the broker's own login), so they must not count as drift.
@@ -567,16 +574,14 @@ async function stageEntry(
 	stagePath: string,
 	filtered?: string[],
 	brokerAgentPath?: string,
-	legacyBrokerMigration = false,
+	preserveBrokerOwnedRows = false,
 ): Promise<void> {
 	if (entry.form === "sqlite") {
 		const filteredProviders = snapshotAgentDbWithoutRotatingCredentials(sourcePath, stagePath);
 		if (filtered) filtered.push(...filteredProviders);
 		// Merge broker's existing rotating OAuth credentials if the broker agent.db exists
 		if (brokerAgentPath && (await pathExists(brokerAgentPath))) {
-			mergeRotatingOAuthCredentials(brokerAgentPath, stagePath, sourcePath, {
-				legacyMigration: legacyBrokerMigration,
-			});
+			mergeRotatingOAuthCredentials(brokerAgentPath, stagePath, sourcePath, { preserveBrokerOwnedRows });
 		}
 		await chmod(stagePath, FILE_MODE);
 		await syncFile(stagePath);

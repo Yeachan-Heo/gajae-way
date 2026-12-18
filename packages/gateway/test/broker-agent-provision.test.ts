@@ -591,6 +591,45 @@ describe("broker agent allowlist provisioning", () => {
 		await expect(provision(f)).rejects.toMatchObject({ code: "broker_still_running" });
 	});
 
+	test("explicit dataSource supplies agent.db while source supplies configuration entries", async () => {
+		const f = await fixture();
+		const dataSource = join(f.root, "recorded-data-source");
+		await mkdir(dataSource);
+		const database = new Database(join(dataSource, "agent.db"));
+		database.exec(
+			"CREATE TABLE auth_credentials (provider TEXT, token TEXT); INSERT INTO auth_credentials VALUES ('data-source-provider', 'data-source-token');",
+		);
+		database.close();
+		await rm(join(f.source, "agent.db"));
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				dataSource,
+				mode: "force",
+				lease,
+			});
+		} finally {
+			await lease.release();
+		}
+		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(brokerDb.query("SELECT provider, token FROM auth_credentials").all()).toEqual([
+				{ provider: "data-source-provider", token: "data-source-token" },
+			]);
+		} finally {
+			brokerDb.close();
+		}
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			source: string;
+			dataSource: string;
+		};
+		expect(manifest.source).toBe(f.source);
+		expect(manifest.dataSource).toBe(dataSource);
+	});
+
 	test("default and XDG source resolution preserve explicit --from paths", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-agent-xdg-"));
 		roots.push(root);
@@ -990,6 +1029,37 @@ describe("broker agent allowlist provisioning", () => {
 		}
 	});
 
+	test("type-less legacy schema token rotation remains in_sync and needs no update", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("DELETE FROM auth_credentials").run();
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "anthropic-token");
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
+		sourceDb.close();
+
+		await provision(f, "force");
+		const state = async () =>
+			(await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source })).entries.find(
+				(entry) => entry.name === "agent.db",
+			)?.state;
+		expect(await state()).toBe("in_sync");
+
+		const rotated = new Database(join(f.source, "agent.db"));
+		rotated.query("UPDATE auth_credentials SET token = 'anthropic-token-rotated' WHERE provider = 'anthropic'").run();
+		rotated.close();
+
+		expect(await state()).toBe("in_sync");
+		expect((await provision(f, "update")).status).toBe("nothing_to_do");
+		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(brokerDb.query("SELECT provider, token FROM auth_credentials ORDER BY provider").all()).toEqual([
+				{ provider: "github", token: "github-token" },
+			]);
+		} finally {
+			brokerDb.close();
+		}
+	});
+
 	test("update with unchanged source returns nothing_to_do", async () => {
 		const f = await fixture();
 		// Create a source agent.db
@@ -1044,6 +1114,41 @@ describe("broker agent allowlist provisioning", () => {
 			credential_type: "oauth",
 			data: "operator-anthropic-oauth",
 		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test.each([
+		["rotated", "force"],
+		["deleted", "force"],
+		["rotated", "update"],
+		["deleted", "update"],
+	] as const)("absent manifest discards a stale copied OAuth row after %s source credential during %s", async (change, mode) => {
+		const f = await fixture();
+		await seedLegacyProvision(f, { brokerLogin: true });
+		await rm(homeLayout(f.home).brokerProvisionManifest);
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			if (change === "rotated") {
+				sourceDb
+					.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE provider = 'anthropic'")
+					.run();
+			} else {
+				sourceDb.query("DELETE FROM auth_credentials WHERE provider = 'anthropic'").run();
+			}
+		} finally {
+			sourceDb.close();
+		}
+
+		const result = await provision(f, mode);
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
 		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
 			version: number;
 		};
