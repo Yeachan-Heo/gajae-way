@@ -154,6 +154,8 @@ export function isSilentReply(text: string): boolean {
 export interface SessionPort {
 	/** Positive local non-admission evidence, not native execution-end proof. */
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
+	/** Only the owning journal can prove that dispatch never started. */
+	promptIntentAbsent?(input: { sessionId: string; repo: string; opRef: string }): boolean;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
 	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
@@ -1926,6 +1928,17 @@ export class BrokerSessionPort implements SessionPort {
 		} catch (error) {
 			return unavailable("transcript", String(error));
 		}
+	}
+	promptIntentAbsent(input: { sessionId: string; repo: string; opRef: string }): boolean {
+		this.#assertOwned(input);
+		this.#database.bindings.assertAuthority(this.#authority);
+		return (
+			this.#database.bindings.brokerOperation(
+				this.#authority,
+				"turn.prompt",
+				JSON.stringify([input.sessionId, input.opRef]),
+			) === undefined
+		);
 	}
 	promptRefusal(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined {
 		this.#assertOwned(input);

@@ -61,12 +61,14 @@ import {
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import {
 	type ConfigOverrides,
+	DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+	DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
 	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
 	type GatewayConfig,
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { ACK_TIMEOUT_MS, DeliveryService } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -103,6 +105,7 @@ import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
+import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
 import {
@@ -140,6 +143,7 @@ import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
 import type { Store } from "../store";
 import {
+	type ConversationContextRow,
 	editedOriginalId,
 	type InboundMessageRow,
 	type TerminalUnlinkedReason,
@@ -562,6 +566,8 @@ interface Runtime {
 	readonly registry: MonitorRegistry;
 	readonly monitors: MonitorPropagator;
 	readonly monitorRuntime: MonitorRuntime;
+	/** Resolves after initial monitor startup and checkpoint recovery on transports that start asynchronously. */
+	monitorStartup: Promise<void>;
 	readonly reconcileTimer: ReturnType<typeof setInterval>;
 	readonly deliverySweepTimer: ReturnType<typeof setInterval>;
 	readonly panelExpirySweepTimer: ReturnType<typeof setInterval>;
@@ -786,6 +792,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			// quiesce every admitted producer before taking the final writer snapshot.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
+			runtime.monitorRuntime.cancel();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
@@ -878,9 +885,20 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitorRuntime
-		.start()
-		.then(() => runtime.monitors.reconcile())
+	let monitorStartupFailed = false;
+	const monitorStartup = runtime.monitorRuntime.start().then(
+		() => {},
+		(error: unknown) => {
+			monitorStartupFailed = true;
+			console.error(`gateway monitor startup failed: ${diagnostic(error)}`);
+		},
+	);
+	runtime.monitorStartup = monitorStartup;
+	void monitorStartup
+		.then(() => {
+			if (monitorStartupFailed || runtime.stopping) return;
+			return runtime.monitors.reconcile();
+		})
 		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
@@ -947,6 +965,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			runtime.stopBrokerGenerationListener?.();
+			runtime.monitorRuntime.cancel();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
@@ -1109,7 +1128,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
 	const inbound = new Map<string, InboundContext>();
-	const delivery = new DeliveryService(options.database);
+	const secretGuard =
+		options.secretGuard ??
+		new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home));
+	const delivery = new DeliveryService(options.database, (text) =>
+		redactContextText(secretGuard, text, "delivery_context"),
+	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const registry = new MonitorRegistry(options.database);
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
@@ -1324,6 +1348,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
 	});
+	const completionCheck = options.config.work?.completionCheck;
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
@@ -1340,6 +1365,18 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
+		...(completionCheck
+			? {
+					completionCheck: {
+						client: commandCompletionCheck(
+							completionCheck.command,
+							completionCheck.timeoutMs ?? DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
+						),
+						maxResteers: completionCheck.maxResteers ?? DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+						trustedWorktrees: completionCheck.trustedWorktrees,
+					},
+				}
+			: {}),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
@@ -1511,6 +1548,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		registry,
 		monitors,
 		monitorRuntime,
+		monitorStartup: Promise.resolve(),
 		reconcileTimer,
 		deliverySweepTimer,
 		panelExpirySweepTimer,
@@ -1539,9 +1577,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
-		secretGuard:
-			options.secretGuard ??
-			new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home)),
+		secretGuard,
 	};
 	try {
 		restartNotices.resumeAfterBoot();
@@ -1580,37 +1616,178 @@ function settleMonitorBatch(database: Store, deliveryId: string, stage: MonitorE
  * `post/<delivery id>` context row, not also as a confirmed delivery - so this
  * reads context rows WITH posts (the judge path uses recentInbound instead).
  */
+function redactContextText(secretGuard: Pick<SecretGuard, "redactProgress">, text: string, event: string): string {
+	if (!text) return text;
+	const redaction = secretGuard.redactProgress(text);
+	if (Object.keys(redaction.counts).length > 0) console.warn(redactionLine(event, redaction.counts));
+	return redaction.text;
+}
+
 function recentConversation(
 	store: Store,
 	originKey: string,
 	limit: number,
 	sinceIso: string,
+	redactBody: (body: string) => string,
 ): Array<{ id?: string; at: string; author: string; body: string }> {
-	const inbound = store.inbox.recentContext(originKey, limit, sinceIso);
+	const inbound = store.inbox
+		.recentContext(originKey, limit, sinceIso)
+		.map((row) => ({ ...row, body: redactBody(row.body) }));
 	const floorAt = [store.inbox.contextFloorAt(originKey) ?? "", sinceIso].sort().at(-1) ?? sinceIso;
 	const replies = store.outbox
 		.confirmedConversation(originKey, floorAt, limit)
 		.map((row) => {
 			const text = (JSON.parse(row.payload_json) as { text?: unknown }).text;
-			return { at: row.created_at, author: "you", body: typeof text === "string" ? text : "" };
+			return { at: row.created_at, author: "you", body: typeof text === "string" ? redactBody(text) : "" };
 		})
 		.filter((row) => row.body.length > 0);
 	return [...inbound, ...replies].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
+}
+
+function fileDeliveryContext(
+	delivery: DeliveryRow,
+	redactBody: (text: string) => string,
+):
+	| {
+			messageId: string;
+			originKey: string;
+			authorName: string;
+			body: string;
+			receivedAt: string;
+	  }
+	| undefined {
+	let payload: { file?: unknown; text?: unknown };
+	try {
+		payload = JSON.parse(delivery.payloadJson) as { file?: unknown; text?: unknown };
+	} catch {
+		return undefined;
+	}
+	if (!payload.file || typeof payload.text !== "string" || payload.text.length === 0) return undefined;
+	return {
+		messageId: `post/${delivery.deliveryId}`,
+		originKey: delivery.originKey,
+		authorName: "you",
+		body: redactBody(payload.text),
+		receivedAt: delivery.createdAt,
+	};
+}
+
+function repairPostContextInConfirm(
+	store: Store,
+	tx: WriteTx,
+	delivery: DeliveryRow,
+	redactBody: (text: string) => string,
+): void {
+	if (!isPostDeliveryId(delivery.deliveryId)) return;
+	const messageId = `post/${delivery.deliveryId}`;
+	if (store.inbox.contextRowByMessage(delivery.originKey, messageId)) return;
+	let text: unknown;
+	try {
+		text = (JSON.parse(delivery.payloadJson) as { text?: unknown }).text;
+	} catch {
+		return;
+	}
+	if (typeof text !== "string" || text.length === 0) return;
+	store.inbox.contextRecord(tx, {
+		messageId,
+		originKey: delivery.originKey,
+		authorName: "you (posted here from another conversation)",
+		body: redactBody(text),
+		receivedAt: delivery.createdAt,
+	});
+}
+
+function confirmedDeliveryRootRow(
+	store: Store,
+	originKey: string,
+	messageId: string,
+): ConversationContextRow | undefined {
+	if (!messageId.startsWith("post/")) return undefined;
+	const delivery = store.outbox.get(messageId.slice("post/".length));
+	if (!delivery || delivery.state !== "confirmed" || delivery.originKey !== originKey) return undefined;
+	let payload: { text?: unknown };
+	try {
+		payload = JSON.parse(delivery.payloadJson) as { text?: unknown };
+	} catch {
+		return undefined;
+	}
+	if (typeof payload.text !== "string" || payload.text.length === 0) return undefined;
+	return {
+		message_id: messageId,
+		author_id: null,
+		author_name: "you",
+		body: payload.text,
+		received_at: delivery.createdAt,
+	};
+}
+
+function recordConfirmedDeliveryRoots(
+	store: Store,
+	tx: WriteTx,
+	delivery: DeliveryRow,
+	params: {
+		readonly platformMessageId?: string;
+		readonly platformMessageIds?: readonly string[];
+		readonly contextText?: string;
+	},
+	redactBody: (text: string) => string,
+): void {
+	const ids = new Set<string>();
+	if (params.platformMessageId) ids.add(params.platformMessageId);
+	for (const id of params.platformMessageIds ?? []) if (typeof id === "string" && id.length > 0) ids.add(id);
+	let primaryTarget: string | undefined;
+	for (const id of ids) {
+		const existing = store.inbox.lookupMessageIdAlias(id, delivery.originKey);
+		const target = existing ?? `post/${delivery.deliveryId}`;
+		if (id === params.platformMessageId) primaryTarget = target;
+		store.inbox.recordMessageIdAlias(tx, id, target, delivery.originKey);
+	}
+	if (params.contextText !== undefined) {
+		const body = redactBody(params.contextText);
+		if (body.length > 0) {
+			const target = primaryTarget ?? `post/${delivery.deliveryId}`;
+			store.inbox.contextUpsert(tx, {
+				messageId: target,
+				originKey: delivery.originKey,
+				authorName: "you",
+				body,
+				receivedAt: delivery.createdAt,
+			});
+		}
+	}
 }
 
 function confirmAndSettleMonitorDelivery(
 	store: Store,
 	deliveryId: string,
 	stage: "delivered" | "authored",
+	rootParams: {
+		readonly platformMessageId?: string;
+		readonly platformMessageIds?: readonly string[];
+		readonly contextText?: string;
+	} = {},
+	redactBody: (text: string) => string = (text) => text,
 ): "unknown" | "transitioned" | "already_terminal" {
 	return store.transaction((tx) => {
 		const delivery = store.outbox.get(deliveryId);
 		if (!delivery) return "unknown";
 		if (delivery.state === "confirmed" || delivery.state === "expired") {
-			if (delivery.state === "confirmed") store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			if (delivery.state === "confirmed") {
+				// A late adapter confirmation (e.g. Slack's own file_share event after upload.confirm)
+				// may attach the platform message id to an already-confirmed delivery.
+				recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
+				const fileContext = fileDeliveryContext(delivery, redactBody);
+				if (fileContext) store.inbox.contextRecord(tx, fileContext);
+				repairPostContextInConfirm(store, tx, delivery, redactBody);
+				store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			}
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
+		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
+		const fileContext = fileDeliveryContext(delivery, redactBody);
+		if (fileContext) store.inbox.contextRecord(tx, fileContext);
+		repairPostContextInConfirm(store, tx, delivery, redactBody);
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";
 	});
@@ -1970,7 +2147,15 @@ async function handleRequest(
 			return;
 		}
 		case "delivery.confirm": {
-			const id = (request.params as { deliveryId?: unknown } | undefined)?.deliveryId;
+			const params = request.params as
+				| {
+						deliveryId?: unknown;
+						platformMessageId?: unknown;
+						platformMessageIds?: unknown;
+						contextText?: unknown;
+				  }
+				| undefined;
+			const id = params?.deliveryId;
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
@@ -1979,7 +2164,22 @@ async function handleRequest(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
 			);
 			const authoredEvents = batchEvents.filter((row) => row.stage === "authored").map((row) => row.event_id);
-			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered");
+			const platformMessageId = typeof params?.platformMessageId === "string" ? params.platformMessageId : undefined;
+			const platformMessageIds = Array.isArray(params?.platformMessageIds)
+				? params.platformMessageIds.filter((value): value is string => typeof value === "string" && value.length > 0)
+				: undefined;
+			const contextText = typeof params?.contextText === "string" ? params.contextText : undefined;
+			const confirmOutcome = confirmAndSettleMonitorDelivery(
+				options.database,
+				id,
+				"delivered",
+				{
+					...(platformMessageId ? { platformMessageId } : {}),
+					...(platformMessageIds ? { platformMessageIds } : {}),
+					...(contextText !== undefined ? { contextText } : {}),
+				},
+				(text) => redactContextText(runtime.secretGuard, text, "delivery_context"),
+			);
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
 			if (confirmOutcome === "transitioned") {
@@ -2130,6 +2330,41 @@ async function handleRequest(
 				},
 			);
 			if (Object.keys(counts).length > 0) console.warn(redactionLine("work.progress", counts));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.add": {
+			const result = await runtime.work.queueAdd(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.list": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const result = await runtime.work.queueList(key);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.remove": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { name?: unknown } | undefined;
+			if (typeof params?.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(params.name))
+				throw new ProtocolError(
+					"invalid_params",
+					"work.queue.remove requires name matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+				);
+			const result = await runtime.work.queueRemove(key, params.name);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.limit": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { limit?: unknown } | undefined;
+			if (
+				params?.limit !== undefined &&
+				(typeof params.limit !== "number" || !Number.isSafeInteger(params.limit) || params.limit < 1)
+			)
+				throw new ProtocolError("invalid_params", "work.queue.limit requires a positive integer limit");
+			const result = await runtime.work.queueSetLimit(key, params?.limit);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2525,6 +2760,13 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.add": {
+			await runtime.monitorStartup;
+			const params = request.params as { continuousCoverage?: unknown } | undefined;
+			if (connection.adapterDeclared && params?.continuousCoverage === true)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.add with continuousCoverage is not available to adapter connections",
+				);
 			try {
 				const monitor = runtime.registry.add(request.params as never);
 				connection.write({
@@ -2540,6 +2782,21 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.update": {
+			await runtime.monitorStartup;
+			const params = request.params as
+				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
+				| undefined;
+			if (connection.adapterDeclared) {
+				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
+				const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
+				const mutatesContinuous =
+					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
+				if (params?.continuousCoverage === true || mutatesContinuous)
+					throw new ProtocolError(
+						"unauthorized",
+						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
+					);
+			}
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
@@ -2653,6 +2910,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.remove": {
+			await runtime.monitorStartup;
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");
@@ -3813,6 +4071,7 @@ async function createInboundTurnLifecycle(
 	const userText = row.body;
 	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
 	const nonLoopback = origin.platform !== "loopback";
+	const redactPromptContext = (text: string): string => redactContextText(runtime.secretGuard, text, "prompt_context");
 	const engagement = row.engagement_json
 		? (JSON.parse(row.engagement_json) as {
 				mentioned?: boolean;
@@ -3894,13 +4153,22 @@ async function createInboundTurnLifecycle(
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
 			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
-			const rootRow =
+			let rootRow =
 				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
 				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
+			if (!rootRow) {
+				const aliased = options.database.inbox.lookupMessageIdAlias(rootMessageId, parentKey);
+				if (aliased)
+					rootRow =
+						options.database.inbox.contextRowByMessage(parentKey, aliased) ??
+						confirmedDeliveryRootRow(options.database, parentKey, aliased);
+			}
 
 			if (rootRow) {
 				threadRootMessageId = rootRow.message_id;
-				const escapedBody = escapeUntrustedContentDelimiters(redactHistoricalAttachments(rootRow.body));
+				const escapedBody = escapeUntrustedContentDelimiters(
+					redactPromptContext(redactHistoricalAttachments(rootRow.body)),
+				);
 				const escapedAuthorName = escapeUntrustedContentDelimiters(rootRow.author_name ?? "unknown");
 				const escapedAuthorId = escapeUntrustedContentDelimiters(rootRow.author_id ?? "?");
 				const escapedMessageId = escapeUntrustedContentDelimiters(rootRow.message_id);
@@ -3912,7 +4180,7 @@ async function createInboundTurnLifecycle(
 			.filter((entry) => entry.message_id !== threadRootMessageId)
 			.map(
 				(entry) =>
-					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactHistoricalAttachments(entry.body), 4000)}`,
+					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactPromptContext(redactHistoricalAttachments(entry.body)), 4000)}`,
 			);
 		const omitted = prepared.expiredCount + prepared.truncatedCount;
 		const omittedRange =
@@ -3933,6 +4201,7 @@ async function createInboundTurnLifecycle(
 					key,
 					RECENT_HISTORY_MAX,
 					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+					redactPromptContext,
 				)
 			: [];
 		const inWindowIds = new Set(prepared.selectedMessageIds);
@@ -3962,13 +4231,15 @@ async function createInboundTurnLifecycle(
 					...lines,
 				]
 			: lines;
-		const header = `${recentBlock}${
-			allContextLines.length
-				? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
-				: droppedNote
-					? `${droppedNote}\n`
-					: ""
-		}`;
+		const header = redactPromptContext(
+			`${recentBlock}${
+				allContextLines.length
+					? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
+					: droppedNote
+						? `${droppedNote}\n`
+						: ""
+			}`,
+		);
 		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
 	}
 	if (promptImages.length > 0) {
@@ -4118,6 +4389,7 @@ async function createInboundTurnLifecycle(
 				key,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+				redactPromptContext,
 			),
 		);
 		// No author identity on the relayed row: nobody in the target conversation
@@ -4127,7 +4399,7 @@ async function createInboundTurnLifecycle(
 				messageId: handoffMessageId(key, relaySourceMessageId, relay.originKey),
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
-				body: renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest }),
+				body: redactPromptContext(renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
 			}),
 		);
@@ -4185,7 +4457,7 @@ async function createInboundTurnLifecycle(
 				messageId: wakeId,
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
-				body: renderWakeTurn({ provenance, sourcePlace: place, summary: line.summary }),
+				body: redactPromptContext(renderWakeTurn({ provenance, sourcePlace: place, summary: line.summary })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
 			});
 			if (!accepted) return { accepted, auditIntentId: undefined };
@@ -4637,16 +4909,14 @@ async function createInboundTurnLifecycle(
 	 * status that belongs to a turn running in the target room.
 	 */
 	const postElsewhere = (body: string, post: NonNullable<PlannedPart["post"]>, deliveryId: string) => {
-		const payload = runtime.delivery.prepare(crypto.randomUUID(), post.origin, body, undefined, deliveryId, false);
-		if (!payload) return;
-		options.database.transaction((tx) =>
-			options.database.inbox.contextRecord(tx, {
-				messageId: `post/${deliveryId}`,
-				originKey: post.key,
-				authorName: `you (posted here from ${place})`,
-				body,
-			}),
+		const payload = runtime.delivery.preparePost(
+			crypto.randomUUID(),
+			post.origin,
+			body,
+			deliveryId,
+			`you (posted here from ${place})`,
 		);
+		if (!payload) return;
 		runtime.memory.enqueue({
 			kind: "daily_capture",
 			originRefJson: JSON.stringify(post.origin),
@@ -4846,7 +5116,11 @@ async function createInboundTurnLifecycle(
 						truncated: bootstrap.truncated,
 						diagnostics: bootstrap.diagnostics,
 					});
-				options.database.bindings.touch(tx, key, JSON.stringify(origin));
+				// A Slack channel lane report carries a thread-projected origin for delivery,
+				// but the session row stays keyed by the channel. Persist the key's canonical
+				// origin so idle-reset identity checks still match the row.
+				const sessionOrigin = originKey(origin) === key ? origin : parseOriginKey(key);
+				options.database.bindings.touch(tx, key, JSON.stringify(sessionOrigin));
 				options.database.inbox.addRecall(
 					tx,
 					key,

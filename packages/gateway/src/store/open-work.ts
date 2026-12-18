@@ -5,6 +5,13 @@ import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsessio
 export type OpenWorkScope = "replayable" | "quarantined" | "all";
 
 export interface OpenWorkRows {
+	readonly queued: readonly {
+		id: string;
+		name: string;
+		conversation_origin_key: string;
+		text: string;
+		cutover_id: string | null;
+	}[];
 	readonly inbound: readonly {
 		message_id: string;
 		origin_key: string;
@@ -136,6 +143,7 @@ export interface OpenWorkReport {
 		readonly laneJobs: readonly OpenLaneJob[];
 		readonly attempts: readonly OpenWorkAttempt[];
 		readonly laneReports: readonly OpenLaneReport[];
+		readonly queued: readonly { id: string; name: string; originKey: string; text: string; cutoverId?: string }[];
 		readonly invalid: readonly InvalidOpenWork[];
 	};
 	readonly monitors: readonly OpenMonitorEvent[];
@@ -195,6 +203,13 @@ export function collectOpenWork(read: OpenWorkRead, options: { scope: OpenWorkSc
 		childName: row.child_name,
 		state: row.state,
 		body: row.body,
+		...optionalCutoverId(row.cutover_id),
+	}));
+	const queued = rows.queued.map((row) => ({
+		id: row.id,
+		name: row.name,
+		originKey: row.conversation_origin_key,
+		text: row.text,
 		...optionalCutoverId(row.cutover_id),
 	}));
 	const invalid: InvalidOpenWork[] = [];
@@ -263,7 +278,7 @@ export function collectOpenWork(read: OpenWorkRead, options: { scope: OpenWorkSc
 
 	return {
 		inbound,
-		work: { laneJobs, attempts, laneReports, invalid },
+		work: { laneJobs, attempts, laneReports, queued, invalid },
 		monitors: rows.monitors
 			.filter((row) => !OPEN_MONITOR_STAGES.has(row.stage))
 			.map((row) => ({

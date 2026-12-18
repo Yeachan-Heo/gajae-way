@@ -234,6 +234,62 @@ test("a [POST:] part goes to the configured target once, recorded there as the p
 	expect(rows(HERE).map((row) => JSON.parse(row.payload_json).text)).toEqual(["여기 답"]);
 });
 
+test("an interrupted cross-post between ledger and context is repaired on recovery and resolves its alias", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const client = await startGateway(port);
+	const postId = deterministicPostDeliveryId(HERE, REPORT, testIdToSnowflake("r1"), 0);
+	const postOrigin = { platform: "discord", kind: "channel", conversationId: "report-room" } as const;
+	const payload = {
+		deliveryId: postId,
+		turnId: "recovered-post",
+		origin: postOrigin,
+		role: "assistant",
+		text: "recovered cross post",
+		final: false,
+	};
+	// Interruption window: the ledger row exists, its context row does not.
+	database!.transaction((tx) => {
+		database!.outbox.create(tx, {
+			deliveryId: postId,
+			turnId: payload.turnId,
+			originKey: REPORT,
+			payloadJson: JSON.stringify(payload),
+		});
+	});
+	expect(database!.inbox.contextRowByMessage(REPORT, `post/${postId}`)).toBeUndefined();
+	// A reconnecting adapter's hello sweep repairs the context before replaying the delivery.
+	const adapter = await connect(gatewayConfig().socketPath);
+	adapter.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
+	await eventually(
+		() =>
+			adapter.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === postId,
+			),
+		"cross-post was not recovered",
+	);
+	const row = database!.inbox.contextRowByMessage(REPORT, `post/${postId}`);
+	expect(row?.body).toBe(payload.text);
+	expect(row?.author_name).toStartWith("you (posted here from");
+	const platformMessageId = testIdToSnowflake("p1");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-post",
+		verb: "delivery.confirm",
+		params: { deliveryId: postId, platformMessageId },
+	});
+	await eventually(
+		() => database!.inbox.lookupMessageIdAlias(platformMessageId, REPORT) === `post/${postId}`,
+		"alias was not recorded",
+	);
+	adapter.close();
+	client.close();
+});
+
 test("a refused target keeps the part here with the token stripped", async () => {
 	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
 	const client = await startGateway(port);

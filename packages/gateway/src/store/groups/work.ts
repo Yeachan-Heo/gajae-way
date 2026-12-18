@@ -30,8 +30,10 @@ export type WorkAttemptDecision =
 	| "suppressed"
 	| "no_target"
 	| "wake_unaccepted"
-	| "recovery_indeterminate";
-export type WorkAttemptRequestedDecision = "report" | "suppressed" | "no_target" | "wake_unaccepted";
+	| "recovery_indeterminate"
+	/** A failed completion check re-steered the lane; this attempt owes its parent no report. */
+	| "resteered";
+export type WorkAttemptRequestedDecision = "report" | "suppressed" | "no_target" | "wake_unaccepted" | "resteered";
 
 export function workAttemptEndState(
 	reason: string,
@@ -91,6 +93,12 @@ export interface WorkAttemptOutput {
 	readonly proof: WorkAttemptOutputProof | null;
 	/** Proven original attempt-final silence survives output loss and ledger pruning. */
 	readonly knownSilence: WorkAttemptOutputProof | null;
+	/**
+	 * Set on a settled silent attempt whose internal no-text report was admitted.
+	 * The settled record clears knownSilence and uses an unavailable disposition so
+	 * older same-schema binaries can still validate and read it.
+	 */
+	readonly reportedSilence?: true;
 	/** Transport failure details for failed attempts with terminal_missing_receipt. */
 	readonly transportCause?: {
 		readonly kind: string;
@@ -231,7 +239,7 @@ export interface WorkAttemptAdmissionPersona {
 		readonly body: string;
 		readonly receivedAt: string;
 	};
-	readonly fallbackPayload: ChatMessagePayload;
+	readonly fallbackPayload?: ChatMessagePayload;
 	readonly holdReason?: string;
 }
 
@@ -248,6 +256,13 @@ export interface WorkAttemptAdmissionLane {
 	readonly fallbackPayload: ChatMessagePayload | null;
 }
 
+const DURABLE_PERSONA_HOLD_REASONS: ReadonlySet<string> = new Set(["quarantined_turn"]);
+
+/** Holds that cannot clear without breaking immutable broker quarantine or operator recovery. */
+export function isDurablePersonaHoldReason(reason: string | undefined): boolean {
+	return reason !== undefined && DURABLE_PERSONA_HOLD_REASONS.has(reason);
+}
+
 export type WorkAttemptAdmission = WorkAttemptAdmissionPersona | WorkAttemptAdmissionLane;
 export interface WorkAttemptSettleResult {
 	readonly runtime: WorkAttemptRuntime;
@@ -258,6 +273,7 @@ export interface WorkAttemptSettleResult {
 
 export interface WorkAttemptSettleChecks {
 	readonly personaSessionExists?: boolean;
+	readonly personaSessionBound?: boolean;
 	readonly personaMessageExists?: boolean;
 	readonly laneParentAvailable?: boolean;
 }
@@ -505,6 +521,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(Number.isSafeInteger(proof.byteLength) && proof.byteLength >= 0);
 		for (const id of [proof.turnId, proof.commandId]) workAssert(id === undefined || workString(id));
 	}
+	workAssert(output.reportedSilence === undefined || output.reportedSilence === true);
 	workAssert(output.disposition !== "available" || (output.proof !== null && output.excerpt !== null));
 	workAssert(output.disposition !== "silent" || output.knownSilence !== null);
 	workAssert(
@@ -516,6 +533,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 			"no_target",
 			"wake_unaccepted",
 			"recovery_indeterminate",
+			"resteered",
 		].includes(value.decision),
 	);
 	workAssert(value.decision === "undecided" ? value.settledAt === null : workTime(value.settledAt));
@@ -524,6 +542,8 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(
 			!["reported", "fallback"].includes(value.decision) || (value.parent !== null && output.knownSilence === null),
 		);
+		if (output.reportedSilence === true)
+			workAssert(value.decision === "reported" && output.disposition === "unavailable" && output.proof !== null);
 		workAssert(
 			value.decision !== "fallback" ||
 				value.parent?.kind === "persona" ||
@@ -535,6 +555,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 				(value.parent.kind === "lane" && value.parent.root === null),
 		);
 		workAssert(value.decision !== "suppressed" || output.knownSilence !== null);
+		workAssert(value.decision !== "resteered" || (value.mode === "start" && value.terminal.reasonCode === "end_turn"));
 		workAssert(
 			value.decision !== "wake_unaccepted" ||
 				(value.wakeReportId !== null && value.mode === "start" && value.terminal !== null && !workAccepted(value)),
@@ -947,23 +968,40 @@ export class WorkGroup {
 		} else {
 			workAssert(requested !== "wake_unaccepted");
 			if (requested === "report") {
-				workAssert(admission !== undefined && draft.parent !== null && draft.output.knownSilence === null);
+				workAssert(admission !== undefined && draft.parent !== null);
+				const silent = draft.output.knownSilence !== null;
 				if (admission.kind === "persona") {
 					workAssert(draft.parent.kind === "persona");
 					workAssert(
 						admission.row.messageId === draft.reportId &&
 							admission.row.originKey === draft.parent.originKey &&
 							originKey(draft.parent.origin) === draft.parent.originKey &&
-							Buffer.byteLength(admission.row.body, "utf8") <= 2048 &&
-							admission.fallbackPayload.turnId === opRef &&
-							admission.fallbackPayload.deliveryId === draft.deliveryId &&
-							originKey(admission.fallbackPayload.origin) === draft.parent.originKey &&
-							admission.fallbackPayload.text === admission.row.body,
+							Buffer.byteLength(admission.row.body, "utf8") <= 2048,
 					);
-					const refused =
-						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
-					decision = refused ? "fallback" : "reported";
-					if (refused) fallbackPayload = admission.fallbackPayload;
+					workAssert(silent === (admission.fallbackPayload === undefined));
+					if (admission.fallbackPayload) {
+						workAssert(
+							admission.fallbackPayload.turnId === opRef &&
+								admission.fallbackPayload.deliveryId === draft.deliveryId &&
+								admission.fallbackPayload.text === admission.row.body &&
+								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
+						);
+					}
+					const personaBound = checks.personaSessionBound ?? checks.personaSessionExists;
+					if (silent && (!personaBound || isDurablePersonaHoldReason(admission.holdReason))) {
+						// A proven-silent report has no chat route, and an unbound persona
+						// parent or immutable quarantine hold has no admissible inbound
+						// destination; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						const refused =
+							Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
+						// Keep the staged output open for the reconciliation loop to retry
+						// transient refusals without falling back to chat.
+						if (silent && refused) return undefined;
+						decision = refused ? "fallback" : "reported";
+						if (refused) fallbackPayload = admission.fallbackPayload;
+					}
 				} else {
 					workAssert(draft.parent.kind === "lane");
 					const report = admission.report;
@@ -973,7 +1011,7 @@ export class WorkGroup {
 							report.childOpRef === opRef &&
 							report.childName === draft.sessionKey.slice("work/task/".length) &&
 							Buffer.byteLength(report.body, "utf8") <= 2048 &&
-							JSON.stringify(report.root) === JSON.stringify(draft.parent.root),
+							JSON.stringify(report.root) === JSON.stringify(silent ? null : draft.parent.root),
 					);
 					if (report.root === null) workAssert(admission.fallbackPayload === null);
 					else
@@ -984,16 +1022,37 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === report.root.originKey &&
 								admission.fallbackPayload.text === report.body,
 						);
-					decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
-					if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					if (silent && !checks.laneParentAvailable) {
+						// The proven-silent parented report cannot be admitted to a finished or
+						// unavailable lane parent; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
+						if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					}
 				}
 			} else {
 				workAssert(admission === undefined);
+				// A re-steer owes its lane a durable marker; without it no recovery would ever report.
+				workAssert(requested !== "resteered" || record.completionCheck?.pendingResteer?.opRef === opRef);
 				decision = requested;
 			}
 		}
 
-		const next: WorkAttemptRuntime = { ...draft, decision };
+		const settledOutput =
+			decision === "reported" && draft.output.knownSilence !== null
+				? {
+						...draft.output,
+						disposition: "unavailable" as const,
+						knownSilence: null,
+						reportedSilence: true as const,
+					}
+				: draft.output;
+		const next: WorkAttemptRuntime = {
+			...draft,
+			decision,
+			...(settledOutput !== draft.output ? { output: settledOutput } : {}),
+		};
 		validateWorkRuntime(next, this.instanceId);
 		this.#workValidateHistory(next, record);
 		const previous = this.#workHistory(current);

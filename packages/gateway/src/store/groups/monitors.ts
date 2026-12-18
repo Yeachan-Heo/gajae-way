@@ -31,7 +31,7 @@ export class WebhookIdempotencyConflict extends Error {
 	}
 }
 
-function receiptKey(scope: "webhook" | "callback", monitorId: string, key: string): string {
+function receiptKey(scope: "webhook" | "callback" | "native", monitorId: string, key: string): string {
 	return `monitor_${scope}_receipt:${JSON.stringify([monitorId, key])}`;
 }
 
@@ -44,6 +44,16 @@ function canonicalJson(value: unknown): string {
 			.map((key) => `${JSON.stringify(key)}:${canonicalJson((value as Record<string, unknown>)[key])}`)
 			.join(",")}}`;
 	return JSON.stringify(value);
+}
+
+/** Durable unresolved interval recorded without dispatch when evidence is missing or refused. */
+export interface MonitorCoverageObligationRow {
+	readonly monitorId: string;
+	readonly eventType: string;
+	readonly payloadJson: string;
+	readonly firedAt: string;
+	readonly code: string;
+	readonly detail: string;
 }
 
 /** Durable cron catch-up diagnostics for one monitor (issue #157), stored in `meta`. */
@@ -255,6 +265,20 @@ export class MonitorsGroup {
 		saveCoverage(this.#core, monitorId, state);
 	}
 
+	/** Create a terminal event and its coverage gap without dispatch: an explicit unresolved obligation. */
+	recordCoverageObligation(tx: WriteTx, row: MonitorCoverageObligationRow): string {
+		const eventId = crypto.randomUUID();
+		this.eventCreate(tx, {
+			eventId,
+			monitorId: row.monitorId,
+			eventType: row.eventType,
+			payloadJson: row.payloadJson,
+			firedAt: row.firedAt,
+		});
+		this.eventTerminalFail(tx, eventId, row.code, row.detail);
+		return eventId;
+	}
+
 	claimCoverageEscalation(_tx: WriteTx, monitorId: string, eventId: string): boolean {
 		const state = this.coverage(monitorId);
 		const gap = state.gaps.find((gap) => gap.eventId === eventId);
@@ -380,6 +404,7 @@ export class MonitorsGroup {
 			contextRollTokens?: number | null;
 			publicationJson?: string | null;
 			changeOnlyPolicy?: boolean;
+			createdAt?: string;
 		},
 	): void {
 		this.#db
@@ -396,7 +421,7 @@ export class MonitorsGroup {
 				row.overlap ?? "queue",
 				row.channelTargetJson,
 				row.enabled ? 1 : 0,
-				new Date().toISOString(),
+				row.createdAt ?? new Date().toISOString(),
 				row.instruction,
 				row.modelJson,
 				row.serviceTier,
@@ -538,9 +563,21 @@ export class MonitorsGroup {
 		return this.#admit(tx, "callback", key, row, false);
 	}
 
+	/**
+	 * Native checkpoint admission uses its own receipt scope so webhook idempotency keys
+	 * can never collide with or suppress a checkpoint admission.
+	 */
+	nativeAdmit(
+		tx: WriteTx,
+		key: string,
+		row: Parameters<MonitorsGroup["eventCreate"]>[1],
+	): { eventId: string; created: boolean; skippedBy?: string } {
+		return this.#admit(tx, "native", key, row, true);
+	}
+
 	#admit(
 		tx: WriteTx,
-		scope: "webhook" | "callback",
+		scope: "webhook" | "callback" | "native",
 		key: string,
 		row: Parameters<MonitorsGroup["eventCreate"]>[1],
 		conflictOnPayload: boolean,
@@ -548,8 +585,11 @@ export class MonitorsGroup {
 		this.#core.assertActive(tx);
 		if (!/^[\x21-\x7e]{1,256}$/.test(key)) throw new Error("invalid idempotency key");
 		const metaKey = receiptKey(scope, row.monitorId, key);
+		const canonicalPayload = canonicalJson(JSON.parse(row.payloadJson));
+		// Native receipt identity is the consumed source; an eventTypes update must not
+		// turn a repeated checkpoint into a new event or a payload-conflict failure.
 		const hash = createHash("sha256")
-			.update(JSON.stringify([row.eventType, canonicalJson(JSON.parse(row.payloadJson))]))
+			.update(JSON.stringify(scope === "native" ? [canonicalPayload] : [row.eventType, canonicalPayload]))
 			.digest("hex");
 		const stored = this.#core.metaGet(metaKey);
 		if (stored !== undefined) {
