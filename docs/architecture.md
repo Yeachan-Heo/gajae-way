@@ -67,6 +67,7 @@ SQLite records one active private broker authority and immutable gateway-created
 | `lane_jobs` | `work` | `store/groups/work.ts` |
 | `work_attempt_runtime` | `work` | `store/groups/work.ts` |
 | `lane_reports` | `work` | `store/groups/work.ts` |
+| `requester_answers` | `answers` | `store/groups/answers.ts` |
 | `work_queue` | `work-queue` | `store/groups/work-queue.ts` |
 | `work_queue_limit` | `work-queue` | `store/groups/work-queue.ts` |
 | `monitors` | `monitors` | `store/groups/monitors.ts` |

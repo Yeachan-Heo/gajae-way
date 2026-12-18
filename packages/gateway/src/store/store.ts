@@ -174,7 +174,7 @@ export class Store {
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}
-		// Schema 56 added requester_answers; a read-only census of an older database
+		// Schema 58 added requester_answers; a read-only census of an older database
 		// has no such table, but must still count the queued work above.
 		try {
 			openWork += this.answers.openCount();

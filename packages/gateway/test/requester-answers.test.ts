@@ -722,7 +722,15 @@ test("read-only census of a schema-55 database still counts queued work without 
 		database.close();
 	}
 	const raw = new Database(path);
-	raw.exec("DROP TABLE requester_answers; DELETE FROM schema_migrations WHERE version = 56;");
+	raw.exec(`
+		DROP TABLE requester_answers;
+		ALTER TABLE deliveries DROP COLUMN coordinator_origin_key;
+		DROP INDEX IF EXISTS broker_operations_pending_session_create_scope;
+		DROP INDEX IF EXISTS monitor_events_origin_epoch_recent;
+		ALTER TABLE monitor_events DROP COLUMN escalation_epoch;
+		ALTER TABLE monitor_events DROP COLUMN session_origin_key;
+		DELETE FROM schema_migrations WHERE version >= 56;
+	`);
 	raw.close();
 	const readonly = await Store.openReadonly(path);
 	try {
