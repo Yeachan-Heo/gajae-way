@@ -1022,24 +1022,25 @@ export class InboxGroup {
 	}
 
 	/** Base settled pending results with a single terminal claim and no watch. */
-	recentTerminalNotices(since: string, through: string, text: string) {
+	recentTerminalNotices(since: string, through: string) {
 		return this.#db
 			.prepare(`
-			SELECT i.origin_key, i.message_id, i.turn_op_ref, d.delivery_id, d.created_at
+			SELECT i.origin_key, i.message_id, i.turn_op_ref, d.delivery_id, d.created_at,
+				CASE WHEN json_valid(d.payload_json) THEN json_extract(d.payload_json, '$.text') END AS text
 			FROM deliveries d JOIN inbound_messages i ON i.origin_key = d.origin_key
 				AND i.terminal_delivery_id = json_object('0', d.delivery_id)
 			WHERE d.created_at > ? AND d.created_at <= ?
-				AND CASE WHEN json_valid(d.payload_json) THEN json_extract(d.payload_json, '$.text') END = ?
 				AND i.turn_role = 'trigger' AND i.turn_state = 'done' AND i.state = 'done'
 				AND i.turn_op_ref IS NOT NULL AND i.bound_session_id IS NOT NULL AND i.turn_epoch IS NOT NULL
 				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
 		`)
-			.all(since, through, text) as Array<{
+			.all(since, through) as Array<{
 			origin_key: string;
 			message_id: string;
 			turn_op_ref: string;
 			delivery_id: string;
 			created_at: string;
+			text: string | null;
 		}>;
 	}
 
@@ -1645,10 +1646,12 @@ export class InboxGroup {
 		return deleted.length;
 	}
 
-	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string): void {
+	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string, dedupeKey?: string): void {
 		this.#db
-			.prepare("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at) VALUES (?, ?, ?, ?)")
-			.run(tx, originKey, originRefJson, text.slice(0, 1000), new Date().toISOString());
+			.prepare(
+				"INSERT OR IGNORE INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)",
+			)
+			.run(tx, originKey, originRefJson, text.slice(0, 1000), new Date().toISOString(), dedupeKey ?? null);
 		this.#db
 			.prepare(
 				"DELETE FROM recall_snippets WHERE origin_key = ? AND id NOT IN (SELECT id FROM recall_snippets WHERE origin_key = ? ORDER BY id DESC LIMIT 20)",

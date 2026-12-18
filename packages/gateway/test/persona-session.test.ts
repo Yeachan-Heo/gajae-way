@@ -46,6 +46,7 @@ import {
 	type TailHandle,
 	TailRunner,
 } from "../src/orchestrator/tail-runner";
+import { KO_CATALOG } from "../src/server/localization";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
 import { inboxReconciliationKey, terminalDeliveryIds } from "../src/store/groups/inbox";
@@ -129,7 +130,7 @@ function registerFixtureBindings(port: ScriptedSessionPort): void {
 async function harness(
 	port: ScriptedSessionPort,
 	hooks: {
-		terminal?: (text: string, alreadyPosted?: boolean) => void;
+		terminal?: (text: string, alreadyPosted?: boolean) => unknown;
 		retired?: () => void;
 		released?: (opRef: string) => void;
 		failure?: (message: string, forceFailureNotice?: boolean) => void;
@@ -4465,6 +4466,88 @@ test("a result the runtime proves lost ends the late watch early with the final 
 	expect(
 		logs.some((line) => line.startsWith("terminal_text_late_expired") && line.includes("reason=result_lost")),
 	).toBe(true);
+});
+
+test("pending and lost late-result notices localize to the conversation language", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	const notices: string[] = [];
+	const holds: string[] = [];
+	const clock = { offsetMs: 0 };
+	await harness(port, {}, undefined, {
+		now: () => Date.now() + clock.offsetMs,
+		onBindHold: ({ reason, notice, trigger }) => {
+			holds.push(`${reason}:${trigger.message_id}`);
+			notices.push(notice);
+		},
+	});
+	enqueue("m-1", "한국어 질문입니다");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "turn did not start");
+	const first = port.sends[0]!;
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(() => database!.core.metaGet(`terminal_text_miss:${first.opRef}`) !== undefined, "no first miss");
+	clock.offsetMs = 2 * MINUTE;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "turn did not settle");
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`]);
+	expect(notices[0]).toBe(KO_CATALOG["turn.completed.text_pending"]);
+
+	for (let minute = 3; minute <= TERMINAL_TEXT_LATE_DEADLINE_MS / MINUTE + 1; minute++) {
+		clock.offsetMs = minute * MINUTE;
+		await manager!.recover();
+	}
+	expect(holds).toEqual([`${TERMINAL_TEXT_PENDING}:m-1`, `${TERMINAL_TEXT_LOST}:m-1`]);
+	expect(notices[1]).toBe(KO_CATALOG["turn.completed.text_lost"]);
+});
+
+test("a late-answer watch is retained until the terminal callback delivers", async () => {
+	const port = new WedgedSessionPort({ onBind: (input) => `session-e${input.epoch}` });
+	let deliver = false;
+	const terminal: string[] = [];
+	const logs: string[] = [];
+	const clock = { offsetMs: 0 };
+	await harness(
+		port,
+		{
+			terminal: (text) => {
+				terminal.push(text);
+				return deliver;
+			},
+		},
+		(line) => logs.push(line),
+		{ now: () => Date.now() + clock.offsetMs },
+	);
+	enqueue("m-1", "question");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "turn did not start");
+	const first = port.sends[0]!;
+	port.pending.add(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "");
+	port.setActivity(first.sessionId, "idle");
+	await manager!.tick(KEY);
+	await eventually(() => database!.core.metaGet(`terminal_text_miss:${first.opRef}`) !== undefined, "no first miss");
+	clock.offsetMs = 2 * MINUTE;
+	await manager!.tick(KEY);
+	await eventually(() => database!.inbox.turnRow(first.opRef)?.turn_state === "done", "turn did not settle");
+
+	port.pending.delete(first.opRef);
+	port.seedOperation(first.opRef, first.sessionId, "terminal_ok", "late answer");
+	clock.offsetMs += 2 * MINUTE;
+	await manager!.recover();
+	expect(terminal).toEqual(["late answer"]);
+	expect(lateWatch(first.opRef)).toMatchObject({ probes: 1 });
+	expect(
+		logs.some((line) => line.startsWith("terminal_text_late_delivery_pending") && line.includes(first.opRef)),
+	).toBe(true);
+
+	deliver = true;
+	clock.offsetMs += 10 * MINUTE;
+	await manager!.recover();
+	expect(terminal).toEqual(["late answer", "late answer"]);
+	expect(lateWatch(first.opRef)).toBeUndefined();
 });
 
 test("a definitively lost result settles with the unrecoverable notice and starts no late watch", async () => {

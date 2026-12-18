@@ -125,7 +125,6 @@ import {
 	type PersonaTurnStartInput,
 	TERMINAL_TEXT_LOST,
 	TERMINAL_TEXT_PENDING,
-	TERMINAL_TEXT_UNRECOVERABLE_NOTICE,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
 import {
@@ -188,6 +187,7 @@ import {
 } from "./handoff";
 import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
+import { isLegacyTerminalFallbackNotice } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -4106,6 +4106,22 @@ async function editChat(
 	await runtime.personaSessions.notifyInbound(key);
 }
 
+/** Rendered text carried by a delivery ledger row, if readable. */
+function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
+	if (!row) return undefined;
+	try {
+		const parsed = JSON.parse(row.payloadJson) as { text?: unknown };
+		return typeof parsed?.text === "string" ? parsed.text : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A delivery row still owns its obligation unless it already expired. */
+function deliveryIsUsable(state: string | undefined): boolean {
+	return state === "pending" || state === "inflight" || state === "failed_ambiguous" || state === "confirmed";
+}
+
 async function createInboundTurnLifecycle(
 	input: PersonaTurnStartInput,
 	options: GatewayServerOptions,
@@ -4352,7 +4368,7 @@ async function createInboundTurnLifecycle(
 		missingClaim ||
 		(terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
 			firstTerminalRow !== undefined &&
-			(JSON.parse(firstTerminalRow.payloadJson) as { text?: unknown }).text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE)
+			isLegacyTerminalFallbackNotice(deliveryPayloadText(firstTerminalRow)))
 			? 1
 			: 0;
 	/**
@@ -4401,7 +4417,7 @@ async function createInboundTurnLifecycle(
 	 * so a replayed or reconciled answer can never post it twice.
 	 */
 	const deliverTerminalLine = (text: string, partIndex = 0) => {
-		if (canReplayNotice && partIndex === 0 && text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) terminalPartOffset = 0;
+		if (canReplayNotice && partIndex === 0 && isLegacyTerminalFallbackNotice(text)) terminalPartOffset = 0;
 		partIndex += terminalPartOffset;
 		const deliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, partIndex);
 		if (
@@ -4708,8 +4724,8 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal") => {
-		if (!nonLoopback) return;
+	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
+		if (!nonLoopback) return true;
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
@@ -4718,14 +4734,14 @@ async function createInboundTurnLifecycle(
 		let message = routed.text;
 		if (!message) {
 			await handOffAll(handoffsAfterDelivery);
-			return;
+			return true;
 		}
 		const reactionReply = parseReactionReply(message);
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
 				await handOffAll(handoffsAfterDelivery);
-				return;
+				return true;
 			}
 		} else if (reactionReply) {
 			reactionsClaimedFor.add(rawMessage);
@@ -4800,7 +4816,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await handOffAll(handoffsAfterDelivery);
-				return;
+				return true;
 			}
 		}
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
@@ -4896,9 +4912,11 @@ async function createInboundTurnLifecycle(
 			canReplayNotice &&
 			source === "terminal" &&
 			!planned[0]?.post &&
-			planned[0]?.body === TERMINAL_TEXT_UNRECOVERABLE_NOTICE
+			isLegacyTerminalFallbackNotice(planned[0]?.body)
 		)
 			terminalPartOffset = 0;
+		let terminalDeliverySatisfied = true;
+		let terminalDeliveryPlanned = false;
 		for (let index = 0; index < planned.length; index++) {
 			const terminalIndex = index + terminalPartOffset;
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
@@ -4915,11 +4933,19 @@ async function createInboundTurnLifecycle(
 					continue;
 				}
 				terminalPosts.add(postKey);
+				if (source === "terminal") terminalDeliveryPlanned = true;
 				const postId = deterministicPostDeliveryId(key, step.post.key, input.turn.triggerMessageId, terminalIndex);
 				const claimed = options.database.transaction((tx) =>
 					options.database.inbox.claimTerminal(tx, input.turn.opRef, terminalIndex, postId),
 				);
-				if (claimed !== postId) continue;
+				if (claimed !== postId) {
+					if (source === "terminal") {
+						const ownerRow = runtime.delivery.get(claimed);
+						if (!deliveryIsUsable(ownerRow?.state) || deliveryPayloadText(ownerRow) !== step.body)
+							terminalDeliverySatisfied = false;
+					}
+					continue;
+				}
 				postElsewhere(step.body, step.post, postId);
 				continue;
 			}
@@ -4933,6 +4959,7 @@ async function createInboundTurnLifecycle(
 					? deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, terminalIndex)
 					: deterministicInterimDeliveryId(key, input.turn.triggerMessageId, step.body, index);
 			if (source === "terminal") {
+				terminalDeliveryPlanned = true;
 				// A finalized answer that already shipped on the tail satisfied the
 				// slot; the durable claim makes that survive a gateway restart.
 				const interimId = deterministicInterimDeliveryId(key, input.turn.triggerMessageId, step.body, index);
@@ -4940,7 +4967,12 @@ async function createInboundTurnLifecycle(
 				const owner = options.database.transaction((tx) =>
 					options.database.inbox.claimTerminal(tx, input.turn.opRef, terminalIndex, priorRow ? interimId : deliveryId),
 				);
-				if (owner !== deliveryId) continue;
+				if (owner !== deliveryId) {
+					const ownerRow = runtime.delivery.get(owner);
+					if (!deliveryIsUsable(ownerRow?.state) || deliveryPayloadText(ownerRow) !== step.body)
+						terminalDeliverySatisfied = false;
+					continue;
+				}
 			}
 			// Mid-work speech is not the end of the turn: `final: false` keeps the
 			// adapter's working status (typing, presence, Slack status line) alive
@@ -4954,7 +4986,14 @@ async function createInboundTurnLifecycle(
 				deliveryId,
 				source === "terminal" && step === local.at(-1),
 			);
-			if (!payload) continue;
+			if (!payload) {
+				if (source === "terminal") {
+					const existingRow = runtime.delivery.get(deliveryId);
+					if (!deliveryIsUsable(existingRow?.state) || deliveryPayloadText(existingRow) !== step.body)
+						terminalDeliverySatisfied = false;
+				}
+				continue;
+			}
 			deliveredParts.push(step.body);
 			deliveredIds.push(payload.deliveryId as string);
 			assistantDeliveryStarted = true;
@@ -4963,6 +5002,7 @@ async function createInboundTurnLifecycle(
 		}
 		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
+		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
 	 * Sends one [POST:] part to its target conversation through the ordinary
@@ -4997,13 +5037,13 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal") => {
+	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
 		const watchOutput = extractWatchLines(wakeOutput.text);
-		await deliverTurnText(watchOutput.text, source);
-		if (source !== "terminal" || !nonLoopback) return;
+		const delivered = await deliverTurnText(watchOutput.text, source);
+		if (source !== "terminal" || !nonLoopback) return delivered;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
 		for (const [postKey, held] of heldPosts) {
@@ -5014,6 +5054,7 @@ async function createInboundTurnLifecycle(
 				deterministicHeldPostDeliveryId(key, held.post.key, input.turn.triggerMessageId, held.body),
 			);
 		}
+		return delivered;
 	};
 
 	const startedAt = Date.now();
@@ -5186,6 +5227,7 @@ async function createInboundTurnLifecycle(
 					key,
 					JSON.stringify(origin),
 					`user: ${clipByCodePoints(userText, 500)}\nassistant: ${clipByCodePoints(replyText, 500)}`,
+					`trigger:${input.turn.triggerMessageId}`,
 				);
 		});
 	/**
@@ -5204,22 +5246,22 @@ async function createInboundTurnLifecycle(
 			endProgress();
 		}
 	};
-	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput) => {
+	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput): Promise<boolean> => {
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
 			// A reconnect must not replay a superseded notice after the answer.
 			// Keep slot zero intact: the adapter may already have seen its id.
-			if (terminalPartOffset === 1 && firstTerminalRow && text !== TERMINAL_TEXT_UNRECOVERABLE_NOTICE) {
+			if (terminalPartOffset === 1 && firstTerminalRow && !isLegacyTerminalFallbackNotice(text)) {
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
 			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
 			commitFinishedTurn(replyText);
 			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return;
+			if (deliveredParts.length === 0 && isSilentOutput(text)) return true;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
-			if (alreadyPosted) return;
+			if (alreadyPosted) return true;
 			if (!nonLoopback) {
 				if (connection)
 					connection.write({
@@ -5235,7 +5277,7 @@ async function createInboundTurnLifecycle(
 					userText,
 					replyText: text,
 				});
-				return;
+				return true;
 			}
 			const capturedUser = speaker ? `${speaker} @ ${place}: ${userText}` : userText;
 			// Always run the terminal path, even when the tail already shipped this
@@ -5245,7 +5287,7 @@ async function createInboundTurnLifecycle(
 			// answer for the same trigger finds every slot unowned and posts. The
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
-			await deliverAssistantText(text, "terminal");
+			const delivered = await deliverAssistantText(text, "terminal");
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
 					runtime.memory.enqueue({
@@ -5254,7 +5296,7 @@ async function createInboundTurnLifecycle(
 						userText: capturedUser,
 						replyText: text,
 					});
-				return;
+				return delivered;
 			}
 			runtime.memory.enqueue({
 				kind: "daily_capture",
@@ -5262,6 +5304,7 @@ async function createInboundTurnLifecycle(
 				userText: capturedUser,
 				replyText,
 			});
+			return delivered;
 		} catch (error) {
 			threw = true;
 			throw error;

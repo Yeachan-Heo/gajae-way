@@ -6,6 +6,7 @@ import { join } from "node:path";
 import type { GatewayConfig } from "../src/config";
 import { TERMINAL_TEXT_PENDING, TERMINAL_TEXT_UNRECOVERABLE_NOTICE } from "../src/orchestrator/persona-session";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
+import { EN_CATALOG, KO_CATALOG } from "../src/server/localization";
 import { deterministicBindHoldDeliveryId, type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -54,6 +55,11 @@ test.each([
 	"expired matching answer",
 	"queued then expired matching answer",
 	"confirmed matching answer",
+	"korean notice",
+	"internal notice",
+	"completed korean notice",
+	"completed internal notice",
+	"completed korean internal notice",
 ])("a Slack late answer reaches its thread once across restarts (legacy slot: %s)", async (slot) => {
 	const legacyNotice = slot !== "empty";
 	const queued = slot === "queued then expired matching answer";
@@ -65,6 +71,13 @@ test.each([
 		slot === "expired matching answer" ||
 		slot === "confirmed matching answer";
 	const answer = slot.endsWith("matching answer") ? TERMINAL_TEXT_UNRECOVERABLE_NOTICE : "LATE-ANSWER";
+	const legacyText = slot.includes("korean internal")
+		? KO_CATALOG["turn.completed.internal_text_unrecoverable"]
+		: slot.includes("korean")
+			? KO_CATALOG["turn.completed.text_unrecoverable"]
+			: slot.includes("internal")
+				? EN_CATALOG["turn.completed.internal_text_unrecoverable"]
+				: EN_CATALOG["turn.completed.text_unrecoverable"];
 	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-terminal-")));
 	const workspace = join(home, "workspace");
 	await mkdir(workspace, { recursive: true });
@@ -122,7 +135,7 @@ test.each([
 	port.pending.add(opRef);
 	const legacyId = deterministicTerminalDeliveryId(originKey, triggerId, 0);
 	const legacyPayload = JSON.stringify({
-		text: "[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.",
+		text: legacyText,
 		replyToMessageId: triggerId,
 	});
 	if (legacyNotice) {
@@ -264,7 +277,7 @@ test.each([
 	const answerId = deterministicTerminalDeliveryId(
 		originKey,
 		triggerId,
-		slot === "notice" || slot === "pruned" ? 1 : 0,
+		slot === "notice" || slot === "pruned" || slot === "korean notice" || slot === "internal notice" ? 1 : 0,
 	);
 	if (slot === "pruned") expect(db.outbox.get(legacyId)).toBeUndefined();
 	await until(() => rows().some((row) => row.deliveryId === answerId), "late answer was not posted");
@@ -273,6 +286,7 @@ test.each([
 		text: answer,
 		replyToMessageId: triggerId,
 	});
+	expect(db.outbox.get(pendingNoticeId)?.state).toBe("expired");
 
 	// A crash between the post and clearing the watch replays the probe after the next restart.
 	db.core.metaSet(
@@ -288,7 +302,10 @@ test.each([
 	const delivered = rows();
 	expect(delivered.filter((row) => row.payload.text === answer)).toHaveLength(1);
 	expect(delivered.filter((row) => row.deliveryId === pendingNoticeId)).toHaveLength(1);
-	expect(delivered).toHaveLength(slot === "notice" ? 3 : 2);
+	expect(delivered).toHaveLength(legacyNotice && slot !== "pruned" && slot !== "matching answer" ? 3 : 2);
+	expect(db.inbox.recallRows().filter((row) => row.origin_key === originKey && row.text.includes(answer))).toHaveLength(
+		1,
+	);
 	expect(port.sendAttempts.filter((send) => send.opRef === opRef)).toHaveLength(1);
 	prune();
 	expect(db.outbox.get(answerId)).toBeUndefined();

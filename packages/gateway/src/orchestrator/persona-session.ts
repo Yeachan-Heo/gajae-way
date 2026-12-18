@@ -26,7 +26,12 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
-import { LocalizationResolver, type SupportedLocale } from "../server/localization";
+import {
+	EN_CATALOG,
+	isLegacyTerminalFallbackNotice,
+	LocalizationResolver,
+	type SupportedLocale,
+} from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	editedOriginalId,
@@ -133,10 +138,8 @@ const TERMINAL_TEXT_LATE_PROBE_MAX_MS = 8 * 60_000;
 export const TERMINAL_TEXT_PENDING = "terminal_text_pending";
 /** Bind-hold reason of the notice that a pending answer was never found before the deadline. */
 export const TERMINAL_TEXT_LOST = "terminal_text_lost";
-export const TERMINAL_TEXT_PENDING_NOTICE =
-	"[turn completed] The session finished, but its answer has not reached me yet. I am still looking for it and will post it here once it arrives.";
-const TERMINAL_TEXT_LOST_NOTICE =
-	"[turn completed] I could not retrieve that session's answer, so it will not be posted. Send the request again if you still need it.";
+export const TERMINAL_TEXT_PENDING_NOTICE = EN_CATALOG["turn.completed.text_pending"];
+export const TERMINAL_TEXT_LOST_NOTICE = EN_CATALOG["turn.completed.text_lost"];
 export const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
 	"[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.";
 /**
@@ -1301,7 +1304,7 @@ export interface PersonaTurnLifecycle {
 	/** The steer landed in the session (durably, context consumed): release transient ownership. */
 	onSteerAccepted?(input: PersonaSteerInput): void | Promise<void>;
 	onFrame?(input: PersonaTailFrameInput): boolean | void | Promise<boolean | void>;
-	onTerminal?(input: PersonaTerminalInput): void | Promise<void>;
+	onTerminal?(input: PersonaTerminalInput): unknown;
 	/**
 	 * The operation finished but its answer is still pending: the trigger settles
 	 * without one and a later lifecycle delivers it through `onTerminal`. Commit
@@ -2007,11 +2010,11 @@ export class PersonaSessionManager {
 		const candidates = this.#database.inbox.recentTerminalNotices(
 			new Date(now - TERMINAL_TEXT_LATE_DEADLINE_MS).toISOString(),
 			new Date(now).toISOString(),
-			TERMINAL_TEXT_UNRECOVERABLE_NOTICE,
 		);
 		for (const row of candidates) {
 			const key = terminalTextLateKey(row.origin_key, row.turn_op_ref);
 			if (
+				!isLegacyTerminalFallbackNotice(row.text) ||
 				!this.canDeliverLate(row.origin_key) ||
 				this.#database.core.metaGet(key) !== undefined ||
 				row.delivery_id !== deterministicTerminalDeliveryId(row.origin_key, row.message_id, 0)
@@ -3652,6 +3655,19 @@ class OriginActor {
 		}
 	}
 
+	/** Supersede an unacknowledged pending notice before retiring its watch. */
+	#resolveLateWatch(key: string, trigger: InboundMessageRow | undefined): void {
+		if (trigger) {
+			const pendingNoticeId = deterministicBindHoldDeliveryId(
+				this.originKey,
+				trigger.message_id,
+				TERMINAL_TEXT_PENDING,
+			);
+			this.#manager.database.transaction((tx) => this.#manager.database.outbox.expireSuperseded(tx, pendingNoticeId));
+		}
+		this.#manager.database.core.metaDelete(key);
+	}
+
 	async #probeLateTerminalText(key: string, opRef: string): Promise<void> {
 		const database = this.#manager.database;
 		const watch = parseTerminalTextLateWatch(database.core.metaGet(key));
@@ -3664,7 +3680,7 @@ class OriginActor {
 			trigger.turn_epoch === null ||
 			!this.#manager.canDeliverLate(this.originKey)
 		) {
-			database.core.metaDelete(key);
+			this.#resolveLateWatch(key, trigger);
 			this.#manager.log(`terminal_text_late_unresolvable origin=${this.originKey} opRef=${opRef}`, "error");
 			return;
 		}
@@ -3676,7 +3692,7 @@ class OriginActor {
 				originKey: this.originKey,
 				trigger,
 				reason: TERMINAL_TEXT_PENDING,
-				notice: TERMINAL_TEXT_PENDING_NOTICE,
+				notice: this.#manager.renderLocalizedNotice("turn.completed.text_pending", undefined, trigger, this.originKey),
 				verdict: undefined,
 			});
 			if (noticed) {
@@ -3698,10 +3714,10 @@ class OriginActor {
 		};
 		let found = await this.#readLateTerminalText(turn, sessionId);
 		if (this.#stopped || this.#manager.stopped) return;
-		if (current.legacyNotice && found !== "lost" && found?.text === TERMINAL_TEXT_UNRECOVERABLE_NOTICE) {
+		if (current.legacyNotice && found !== "lost" && isLegacyTerminalFallbackNotice(found?.text)) {
 			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
 			if (receipt?.state === "confirmed") {
-				database.core.metaDelete(key);
+				this.#resolveLateWatch(key, trigger);
 				return;
 			}
 			// Let the outbox retry an unsettled row; keep probing in case it expires.
@@ -3716,7 +3732,7 @@ class OriginActor {
 				trigger,
 				sentContextIds: database.inbox.sentContextIds(opRef),
 			});
-			await lifecycle.onTerminal?.({
+			const delivered = await lifecycle.onTerminal?.({
 				originKey: this.originKey,
 				epoch: turn.epoch,
 				sessionId,
@@ -3724,7 +3740,17 @@ class OriginActor {
 				text: found.text,
 				status: found.report,
 			});
-			database.core.metaDelete(key);
+			if (delivered === false) {
+				const probes = current.probes + 1;
+				const delayMs = Math.min(TERMINAL_TEXT_LATE_PROBE_MAX_MS, TERMINAL_TEXT_LATE_PROBE_MIN_MS * 2 ** probes);
+				database.core.metaSet(key, JSON.stringify({ ...current, probes, nextProbeAt: now + delayMs }));
+				this.#manager.log(
+					`terminal_text_late_delivery_pending origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${probes}`,
+					"warn",
+				);
+				return;
+			}
+			this.#resolveLateWatch(key, trigger);
 			this.#manager.log(
 				`terminal_text_late_delivered origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${current.probes + 1} lateMs=${now - current.since}`,
 				"warn",
@@ -3733,17 +3759,17 @@ class OriginActor {
 		}
 		if (expired || found === "lost") {
 			if (current.legacyNotice) {
-				database.core.metaDelete(key);
+				this.#resolveLateWatch(key, trigger);
 				return;
 			}
 			const delivered = await this.#manager.emitBindHold({
 				originKey: this.originKey,
 				trigger,
 				reason: TERMINAL_TEXT_LOST,
-				notice: TERMINAL_TEXT_LOST_NOTICE,
+				notice: this.#manager.renderLocalizedNotice("turn.completed.text_lost", undefined, trigger, this.originKey),
 				verdict: undefined,
 			});
-			if (delivered) database.core.metaDelete(key);
+			if (delivered) this.#resolveLateWatch(key, trigger);
 			this.#manager.log(
 				`terminal_text_late_expired origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${current.probes + 1} heldMs=${now - current.since} reason=${found === "lost" ? "result_lost" : "deadline"} noticeAccepted=${delivered}`,
 				"warn",
@@ -6828,7 +6854,12 @@ class OriginActor {
 								originKey: this.originKey,
 								trigger,
 								reason: TERMINAL_TEXT_PENDING,
-								notice: TERMINAL_TEXT_PENDING_NOTICE,
+								notice: this.#manager.renderLocalizedNotice(
+									"turn.completed.text_pending",
+									undefined,
+									trigger,
+									this.originKey,
+								),
 								verdict: undefined,
 							}));
 						lateWatch = {
