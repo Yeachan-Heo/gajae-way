@@ -179,6 +179,11 @@ import {
 	modelChangeRefusedText,
 	ProviderModelCatalog,
 } from "./model-command";
+import {
+	applyMonitorModelCommand,
+	monitorModelCommandReceiptKey,
+	parseMonitorModelCommandReceipt,
+} from "./monitor-model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
@@ -2758,6 +2763,18 @@ async function handleRequest(
 function isInternalReportMessageId(messageId: string): boolean {
 	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
 }
+
+const BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@[A-Za-z0-9_]+(?=$|[ \t])/;
+
+/**
+ * Telegram group commands are addressed as `/command@bot_username`. Strip that
+ * suffix from recognised control commands so they dispatch like `/command`,
+ * while leaving ordinary messages and unknown commands untouched.
+ */
+function normalizeBotAddressedControlCommand(text: string): string {
+	const match = text.match(BOT_ADDRESSED_CONTROL_COMMAND);
+	return match ? `/${match[1]}${text.slice(match[0].length)}` : text;
+}
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -2792,16 +2809,19 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires non-empty text");
 	if (typeof params.messageId === "string" && isInternalReportMessageId(params.messageId))
 		throw new ProtocolError("invalid_params", "internal report identifiers cannot be sent to chat");
-	const userText: string =
+	const rawUserText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
+	const userText = normalizeBotAddressedControlCommand(rawUserText);
 	if (
 		promptImages.length > 0 &&
 		(userText === "/new" ||
 			userText === "/reset" ||
 			userText === "/restart" ||
 			userText === "/model" ||
-			userText.startsWith("/model "))
+			userText.startsWith("/model ") ||
+			userText === "/monitor" ||
+			userText.startsWith("/monitor "))
 	)
 		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
@@ -2811,6 +2831,18 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
 	const replyToMessageId =
 		typeof params.engagement?.replyTo?.messageId === "string" && params.engagement.replyTo.messageId
@@ -2876,7 +2908,140 @@ async function sendChat(
 		}
 		return;
 	}
-	if (params.text === "/restart") {
+	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+		// `/monitor model` changes a scheduled monitor's model, the same authority
+		// as `/model`: engagement authorization first, then the owner gate.
+		if (
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false },
+			});
+			return;
+		}
+		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		const receiptKey =
+			origin.platform !== "loopback" && inboundMessageId
+				? monitorModelCommandReceiptKey(key, inboundMessageId)
+				: undefined;
+		const receipt = receiptKey ? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey)) : undefined;
+		if (receipt) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: receipt.turnId, engaged: true },
+			});
+			const delivery = runtime.delivery.prepare(
+				receipt.turnId,
+				origin,
+				receipt.text,
+				receipt.replyToMessageId,
+				receipt.deliveryId,
+			);
+			if (delivery) broadcastDelivery(runtime, delivery);
+			return;
+		}
+		// Before `/monitor` was extracted as a command, an addressed message was
+		// persisted as ordinary chat under its mention-thread origin. A recovered
+		// Slack message from that version must be acknowledged as already accepted,
+		// not reinterpreted as a fresh monitor mutation, even after inbox retention
+		// pruned its row and left only the sweep's durable identity marker.
+		if (
+			receiptKey &&
+			inboundMessageId &&
+			(options.database.inbox.messageExists(inboundMessageId) ||
+				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined ||
+				(origin.platform === "discord" && sweptDuplicate(inboundMessageId)))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+		// A pre-/monitor Slack binary handled such a message as ordinary chat and its
+		// older sweep deleted the inbox row without a durable marker. Messages older
+		// than the upgrade cutover are legacy history, not a fresh command.
+		if (receiptKey && inboundMessageId && origin.platform === "slack") {
+			const legacyCutoffMs = options.database.inbox.slackMonitorCommandLegacyCutoffMs();
+			const messageTimestampMs = slackMessageTimestampMs(inboundMessageId);
+			if (legacyCutoffMs !== undefined && messageTimestampMs !== undefined && messageTimestampMs < legacyCutoffMs) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { turnId: null, engaged: true },
+				});
+				return;
+			}
+		}
+		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
+		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
+		const turnId = crypto.randomUUID();
+		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
+		const outcome = await applyMonitorModelCommand(userText, {
+			registry: runtime.registry,
+			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
+			configModel: runtime.config.model,
+			providerModels,
+			sharedOrigin,
+			...(receiptKey && deliveryId
+				? {
+						persistReceipt: (outcome) => {
+							const stored = {
+								text: outcome.text,
+								turnId,
+								deliveryId,
+								...(replyToMessageId ? { replyToMessageId } : {}),
+								...(outcome.changed
+									? {
+											effect: {
+												monitorId: outcome.changed.monitorId,
+												model: outcome.changed.model ?? null,
+												effectiveModelChanged: outcome.effectiveModelChanged === true,
+												recreatedSessions: Boolean(outcome.recreateSessions),
+											},
+										}
+									: {}),
+							};
+							options.database.core.metaSet(receiptKey, JSON.stringify(stored));
+						},
+					}
+				: {}),
+		});
+		if (outcome.recreateSessions)
+			await runtime.monitors.recreateMonitorSessions(outcome.recreateSessions.monitorId, "model_default_changed");
+		if (outcome.changed && outcome.effectiveModelChanged) void runtime.monitorRuntime.refresh();
+		const payload = {
+			turnId,
+			origin,
+			role: "assistant" as const,
+			text: outcome.text,
+			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: payload.turnId, engaged: true },
+		});
+		if (origin.platform === "loopback")
+			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
+		else if (deliveryId) {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId, deliveryId);
+			if (delivery) broadcastDelivery(runtime, delivery);
+		}
+		return;
+	}
+	if (userText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -2992,7 +3157,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (params.text === "/new" || params.text === "/reset") {
+	if (userText === "/new" || userText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
@@ -3087,18 +3252,6 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
-	const sweptDuplicate = (id: string): boolean => {
-		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
-		if (sweptOrigin === undefined) return false;
-		if (sweptOrigin === key) return true;
-		if (
-			origin.kind === "channel" &&
-			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
-				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
-		)
-			return true;
-		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
-	};
 	// Discord history returns the original ID even when only an edit triggered a turn.
 	// Both adapter paths render the same text, so match that revision, not every future edit.
 	// Older Discord adapters omit `recovery` during cursor replay; derive the
@@ -5269,6 +5422,14 @@ function isDiscordSnowflake(value: string): boolean {
 /** A Slack platform message id is `channel:ts`; synthetic trigger ids (`slash-…`, `edit:…`) never thread. */
 function isSlackMessageId(value: string): boolean {
 	return /^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(value);
+}
+
+/** Slack message ids carry the message's Unix-seconds timestamp after the channel id. */
+function slackMessageTimestampMs(messageId: string): number | undefined {
+	const match = /^[^:]+:(\d+\.\d+)$/.exec(messageId);
+	if (!match?.[1]) return undefined;
+	const seconds = Number(match[1]);
+	return Number.isFinite(seconds) ? seconds * 1000 : undefined;
 }
 
 /**
