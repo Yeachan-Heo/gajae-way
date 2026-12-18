@@ -393,7 +393,7 @@ as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions, schema 51 fences older binaries that predate native coverage
-checkpoints, and schema 52 fences older binaries that cannot honor
+checkpoints, and schema 54 fences older binaries that cannot honor
 `operator_cancelled` receipts; rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,

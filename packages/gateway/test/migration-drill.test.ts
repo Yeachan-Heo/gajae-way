@@ -56,7 +56,7 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 	}
 });
 
-test("schema 52 fences operator_cancelled receipts across upgrades, sweep, and adapter replay", async () => {
+test("schema 54 fences operator_cancelled receipts across upgrades, sweep, and adapter replay", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-cancel-schema-"));
 	const path = join(directory, "gateway.db");
 	const originKey = "discord:dm:owner";

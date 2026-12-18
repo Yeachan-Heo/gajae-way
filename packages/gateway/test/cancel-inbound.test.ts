@@ -284,7 +284,7 @@ test("aged cancellations remain replayable until the receipt retention period ex
 	);
 	const params = { restartId: RESTART_ID, messageIds: ["old-pending"] };
 	await client.opsCancelInbound(params);
-	// Schema 52 fences older gateways: they reject it at startup before their
+	// Schema 54 fences older gateways: they reject it at startup before their
 	// received_at sweep or adapter context replay can reinterpret the receipt.
 	expect(database.schemaVersion).toBeGreaterThan(51);
 	database.sweep();
