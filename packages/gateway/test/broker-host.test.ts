@@ -371,4 +371,33 @@ describe("foreground broker host", () => {
 		expect(await child.exited).toBe(23);
 		expect(await readFile(fake.termPath, "utf8")).toBe("forwarded");
 	});
+
+	test("refuses shared rotating OAuth rows at broker startup but allows broker-owned rows", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "shared-oauth");
+		} finally {
+			sourceDb.close();
+		}
+		await provision(f);
+		const fake = await installFakeGjc(f);
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "shared-oauth");
+		} finally {
+			brokerDb.close();
+		}
+		expect(await runBrokerHost(await configFor(f))).toBe(1);
+		expect(await Bun.file(fake.argsPath).exists()).toBe(false);
+
+		const ownedDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			ownedDb.query("UPDATE auth_credentials SET token = 'broker-owned-oauth' WHERE provider = 'anthropic'").run();
+		} finally {
+			ownedDb.close();
+		}
+		expect(await runBrokerHost(await configFor(f))).toBe(0);
+		expect(await readFile(fake.argsPath, "utf8")).toContain("sdk\nbroker\nrun\n");
+	});
 });

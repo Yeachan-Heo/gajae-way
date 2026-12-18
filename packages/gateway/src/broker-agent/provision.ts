@@ -21,6 +21,7 @@ import { defaultPidAlive } from "../orchestrator/broker";
 import { judgeBrokerLiveness } from "../orchestrator/broker-liveness";
 import {
 	assertAgentDb,
+	assertNoSharedRotatingOAuthCredentials,
 	credentialFingerprintFiltered,
 	mergeRotatingOAuthCredentials,
 	snapshotAgentDbWithoutRotatingCredentials,
@@ -176,6 +177,8 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 		sourcePresence.set(entry.name, present);
 		if (entry.required && !present) throw new BrokerAgentError("agent_source_missing", `entry=${entry.name}`);
 	}
+	const agentDbEntry = BROKER_AGENT_ALLOWLIST[0];
+	const sourceAgentDbPath = brokerAgentEntryPath(agentDbEntry, sourceEntryRootSync(agentDbEntry, source, dataSource));
 	const layout = homeLayout(home);
 	await assertNoSymlinkAncestors(agentDir);
 	await assertNoSymlinkAncestors(layout.brokerProvisionDir);
@@ -190,10 +193,15 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 	if (live.state === "live") throw new BrokerAgentError("broker_still_running", `pid=${live.pid}`);
 	await recoverProvision(home, agentDir, options.lease);
 	const previousManifest = await readManifest(layout.brokerProvisionManifest);
-	// Only a valid version 3 manifest proves the existing broker database was provisioned with
-	// rotating OAuth rows filtered. A version 2 manifest or an absent manifest leaves any existing
-	// rotating rows ambiguous, so discard them instead of blessing them with v3 provenance.
-	const preserveBrokerOwnedRows = previousManifest?.version === 3;
+	// Only a valid version 3 manifest for this exact canonical target proves the existing broker
+	// database was provisioned with rotating OAuth rows filtered. A version 2 manifest, an absent
+	// manifest, or a manifest naming another target leaves existing rotating rows ambiguous, so
+	// discard them instead of blessing them with v3 provenance.
+	const preserveBrokerOwnedRows =
+		previousManifest?.version === 3 &&
+		typeof previousManifest.agentDir === "string" &&
+		isAbsolute(previousManifest.agentDir) &&
+		resolve(previousManifest.agentDir) === targetReal;
 	const legacyCredentials = !preserveBrokerOwnedRows;
 
 	const drift = await brokerAgentDrift({ home, agentDir, source, dataSource });
@@ -296,6 +304,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			await options.fault?.(`after_new_${entry.name}`);
 		}
 		await assertAgentDb(join(agentDir, "agent.db"));
+		assertNoSharedRotatingOAuthCredentials(join(agentDir, "agent.db"), sourceAgentDbPath);
 		await options.fault?.("before_manifest");
 
 		const previous = await readManifest(layout.brokerProvisionManifest);
@@ -434,8 +443,9 @@ function warnFilteredCredentials(filtered: readonly string[], options: Provision
 	if (filtered.length === 0) return;
 	const unique = [...new Set(filtered)];
 	const providers = unique.join(", ");
+	const agentDir = resolve(options.agentDir);
 	console.warn(
-		`broker_agent_skipped_credentials providers=${providers} detail="The broker agent does not support sharing rotating OAuth refresh tokens with other stores to avoid invalidating both when tokens rotate. Broker login via gjc or SDK is not yet supported; this is a follow-up."`,
+		`broker_agent_skipped_credentials providers=${providers} detail="The broker agent does not share rotating OAuth refresh tokens with other stores to avoid invalidating both when tokens rotate. Gajaeway does not yet provide an integrated broker login wrapper; to log in directly in the broker agent store, stop the broker service and run GJC_CODING_AGENT_DIR='${agentDir.replaceAll("'", "'\\''")}' gjc auth-broker login <provider>."`,
 	);
 	options.onFilteredCredentials?.(unique);
 }
@@ -583,6 +593,7 @@ async function stageEntry(
 		if (brokerAgentPath && (await pathExists(brokerAgentPath))) {
 			mergeRotatingOAuthCredentials(brokerAgentPath, stagePath, sourcePath, { preserveBrokerOwnedRows });
 		}
+		assertNoSharedRotatingOAuthCredentials(stagePath, sourcePath);
 		await chmod(stagePath, FILE_MODE);
 		await syncFile(stagePath);
 		return;

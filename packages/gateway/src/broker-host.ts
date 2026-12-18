@@ -1,10 +1,15 @@
 import { constants, type Stats } from "node:fs";
 import { access, lstat, readFile, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
-import { assertAgentDb } from "./broker-agent/agent-db";
-import { BROKER_ENV_PROTECTED_KEYS, LIVE_BROKER_ENV_KEYS, resolveBrokerAgentSource } from "./broker-agent/allowlist";
+import { assertAgentDb, assertNoSharedRotatingOAuthCredentials } from "./broker-agent/agent-db";
+import {
+	BROKER_ENV_PROTECTED_KEYS,
+	LIVE_BROKER_ENV_KEYS,
+	resolveBrokerAgentDataSource,
+	resolveBrokerAgentSource,
+} from "./broker-agent/allowlist";
 import { assertAgentDirectory, BrokerAgentError, recoverProvision } from "./broker-agent/provision";
 import { watchBrokerLiveness } from "./broker-watchdog";
 import type { GatewayConfig } from "./config";
@@ -45,7 +50,7 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 			);
 		if (manifest.agentDir !== agentReal)
 			throw new BrokerAgentError("broker_agent_unrecoverable", "manifest agentDir does not match config");
-		await validateTargetAgentDb(agentDir);
+		await validateTargetAgentDb(agentDir, manifest);
 
 		const brokerEnv = await readBrokerEnvironment(join(config.home, BROKER_ENV_FILE));
 		for (const key of LIVE_BROKER_ENV_KEYS) {
@@ -105,12 +110,22 @@ async function readProvisionManifest(path: string): Promise<Record<string, unkno
 	}
 }
 
-async function validateTargetAgentDb(agentDir: string): Promise<void> {
+async function validateTargetAgentDb(agentDir: string, manifest: Record<string, unknown>): Promise<void> {
 	const path = join(agentDir, "agent.db");
 	const info = await lstat(path).catch(() => undefined);
 	if (!info || info.isSymbolicLink() || !info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600)
 		throw new BrokerAgentError("broker_agent_unrecoverable", "agent.db must be a regular 0600 file with one link");
 	await assertAgentDb(path);
+	const sourceDbPath = join(provisionSourceRoot(manifest), "agent.db");
+	const sourceInfo = await lstat(sourceDbPath).catch(() => undefined);
+	if (sourceInfo?.isFile() && !sourceInfo.isSymbolicLink()) assertNoSharedRotatingOAuthCredentials(path, sourceDbPath);
+}
+
+function provisionSourceRoot(manifest: Record<string, unknown>): string {
+	if (typeof manifest.dataSource === "string" && isAbsolute(manifest.dataSource)) return resolve(manifest.dataSource);
+	if (typeof manifest.source === "string" && isAbsolute(manifest.source))
+		return resolveBrokerAgentDataSource(manifest.source);
+	return resolveBrokerAgentSource();
 }
 
 async function readBrokerEnvironment(path: string): Promise<Record<string, string>> {

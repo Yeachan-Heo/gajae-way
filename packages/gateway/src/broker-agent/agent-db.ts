@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 
 /** Providers that use rotating OAuth refresh tokens and should not be copied to the broker agent. */
-const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "openai-codex"]);
+const ROTATING_OAUTH_PROVIDERS = new Set(["anthropic", "gitlab-duo", "openai-codex"]);
 
 export class AgentDatabaseError extends Error {
 	readonly code = "agent_database_invalid";
@@ -39,26 +39,44 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 		sourceDb.close();
 	}
 
-	// Filter out rotating OAuth credentials from the destination database
+	// Filter out rotating OAuth credentials from the destination database.
 	const destDb = new Database(destination);
-	const filtered: string[] = [];
+	let filtered: string[] = [];
 	try {
 		const columns = destDb.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
 		const hasCredentialType = columns.some((col) => col.name === "credential_type");
-
-		const rows = destDb.query("SELECT provider FROM auth_credentials").all() as Array<{ provider: unknown }>;
-		for (const row of rows) {
-			const provider = typeof row.provider === "string" ? row.provider : "";
-			if (ROTATING_OAUTH_PROVIDERS.has(provider)) {
-				filtered.push(provider);
-				if (hasCredentialType) {
-					// Only delete OAuth type, keep API-key type
-					destDb.query("DELETE FROM auth_credentials WHERE provider = ? AND credential_type = 'oauth'").run(provider);
-				} else {
-					// Fallback for schemas without credential_type column
-					destDb.query("DELETE FROM auth_credentials WHERE provider = ?").run(provider);
-				}
+		const rotatingRows = selectRotatingOAuthRows(destDb);
+		if (rotatingRows.length > 0) {
+			const providers = new Set<string>();
+			for (const row of rotatingRows) {
+				const provider = typeof row.provider === "string" ? row.provider : "";
+				if (provider) providers.add(provider);
 			}
+			if (hasCredentialType) {
+				// Only delete OAuth type, keep API-key type
+				destDb.exec(`DELETE FROM auth_credentials WHERE ${rotatingOAuthWhere(true)}`);
+			} else {
+				// Fallback for schemas without credential_type column
+				destDb.exec(`DELETE FROM auth_credentials WHERE ${rotatingOAuthWhere(false)}`);
+			}
+			const remaining = selectRotatingOAuthRows(destDb);
+			if (remaining.length > 0) {
+				const remainingProviders = [...new Set(remaining.map((row) => String(row.provider ?? "")))].sort().join(", ");
+				throw new AgentDatabaseError(
+					`rotating OAuth credentials remain after filtering providers=${remainingProviders}`,
+				);
+			}
+			// SQLite copies persistent triggers with VACUUM INTO. A BEFORE DELETE trigger using
+			// RAISE(IGNORE) can silently suppress credential removal, so reject databases whose
+			// copied schema still carries auth_credentials triggers even if deletion appeared to work.
+			const triggers = destDb
+				.query("SELECT name FROM sqlite_master WHERE type = 'trigger' AND lower(tbl_name) = 'auth_credentials'")
+				.all() as Array<{ name: unknown }>;
+			if (triggers.length > 0)
+				throw new AgentDatabaseError(
+					"agent.db auth_credentials triggers prevent safe rotating OAuth credential filtering",
+				);
+			filtered = [...providers];
 		}
 	} finally {
 		destDb.close();
@@ -68,16 +86,19 @@ export function snapshotAgentDbWithoutRotatingCredentials(source: string, destin
 	return filtered;
 }
 
-function selectRotatingOAuthRows(database: Database): Array<Record<string, unknown>> {
-	const columns = database.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
-	const hasCredentialType = columns.some((col) => col.name === "credential_type");
+function rotatingOAuthWhere(hasCredentialType: boolean): string {
 	const providers = Array.from(ROTATING_OAUTH_PROVIDERS)
 		.map((provider) => `'${provider.replaceAll("'", "''")}'`)
 		.join(", ");
-	const where = hasCredentialType
-		? `provider IN (${providers}) AND credential_type = 'oauth'`
-		: `provider IN (${providers})`;
-	return database.query(`SELECT * FROM auth_credentials WHERE ${where}`).all() as Array<Record<string, unknown>>;
+	return hasCredentialType ? `provider IN (${providers}) AND credential_type = 'oauth'` : `provider IN (${providers})`;
+}
+
+function selectRotatingOAuthRows(database: Database): Array<Record<string, unknown>> {
+	const columns = database.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
+	const hasCredentialType = columns.some((col) => col.name === "credential_type");
+	return database.query(`SELECT * FROM auth_credentials WHERE ${rotatingOAuthWhere(hasCredentialType)}`).all() as Array<
+		Record<string, unknown>
+	>;
 }
 
 function rotatingCredentialKey(row: Record<string, unknown>): string {
@@ -114,23 +135,24 @@ export function mergeRotatingOAuthCredentials(
 	try {
 		const stagedDb = new Database(stagedDbPath);
 		try {
-			let brokerRows = selectRotatingOAuthRows(brokerDb);
-			if (brokerRows.length === 0) return;
-
+			const brokerRows = selectRotatingOAuthRows(brokerDb);
 			if (!preserveBrokerOwnedRows) {
-				// Ambiguous legacy row: absence from the current operator source does not prove
+				// Ambiguous legacy rows: absence from the current operator source does not prove
 				// broker ownership because the copied operator row may have rotated or been deleted.
+				if (selectRotatingOAuthRows(stagedDb).length > 0)
+					throw new AgentDatabaseError("staged broker agent.db retains filtered rotating OAuth credentials");
 				return;
 			}
+			if (brokerRows.length === 0) return;
 
 			// A row identical to a current operator rotating OAuth row is a shared legacy copy, not
 			// a verifiably broker-specific login. Preserve only rows absent from the operator store.
 			const sourceKeys = new Set(selectRotatingOAuthRows(sourceDb).map(rotatingCredentialKey));
-			brokerRows = brokerRows.filter((row) => !sourceKeys.has(rotatingCredentialKey(row)));
+			const preservedRows = brokerRows.filter((row) => !sourceKeys.has(rotatingCredentialKey(row)));
 
 			// Insert broker credentials into staged database. The rowid comes from the broker store and can
 			// collide with an unrelated operator row in the staged copy, so let SQLite assign a fresh one.
-			for (const row of brokerRows) {
+			for (const row of preservedRows) {
 				const columnNames = Object.keys(row).filter((name) => name !== "id");
 				const placeholders = columnNames.map(() => "?").join(", ");
 				const values = columnNames.map((name) => row[name]);
@@ -140,9 +162,74 @@ export function mergeRotatingOAuthCredentials(
 					)
 					.run(...(values as any[]));
 			}
+
+			// Verify only verified broker-owned rows remain in the staged copy.
+			const expected = rotatingCredentialCounts(preservedRows);
+			const actualRows = selectRotatingOAuthRows(stagedDb);
+			if (actualRows.some((row) => sourceKeys.has(rotatingCredentialKey(row))))
+				throw new AgentDatabaseError("staged broker agent.db contains shared rotating OAuth credentials");
+			const actual = rotatingCredentialCounts(actualRows);
+			if (actual.size !== expected.size || [...expected].some(([key, count]) => actual.get(key) !== count))
+				throw new AgentDatabaseError(
+					"staged broker agent.db rotating OAuth credentials do not match broker provenance",
+				);
 		} finally {
 			stagedDb.close();
 		}
+	} finally {
+		sourceDb.close();
+		brokerDb.close();
+	}
+}
+
+function rotatingCredentialCounts(rows: readonly Record<string, unknown>[]): Map<string, number> {
+	const counts = new Map<string, number>();
+	for (const row of rows) {
+		const key = rotatingCredentialKey(row);
+		counts.set(key, (counts.get(key) ?? 0) + 1);
+	}
+	return counts;
+}
+
+/**
+ * Verify that a broker database does not retain rotating OAuth credentials copied from the
+ * operator source. Broker-owned rows are allowed only when they do not match source rows.
+ */
+export function assertNoSharedRotatingOAuthCredentials(brokerDbPath: string, sourceDbPath: string): void {
+	let brokerDb: Database;
+	try {
+		brokerDb = new Database(brokerDbPath, { readonly: true });
+	} catch (error) {
+		throw new AgentDatabaseError(
+			`broker agent.db could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	let sourceDb: Database;
+	try {
+		sourceDb = new Database(sourceDbPath, { readonly: true });
+	} catch (error) {
+		brokerDb.close();
+		throw new AgentDatabaseError(
+			`operator agent.db could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	}
+	try {
+		const brokerRows = selectRotatingOAuthRows(brokerDb);
+		if (brokerRows.length === 0) return;
+		const sourceKeys = new Set(selectRotatingOAuthRows(sourceDb).map(rotatingCredentialKey));
+		if (sourceKeys.size === 0) return;
+		const shared = brokerRows.filter((row) => sourceKeys.has(rotatingCredentialKey(row)));
+		if (shared.length > 0) {
+			const providers = [...new Set(shared.map((row) => String(row.provider ?? "")))].sort().join(", ");
+			throw new AgentDatabaseError(
+				`broker agent.db retains rotating OAuth credentials from the operator source providers=${providers}`,
+			);
+		}
+	} catch (error) {
+		if (error instanceof AgentDatabaseError) throw error;
+		throw new AgentDatabaseError(
+			`rotating OAuth credentials could not be validated: ${error instanceof Error ? error.message : String(error)}`,
+		);
 	} finally {
 		sourceDb.close();
 		brokerDb.close();

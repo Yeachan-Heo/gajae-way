@@ -1,5 +1,5 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -69,7 +69,12 @@ async function putCredential(path: string, token: string): Promise<void> {
 	database.close();
 }
 
-async function seedLegacyProvision(f: Fixture, options: { brokerLogin?: boolean } = {}): Promise<void> {
+async function seedLegacyProvision(
+	f: Fixture,
+	options: { brokerLogin?: boolean; oauthProvider?: string; oauthToken?: string } = {},
+): Promise<void> {
+	const oauthProvider = options.oauthProvider ?? "anthropic";
+	const oauthToken = options.oauthToken ?? "operator-anthropic-oauth";
 	const sourceDb = new Database(join(f.source, "agent.db"));
 	try {
 		sourceDb.exec(
@@ -77,7 +82,7 @@ async function seedLegacyProvision(f: Fixture, options: { brokerLogin?: boolean 
 		);
 		const insert = "INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)";
 		sourceDb.query(insert).run(1, "github", "api_key", "operator-github-key");
-		sourceDb.query(insert).run(2, "anthropic", "oauth", "operator-anthropic-oauth");
+		sourceDb.query(insert).run(2, oauthProvider, "oauth", oauthToken);
 	} finally {
 		sourceDb.close();
 	}
@@ -89,7 +94,7 @@ async function seedLegacyProvision(f: Fixture, options: { brokerLogin?: boolean 
 		// Recreate the pre-fix full copy, which included the operator's rotating OAuth row.
 		brokerDb
 			.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
-			.run(2, "anthropic", "oauth", "operator-anthropic-oauth");
+			.run(2, oauthProvider, "oauth", oauthToken);
 	} finally {
 		brokerDb.close();
 	}
@@ -866,6 +871,10 @@ describe("broker agent allowlist provisioning", () => {
 		sourceDb
 			.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
 			.run("openai-codex", "openai-codex-token");
+		// GitLab Duo OAuth refresh replaces and invalidates the previous token pair too.
+		sourceDb
+			.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+			.run("gitlab-duo", "gitlab-duo-token");
 		// Add a non-rotating credential (should be kept)
 		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
 		sourceDb.close();
@@ -886,7 +895,7 @@ describe("broker agent allowlist provisioning", () => {
 		}
 
 		// Verify that rotating OAuth credentials were filtered
-		expect(filtered.sort()).toEqual(["anthropic", "openai-codex"]);
+		expect(filtered.sort()).toEqual(["anthropic", "gitlab-duo", "openai-codex"]);
 
 		// Verify the broker agent.db does not contain the filtered credentials
 		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
@@ -897,12 +906,16 @@ describe("broker agent allowlist provisioning", () => {
 			const openaiCodex = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'openai-codex'").get() as
 				| { token: unknown }
 				| undefined;
+			const gitlabDuo = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'gitlab-duo'").get() as
+				| { token: unknown }
+				| undefined;
 			const github = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'github'").get() as
 				| { token: unknown }
 				| undefined;
 
 			expect(anthropic).toBeNull();
 			expect(openaiCodex).toBeNull();
+			expect(gitlabDuo).toBeNull();
 			expect(github?.token).toBe("github-token");
 		} finally {
 			brokerDb.close();
@@ -1312,6 +1325,158 @@ describe("broker agent allowlist provisioning", () => {
 			}
 		} finally {
 			await lease.release();
+		}
+	});
+
+	test("legacy v2 migration discards a broker-refreshed GitLab Duo credential instead of restoring the revoked source copy", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f, { oauthProvider: "gitlab-duo", oauthToken: "operator-gitlab-duo-oauth" });
+		// The broker refreshed its copied GitLab Duo token; the idle operator source still holds the revoked original.
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb
+				.query("UPDATE auth_credentials SET data = 'broker-refreshed-gitlab-duo-oauth' WHERE provider = 'gitlab-duo'")
+				.run();
+		} finally {
+			brokerDb.close();
+		}
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "gitlab-duo",
+			credential_type: "oauth",
+			data: "operator-gitlab-duo-oauth",
+		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("provisioning fails closed when a source trigger suppresses rotating OAuth deletion", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.exec(`
+				DROP TABLE auth_credentials;
+				CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);
+				CREATE TRIGGER suppress_oauth_delete BEFORE DELETE ON auth_credentials
+				WHEN OLD.provider = 'anthropic' AND OLD.credential_type = 'oauth'
+				BEGIN SELECT RAISE(IGNORE); END;
+				INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (1, 'github', 'api_key', 'operator-github-key');
+				INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (2, 'anthropic', 'oauth', 'operator-anthropic-oauth');
+			`);
+		} finally {
+			sourceDb.close();
+		}
+
+		await expect(provision(f, "force")).rejects.toMatchObject({ code: "broker_agent_failed_restored" });
+		expect(await Bun.file(homeLayout(f.home).brokerProvisionManifest).exists()).toBe(false);
+		expect(await Bun.file(join(f.agentDir, "agent.db")).exists()).toBe(false);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth",
+		});
+	});
+
+	test.each([
+		"rotated",
+		"deleted",
+	] as const)("v3 manifest for another target does not preserve rotating OAuth rows after source credential %s", async (change) => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.exec(`
+					DROP TABLE auth_credentials;
+					CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (1, 'github', 'api_key', 'operator-github-key');
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (2, 'anthropic', 'oauth', 'operator-anthropic-oauth');
+				`);
+		} finally {
+			sourceDb.close();
+		}
+		await provision(f, "force");
+		const targetB = join(f.root, "broker-target-b");
+		await mkdir(targetB, { recursive: true, mode: 0o700 });
+		const legacyDb = new Database(join(targetB, "agent.db"));
+		try {
+			legacyDb.exec(`
+					CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (1, 'github', 'api_key', 'operator-github-key');
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (2, 'anthropic', 'oauth', 'legacy-stale-copied-oauth');
+				`);
+		} finally {
+			legacyDb.close();
+		}
+		const changedSourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			if (change === "rotated") {
+				changedSourceDb
+					.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE provider = 'anthropic'")
+					.run();
+			} else {
+				changedSourceDb.query("DELETE FROM auth_credentials WHERE provider = 'anthropic'").run();
+			}
+		} finally {
+			changedSourceDb.close();
+		}
+
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			const result = await provisionBrokerAgent({
+				home: f.home,
+				agentDir: targetB,
+				source: f.source,
+				mode: "force",
+				lease,
+			});
+			expect(result.status).toBe("ok");
+		} finally {
+			await lease.release();
+		}
+		expect(credentialRows(join(targetB, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+			agentDir: string;
+		};
+		expect(manifest.version).toBe(3);
+		expect(manifest.agentDir).toBe(await realpath(targetB));
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: targetB, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("filtering warning points to the GJC login command and broker agent directory override", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.query("DELETE FROM auth_credentials").run();
+			sourceDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "anthropic-token");
+		} finally {
+			sourceDb.close();
+		}
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await provision(f, "force");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("gjc auth-broker login <provider>");
+			expect(line).toContain(`GJC_CODING_AGENT_DIR='${f.agentDir}'`);
+			expect(line).not.toContain("not yet supported");
+		} finally {
+			warn.mockRestore();
 		}
 	});
 });
