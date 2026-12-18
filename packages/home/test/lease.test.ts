@@ -98,12 +98,13 @@ describe("leaseHeld", () => {
 });
 
 describe("acquirePathGuard", () => {
-	test("serializes contenders and unlinks the guarded path on release", async () => {
+	test("serializes contenders and removes the guard directory on release", async () => {
 		const path = join(home, "git", "HEAD.lock");
 		const guard = await acquirePathGuard(path);
 		expect(guard).toBeDefined();
 		expect(existsSync(path)).toBe(true);
-		expect(await readFile(path, "utf8")).toBe("gajae-way-path-guard\n");
+		expect((await readdir(path)).sort()).toEqual([".gajae-path-guard"]);
+		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path-guard\n");
 		expect(await readdir(join(home, "git"))).toEqual(["HEAD.lock"]);
 		expect(await acquirePathGuard(path)).toBeUndefined();
 		await guard?.release();
@@ -122,12 +123,41 @@ describe("acquirePathGuard", () => {
 		expect(await readFile(path, "utf8")).toBe("external writer\n");
 	});
 
+	test("refuses a foreign directory without touching its files", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		await mkdir(path, { recursive: true });
+		await writeFile(join(path, "native"), "native writer\n");
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		expect(await readdir(path)).toEqual(["native"]);
+		expect(await readFile(join(path, "native"), "utf8")).toBe("native writer\n");
+	});
+
 	test("refuses a partial guard marker without modifying it", async () => {
 		const path = join(home, "git", "HEAD.lock");
-		await mkdir(join(home, "git"), { recursive: true });
-		await writeFile(path, "gajae-way-path");
+		await mkdir(path, { recursive: true });
+		await writeFile(join(path, ".gajae-path-guard"), "gajae-way-path");
 		expect(await acquirePathGuard(path)).toBeUndefined();
-		expect(await readFile(path, "utf8")).toBe("gajae-way-path");
+		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path");
+	});
+
+	test("release removes only the guard and never a replacing native lock file", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		const guard = await acquirePathGuard(path);
+		expect(guard).toBeDefined();
+		await rm(path, { recursive: true, force: true });
+		await writeFile(path, "native lock\n");
+		await guard?.release();
+		expect(await readFile(path, "utf8")).toBe("native lock\n");
+	});
+
+	test("release leaves unexpected files inside the guard directory intact", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		const guard = await acquirePathGuard(path);
+		expect(guard).toBeDefined();
+		await writeFile(join(path, "native"), "native writer\n");
+		await guard?.release();
+		expect(existsSync(path)).toBe(true);
+		expect(await readFile(join(path, "native"), "utf8")).toBe("native writer\n");
 	});
 });
 
