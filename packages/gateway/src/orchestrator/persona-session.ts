@@ -26,7 +26,12 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
-import { LocalizationResolver, type SupportedLocale } from "../server/localization";
+import {
+	EN_CATALOG,
+	isLegacyTerminalFallbackNotice,
+	LocalizationResolver,
+	type SupportedLocale,
+} from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	editedOriginalId,
@@ -66,6 +71,7 @@ import {
 } from "./sweep-limiter";
 import {
 	deterministicInterimDeliveryId,
+	deterministicTerminalDeliveryId,
 	isRelayTransportFailure,
 	MAX_RELAY_REQUEST_FRAME_BYTES,
 	RelayClosedError,
@@ -113,11 +119,29 @@ const STATUS_RECHECK_MIN_MS = 250;
 const STATUS_RECHECK_MAX_MS = 5_000;
 /**
  * A decidable-terminal turn whose text neither the owned relay nor the original
- * result produced must not hold forever: keep probing briefly for a late
- * receipt, then post one notice so the conversation is never left silent.
+ * result produced must not hold its origin: probe briefly for a late receipt,
+ * then settle the trigger. A result that is still pending is then awaited in
+ * the background (see {@link TERMINAL_TEXT_LATE_DEADLINE_MS}); a definitively
+ * lost one settles with the unrecoverable notice right away.
  */
 const TERMINAL_TEXT_RECOVERY_WINDOW_MS = 60_000;
 const TERMINAL_TEXT_RECOVERY_MAX_ATTEMPTS = 12;
+/**
+ * How long a settled turn's pending result is still looked for, measured from
+ * its first miss. Probes back off from the minimum to the maximum delay; the
+ * recovery sweep that runs them ticks every 60 s.
+ */
+export const TERMINAL_TEXT_LATE_DEADLINE_MS = 30 * 60_000;
+const TERMINAL_TEXT_LATE_PROBE_MIN_MS = 60_000;
+const TERMINAL_TEXT_LATE_PROBE_MAX_MS = 8 * 60_000;
+/** Bind-hold reason of the notice that a finished turn's answer is still being looked for. */
+export const TERMINAL_TEXT_PENDING = "terminal_text_pending";
+/** Bind-hold reason of the notice that a pending answer was never found before the deadline. */
+export const TERMINAL_TEXT_LOST = "terminal_text_lost";
+export const TERMINAL_TEXT_PENDING_NOTICE = EN_CATALOG["turn.completed.text_pending"];
+export const TERMINAL_TEXT_LOST_NOTICE = EN_CATALOG["turn.completed.text_lost"];
+export const TERMINAL_TEXT_UNRECOVERABLE_NOTICE =
+	"[turn completed] The session finished but its result text was not recoverable. Send the request again if you need the answer.";
 /**
  * Settles an operation that yielded to background work without writing a reply.
  * The runtime ends a run that launched `await: true` jobs (or folded a tool into
@@ -572,7 +596,13 @@ function escalationNoticeDeliveryKey(deliveryId: string): string {
 
 /** Deterministic delivery id of a bind-hold or escalation notice, so a replayed notice posts once. */
 export function deterministicBindHoldDeliveryId(originKey: string, triggerMessageId: string, reason: string): string {
-	const kind = reason === UNRESOLVED_HOLD_ESCALATED || reason === COMPACTION_HOLD_ESCALATED ? reason : "bind_hold";
+	const kind =
+		reason === UNRESOLVED_HOLD_ESCALATED ||
+		reason === COMPACTION_HOLD_ESCALATED ||
+		reason === TERMINAL_TEXT_PENDING ||
+		reason === TERMINAL_TEXT_LOST
+			? reason
+			: "bind_hold";
 	return `gw-h-${createHash("sha256").update(`${originKey}|${triggerMessageId}|${kind}`).digest("hex").slice(0, 32)}`;
 }
 
@@ -732,6 +762,56 @@ function relayUnavailableTrackerKey(opRef: string): string {
  */
 function terminalTextMissKey(opRef: string): string {
 	return `terminal_text_miss:${opRef}`;
+}
+
+const TERMINAL_TEXT_LATE_PREFIX = "terminal-text-late:";
+
+/**
+ * Durable watch for a settled turn whose result was still pending: written in
+ * the same transaction that settles the trigger and deleted once the late
+ * answer was handed to the turn's terminal delivery or the deadline notice was
+ * accepted. The answer's terminal slot and deterministic delivery id make a
+ * replay after a crash post nothing twice.
+ */
+function terminalTextLateKey(originKey: string, opRef: string): string {
+	return `${TERMINAL_TEXT_LATE_PREFIX}${originKey}#${opRef}`;
+}
+
+/** Origins holding a late-result watch; op-refs never contain `#`. */
+function terminalTextLateOrigins(store: Store): string[] {
+	return store.core
+		.metaKeysInRange(TERMINAL_TEXT_LATE_PREFIX, `${TERMINAL_TEXT_LATE_PREFIX}\uffff`)
+		.map((key) => key.slice(TERMINAL_TEXT_LATE_PREFIX.length, key.lastIndexOf("#")));
+}
+
+interface TerminalTextLateWatch {
+	/** First terminal-text miss; the deadline is measured from here. */
+	readonly since: number;
+	readonly probes: number;
+	readonly nextProbeAt: number;
+	/** The pending notice was accepted by the delivery hook. */
+	readonly noticed: boolean;
+	readonly legacyNotice?: boolean;
+}
+
+function parseTerminalTextLateWatch(value: string | undefined): TerminalTextLateWatch | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const watch = JSON.parse(value) as Partial<TerminalTextLateWatch>;
+		if (typeof watch.since !== "number" || !Number.isFinite(watch.since)) return undefined;
+		if (!Number.isSafeInteger(watch.probes) || (watch.probes ?? -1) < 0) return undefined;
+		if (typeof watch.nextProbeAt !== "number" || !Number.isFinite(watch.nextProbeAt)) return undefined;
+		if (typeof watch.noticed !== "boolean") return undefined;
+		return {
+			since: watch.since,
+			probes: watch.probes!,
+			nextProbeAt: watch.nextProbeAt,
+			noticed: watch.noticed,
+			legacyNotice: watch.legacyNotice === true,
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -1224,7 +1304,13 @@ export interface PersonaTurnLifecycle {
 	/** The steer landed in the session (durably, context consumed): release transient ownership. */
 	onSteerAccepted?(input: PersonaSteerInput): void | Promise<void>;
 	onFrame?(input: PersonaTailFrameInput): boolean | void | Promise<boolean | void>;
-	onTerminal?(input: PersonaTerminalInput): void | Promise<void>;
+	onTerminal?(input: PersonaTerminalInput): unknown;
+	/**
+	 * The operation finished but its answer is still pending: the trigger settles
+	 * without one and a later lifecycle delivers it through `onTerminal`. Commit
+	 * the turn's bookkeeping and end its presentation, but claim no terminal slot.
+	 */
+	onAnswerPending?(input: PersonaTurnIdentity): void | Promise<void>;
 	onFailure?(input: PersonaFailureInput): void | Promise<void>;
 	/** Persists one safe notice for an authenticated prompt refusal after its trigger is requeued. */
 	onModelRefusal?(input: PersonaFailureInput): void | Promise<void>;
@@ -1290,7 +1376,7 @@ export interface PersonaFailureInput extends PersonaTurnIdentity {
 }
 
 export interface PersonaTurnSettledInput extends PersonaTurnIdentity {
-	/** JSON terminal-slot claims after the trigger row reached `done`; NULL means no answer. */
+	/** JSON terminal-slot claims after the trigger row reached `done`; NULL means no slot claimed yet. */
 	readonly terminalDeliveryId: string | null;
 }
 
@@ -1382,6 +1468,8 @@ export interface PersonaSessionManagerOptions {
 	readonly brokerLiveness?: BrokerLivenessProbe;
 	/** Emits a cause-bearing hold notice while the inbound trigger remains pending. */
 	readonly onBindHold?: (input: PersonaBindHoldInput) => void | Promise<void>;
+	/** Whether the transport can still address the recipient after settlement. */
+	readonly canDeliverLate?: (originKey: string) => boolean;
 	/** Records a failed persona bind in the durable SLO journal. */
 	readonly onSloEvent?: (code: "persona_bind_failed", at: number) => void;
 	/** Readiness observers receive bind outcomes separately from the durable SLO event stream. */
@@ -1480,6 +1568,7 @@ export class PersonaSessionManager {
 	readonly #heldSteerContextMessageId: PersonaSessionManagerOptions["heldSteerContextMessageId"];
 	readonly #brokerLiveness: BrokerLivenessProbe | undefined;
 	readonly #onBindHold: PersonaSessionManagerOptions["onBindHold"];
+	readonly canDeliverLate: (originKey: string) => boolean;
 	readonly #escalationNoticeReceipt: PersonaSessionManagerOptions["escalationNoticeReceipt"];
 	readonly #onReverseRequest: PersonaSessionManagerOptions["onReverseRequest"];
 	readonly #onSloEvent: PersonaSessionManagerOptions["onSloEvent"];
@@ -1531,6 +1620,7 @@ export class PersonaSessionManager {
 		this.#heldSteerContextMessageId = options.heldSteerContextMessageId;
 		this.#brokerLiveness = options.brokerLiveness;
 		this.#onBindHold = options.onBindHold;
+		this.canDeliverLate = options.canDeliverLate ?? (() => true);
 		this.#escalationNoticeReceipt = options.escalationNoticeReceipt;
 		this.#onReverseRequest = options.onReverseRequest;
 		this.#maxLiveHosts = positiveInteger(options.maxLiveHosts, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, "maxLiveHosts");
@@ -1911,6 +2001,41 @@ export class PersonaSessionManager {
 		);
 	}
 
+	#checkedLegacyNotices = false;
+
+	// Scan once on startup, anchoring the deadline to the original notice, not
+	// the restart. The probe still requires the exact bound op's terminal proof.
+	#adoptRecentNotices(): void {
+		const now = this.now();
+		const candidates = this.#database.inbox.recentTerminalNotices(
+			new Date(now - TERMINAL_TEXT_LATE_DEADLINE_MS).toISOString(),
+			new Date(now).toISOString(),
+		);
+		for (const row of candidates) {
+			const key = terminalTextLateKey(row.origin_key, row.turn_op_ref);
+			if (
+				!isLegacyTerminalFallbackNotice(row.text) ||
+				!this.canDeliverLate(row.origin_key) ||
+				this.#database.core.metaGet(key) !== undefined ||
+				row.delivery_id !== deterministicTerminalDeliveryId(row.origin_key, row.message_id, 0)
+			)
+				continue;
+			// An adopted fallback is only a notice once its ledger receipt confirms it.
+			// An expired or still-unconfirmed row may never reach the recipient, so the
+			// watch keeps the pending/lost notice obligation alive.
+			const receipt = this.#database.outbox.get(row.delivery_id);
+			const watch: TerminalTextLateWatch = {
+				since: Date.parse(row.created_at),
+				probes: 0,
+				nextProbeAt: 0,
+				noticed: receipt?.state === "confirmed",
+				legacyNotice: true,
+			};
+			this.#database.core.metaSet(key, JSON.stringify(watch));
+		}
+		this.#checkedLegacyNotices = true;
+	}
+
 	/**
 	 * Recovers nonterminal turns, pending inputs, terminal turns' unresolved held
 	 * steers and undelivered escalation notices after restart. A notice intent is
@@ -1928,9 +2053,11 @@ export class PersonaSessionManager {
 	}
 
 	async #recoverOrigins(): Promise<void> {
+		if (!this.#checkedLegacyNotices) this.#adoptRecentNotices();
 		const origins = new Set<string>([
 			...escalationNoticeOrigins(this.#database),
 			...compactionNoticeOrigins(this.#database),
+			...terminalTextLateOrigins(this.#database),
 			...this.#database.inbox.nonterminalOrigins(),
 			...this.#database.inbox.pendingOrigins(),
 			...this.#database.inbox.heldSteerOrigins(),
@@ -2398,6 +2525,8 @@ type BoundTurn = PersonaTurnIdentity & {
 	terminalTextMisses: number;
 	/** First terminal-text miss for this turn; bounds how long a late receipt is awaited. */
 	terminalTextFirstMissAtMs?: number;
+	/** The last miss left the result pending (absent or unreadable), not definitively lost. */
+	terminalTextPending?: boolean;
 	/** First live-tail stall timestamp; only a nonterminal operation can expire against this deadline. */
 	stallStartedAtMs?: number;
 	/** Tail activity version captured when the current stall began. */
@@ -3087,6 +3216,7 @@ class OriginActor {
 		this.#recoveryScanned = true;
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
+		await this.#probeLateTerminalTexts();
 		const turns = this.#manager.database.inbox.nonterminalTurns(this.originKey);
 		const open = new Set(turns.map((turn) => turn.opRef));
 		for (const key of this.#loggedRecoveryHolds) {
@@ -3173,6 +3303,7 @@ class OriginActor {
 		}
 		bound.tail = undefined;
 		if (!bound.retired || bound.answerWanted) {
+			this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 			try {
 				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
 			} catch (noticeError) {
@@ -3502,6 +3633,221 @@ class OriginActor {
 			});
 			if (delivered) database.core.metaDelete(key);
 		}
+	}
+
+	/**
+	 * Probes every settled turn of this origin whose result was still pending at
+	 * settlement. A found answer goes through a fresh settlement lifecycle's
+	 * `onTerminal`, i.e. the trigger's own terminal slot and deterministic
+	 * delivery ids, so a probe replayed after a crash or restart posts nothing
+	 * twice. Past the deadline one final notice ends the watch.
+	 */
+	async #probeLateTerminalTexts(): Promise<void> {
+		const database = this.#manager.database;
+		const prefix = terminalTextLateKey(this.originKey, "");
+		for (const key of database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
+			if (this.#stopped || this.#manager.stopped) return;
+			const opRef = key.slice(prefix.length);
+			try {
+				await this.#probeLateTerminalText(key, opRef);
+			} catch (error) {
+				// The watch stays durable; the next sweep tries again.
+				this.#manager.log(
+					`terminal_text_late_probe_failed origin=${this.originKey} opRef=${opRef} detail=${safeDiagnostic(error)}`,
+					"error",
+				);
+			}
+		}
+	}
+
+	/** Stop a retryable pending notice once this trigger has a final outcome. */
+	#expirePendingTerminalNotice(triggerMessageId: string): void {
+		const pendingNoticeId = deterministicBindHoldDeliveryId(this.originKey, triggerMessageId, TERMINAL_TEXT_PENDING);
+		this.#manager.database.transaction((tx) => this.#manager.database.outbox.expireSuperseded(tx, pendingNoticeId));
+	}
+
+	/** Supersede an unacknowledged pending notice before retiring its watch. */
+	#resolveLateWatch(key: string, trigger: InboundMessageRow | undefined): void {
+		if (trigger) this.#expirePendingTerminalNotice(trigger.message_id);
+		this.#manager.database.core.metaDelete(key);
+	}
+
+	async #probeLateTerminalText(key: string, opRef: string): Promise<void> {
+		const database = this.#manager.database;
+		const watch = parseTerminalTextLateWatch(database.core.metaGet(key));
+		const trigger = database.inbox.turnRow(opRef);
+		const sessionId = trigger?.bound_session_id;
+		if (
+			!watch ||
+			!trigger ||
+			!sessionId ||
+			trigger.turn_epoch === null ||
+			!this.#manager.canDeliverLate(this.originKey)
+		) {
+			this.#resolveLateWatch(key, trigger);
+			this.#manager.log(`terminal_text_late_unresolvable origin=${this.originKey} opRef=${opRef}`, "error");
+			return;
+		}
+		// Only a settled trigger is watched; an open one is still its turn's to answer.
+		if (trigger.turn_state !== "done" || this.#quarantinedTurn(opRef)) return;
+		let current = watch;
+		if (!current.noticed) {
+			if (current.legacyNotice) {
+				const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
+				if (receipt?.state === "confirmed") {
+					// A base-version fallback that was retried and confirmed already told the user.
+					current = { ...current, noticed: true };
+					database.core.metaSet(key, JSON.stringify(current));
+				}
+			} else {
+				const noticed = await this.#manager.emitBindHold({
+					originKey: this.originKey,
+					trigger,
+					reason: TERMINAL_TEXT_PENDING,
+					notice: this.#manager.renderLocalizedNotice(
+						"turn.completed.text_pending",
+						undefined,
+						trigger,
+						this.originKey,
+					),
+					verdict: undefined,
+				});
+				if (noticed) {
+					current = { ...current, noticed };
+					database.core.metaSet(key, JSON.stringify(current));
+				}
+			}
+		}
+		const now = this.#manager.now();
+		const expired = now - current.since >= TERMINAL_TEXT_LATE_DEADLINE_MS;
+		// Backoff can cross the deadline. Always give the bound op one final read.
+		if (!expired && now < current.nextProbeAt) return;
+		const turn: InboundTurn = {
+			originKey: this.originKey,
+			epoch: trigger.turn_epoch,
+			state: "accepted",
+			opRef,
+			sessionId,
+			triggerMessageId: trigger.message_id,
+		};
+		let found = await this.#readLateTerminalText(turn, sessionId);
+		if (this.#stopped || this.#manager.stopped) return;
+		if (current.legacyNotice && found !== "lost" && isLegacyTerminalFallbackNotice(found?.text)) {
+			const receipt = database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0));
+			if (receipt?.state === "confirmed") {
+				this.#resolveLateWatch(key, trigger);
+				return;
+			}
+			// Let the outbox retry an unsettled row; keep probing in case it expires.
+			if (receipt && receipt.state !== "expired") found = undefined;
+		}
+		if (found && found !== "lost") {
+			const lifecycle = await this.#manager.startTurn({
+				originKey: this.originKey,
+				epoch: turn.epoch,
+				sessionId,
+				turn,
+				trigger,
+				sentContextIds: database.inbox.sentContextIds(opRef),
+			});
+			this.#expirePendingTerminalNotice(trigger.message_id);
+			const delivered = await lifecycle.onTerminal?.({
+				originKey: this.originKey,
+				epoch: turn.epoch,
+				sessionId,
+				turn,
+				text: found.text,
+				status: found.report,
+			});
+			if (delivered === false) {
+				const probes = current.probes + 1;
+				const delayMs = Math.min(TERMINAL_TEXT_LATE_PROBE_MAX_MS, TERMINAL_TEXT_LATE_PROBE_MIN_MS * 2 ** probes);
+				database.core.metaSet(key, JSON.stringify({ ...current, probes, nextProbeAt: now + delayMs }));
+				this.#manager.log(
+					`terminal_text_late_delivery_pending origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${probes}`,
+					"warn",
+				);
+				return;
+			}
+			this.#resolveLateWatch(key, trigger);
+			this.#manager.log(
+				`terminal_text_late_delivered origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${current.probes + 1} lateMs=${now - current.since}`,
+				"warn",
+			);
+			return;
+		}
+		if (expired || found === "lost") {
+			const legacyReceipt = current.legacyNotice
+				? database.outbox.get(deterministicTerminalDeliveryId(this.originKey, trigger.message_id, 0))
+				: undefined;
+			if (current.legacyNotice && legacyReceipt?.state === "confirmed") {
+				// The recipient already received the older fallback notice.
+				this.#resolveLateWatch(key, trigger);
+				return;
+			}
+			if (current.legacyNotice && legacyReceipt && legacyReceipt.state !== "expired") {
+				// The final loss notice supersedes a fallback that never confirmed.
+				this.#manager.database.transaction((tx) => database.outbox.expireSuperseded(tx, legacyReceipt.deliveryId));
+			}
+			this.#expirePendingTerminalNotice(trigger.message_id);
+			const delivered = await this.#manager.emitBindHold({
+				originKey: this.originKey,
+				trigger,
+				reason: TERMINAL_TEXT_LOST,
+				notice: this.#manager.renderLocalizedNotice("turn.completed.text_lost", undefined, trigger, this.originKey),
+				verdict: undefined,
+			});
+			if (delivered) this.#resolveLateWatch(key, trigger);
+			this.#manager.log(
+				`terminal_text_late_expired origin=${this.originKey} epoch=${turn.epoch} opRef=${opRef} probes=${current.probes + 1} heldMs=${now - current.since} reason=${found === "lost" ? "result_lost" : "deadline"} noticeAccepted=${delivered}`,
+				"warn",
+			);
+			return;
+		}
+		const probes = current.probes + 1;
+		const delayMs = Math.min(TERMINAL_TEXT_LATE_PROBE_MAX_MS, TERMINAL_TEXT_LATE_PROBE_MIN_MS * 2 ** probes);
+		database.core.metaSet(key, JSON.stringify({ ...current, probes, nextProbeAt: now + delayMs }));
+	}
+
+	/**
+	 * The settled op's exact original output once its receipt has been saved;
+	 * `lost` when the runtime proved it will never be readable; undefined while
+	 * it may still arrive.
+	 */
+	async #readLateTerminalText(
+		turn: InboundTurn,
+		sessionId: string,
+	): Promise<{ readonly text: string; readonly report: StatusReport } | "lost" | undefined> {
+		const port = this.#manager.port;
+		const repo = this.#manager.repo;
+		try {
+			const report = await port.status({ sessionId, repo, opRef: turn.opRef });
+			if (report.status.status !== "terminal_ok") return undefined;
+			const startedAt = report.status.startedAt;
+			const notBeforeMs =
+				typeof startedAt === "number" && Number.isFinite(startedAt) ? startedAt : this.#dispatchFloorMs(turn.opRef);
+			if (notBeforeMs === undefined) return undefined;
+			const output = await port.fetchWorkerOutput({
+				sessionId,
+				repo,
+				opRef: turn.opRef,
+				notBeforeMs,
+				terminalIdentity: report.status,
+				isCurrent: () => !this.#stopped && !this.#manager.stopped,
+			});
+			if (output.status === "proven") return { text: output.text, report };
+			if (output.status === "unavailable" && output.definitiveLoss === true) return "lost";
+			this.#manager.log(
+				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=${output.code}`,
+				"info",
+			);
+		} catch (error) {
+			this.#manager.log(
+				`terminal_text_late_miss origin=${this.originKey} opRef=${turn.opRef} reason=read_failed detail=${safeDiagnostic(error)}`,
+				"info",
+			);
+		}
+		return undefined;
 	}
 
 	async #recoverTurn(turn: InboundTurn): Promise<void> {
@@ -6410,6 +6756,7 @@ class OriginActor {
 		}
 		let failedTurnEvidence: FailedTurnEvidence | undefined;
 		let failedTurnEvidenceChecked = false;
+		let lateWatch: TerminalTextLateWatch | undefined;
 		let yieldedToBackground = false;
 		try {
 			if (report.status.status === "terminal_ok" && bound.bootstrapBaseline) {
@@ -6447,6 +6794,8 @@ class OriginActor {
 							...this.#liveRelay(bound),
 						});
 						if (!isCurrent()) return;
+						bound.terminalTextPending =
+							output.status === "absent" || (output.status === "unavailable" && output.definitiveLoss !== true);
 						if (output.status === "proven") text = output.text;
 						else
 							this.#manager.log(
@@ -6455,6 +6804,8 @@ class OriginActor {
 							);
 					} catch (error) {
 						if (!isCurrent()) return;
+						// A failed read proves nothing about the result: it may still arrive.
+						bound.terminalTextPending = true;
 						this.#manager.log(
 							`terminal_text_unavailable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} reason=original_result_read_failed detail=${safeDiagnostic(error)}`,
 							"error",
@@ -6514,27 +6865,47 @@ class OriginActor {
 						this.#scheduleStatusRecheck(bound);
 						return;
 					}
-					const requested = this.#humanRequestInTurn(bound.turn.opRef);
-					this.#manager.log(
-						`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
-						"warn",
-					);
-					// The operation completed, so silence is not a valid answer: settle its
-					// trigger with one notice instead of holding the turn forever.
-					// A turn no human request took part in gets no resend advice: repeating
-					// an internal event could duplicate work (#993).
-					const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
-					text = this.#manager.renderLocalizedNotice(
-						requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
-						undefined,
-						triggerRow ?? undefined,
-						this.originKey,
-					);
+					if (
+						bound.terminalTextPending === true &&
+						notBeforeMs !== undefined &&
+						this.#manager.canDeliverLate(this.originKey)
+					) {
+						// The result may still be saved: the trigger settles now so the origin
+						// is not held, and the recovery sweep keeps probing until the late
+						// deadline. Persist the watch with the trigger settlement before
+						// queuing its pending notice; a crash in between leaves a recoverable
+						// watch that retries the notice or delivers the answer on restart.
+						lateWatch = {
+							since: bound.terminalTextFirstMissAtMs,
+							probes: 0,
+							nextProbeAt: now + TERMINAL_TEXT_LATE_PROBE_MIN_MS,
+							noticed: false,
+						};
+						await bound.lifecycle.onAnswerPending?.(bound);
+					} else {
+						const requested = this.#humanRequestInTurn(bound.turn.opRef);
+						this.#manager.log(
+							`terminal_text_unrecoverable origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${now - bound.terminalTextFirstMissAtMs} notice=${requested ? "resend" : "internal"}`,
+							"warn",
+						);
+						// The operation completed, so silence is not a valid answer: settle its
+						// trigger with one notice instead of holding the turn forever.
+						// A turn no human request took part in gets no resend advice: repeating
+						// an internal event could duplicate work (#993).
+						const triggerRow = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+						text = this.#manager.renderLocalizedNotice(
+							requested ? "turn.completed.text_unrecoverable" : "turn.completed.internal_text_unrecoverable",
+							undefined,
+							triggerRow ?? undefined,
+							this.originKey,
+						);
+					}
 				}
-				if (bound.lifecycle.onTerminal) {
+				if (text !== undefined && bound.lifecycle.onTerminal) {
 					// A recovered callback may still be awaiting files or handoffs. Never
 					// let the sweep use an earlier attempt's seal during that interval.
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onTerminal({ ...bound, text, status: report });
 					sealTerminalPlan(this.#manager.database, bound.turn.opRef);
 				}
@@ -6589,6 +6960,7 @@ class OriginActor {
 					// A recovered answer is delivered through the terminal slot like
 					// onTerminal's plan; seal it before completing the trigger (#951).
 					this.#manager.database.core.metaDelete(terminalPlanKey(bound.turn.opRef));
+					this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 					await bound.lifecycle.onFailure({
 						...bound,
 						error: terminalError(report, openTool, failedTurnEvidence),
@@ -6621,6 +6993,11 @@ class OriginActor {
 						bound.turn.opRef,
 						bound.retired && !bound.answerWanted ? "retired" : "no_delivery",
 					);
+					if (changed === 1 && lateWatch)
+						this.#manager.database.core.metaSet(
+							terminalTextLateKey(this.originKey, bound.turn.opRef),
+							JSON.stringify(lateWatch),
+						);
 					// A recorded yield whose receipt turned up after all settled with that
 					// answer: nothing is owed for it any more (#993).
 					if (changed === 1 && !yieldedToBackground) {
@@ -6664,6 +7041,30 @@ class OriginActor {
 			// Another store may have reconciled a sealed plan during recovery.
 			if (this.#manager.database.inbox.turnRow(bound.turn.opRef)?.state === "done") await this.#forgetClosed(bound);
 			return;
+		}
+		if (lateWatch) {
+			const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
+			const noticed =
+				trigger !== undefined &&
+				(await this.#manager.emitBindHold({
+					originKey: this.originKey,
+					trigger,
+					reason: TERMINAL_TEXT_PENDING,
+					notice: this.#manager.renderLocalizedNotice(
+						"turn.completed.text_pending",
+						undefined,
+						trigger,
+						this.originKey,
+					),
+					verdict: undefined,
+				}));
+			const watchKey = terminalTextLateKey(this.originKey, bound.turn.opRef);
+			if (this.#manager.database.core.metaGet(watchKey) !== undefined)
+				this.#manager.database.core.metaSet(watchKey, JSON.stringify({ ...lateWatch, noticed }));
+			this.#manager.log(
+				`terminal_text_late_watch origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} misses=${bound.terminalTextMisses} heldMs=${lateWatch.nextProbeAt - TERMINAL_TEXT_LATE_PROBE_MIN_MS - lateWatch.since} deadlineMs=${TERMINAL_TEXT_LATE_DEADLINE_MS} noticed=${noticed}`,
+				"warn",
+			);
 		}
 		// A steer issued into this turn whose answer tore: try the clientRef one
 		// more time now that the turn is over (the runtime still holds the
@@ -7141,6 +7542,7 @@ class OriginActor {
 			},
 		);
 		if (!bound.retired || bound.answerWanted) {
+			this.#expirePendingTerminalNotice(triggerId);
 			try {
 				await bound.lifecycle.onFailure?.({ ...bound, error, forceFailureNotice: true });
 			} catch (noticeError) {
@@ -7203,6 +7605,7 @@ class OriginActor {
 					this.#manager.log(
 						`stall_turn_answered_properly origin=${this.originKey} epoch=${bound.epoch} opRef=${bound.turn.opRef} last_stop_reason=stop`,
 					);
+				this.#expirePendingTerminalNotice(bound.turn.triggerMessageId);
 				await bound.lifecycle.onFailure?.({
 					...bound,
 					error: new GjcRuntimeError(`session_unavailable: ${message}`, { code: "session_unavailable", message }),
