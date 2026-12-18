@@ -252,7 +252,8 @@ test("first-bind degradation survives successful retries until a first-attempt s
 					throw new Error("session send failed after bind");
 				}
 				return {
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify(
 							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "retry recovered" })),
 						),
@@ -381,7 +382,8 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 			},
 			request: async (input) =>
 				({
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
 					},
 				}) as never,
@@ -586,7 +588,8 @@ test.each([
 			},
 			request: async (input) =>
 				({
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
 					},
 				}) as never,

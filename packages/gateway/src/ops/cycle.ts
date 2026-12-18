@@ -7,6 +7,7 @@ import {
 	type CyclePhase,
 	type CycleSessionView,
 	LOOPBACK_ORIGIN,
+	MAX_FRAME_BYTES,
 	type MonitorFailureDiagnostic,
 	monitorSessionOrigin,
 	OPS_CYCLE_DEFAULT_LIMIT,
@@ -14,6 +15,7 @@ import {
 	type OpsCycleResult,
 	type OpsSloResult,
 	originKey,
+	PROFILE_VERSION,
 	type SilentOriginView,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
@@ -158,6 +160,7 @@ export interface RuntimeCycleSources {
 	readonly monitorAuthoringLost: ReturnType<MonitorsGroup["authoringLossStreaks"]>;
 	/** Origins whose user messages went unanswered past ORIGIN_SILENT_MS (#688). */
 	readonly silentOrigins: readonly SilentOriginView[];
+	readonly inboxReconciliations: OpsCycleResult["inboxReconciliations"];
 	readonly memoryClosing: boolean;
 	readonly instanceId: string;
 	/** Bound `work.run` lanes and the configured admission cap. */
@@ -196,6 +199,25 @@ export interface RuntimeCycleSources {
 	readonly brokerExitRecord: unknown;
 	readonly brokerAgent: BrokerAgentDrift | null;
 	readonly slo: OpsSloResult;
+}
+
+/** Budget the actual envelope, including the client's escaped correlation id. */
+export function cycleResponse(id: string, cycle: OpsCycleResult) {
+	const result = { ...cycle };
+	const frame = { v: PROFILE_VERSION, type: "response", id, result } as const;
+	let excess = Buffer.byteLength(JSON.stringify(frame)) - MAX_FRAME_BYTES;
+	// Keep the highest-priority receipts and preserve existing diagnostics first.
+	for (const field of ["inboxReconciliations", "silentOrigins"] as const) {
+		if (excess <= 0) break;
+		const items = result[field];
+		let count = items.length;
+		while (count && excess > 0) {
+			excess -= Buffer.byteLength(JSON.stringify(items[--count])) + (count ? 1 : 0);
+		}
+		if (field === "inboxReconciliations") result.inboxReconciliations = result.inboxReconciliations.slice(0, count);
+		else result.silentOrigins = result.silentOrigins.slice(0, count);
+	}
+	return frame;
 }
 
 export class RuntimeCycleProjector {
@@ -287,6 +309,7 @@ export class RuntimeCycleProjector {
 				new Date(nowMs - MONITOR_AUTHORING_LOSS_WINDOW_MS).toISOString(),
 			),
 			silentOrigins: findSilentOrigins(this.#database, nowMs),
+			inboxReconciliations: this.#database.inbox.reconciliationReceipts(),
 			inboundPendingByOrigin: pendingByOrigin,
 			oldestStarvedPendingMs,
 			contextByOrigin,
@@ -501,6 +524,7 @@ export function projectRuntimeCycle(
 		monitorFailures: sources.monitorFailures,
 		monitorAuthoringLost: sources.monitorAuthoringLost,
 		silentOrigins: sources.silentOrigins,
+		inboxReconciliations: sources.inboxReconciliations,
 		deliveries: {
 			pending: sources.deliveryCounts.get("pending") ?? 0,
 			inflight: sources.deliveryCounts.get("inflight") ?? 0,

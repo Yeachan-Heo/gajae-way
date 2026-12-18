@@ -21,6 +21,8 @@ type Entry = {
 	/** Empty until the opening post landed; a failed open removes the entry. */
 	ts: string;
 	readonly parts: Part[];
+	/** Every top-level chunk the opening post created, in post order. */
+	readonly topLevelChunks: Array<{ readonly channel: string; readonly ts: string; readonly text: string }>;
 	/** False once this entry will never be edited again (turn over, overflow, refusal). */
 	open: boolean;
 	lastTouched: number;
@@ -33,12 +35,14 @@ export interface LiveMessage {
 	readonly channel: string;
 	readonly ts: string;
 	readonly text: string;
+	/** All top-level chunks of a split opening post, preserved as possible thread roots. */
+	readonly topLevel?: readonly { readonly channel: string; readonly ts: string; readonly text: string }[];
 }
 
 export type LiveDeliveryResult =
 	| { readonly kind: "posted"; readonly message: LiveMessage }
 	| { readonly kind: "folded"; readonly message: LiveMessage }
-	| { readonly kind: "replayed" }
+	| { readonly kind: "replayed"; readonly message: LiveMessage }
 	| { readonly kind: "untracked" };
 
 export interface LiveDeliveryInput {
@@ -110,6 +114,7 @@ export class LiveReplyTracker {
 				channel: input.channel,
 				ts: "",
 				parts: [],
+				topLevelChunks: [],
 				open: true,
 				lastTouched: this.now(),
 				chain: Promise.resolve(),
@@ -144,6 +149,11 @@ export class LiveReplyTracker {
 		return entry?.open === true && entry.ts !== "";
 	}
 
+	/** True once more than one part was folded into the turn's live message. */
+	hasMultipleParts(turnId: string): boolean {
+		return (this.#entries.get(turnId)?.parts.length ?? 0) > 1;
+	}
+
 	async #open(entry: Entry, input: LiveDeliveryInput): Promise<LiveDeliveryResult> {
 		// Posting the first part is the same path as an ordinary delivery:
 		// chunked, threaded, paced by the limiter. The live tail is the last
@@ -154,6 +164,8 @@ export class LiveReplyTracker {
 			for (const chunk of chunks) {
 				const sent = await this.api.postMessage(input.channel, chunk, input.threadTs);
 				tail = { ts: sent.ts, text: chunk };
+				if (input.threadTs === undefined)
+					entry.topLevelChunks.push({ channel: input.channel, ts: sent.ts, text: chunk });
 				input.onPosted?.({ channel: input.channel, ts: sent.ts, text: chunk });
 			}
 		} catch (error) {
@@ -179,7 +191,17 @@ export class LiveReplyTracker {
 		entry.parts.push({ deliveryId: input.deliveryId, text: tail.text, applied: true });
 		this.#touch(input.turnId, entry);
 		this.#sweep();
-		return { kind: "posted", message: { channel: entry.channel, ts: tail.ts, text: tail.text } };
+		return { kind: "posted", message: this.#message(entry, tail.text) };
+	}
+
+	/** The live message with its opening chunks when a delivery was split into several top-level messages. */
+	#message(entry: Entry, text: string): LiveMessage {
+		return {
+			channel: entry.channel,
+			ts: entry.ts,
+			text,
+			...(entry.topLevelChunks.length > 1 ? { topLevel: entry.topLevelChunks } : {}),
+		};
 	}
 
 	/** A failed opening post removes the reservation so the next part starts clean. */
@@ -195,7 +217,17 @@ export class LiveReplyTracker {
 		// Applied first, sealed second: a replay of an already-visible part
 		// re-confirms even after the turn ended (its confirm may have been lost).
 		const prior = entry.parts.find((part) => part.deliveryId === input.deliveryId);
-		if (prior?.applied) return { kind: "replayed" };
+		if (prior?.applied)
+			return {
+				kind: "replayed",
+				message: this.#message(
+					entry,
+					entry.parts
+						.filter((part) => part.applied)
+						.map((part) => part.text)
+						.join("\n\n"),
+				),
+			};
 		if (!entry.open) return { kind: "untracked" };
 		const part: Part = prior ?? { deliveryId: input.deliveryId, text: input.text, applied: false };
 		if (prior === undefined) entry.parts.push(part);
@@ -223,7 +255,7 @@ export class LiveReplyTracker {
 		}
 		part.applied = true;
 		if (input.final) entry.open = false;
-		return { kind: "folded", message: { channel: entry.channel, ts: entry.ts, text: rendered } };
+		return { kind: "folded", message: this.#message(entry, rendered) };
 	}
 
 	#touch(turnId: string, entry: Entry): void {

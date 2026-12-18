@@ -148,6 +148,23 @@ test("retire refuses unknown names and open attempts without closing or changing
 	expect(database.bindings.getSessionRecord("work/task/missing")).toBeUndefined();
 });
 
+test("retire refuses an unbound zero-attempt job without touching its retained worktree", async () => {
+	database = await Store.open(":memory:");
+	persistJob("unbound", "running", false);
+	const port = new ScriptedSessionPort();
+	const governor = new LaneGovernor({ database, sessionPort: port, now: () => NOW });
+	expect(await governor.retire("unbound", "operator")).toMatchObject({
+		retired: false,
+		sessionKey: "work/task/unbound",
+		reason: "no bound lane for that name",
+	});
+	expect(port.closes).toEqual([]);
+	expect(parseLaneJobRecord(database.work.laneJobJson(laneJobIdentity("unbound").jobId)!)).toMatchObject({
+		state: "running",
+		attempts: [],
+	});
+});
+
 test("a failed close keeps the lane bound unless the broker proves the session gone", async () => {
 	database = await Store.open(":memory:");
 	bind("a", NOW);

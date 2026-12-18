@@ -474,7 +474,7 @@ export async function buildSessionBootstrap(input: {
 			? [`trigger-author-server-tag: ${boundedLine(input.engagement.authorServerTag, 40)}`]
 			: []),
 		`known-participant-ids: ${knownParticipantIds.slice(0, 32).join(", ") || "none configured"}`,
-		"idempotency: This section has a stable identity for this origin epoch. If the same bootstrap-id appears again after a failed attempt, do not restate or re-apply it; continue the current request normally.",
+		"idempotency: This section has a stable identity for this origin epoch. If the same bootstrap-id appears again after a failed attempt or a context compaction, do not restate or re-apply it; continue the current request normally.",
 	];
 	candidates.push({
 		name: "Current conversation metadata",

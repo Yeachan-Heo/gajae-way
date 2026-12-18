@@ -1192,7 +1192,10 @@ test("RT-SLACK-54 cleanup errors are logged without blocking delivery confirmati
 	spyOn(api, "removeReaction").mockRejectedValue(new Error("remove denied"));
 	const client = new Client();
 	await settleSlackDelivery(client, api, delivery(), console, status);
-	expect(client.calls).toContainEqual({ verb: "delivery.confirm", params: { deliveryId: "delivery" } });
+	expect(client.calls).toContainEqual({
+		verb: "delivery.confirm",
+		params: { deliveryId: "delivery", platformMessageId: "C1:2.0" },
+	});
 	expect(errors.length).toBeGreaterThan(0);
 });
 
@@ -1407,7 +1410,10 @@ test("RT-SLACK-67 failed add retries on later update and each failed remove logs
 	});
 	const client = new Client();
 	await settleSlackDelivery(client, api, delivery({ turnId: "t" }), console, status);
-	expect(client.calls).toContainEqual({ verb: "delivery.confirm", params: { deliveryId: "delivery" } });
+	expect(client.calls).toContainEqual({
+		verb: "delivery.confirm",
+		params: { deliveryId: "delivery", platformMessageId: "C1:2.0" },
+	});
 	expect(remove.mock.calls.length).toBeGreaterThan(0);
 	expect(errors.length).toBe(1 + remove.mock.calls.length);
 });

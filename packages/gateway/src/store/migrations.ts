@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 45;
+export const LATEST_SCHEMA_VERSION = 53;
 
 export interface MigrationHost {
 	readonly database: {
@@ -20,6 +20,41 @@ export interface MigrationHost {
 	readonly instanceId: string;
 	withTransaction(operation: () => void): void;
 	assertNotQuarantined(kind: string, id: string): void;
+}
+
+/** Issue #930 change-only policy schema; idempotent so the merged v47 collision heals too. */
+function ensureChangeOnlySchema(host: MigrationHost): void {
+	const columns = new Set(
+		host.database
+			.statement<{ name: string }>("PRAGMA table_info(monitors)")
+			.all()
+			.map((row) => row.name),
+	);
+	if (!columns.has("change_only_policy")) {
+		host.database.execute("ALTER TABLE monitors ADD COLUMN change_only_policy INTEGER NOT NULL DEFAULT 0");
+	}
+	host.database.execute(`
+		CREATE TABLE IF NOT EXISTS monitor_delivered_facts (
+			monitor_id TEXT NOT NULL,
+			origin_key TEXT NOT NULL,
+			fact_key TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			admission INTEGER NOT NULL,
+			PRIMARY KEY(monitor_id, origin_key, fact_key),
+			FOREIGN KEY(monitor_id) REFERENCES monitors(monitor_id)
+		);
+		CREATE INDEX IF NOT EXISTS monitor_fact_history ON monitor_delivered_facts(monitor_id, admission);
+		CREATE TABLE IF NOT EXISTS monitor_fact_reservations (
+			admission INTEGER PRIMARY KEY AUTOINCREMENT,
+			monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),
+			origin_key TEXT NOT NULL,
+			fact_key TEXT NOT NULL,
+			revision TEXT NOT NULL,
+			delivery_id TEXT NOT NULL REFERENCES deliveries(delivery_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+			UNIQUE(monitor_id, origin_key, fact_key, revision)
+		);
+		CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
+	`);
 }
 
 export function runMigrations(host: MigrationHost): void {
@@ -1030,6 +1065,151 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(45, new Date().toISOString());
+		});
+	}
+	if (current < 46) {
+		// Coverage state lives in meta. Fence binaries that ignore its obligations.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(46, new Date().toISOString());
+		});
+	}
+	if (current < 47) {
+		host.withTransaction(() => {
+			ensureChangeOnlySchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(47, new Date().toISOString());
+		});
+	}
+	if (current < 48) {
+		host.withTransaction(() => {
+			// A publication-only v47 database from the merged branch skipped migration 47.
+			ensureChangeOnlySchema(host);
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(authored_outputs)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("fact_key")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN fact_key TEXT");
+			if (!columns.has("revision")) host.database.execute("ALTER TABLE authored_outputs ADD COLUMN revision TEXT");
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS monitor_delivery_facts (
+					delivery_id TEXT NOT NULL REFERENCES deliveries(delivery_id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED,
+					monitor_id TEXT NOT NULL REFERENCES monitors(monitor_id),
+					origin_key TEXT NOT NULL,
+					fact_key TEXT NOT NULL,
+					revision TEXT NOT NULL,
+					admission INTEGER NOT NULL,
+					PRIMARY KEY(delivery_id, monitor_id, origin_key, fact_key, revision)
+				);
+				CREATE INDEX IF NOT EXISTS monitor_delivery_fact_delivery ON monitor_delivery_facts(delivery_id);
+				INSERT INTO monitor_delivery_facts (delivery_id, monitor_id, origin_key, fact_key, revision, admission)
+				SELECT delivery_id, monitor_id, origin_key, fact_key, revision, admission FROM monitor_fact_reservations
+				WHERE 1
+				ON CONFLICT(delivery_id, monitor_id, origin_key, fact_key, revision) DO NOTHING;
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(48, new Date().toISOString());
+		});
+	}
+	if (current < 49) {
+		host.withTransaction(() => {
+			// NULL keeps legacy rows untouched; the registry infers their effective mode.
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitors)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("publication_json")) {
+				host.database.execute("ALTER TABLE monitors ADD COLUMN publication_json TEXT");
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(49, new Date().toISOString());
+		});
+	}
+	if (current < 50) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS message_id_aliases (
+					platform_message_id TEXT NOT NULL, alias_target TEXT NOT NULL, origin_key TEXT NOT NULL,
+					PRIMARY KEY (origin_key, platform_message_id)
+				)
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(50, new Date().toISOString());
+		});
+	}
+	if (current < 51) {
+		// Native continuous-coverage checkpoints persist monitor metadata that schema-50
+		// binaries reject and can terminalize during recovery, so fence them explicitly.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(51, new Date().toISOString());
+		});
+	}
+	if (current < 52) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS work_queue (
+					id TEXT PRIMARY KEY,
+					conversation_origin_key TEXT NOT NULL,
+					name TEXT NOT NULL,
+					text TEXT NOT NULL,
+					cwd TEXT,
+					repo TEXT,
+					base_ref TEXT,
+					model TEXT,
+					notify_origin_key TEXT,
+					state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+					lane_attempt_name TEXT,
+					created_at TEXT NOT NULL,
+					last_error TEXT,
+					UNIQUE(conversation_origin_key, name)
+				);
+				CREATE TABLE IF NOT EXISTS work_queue_limit (
+					conversation_origin_key TEXT PRIMARY KEY,
+					"limit" INTEGER NOT NULL DEFAULT 4
+				);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(52, new Date().toISOString());
+		});
+	}
+	if (current < 53) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE work_queue_v53 (
+					id TEXT PRIMARY KEY,
+					conversation_origin_key TEXT NOT NULL,
+					name TEXT NOT NULL,
+					text TEXT NOT NULL,
+					cwd TEXT,
+					repo TEXT,
+					base_ref TEXT,
+					model TEXT,
+					notify_origin_key TEXT,
+					state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+					lane_attempt_name TEXT,
+					created_at TEXT NOT NULL,
+					last_error TEXT
+				);
+				INSERT INTO work_queue_v53 SELECT * FROM work_queue;
+				DROP TABLE work_queue;
+				ALTER TABLE work_queue_v53 RENAME TO work_queue;
+				CREATE UNIQUE INDEX work_queue_active_name ON work_queue(conversation_origin_key, name) WHERE state = 'queued';
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(53, new Date().toISOString());
 		});
 	}
 }
