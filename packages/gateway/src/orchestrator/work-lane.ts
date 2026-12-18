@@ -144,6 +144,12 @@ const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
+
+/** Platform metadata must establish a private destination before routing hold state into it. */
+function isPrivatePersonaDestination(origin: OriginRef): boolean {
+	if (origin.kind === "dm" || origin.kind === "loopback") return true;
+	return origin.platform === "discord" && origin.kind === "thread" && origin.threadVisibility === "private";
+}
 /** Re-steers on red PR checks before the lane settles failed (#481). */
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
 /** How long a lane may wait in awaiting_checks before it settles with a timeout. */
@@ -788,6 +794,7 @@ export class WorkLaneManager {
 						source: "lane_report",
 					}),
 				);
+				this.#db.work.recordLaneReportSource(tx, admission.row.messageId, settled.runtime.jobId);
 			}
 			for (const payload of [settled.fallbackPayload, settled.childFallback]) {
 				if (!payload) continue;
@@ -2282,8 +2289,11 @@ export class WorkLaneManager {
 					// Pending hold notices and attempt reports linked to this lane must
 					// not dispatch later around a disposed lane after its owner rebinds.
 					const reportIds = [
-						...(job.holdEvents ?? []).map((event) => event.id),
-						...job.attempts.map((attempt) => workAttemptReportId(this.#db.instanceId, job.jobId, attempt.opRef)),
+						...new Set([
+							...job.attempts.map((attempt) => workAttemptReportId(this.#db.instanceId, job.jobId, attempt.opRef)),
+							...(job.holdEvents ?? []).map((event) => event.id),
+							...(job.holdReportIds ?? []),
+						]),
 					];
 					if (reportIds.length > 0) {
 						this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
@@ -4079,6 +4089,7 @@ export class WorkLaneManager {
 							source: "lane_report",
 						}),
 					);
+					this.#db.work.recordLaneReportSource(tx, reportId, job.jobId);
 					return { persona: parent.originKey };
 				}
 				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId) };
@@ -4159,7 +4170,12 @@ export class WorkLaneManager {
 		const json = this.#db.work.laneJobJson(job.jobId);
 		const previous = json === undefined ? undefined : parseLaneJobRecord(json);
 		const history = previous?.holdEvents ?? job.holdEvents ?? [];
-		const retained = history.length ? { ...job, holdEvents: history } : job;
+		const priorTracked =
+			previous?.holdReportIds ??
+			job.holdReportIds ??
+			history.filter((event) => event.routing === "admitted").map((event) => event.id);
+		const retainedSeed = history.length ? { ...job, holdEvents: history } : job;
+		const retained = priorTracked.length ? { ...retainedSeed, holdReportIds: priorTracked } : retainedSeed;
 		if (job.state !== "awaiting_operator" && job.state !== "stalled") return retained;
 		const last = job.attempts.at(-1);
 		const existing = previous?.state === job.state ? history.at(-1) : undefined;
@@ -4167,9 +4183,18 @@ export class WorkLaneManager {
 			// Recovery or settlement may backfill a pre-upgrade open attempt.
 			// Never announce completed historical holds or unrelated attempts.
 			const prior = previous.attempts.at(-1);
-			if (!runtime || runtime.opRef !== last?.opRef) return retained;
-			if (existing ? existing.opRef !== runtime.opRef : prior?.opRef !== runtime.opRef || prior.endedAt !== undefined)
-				return retained;
+			const legacyNoAttemptHold =
+				!runtime &&
+				last === undefined &&
+				existing === undefined &&
+				history.length === 0 &&
+				job.state === "awaiting_operator" &&
+				previous.attempts.length === 0;
+			if (!legacyNoAttemptHold) {
+				if (!runtime || runtime.opRef !== last?.opRef) return retained;
+				if (existing ? existing.opRef !== runtime.opRef : prior?.opRef !== runtime.opRef || prior.endedAt !== undefined)
+					return retained;
+			}
 		}
 		runtime ??= last ? this.#attemptByOpRef(last.opRef) : undefined;
 		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : null;
@@ -4218,23 +4243,33 @@ export class WorkLaneManager {
 			if (target && PERSONA_PARENT_PLATFORMS.includes(target.platform)) {
 				const parent = runtime?.parent;
 				const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
-				const origin = matchingParent?.origin ?? target;
-				// Keys omit visibility. Never allow synthetic thread fallback without explicit public visibility.
-				const deliveryOrigin =
-					origin.platform === "discord" && origin.kind === "thread" && !origin.threadVisibility
-						? { ...origin, threadVisibility: "private" }
-						: origin;
-				workAssert(
-					this.#db.inbox.enqueue(tx, {
-						messageId: id,
-						originKey: owner.originKey,
-						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
-						body: text,
-						receivedAt: job.updatedAt,
-						source: "lane_report",
-					}),
-				);
-				routing = "admitted";
+				let deliveryOrigin: OriginRef = matchingParent?.origin ?? target;
+				if (!matchingParent) {
+					const stored = this.#db.bindings.getOriginByKey(owner.originKey);
+					if (stored) {
+						try {
+							const admitted = validateOriginRef(stored as unknown as OriginRef);
+							if (originKey(admitted) === owner.originKey) deliveryOrigin = admitted;
+						} catch {
+							/* Unreadable stored metadata cannot establish a private destination. */
+						}
+					}
+				}
+				// Hold state may leave the private owner only when the platform contract proves it private.
+				if (isPrivatePersonaDestination(deliveryOrigin)) {
+					workAssert(
+						this.#db.inbox.enqueue(tx, {
+							messageId: id,
+							originKey: owner.originKey,
+							originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
+							body: text,
+							receivedAt: job.updatedAt,
+							source: "lane_report",
+						}),
+					);
+					this.#db.work.recordLaneReportSource(tx, id, job.jobId);
+					routing = "admitted";
+				}
 			}
 		} else if (
 			!privateReportId &&
@@ -4290,7 +4325,32 @@ export class WorkLaneManager {
 					console.error(`work_hold_nudge_failed reportId=${id}`);
 				});
 			});
-		return { ...retained, holdEvents: [...history, event].slice(-32) };
+		return this.#withOutstandingHoldReports(
+			retained,
+			[...history, event].slice(-32),
+			priorTracked,
+			routing === "admitted" ? id : undefined,
+		);
+	}
+	#withOutstandingHoldReports(
+		retained: LaneJobRecord,
+		holdEvents: NonNullable<LaneJobRecord["holdEvents"]>,
+		candidates: readonly string[],
+		admittedId: string | undefined,
+	): LaneJobRecord {
+		const ids = [...new Set(candidates)];
+		const outstanding = [
+			...new Set([...this.#db.inbox.cancelableLaneReportIds(ids), ...this.#db.work.cancelableLaneReportIds(ids)]),
+		];
+		// A report admitted later in the same transaction is not visible to the
+		// cancelable-row lookup yet, so retain its id unconditionally.
+		if (admittedId !== undefined && !outstanding.includes(admittedId)) outstanding.push(admittedId);
+		const { holdReportIds: _previous, ...base } = retained;
+		return {
+			...base,
+			holdEvents,
+			...(outstanding.length > 0 ? { holdReportIds: outstanding } : {}),
+		};
 	}
 	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
 	#holdFailedBind(name: string, cause: string): void {
@@ -4720,6 +4780,12 @@ export class WorkLaneManager {
 						console.error(`completion_check_resteer_abandon_failed name=${name} reason=${failureReason(error)}`);
 						return undefined;
 					}
+				}
+				// Pre-upgrade failed-bind holds have no attempt to observe. Give the
+				// active job one idempotent no_target receipt without inventing an owner.
+				if (job?.state === "awaiting_operator" && job.attempts.length === 0 && !job.holdEvents?.length) {
+					this.#putJob(name, job);
+					return;
 				}
 				if (!job || !open) return;
 				const runtime = this.#db.work.workAttemptGet(open.opRef);

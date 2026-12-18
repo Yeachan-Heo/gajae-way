@@ -125,6 +125,13 @@ export class Store {
 		return this.core.transaction(fn);
 	}
 
+	/** Pre-send boundary: fence disposed lane-report sources atomically with send intent. */
+	markSendAttempted(tx: WriteTx, opRef: string, contextMessageIds: readonly string[] = []): boolean {
+		const trigger = this.inbox.turnRow(opRef);
+		if (trigger?.source === "lane_report" && this.work.laneReportSourceDisposed(trigger.message_id)) return false;
+		return this.inbox.markSendAttempted(tx, opRef, contextMessageIds);
+	}
+
 	/**
 	 * Rebuild the work-attempt, lane-job and outbox projections from the journal alone. Rows that
 	 * already equal their latest journaled snapshot are left untouched; the counts are rows rewritten.

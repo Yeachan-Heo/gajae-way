@@ -1024,11 +1024,11 @@ test("response-only successor replacement preserves its original owner and null 
 	};
 	const f = await fixture(8, undefined, {
 		runPredecessor: true,
-		callerOriginKey: "discord/channel/caller-owner",
+		callerOriginKey: "discord/dm/caller-owner/peer=caller",
 		checkStatusClient: checks,
 	});
 	const other = crypto.randomUUID();
-	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord/channel/other-caller", other));
+	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord/dm/other-caller/peer=caller", other));
 	const successor = await f.manager.start({ ...f.request(), callerSessionId: f.callerSessionId });
 	if (!successor.started) throw new Error("successor held");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
@@ -1062,10 +1062,12 @@ test("response-only successor replacement preserves its original owner and null 
 	});
 	const inbox = f.db.core
 		.collectOpenWork("all")
-		.inbound.filter((row) => row.originKey === "discord/channel/caller-owner" && row.state === "pending");
+		.inbound.filter((row) => row.originKey === "discord/dm/caller-owner/peer=caller" && row.state === "pending");
 	expect(inbox.filter((row) => row.messageId === holdEvent?.id && row.source === "lane_report")).toHaveLength(1);
 	expect(inbox.filter((row) => row.messageId !== holdEvent?.id)).toHaveLength(0);
-	expect(f.db.inbox.pendingOldest("discord/channel/caller-owner")?.body).not.toContain("private replacement answer");
+	expect(f.db.inbox.pendingOldest("discord/dm/caller-owner/peer=caller")?.body).not.toContain(
+		"private replacement answer",
+	);
 	expect(f.db.inbox.pendingCount("discord/channel/recovery-owner")).toBe(0);
 	expect(f.notices).toEqual([]);
 	expect(f.db.work.workAttemptGet(f.first.opRef)).toMatchObject({

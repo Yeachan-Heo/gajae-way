@@ -1052,9 +1052,28 @@ export class InboxGroup {
 	}
 
 	/**
-	 * Persistently cancels pending, unbound lane-report rows for a disposed
-	 * lane's hold events. Marking them done removes them from pending-origin
-	 * recovery and inbox dispatch and makes bindTurn reject them.
+	 * Lane-report rows still eligible for disposal cancellation: unbound rows and
+	 * bound triggers whose send intent was never stamped.
+	 */
+	cancelableLaneReportIds(messageIds: readonly string[]): readonly string[] {
+		const ids = [...new Set(messageIds)];
+		if (ids.length === 0) return [];
+		const placeholders = ids.map(() => "?").join(", ");
+		return (
+			this.#db
+				.prepare(
+					`SELECT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+				)
+				.all(...ids) as Array<{ message_id: string }>
+		).map((row) => row.message_id);
+	}
+
+	/**
+	 * Persistently cancels pending lane-report rows for a disposed lane's hold
+	 * reports and attempt reports, including triggers already bound by a persona
+	 * consumer that has not yet stamped send intent. Marking them done and
+	 * finishing any unsubmitted bound trigger removes them from pending-origin
+	 * recovery and inbox dispatch and makes bindTurn/markSendAttempted reject them.
 	 */
 	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
 		const ids = [...new Set(messageIds)];
@@ -1062,7 +1081,7 @@ export class InboxGroup {
 		const placeholders = ids.map(() => "?").join(", ");
 		return this.#db
 			.prepare(
-				`UPDATE inbound_messages SET state = 'done' WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND turn_state IS NULL`,
+				`UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
 			)
 			.run(tx, ...ids).changes;
 	}

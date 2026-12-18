@@ -1525,6 +1525,33 @@ export class WorkGroup {
 		return this.#laneReportGetInside(reportId);
 	}
 
+	/** Associates an inbox lane report with its source lane so pre-send fences can recheck disposal. */
+	recordLaneReportSource(tx: WriteTx, reportId: string, jobId: string): void {
+		this.#core.assertActive(tx);
+		this.#core.metaSet(`lane-report-source:${reportId}`, jobId);
+	}
+
+	/** True only when this report's source lane is durably disposed. */
+	laneReportSourceDisposed(reportId: string): boolean {
+		const jobId = this.#core.metaGet(`lane-report-source:${reportId}`);
+		if (jobId === undefined) return false;
+		const row = this.#db.prepare("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId) as {
+			state: string;
+		} | null;
+		return row?.state === "disposed";
+	}
+
+	cancelableLaneReportIds(reportIds: readonly string[]): readonly string[] {
+		const ids = [...new Set(reportIds)];
+		if (ids.length === 0) return [];
+		const placeholders = ids.map(() => "?").join(", ");
+		return (
+			this.#db
+				.prepare(`SELECT report_id FROM lane_reports WHERE report_id IN (${placeholders}) AND state = 'pending'`)
+				.all(...ids) as Array<{ report_id: string }>
+		).map((row) => row.report_id);
+	}
+
 	laneReportsByParent(parentName: string): readonly LaneReportRow[] {
 		return (
 			this.#db

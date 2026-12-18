@@ -53,9 +53,11 @@ test("#934 private hold receipts round-trip without granting continuation author
 		routing: "no_target",
 		routingFailure: "owner_missing",
 	} as const;
-	const saved = { ...record(), state: "awaiting_operator", holdEvents: [event] };
+	const trackedId = `lane-report-${"b".repeat(64)}`;
+	const saved = { ...record(), state: "awaiting_operator", holdEvents: [event], holdReportIds: [trackedId] };
 	const parsed = parseLaneJobRecord(JSON.stringify(saved));
 	expect(parsed.holdEvents).toEqual([event]);
+	expect(parsed.holdReportIds).toEqual([trackedId]);
 	expect(planContinuation({ ...planInput(), record: parsed }).action).toBe("hold_for_operator");
 	for (const invalid of [
 		{ ...event, routing: "admitted", routingFailure: undefined },
@@ -65,6 +67,8 @@ test("#934 private hold receipts round-trip without granting continuation author
 	])
 		expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdEvents: [invalid] }))).toThrow();
 	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdEvents: [event, event] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdReportIds: [trackedId, trackedId] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdReportIds: ["not-a-report"] }))).toThrow();
 });
 
 function repo(overrides: Partial<RepositoryFacts> = {}): RepositoryFacts {
