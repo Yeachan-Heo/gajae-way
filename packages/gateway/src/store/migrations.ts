@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 55;
+export const LATEST_SCHEMA_VERSION = 57;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1249,15 +1249,9 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 55) {
-		// Marker only: schema-54 gateways accept the database but do not record
-		// operator-retry provenance, so a rollback could otherwise write retries
-		// that a later upgrade's one-time backfill cannot distinguish. Commit the
-		// backfill and fence atomically so an interrupted upgrade cannot leave the
-		// completion marker without the fence.
 		// Late-answer callbacks replay after a crash before watch cleanup; the
 		// dedupe key makes their recall insertion idempotent.
 		host.withTransaction(() => {
-			if (monitorRetryProvenanceBackfillNeeded(host)) backfillMonitorRetryProvenance(host);
 			// Minimal fixtures can reach v55 without the v3 recall table. Production
 			// databases that already have it keep their rows and gain the column below.
 			host.database.execute(
@@ -1278,7 +1272,20 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(55, new Date().toISOString());
 		});
-	} else if (monitorRetryProvenanceBackfillNeeded(host)) {
-		host.withTransaction(() => backfillMonitorRetryProvenance(host));
+	}
+	if (current < 57) {
+		// Marker only: schema-55 gateways accept the database but do not record
+		// operator-retry provenance, so a rollback could otherwise write retries
+		// that a later upgrade's one-time backfill cannot distinguish. Commit the
+		// backfill and fence atomically so an interrupted upgrade cannot leave the
+		// completion marker without the fence. Schema 56 is reserved for PR #946;
+		// this gate covers dev-55 databases (and future 56 databases) without
+		// requiring a contiguous version row.
+		host.withTransaction(() => {
+			if (monitorRetryProvenanceBackfillNeeded(host)) backfillMonitorRetryProvenance(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(57, new Date().toISOString());
+		});
 	}
 }

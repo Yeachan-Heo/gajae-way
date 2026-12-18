@@ -106,7 +106,11 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 				.query("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)")
 				.run("origin", "{}", "second", "now", "key"),
 		).toThrow();
-		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[54], [55]]);
+		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[54],
+			[55],
+			[57],
+		]);
 	} finally {
 		missing.close();
 	}

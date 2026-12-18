@@ -2622,10 +2622,17 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			previousStage: "failed_no_retry",
 		});
 		if (upgrade) {
-			// Base persisted the reset and saved turn but neither upgrade marker.
+			// A dev schema-55 base persisted the reset and saved turn but neither
+			// upgrade marker (schema 57 adds both atomically).
 			await propagator.drain();
 			db.core.metaDelete(`monitor_operator_retry:${eventId}`);
 			db.core.metaDelete("monitor_retry_budget_upgrade_v1");
+			const legacy = new Database(join(home, "gateway.db"));
+			try {
+				legacy.exec("DELETE FROM schema_migrations WHERE version > 55");
+			} finally {
+				legacy.close();
+			}
 			db.close();
 			database = await Store.open(join(home, "gateway.db"));
 			db = database;

@@ -359,7 +359,7 @@ test("schema 51 fences native continuous checkpoint state and preserves open eve
 	}
 });
 
-test("schema 55 is a marker-only fence for operator-retry provenance", async () => {
+test("schema 57 is a marker-only fence for operator-retry provenance", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -369,11 +369,14 @@ test("schema 55 is a marker-only fence for operator-retry provenance", async () 
 		store.close();
 		const raw = new Database(path);
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
-		raw.exec("DELETE FROM schema_migrations WHERE version = 55");
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 57").get()).toEqual({ present: 1 });
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toBeNull();
+		raw.exec("DELETE FROM schema_migrations WHERE version = 57");
 		raw.close();
 		const upgraded = await Store.open(path);
 		try {
-			expect(upgraded.schemaVersion).toBe(55);
+			expect(upgraded.schemaVersion).toBe(57);
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(upgraded.core.metaGet("monitor_operator_retry:event-1")).toBe("2030-01-01T00:00:00.000Z");
 		} finally {
 			upgraded.close();
@@ -383,7 +386,7 @@ test("schema 55 is a marker-only fence for operator-retry provenance", async () 
 	}
 });
 
-test("schema 55 commit is atomic with the retry-provenance backfill fence", async () => {
+test("schema 57 commit is atomic with the retry-provenance backfill fence from dev schema 55", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-backfill-fence-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -415,23 +418,34 @@ test("schema 55 commit is atomic with the retry-provenance backfill fence", asyn
 			initial.close();
 		}
 
-		// Simulate a schema-54 database whose schema-55 upgrade is interrupted after
-		// the backfill would have run but before the rollback fence commits.
+		// Simulate a dev schema-55 database (already carrying schema 55's recall
+		// dedupe key) whose schema-57 upgrade is interrupted after the backfill
+		// would have run but before the rollback fence commits.
 		const interrupting = new Database(path);
 		interrupting.exec(`
-			DELETE FROM schema_migrations WHERE version = 55;
+			DELETE FROM schema_migrations WHERE version = 57;
 			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
 			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
-			CREATE TRIGGER interrupt_schema_55 BEFORE INSERT ON schema_migrations
-			WHEN NEW.version = 55
-			BEGIN SELECT RAISE(ABORT, 'interrupted before schema 55 fence'); END;
+			CREATE TRIGGER interrupt_schema_57 BEFORE INSERT ON schema_migrations
+			WHEN NEW.version = 57
+			BEGIN SELECT RAISE(ABORT, 'interrupted before schema 57 fence'); END;
 		`);
 		interrupting.close();
-		await expect(Store.open(path)).rejects.toThrow("interrupted before schema 55 fence");
+		const atDev55 = new Database(path, { readonly: true });
+		try {
+			expect(atDev55.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 55 });
+			expect(atDev55.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({
+				present: 1,
+			});
+			expect(atDev55.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toBeNull();
+		} finally {
+			atDev55.close();
+		}
+		await expect(Store.open(path)).rejects.toThrow("interrupted before schema 57 fence");
 
 		const interrupted = new Database(path, { readonly: true });
 		try {
-			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 54 });
+			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 55 });
 			expect(
 				interrupted.query("SELECT value FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get(),
 			).toBeNull();
@@ -442,12 +456,12 @@ test("schema 55 commit is atomic with the retry-provenance backfill fence", asyn
 			interrupted.close();
 		}
 
-		// A schema-54 binary can still start now and retry the event without
+		// A dev schema-55 binary can still start now and retry the event without
 		// writing a per-event provenance marker.
 		const baseRetryAt = "2030-12-01T01:00:00.000Z";
 		const base = new Database(path);
 		try {
-			base.exec("DROP TRIGGER interrupt_schema_55");
+			base.exec("DROP TRIGGER interrupt_schema_57");
 			base
 				.query("UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, updated_at = ? WHERE event_id = ?")
 				.run(baseRetryAt, eventId);
@@ -457,7 +471,7 @@ test("schema 55 commit is atomic with the retry-provenance backfill fence", asyn
 
 		const upgraded = await Store.open(path);
 		try {
-			expect(upgraded.schemaVersion).toBe(55);
+			expect(upgraded.schemaVersion).toBe(57);
 			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
 			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(baseRetryAt);
 			const row = upgraded.monitors.eventGet(eventId);
@@ -465,6 +479,14 @@ test("schema 55 commit is atomic with the retry-provenance backfill fence", asyn
 			expect(row && upgraded.monitors.scheduledRetrySlot(row)).toBeUndefined();
 		} finally {
 			upgraded.close();
+		}
+		const migrated = new Database(path, { readonly: true });
+		try {
+			expect(
+				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
+			).toEqual([[55], [57]]);
+		} finally {
+			migrated.close();
 		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
