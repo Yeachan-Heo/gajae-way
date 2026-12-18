@@ -759,6 +759,37 @@ function agentRunOwedValue(sessionId: string, epoch: number, opRef: string): str
 	return JSON.stringify([sessionId, epoch, opRef]);
 }
 
+function pendingAutonomousCompletionKey(originKey: string): string {
+	return `agent_run_pending:${originKey}`;
+}
+
+function pendingAutonomousCompletionValue(completion: PendingAutonomousCompletion): string {
+	return JSON.stringify([completion.sessionId, completion.epoch, completion.batchId, completion.observedAt]);
+}
+
+function parsePendingAutonomousCompletion(value: string | undefined): PendingAutonomousCompletion | undefined {
+	if (value === undefined) return undefined;
+	try {
+		const parsed: unknown = JSON.parse(value);
+		if (
+			Array.isArray(parsed) &&
+			parsed.length === 4 &&
+			typeof parsed[0] === "string" &&
+			parsed[0].length > 0 &&
+			typeof parsed[1] === "number" &&
+			Number.isSafeInteger(parsed[1]) &&
+			typeof parsed[2] === "string" &&
+			parsed[2].length > 0 &&
+			typeof parsed[3] === "number" &&
+			Number.isFinite(parsed[3])
+		)
+			return { sessionId: parsed[0], epoch: parsed[1], batchId: parsed[2], observedAt: parsed[3] };
+	} catch {
+		/* malformed provenance is ignored */
+	}
+	return undefined;
+}
+
 /** The yielded turn's op-ref when `value` is owed by this session and epoch. */
 function agentRunOwedOpRef(value: string | undefined, sessionId: string, epoch: number): string | undefined {
 	if (value === undefined) return undefined;
@@ -1326,14 +1357,34 @@ type AgentRunObserver = {
 	noticeTimer?: unknown;
 	/** The pending end was inferred from host state, not observed; an owed report confirms it first (#993). */
 	inferredEnd?: boolean;
+	/** Attached before the global discovery snapshot only to observe lifecycle ends during its wait. */
+	discovery?: boolean;
 };
 
-/** Autonomous completion observed while recovery discovery was pending. */
+/** Snapshot idle observation retained across a deferred discovery retry. */
 type ObserverDiscoveryCompletion = {
 	readonly sessionId: string;
 	readonly epoch: number;
 	readonly generation: number;
 	readonly idleAt: number;
+};
+
+/** Run-specific active evidence for an autonomous completion during discovery. */
+type ObserverDiscoveryActive = {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly generation: number;
+	readonly turnSerial: number;
+	readonly activeAt: number;
+	readonly hostIncarnation?: string;
+};
+
+/** Durable provenance of an observed autonomous end, replayed after a restart. */
+type PendingAutonomousCompletion = {
+	readonly sessionId: string;
+	readonly epoch: number;
+	readonly batchId: string;
+	readonly observedAt: number;
 };
 
 export interface PersonaSessionManagerOptions {
@@ -1975,6 +2026,13 @@ export class PersonaSessionManager {
 		// Capture bindings before the read; an epoch or broker change makes the hint
 		// unusable. This local snapshot is discarded at the end of this pass.
 		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
+		// Attach inactive discovery observers before the global snapshot wait: an
+		// autonomous run that ends while the list is in flight must leave durable
+		// lifecycle-end provenance rather than disappear before an observer exists.
+		for (const actor of actors) {
+			if (!bindings.get(actor.originKey)) continue;
+			await actor.enqueue(async () => await actor.armObserverDiscovery());
+		}
 		const generation = this.brokerGeneration;
 		let discoveryFailure: { readonly error: unknown } | undefined;
 		try {
@@ -1990,7 +2048,7 @@ export class PersonaSessionManager {
 					if (generation !== this.brokerGeneration) break;
 					const before = bindings.get(actor.originKey);
 					if (!before) continue;
-					const current = actor.observerDiscoveryBinding();
+					const current = actor.observerDiscoveryIdentity();
 					if (current?.sessionId !== before.sessionId || current.epoch !== before.epoch) continue;
 					const idleAt = inactive.get(before.sessionId);
 					if (idleAt !== undefined) actor.recordObserverDiscoverySnapshot(before, idleAt);
@@ -2542,8 +2600,10 @@ class OriginActor {
 	#observerDiscoverySince: number | undefined;
 	/** Gateway-owned turn generation; any turn change invalidates idle-stamp evidence. */
 	#observerDiscoveryTurnSerial = 0;
-	/** Snapshot/observation proof retained while discovery is deferred or the host is unreachable. */
+	/** Snapshot observation retained while discovery is deferred or the host is unreachable. */
 	#observerDiscoveryCompleted: ObserverDiscoveryCompletion | undefined;
+	/** Same-host active observation that can turn a later idle read into completion provenance. */
+	#observerDiscoveryActive: ObserverDiscoveryActive | undefined;
 	#turnSerial = 0;
 	/** The session whose host this origin counts as holding; cleared when that host is ended. */
 	#hostSessionId: string | undefined;
@@ -3197,6 +3257,7 @@ class OriginActor {
 
 	async recover(): Promise<void> {
 		this.#recoveryScanned = true;
+		this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
 		const turns = this.#manager.database.inbox.nonterminalTurns(this.originKey);
@@ -5339,6 +5400,7 @@ class OriginActor {
 		this.#observerDiscoverySince = binding ? this.#manager.now() : undefined;
 		this.#observerDiscoveryTurnSerial = this.#turnSerial;
 		this.#observerDiscoveryCompleted = undefined;
+		this.#observerDiscoveryActive = undefined;
 	}
 
 	clearObserverDiscoveryPending(): void {
@@ -5346,6 +5408,7 @@ class OriginActor {
 		this.#observerDiscoverySnapshotSkipped = false;
 		this.#observerDiscoverySince = undefined;
 		this.#observerDiscoveryCompleted = undefined;
+		this.#observerDiscoveryActive = undefined;
 	}
 
 	recordObserverDiscoverySnapshot(
@@ -5364,10 +5427,47 @@ class OriginActor {
 	}
 
 	observerDiscoveryBinding(): { sessionId: string; epoch: number } | undefined {
-		if (this.#observer || this.#current || this.#manager.database.inbox.nonterminalTurns(this.originKey).length > 0)
-			return undefined;
+		if (this.#current || this.#manager.database.inbox.nonterminalTurns(this.originKey).length > 0) return undefined;
+		const observer = this.#observer;
+		const discoveryOnly =
+			observer !== undefined && observer.discovery === true && !observer.active && observer.firstEndAt === undefined;
+		if (observer && !discoveryOnly) return undefined;
+		return this.observerDiscoveryIdentity();
+	}
+
+	/** The stored binding identity, independent of observer ownership. */
+	observerDiscoveryIdentity(): { sessionId: string; epoch: number } | undefined {
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
 		return binding?.sessionId ? { sessionId: binding.sessionId, epoch: binding.epoch } : undefined;
+	}
+
+	/** Attach an inactive discovery observer before the global snapshot waits, so a run ending during it is observed. */
+	async armObserverDiscovery(): Promise<void> {
+		if (this.#current || this.#stopped || this.#observer) return;
+		const binding = this.observerDiscoveryBinding();
+		if (!binding) return;
+		this.#armObserver(binding.sessionId, binding.epoch, undefined, "discovery", false);
+		const observer = this.#observer as AgentRunObserver | undefined;
+		if (!observer || observer.sessionId !== binding.sessionId || observer.epoch !== binding.epoch) return;
+		observer.discovery = true;
+		try {
+			const tail = await this.#attachTail(binding.sessionId, binding.epoch, false, true);
+			if ((this.#observer as AgentRunObserver | undefined) === observer && !observer.tail) {
+				observer.tail = tail;
+				tail.setObserving(true);
+			} else await tail.close();
+		} catch (error) {
+			this.#manager.log(
+				`agent_run_observer_lost origin=${this.originKey} session=${binding.sessionId} reason=discovery_attach detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
+	}
+
+	async #closeDiscoveryObserver(reason: string): Promise<void> {
+		const observer = this.#observer;
+		if (!observer?.discovery || observer.active || observer.firstEndAt !== undefined) return;
+		await this.#closeObserver(reason);
 	}
 
 	#observerDiscoveryCompletionFor(binding: {
@@ -5388,16 +5488,61 @@ class OriginActor {
 		return evidence;
 	}
 
+	#recordObserverDiscoveryActive(sessionId: string, epoch: number, activeAt: number, hostIncarnation?: string): void {
+		if (!this.#observerDiscoveryPending || this.#observerDiscoveryTurnSerial !== this.#turnSerial) return;
+		if (this.#observerDiscoveryActive?.sessionId === sessionId && this.#observerDiscoveryActive.epoch === epoch) {
+			if (
+				this.#observerDiscoveryActive.generation === this.#manager.brokerGeneration &&
+				this.#observerDiscoveryActive.hostIncarnation === hostIncarnation
+			)
+				return;
+		}
+		this.#observerDiscoveryActive = {
+			sessionId,
+			epoch,
+			generation: this.#manager.brokerGeneration,
+			turnSerial: this.#turnSerial,
+			activeAt,
+			...(hostIncarnation === undefined ? {} : { hostIncarnation }),
+		};
+	}
+
+	#hasObserverDiscoveryActiveEvidence(
+		binding: { readonly sessionId: string; readonly epoch: number },
+		live: { readonly hostIncarnation?: string },
+	): boolean {
+		const evidence = this.#observerDiscoveryActive;
+		if (!evidence) return false;
+		if (
+			evidence.sessionId !== binding.sessionId ||
+			evidence.epoch !== binding.epoch ||
+			evidence.generation !== this.#manager.brokerGeneration ||
+			evidence.turnSerial !== this.#turnSerial
+		)
+			return false;
+		if (
+			evidence.hostIncarnation !== undefined &&
+			live.hostIncarnation !== undefined &&
+			evidence.hostIncarnation !== live.hostIncarnation
+		)
+			return false;
+		return true;
+	}
+
 	#completedWhileDiscovering(
+		binding: { readonly sessionId: string; readonly epoch: number },
 		activity: { readonly state: string; readonly at: number } | undefined,
 		discoverySince: number | undefined,
 		discoveryTurnSerial: number,
+		live: { readonly hostIncarnation?: string },
 	): boolean {
 		return (
 			activity?.state === "idle" &&
 			discoverySince !== undefined &&
 			discoveryTurnSerial === this.#turnSerial &&
-			activity.at >= discoverySince
+			activity.at >= discoverySince &&
+			activity.at >= (this.#observerDiscoveryActive?.activeAt ?? activity.at) &&
+			this.#hasObserverDiscoveryActiveEvidence(binding, live)
 		);
 	}
 
@@ -5423,6 +5568,7 @@ class OriginActor {
 		this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover", false);
 		const observer = this.#observer;
 		if (!observer) return true;
+		observer.discovery = false;
 		observer.active = true;
 		this.#observerLifecycle("agent_end");
 		const persisted = await this.#persistObserverNoticeBeforeClose(observer);
@@ -5431,7 +5577,9 @@ class OriginActor {
 	}
 
 	async recoverObserver(skipDiscovery = false): Promise<boolean> {
-		if (this.#observer || this.#current) return true;
+		if (this.#current) return true;
+		const existing = this.#observer;
+		if (existing && !existing.discovery) return true;
 		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
 		const owedKey = agentRunOwedKey(this.originKey);
 		const owed = this.#manager.database.core.metaGet(owedKey);
@@ -5439,17 +5587,24 @@ class OriginActor {
 		if (owed !== undefined && owedOpRef === undefined) this.#manager.database.core.metaDelete(owedKey);
 		// An unsettled yielded turn re-derives its yield when it recovers; observation starts once it settles.
 		const owedHere = owedOpRef !== undefined && !this.#owedTurnUnsettled(owedOpRef);
-		if (!binding?.sessionId) return true;
-		const snapshotCompletion = this.#observerDiscoveryCompletionFor(binding);
-		if (!this.#manager.port.liveness) return true;
-		// Snapshot completion is only a reason not to skip exact discovery: current
-		// liveness, activity and running jobs are revalidated below before any
-		// completion is synthesized or persisted. A session that resumed into new
-		// work after the list was captured must be observed, not closed. Skipping
-		// from snapshot membership alone is not verification, so it keeps the
-		// pending fence until an exact read settles it.
-		if (skipDiscovery && !snapshotCompletion && !owedHere && this.observerDiscoveryBinding()) {
+		if (!binding?.sessionId) {
+			await this.#closeDiscoveryObserver("binding_changed");
+			return true;
+		}
+		if (existing && (existing.sessionId !== binding.sessionId || existing.epoch !== binding.epoch)) {
+			await this.#closeObserver("binding_changed");
+		}
+		const snapshotObservation = this.#observerDiscoveryCompletionFor(binding);
+		if (!this.#manager.port.liveness) {
+			await this.#closeDiscoveryObserver("discovery_pending");
+			return true;
+		}
+		// Snapshot membership is only a hint: an entry from before discovery
+		// started can skip exact reads, while a fresh idle stamp may be a run or
+		// same-session resume after that stamp and must be revalidated exactly.
+		if (skipDiscovery && !snapshotObservation && !owedHere && this.observerDiscoveryBinding()) {
 			this.#observerDiscoverySnapshotSkipped = true;
+			await this.#closeDiscoveryObserver("discovery_deferred");
 			return false;
 		}
 		const discoverySince = this.#observerDiscoverySince;
@@ -5461,22 +5616,62 @@ class OriginActor {
 			const confirmedLive = live.live === true && !live.disowned;
 			const completedWhileDiscovering =
 				(confirmedLive || confirmedHostExit) &&
-				this.#completedWhileDiscovering(live.activity, discoverySince, discoveryTurnSerial);
+				this.#completedWhileDiscovering(binding, live.activity, discoverySince, discoveryTurnSerial, live);
 			if (confirmedHostExit) this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
+			const observedDiscoveryEnd = existing?.discovery === true && existing.firstEndAt !== undefined;
 			if (!confirmedLive) {
+				if (observedDiscoveryEnd) {
+					const observer = this.#observer;
+					if (observer?.firstEndAt !== undefined) {
+						if (confirmedHostExit || live.disowned) {
+							observer.discovery = false;
+							const persisted = await this.#persistObserverNoticeBeforeClose(observer);
+							await this.#closeObserver("host_terminated");
+							if (persisted) this.#observerDiscoveryCompleted = undefined;
+							return persisted;
+						}
+						// Unknown liveness is not completion authority: keep the durable
+						// completion intent for retry or replay across restart.
+						await this.#closeObserver("discovery_pending");
+						return false;
+					}
+				}
+				if (completedWhileDiscovering) {
+					this.#observerDiscoveryCompleted = {
+						sessionId: binding.sessionId,
+						epoch: binding.epoch,
+						generation: this.#manager.brokerGeneration,
+						idleAt: live.activity!.at,
+					};
+					const persisted = await this.#completeObserverDiscovery(binding);
+					if (persisted) this.#observerDiscoveryCompleted = undefined;
+					return persisted;
+				}
+				if (confirmedHostExit && snapshotObservation) {
+					// A confirmed exit that omits exact activity cannot validate the
+					// retained snapshot proof. Consume it only with same-host run
+					// provenance; otherwise keep pending state for a later retry.
+					if (this.#hasObserverDiscoveryActiveEvidence(binding, live)) {
+						const persisted = await this.#completeObserverDiscovery(binding);
+						if (persisted) this.#observerDiscoveryCompleted = undefined;
+						return persisted;
+					}
+					await this.#closeDiscoveryObserver("discovery_pending");
+					return false;
+				}
 				// Unknown or non-exclusive liveness is not completion evidence and
 				// keeps discovery pending for retry; disowned or confirmed host exit
 				// leaves no host to discover.
-				if (!completedWhileDiscovering) return confirmedHostExit || live.disowned;
-				this.#observerDiscoveryCompleted = {
-					sessionId: binding.sessionId,
-					epoch: binding.epoch,
-					generation: this.#manager.brokerGeneration,
-					idleAt: live.activity!.at,
-				};
-				const persisted = await this.#completeObserverDiscovery(binding);
-				if (persisted) this.#observerDiscoveryCompleted = undefined;
-				return persisted;
+				await this.#closeDiscoveryObserver("discovery_settled");
+				return confirmedHostExit || live.disowned;
+			}
+			if (active) {
+				this.#recordObserverDiscoveryActive(
+					binding.sessionId,
+					binding.epoch,
+					live.activity?.at ?? this.#manager.now(),
+					live.hostIncarnation,
+				);
 			}
 			let jobs = false;
 			try {
@@ -5486,12 +5681,26 @@ class OriginActor {
 			} catch {
 				jobs = true;
 			}
-			if (!jobs && !active && !completedWhileDiscovering && !owedHere && !snapshotCompletion) return true;
-			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
-			if (active || completedWhileDiscovering) this.#observer!.active = true;
+			if (observedDiscoveryEnd) {
+				const observer = this.#observer;
+				if (observer?.firstEndAt !== undefined) {
+					observer.discovery = false;
+					return true;
+				}
+			}
+			if (!jobs && !active && !completedWhileDiscovering && !owedHere) {
+				await this.#closeDiscoveryObserver("discovery_settled");
+				return true;
+			}
+			if (!this.#observer || this.#observer.sessionId !== binding.sessionId || this.#observer.epoch !== binding.epoch)
+				this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
+			const observer = this.#observer;
+			if (!observer) return true;
+			observer.discovery = false;
+			if (active || completedWhileDiscovering) observer.active = true;
 			if (completedWhileDiscovering) this.#observerLifecycle("agent_end");
 			// Nothing was watching while the gateway was down.
-			if (owedHere) this.#observer!.lost = true;
+			if (owedHere) observer.lost = true;
 			await this.sweepObserver(this.#manager.now());
 			return true;
 		} catch (error) {
@@ -5501,6 +5710,7 @@ class OriginActor {
 			);
 			// An uninspectable host may become readable again; keep the observation
 			// window so a completion that lands meanwhile is not forgotten.
+			await this.#closeDiscoveryObserver("discovery_pending");
 			return false;
 		}
 	}
@@ -5548,6 +5758,19 @@ class OriginActor {
 		if (closed) observer.tail = undefined;
 	}
 
+	#recordPendingAutonomousCompletion(observer: AgentRunObserver): void {
+		if (observer.firstEndAt === undefined || observer.batchId === undefined) return;
+		this.#manager.database.core.metaSet(
+			pendingAutonomousCompletionKey(this.originKey),
+			pendingAutonomousCompletionValue({
+				sessionId: observer.sessionId,
+				epoch: observer.epoch,
+				batchId: observer.batchId,
+				observedAt: observer.firstEndAt,
+			}),
+		);
+	}
+
 	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false, inferred = false): void {
 		const observer = this.#observer;
 		if (!observer) return;
@@ -5555,13 +5778,20 @@ class OriginActor {
 			if (!correlated) {
 				observer.active = true;
 				observer.tail?.setObserving(true);
+				this.#recordObserverDiscoveryActive(observer.sessionId, observer.epoch, this.#manager.now());
+				this.#manager.log(`agent_run_autonomous_start origin=${this.originKey} session=${observer.sessionId}`);
 			}
 			return;
 		}
 		if (!observer.active) {
-			if (!correlated)
-				this.#manager.log(`agent_run_unattributed_end origin=${this.originKey} session=${observer.sessionId}`);
-			return;
+			// An uncorrelated end on a discovery observer is an independently
+			// observed lifecycle end even when its start predates observation.
+			if (!correlated && observer.discovery === true) observer.active = true;
+			else {
+				if (!correlated)
+					this.#manager.log(`agent_run_unattributed_end origin=${this.originKey} session=${observer.sessionId}`);
+				return;
+			}
 		}
 		observer.active = false;
 		observer.lost = false;
@@ -5569,6 +5799,7 @@ class OriginActor {
 		observer.tail?.setObserving(true);
 		observer.firstEndAt ??= this.#manager.now();
 		observer.batchId ??= randomUUID();
+		this.#recordPendingAutonomousCompletion(observer);
 		this.#manager.log(`agent_run_autonomous_end origin=${this.originKey} session=${observer.sessionId}`);
 		if (observer.noticeTimer !== undefined) this.#manager.cancel(observer.noticeTimer);
 		observer.noticeTimer = this.#manager.schedule(() => {
@@ -5708,6 +5939,39 @@ class OriginActor {
 		observer.batchId = undefined;
 	}
 
+	/** Replay an observed autonomous end that was durably recorded before a restart. */
+	#replayPendingAutonomousCompletion(): void {
+		const key = pendingAutonomousCompletionKey(this.originKey);
+		const raw = this.#manager.database.core.metaGet(key);
+		if (raw === undefined) return;
+		const pending = parsePendingAutonomousCompletion(raw);
+		if (!pending) {
+			this.#manager.database.core.metaDelete(key);
+			return;
+		}
+		const binding = this.#manager.database.bindings.getSessionRecord(this.originKey);
+		if (
+			!binding?.sessionId ||
+			binding.sessionId !== pending.sessionId ||
+			binding.epoch !== pending.epoch ||
+			!this.#manager.database.bindings.getOriginByKey(this.originKey)
+		) {
+			this.#manager.database.core.metaDelete(key);
+			return;
+		}
+		const owedKey = agentRunOwedKey(this.originKey);
+		const owedOpRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), pending.sessionId, pending.epoch);
+		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) return;
+		try {
+			this.#enqueueAgentRunReport(pending.sessionId, pending.batchId, owedOpRef !== undefined, "agent_end");
+		} catch (error) {
+			this.#manager.log(
+				`agent_run_notice_failed origin=${this.originKey} session=${pending.sessionId} detail=${safeDiagnostic(error)}`,
+				"warn",
+			);
+		}
+	}
+
 	/** Queue the agent-run report, consuming owed debt in the same transaction. */
 	#enqueueAgentRunReport(sessionId: string, batchId: string, owed: boolean, reason: string): void {
 		const owedKey = agentRunOwedKey(this.originKey);
@@ -5719,9 +5983,14 @@ class OriginActor {
 			undefined,
 			this.#manager.database.inbox.latestHumanBody(this.originKey),
 		);
+		const pendingKey = pendingAutonomousCompletionKey(this.originKey);
 		const coalesced = this.#manager.database.transaction((tx) => {
 			if (owed) this.#manager.database.core.metaDelete(owedKey);
+			const pending = parsePendingAutonomousCompletion(this.#manager.database.core.metaGet(pendingKey));
+			if (pending?.sessionId === sessionId && pending.batchId === batchId)
+				this.#manager.database.core.metaDelete(pendingKey);
 			if (this.#manager.database.inbox.hasPendingAgentRunNotice(this.originKey)) return true;
+			if (this.#manager.database.inbox.messageExists(messageId)) return true;
 			const enqueued = this.#manager.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: this.originKey,
@@ -5743,6 +6012,9 @@ class OriginActor {
 	async sweepObserver(now: number): Promise<void> {
 		const observer = this.#observer;
 		if (!observer) return;
+		// A discovery-only observer is passive until exact discovery resolves it;
+		// polling it here would replace the snapshot optimization with cold reads.
+		if (observer.discovery && !observer.active && observer.firstEndAt === undefined) return;
 		if (this.#hostStopping(observer.sessionId)) {
 			await this.#closeObserver("host_terminated");
 			return;
@@ -5774,6 +6046,14 @@ class OriginActor {
 				return;
 			}
 			active = live?.activity?.state !== "idle";
+			if (active && live?.live === true && !live.disowned) {
+				this.#recordObserverDiscoveryActive(
+					observer.sessionId,
+					observer.epoch,
+					live.activity?.at ?? now,
+					live.hostIncarnation,
+				);
+			}
 			if ((!observer.tail || observer.lost) && active && live?.activity && !this.#current) {
 				// A start can fall in the disconnect gap. A working host with no
 				// gateway owner is sufficient to infer autonomous work in progress.
