@@ -5692,8 +5692,9 @@ class OriginActor {
 				await this.#closeDiscoveryObserver("discovery_settled");
 				return true;
 			}
-			if (!this.#observer || this.#observer.sessionId !== binding.sessionId || this.#observer.epoch !== binding.epoch)
-				this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
+			// Promote the pre-armed discovery observer to exact recovery observation
+			// (or arm one if none survived); #armObserver reuses a matching observer.
+			this.#armObserver(binding.sessionId, binding.epoch, undefined, "recover");
 			const observer = this.#observer;
 			if (!observer) return true;
 			observer.discovery = false;
@@ -5959,6 +5960,15 @@ class OriginActor {
 			this.#manager.database.core.metaDelete(key);
 			return;
 		}
+		// A live observer owns its delayed notice; replay only an orphaned completion
+		// (for example one recorded before a restart).
+		const observer = this.#observer;
+		if (
+			observer?.sessionId === pending.sessionId &&
+			observer.epoch === pending.epoch &&
+			observer.batchId === pending.batchId
+		)
+			return;
 		const owedKey = agentRunOwedKey(this.originKey);
 		const owedOpRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), pending.sessionId, pending.epoch);
 		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) return;
