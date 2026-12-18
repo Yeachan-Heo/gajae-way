@@ -38,6 +38,11 @@ export async function runBrokerHost(config: GatewayConfig): Promise<number> {
 		await recoverProvision(config.home, agentDir, lease);
 		const manifest = await readProvisionManifest(layout.brokerProvisionManifest);
 		if (!manifest) throw new BrokerAgentError("broker_agent_unprovisioned", "manifest is absent or invalid");
+		if (manifest.version !== 3)
+			throw new BrokerAgentError(
+				"broker_agent_unprovisioned",
+				`legacy broker manifest version ${String(manifest.version)} requires filtered re-provisioning`,
+			);
 		if (manifest.agentDir !== agentReal)
 			throw new BrokerAgentError("broker_agent_unrecoverable", "manifest agentDir does not match config");
 		await validateTargetAgentDb(agentDir);

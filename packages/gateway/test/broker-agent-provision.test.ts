@@ -1027,15 +1027,17 @@ describe("broker agent allowlist provisioning", () => {
 	test.each([
 		"update",
 		"force",
-	] as const)("legacy full-copy rotating OAuth rows are migrated during %s provisioning", async (mode) => {
+	] as const)("legacy full-copy rotating OAuth rows are discarded during %s provisioning", async (mode) => {
 		const f = await fixture();
 		await seedLegacyProvision(f, { brokerLogin: true });
 
 		const result = await provision(f, mode);
 		expect(result.status).toBe("ok");
+		// Version 2 manifests have no durable per-row provenance, so even a row absent from
+		// the current operator source (the broker-added openai-codex login here) is ambiguous
+		// with a stale copied operator row and must be re-authenticated by the broker.
 		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
 			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
-			{ provider: "openai-codex", credential_type: "oauth", data: "broker-openai-oauth" },
 		]);
 		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
 			provider: "anthropic",
@@ -1048,6 +1050,67 @@ describe("broker agent allowlist provisioning", () => {
 		expect(manifest.version).toBe(3);
 		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
 		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("legacy v2 migration discards a stale copied OAuth row after broker divergence and operator rotation", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		// The broker database diverged from the legacy full-copy fingerprint (for example through
+		// a broker-side OAuth refresh), and the operator rotated or deleted its source row.
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb.query("UPDATE auth_credentials SET data = 'stale-rotated-copy' WHERE provider = 'anthropic'").run();
+		} finally {
+			brokerDb.close();
+		}
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE provider = 'anthropic'")
+				.run();
+		} finally {
+			sourceDb.close();
+		}
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth-rotated",
+		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("legacy v2 migration discards a stale copied OAuth row deleted from the operator source", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb.query("UPDATE auth_credentials SET data = 'stale-rotated-copy' WHERE provider = 'anthropic'").run();
+		} finally {
+			brokerDb.close();
+		}
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.query("DELETE FROM auth_credentials WHERE provider = 'anthropic'").run();
+		} finally {
+			sourceDb.close();
+		}
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
 	});
 
 	test("update migrates an unchanged legacy source/copy pair", async () => {

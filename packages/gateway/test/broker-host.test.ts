@@ -347,6 +347,18 @@ describe("foreground broker host", () => {
 		expect(await Bun.file(join(f.home, "broker", "provision", "journal.json")).exists()).toBe(false);
 	});
 
+	test("refuses a legacy version 2 manifest without launching the broker", async () => {
+		const f = await fixture();
+		await provision(f);
+		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+		const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as Record<string, unknown>;
+		manifest.version = 2;
+		await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+		const fake = await installFakeGjc(f);
+		expect(await runBrokerHost(await configFor(f))).toBe(1);
+		expect(await Bun.file(fake.argsPath).exists()).toBe(false);
+	});
+
 	test("forwards SIGTERM to the foreground broker, reaps it, and propagates its exit code", async () => {
 		const f = await fixture();
 		await provision(f);

@@ -91,15 +91,28 @@ function rotatingCredentialKey(row: Record<string, unknown>): string {
 
 /**
  * Merge rotating OAuth credentials from an existing broker agent.db into the staged copy.
- * This preserves the broker's independent login credentials when re-provisioning, but removes
- * rows that verifiably came from the operator database (legacy full-copy provisioning).
+ * A version 3 manifest is durable provenance that the broker database was provisioned with
+ * rotating OAuth rows filtered out, so rows still present there belong to the broker. A
+ * version 2 manifest has no per-row provenance: a full-copy operator row whose value was
+ * later rotated or deleted is indistinguishable from a broker login, so discard every
+ * rotating OAuth row and require re-authentication on the broker.
  */
+export interface MergeRotatingOAuthCredentialsOptions {
+	readonly legacyMigration?: boolean;
+}
+
 export function mergeRotatingOAuthCredentials(
 	brokerDbPath: string,
 	stagedDbPath: string,
 	sourceDbPath: string,
-	legacyCopyFingerprint?: string,
+	legacyMigrationArgument: boolean | string | MergeRotatingOAuthCredentialsOptions = false,
 ): void {
+	const legacyMigration =
+		typeof legacyMigrationArgument === "boolean"
+			? legacyMigrationArgument
+			: typeof legacyMigrationArgument === "string"
+				? true
+				: legacyMigrationArgument.legacyMigration === true;
 	const brokerDb = new Database(brokerDbPath, { readonly: true });
 	const sourceDb = new Database(sourceDbPath, { readonly: true });
 	try {
@@ -108,16 +121,16 @@ export function mergeRotatingOAuthCredentials(
 			let brokerRows = selectRotatingOAuthRows(brokerDb);
 			if (brokerRows.length === 0) return;
 
-			// If the broker database still matches the legacy full fingerprint byte-for-byte, every row
-			// in it came from the legacy full-copy provisioning and none has broker provenance.
-			if (legacyCopyFingerprint && credentialFingerprint(brokerDbPath) === legacyCopyFingerprint) {
-				brokerRows = [];
-			} else {
-				// A row identical to a current operator rotating OAuth row is a shared legacy copy, not
-				// a verifiably broker-specific login. Preserve only rows absent from the operator store.
-				const sourceKeys = new Set(selectRotatingOAuthRows(sourceDb).map(rotatingCredentialKey));
-				brokerRows = brokerRows.filter((row) => !sourceKeys.has(rotatingCredentialKey(row)));
+			if (legacyMigration) {
+				// Ambiguous legacy row: absence from the current operator source does not prove
+				// broker ownership because the copied operator row may have rotated or been deleted.
+				return;
 			}
+
+			// A row identical to a current operator rotating OAuth row is a shared legacy copy, not
+			// a verifiably broker-specific login. Preserve only rows absent from the operator store.
+			const sourceKeys = new Set(selectRotatingOAuthRows(sourceDb).map(rotatingCredentialKey));
+			brokerRows = brokerRows.filter((row) => !sourceKeys.has(rotatingCredentialKey(row)));
 
 			// Insert broker credentials into staged database. The rowid comes from the broker store and can
 			// collide with an unrelated operator row in the staged copy, so let SQLite assign a fresh one.
