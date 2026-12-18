@@ -281,8 +281,20 @@ test("a command with its own queue budget gets its whole timeout once it holds a
 	jest.advanceTimersByTime(11_000);
 	const [shared, short] = await outcomes;
 	// Without a queue budget the wait is charged to the command's timeout, as before.
-	expect(shared).toMatchObject({ status: "rejected", reason: new GjcCommandQueueTimeoutError(10_000) });
-	expect(short).toMatchObject({ status: "rejected", reason: new GjcCommandQueueTimeoutError(5_000) });
+	for (const [outcome, timeoutMs] of [
+		[shared, 10_000],
+		[short, 5_000],
+	] as const) {
+		if (outcome.status !== "rejected") throw new Error("expected queue timeout");
+		expect(outcome.reason).toBeInstanceOf(GjcCommandQueueTimeoutError);
+		expect(outcome.reason).toMatchObject({
+			timeoutMs,
+			operation: "session.inspect",
+			queueWaitMs: 11_000,
+			poolOccupancy: POOL_SIZE,
+			poolSize: POOL_SIZE,
+		});
+	}
 	expect(executionBudgets).toEqual([]);
 
 	for (const resolve of held.splice(0)) resolve();

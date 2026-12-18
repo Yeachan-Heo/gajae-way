@@ -23,7 +23,7 @@ test("schema 53 preserves schema 52 queue history and permits inactive name reus
 				lane_attempt_name TEXT, created_at TEXT NOT NULL, last_error TEXT,
 				UNIQUE(conversation_origin_key, name)
 			);
-			DELETE FROM schema_migrations WHERE version = 53;
+			DELETE FROM schema_migrations WHERE version >= 53;
 			INSERT INTO work_queue VALUES ('history', 'discord/channel/queue', 'reuse', 'task', '/tmp', NULL, NULL, NULL, NULL, 'removed', NULL, '2026-01-01', 'retained');
 		`);
 		old.close();
