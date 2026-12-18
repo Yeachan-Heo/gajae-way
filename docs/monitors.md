@@ -133,6 +133,10 @@ The admission log occurs before propagation. Systematic state is held in the gat
 
 The stale-event reaper only handles events still owing an authoring turn: `admitted`, `batched`, `dispatched`, or `failed`, with no authored output, live lease, or saved authoring-turn pointer. It marks eligible events older than 24 hours (measured from `updated_at`) `failed_no_retry`. Authored events awaiting memory or delivery, including delivery-pending events, are not reaped. Since age is based on `updated_at`, a retry resets the stale-age window; `firedAt` remains the original event/fire time.
 
+The Router readiness deadline counts as a bind timeout even when the new session ID is already stored. Three consecutive bind timeouts on the same origin and epoch trigger replacement, subject to the pending-create limit. A local queue timeout does not count.
+
+Terminal failure escalation uses the origin and epoch captured at admission. On upgrade, legacy events with unknown epochs stay outside these counts, including after replay. Migration queues terminal failures for evaluation only when the recorded failure sessions establish a single initial-epoch origin and no later success could have interrupted the streak.
+
 Keep the entire JSON report for a batch under 16 KiB of UTF-8, including event IDs and JSON syntax. Summarize long results and link to details. The gateway reads the authoring operation's result, not the session's latest message. If the broker truncates the result, the gateway retains the operation for recovery rather than repeating completed work. A permanently truncated result cannot be delivered through that query.
 
 ## Session context: native compaction and the safety net

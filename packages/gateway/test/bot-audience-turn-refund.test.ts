@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { GatewayConfig } from "../src/config";
 import { type BotAudienceLimits, BotAudienceTurnGuard } from "../src/engagement/policy";
-import { PersonaSessionManager } from "../src/orchestrator/persona-session";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { PersonaSessionManager, TERMINAL_TEXT_PENDING } from "../src/orchestrator/persona-session";
+import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
+import { deterministicBindHoldDeliveryId, type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
 
@@ -195,6 +196,150 @@ test("a bot turn that claims its terminal slot stays spent until a human message
 	expect(guard.canAdmit(ORIGIN, CAP_ONE).admit).toBe(false);
 	guard.recordHumanMessage(ORIGIN);
 	expect(guard.canAdmit(ORIGIN, CAP_ONE).admit).toBe(true);
+});
+
+test.each([
+	"answer",
+	"deadline",
+])("a bot admission stays charged through pending answer settlement: %s", async (outcome) => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-bot-audience-pending-"));
+	const workspace = join(directory, "workspace");
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		channels: { "discord:bot-budget": { engagement: "open", audience: "all", botAudienceMaxConsecutiveTurns: 1 } },
+	};
+	database = await Store.open(config.dbPath);
+	const store = database;
+	const guard = new BotAudienceTurnGuard(store.core);
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.epoch}` });
+	let outputPending = true;
+	const fetchWorkerOutput = port.fetchWorkerOutput.bind(port);
+	port.fetchWorkerOutput = async (input) =>
+		outputPending ? { status: "absent", code: "output_pending" } : fetchWorkerOutput(input);
+	const messageId = "bot-pending-trigger";
+	const opRef = "gw-p-bot-pending";
+	const answer = "late bot answer";
+	const bound = await port.bind({ originKey: ORIGIN, epoch: 0, repo: workspace });
+	const dispatchedAt = new Date(Date.now() - 60_000).toISOString();
+	store.transaction((tx) => {
+		store.bindings.bindAtEpoch(tx, ORIGIN, bound.sessionId, 0);
+		store.inbox.enqueue(tx, {
+			messageId,
+			originKey: ORIGIN,
+			originRefJson: JSON.stringify(ORIGIN_REF),
+			body: "scheduled bot request",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "bot", authorIsBot: true }),
+			receivedAt: dispatchedAt,
+		});
+		store.inbox.bindTurn(tx, {
+			messageId,
+			originKey: ORIGIN,
+			epoch: 0,
+			opRef,
+			sessionId: bound.sessionId,
+			dispatchedAt,
+		});
+		store.inbox.markSendAttempted(tx, opRef, [messageId], dispatchedAt);
+		store.inbox.turnAccept(tx, opRef);
+	});
+	guard.recordBotAdmission(ORIGIN, messageId);
+	port.seedAcceptedSend({ sessionId: bound.sessionId, repo: workspace, text: "scheduled bot request", opRef });
+	port.complete(opRef, answer);
+	let offsetMs = 0;
+	const start = async () => {
+		server = await startUnixServer({
+			config,
+			database: store,
+			sessionPort: port,
+			workspace,
+			personaNow: () => Date.now() + offsetMs,
+		});
+	};
+	const expectCharged = () => {
+		expect(guard.consecutiveTurns(ORIGIN)).toBe(1);
+		expect(guard.windowedTurns(ORIGIN)).toBe(1);
+		expect(guard.canAdmit(ORIGIN, CAP_ONE).admit).toBe(false);
+	};
+	await start();
+	await eventually(
+		() => store.core.metaGet(`terminal_text_miss:${opRef}`) !== undefined,
+		"first output miss was not recorded",
+		3000,
+	);
+	expectCharged();
+	offsetMs = 2 * 60_000;
+	await eventually(() => store.inbox.turnRow(opRef)?.turn_state === "done", "pending bot turn did not settle", 3000);
+	// Stop waits for settlement callbacks, so this checks the production refund path,
+	// not just the earlier transaction that marks the trigger done.
+	await server?.stop("pending settlement");
+	server = undefined;
+	const lateKey = `terminal-text-late:${ORIGIN}#${opRef}`;
+	expect(store.core.metaGet(lateKey)).toBeDefined();
+	const noticeId = deterministicBindHoldDeliveryId(ORIGIN, messageId, TERMINAL_TEXT_PENDING);
+	expect(store.outbox.get(noticeId)).toBeDefined();
+	expectCharged();
+	outputPending = outcome === "deadline";
+	offsetMs += (outputPending ? 31 : 2) * 60_000;
+	await start();
+	const answerId = deterministicTerminalDeliveryId(ORIGIN, messageId, 0);
+	await eventually(() => store.core.metaGet(lateKey) === undefined, "late bot answer watch was not cleared", 3000);
+	if (outputPending) {
+		expect(store.outbox.get(answerId)).toBeUndefined();
+		expect(guard.consecutiveTurns(ORIGIN)).toBe(0);
+		expect(guard.windowedTurns(ORIGIN)).toBe(0);
+		return;
+	}
+	const delivery = store.outbox.get(answerId);
+	expect(delivery && JSON.parse(delivery.payloadJson)).toMatchObject({ text: answer });
+	expectCharged();
+	guard.recordHumanMessage(ORIGIN);
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(0);
+	expect(guard.windowedTurns(ORIGIN)).toBe(1);
+	expect(guard.canAdmit(ORIGIN, CAP_ONE).admit).toBe(true);
+}, 60_000);
+
+test("a late refund does not remove a newer bot turn from the rate window", () => {
+	const guard = new BotAudienceTurnGuard();
+	guard.recordBotAdmission(ORIGIN, "pending", 0);
+	guard.recordBotAdmission(ORIGIN, "answered", 90_000);
+	guard.releaseUnansweredAdmission(ORIGIN, "pending");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(1);
+	expect(guard.windowedTurns(ORIGIN, 90_000)).toBe(1);
+});
+
+test("a late refund still decrements its admission after more than 64 newer admissions", () => {
+	const guard = new BotAudienceTurnGuard();
+	const base = 1_000_000;
+	guard.recordBotAdmission(ORIGIN, "watched", base);
+	for (let turn = 0; turn < 64; turn++) guard.recordBotAdmission(ORIGIN, `newer-${turn}`, base + turn + 1);
+	const limits: BotAudienceLimits = { maxConsecutiveTurns: 65, maxTurnsPerWindow: 65 };
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(65);
+	expect(guard.canAdmit(ORIGIN, limits, base + 65)).toEqual({ admit: false, reason: "budget_spent" });
+
+	guard.releaseUnansweredAdmission(ORIGIN, "watched");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(64);
+	expect(guard.windowedTurns(ORIGIN, base + 65)).toBe(64);
+	expect(guard.canAdmit(ORIGIN, limits, base + 65).admit).toBe(true);
+
+	// A replayed refund of the evicted admission must not decrement another turn.
+	guard.releaseUnansweredAdmission(ORIGIN, "watched");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(64);
+});
+
+test("an answered admission evicted from the rolling history is no longer refundable", () => {
+	const guard = new BotAudienceTurnGuard();
+	const base = 1_000_000;
+	guard.recordBotAdmission(ORIGIN, "answered", base);
+	guard.acknowledgeBotAdmission(ORIGIN, "answered");
+	for (let turn = 0; turn < 64; turn++) guard.recordBotAdmission(ORIGIN, `newer-${turn}`, base + turn + 1);
+	guard.releaseUnansweredAdmission(ORIGIN, "answered");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(65);
 });
 
 test("replaying settlement refunds at most once and never below zero", async () => {

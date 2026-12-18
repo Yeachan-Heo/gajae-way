@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 55;
+export const LATEST_SCHEMA_VERSION = 56;
 
 export interface MigrationHost {
 	readonly database: {
@@ -55,6 +55,25 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 		);
 		CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
 	`);
+}
+
+/** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
+function ensureRecallDedupeSchema(host: MigrationHost): void {
+	// Minimal fixtures can reach v55 without the v3 recall table. Production
+	// databases that already have it keep their rows and gain the column below.
+	host.database.execute(
+		"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+	);
+	const recallColumns = new Set(
+		host.database
+			.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
+			.all()
+			.map((row) => row.name),
+	);
+	if (!recallColumns.has("dedupe_key")) host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
+	host.database.execute(
+		"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
+	);
 }
 
 export function runMigrations(host: MigrationHost): void {
@@ -1222,18 +1241,32 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 55) {
-		// Operator retry starts a fresh dispatch budget. Track its generation on the
-		// event and stamp each failure row with the generation it consumed, so
-		// upgrade compensation never attributes a pre-retry shutdown row to the
-		// current budget. Legacy failure rows remain NULL (unknown provenance).
+		// Late-answer callbacks replay after a crash before watch cleanup; the
+		// dedupe key makes their recall insertion idempotent.
 		host.withTransaction(() => {
-			const eventColumns = new Set(
+			ensureRecallDedupeSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(55, new Date().toISOString());
+		});
+	}
+	if (current < 56) {
+		host.withTransaction(() => {
+			// Heal a database stamped 55 by the monitor-only branch before recall dedupe.
+			ensureRecallDedupeSchema(host);
+			const columns = new Set(
 				host.database
 					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
 					.all()
 					.map((row) => row.name),
 			);
-			if (!eventColumns.has("retry_budget_generation"))
+			if (!columns.has("session_origin_key"))
+				host.database.execute("ALTER TABLE monitor_events ADD COLUMN session_origin_key TEXT");
+			// Operator retry starts a fresh dispatch budget. Track its generation on the
+			// event and stamp each failure row with the generation it consumed, so
+			// upgrade compensation never attributes a pre-retry shutdown row to the
+			// current budget. Legacy failure rows remain NULL (unknown provenance).
+			if (!columns.has("retry_budget_generation"))
 				host.database.execute(
 					"ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0",
 				);
@@ -1245,9 +1278,47 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			);
 			if (!failureColumns.has("retry_budget_generation"))
 				host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
+			host.database.execute(
+				"CREATE INDEX IF NOT EXISTS broker_operations_pending_session_create_scope ON broker_operations(scope) WHERE operation = 'session.create' AND state = 'pending'",
+			);
+			if (!columns.has("escalation_epoch")) {
+				host.database.execute("ALTER TABLE monitor_events ADD COLUMN escalation_epoch INTEGER");
+				// Legacy dispatch can follow a rotation. Only a failure tied to the
+				// initial epoch proves the admission epoch; never infer it from
+				// today's routing config, session, or a later replay.
+				host.database.execute(`
+					WITH evidence AS (
+						SELECT f.event_id, MIN(b.origin_key) AS origin
+						FROM monitor_failures f LEFT JOIN broker_owned_bindings b ON b.session_id = f.session_id
+						WHERE f.session_id IS NOT NULL
+						GROUP BY f.event_id
+						HAVING COUNT(*) = COUNT(b.origin_key) AND COUNT(DISTINCT b.origin_key) = 1
+							AND MAX(b.epoch) = 0
+					)
+					UPDATE monitor_events AS e SET session_origin_key = evidence.origin, escalation_epoch = 0
+					FROM evidence WHERE e.event_id = evidence.event_id
+						AND e.stage IN ('failed_no_retry', 'contract_unmet')
+						AND (e.session_origin_key IS NULL OR e.session_origin_key = evidence.origin)
+						AND evidence.origin IN ('monitor/eventtype/' || e.event_type || '/parent=' || e.monitor_id,
+							'monitor/eventtype/catch-all/parent=' || e.monitor_id)
+						-- Never stitch a streak across a possible legacy recovery.
+						AND NOT EXISTS (
+							SELECT 1 FROM monitor_events s WHERE s.monitor_id = e.monitor_id
+								AND (s.fired_at, s.rowid) > (e.fired_at, e.rowid)
+								AND s.stage IN ('delivered', 'authored_no_delivery')
+								AND (s.event_type = e.event_type OR evidence.origin = 'monitor/eventtype/catch-all/parent=' || e.monitor_id)
+						);
+					INSERT OR IGNORE INTO meta(key, value)
+						SELECT 'monitor_escalation_pending:' || event_id, '1' FROM monitor_events
+						WHERE escalation_epoch IS NOT NULL AND stage IN ('failed_no_retry', 'contract_unmet');
+				`);
+			}
+			host.database.execute(
+				"CREATE INDEX IF NOT EXISTS monitor_events_origin_epoch_recent ON monitor_events(monitor_id, session_origin_key, escalation_epoch, fired_at DESC)",
+			);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(55, new Date().toISOString());
+				.run(56, new Date().toISOString());
 		});
 	}
 }

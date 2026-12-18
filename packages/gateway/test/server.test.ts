@@ -1618,6 +1618,61 @@ test("an expired monitor delivery fails its authored events with evidence; a con
 	client.close();
 });
 
+test("expired monitor delivery escalates a terminal failure streak immediately (#781)", async () => {
+	const { client, database } = await startDeliveryServer();
+	const origin = { platform: "loopback", kind: "loopback", conversationId: "loopback" } as const;
+	const monitor = new MonitorRegistry(database).add({
+		name: "expired-streak",
+		trigger: { kind: "cron", schedule: "0 */2 * * *" },
+		eventTypes: ["test.expired"],
+		burstPolicy: "serialize",
+		channelTarget: { origin },
+	});
+	const sessionOrigin = `monitor/eventtype/test.expired/parent=${monitor.monitorId}`;
+	const now = Date.now();
+	for (let i = 0; i < 3; i++) {
+		database.transaction((tx) => {
+			database.monitors.eventCreate(tx, {
+				eventId: `expiry-streak-${i}`,
+				monitorId: monitor.monitorId,
+				eventType: "test.expired",
+				sessionOriginKey: sessionOrigin,
+				payloadJson: "{}",
+				firedAt: new Date(now + i).toISOString(),
+			});
+			database.monitors.eventUpdate(
+				tx,
+				`expiry-streak-${i}`,
+				i === 2 ? "authored" : "failed_no_retry",
+				i === 2 ? "expiry-batch" : null,
+			);
+		});
+	}
+	const deliveryId = "expiry-streak-delivery";
+	new DeliveryService(database).createPending({
+		deliveryId,
+		turnId: "expiry-batch",
+		originKey: originKey(origin),
+		payloadJson: "{}",
+	});
+	for (let attempt = 1; attempt <= 5; attempt++) {
+		const id = `expiry-streak-fail-${attempt}`;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "delivery.fail",
+			params: { deliveryId, reason: "offline", ambiguous: false },
+		});
+		await waitFrame(client.frames, id);
+	}
+	expect(database.monitors.eventGet("expiry-streak-2")?.stage).toBe("failed_no_retry");
+	const escalations = database.outbox.rows().filter((row) => row.payload_json.includes("[monitor escalation]"));
+	expect(escalations).toHaveLength(1);
+	expect(database.monitors.pendingExpiredEscalations()).toEqual([]);
+	client.close();
+});
+
 test("the sweep expires a stale unsettled row and alerts once even with no adapter connected", async () => {
 	const logs: string[] = [];
 	const originalError = console.error;
@@ -1752,6 +1807,70 @@ test("ops.redeliver requeues expired rows by id or since and immediately publish
 	await waitFrame(client.frames, "bad-since");
 	expect(client.frames.find((frame) => frame.id === "bad-since").error.code).toBe("invalid_params");
 	client.close();
+});
+
+test("chat.preflight checks allowed and denied Slack DMs without recording or dispatch", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-chat-preflight-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "allowlist",
+		mentionAllowlist: ["allowed"],
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(client.frames, 1);
+	const inspection = new Database(config.dbPath, { readonly: true });
+	try {
+		const snapshot = () => {
+			const tables = inspection.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as {
+				name: string;
+			}[];
+			return tables.map(({ name }) => ({
+				name,
+				rows: inspection.query(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all(),
+			}));
+		};
+		const before = snapshot();
+		for (const [authorId, trust, engaged] of [
+			["allowed", "member", true],
+			["intruder", "member", false],
+			["allowed", "guest", false],
+			["allowed", "unverified", false],
+		] as const) {
+			const id = `${authorId}-${trust}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.preflight",
+				params: {
+					origin: { platform: "slack", kind: "dm", conversationId: "D1", peerId: authorId },
+					engagement: { mentioned: false, group: false, authorId, trust },
+				},
+			});
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+				result: { engaged },
+			});
+		}
+		expect(snapshot()).toEqual(before);
+		expect(sessionPort.binds).toEqual([]);
+		expect(sessionPort.sends).toEqual([]);
+		expect(client.frames.filter((frame) => frame.type === "event")).toEqual([]);
+	} finally {
+		inspection.close();
+		client.close();
+	}
 });
 
 test("unauthorized direct messages cannot invoke /new or /model", async () => {

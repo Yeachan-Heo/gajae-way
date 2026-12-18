@@ -20,6 +20,18 @@ import {
 const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
 
+/** Keep terminal claim evidence until the trigger and its late-text watch are finished.
+ * The uncorrelated set avoids scanning all trigger claims for each delivery.
+ */
+const UNLINKED_ACTIVE_TERMINAL_CLAIM = `delivery_id NOT IN (
+		SELECT terminal.value FROM inbound_messages i
+		JOIN json_each(CASE WHEN json_valid(i.terminal_delivery_id) THEN i.terminal_delivery_id END) terminal
+		WHERE i.turn_role = 'trigger' AND terminal.key <> 'none' AND terminal.type = 'text'
+		AND (i.turn_state IS NOT 'done' OR EXISTS (
+			SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || i.origin_key || '#' || i.turn_op_ref
+		))
+	)`;
+
 export type DeliveryState = "pending" | "inflight" | "confirmed" | "failed_ambiguous" | "expired";
 export type LedgerOutcome = "unknown" | "transitioned" | "already_terminal";
 const MAX_DEFINITIVE_FAILURES = 5;
@@ -244,6 +256,15 @@ export class OutboxGroup {
 		return "transitioned";
 	}
 
+	/** Stop retries without claiming the adapter did (or did not) post the original payload. */
+	expireSuperseded(tx: WriteTx, deliveryId: string): LedgerOutcome {
+		const row = this.get(deliveryId);
+		if (!row) return "unknown";
+		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		return "transitioned";
+	}
+
 	#releaseFacts(tx: WriteTx, deliveryId: string): void {
 		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}
@@ -392,7 +413,7 @@ export class OutboxGroup {
 	prune(tx: WriteTx, deliveredOlderThanMs: number, now = Date.now()): number {
 		const ids = this.#db
 			.prepare(
-				`SELECT delivery_id FROM deliveries WHERE state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}`,
+				`SELECT delivery_id FROM deliveries WHERE state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE} AND ${UNLINKED_ACTIVE_TERMINAL_CLAIM}`,
 			)
 			.all(new Date(now - deliveredOlderThanMs).toISOString()) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);
@@ -522,7 +543,7 @@ export class OutboxGroup {
 	sweep(tx: WriteTx, cutoffs: { deliveryCutoff: string; historyCutoff: string; batch: number }): number {
 		const ids = this.#db
 			.prepare(
-				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}) OR (state = 'expired' AND updated_at < ?)) ORDER BY rowid LIMIT ?`,
+				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE} AND ${UNLINKED_ACTIVE_TERMINAL_CLAIM}) OR (state = 'expired' AND updated_at < ?)) ORDER BY rowid LIMIT ?`,
 			)
 			.all(cutoffs.deliveryCutoff, cutoffs.historyCutoff, cutoffs.batch) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);

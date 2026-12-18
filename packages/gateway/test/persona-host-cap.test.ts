@@ -421,6 +421,27 @@ for (const protection of ["jobs", "active_run", "pending_notice"] as const)
 		expect(h.manager.admissionHold(origin("b").key)).toBe("host_capacity");
 	});
 
+test("idle host retirement revalidates pending observer discovery before signaling", async () => {
+	const h = await harness({ maxLiveHosts: 1 });
+	await h.send("a", "a1");
+	await h.complete("a", "a1");
+	const sessionA = h.sessionOf("a1");
+	h.database.transaction((tx) => h.database.bindings.touch(tx, origin("a").key, origin("a").ref));
+	let recovering: Promise<void> | undefined;
+	h.port.beforeTerminateHost = ({ sessionId }) => {
+		if (sessionId !== sessionA || recovering) return;
+		recovering = h.manager.recover();
+	};
+	await h.send("b", "b1");
+	expect(h.sent("b1")).toBeUndefined();
+	expect(h.port.closes).toHaveLength(0);
+	expect(h.manager.admissionHold(origin("b").key)).toBe("host_capacity");
+	await recovering;
+	h.manager.hostFreed();
+	await eventually(() => h.sent("b1") !== undefined, "b1 did not dispatch after discovery settled");
+	expect(h.port.closes.map((close) => close.sessionId)).toContain(sessionA);
+});
+
 test("idle hosts past the retire window are ended by the sweep and busy ones are left alone", async () => {
 	let clock = 1_000_000;
 	const h = await harness({ maxLiveHosts: 8, hostIdleRetireMs: 60_000, now: () => clock });

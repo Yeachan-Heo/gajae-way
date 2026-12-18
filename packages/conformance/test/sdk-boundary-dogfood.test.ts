@@ -9,7 +9,8 @@ import { join, relative } from "node:path";
  * implementable by a third party: it may import ONLY the public packages
  * (@gajae-gateway/sdk, @gajae-gateway/protocol, @gajae-gateway/log,
  * @gajae-gateway/images), Bun/node builtins, its own files, and its declared
- * platform library. Any import that reaches into the gateway's internals (or
+ * platform library. Slack and Discord also share dependency-free voice rules.
+ * Any import that reaches into the gateway's internals (or
  * the legacy tree) is a privileged import and fails this test.
  */
 
@@ -116,6 +117,8 @@ describe("sdk-boundary-dogfood", () => {
 						continue;
 					}
 					const allowed =
+						(spec === "@gajae-gateway/voice" &&
+							(pkg === "packages/adapter-slack" || pkg === "packages/adapter-discord")) ||
 						PUBLIC_IMPORTS.some((p) => spec === p || spec.startsWith(`${p}/`)) ||
 						platformDeps.some((p) => spec === p || spec.startsWith(`${p}/`));
 					if (!allowed || FORBIDDEN_PREFIXES.some((p) => spec.startsWith(p))) {
@@ -126,6 +129,18 @@ describe("sdk-boundary-dogfood", () => {
 			expect(violations).toEqual([]);
 		});
 	}
+
+	test("shared voice rules import only local modules", () => {
+		const src = join(ROOT, "packages/voice/src");
+		const files = collectSourceFiles(src);
+		expect(files.length).toBeGreaterThan(0);
+		for (const file of files) {
+			for (const spec of importsOf(file)) {
+				expect(spec.startsWith("./") || spec.startsWith("../")).toBe(true);
+				expect(relative(src, join(file, "..", spec)).startsWith("..")).toBe(false);
+			}
+		}
+	});
 
 	test("images package is an unprivileged leaf", () => {
 		const pkgDir = join(ROOT, "packages/images");
