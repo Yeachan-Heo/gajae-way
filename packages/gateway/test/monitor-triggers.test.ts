@@ -1,6 +1,8 @@
 import { expect, spyOn, test } from "bun:test";
 import { createHmac } from "node:crypto";
-import { chmod, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import * as nodeFs from "node:fs";
+import * as nodeFsPromises from "node:fs/promises";
+import { chmod, mkdtemp, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CATCH_ALL_EVENT_ORIGIN, originKey } from "@gajae-gateway/protocol";
@@ -284,19 +286,489 @@ test("webhook refuses non-loopback exposure without explicit opt-in", () => {
 	expect(() => startWebhook({ bind: "0.0.0.0", port: 0, monitors: () => [], submit: () => "event" })).toThrow();
 });
 
+test("script checkpoint requires complete stdout and successful exit", async () => {
+	const root = await mkdtemp(join(tmpdir(), "checkpoint-"));
+	try {
+		const script = join(root, "poll.sh");
+		for (const [command, expected] of [
+			["echo batch", true],
+			["echo batch; exit 1", false],
+			["printf 'batch%65536s' ''", false],
+		] as const) {
+			await writeFile(script, `#!/bin/sh\n${command}\n`, { mode: 0o755 });
+			const results: boolean[] = [];
+			const stop = await startScript([script], 100_000, root, (_, complete) => results.push(complete));
+			for (let i = 0; i < 100 && !results.length; i++) await Bun.sleep(20);
+			stop();
+			expect(results).toEqual([expected]);
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoints debounce independently and ignore unrelated writes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
+	const sources = new Set([join(root, "a"), join(root, "b")]);
+	const paths: string[] = [];
+	const stop = await startWatcher(
+		root,
+		[root],
+		(path) => {
+			paths.push(path);
+			return path;
+		},
+		100,
+		sources,
+	);
+	try {
+		await Promise.all([...sources, join(root, "other")].map((path) => writeFile(path, "ready")));
+		for (let i = 0; i < 100 && paths.length < 2; i++) await Bun.sleep(20);
+		expect(paths.sort()).toEqual([...sources]);
+	} finally {
+		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoints ignore pre-existing files and unrelated writes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-stale-")));
+	try {
+		const stale = join(root, "a");
+		const fresh = join(root, "b");
+		await writeFile(stale, "already-present");
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([stale, fresh]),
+		);
+		try {
+			await writeFile(join(root, "other"), "unrelated");
+			await Bun.sleep(120);
+			expect(fired).toEqual([]);
+			await writeFile(fresh, "ready");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([fresh]);
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoint matching canonicalizes symlinked root spellings", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-real-")));
+	const aliasParent = await mkdtemp(join(tmpdir(), "checkpoint-alias-"));
+	const aliasRoot = join(aliasParent, "root");
+	try {
+		await symlink(root, aliasRoot);
+		const declared = join(aliasRoot, "a");
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+		);
+		try {
+			await Promise.all([writeFile(join(root, "a"), "ready"), writeFile(join(root, "other"), "ready")]);
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([declared]);
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+		await rm(aliasParent, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoint matching follows case-insensitive volume semantics and ignores symlink leaves", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-")));
+	try {
+		const declared = join(root, "READY");
+		const actualFile = join(root, "ready");
+		const fired: string[] = [];
+		const states: Record<string, "armed" | "settled"> = { [declared]: "armed" };
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+			{
+				get: (source) => states[source],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			true,
+		);
+		try {
+			await writeFile(actualFile, "ready");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([declared]);
+			expect(states).toEqual({ [declared]: "settled" });
+		} finally {
+			stop();
+		}
+
+		const declaredLink = join(root, "LINK");
+		const link = join(root, "link");
+		const target = join(root, "target");
+		await writeFile(target, "target");
+		const linkFired: string[] = [];
+		const linkStates: Record<string, "armed" | "settled"> = { [declaredLink]: "armed" };
+		const stopLink = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				linkFired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declaredLink]),
+			{
+				get: (source) => linkStates[source],
+				set: (updates) => {
+					Object.assign(linkStates, updates);
+				},
+			},
+			true,
+		);
+		try {
+			await symlink(target, link);
+			await Bun.sleep(100);
+			expect(linkFired).toEqual([]);
+			expect(linkStates).toEqual({ [declaredLink]: "armed" });
+		} finally {
+			stopLink();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoint matching stays exact on case-sensitive volumes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-sensitive-")));
+	try {
+		const declared = join(root, "READY");
+		const exact = join(root, "exact");
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared, exact]),
+			undefined,
+			false,
+		);
+		try {
+			await writeFile(join(root, "ready"), "variant");
+			await Bun.sleep(80);
+			expect(fired).toEqual([]);
+			await writeFile(exact, "exact");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([exact]);
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher exact matching does not recover a pre-existing case-variant checkpoint", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-case-exact-")));
+	try {
+		const declared = join(root, "READY");
+		await writeFile(join(root, "ready"), "variant");
+		const states: Record<string, "armed" | "settled"> = { [declared]: "armed" };
+		const fired: string[] = [];
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+			{
+				get: (source) => states[source],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			false,
+		);
+		try {
+			await writeFile(join(root, "other"), "unrelated");
+			await Bun.sleep(80);
+			expect(fired).toEqual([]);
+			expect(states).toEqual({ [declared]: "armed" });
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher checkpoint matching folds Unicode normalization aliases on case-insensitive volumes", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-unicode-")));
+	try {
+		const declared = join(root, "caf\u00e9");
+		const actualFile = join(root, "cafe\u0301");
+		const fired: string[] = [];
+		const states: Record<string, "armed" | "settled"> = { [declared]: "armed" };
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				fired.push(path);
+				return "receipt";
+			},
+			5,
+			new Set([declared]),
+			{
+				get: (source) => states[source],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			true,
+		);
+		try {
+			await writeFile(actualFile, "ready");
+			for (let i = 0; i < 100 && fired.length < 1; i++) await Bun.sleep(10);
+			expect(fired).toEqual([declared]);
+			expect(states).toEqual({ [declared]: "settled" });
+		} finally {
+			stop();
+		}
+	} finally {
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher startup recovery refuses armed checkpoints present after downtime", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-")));
+	const rejected = join(root, "rejected");
+	const admitted = join(root, "admitted");
+	await Promise.all([writeFile(rejected, "ready"), writeFile(admitted, "ready")]);
+	const states: Record<string, "armed" | "settled" | "refused"> = {
+		[rejected]: "armed",
+		[admitted]: "armed",
+	};
+	const eligibility = {
+		get: (source: string) => states[source],
+		set: (updates: Readonly<Record<string, "armed" | "settled" | "refused">>) => {
+			Object.assign(states, updates);
+		},
+	};
+	const fired: string[] = [];
+	const refused: string[] = [];
+	const stop = await startWatcher(
+		root,
+		[root],
+		(path) => {
+			fired.push(path);
+			return "receipt";
+		},
+		5,
+		new Set([rejected, admitted]),
+		eligibility,
+		undefined,
+		undefined,
+		(path) => {
+			refused.push(path);
+		},
+	);
+	try {
+		expect(fired).toEqual([]);
+		expect(refused.sort()).toEqual([admitted, rejected].sort());
+		expect(states).toEqual({ [rejected]: "refused", [admitted]: "refused" });
+	} finally {
+		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher startup scan preserves a checkpoint that settles during a pending lookup", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-startup-race-")));
+	const source = join(root, "ready");
+	const states: Record<string, "armed" | "settled" | "refused"> = { [source]: "armed" };
+	const refused: string[] = [];
+	const lookupStarted = Promise.withResolvers<void>();
+	const releaseLookup = Promise.withResolvers<unknown>();
+	const realLstat = nodeFsPromises.lstat;
+	let sourceLookups = 0;
+	const lstatSpy = spyOn(nodeFsPromises, "lstat").mockImplementation(((path: unknown, ...rest: unknown[]) => {
+		if (String(path) === source) {
+			sourceLookups++;
+			if (sourceLookups === 2) {
+				lookupStarted.resolve();
+				return releaseLookup.promise;
+			}
+		}
+		return (realLstat as (...args: unknown[]) => unknown)(path, ...rest);
+	}) as never);
+	try {
+		const started = startWatcher(
+			root,
+			[root],
+			() => "receipt",
+			5,
+			new Set([source]),
+			{
+				get: (path) => states[path],
+				set: (updates) => {
+					Object.assign(states, updates);
+				},
+			},
+			undefined,
+			undefined,
+			(path) => {
+				refused.push(path);
+			},
+		);
+		await lookupStarted.promise;
+		await writeFile(source, "ready");
+		for (let i = 0; i < 200 && states[source] !== "settled"; i++) await Bun.sleep(10);
+		expect(states[source]).toBe("settled");
+		releaseLookup.resolve(await realLstat(source));
+		const stop = await started;
+		try {
+			expect(refused).toEqual([]);
+			expect(states[source]).toBe("settled");
+		} finally {
+			stop();
+		}
+	} finally {
+		lstatSpy.mockRestore();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher settles a checkpoint only when its own interval was admitted", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-own-interval-")));
+	const first = join(root, "first");
+	const second = join(root, "second");
+	const states: Record<string, "armed" | "settled" | "refused"> = { [first]: "armed", [second]: "armed" };
+	const fired: string[] = [];
+	const stop = await startWatcher(
+		root,
+		[root],
+		(path) => {
+			fired.push(path);
+			return path === first
+				? { receipt: "first-receipt", checkpointSource: first }
+				: { receipt: "shared-receipt", checkpointSource: first };
+		},
+		5,
+		new Set([first, second]),
+		{
+			get: (source) => states[source],
+			set: (updates) => {
+				Object.assign(states, updates);
+			},
+		},
+	);
+	try {
+		await Promise.all([writeFile(first, "ready"), writeFile(second, "ready")]);
+		for (let i = 0; i < 200 && (fired.length < 2 || states[first] !== "settled"); i++) await Bun.sleep(10);
+		expect(fired.sort()).toEqual([first, second].sort());
+		expect(states).toEqual({ [first]: "settled", [second]: "armed" });
+	} finally {
+		stop();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
+test("watcher closes its handle when checkpoint recovery fails", async () => {
+	const root = await realpath(await mkdtemp(join(tmpdir(), "checkpoint-close-failure-")));
+	const source = join(root, "ready");
+	await writeFile(source, "ready");
+	let closeCalls = 0;
+	const realWatch = nodeFs.watch;
+	const spy = spyOn(nodeFs, "watch").mockImplementation(((...args: Parameters<typeof nodeFs.watch>) => {
+		const watcher = realWatch(...args);
+		return {
+			close: () => {
+				closeCalls++;
+				watcher.close();
+			},
+		} as unknown as ReturnType<typeof nodeFs.watch>;
+	}) as never);
+	const states: Record<string, "armed" | "settled" | "refused"> = { [source]: "armed" };
+	try {
+		await expect(
+			startWatcher(
+				root,
+				[root],
+				() => "receipt",
+				5,
+				new Set([source]),
+				{
+					get: (path) => states[path],
+					set: (updates) => {
+						Object.assign(states, updates);
+					},
+				},
+				undefined,
+				undefined,
+				() => {
+					throw new Error("recovery failed");
+				},
+			),
+		).rejects.toThrow("recovery failed");
+		expect(closeCalls).toBe(1);
+	} finally {
+		spy.mockRestore();
+		await rm(root, { recursive: true, force: true });
+	}
+});
+
 test("watcher and script honor allowlists and ActionGuard", async () => {
 	const root = await mkdtemp(join(tmpdir(), "gajaeway-trigger-"));
 	const outside = await mkdtemp(join(tmpdir(), "gajaeway-outside-"));
 	try {
 		const paths: string[] = [];
-		const stop = await startWatcher(root, [root], (path) => paths.push(path), 5);
+		const stop = await startWatcher(
+			root,
+			[root],
+			(path) => {
+				paths.push(path);
+				return path;
+			},
+			5,
+		);
 		for (let i = 0; i < 100 && paths.length === 0; i++) {
 			if (i % 10 === 0) await writeFile(join(root, `file-${i}`), "x");
 			await Bun.sleep(20);
 		}
 		stop();
 		expect(paths.length).toBeGreaterThanOrEqual(1);
-		await expect(startWatcher(outside, [root], () => {})).rejects.toThrow();
+		await expect(startWatcher(outside, [root], () => "receipt")).rejects.toThrow();
 		await symlink(join(outside, "target"), join(root, "link"));
 		const script = join(root, "echo.sh");
 		await writeFile(script, "#!/bin/sh\necho payload\n");
