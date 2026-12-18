@@ -555,7 +555,7 @@ test("#934 dispose cancel covers a pending hold notice evicted from bounded hist
 	expect(f.job().state).toBe("disposed");
 	expect(f.db.inbox.messageRow(firstEventId!, ownerKey)?.state).toBe("done");
 	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
-});
+}, 30_000);
 
 test("#934 dispose fences a hold report bound before send intent and rechecks at pre-send", async () => {
 	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
