@@ -48,7 +48,11 @@ export function managedLaneRepositoryPath(laneRoot: string, workName: string): s
 }
 
 export function managedLaneWorktreePath(laneRoot: string, workName: string): string {
-	return join(resolve(laneRoot), "lanes", Buffer.from(workName, "utf8").toString("hex"));
+	const lanesDir = join(resolve(laneRoot), "lanes");
+	// Follow a symlinked lanes directory so session bind cwd matches the host's
+	// canonical path and worktree paths stay stable across calls (#975).
+	const canonicalLanesDir = existsSync(lanesDir) ? canonicalPathIncludingMissing(lanesDir) : lanesDir;
+	return join(canonicalLanesDir, Buffer.from(workName, "utf8").toString("hex"));
 }
 
 export function workSessionKey(name: string): string {

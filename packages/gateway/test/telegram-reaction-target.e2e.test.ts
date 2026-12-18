@@ -65,7 +65,7 @@ async function fixture(reply: string, hold?: Promise<void>) {
 	subscribeTelegramDeliveries(
 		client,
 		{
-			sendMessage: async (chatId, text) => void sent.push([chatId, text]),
+			sendMessage: async (chatId, text) => ({ message_id: sent.push([chatId, text]) }),
 			setMessageReaction: async (chatId, messageId, emoji) => void reactions.push([chatId, messageId, emoji]),
 		},
 		state,
