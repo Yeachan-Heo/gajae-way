@@ -5912,6 +5912,19 @@ class OriginActor {
 		}
 	}
 
+	/** Affirmative foreground-idle evidence: the host is gone or reports its own activity idle. */
+	async #foregroundActivity(sessionId: string): Promise<"idle" | "active" | "unknown"> {
+		if (!this.#manager.port.liveness) return "unknown";
+		try {
+			const live = await this.#manager.port.liveness({ sessionId, repo: this.#manager.repo });
+			if (live.live === false || live.disowned) return "idle";
+			if (live.activity?.state === "idle") return "idle";
+			return live.activity?.state === undefined ? "unknown" : "active";
+		} catch {
+			return "unknown";
+		}
+	}
+
 	/** The yielded turn still has a trigger to settle; a pruned row settled long ago (#993). */
 	#owedTurnUnsettled(opRef: string): boolean {
 		const row = this.#manager.database.inbox.turnRow(opRef);
@@ -6014,6 +6027,15 @@ class OriginActor {
 		const owedKey = agentRunOwedKey(this.originKey);
 		const owedOpRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), pending.sessionId, pending.epoch);
 		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) return;
+		// A newer foreground run may be active across the restart; only replay on
+		// affirmative foreground-idle evidence, retaining the marker otherwise.
+		const foreground = this.#current ? "active" : await this.#foregroundActivity(pending.sessionId);
+		if (foreground !== "idle") {
+			this.#manager.log(
+				`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=foreground_${foreground}`,
+			);
+			return;
+		}
 		if (this.#manager.port.runningJobs) {
 			try {
 				const jobs = await this.#manager.port.runningJobs({

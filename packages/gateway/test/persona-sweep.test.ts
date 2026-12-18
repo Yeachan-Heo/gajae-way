@@ -717,6 +717,7 @@ test("observer snapshot: completion during a delayed snapshot is replayed after 
 	await recovering;
 	manager = newManager(port, { log: (line) => logs.push(line) });
 	port.observerSnapshot = async () => new Map();
+	port.setActivity(sessionId, "idle");
 	await manager.recover();
 	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
 });
@@ -833,8 +834,10 @@ test("observer snapshot: pending completion replay defers while running jobs are
 	await manager.stop();
 	gate.resolve();
 	await recovering;
-	// On restart, a background job is still active: replay must retain the pending marker.
+	// On restart, the host is idle but a background job is still active: replay
+	// must retain the pending marker.
 	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "idle");
 	port.hostJobs.set(sessionId, [{ id: "background", type: "task", label: "running" }]);
 	manager = newManager(port, { log: (line) => logs.push(line) });
 	port.observerSnapshot = async () => new Map();
@@ -846,6 +849,64 @@ test("observer snapshot: pending completion replay defers while running jobs are
 	port.hostJobs.set(sessionId, []);
 	await manager.recover();
 	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
+});
+
+test("observer snapshot: pending completion replay defers while a newer foreground run is active", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer was not attached before the snapshot wait").toBeDefined();
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origin!.key}`) !== undefined,
+		"observed autonomous end was not recorded durably",
+	);
+	await manager.stop();
+	gate.resolve();
+	await recovering;
+	// A later foreground run starts before the gateway exits and is still active
+	// when the gateway restarts; no background jobs are running.
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	port.hostJobs.set(sessionId, []);
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	port.observerSnapshot = async () => new Map();
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(
+		logs.some((line) => line.startsWith("agent_run_notice_deferred ") && line.includes("reason=foreground_active")),
+	).toBe(true);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	// Unknown foreground activity is not completion evidence either.
+	const liveness = port.liveness.bind(port);
+	port.liveness = async () => ({ live: true, disowned: false });
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(
+		logs.some((line) => line.startsWith("agent_run_notice_deferred ") && line.includes("reason=foreground_unknown")),
+	).toBe(true);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	port.liveness = liveness;
+	// Once the foreground run finishes, a later recovery replays the retained completion.
+	port.setActivity(sessionId, "idle");
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeUndefined();
 });
 
 test("observer snapshot: confirmed host exit without activity consumes proven snapshot completion", async () => {
