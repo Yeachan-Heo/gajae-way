@@ -19,9 +19,15 @@ afterEach(async () => {
 	if (home) await rm(home, { recursive: true, force: true });
 });
 
-async function adapter(socketPath: string, platform: "slack" | "discord") {
+async function adapter(
+	socketPath: string,
+	platform: "slack" | "discord",
+	options: { readonly diagnosticNameOnly?: boolean } = {},
+) {
 	const frames: any[] = [];
 	let buffered = "";
+	let nextId = 0;
+	const pending = new Map<string, (frame: any) => void>();
 	const socket = await Bun.connect({
 		unix: socketPath,
 		socket: {
@@ -31,17 +37,50 @@ async function adapter(socketPath: string, platform: "slack" | "discord") {
 				while (end >= 0) {
 					const line = buffered.slice(0, end);
 					buffered = buffered.slice(end + 1);
-					if (line) frames.push(JSON.parse(line));
+					if (line) {
+						const frame = JSON.parse(line);
+						frames.push(frame);
+						if ((frame.type === "response" || frame.type === "error") && typeof frame.id === "string") {
+							const resolve = pending.get(frame.id);
+							if (resolve) {
+								pending.delete(frame.id);
+								resolve(frame);
+							}
+						}
+					}
 					end = buffered.indexOf("\n");
 				}
 			},
 		},
 	});
 	socket.write(
-		`${JSON.stringify({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"], clientInfo: { name: `adapter-${platform}` } } })}\n`,
+		`${JSON.stringify({
+			v: "0.1",
+			type: "hello",
+			payload: {
+				supportedVersions: ["0.1"],
+				clientInfo: { name: `adapter-${platform}` },
+				...(options.diagnosticNameOnly ? {} : { adapter: { platform } }),
+			},
+		})}\n`,
 	);
 	await eventually(() => frames.some((frame) => frame.type === "negotiated"), Boolean, "adapter negotiation");
-	return { frames, close: () => socket.end() };
+	async function request(verb: string, params?: unknown): Promise<any> {
+		const id = `adapter-request-${++nextId}`;
+		const response = new Promise<any>((resolve) => {
+			const timer = setTimeout(() => {
+				pending.delete(id);
+				resolve({ type: "timeout" });
+			}, 5_000);
+			pending.set(id, (frame) => {
+				clearTimeout(timer);
+				resolve(frame);
+			});
+		});
+		socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
+		return await response;
+	}
+	return { frames, request, close: () => socket.end() };
 }
 
 async function answerServerFixture() {
@@ -157,11 +196,12 @@ for (const disconnected of [false, true]) {
 			if (disconnected) {
 				const inflightReconnect = await adapter(config.socketPath, "slack");
 				adapters.push(inflightReconnect);
-				await client.request("delivery.fail", {
+				const failed = await destination!.request("delivery.fail", {
 					deliveryId: id,
 					ambiguous: true,
 					reason: "platform acknowledgement lost",
 				});
+				expect(failed.type).toBe("response");
 				expect(db.outbox.get(id)?.state).toBe("failed_ambiguous");
 				const ambiguousReconnect = await adapter(config.socketPath, "slack");
 				adapters.push(ambiguousReconnect);
@@ -173,7 +213,8 @@ for (const disconnected of [false, true]) {
 					).toBe(false);
 				expect(db.outbox.get(id)?.state).toBe("failed_ambiguous");
 			}
-			await client.request("delivery.confirm", { deliveryId: id });
+			const confirmed = await destination!.request("delivery.confirm", { deliveryId: id });
+			expect(confirmed.type).toBe("response");
 			expect(db.answers.get(requestId)?.state).toBe("delivered");
 			await client.request("work.answers", params);
 			expect(
@@ -232,5 +273,70 @@ test("requester answer RPC rejects socket peers without the authenticated sessio
 		expect(db.answers.get(requestId)?.deliveryId).toBeNull();
 	} finally {
 		for (const peer of [client, unauthenticated, stale]) peer.close();
+	}
+}, 30_000);
+
+test("diagnostic-only and non-recipient connections cannot divert, confirm, or fail a requester answer", async () => {
+	const f = await answerServerFixture();
+	const { config, db, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const diagnostic = await adapter(config.socketPath, "slack", { diagnosticNameOnly: true });
+	const adapters: Array<Awaited<ReturnType<typeof adapter>>> = [diagnostic];
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: "Answer for the real adapter",
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId;
+		// A diagnostic client named like the adapter is not a trusted destination.
+		expect(db.outbox.get(id)?.state).toBe("pending");
+		expect(diagnostic.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id)).toBe(
+			false,
+		);
+		// The explicitly declared adapter receives the pending linked answer on hello replay.
+		const real = await adapter(config.socketPath, "slack");
+		adapters.push(real);
+		await eventually(
+			() => real.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"declared adapter replay",
+		);
+		expect(db.outbox.get(id)?.state).toBe("inflight");
+		const other = await adapter(config.socketPath, "slack");
+		adapters.push(other);
+		for (const spoof of [diagnostic, other]) {
+			const confirm = await spoof.request("delivery.confirm", { deliveryId: id });
+			expect(confirm.type).toBe("error");
+			expect(confirm.error?.code).toBe("unauthorized");
+			const fail = await spoof.request("delivery.fail", {
+				deliveryId: id,
+				ambiguous: true,
+				reason: "spoofed failure",
+			});
+			expect(fail.type).toBe("error");
+			expect(fail.error?.code).toBe("unauthorized");
+		}
+		const sessionConfirm = await client.request("delivery.confirm", { deliveryId: id });
+		expect(sessionConfirm.error?.code).toBe("unauthorized");
+		expect(db.outbox.get(id)?.state).toBe("inflight");
+		expect(db.answers.get(requestId)?.state).toBe("open");
+		const confirmed = await real.request("delivery.confirm", { deliveryId: id });
+		expect(confirmed.type).toBe("response");
+		expect(db.outbox.get(id)?.state).toBe("confirmed");
+		expect(db.answers.get(requestId)?.state).toBe("delivered");
+	} finally {
+		for (const connection of adapters) connection.close();
+		client.close();
 	}
 }, 30_000);

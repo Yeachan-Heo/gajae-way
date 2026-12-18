@@ -699,3 +699,37 @@ test("accumulated work links and answer pages stay within the protocol frame bud
 	expect(mutation.answers.length).toBeGreaterThan(0);
 	expect(f.sent).toHaveLength(1);
 });
+
+test("read-only census of a schema-55 database still counts queued work without requester_answers", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "requester-answers-census-"));
+	const path = join(directory, "gateway.db");
+	cleanups.push(async () => {
+		await rm(directory, { recursive: true, force: true });
+	});
+	const database = await Store.open(path);
+	try {
+		database.transaction((tx) =>
+			database.workQueue.add(tx, {
+				id: "queued-1",
+				originKey: key,
+				name: "queued-work",
+				text: "Run later",
+				state: "queued",
+				createdAt: new Date().toISOString(),
+			}),
+		);
+	} finally {
+		database.close();
+	}
+	const raw = new Database(path);
+	raw.exec("DROP TABLE requester_answers; DELETE FROM schema_migrations WHERE version = 56;");
+	raw.close();
+	const readonly = await Store.openReadonly(path);
+	try {
+		expect(readonly.schemaVersion).toBe(55);
+		const census = readonly.inspectBrokerAuthority();
+		expect(census.openWork).toBe(1);
+	} finally {
+		readonly.close();
+	}
+});

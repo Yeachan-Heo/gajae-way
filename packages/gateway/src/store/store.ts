@@ -170,7 +170,14 @@ export class Store {
 				if (runtime?.settledAt === null) openWork++;
 			}
 			openWork += this.work.laneReportOpenCount();
-			openWork += this.answers.openCount() + this.workQueue.openCount();
+			openWork += this.workQueue.openCount();
+		} catch (error) {
+			if (!(error as Error).message.includes("no such table")) throw error;
+		}
+		// Schema 56 added requester_answers; a read-only census of an older database
+		// has no such table, but must still count the queued work above.
+		try {
+			openWork += this.answers.openCount();
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}

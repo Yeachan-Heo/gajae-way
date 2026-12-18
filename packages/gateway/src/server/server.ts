@@ -595,6 +595,8 @@ interface Runtime {
 	readonly requests: Set<Promise<void>>;
 	/** Supervisor socket that owns each restart drain; disconnect cancels an uncommitted drain. */
 	readonly restartDrainOwners: Map<string, Connection>;
+	/** Connection that received each routed linked requester-answer delivery. */
+	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
 	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
@@ -877,6 +879,8 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			close(socket) {
 				runtime.work.detachWaiters(socket.data.connection);
 				if (!stopping) cancelRestartDrainsForConnection(runtime, socket.data.connection);
+				for (const [deliveryId, recipient] of runtime.requesterAnswerDestinations)
+					if (recipient === socket.data.connection) runtime.requesterAnswerDestinations.delete(deliveryId);
 				socket.data.writer.close();
 				runtime.connections.delete(socket.data.connection);
 			},
@@ -1136,6 +1140,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
+	const requesterAnswerDestinations = new Map<string, Connection>();
 	const inbound = new Map<string, InboundContext>();
 	const secretGuard =
 		options.secretGuard ??
@@ -1599,6 +1604,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		requests: new Set(),
 		restartDrainOwners,
 		restartTerminalDeliveryIds,
+		requesterAnswerDestinations,
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
@@ -1868,13 +1874,6 @@ async function handleFrame(
 			connection.adapterDeclared = reportedAdapter !== undefined;
 			if (reportedAdapter && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.adapterPlatform = reportedAdapter.platform;
-			// Stock adapters without owner or media metadata identify themselves only by SDK client name.
-			else if (
-				!reportedAdapter &&
-				typeof info?.name === "string" &&
-				/^adapter-(discord|telegram|slack)$/.test(info.name)
-			)
-				connection.adapterPlatform = info.name.slice("adapter-".length);
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1920,7 +1919,11 @@ async function handleFrame(
 					continue;
 				// Refresh the ledger before writing: restart.prepare must treat this
 				// replayed reply as actively in flight until confirmed or ACK timeout.
-				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);
+				if (payload.deliveryId) {
+					if (runtime.outbox.isRequesterAnswer(payload.deliveryId))
+						runtime.requesterAnswerDestinations.set(payload.deliveryId, connection);
+					runtime.delivery.markInflight(payload.deliveryId);
+				}
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
 			}
 			return;
@@ -2234,6 +2237,7 @@ async function handleRequest(
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
+			assertRequesterAnswerDestination(runtime, connection, delivery);
 			const batchEvents = delivery ? options.database.monitors.eventsByBatch(delivery.turnId) : [];
 			const hasFailedMonitorEvent = batchEvents.some(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
@@ -2297,6 +2301,7 @@ async function handleRequest(
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack (the
 			// adapter may be retrying a stale outcome).
 			const pendingDelivery = runtime.delivery.get(params.deliveryId);
+			assertRequesterAnswerDestination(runtime, connection, pendingDelivery);
 			const batchEvents = pendingDelivery ? options.database.monitors.eventsByBatch(pendingDelivery.turnId) : [];
 			const failOutcome = runtime.delivery.fail(params.deliveryId, params.ambiguous, params.reason);
 			if (failOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
@@ -5697,9 +5702,13 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
 	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
 		const recipient = [...runtime.connections].find(
-			(connection) => connection.negotiated && connection.adapterPlatform === payload.origin.platform,
+			(connection) =>
+				connection.negotiated &&
+				connection.adapterDeclared === true &&
+				connection.adapterPlatform === payload.origin.platform,
 		);
 		if (!recipient) return;
+		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
 		runtime.delivery.markInflight(payload.deliveryId as string);
 		recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
 		return;
@@ -5707,6 +5716,18 @@ function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void 
 	runtime.delivery.markInflight(payload.deliveryId as string);
 	for (const recipient of runtime.connections)
 		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+}
+
+/** Linked requester answers settle only through the connection their delivery was routed to. */
+function assertRequesterAnswerDestination(
+	runtime: Runtime,
+	connection: Connection,
+	delivery: { readonly deliveryId: string; readonly state: string } | undefined,
+): void {
+	if (!delivery || delivery.state === "confirmed" || delivery.state === "expired") return;
+	if (!runtime.outbox.isRequesterAnswer(delivery.deliveryId)) return;
+	if (runtime.requesterAnswerDestinations.get(delivery.deliveryId) === connection) return;
+	throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
 }
 
 /**

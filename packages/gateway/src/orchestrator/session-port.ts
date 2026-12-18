@@ -204,6 +204,12 @@ export interface SessionPort {
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
 	resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding>;
+	/**
+	 * Verifies the hosted session received the current origin/epoch principal
+	 * credential, refreshing a pre-feature live host through idle close and
+	 * resume. Throws while the host cannot be safely refreshed so dispatch holds.
+	 */
+	ensureSessionPrincipal?(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<void>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
 	setModel(input: {
@@ -874,6 +880,7 @@ export class BrokerSessionPort implements SessionPort {
 			this.#assertOwned({ sessionId: existing.sessionId, repo: input.repo });
 			// Only owned bindings may be inspected, resumed, or replaced.
 			let indexed = true;
+			let principalRefreshAttempted = false;
 			try {
 				// Judge the raw envelope: a persisted id is reusable if live, and
 				// resumable if it still has saved authority. Monitor authoring reaches
@@ -896,22 +903,13 @@ export class BrokerSessionPort implements SessionPort {
 				if (envelope.ok === true && envelope.result?.session?.live === true) {
 					this.#releaseCloseOperation(existing.sessionId);
 					if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId)) {
-						let closed = false;
-						try {
-							await this.#closeSessionOperation(existing.sessionId, true);
-							closed = true;
-						} catch (error) {
-							if (error instanceof BrokerAuthorityError) throw error;
-							// An idle-fenced busy refusal leaves the live host intact; retry refresh later.
-							if (!isRefusedOutcome(error)) throw error;
-						}
-						if (closed)
-							return await this.resume({
-								sessionId: existing.sessionId,
-								repo: input.repo,
-								originKey: input.originKey,
-								epoch: input.epoch,
-							});
+						principalRefreshAttempted = true;
+						return await this.#refreshLiveSessionPrincipal({
+							sessionId: existing.sessionId,
+							repo: input.repo,
+							originKey: input.originKey,
+							epoch: input.epoch,
+						});
 					}
 				}
 				if (envelope.ok === true && envelope.result?.session?.live === false) {
@@ -942,6 +940,7 @@ export class BrokerSessionPort implements SessionPort {
 				// longer retryable. Surface it so the caller can wait for readiness.
 				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
 					throw error;
+				if (principalRefreshAttempted) throw error;
 				// Any other inspect failure (unparsable output, process timeout) keeps the binding.
 				indexed = true;
 			}
@@ -1684,6 +1683,64 @@ export class BrokerSessionPort implements SessionPort {
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+	}
+
+	async ensureSessionPrincipal(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}): Promise<void> {
+		if (inSweep()) return await sweepControl(() => this.ensureSessionPrincipal(input));
+		this.#assertOwned(input);
+		if (this.#sessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId)) return;
+		const existing = await this.#readLiveness(input);
+		if (
+			existing.disowned ||
+			existing.deleted === true ||
+			(existing.workspace !== undefined && existing.workspace !== input.repo)
+		)
+			throw new Error(`cannot refresh session ${input.sessionId}: saved authority is unavailable`);
+		if (existing.live === true) {
+			await this.#refreshLiveSessionPrincipal(input);
+			return;
+		}
+		if (existing.live === false) {
+			await this.resume(input);
+			if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId))
+				throw new Error(`session ${input.sessionId} resume did not deliver its principal credential`);
+			return;
+		}
+		throw new Error(`cannot verify session ${input.sessionId} principal delivery: host liveness is unknown`);
+	}
+
+	/**
+	 * A pre-feature live host cannot receive the credential without a new launch:
+	 * close it only while idle, then resume it with the current launch environment.
+	 */
+	async #refreshLiveSessionPrincipal(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}): Promise<SessionBinding> {
+		let closed = false;
+		try {
+			await this.#closeSessionOperation(input.sessionId, true);
+			closed = true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			// An idle-fenced busy refusal leaves the live host intact; hold until it can refresh.
+			if (!isRefusedOutcome(error)) throw error;
+		}
+		if (!closed)
+			throw new Error(
+				`session ${input.sessionId} principal refresh was refused by the live host; holding until it is idle`,
+			);
+		const binding = await this.resume(input);
+		if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId))
+			throw new Error(`session ${input.sessionId} resume did not deliver its principal credential`);
+		return binding;
 	}
 
 	async send(input: SessionSendInput, observe: RequestObservation = observeWithoutDeadline): Promise<SendReceipt> {

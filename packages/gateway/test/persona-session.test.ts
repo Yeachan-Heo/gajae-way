@@ -9148,3 +9148,54 @@ for (const errorCode of ["invalid_preset", "internal"] as const) {
 		expect(preflightLog).toContain(`preset-${errorCode}`);
 	});
 }
+
+class PrincipalGatedPort extends ScriptedSessionPort {
+	refusals = 0;
+
+	override async ensureSessionPrincipal(
+		input: Parameters<ScriptedSessionPort["ensureSessionPrincipal"]>[0],
+	): Promise<void> {
+		await super.ensureSessionPrincipal(input);
+		if (this.refusals > 0) {
+			this.refusals -= 1;
+			throw new Error("live session principal refresh refused");
+		}
+	}
+}
+
+test("a stored live session verifies its principal before dispatch and holds while refresh is refused", async () => {
+	const port = new PrincipalGatedPort();
+	const timers: Array<{ readonly work: () => void; readonly delayMs: number }> = [];
+	await harness(port, {}, undefined, {
+		setTimeout: (work, delayMs) => {
+			const timer = { work, delayMs };
+			timers.push(timer);
+			return timer;
+		},
+		clearTimeout: () => {},
+	});
+	enqueue("principal-first", "first");
+	await manager!.notifyInbound(KEY);
+	expect(port.sends).toHaveLength(1);
+	port.complete(port.sends[0]!.opRef, "first answer");
+	await eventually(() => manager!.state(KEY) === "idle", "first turn did not settle");
+	const checksBefore = port.principalChecks.length;
+	port.refusals = 1;
+	enqueue("principal-second", "second");
+	await manager!.notifyInbound(KEY);
+	await eventually(
+		() => port.principalChecks.length === checksBefore + 1,
+		"stored binding principal was not checked before dispatch",
+	);
+	expect(port.sends).toHaveLength(1);
+	expect(port.principalChecks.at(-1)).toMatchObject({
+		originKey: KEY,
+		sessionId: port.sends[0]!.sessionId,
+	});
+	await eventually(() => timers.length > 0, "principal refresh refusal did not schedule a retry");
+	timers[0]!.work();
+	await eventually(() => port.sends.length === 2, "retried dispatch did not send after principal refresh");
+	expect(port.sends[1]!.text).toBe("second");
+	port.complete(port.sends[1]!.opRef, "second answer");
+	await eventually(() => manager!.state(KEY) === "idle", "second turn did not settle");
+});

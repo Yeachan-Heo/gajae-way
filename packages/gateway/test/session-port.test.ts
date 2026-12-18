@@ -1138,6 +1138,47 @@ test("reusing a pre-feature live host refreshes its principal credential via idl
 	);
 });
 
+test("refusing to idle-close a pre-feature live host holds principal refresh instead of reusing it", async () => {
+	const busyRefusal = JSON.stringify({
+		schema: "gjc.command-error",
+		version: 1,
+		ok: false,
+		command: ["sdk", "session", "raw", "global"],
+		error: {
+			code: "busy",
+			category: "runtime",
+			message: "session is busy",
+			retryability: "yes",
+			outcomeCertainty: "not-applied",
+			references: [],
+		},
+		complete: true,
+	});
+	const h = await resumeHarness({
+		originKey: "discord/channel/principal-busy",
+		onClose: () => ({ exitCode: 1, stdout: busyRefusal }),
+		onResume: () => {
+			h.state.live = true;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+	});
+	h.state.live = true;
+	database!.core.metaSet(`session_principal_delivered:${h.target.originKey}`, "0:pre-feature");
+	const input = {
+		sessionId: h.target.sessionId,
+		repo: h.target.repo,
+		originKey: h.target.originKey,
+		epoch: h.target.epoch,
+	};
+	await expect(h.port.ensureSessionPrincipal(input)).rejects.toThrow(/principal refresh was refused/);
+	expect(h.resumeCalls()).toHaveLength(0);
+	expect(h.state.live).toBe(true);
+	await expect(
+		h.port.bind({ originKey: h.target.originKey, epoch: h.target.epoch, repo: h.target.repo }),
+	).rejects.toThrow(/principal refresh was refused/);
+	expect(h.resumeCalls()).toHaveLength(0);
+});
+
 test("resuming a saved work host reapplies its lane environment", async () => {
 	const h = await resumeHarness({
 		originKey: "work/task/example",
