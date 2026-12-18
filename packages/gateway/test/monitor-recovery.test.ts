@@ -1403,6 +1403,76 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
 	});
 
+	test("upgrade compensates every legacy shutdown row when a newer non-shutdown failure is latest (#999)", async () => {
+		const { monitor, database: db, registry } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			for (let shutdown = 0; shutdown < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1; shutdown++) {
+				db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown ${shutdown}`);
+			}
+			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "newer bind failure");
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		let turns = 0;
+		const next = new MonitorPropagator({
+			database: db,
+			registry,
+			sessionPort: fakeSessionPort(async (_id, text) => {
+				turns++;
+				return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+			}),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => Date.now() + MONITOR_EVENT_RETRY_BACKOFF_MS[1] + 1,
+		});
+		propagators.push(next);
+		await next.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("legacy shutdown compensation refunds every unmarked shutdown row once (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			for (let shutdown = 0; shutdown < 3; shutdown++) {
+				db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy shutdown ${shutdown}`);
+			}
+			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "newer bind failure");
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+	});
+
+	test("new shutdown refunds are marked so legacy compensation does not refund them twice (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown 1");
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown 2");
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "current shutdown");
+			db.monitors.eventRefundShutdownAttempt(tx, eventId);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+	});
+
 	test("legacy capped gateway_shutdown compensation is idempotent per failure row (#998)", async () => {
 		const { monitor, database: db } = await harness(async () => "[]");
 		const eventId = seedEvent(db, monitor.monitorId, "failed");

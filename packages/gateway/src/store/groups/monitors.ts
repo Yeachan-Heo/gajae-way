@@ -1153,37 +1153,79 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return this.eventDispatchAttempts(eventId);
 	}
 
-	/** Own shutdown is not an authoring failure; return the attempt to the event's budget. */
-	eventRefundAttempt(tx: WriteTx, eventId: string): void {
+	/** Own shutdown is not an authoring failure; return the attempt and mark its failure row as refunded. */
+	eventRefundShutdownAttempt(tx: WriteTx, eventId: string): void {
 		this.#db
 			.prepare(
 				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ?",
 			)
 			.run(tx, eventId);
+		const latest = this.#db
+			.prepare(
+				"SELECT id FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id DESC LIMIT 1",
+			)
+			.get(eventId) as { id: number } | undefined;
+		if (!latest) return;
+		const refunded = this.#shutdownRefundedRowids(eventId);
+		refunded.add(latest.id);
+		this.#writeShutdownRefundedRowids(eventId, refunded);
 	}
 
 	/**
 	 * Pre-#998 gateway_shutdown rows persisted a failed event without refunding the
-	 * dispatch attempt. Compensate once per failure row before cap terminalization;
-	 * pointer-bearing rows keep their saved-operation checks and are left untouched.
+	 * dispatch attempt. Refund every unmarked shutdown failure row once before
+	 * retry-cap terminalization; pointer-bearing rows keep their saved-operation
+	 * checks and are left untouched.
 	 */
 	eventCompensateLegacyShutdownAttempt(tx: WriteTx, eventId: string): boolean {
 		if (this.#core.metaGet(`monitor_authoring_turn:${eventId}`) !== undefined) return false;
-		const latest = this.#db
-			.prepare("SELECT rowid, code FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 1")
-			.get(eventId) as { rowid: number; code: string } | undefined;
-		if (latest?.code !== "gateway_shutdown") return false;
-		const markerKey = `monitor_legacy_shutdown_refund:${eventId}`;
-		const marker = String(latest.rowid);
-		if (this.#core.metaGet(markerKey) === marker) return false;
-		const changed = this.#db
-			.prepare(
-				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ? AND stage = 'failed' AND dispatch_attempts > 0",
-			)
-			.run(tx, eventId).changes;
-		if (changed === 0) return false;
-		this.#core.metaSet(markerKey, marker);
-		return true;
+		const refunded = this.#shutdownRefundedRowids(eventId);
+		const failureRows = this.#db
+			.prepare("SELECT id FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id ASC")
+			.all(eventId) as Array<{ id: number }>;
+		const pending = failureRows.map((failure) => failure.id).filter((failureId) => !refunded.has(failureId));
+		if (pending.length === 0) return false;
+		const row = this.#db
+			.prepare("SELECT stage, dispatch_attempts FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { stage: string; dispatch_attempts: number } | undefined;
+		if (row?.stage !== "failed") return false;
+		const refund = Math.min(pending.length, row.dispatch_attempts);
+		if (refund > 0) {
+			const changed = this.#db
+				.prepare(
+					"UPDATE monitor_events SET dispatch_attempts = dispatch_attempts - ? WHERE event_id = ? AND stage = 'failed' AND dispatch_attempts >= ?",
+				)
+				.run(tx, refund, eventId, refund).changes;
+			if (changed === 0) return false;
+		}
+		for (const failureId of pending) refunded.add(failureId);
+		this.#writeShutdownRefundedRowids(eventId, refunded);
+		return refund > 0;
+	}
+
+	#shutdownRefundedRowids(eventId: string): Set<number> {
+		const raw = this.#core.metaGet(`monitor_legacy_shutdown_refund:${eventId}`);
+		const refunded = new Set<number>();
+		if (raw === undefined || raw === "") return refunded;
+		for (const part of raw.split(",")) {
+			const rowid = Number(part.trim());
+			if (Number.isSafeInteger(rowid) && rowid > 0) refunded.add(rowid);
+		}
+		return refunded;
+	}
+
+	#writeShutdownRefundedRowids(eventId: string, refunded: Set<number>): void {
+		const key = `monitor_legacy_shutdown_refund:${eventId}`;
+		const existing = new Set(
+			(
+				this.#db.prepare("SELECT id FROM monitor_failures WHERE event_id = ?").all(eventId) as Array<{
+					id: number;
+				}>
+			).map((failure) => failure.id),
+		);
+		const kept = [...refunded].filter((failureId) => existing.has(failureId)).sort((a, b) => a - b);
+		if (kept.length === 0) this.#core.metaDelete(key);
+		else this.#core.metaSet(key, kept.join(","));
 	}
 
 	eventDispatchAttempts(eventId: string): number {

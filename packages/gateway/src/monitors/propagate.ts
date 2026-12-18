@@ -615,7 +615,7 @@ export class MonitorPropagator {
 				);
 				// A controlled stop is not an authoring failure; keep the event's retry budget
 				// intact so repeated healthcheck restarts cannot push it to failed_no_retry.
-				if (failed) this.#database.monitors.eventRefundAttempt(tx, eventId);
+				if (failed) this.#database.monitors.eventRefundShutdownAttempt(tx, eventId);
 				this.#database.monitors.eventReleaseLease(tx, eventId, claim.leaseId);
 			});
 			console.error(`monitor dispatch interrupted by shutdown: event ${eventId} session=${sessionId ?? "unbound"}`);
@@ -890,8 +890,9 @@ export class MonitorPropagator {
 			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
-				const row = this.#database.monitors.eventGet(candidate.event_id);
-				if (!row) continue;
+				const loaded = this.#database.monitors.eventGet(candidate.event_id);
+				if (!loaded) continue;
+				let row = loaded;
 				// A closing propagator starts no new dispatch: the rows stay recoverable
 				// for the next boot's sweep instead of being claimed by a dying process.
 				if (this.#closing) break;
@@ -932,14 +933,19 @@ export class MonitorPropagator {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
 					const legacyCompensated =
 						row.stage === "failed" &&
-						row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS &&
-						// Legacy (pre-#998) gateway_shutdown rows consumed a dispatch attempt without
-						// refunding. Compensate before cap terminalization so a pre-pointer
-						// interruption recovers; pointer-bearing rows keep their saved-operation path.
+						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
+						// refunding. Compensate every unmarked shutdown row before cap terminalization
+						// so pre-pointer interruptions recover; pointer-bearing rows keep their
+						// saved-operation path.
 						this.#database.transaction((tx) =>
 							this.#database.monitors.eventCompensateLegacyShutdownAttempt(tx, row.event_id),
 						);
-					if (!legacyCompensated && row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
+					if (legacyCompensated) {
+						const refreshed = this.#database.monitors.eventGet(row.event_id);
+						if (!refreshed) continue;
+						row = refreshed;
+					}
+					if (row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
 						// Exhausting dispatch attempts does not settle the turn they may have started.
 						const disposition = await this.#sweep.run(() => this.#exhaustedTurnDisposition(row));
 						if (disposition.kind === "hold") {
