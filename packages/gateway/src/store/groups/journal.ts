@@ -73,8 +73,11 @@ export const JOURNAL_PROJECTIONS: {
 };
 
 /** SQLite expression producing the journal snapshot of one projection row. */
-export function journalSnapshotSql(entity: JournalEntity): string {
-	return `json_object(${JOURNAL_PROJECTIONS[entity].columns.map((column) => `'${column}', ${column}`).join(", ")})`;
+export function journalSnapshotSql(
+	entity: JournalEntity,
+	columns: readonly string[] = JOURNAL_PROJECTIONS[entity].columns,
+): string {
+	return `json_object(${columns.map((column) => `'${column}', ${column}`).join(", ")})`;
 }
 
 const RECORD_SQL: Readonly<Record<JournalEntity, string>> = Object.fromEntries(

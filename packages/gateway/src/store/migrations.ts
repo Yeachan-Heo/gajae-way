@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 56;
+export const LATEST_SCHEMA_VERSION = 58;
 
 export interface MigrationHost {
 	readonly database: {
@@ -55,6 +55,25 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 		);
 		CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
 	`);
+}
+
+/** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
+function ensureRecallDedupeSchema(host: MigrationHost): void {
+	// Minimal fixtures can reach v55 without the v3 recall table. Production
+	// databases that already have it keep their rows and gain the column below.
+	host.database.execute(
+		"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+	);
+	const recallColumns = new Set(
+		host.database
+			.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
+			.all()
+			.map((row) => row.name),
+	);
+	if (!recallColumns.has("dedupe_key")) host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
+	host.database.execute(
+		"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
+	);
 }
 
 export function runMigrations(host: MigrationHost): void {
@@ -824,11 +843,18 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			const seededAt = new Date().toISOString();
 			for (const entity of ["lane_job", "attempt", "delivery"] as const satisfies readonly JournalEntity[]) {
 				const { table, key } = JOURNAL_PROJECTIONS[entity];
-				// Coordinator provenance is added only in v52.
-				const source = entity === "delivery" ? `(SELECT *, NULL AS coordinator_origin_key FROM ${table})` : table;
+				// Columns from later migrations are not present yet; omit them from baseline
+				// snapshots and let replay normalize missing fields.
+				const present = new Set(
+					host.database
+						.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+						.all()
+						.map((row) => row.name),
+				);
+				const columns = JOURNAL_PROJECTIONS[entity].columns.filter((column) => present.has(column));
 				host.database
 					.statement(
-						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity)}, ? FROM ${source} ORDER BY ${key}`,
+						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity, columns)}, ? FROM ${table} ORDER BY ${key}`,
 					)
 					.run(entity, seededAt);
 			}
@@ -1227,30 +1253,72 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Late-answer callbacks replay after a crash before watch cleanup; the
 		// dedupe key makes their recall insertion idempotent.
 		host.withTransaction(() => {
-			// Minimal fixtures can reach v55 without the v3 recall table. Production
-			// databases that already have it keep their rows and gain the column below.
-			host.database.execute(
-				"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
-			);
-			const recallColumns = new Set(
-				host.database
-					.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
-					.all()
-					.map((row) => row.name),
-			);
-			if (!recallColumns.has("dedupe_key"))
-				host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
-			host.database.execute(
-				"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
-			);
+			ensureRecallDedupeSchema(host);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(55, new Date().toISOString());
 		});
 	}
 	if (current < 56) {
+		host.withTransaction(() => {
+			// Heal a database stamped 55 by the monitor-only branch before recall dedupe.
+			ensureRecallDedupeSchema(host);
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("session_origin_key"))
+				host.database.execute("ALTER TABLE monitor_events ADD COLUMN session_origin_key TEXT");
+			host.database.execute(
+				"CREATE INDEX IF NOT EXISTS broker_operations_pending_session_create_scope ON broker_operations(scope) WHERE operation = 'session.create' AND state = 'pending'",
+			);
+			if (!columns.has("escalation_epoch")) {
+				host.database.execute("ALTER TABLE monitor_events ADD COLUMN escalation_epoch INTEGER");
+				// Legacy dispatch can follow a rotation. Only a failure tied to the
+				// initial epoch proves the admission epoch; never infer it from
+				// today's routing config, session, or a later replay.
+				host.database.execute(`
+					WITH evidence AS (
+						SELECT f.event_id, MIN(b.origin_key) AS origin
+						FROM monitor_failures f LEFT JOIN broker_owned_bindings b ON b.session_id = f.session_id
+						WHERE f.session_id IS NOT NULL
+						GROUP BY f.event_id
+						HAVING COUNT(*) = COUNT(b.origin_key) AND COUNT(DISTINCT b.origin_key) = 1
+							AND MAX(b.epoch) = 0
+					)
+					UPDATE monitor_events AS e SET session_origin_key = evidence.origin, escalation_epoch = 0
+					FROM evidence WHERE e.event_id = evidence.event_id
+						AND e.stage IN ('failed_no_retry', 'contract_unmet')
+						AND (e.session_origin_key IS NULL OR e.session_origin_key = evidence.origin)
+						AND evidence.origin IN ('monitor/eventtype/' || e.event_type || '/parent=' || e.monitor_id,
+							'monitor/eventtype/catch-all/parent=' || e.monitor_id)
+						-- Never stitch a streak across a possible legacy recovery.
+						AND NOT EXISTS (
+							SELECT 1 FROM monitor_events s WHERE s.monitor_id = e.monitor_id
+								AND (s.fired_at, s.rowid) > (e.fired_at, e.rowid)
+								AND s.stage IN ('delivered', 'authored_no_delivery')
+								AND (s.event_type = e.event_type OR evidence.origin = 'monitor/eventtype/catch-all/parent=' || e.monitor_id)
+						);
+					INSERT OR IGNORE INTO meta(key, value)
+						SELECT 'monitor_escalation_pending:' || event_id, '1' FROM monitor_events
+						WHERE escalation_epoch IS NOT NULL AND stage IN ('failed_no_retry', 'contract_unmet');
+				`);
+			}
+			host.database.execute(
+				"CREATE INDEX IF NOT EXISTS monitor_events_origin_epoch_recent ON monitor_events(monitor_id, session_origin_key, escalation_epoch, fired_at DESC)",
+			);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(56, new Date().toISOString());
+		});
+	}
+	if (current < 58) {
 		// Requester-answer obligations and authored delivery provenance. Never infer
-		// authorship from the destination or backfill old receipts.
+		// authorship from the destination or backfill old receipts. Schema 57 is
+		// intentionally skipped (claimed by another migration), so databases at
+		// dev schema 56 upgrade directly to 58.
 		host.withTransaction(() => {
 			const columns = host.database.statement<{ name: string }>("PRAGMA table_info(deliveries)").all();
 			if (columns.length > 0 && !columns.some(({ name }) => name === "coordinator_origin_key"))
@@ -1271,7 +1339,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(56, new Date().toISOString());
+				.run(58, new Date().toISOString());
 		});
 	}
 }
