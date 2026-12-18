@@ -6,6 +6,7 @@ import { appendAttempt, type CliResult, createLaneJobRecord } from "@gajae-gatew
 import { GjcCommandQueueTimeoutError, GlobalGjcClient } from "../src/orchestrator/broker";
 import { DEAD_SWEEP_PROBE_QUEUE_MS, LaneGovernor, laneJobIdentity } from "../src/orchestrator/lane-governor";
 import { BrokerSessionPort } from "../src/orchestrator/session-port";
+import { currentSweep, SweepLimiter } from "../src/orchestrator/sweep-limiter";
 import { TailRunner } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 import {
@@ -162,6 +163,27 @@ test("a dead inspect row that names the lane's session alone retires the lane an
 	expect(f.port.closes.map((close) => close.sessionId)).toEqual([SESSION_ID]);
 	expect(settled).toEqual(["session_dead"]);
 	expect(database!.bindings.getSessionRecord(SESSION_KEY)).toEqual({ sessionId: "", epoch: before!.epoch + 1 });
+});
+
+test("initial and locked dead sweep probes keep their queue budget and shared sweep scope", async () => {
+	const f = await fixture(async () => session(false));
+	const limiter = new SweepLimiter();
+	const probes: Array<{ queueTimeoutMs: number | undefined; sweep: SweepLimiter | undefined }> = [];
+	const liveness = f.port.liveness;
+	f.port.liveness = async (input: Parameters<BrokerSessionPort["liveness"]>[0]) => {
+		probes.push({ queueTimeoutMs: input.queueTimeoutMs, sweep: currentSweep() });
+		return await liveness(input);
+	};
+
+	expect(await limiter.run(() => f.governor.retireAllDead())).toEqual({ count: 1, names: ["a"] });
+	expect(probes).toHaveLength(2);
+	for (const probe of probes) {
+		expect(probe.queueTimeoutMs).toBe(DEAD_SWEEP_PROBE_QUEUE_MS);
+		expect(probe.sweep).toBe(limiter);
+	}
+	expect(f.probes()).toBe(2);
+	expect(f.bound()).toBe("");
+	expect(f.port.closes.map((close) => close.sessionId)).toEqual([SESSION_ID]);
 });
 
 test("a dead lane is retired when its probe waits in a full pool for longer than the probe timeout", async () => {

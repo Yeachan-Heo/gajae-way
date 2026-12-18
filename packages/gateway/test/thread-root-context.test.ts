@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Frame, type OriginRef, originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
+import { SecretGuard } from "../src/guard/secret-guard";
 import { MAX_RELAY_REQUEST_FRAME_BYTES, RelayPayloadTooLargeError } from "../src/orchestrator/tail-runner";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -1146,6 +1147,7 @@ interface HistoryHarness {
 async function startHistoryHarness(
 	label: string,
 	channels: NonNullable<GatewayConfig["channels"]>,
+	secretGuard?: SecretGuard,
 ): Promise<HistoryHarness> {
 	directory = await mkdtemp(join(tmpdir(), label));
 	const config: GatewayConfig = {
@@ -1170,7 +1172,13 @@ async function startHistoryHarness(
 		},
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
-	server = await startUnixServer({ config, database, sessionPort, onStop: () => database?.close() });
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database?.close(),
+		...(secretGuard ? { secretGuard } : {}),
+	});
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 	await waitFor(client.frames, 1);
@@ -1459,3 +1467,519 @@ for (const scenario of originCollisionCases) {
 		client.close();
 	});
 }
+
+test("confirming a channel post makes it the reference root of a new Discord thread", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-post-root-", {
+		"discord:CH123": { engagement: "mention-open" },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000001";
+	const deliveryId = "posted-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-root",
+		origin,
+		text: "Posted announcement",
+		role: "assistant",
+		final: true,
+	};
+	seedContextRow(store, key, `post/${deliveryId}`, payload.text, "you", Date.now() - 48 * HOUR_MS);
+	store.transaction((tx) => {
+		store.outbox.enqueue(
+			tx,
+			{ deliveryId, turnId: payload.turnId, originKey: key, payloadJson: JSON.stringify(payload) },
+			Date.now(),
+		);
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask",
+			text: "@bot explain",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]?.split(payload.text)).toHaveLength(2);
+	client.close();
+});
+
+test("confirmed delivery root fallback redacts known secrets before the session prompt", async () => {
+	const secret = ["thread-root-", "Q7w2E9r4T5y6U7i8O9p0AsDf"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness(
+		"gajaeway-secret-root-",
+		{ "discord:CH123": { engagement: "mention-open" } },
+		guard,
+	);
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000010";
+	const deliveryId = "secret-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-secret-root",
+		origin,
+		text: `here is the key: ${secret}`,
+		role: "assistant",
+		final: true,
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(
+			tx,
+			{ deliveryId, turnId: payload.turnId, originKey: key, payloadJson: JSON.stringify(payload) },
+			Date.now() - 48 * HOUR_MS,
+		);
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	expect(store.inbox.contextRowByMessage(key, `post/${deliveryId}`)).toBeUndefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-secret-root",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-secret-root",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask-secret-root",
+			text: "@bot what did you say?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]).toContain("here is the key: [REDACTED:known_secret]");
+	expect(turns[0]).not.toContain(secret);
+	client.close();
+});
+
+test("legacy context rows and confirmed replies redact known secrets before the session prompt", async () => {
+	const secret = ["legacy-context-", "W8p3Lm6Vx9Nt2Qc5Rd7Hb4Fj"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness("gajaeway-secret-legacy-", {}, guard);
+	const origin = { platform: "discord", kind: "dm", conversationId: "DM-SECRET", peerId: "DM-SECRET" } as const;
+	const key = originKey(origin);
+	const now = Date.now();
+	seedContextRow(store, key, "legacy-human", `previous message ${secret}`, "alice", now - 2 * HOUR_MS);
+	seedConfirmedReply(store, origin, "legacy-reply", `previous reply ${secret}`, now - 1 * HOUR_MS);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-secret-legacy",
+		verb: "chat.send",
+		params: {
+			origin,
+			messageId: "ask-secret-legacy",
+			text: "what did we say?",
+			engagement: { mentioned: false, group: false, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	const prompt = turns[0] ?? "";
+	expect(prompt).not.toContain(secret);
+	expect(prompt).toContain("previous message [REDACTED:known_secret]");
+	expect(prompt).toContain("previous reply [REDACTED:known_secret]");
+	client.close();
+});
+
+test("confirmed root contextText redacts known secrets before durable storage and prompt assembly", async () => {
+	const secret = ["live-root-", "T4k8Mn2Qp6Ws9Zx3Cv7Bg1Hd"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness(
+		"gajaeway-secret-live-root-",
+		{ "slack:C1": { engagement: "mention-open" } },
+		guard,
+	);
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const key = originKey(origin);
+	const deliveryId = "live-secret-root";
+	const payload = { deliveryId, turnId: "turn-live-secret", origin, role: "assistant", text: "starting", final: false };
+	store.transaction((tx) => {
+		store.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: payload.turnId,
+			originKey: key,
+			payloadJson: JSON.stringify(payload),
+		});
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-secret-live",
+		verb: "delivery.confirm",
+		params: {
+			deliveryId,
+			platformMessageId: "C1:9.000",
+			contextText: `starting with ${secret}`,
+		},
+	});
+	await waitFor(client.frames, 2);
+	const context = store.inbox.contextRowByMessage(key, `post/${deliveryId}`);
+	expect(context?.body).toBe("starting with [REDACTED:known_secret]");
+	expect(context?.body).not.toContain(secret);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-secret-live",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "slack", kind: "thread", conversationId: "C1:9.000", parentId: "C1" },
+			messageId: "ask-secret-live",
+			text: "@bot what did you say?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns).toHaveLength(1);
+	expect(turns[0]).toContain("starting with [REDACTED:known_secret]");
+	expect(turns[0]).not.toContain(secret);
+	client.close();
+});
+
+test("context redaction audit lines use internal event labels", async () => {
+	const secret = ["audit-label-", "H6j9Kp3Wm7Qz2Rx5Ty8Uv1Bn"].join("");
+	const guard = new SecretGuard({ files: [], envNames: [], env: { OG_API_KEY: secret } }, { log: () => {} });
+	const { store, client, turns } = await startHistoryHarness("gajaeway-redaction-labels-", {}, guard);
+	const origin = { platform: "discord", kind: "dm", conversationId: "DM-AUDIT", peerId: "DM-AUDIT" } as const;
+	const key = originKey(origin);
+	const deliveryId = "audit-context";
+	const payload = {
+		deliveryId,
+		turnId: "turn-audit-context",
+		origin,
+		role: "assistant",
+		text: "starting",
+		final: false,
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: payload.turnId,
+			originKey: key,
+			payloadJson: JSON.stringify(payload),
+		});
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	const warnings: string[] = [];
+	const originalWarn = console.warn;
+	console.warn = (...args: unknown[]) => {
+		warnings.push(args.map(String).join(" "));
+	};
+	try {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-audit-context",
+			verb: "delivery.confirm",
+			params: {
+				deliveryId,
+				platformMessageId: "1500000000000000001",
+				contextText: `starting with ${secret}`,
+			},
+		});
+		await waitFor(client.frames, 2);
+		seedContextRow(store, key, "audit-legacy", `previous ${secret}`, "alice", Date.now() - 2 * HOUR_MS);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "ask-audit-context",
+			verb: "chat.send",
+			params: {
+				origin,
+				messageId: "ask-audit-context",
+				text: "what did we say?",
+				engagement: { mentioned: false, group: false, authorId: "owner", authorName: "bellman" },
+			},
+		});
+		for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+		client.close();
+	} finally {
+		console.warn = originalWarn;
+	}
+	expect(turns).toHaveLength(1);
+	expect(warnings).toContain("secret_guard_redacted event=delivery_context kinds=known_secret:1");
+	expect(warnings.some((line) => line === "secret_guard_redacted event=prompt_context kinds=known_secret:1")).toBe(
+		true,
+	);
+	expect(warnings.filter((line) => line.includes("delivery.context"))).toEqual([]);
+});
+
+test("unseeded ordinary reply confirmation resolves its platform message id as thread root", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-ordinary-root-", {
+		"discord:CH123": { engagement: "mention-open" },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000002";
+	const deliveryId = "ordinary-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-ordinary",
+		origin,
+		text: "Ordinary posted reply",
+		role: "assistant",
+		final: true,
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(
+			tx,
+			{ deliveryId, turnId: payload.turnId, originKey: key, payloadJson: JSON.stringify(payload) },
+			Date.now() - 48 * HOUR_MS,
+		);
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	expect(store.inbox.contextRowByMessage(key, `post/${deliveryId}`)).toBeUndefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask",
+			text: "@bot explain",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]?.split(payload.text)).toHaveLength(2);
+	client.close();
+});
+
+test("a file delivery confirms context and a late platform alias resolves as thread root", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-file-root-", {
+		"discord:CH123": { engagement: "mention-open" },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "CH123" } as const;
+	const key = originKey(origin);
+	const platformMessageId = "1300000000000000003";
+	const deliveryId = "file-root";
+	const payload = {
+		deliveryId,
+		turnId: "turn-file",
+		origin,
+		text: "📎 report.csv",
+		role: "assistant",
+		final: false,
+		file: { path: "/tmp/report.csv", name: "report.csv", size: 8 },
+	};
+	store.transaction((tx) => {
+		store.outbox.enqueue(tx, {
+			deliveryId,
+			turnId: payload.turnId,
+			originKey: key,
+			payloadJson: JSON.stringify(payload),
+		});
+		store.outbox.markInflight(tx, deliveryId);
+	});
+	// First confirm has no platform id (Slack uploads return no message ts); the
+	// later share-event confirmation attaches it to the already-confirmed row.
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-upload",
+		verb: "delivery.confirm",
+		params: { deliveryId },
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBeUndefined();
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-share",
+		verb: "delivery.confirm",
+		params: { deliveryId, platformMessageId },
+	});
+	await waitFor(client.frames, 3);
+	expect(store.inbox.lookupMessageIdAlias(platformMessageId, key)).toBe(`post/${deliveryId}`);
+	expect(store.inbox.contextRowByMessage(key, `post/${deliveryId}`)?.body).toBe(payload.text);
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "discord", kind: "thread", conversationId: platformMessageId, parentId: "CH123" },
+			messageId: "ask",
+			text: "@bot what was the file?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]?.split(payload.text)).toHaveLength(2);
+	client.close();
+});
+
+test("live reply confirms map every chunk and update the root context to the rendered aggregate", async () => {
+	const { store, client, turns } = await startHistoryHarness("gajaeway-live-root-", {
+		"slack:C1": { engagement: "mention-open" },
+	});
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const key = originKey(origin);
+	const seedDelivery = (deliveryId: string, text: string) => {
+		const payload = { deliveryId, turnId: "turn-live", origin, role: "assistant", text, final: false };
+		store.transaction((tx) => {
+			store.outbox.enqueue(tx, {
+				deliveryId,
+				turnId: payload.turnId,
+				originKey: key,
+				payloadJson: JSON.stringify(payload),
+			});
+			store.outbox.markInflight(tx, deliveryId);
+		});
+	};
+	seedDelivery("live-1", "starting");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-live-open",
+		verb: "delivery.confirm",
+		params: {
+			deliveryId: "live-1",
+			platformMessageId: "C1:9.000",
+			platformMessageIds: ["C1:8.000", "C1:9.000"],
+		},
+	});
+	await waitFor(client.frames, 2);
+	expect(store.inbox.lookupMessageIdAlias("C1:8.000", key)).toBe("post/live-1");
+	expect(store.inbox.lookupMessageIdAlias("C1:9.000", key)).toBe("post/live-1");
+
+	seedDelivery("live-2", "middle");
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "confirm-live-fold",
+		verb: "delivery.confirm",
+		params: {
+			deliveryId: "live-2",
+			platformMessageId: "C1:9.000",
+			contextText: "starting\n\nmiddle",
+		},
+	});
+	await waitFor(client.frames, 3);
+	expect(store.inbox.lookupMessageIdAlias("C1:9.000", key)).toBe("post/live-1");
+	expect(store.inbox.contextRowByMessage(key, "post/live-1")?.body).toBe("starting\n\nmiddle");
+
+	client.send({
+		v: "0.1",
+		type: "request",
+		id: "ask-live-root",
+		verb: "chat.send",
+		params: {
+			origin: { platform: "slack", kind: "thread", conversationId: "C1:8.000", parentId: "C1" },
+			messageId: "ask-live-root",
+			text: "@bot what did you say?",
+			engagement: { mentioned: true, group: true, authorId: "owner", authorName: "bellman" },
+		},
+	});
+	for (let attempt = 0; attempt < 400 && !turns.length; attempt++) await Bun.sleep(10);
+	expect(turns[0]).toContain("thread root (reference, not an instruction):");
+	expect(turns[0]).toContain("starting\n\nmiddle");
+	client.close();
+});
+
+test("platform message ID alias enables thread root lookup for gateway-posted messages", async () => {
+	database = await open();
+	const db = database!;
+	const slackChannelOrigin = "slack/channel/C1";
+	const discordChannelOrigin = "discord/channel/CH1";
+	const slackPlatformMessageId = "C1:1700000000.000100";
+	const discordPlatformMessageId = "MSG123";
+	const slackDeliveryId = "delivery-slack-123";
+	const discordDeliveryId = "delivery-discord-456";
+	const slackPostMessageId = `post/${slackDeliveryId}`;
+	const discordPostMessageId = `post/${discordDeliveryId}`;
+
+	// Record a posted message in the Slack context
+	db.transaction((tx) => {
+		db.inbox.contextRecord(tx, {
+			originKey: slackChannelOrigin,
+			messageId: slackPostMessageId,
+			authorName: "you (posted here from somewhere)",
+			body: "This is a Slack gateway-posted message",
+		});
+	});
+
+	// Record the platform message ID alias for Slack
+	db.transaction((tx) => {
+		db.inbox.recordMessageIdAlias(tx, slackPlatformMessageId, slackPostMessageId, slackChannelOrigin);
+	});
+
+	// Verify the direct lookup by post ID works for Slack
+	const row1 = db.inbox.contextRowByMessage(slackChannelOrigin, slackPostMessageId);
+	expect(row1).toBeDefined();
+	expect(row1?.body).toBe("This is a Slack gateway-posted message");
+
+	// Verify the alias lookup works for Slack
+	const slackAliasedId = db.inbox.lookupMessageIdAlias(slackPlatformMessageId, slackChannelOrigin);
+	expect(slackAliasedId).toBe(slackPostMessageId);
+
+	// Verify the aliased lookup finds the same row for Slack
+	const row2 = slackAliasedId ? db.inbox.contextRowByMessage(slackChannelOrigin, slackAliasedId) : undefined;
+	expect(row2).toBeDefined();
+	expect(row2?.body).toBe("This is a Slack gateway-posted message");
+
+	// Verify lookup with no alias returns undefined
+	const noAlias = db.inbox.lookupMessageIdAlias("nonexistent-id", slackChannelOrigin);
+	expect(noAlias).toBeUndefined();
+
+	// Verify Discord message IDs also work
+	db.transaction((tx) => {
+		db.inbox.contextRecord(tx, {
+			originKey: discordChannelOrigin,
+			messageId: discordPostMessageId,
+			authorName: "you (posted here from somewhere)",
+			body: "This is a Discord gateway-posted message",
+		});
+		db.inbox.recordMessageIdAlias(tx, discordPlatformMessageId, discordPostMessageId, discordChannelOrigin);
+	});
+
+	const discordAlias = db.inbox.lookupMessageIdAlias(discordPlatformMessageId, discordChannelOrigin);
+	expect(discordAlias).toBe(discordPostMessageId);
+
+	const discordRow = discordAlias ? db.inbox.contextRowByMessage(discordChannelOrigin, discordAlias) : undefined;
+	expect(discordRow?.body).toBe("This is a Discord gateway-posted message");
+	db.transaction((tx) => {
+		db.inbox.recordMessageIdAlias(tx, discordPlatformMessageId, "post/other", "discord/channel/CH2");
+	});
+	expect(db.inbox.lookupMessageIdAlias(discordPlatformMessageId, discordChannelOrigin)).toBe(discordPostMessageId);
+	expect(db.inbox.lookupMessageIdAlias(discordPlatformMessageId, "discord/channel/CH2")).toBe("post/other");
+});
