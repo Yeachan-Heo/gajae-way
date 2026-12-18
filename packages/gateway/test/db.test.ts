@@ -370,7 +370,7 @@ test("schema 57 is a marker-only fence for operator-retry provenance", async () 
 		const raw = new Database(path);
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 57").get()).toEqual({ present: 1 });
-		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toBeNull();
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toEqual({ present: 1 });
 		raw.exec("DELETE FROM schema_migrations WHERE version = 57");
 		raw.close();
 		const upgraded = await Store.open(path);
@@ -481,7 +481,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		// would have run but before the rollback fence commits.
 		const interrupting = new Database(path);
 		interrupting.exec(`
-			DELETE FROM schema_migrations WHERE version = 57;
+			DELETE FROM schema_migrations WHERE version >= 56;
 			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
 			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
 			CREATE TRIGGER interrupt_schema_57 BEFORE INSERT ON schema_migrations
@@ -503,7 +503,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 
 		const interrupted = new Database(path, { readonly: true });
 		try {
-			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 55 });
+			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 56 });
 			expect(
 				interrupted.query("SELECT value FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get(),
 			).toBeNull();
@@ -514,7 +514,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 			interrupted.close();
 		}
 
-		// A dev schema-55 binary can still start now and retry the event without
+		// A pre-schema-57 binary can still start now and retry the event without
 		// writing a per-event provenance marker.
 		const baseRetryAt = "2030-12-01T01:00:00.000Z";
 		const base = new Database(path);
@@ -542,7 +542,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		try {
 			expect(
 				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-			).toEqual([[55], [57]]);
+			).toEqual([[55], [56], [57]]);
 		} finally {
 			migrated.close();
 		}
