@@ -112,3 +112,11 @@ test("trace and follow narration leave the pending steer credit for the next ans
 	expect(gate.admit("Following the reference into the actor.")).toEqual({ deliver: false, reason: "narration" });
 	expect(gate.admit("The duplicate is dropped.")).toEqual({ deliver: true });
 });
+
+test("imperative answers to a verified human steer are delivered, not treated as narration", () => {
+	const gate = new InterimSpeechGate();
+	gate.notifySteered();
+	expect(gate.admit("Run `bun test packages`.")).toEqual({ deliver: true });
+	gate.notifySteered();
+	expect(gate.admit("Update the timeout to 30 seconds.")).toEqual({ deliver: true });
+});
