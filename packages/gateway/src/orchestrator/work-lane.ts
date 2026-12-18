@@ -3778,7 +3778,10 @@ export class WorkLaneManager {
 			outcome.kind === "failed"
 				? `awaiting_checks failed: checks=red after ${cycle.retries} re-steers; pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha.slice(0, 12)}`
 				: undefined;
-		const effects = this.#admitJobReport(name, settled, parent, text, reportRef, at, undefined, { holdReason });
+		const effects = this.#admitJobReport(name, settled, parent, text, reportRef, at, undefined, {
+			hold: { holdReason },
+			suppressOnAdmittedHold: true,
+		});
 		console.error(
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
 		);
@@ -3828,14 +3831,19 @@ export class WorkLaneManager {
 		reportRef: string,
 		at: string,
 		tx?: WriteTx,
-		hold: { holdReason?: string } = {},
+		options: {
+			hold?: { holdReason?: string; runtime?: WorkAttemptRuntime };
+			suppressOnAdmittedHold?: boolean;
+		} = {},
 	): ChecksReportEffects {
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const admit = (tx: WriteTx): ChecksReportEffects => {
-			this.#putJob(name, job, tx, hold);
-			// A privately admitted intervention replaces this internal checks report.
+			this.#putJob(name, job, tx, options.hold);
+			// A privately admitted intervention replaces this internal checks
+			// report. Preserve existing sanitized fallback behavior otherwise.
 			if (
+				options.suppressOnAdmittedHold &&
 				(job.state === "awaiting_operator" || job.state === "stalled") &&
 				parseLaneJobRecord(this.#db.work.laneJobJson(job.jobId)!).holdEvents?.at(-1)?.routing === "admitted"
 			)
@@ -4497,7 +4505,7 @@ export class WorkLaneManager {
 						return undefined;
 					}
 				}
-				if (!job || !open) return undefined;
+				if (!job || !open) return;
 				const runtime = this.#db.work.workAttemptGet(open.opRef);
 				if (runtime) {
 					// A held attempt may remain observable indefinitely without settling.
@@ -4510,7 +4518,7 @@ export class WorkLaneManager {
 						runtime.sessionId === open.sessionId
 					)
 						this.#putJob(name, job, undefined, { runtime });
-					return undefined;
+					return;
 				}
 				this.#prepareAttempt(
 					makeRuntime(
