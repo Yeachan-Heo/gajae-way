@@ -109,7 +109,12 @@ export interface TelegramReactionType {
 export interface TelegramMessageReactionUpdated {
 	readonly chat: TelegramMessageOriginShape["chat"];
 	readonly message_id: number;
-	readonly user?: { readonly id: number | string; readonly username?: string; readonly first_name?: string };
+	readonly user?: {
+		readonly id: number | string;
+		readonly username?: string;
+		readonly first_name?: string;
+		readonly is_bot?: boolean;
+	};
 	readonly actor_chat?: { readonly id: number | string; readonly title?: string };
 	readonly date: number;
 	readonly old_reaction: readonly TelegramReactionType[];
@@ -978,6 +983,7 @@ export function describeTelegramReaction(
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: actorId,
+			authorIsBot: update.user?.is_bot === true,
 			...(authorName ? { authorName } : {}),
 			...(update.chat.title ? { channelLabel: update.chat.title } : {}),
 		},

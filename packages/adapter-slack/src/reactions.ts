@@ -78,7 +78,11 @@ export interface SlackReactionDescription {
 export function describeSlackReaction(
 	event: SlackReactionEvent,
 	botUserId: string,
-	names?: { userName(id: string): string | undefined; channelName(id: string): string | undefined },
+	names?: {
+		userName(id: string): string | undefined;
+		channelName(id: string): string | undefined;
+		isBot?(id: string): boolean | undefined;
+	},
 	knownOrigin?: (messageId: string) => OriginRef | undefined,
 ): SlackReactionDescription | undefined {
 	if (event.item.type !== "message" || event.user === botUserId || !event.item.channel || !event.item.ts)
@@ -90,6 +94,7 @@ export function describeSlackReaction(
 	const origin = known ?? slackMessageOrigin({ channel: event.item.channel, user: event.user });
 	const authorName = names?.userName(event.user);
 	const channelLabel = names?.channelName(event.item.channel);
+	const authorIsBot = names?.isBot?.(event.user) === true;
 	return {
 		origin,
 		targetMessageId,
@@ -99,6 +104,7 @@ export function describeSlackReaction(
 			mentioned: false,
 			group: origin.kind !== "dm",
 			authorId: event.user,
+			authorIsBot,
 			...(authorName ? { authorName } : {}),
 			...(channelLabel ? { channelLabel } : {}),
 		},

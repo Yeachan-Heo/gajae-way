@@ -207,7 +207,7 @@ async function inboundReactionRequest(client: Client, id: string, params: Record
 		targetMessageId: "m-ours",
 		emoji: "👍",
 		action: "add",
-		engagement: { authorId: "human-1", authorName: "형님" },
+		engagement: { authorId: "human-1", authorName: "형님", authorIsBot: false },
 		...params,
 	});
 }
@@ -264,7 +264,7 @@ test("RT-INBOUND-01 an add/remove storm on an open, allowlisted channel never be
 				targetMessageId: "m-ours",
 				emoji: index % 3 === 0 ? "🔥" : "👍",
 				action: index % 2 === 0 ? "add" : "remove",
-				engagement: { authorId: "human-1", authorName: "형님" },
+				engagement: { authorId: "human-1", authorName: "형님", authorIsBot: false },
 			},
 		})),
 	);
