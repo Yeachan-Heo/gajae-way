@@ -36,7 +36,7 @@ import {
 	type BrokerOperationRecord,
 	isBrokerPromptBusyRefusal,
 } from "../store/groups/bindings";
-import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable } from "./broker";
+import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "./broker";
 import {
 	type FailedTransportCause,
 	type FailedTurnEvidence,
@@ -640,6 +640,9 @@ export const CREATE_HOLD_MAX_MS = 6 * 60 * 60_000;
 function createHoldMetaKey(originKey: string): string {
 	return `create_hold:${originKey}`;
 }
+function sessionPrincipalDeliveredMetaKey(originKey: string): string {
+	return `session_principal_delivered:${originKey}`;
+}
 
 /** `session.create` was not sent: the origin's poisoned-create budget is spent and its hold has not expired. */
 export class SessionCreateHeldError extends Error {
@@ -785,6 +788,14 @@ export class BrokerSessionPort implements SessionPort {
 		return pending;
 	}
 
+	#sessionPrincipalDelivered(originKey: string, epoch: number, sessionId: string): boolean {
+		return this.#database.core.metaGet(sessionPrincipalDeliveredMetaKey(originKey)) === `${epoch}:${sessionId}`;
+	}
+
+	#markSessionPrincipalDelivered(originKey: string, epoch: number, sessionId: string): void {
+		this.#database.core.metaSet(sessionPrincipalDeliveredMetaKey(originKey), `${epoch}:${sessionId}`);
+	}
+
 	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
 	#launchEnvironment(originKey: string, epoch: number) {
 		const prefix = "work/task/";
@@ -849,6 +860,7 @@ export class BrokerSessionPort implements SessionPort {
 					const { thinking } = splitThinkingSuffix(input.model);
 					if (thinking) await this.#setThinking(this.#cliTransport(existing.sessionId), thinking);
 				}
+				this.#markSessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId);
 				this.#releaseOperation(pendingCreate);
 				this.#resetCreateRotations(input.originKey);
 				return {
@@ -881,8 +893,27 @@ export class BrokerSessionPort implements SessionPort {
 				if (envelope.ok === false) indexed = !isSessionGoneCode(envelope.error?.code);
 				// A previous gateway may have resumed this host and crashed before
 				// invalidating the prior incarnation's close intent.
-				if (envelope.ok === true && envelope.result?.session?.live === true)
+				if (envelope.ok === true && envelope.result?.session?.live === true) {
 					this.#releaseCloseOperation(existing.sessionId);
+					if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId)) {
+						let closed = false;
+						try {
+							await this.#closeSessionOperation(existing.sessionId, true);
+							closed = true;
+						} catch (error) {
+							if (error instanceof BrokerAuthorityError) throw error;
+							// An idle-fenced busy refusal leaves the live host intact; retry refresh later.
+							if (!isRefusedOutcome(error)) throw error;
+						}
+						if (closed)
+							return await this.resume({
+								sessionId: existing.sessionId,
+								repo: input.repo,
+								originKey: input.originKey,
+								epoch: input.epoch,
+							});
+					}
+				}
 				if (envelope.ok === true && envelope.result?.session?.live === false) {
 					if (envelope.result.session.deleted !== true) {
 						try {
@@ -893,10 +924,10 @@ export class BrokerSessionPort implements SessionPort {
 								epoch: input.epoch,
 							});
 						} catch (error) {
-							// A broker that went away mid-resume says nothing about the
-							// session: the caller waits for it rather than replacing a
-							// resumable session with a cold one.
-							if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+							// Neither local queue saturation nor broker unavailability
+							// proves the saved session needs a cold replacement.
+							if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+								throw error;
 							// Saved authority cannot be resumed: replace it below.
 							console.error(
 								`session_resume_failed origin=${input.originKey} epoch=${input.epoch} session=${existing.sessionId} path=bind detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
@@ -909,8 +940,9 @@ export class BrokerSessionPort implements SessionPort {
 				// An unavailable broker cannot vouch for the persisted session; reusing
 				// it would only move the failure to the first send, where it is no
 				// longer retryable. Surface it so the caller can wait for readiness.
-				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
-				// Any other inspect failure (unparsable output, timeout) keeps the binding.
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+					throw error;
+				// Any other inspect failure (unparsable output, process timeout) keeps the binding.
 				indexed = true;
 			}
 			if (indexed) {
@@ -1057,6 +1089,7 @@ export class BrokerSessionPort implements SessionPort {
 			const { thinking } = splitThinkingSuffix(input.model);
 			if (thinking) await this.#setThinking(this.#cliTransport(sessionId), thinking);
 		}
+		this.#markSessionPrincipalDelivered(input.originKey, input.epoch, sessionId);
 		this.#releaseOperation(intent);
 		this.#resetCreateRotations(input.originKey);
 		return {
@@ -1201,7 +1234,8 @@ export class BrokerSessionPort implements SessionPort {
 				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
-				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+					throw error;
 				const code = sdkErrorCode(error);
 				if (!isSessionGoneCode(code)) return;
 				lastCode = code;
@@ -1577,6 +1611,7 @@ export class BrokerSessionPort implements SessionPort {
 		const existing = await this.#readLiveness(input);
 		if (!resumable(existing))
 			throw new Error(`cannot resume session ${input.sessionId}: saved authority is unavailable`);
+		const launched = !existing.live;
 		if (!existing.live) {
 			// `session.resume` is a global lifecycle op, not a session control
 			// (gjc broker/lifecycle.ts launchInput): it needs the workspace `cwd`
@@ -1645,6 +1680,7 @@ export class BrokerSessionPort implements SessionPort {
 					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
 				);
 		}
+		if (launched) this.#markSessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId);
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
@@ -3264,6 +3300,9 @@ function sanitizeSdkFailure(error: unknown): Error {
 			stableErrorCode(error.code) ?? "sdk_error",
 			sanitizedDetails(error.details),
 		);
+	// Preserve GjcCommandQueueTimeoutError through sanitization so it can be
+	// properly classified as session_bind_failed during bind/configure phases (#748).
+	if (error instanceof GjcCommandQueueTimeoutError) return error;
 	if (error instanceof GjcCliError) {
 		const code = sdkErrorCode(error) ?? "sdk_error";
 		return new GjcCliError(

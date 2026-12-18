@@ -41,8 +41,8 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 			assertNotQuarantined: () => {},
 		});
 		expect(
-			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 54 ORDER BY version").values(),
-		).toEqual([[44], [45], [46], [47], [48], [49], [50], [51], [52], [53], [54]]);
+			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 55 ORDER BY version").values(),
+		).toEqual([[44], [45], [46], [47], [48], [49], [50], [51], [52], [53], [54], [55]]);
 		expect(db.query("SELECT publication_json FROM monitors WHERE monitor_id = 'legacy'").get()).toEqual({
 			publication_json: null,
 		});

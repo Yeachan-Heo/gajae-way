@@ -1330,13 +1330,16 @@ export class WorkLaneManager {
 		queuedOpRef?: string,
 	): Promise<WorkStartResult> {
 		this.#live();
+		let callerInput = input;
 		if (input.requestId) {
 			if (mode !== "start") invalid("requestId");
 			const owner = this.#answerOwner(input.callerSessionId, principal);
 			this.#db.answers.validateRequest(input.requestId, owner);
+			if (principal && input.callerSessionId !== principal.sessionId)
+				callerInput = { ...input, callerSessionId: principal.sessionId };
 		}
 		if (input.successorOf && mode !== "start") invalid("successorOf");
-		const caller = queueParent ?? this.#resolveCaller(input, mode);
+		const caller = queueParent ?? this.#resolveCaller(callerInput, mode);
 		const parent = mode === "start" ? caller : null;
 		const context: StartContext = {
 			parent,

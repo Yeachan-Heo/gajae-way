@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 54;
+export const LATEST_SCHEMA_VERSION = 55;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1215,6 +1215,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 54) {
+		// Marker only: schema-53 gateways must refuse startup before sweeping or
+		// replaying receipts whose operator_cancelled outcome they do not understand.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(54, new Date().toISOString());
+		});
+	}
+	if (current < 55) {
 		host.withTransaction(() => {
 			// Never infer authorship from the destination or backfill old receipts.
 			const columns = host.database.statement<{ name: string }>("PRAGMA table_info(deliveries)").all();
@@ -1236,7 +1245,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(54, new Date().toISOString());
+				.run(55, new Date().toISOString());
 		});
 	}
 }

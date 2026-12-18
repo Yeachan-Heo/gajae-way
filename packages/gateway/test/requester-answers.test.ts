@@ -616,6 +616,17 @@ test("requester answer authorization requires an authenticated session principal
 	).rejects.toThrow("authenticated session connection");
 });
 
+test("request-bearing start without callerSessionId routes from the authenticated principal", async () => {
+	const f = await fixture();
+	const result = await f.manager.start(
+		{ name: "review", text: "Review", cwd: f.cwd, requestId: "request-1" },
+		f.principal,
+	);
+	expect(result.started).toBe(true);
+	expect(f.db.answers.get("request-1")).toBeDefined();
+	expect(f.db.work.laneJobRows()).toHaveLength(1);
+});
+
 test("session principal tokens bind to the current durable epoch", async () => {
 	const f = await fixture();
 	const token = sessionPrincipalToken(f.db, key, 0);
