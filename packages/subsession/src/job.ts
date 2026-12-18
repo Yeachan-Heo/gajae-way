@@ -194,6 +194,10 @@ export type LaneJobRecord = {
 	readonly reclaimedAt?: string;
 	/** Durable intent persisted immediately before worktree removal so a crash can finalize reclamation. */
 	readonly reclaimIntentAt?: string;
+	/** Exact terminal record state bound to {@link reclaimIntentAt}. */
+	readonly reclaimIntentState?: LaneJobState;
+	/** Exact record revision timestamp bound to {@link reclaimIntentAt}. */
+	readonly reclaimIntentUpdatedAt?: string;
 	/** Exact HEAD proven and authorized for removal with {@link reclaimIntentAt}. */
 	readonly reclaimHeadSha?: string;
 	/** The integration branch this lane's work lands on (recorded by work.start). */
@@ -407,6 +411,18 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		record.reclaimIntentAt === undefined
 			? undefined
 			: assertRequiredTimestamp(record.reclaimIntentAt, "reclaimIntentAt");
+	const reclaimIntentState =
+		record.reclaimIntentState === undefined
+			? undefined
+			: LANE_JOB_STATES.has(record.reclaimIntentState as LaneJobState)
+				? (record.reclaimIntentState as LaneJobState)
+				: (() => {
+						throw new LaneJobError(`unknown reclaimIntentState ${JSON.stringify(record.reclaimIntentState)}`);
+					})();
+	const reclaimIntentUpdatedAt =
+		record.reclaimIntentUpdatedAt === undefined
+			? undefined
+			: assertRequiredTimestamp(record.reclaimIntentUpdatedAt, "reclaimIntentUpdatedAt");
 	const reclaimHeadSha =
 		record.reclaimHeadSha === undefined ? undefined : assertFullSha(asString(record.reclaimHeadSha), "reclaimHeadSha");
 	const integrationRef =
@@ -449,6 +465,8 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
 		...(reclaimedAt === undefined ? {} : { reclaimedAt }),
 		...(reclaimIntentAt === undefined ? {} : { reclaimIntentAt }),
+		...(reclaimIntentState === undefined ? {} : { reclaimIntentState }),
+		...(reclaimIntentUpdatedAt === undefined ? {} : { reclaimIntentUpdatedAt }),
 		...(reclaimHeadSha === undefined ? {} : { reclaimHeadSha }),
 		escalations,
 		...(integrationRef === undefined ? {} : { integrationRef }),
@@ -809,8 +827,15 @@ export function appendAttempt(record: LaneJobRecord, attempt: JobAttempt): LaneJ
 			`attempt ${open.opRef} is still open on ${record.jobId}; close it before appending ${attempt.opRef}`,
 		);
 	}
+	const {
+		reclaimIntentAt: _reclaimIntentAt,
+		reclaimIntentState: _reclaimIntentState,
+		reclaimIntentUpdatedAt: _reclaimIntentUpdatedAt,
+		reclaimHeadSha: _reclaimHeadSha,
+		...rest
+	} = record;
 	return Object.freeze({
-		...record,
+		...rest,
 		sessions: record.sessions.includes(attempt.sessionId)
 			? record.sessions
 			: Object.freeze([...record.sessions, attempt.sessionId]),

@@ -1,7 +1,18 @@
 import { dlopen, FFIType, read } from "bun:ffi";
 import { constants } from "node:fs";
-import { type FileHandle, lstat, mkdir, open, readFile, rename, rmdir, unlink } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import {
+	type FileHandle,
+	lstat,
+	mkdir,
+	mkdtemp,
+	open,
+	readdir,
+	readFile,
+	rename,
+	rmdir,
+	unlink,
+} from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { homeLayout, type LeaseName } from "./layout";
 
 /**
@@ -19,17 +30,37 @@ const FD_CLOEXEC = 1;
 const MAX_OWNER_BYTES = 4096;
 const PATH_GUARD_MARKER = "gajae-way-path-guard\n";
 const PATH_GUARD_MARKER_FILE = ".gajae-path-guard";
+const AT_FDCWD = -100;
+const RENAME_NOREPLACE = 1;
+const RENAME_EXCL = 0x00000004;
+const EEXIST = 17;
 
 interface Platform {
 	readonly library: string;
 	readonly errnoSymbol: "__error" | "__errno_location";
 	readonly oCloexec: number;
 	readonly ewouldblock: number;
+	readonly renameAt2: boolean;
+	readonly renameNoReplaceFlags: number;
 }
 
 const PLATFORMS: Partial<Record<NodeJS.Platform, Platform>> = {
-	darwin: { library: "/usr/lib/libSystem.B.dylib", errnoSymbol: "__error", oCloexec: 0x1000000, ewouldblock: 35 },
-	linux: { library: "libc.so.6", errnoSymbol: "__errno_location", oCloexec: 0o2000000, ewouldblock: 11 },
+	darwin: {
+		library: "/usr/lib/libSystem.B.dylib",
+		errnoSymbol: "__error",
+		oCloexec: 0x1000000,
+		ewouldblock: 35,
+		renameAt2: false,
+		renameNoReplaceFlags: RENAME_EXCL,
+	},
+	linux: {
+		library: "libc.so.6",
+		errnoSymbol: "__errno_location",
+		oCloexec: 0o2000000,
+		ewouldblock: 11,
+		renameAt2: true,
+		renameNoReplaceFlags: RENAME_NOREPLACE,
+	},
 };
 
 interface Libc {
@@ -37,6 +68,7 @@ interface Libc {
 	flock(fd: number, operation: number): number;
 	getfd(fd: number): number;
 	errno(): number;
+	renameNoReplace(from: string, to: string): number;
 }
 
 let libc: Libc | undefined;
@@ -59,11 +91,38 @@ function loadLibc(name: string): Libc {
 	} as const;
 	const library = dlopen(platform.library, symbols);
 	const errnoLocation = library.symbols[platform.errnoSymbol] as unknown as () => number;
+	const renameNoReplace = (() => {
+		if (platform.renameAt2) {
+			const renameLibrary = dlopen(platform.library, {
+				renameat2: {
+					args: [FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32],
+					returns: FFIType.i32,
+				},
+			} as const);
+			const renameat2 = renameLibrary.symbols.renameat2 as unknown as (
+				oldDir: number,
+				from: string,
+				newDir: number,
+				to: string,
+				flags: number,
+			) => number;
+			return (from: string, to: string) => renameat2(AT_FDCWD, from, AT_FDCWD, to, platform.renameNoReplaceFlags);
+		}
+		const renameLibrary = dlopen(platform.library, {
+			renamex_np: {
+				args: [FFIType.cstring, FFIType.cstring, FFIType.u32],
+				returns: FFIType.i32,
+			},
+		} as const);
+		const renamex = renameLibrary.symbols.renamex_np as unknown as (from: string, to: string, flags: number) => number;
+		return (from: string, to: string) => renamex(from, to, platform.renameNoReplaceFlags);
+	})();
 	libc = {
 		platform,
 		flock: (fd, operation) => library.symbols.flock(fd, operation),
 		getfd: (fd) => library.symbols.fcntl(fd, F_GETFD),
 		errno: () => read.i32(errnoLocation() as never, 0),
+		renameNoReplace,
 	};
 	return libc;
 }
@@ -285,10 +344,27 @@ async function openGuardMarker(markerPath: string, path: string, lib: Libc): Pro
 	}
 }
 
+export type PathGuardPhase =
+	| "publication-before-rename"
+	| "publication-after-rename"
+	| "release-before-rename"
+	| "release-after-rename";
+
+/** Internal fault-injection seam for crash-window tests. */
+export type PathGuardPhaseHook = (phase: PathGuardPhase) => void | Promise<void>;
+
+function renameNoReplace(lib: Libc, from: string, to: string, path: string): "renamed" | "exists" {
+	if (lib.renameNoReplace(from, to) === 0) return "renamed";
+	const errno = lib.errno();
+	if (errno === EEXIST) return "exists";
+	throw new LeaseError("lease_failed", path, "rename", errno);
+}
+
 function pathGuardHandle(
 	handle: FileHandle,
 	path: string,
 	directory: { readonly dev: number | bigint; readonly ino: number | bigint },
+	onPhase?: PathGuardPhaseHook,
 ): PathGuard {
 	const markerPath = join(path, PATH_GUARD_MARKER_FILE);
 	heldHandles.add(handle);
@@ -298,15 +374,42 @@ function pathGuardHandle(
 		released = true;
 		heldHandles.delete(handle);
 		try {
-			const [opened, currentMarker] = await Promise.all([
+			const [opened, currentMarker, currentDirectory] = await Promise.all([
 				handle.stat().catch(() => undefined),
 				lstat(markerPath).catch(() => undefined),
+				lstat(path).catch(() => undefined),
 			]);
-			if (currentMarker?.isFile() && sameFileIdentity(opened, currentMarker))
-				await unlink(markerPath).catch(() => undefined);
-			const currentDirectory = await lstat(path).catch(() => undefined);
-			if (currentDirectory?.isDirectory() && sameFileIdentity(directory, currentDirectory))
-				await rmdir(path).catch(() => undefined);
+			if (
+				!currentDirectory?.isDirectory() ||
+				!sameFileIdentity(directory, currentDirectory) ||
+				!currentMarker?.isFile() ||
+				!sameFileIdentity(opened, currentMarker)
+			)
+				return;
+			const entries = await readdir(path).catch(() => undefined);
+			if (entries === undefined || entries.length !== 1 || entries[0] !== PATH_GUARD_MARKER_FILE) return;
+			await onPhase?.("release-before-rename");
+			const tombstone = join(dirname(path), `.${basename(path)}.gajae-guard-released-${crypto.randomUUID()}`);
+			try {
+				await rename(path, tombstone);
+			} catch {
+				return;
+			}
+			const moved = await lstat(tombstone).catch(() => undefined);
+			if (!moved?.isDirectory() || !sameFileIdentity(directory, moved)) {
+				try {
+					await lstat(path);
+				} catch {
+					await rename(tombstone, path).catch(() => undefined);
+				}
+				return;
+			}
+			await onPhase?.("release-after-rename");
+			const movedMarkerPath = join(tombstone, PATH_GUARD_MARKER_FILE);
+			const movedMarker = await lstat(movedMarkerPath).catch(() => undefined);
+			if (movedMarker?.isFile() && sameFileIdentity(opened, movedMarker))
+				await unlink(movedMarkerPath).catch(() => undefined);
+			await rmdir(tombstone).catch(() => undefined);
 		} finally {
 			await handle.close();
 		}
@@ -316,17 +419,20 @@ function pathGuardHandle(
 
 /**
  * Transient kernel-flock guard for an arbitrary path (for example a Git
- * `.lock` path). The path is published atomically with mkdir, so a
- * non-cooperating writer that also relies on exclusive path existence observes
- * contention and a concurrent native lock cannot be overwritten. A marker file
- * inside the guard directory is written and locked before it is moved into
- * place; contenders serialize on its kernel flock. An existing guard directory
- * is only reclaimed when it carries our complete marker and no process holds
- * its flock; anything else is left untouched and treated as locked. Release
- * removes only the marker inode this guard opened and the guard directory it
- * created, never any other file.
+ * `.lock` path). The complete guard directory (marker locked and synced) is
+ * built in a private sibling staging directory and published at the native
+ * path atomically with no-replace rename semantics, so a non-cooperating
+ * writer that also relies on exclusive path existence observes contention and
+ * a concurrent native lock cannot be overwritten. The native `.lock` pathname
+ * never exists without its complete marker. Contenders serialize on the marker
+ * file's kernel flock. An existing guard directory is only reclaimed when it
+ * carries our complete marker and no process holds its flock; anything else is
+ * left untouched and treated as locked. Release atomically renames the guard
+ * directory away from the native pathname before deleting its marker, so an
+ * interruption cannot strand a markerless directory at the lock path; it never
+ * removes any other file.
  */
-export async function acquirePathGuard(path: string): Promise<PathGuard | undefined> {
+export async function acquirePathGuard(path: string, onPhase?: PathGuardPhaseHook): Promise<PathGuard | undefined> {
 	const lib = loadLibc(path);
 	const directory = dirname(path);
 	try {
@@ -375,35 +481,42 @@ export async function acquirePathGuard(path: string): Promise<PathGuard | undefi
 					await existing.close();
 					continue;
 				}
-				return pathGuardHandle(existing, path, currentDirectory);
+				return pathGuardHandle(existing, path, currentDirectory, onPhase);
 			} catch (error) {
 				await existing.close().catch(() => undefined);
 				throw error;
 			}
 		}
-		try {
-			await mkdir(path, { mode: 0o700 });
-		} catch (error) {
-			const code = (error as NodeJS.ErrnoException).code ?? String(error);
-			if (code === "EEXIST") continue;
-			throw new LeaseError("lease_failed", path, "mkdir", code);
-		}
-		const tempPath = join(path, `.${PATH_GUARD_MARKER_FILE}-${crypto.randomUUID()}`);
+		let stagingDir: string | undefined;
+		let markerTempPath: string | undefined;
 		let tempHandle: FileHandle | undefined;
 		try {
-			const directoryInfo = await lstat(path);
-			if (!directoryInfo.isDirectory()) throw new LeaseError("lease_failed", path, "lstat", "not_directory");
-			tempHandle = await openLeaseFile(tempPath, path, lib, "create");
+			stagingDir = await mkdtemp(join(directory, `.${basename(path)}.gajae-guard-`));
+			const directoryInfo = await lstat(stagingDir);
+			if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink())
+				throw new LeaseError("lease_failed", path, "lstat", "not_directory");
+			markerTempPath = join(stagingDir, PATH_GUARD_MARKER_FILE);
+			tempHandle = await openLeaseFile(markerTempPath, path, lib, "create");
 			if (!tryLock(tempHandle, path, lib)) throw new LeaseError("lease_failed", path, "flock", "busy");
 			await writeGuardMarker(tempHandle, path);
-			await rename(tempPath, markerPath);
+			await onPhase?.("publication-before-rename");
+			const published = renameNoReplace(lib, stagingDir, path, path);
+			if (published === "exists") {
+				await closeAndUnlinkOwnedPath(tempHandle, markerTempPath).catch(() => undefined);
+				tempHandle = undefined;
+				await rmdir(stagingDir).catch(() => undefined);
+				stagingDir = undefined;
+				continue;
+			}
 			const held = tempHandle;
+			await onPhase?.("publication-after-rename");
 			tempHandle = undefined;
-			return pathGuardHandle(held, path, directoryInfo);
+			return pathGuardHandle(held, path, directoryInfo, onPhase);
 		} catch (error) {
-			if (tempHandle !== undefined) await closeAndUnlinkOwnedPath(tempHandle, tempPath).catch(() => undefined);
-			else await unlink(tempPath).catch(() => undefined);
-			await rmdir(path).catch(() => undefined);
+			if (tempHandle !== undefined && markerTempPath !== undefined)
+				await closeAndUnlinkOwnedPath(tempHandle, markerTempPath).catch(() => undefined);
+			else if (markerTempPath !== undefined) await unlink(markerTempPath).catch(() => undefined);
+			if (stagingDir !== undefined) await rmdir(stagingDir).catch(() => undefined);
 			if (error instanceof LeaseError) throw error;
 			throw new LeaseError("lease_failed", path, "guard", (error as NodeJS.ErrnoException).code ?? String(error));
 		}

@@ -272,6 +272,22 @@ function savedJob(database: Store, name: string): LaneJobRecord {
 	return parseLaneJobRecord(json);
 }
 
+function saveJob(database: Store, name: string, record: LaneJobRecord): LaneJobRecord {
+	const identity = laneJobIdentity(name);
+	database.transaction((tx) =>
+		database.work.putLaneJob(tx, {
+			jobId: record.jobId,
+			laneKey: identity.laneKey,
+			state: record.state,
+			createdAt: record.createdAt,
+			updatedAt: record.updatedAt,
+			lane: record.lane,
+			json: JSON.stringify(record),
+		}),
+	);
+	return record;
+}
+
 function rewriteSavedJobJson(
 	database: Store,
 	name: string,
@@ -645,6 +661,8 @@ test("regression: missing done worktree requires a persisted reclaim intent befo
 		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
 		rewriteSavedJobJson(f.database, "stale-registration", (raw) => {
 			raw.reclaimIntentAt = new Date(NOW - 60_000).toISOString();
+			raw.reclaimIntentState = raw.state;
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
 			raw.reclaimHeadSha = head;
 		});
 		const reclaimed = await f.governor.reclaimTerminalWorktrees(NOW);
@@ -1386,6 +1404,8 @@ test("persisted reclaim intent finalizes a crash between removal and marker pers
 		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
 		rewriteSavedJobJson(f.database, name, (raw) => {
 			raw.reclaimIntentAt = intentAt;
+			raw.reclaimIntentState = raw.state;
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
 			raw.reclaimHeadSha = head;
 		});
 		const removed = gitAllow(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
@@ -1412,6 +1432,8 @@ test("persisted reclaim intent without its proven head or with a moved branch do
 		persistJob(f.database, noHead, noHeadPaths, "done", NOW - 2 * DAY);
 		rewriteSavedJobJson(f.database, noHead, (raw) => {
 			raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+			raw.reclaimIntentState = raw.state;
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
 		});
 		await rm(noHeadPaths.worktreePath, { recursive: true });
 		const moved = "intent-moved";
@@ -1420,6 +1442,8 @@ test("persisted reclaim intent without its proven head or with a moved branch do
 		const oldHead = git(["rev-parse", `refs/heads/${movedPaths.branch}`], movedPaths.repositoryPath).trim();
 		rewriteSavedJobJson(f.database, moved, (raw) => {
 			raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+			raw.reclaimIntentState = raw.state;
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
 			raw.reclaimHeadSha = oldHead;
 		});
 		await addCommit(movedPaths.worktreePath, "branch moved");
@@ -1563,6 +1587,246 @@ test("symlinked lanes directory inside the service checkout is rejected", async 
 		expect(
 			f.logs.some((line) => line.startsWith("lane_reclaim_skipped name=symlink-service reason=path_validation")),
 		).toBe(true);
+	} finally {
+		await f.close();
+	}
+});
+
+test("dirty done lanes are retained but are not counted as dirty attempt-ended lanes", async () => {
+	const f = await fixture();
+	try {
+		const paths = await managedWorktree(f, "done-dirty");
+		await writeFile(join(paths.worktreePath, "untracked.txt"), "keep me\n");
+		persistJob(f.database, "done-dirty", paths, "done", NOW - 2 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(f.logs).toContain("lane_reclaim_skipped name=done-dirty reason=dirty");
+		expect(f.governor.laneDiskSnapshot).toMatchObject({ dirtyAttemptEnded: 0, unprovenLandingAttemptEnded: 0 });
+		expect(savedJob(f.database, "done-dirty").reclaimedAt).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
+
+test("raw worktree hashing budget exhaustion retains the lane without repeating the check", async () => {
+	const f = await fixture();
+	try {
+		const name = "oversized-raw-file";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "huge.bin"), Buffer.alloc(17 * 1024 * 1024));
+		git(["add", "huge.bin"], paths.worktreePath);
+		git(["commit", "-m", "huge tracked file"], paths.worktreePath);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=bytes`);
+		const budgetLogs = () =>
+			f.logs.filter((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted`))
+				.length;
+		expect(budgetLogs()).toBe(1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(budgetLogs()).toBe(1);
+	} finally {
+		await f.close();
+	}
+});
+
+test("unchanged unmerged attempt_ended lanes do not repeat the landing proof every tick", async () => {
+	const f = await fixture();
+	try {
+		const name = "unmerged-cached";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		await addCommit(paths.worktreePath, "unmerged work");
+		await pushHead(paths);
+		await advanceBaseWithUnrelatedCommit(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		const skipLogs = () =>
+			f.logs.filter((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=work_not_merged_into_base`))
+				.length;
+		const mergedChecks = () =>
+			f.logs.filter((line) => line.startsWith(`lane_reclaim_merged_check name=${name} `)).length;
+		expect(skipLogs()).toBe(1);
+		expect(mergedChecks()).toBe(1);
+		expect(f.governor.laneDiskSnapshot).toMatchObject({ unprovenLandingAttemptEnded: 1 });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 1_000)).toBe(0);
+		expect(skipLogs()).toBe(1);
+		expect(mergedChecks()).toBe(1);
+		expect(f.governor.laneDiskSnapshot).toMatchObject({ unprovenLandingAttemptEnded: 1 });
+		// A changed candidate snapshot re-proves instead of replaying the memo.
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.updatedAt = new Date(NOW - 8 * DAY + 1).toISOString();
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 2_000)).toBe(0);
+		expect(skipLogs()).toBe(2);
+		expect(mergedChecks()).toBe(2);
+	} finally {
+		await f.close();
+	}
+});
+
+test("reclaim intent grace bypass is bound to the exact terminal state and record revision", async () => {
+	const f = await fixture();
+	try {
+		for (const [name, initial, mutate] of [
+			[
+				"intent-revision",
+				"done",
+				(raw: Record<string, unknown>) => {
+					raw.updatedAt = new Date(NOW).toISOString();
+				},
+			],
+			[
+				"intent-state",
+				"attempt_ended",
+				(raw: Record<string, unknown>) => {
+					raw.state = "done";
+					raw.updatedAt = new Date(NOW).toISOString();
+				},
+			],
+			[
+				"intent-unbound",
+				"done",
+				(raw: Record<string, unknown>) => {
+					delete raw.reclaimIntentState;
+					delete raw.reclaimIntentUpdatedAt;
+					raw.updatedAt = new Date(NOW).toISOString();
+				},
+			],
+		] as const) {
+			const paths = await managedWorktree(f, name);
+			persistJob(f.database, name, paths, initial, NOW - 8 * DAY);
+			const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+			rewriteSavedJobJson(f.database, name, (raw) => {
+				raw.reclaimIntentAt = new Date(NOW - 60_000).toISOString();
+				raw.reclaimIntentState = raw.state;
+				raw.reclaimIntentUpdatedAt = raw.updatedAt;
+				raw.reclaimHeadSha = head;
+			});
+			rewriteSavedJobJson(f.database, name, mutate);
+			expect(await f.governor.reclaimTerminalWorktrees(NOW + 60 * 60_000)).toBe(0);
+			expect(existsSync(paths.worktreePath)).toBe(true);
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+			f.logs.length = 0;
+		}
+	} finally {
+		await f.close();
+	}
+});
+
+test("a reclaim intent whose recorded HEAD no longer matches the worktree cannot bypass fresh grace", async () => {
+	const f = await fixture();
+	try {
+		const name = "intent-head-moved";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW);
+		const oldHead = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW - 60_000).toISOString();
+			raw.reclaimIntentState = raw.state;
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
+			raw.reclaimHeadSha = oldHead;
+		});
+		await addCommit(paths.worktreePath, "head moved after intent");
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 60 * 60_000)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=reclaim_intent_head_changed`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("failed removal followed by resume clears intent, restores fresh grace, and blocks missing-worktree finalization", async () => {
+	const f = await fixture();
+	const originalPath = process.env.PATH;
+	try {
+		const name = "resume-after-failed-removal";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		await addCommit(paths.worktreePath, "merged lane work");
+		await pushHead(paths);
+		await advanceBaseWithUnrelatedCommit(paths);
+		await squashMergeLaneToBase(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		const realGit = Bun.which("git");
+		if (realGit === null) throw new Error("git is unavailable");
+		const wrapperDirectory = join(f.directory, "failing-remove-git");
+		await mkdir(wrapperDirectory);
+		const quotedGit = realGit.replaceAll("'", "'\\''");
+		await writeFile(
+			join(wrapperDirectory, "git"),
+			`#!/bin/sh\nprevious=""\nfor argument in "$@"; do\n  if [ "$previous" = "worktree" ] && [ "$argument" = "remove" ]; then exit 1; fi\n  previous="$argument"\ndone\nexec '${quotedGit}' "$@"\n`,
+			{ mode: 0o755 },
+		);
+		await chmod(join(wrapperDirectory, "git"), 0o755);
+		process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		const failed = savedJob(f.database, name);
+		expect(failed.reclaimIntentAt).toBe(new Date(NOW).toISOString());
+		expect(failed.reclaimIntentState).toBe("attempt_ended");
+		expect(failed.reclaimIntentUpdatedAt).toBe(failed.updatedAt);
+		expect(failed.reclaimHeadSha).toBe(git(["rev-parse", "HEAD"], paths.worktreePath).trim());
+		const opRef = newOpRef("reclaim-resume");
+		const startedAt = new Date(NOW + 60_000).toISOString();
+		const endedAt = new Date(NOW + 120_000).toISOString();
+		let resumed = appendAttempt(failed, { opRef, sessionId: SESSION_ID, startedAt });
+		expect(resumed.reclaimIntentAt).toBeUndefined();
+		expect(resumed.reclaimIntentState).toBeUndefined();
+		expect(resumed.reclaimIntentUpdatedAt).toBeUndefined();
+		expect(resumed.reclaimHeadSha).toBeUndefined();
+		resumed = closeAttempt({ record: resumed, opRef, endState: "attempt_ended", endedAt });
+		saveJob(f.database, name, resumed);
+		// The resettled lane is merged and expired relative to its old record, but
+		// must still wait out a fresh grace period after its new attempt ended.
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 180_000)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs.some((line) => line.startsWith(`lane_worktree_reclaimed name=${name}`))).toBe(false);
+		// A missing worktree cannot be finalized from an intent the new attempt invalidated.
+		await rm(paths.worktreePath, { recursive: true });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 8 * DAY)).toBe(0);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=missing_worktree_needs_recovery`);
+	} finally {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		await f.close();
+	}
+});
+
+test("bound reclaim intent survives a restart for an unchanged missing-worktree snapshot", async () => {
+	const f = await fixture();
+	try {
+		const name = "intent-restart";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+			raw.reclaimIntentState = raw.state;
+			raw.reclaimIntentUpdatedAt = raw.updatedAt;
+			raw.reclaimHeadSha = head;
+		});
+		await rm(paths.worktreePath, { recursive: true });
+		const restarted = new LaneGovernor({
+			database: f.database,
+			sessionPort: f.sessionPort,
+			laneRoot: f.laneRoot,
+			serviceDirectory: f.serviceDirectory,
+			now: () => NOW,
+			log: (line) => f.logs.push(line),
+		});
+		try {
+			expect(await restarted.reclaimTerminalWorktrees(NOW)).toBe(1);
+			expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+		} finally {
+			await restarted.stop();
+		}
 	} finally {
 		await f.close();
 	}

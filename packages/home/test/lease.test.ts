@@ -158,6 +158,7 @@ describe("acquirePathGuard", () => {
 		await guard?.release();
 		expect(existsSync(path)).toBe(true);
 		expect(await readFile(join(path, "native"), "utf8")).toBe("native writer\n");
+		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path-guard\n");
 	});
 });
 
