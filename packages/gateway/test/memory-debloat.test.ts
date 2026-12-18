@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DEFAULT_DEBLOAT_BYTE_THRESHOLD, oversizedMemoryFiles } from "../src/memory/debloat";
+import { NAVIGATION_SOURCE_MAX_BYTES } from "../src/memory/registry";
 
 const roots: string[] = [];
 
@@ -58,4 +59,21 @@ test("skips generated surfaces and non-corpus files but still checks ordinary in
 
 test("a missing corpus has nothing to de-bloat", async () => {
 	expect(await oversizedMemoryFiles(join(tmpdir(), "gajaeway-debloat-missing", crypto.randomUUID()), 1)).toEqual([]);
+});
+
+test("holds the rules index to the session bootstrap ceiling below the threshold", async () => {
+	const root = await corpus({
+		"ops/rules/index.md": "r".repeat(NAVIGATION_SOURCE_MAX_BYTES + 1),
+		"ops/rules/packs/reply.md": "p".repeat(NAVIGATION_SOURCE_MAX_BYTES + 1),
+	});
+	expect(await oversizedMemoryFiles(root, DEFAULT_DEBLOAT_BYTE_THRESHOLD)).toEqual([
+		{ path: "ops/rules/index.md", bytes: NAVIGATION_SOURCE_MAX_BYTES + 1, limitBytes: NAVIGATION_SOURCE_MAX_BYTES },
+	]);
+});
+
+test("a rules index at the ceiling, or under a lower threshold, is listed like any other file", async () => {
+	const atCeiling = await corpus({ "ops/rules/index.md": "r".repeat(NAVIGATION_SOURCE_MAX_BYTES) });
+	expect(await oversizedMemoryFiles(atCeiling, DEFAULT_DEBLOAT_BYTE_THRESHOLD)).toEqual([]);
+	const lowThreshold = await corpus({ "ops/rules/index.md": "r".repeat(2_000) });
+	expect(await oversizedMemoryFiles(lowThreshold, 1_000)).toEqual([{ path: "ops/rules/index.md", bytes: 2_000 }]);
 });

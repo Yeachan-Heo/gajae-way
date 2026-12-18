@@ -144,6 +144,10 @@ export interface RelayRequestOptions {
 	readonly beforeWrite?: () => void;
 	/** Called synchronously when exact-envelope validation proves the request was not written. */
 	readonly onPayloadTooLarge?: (error: RelayPayloadTooLargeError) => void;
+	/** Alternative turn.prompt text with only rebuilt context removed. */
+	readonly promptTextWithoutRebuild?: string;
+	/** Called after the alternative frame passes validation, before beforeWrite. */
+	readonly onRebuildOmitted?: () => void;
 }
 
 export type RelayResponse = {
@@ -666,9 +670,12 @@ class ManagedTailHandle implements TailHandle {
 				frame.result = input.result;
 			}
 		}
+		// Serialize first: a bad result is the caller's error and must not retire a healthy stream.
+		const serialized = JSON.stringify(frame);
 		try {
-			stream.write(JSON.stringify(frame));
+			stream.write(serialized);
 		} catch (error) {
+			this.#retireStream(stream);
 			throw new RelayClosedError(
 				this.sessionId,
 				sanitizeDiagnostic(messageOf(error)) || "write_failed",
@@ -690,12 +697,32 @@ class ManagedTailHandle implements TailHandle {
 		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open", false);
 		const id = `gw-${this.brokerGeneration}-${++this.#requestSeq}`;
 		let serialized: string;
+		let rebuildOmitted = false;
 		try {
-			serialized = serializeRelayRequestFrame(this.sessionId, { type, id, connectionId, ...body });
+			try {
+				serialized = serializeRelayRequestFrame(this.sessionId, { type, id, connectionId, ...body });
+			} catch (error) {
+				if (
+					!(error instanceof RelayPayloadTooLargeError) ||
+					type !== "control_request" ||
+					body.operation !== "turn.prompt" ||
+					options?.promptTextWithoutRebuild === undefined
+				)
+					throw error;
+				serialized = serializeRelayRequestFrame(this.sessionId, {
+					type,
+					id,
+					connectionId,
+					...body,
+					input: { ...(body.input as Record<string, unknown>), text: options.promptTextWithoutRebuild },
+				});
+				rebuildOmitted = true;
+			}
 		} catch (error) {
 			if (error instanceof RelayPayloadTooLargeError) options?.onPayloadTooLarge?.(error);
 			throw error;
 		}
+		if (rebuildOmitted) options?.onRebuildOmitted?.();
 		options?.beforeWrite?.();
 		const timeoutMs = options?.timeoutMs ?? this.#runner.requestTimeoutMs;
 		return await new Promise<RelayResponse>((resolve, reject) => {
@@ -709,6 +736,7 @@ class ManagedTailHandle implements TailHandle {
 			} catch (error) {
 				clearTimeout(timer);
 				this.#pending.delete(id);
+				this.#retireStream(stream);
 				// Only the stream's own pre-write refusal proves the host never saw the
 				// frame; a throw after stdin.write (e.g. its flush) may follow delivery.
 				reject(
@@ -720,6 +748,18 @@ class ManagedTailHandle implements TailHandle {
 				);
 			}
 		});
+	}
+
+	/**
+	 * A failed write leaves the transport in an unknown state, so the stream is
+	 * retired: its epoch ends now and the run loop reopens a fresh connection.
+	 * This keeps RelayClosedError an honest "this epoch is dead" signal.
+	 */
+	#retireStream(stream: TailStream): void {
+		if (this.#stream !== stream) return;
+		this.#stream = undefined;
+		this.#connectionId = undefined;
+		stream.close();
 	}
 
 	#failPending(detail: string): void {

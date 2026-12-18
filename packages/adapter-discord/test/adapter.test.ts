@@ -1767,7 +1767,7 @@ test("/model acknowledges within Discord's deadline: the reply is deferred befor
 
 test("a non-owner /model set gets an ephemeral owner-only refusal, and a failed round trip never leaves the ack hanging (#796)", async () => {
 	const edits: string[] = [];
-	const interaction = (gateway: unknown, id: string) =>
+	const interaction = (gateway: unknown, id: string, subcommand = "set") =>
 		handleSlashCommand(
 			{
 				isChatInputCommand: () => true,
@@ -1775,7 +1775,7 @@ test("a non-owner /model set gets an ephemeral owner-only refusal, and a failed 
 				id,
 				user: { id: "member-1", username: "mallory" },
 				channel: { id: "channel-9", type: 0 },
-				options: { getSubcommand: () => "set", getString: () => "frontier-heavy" },
+				options: { getSubcommand: () => subcommand, getString: () => "frontier-heavy" },
 				reply: async () => {
 					throw new Error("a deferred interaction must be edited, not replied to");
 				},
@@ -1797,7 +1797,53 @@ test("a non-owner /model set gets an ephemeral owner-only refusal, and a failed 
 		},
 		"itx-down",
 	);
-	expect(edits).toEqual(["not authorized: /model is owner-only", "/model failed; try again"]);
+	await interaction({ gatewayAvailable: () => true, requestInbound: async () => undefined }, "itx-timeout");
+	await interaction({ gatewayAvailable: () => true, requestInbound: async () => null }, "itx-disconnected");
+	await interaction({ gatewayAvailable: () => true, requestInbound: async () => undefined }, "itx-read", "show");
+	expect(edits).toEqual([
+		"not authorized: /model is owner-only",
+		"The gateway did not confirm this command. Check `/model show` before retrying.",
+		"The gateway did not confirm this command. Check `/model show` before retrying.",
+		"gateway not ready; command not sent, try again shortly",
+		"The gateway did not confirm the model lookup. Try `/model show` again shortly.",
+	]);
+});
+
+test("ambiguous resets warn against repeating; failed edits preserve a confirmed reset", async () => {
+	for (const commandName of ["new", "reset"]) {
+		const edits: string[] = [];
+		let sends = 0;
+		for (const confirmed of [false, true]) {
+			await handleSlashCommand(
+				{
+					isChatInputCommand: () => true,
+					commandName,
+					id: `itx-${confirmed}`,
+					user: { id: "member-1" },
+					channel: { id: "channel-9", type: 0 },
+					deferReply: async () => {},
+					editReply: async ({ content }: { content: string }) => {
+						edits.push(content);
+						if (edits.length === 2) throw new Error("Discord edit failed");
+					},
+				} as never,
+				{
+					gatewayAvailable: () => true,
+					requestInbound: async () => {
+						sends++;
+						return confirmed ? { engaged: true } : undefined;
+					},
+				},
+				{ error: () => {} },
+			);
+		}
+		expect(sends).toBe(2);
+		expect(edits).toHaveLength(3);
+		expect(edits[0]).toContain("retrying could reset the session again");
+		expect(edits[0]).not.toContain("/model");
+		expect(edits[1]).toContain("session reset");
+		expect(edits[2]).toBe(edits[1]);
+	}
 });
 
 test("/model autocomplete asks for the invoking user's choices and offers nothing without one (#796)", async () => {

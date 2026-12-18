@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import type { OpsCycleResult } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -6,6 +8,17 @@ export const INBOUND_TURN_STATES = ["bound", "accepted", "done"] as const;
 export type InboundTurnState = (typeof INBOUND_TURN_STATES)[number];
 export const INBOUND_TURN_ROLES = ["trigger", "steer"] as const;
 export type InboundTurnRole = (typeof INBOUND_TURN_ROLES)[number];
+
+export const INBOX_RECONCILIATION_PREFIX = "inbox_reconciliation:";
+export type InboxReconciliationReceipt = OpsCycleResult["inboxReconciliations"][number];
+
+export function inboxReconciliationKey(messageId: string, epoch: number, opRef?: string): string {
+	return `${INBOX_RECONCILIATION_PREFIX}${JSON.stringify(opRef === undefined ? [messageId, epoch] : [messageId, epoch, opRef])}`;
+}
+
+export function inboxReconciliationNoticeId(messageId: string, epoch: number): string {
+	return `gw-s-${createHash("sha256").update(inboxReconciliationKey(messageId, epoch)).digest("hex").slice(0, 32)}`;
+}
 
 /** One durable platform or lane-report message and its turn lifecycle. */
 export interface InboundMessageRow {
@@ -88,6 +101,7 @@ export class InboundTurnConflictError extends Error {
 export const CONVERSATION_DIFF_MAX_ROWS = 60;
 export const CONVERSATION_DIFF_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const CONVERSATION_CONTEXT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const RETENTION_BATCH_ROWS = 500;
 
 export interface ConversationContextRow {
@@ -134,9 +148,49 @@ const INBOUND_COLUMNS =
 /** Persistence for inbound queueing, turn lifecycle, conversation context, and recall. */
 export class InboxGroup {
 	readonly #db: GroupDb;
+	readonly #core: StoreCore;
 
 	constructor(core: StoreCore) {
+		this.#core = core;
 		this.#db = core.groupDb("inbox");
+	}
+
+	discordSweptOrigin(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-swept:${messageId}`);
+	}
+
+	slackSweptOrigin(messageId: string): string | undefined {
+		return this.#core.metaGet(`slack-swept:${messageId}`);
+	}
+
+	/**
+	 * Migration 47 lands the `/monitor` command. A pre-/monitor binary swept
+	 * completed Slack rows without a durable identity marker, so messages older than
+	 * the history retention window at that migration are legacy chat, not commands.
+	 */
+	slackMonitorCommandLegacyCutoffMs(): number | undefined {
+		const appliedAt = this.#core.schemaMigrationAppliedAt(47);
+		if (appliedAt === undefined) return undefined;
+		const migratedAtMs = Date.parse(appliedAt);
+		return Number.isFinite(migratedAtMs) ? migratedAtMs - HISTORY_RETENTION_MS : undefined;
+	}
+
+	discordSweptStarterParent(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-starter-parent:${messageId}`);
+	}
+
+	discordLegacyStarterParent(messageId: string): string | undefined {
+		return this.#core.metaGet(`discord-legacy-starter-parent:${messageId}`);
+	}
+
+	discordCompleted(originKey: string, messageId: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM inbound_messages WHERE message_id = ? AND origin_key = ? AND source = 'platform' AND state = 'done'",
+				)
+				.get(messageId, originKey) !== null
+		);
 	}
 
 	originTriggeredTurn(originKey: string): boolean {
@@ -414,6 +468,67 @@ export class InboxGroup {
 			)
 			.get(originKey) as InboundMessageRow | null;
 		return row ?? undefined;
+	}
+
+	/** Any prompt journal entry contradicts a missing send stamp; fail closed across authorities. */
+	promptJournalPresent(opRef: string): boolean {
+		return (
+			this.#db
+				.prepare("SELECT 1 FROM broker_operations WHERE operation = 'turn.prompt' AND operation_ref = ? LIMIT 1")
+				.get(opRef) !== null
+		);
+	}
+
+	/** Only triggers own terminal receipts. Held steers have separate recovery after terminal. */
+	reconciliationCandidates(cutoff: string, cursor: string): InboundMessageRow[] {
+		return this.#db
+			.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages
+			WHERE state = 'pending' AND turn_role = 'trigger' AND turn_state IN ('bound', 'accepted')
+			AND turn_epoch IS NOT NULL AND turn_op_ref IS NOT NULL AND received_at <= ?
+			AND ${REPLAYABLE_INBOUND}
+			ORDER BY (received_at, message_id) <= (json_extract(?, '$[0]'), json_extract(?, '$[1]')),
+				received_at, message_id LIMIT 100`)
+			.all(cutoff, cursor, cursor) as InboundMessageRow[];
+	}
+
+	/**
+	 * Private operator evidence, not a ledger export: at most 100 receipts / 64 KiB
+	 * of JSON, held first, then newest checkedAt, with key as a stable tie-breaker.
+	 * Oversized receipts are omitted whole, never stripped of evidence. SQL bounds
+	 * both row materialization and bytes before JSON reaches the process.
+	 * This is projection compaction only: every durable receipt survives inbox
+	 * retention, including omitted/held receipts and the keys suppressing replay.
+	 * No age-based deletion is safe evidence of resolution; cycle reads never prune.
+	 */
+	reconciliationReceipts(): InboxReconciliationReceipt[] {
+		const maxBytes = 64 * 1024;
+		const rows = this.#db
+			.prepare(`SELECT value FROM (
+				SELECT *, SUM(bytes + 1) OVER (
+					ORDER BY held DESC, checked_at DESC, key ROWS UNBOUNDED PRECEDING
+				) AS total_bytes FROM (
+					SELECT key, value, length(CAST(value AS BLOB)) AS bytes,
+						json_extract(value, '$.outcome') = 'held' AS held,
+						json_extract(value, '$.checkedAt') AS checked_at
+					FROM meta WHERE key >= ? AND key < ?
+					AND length(CAST(value AS BLOB)) <= ?
+					ORDER BY held DESC, checked_at DESC, key LIMIT 100
+				)
+			) WHERE total_bytes + 1 <= ?
+			ORDER BY held DESC, checked_at DESC, key`)
+			.all(INBOX_RECONCILIATION_PREFIX, "inbox_reconciliation;", maxBytes - 2, maxBytes) as Array<{
+			value: string;
+		}>;
+		const receipts: InboxReconciliationReceipt[] = [];
+		let bytes = 2;
+		for (const row of rows) {
+			const receipt = JSON.parse(row.value) as InboxReconciliationReceipt;
+			const size = Buffer.byteLength(JSON.stringify(receipt)) + (receipts.length === 0 ? 0 : 1);
+			if (bytes + size > maxBytes) break;
+			receipts.push(receipt);
+			bytes += size;
+		}
+		return receipts;
 	}
 
 	hasPendingAgentRunNotice(originKey: string): boolean {
@@ -821,7 +936,8 @@ export class InboxGroup {
 
 	/**
 	 * Platform messages from non-bot authors still pending since `cutoff` or
-	 * earlier with no confirmed reply on their origin since they arrived (#688).
+	 * earlier. Bound/accepted obligations need individual settlement; otherwise
+	 * a confirmed reply on their origin since arrival suffices (#688).
 	 * Gateway hold notices (gw-h-) and silence alerts (gw-s-) are not replies.
 	 * Declined (policy-ignored) messages never enter the queue; thread mutes are
 	 * judged by the caller with the intake's own per-message mute key.
@@ -840,12 +956,12 @@ export class InboxGroup {
 				WHERE source = 'platform' AND state = 'pending' AND received_at <= ?
 					AND COALESCE(json_extract(engagement_json, '$.authorIsBot'), 0) <> 1
 					AND ${REPLAYABLE_INBOUND}
-					AND NOT EXISTS (
+					AND (turn_state IN ('bound', 'accepted') OR NOT EXISTS (
 						SELECT 1 FROM deliveries d
 						WHERE d.origin_key = inbound_messages.origin_key AND d.state = 'confirmed'
 							AND d.created_at >= inbound_messages.received_at
 							AND d.delivery_id NOT LIKE 'gw-h-%' AND d.delivery_id NOT LIKE 'gw-s-%'
-				)
+				))
 				ORDER BY origin_key, received_at, rowid`,
 			)
 			.all(cutoff) as Array<{
@@ -1347,11 +1463,40 @@ export class InboxGroup {
 	}
 
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
-		return this.#db
+		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?)`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
-			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
+			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
+			message_id: string;
+			origin_key: string;
+			source: string;
+			origin_ref_json: string;
+		}[];
+		// Recovery can lag indefinitely. Commit identity evidence with the deletion, never the payload.
+		for (const row of deleted) {
+			if (row.source !== "platform") continue;
+			if (row.origin_key.startsWith("slack/")) {
+				this.#core.metaSet(`slack-swept:${row.message_id}`, row.origin_key);
+				continue;
+			}
+			if (!row.origin_key.startsWith("discord/")) continue;
+			this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
+			// Discord assigns a public thread the ID of its starter in parent history.
+			// Visibility is not part of the canonical origin key.
+			if (row.origin_key.startsWith("discord/thread/")) {
+				const origin = JSON.parse(row.origin_ref_json);
+				if (origin.kind === "thread" && origin.conversationId === row.message_id && origin.parentId) {
+					if (origin.threadVisibility === "public")
+						this.#core.metaSet(`discord-starter-parent:${row.message_id}`, origin.parentId);
+					// Legacy producers omitted visibility. Preserve only the exact starter identity;
+					// do not upgrade missing visibility to public.
+					else if (origin.threadVisibility === undefined)
+						this.#core.metaSet(`discord-legacy-starter-parent:${row.message_id}`, origin.parentId);
+				}
+			}
+		}
+		return deleted.length;
 	}
 
 	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string): void {

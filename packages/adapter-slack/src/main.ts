@@ -25,7 +25,7 @@ import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
 import { deliveryFailureIsAmbiguous, OutboundLimiter, SlackApiError, SlackWebApi } from "./api";
 import { describeInboundBody, isSlackNativeImage, prepareSlackImages, type SlackFileCarrier } from "./attachments";
-import { SlackDirectory } from "./author";
+import { SlackDirectory, slackAuthorTrust } from "./author";
 import { adapterHome, type LoadedSlackAdapterConfig, loadSlackAdapterConfig } from "./config";
 import { SlackFileShares } from "./file-shares";
 import { describePanelResponse, type SlackBlockAction } from "./interactions";
@@ -214,7 +214,7 @@ export function extractBotCommand(message: SlackInboundMessage, botUserId: strin
 	if (!/^[ \t]+/.test(rest)) return undefined;
 	const command = rest.trim();
 	if (/[\r\n`]/.test(command) || command.includes("<@")) return undefined;
-	return /^\/(?:new|reset|model|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
+	return /^\/(?:new|reset|model|monitor|restart)(?:[ \t]+[^\r\n]*)?$/.test(command)
 		? command.replace(/^(\S+)[ \t]+/, "$1 ")
 		: undefined;
 }
@@ -1085,6 +1085,19 @@ export async function startSlackAdapter(
 		...(auth.team ? { teamName: auth.team } : {}),
 	};
 	const directory = new SlackDirectory(api);
+	/**
+	 * Every path that hands a human message to the gateway (live, edit, recovery, slash
+	 * command) states the author's trust, so the gateway's guest policy cannot be skipped
+	 * by a recovered or edited message. Members are stated explicitly: the gateway treats
+	 * a missing trust field as unverified and, by default, fails closed on it.
+	 */
+	const withAuthorTrust = async <T extends EngagementContext>(
+		engagement: T,
+		userId: string | undefined,
+	): Promise<T> => {
+		if (userId === undefined) return engagement;
+		return { ...engagement, trust: slackAuthorTrust(await directory.user(userId)) };
+	};
 	const status = new WorkingStatus(api, log);
 	const live = config.liveReplies === true ? new LiveReplyTracker(api, log) : undefined;
 	// Preserve the first observed routing decision across successive mention edits, and
@@ -1256,7 +1269,7 @@ export async function startSlackAdapter(
 				// id, so live traffic records the bounded set recovery will revisit.
 				await rememberDm(message);
 				if (envelope.subtype === "message_changed") {
-					const editToSend = describeMessageEdit(
+					let editToSend = describeMessageEdit(
 						envelope,
 						identity,
 						directory,
@@ -1264,6 +1277,10 @@ export async function startSlackAdapter(
 						messageOrigins.get(messageId),
 					);
 					if (editToSend) {
+						editToSend = {
+							...editToSend,
+							engagement: await withAuthorTrust(editToSend.engagement, envelope.message?.user),
+						};
 						rememberOrigin(messageId, editToSend.origin);
 						gateway.sendEdit(
 							editToSend.messageId,
@@ -1277,9 +1294,10 @@ export async function startSlackAdapter(
 				}
 				const text = extractBotCommand(message, identity.botUserId) ?? renderInboundText(message, directory);
 				if (text === "") return;
-				const engagement = withRootExcerpt(
+				let engagement = withRootExcerpt(
 					engagementForMessage(message, admitted.origin, identity, directory, config.channels),
 				);
+				engagement = await withAuthorTrust(engagement, message.user);
 				const origin = routedOrigin;
 				let prepared: Awaited<ReturnType<typeof prepareSlackImages>> | undefined;
 				let sent: RecoveredSend;
@@ -1337,12 +1355,20 @@ export async function startSlackAdapter(
 			// `/model` read, so a rebind looked like it was accepted and changed nothing.
 			const argument = (command.text ?? "").trim();
 			const commandLine = argument ? `${command.command} ${argument}` : command.command;
-			const sent = await gateway.requestRecovered(`slash-${command.trigger_id}`, origin, commandLine, {
-				mentioned: true,
-				group: origin.kind !== "dm",
-				authorId: command.user_id,
-				...(command.user_name ? { authorHandle: command.user_name } : {}),
-			});
+			const sent = await gateway.requestRecovered(
+				`slash-${command.trigger_id}`,
+				origin,
+				commandLine,
+				await withAuthorTrust(
+					{
+						mentioned: true,
+						group: origin.kind !== "dm",
+						authorId: command.user_id,
+						...(command.user_name ? { authorHandle: command.user_name } : {}),
+					},
+					command.user_id,
+				),
+			);
 			// Honest ack: the gateway owns command authorization, not the adapter, and
 			// "we could not ask" is a different answer from "it said no".
 			await api.respond(command.response_url, {
@@ -1400,8 +1426,9 @@ export async function startSlackAdapter(
 			if (text === "") return "skip";
 			const messageId = slackMessageId(message.channel, message.ts);
 			const origin = rememberOrigin(messageId, admitted.origin);
-			const engagement = withRootExcerpt(
-				engagementForMessage(message, admitted.origin, identity, directory, config.channels),
+			const engagement = await withAuthorTrust(
+				withRootExcerpt(engagementForMessage(message, admitted.origin, identity, directory, config.channels)),
+				message.user,
 			);
 			const recordFailure = async (
 				classification: ReturnType<typeof classifyRecoveryFailure>,
@@ -1753,7 +1780,7 @@ export const SLACK_USAGE = [
 ].join("\n");
 export const USAGE_EXIT_CODE = 2;
 /** Every command the gateway implements as a chat command; anything else is refused here. */
-const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/restart", "/model"]);
+const SLASH_COMMANDS: ReadonlySet<string> = new Set(["/new", "/reset", "/restart", "/model", "/monitor"]);
 /** A clean recovery pass younger than this is not repeated for a short blip. */
 export const RECOVERY_RECENT_PASS_MS = 60_000;
 /** An outage at least this long always earns a fresh recovery pass. */
@@ -1800,6 +1827,7 @@ export function slashCommandAck(command: string, sent: Pick<RecoveredSend, "verd
 	// `/model` neither resets the session nor restarts anything: it reads or rebinds
 	// the model for this conversation and the gateway answers with the selection.
 	if (command === "/model") return "🦞 model command accepted";
+	if (command === "/monitor") return "🦞 monitor command accepted";
 	return "🦞 session reset";
 }
 

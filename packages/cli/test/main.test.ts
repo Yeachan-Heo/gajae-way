@@ -25,14 +25,20 @@ import {
 } from "../src/main";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
 
-async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
-	const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-slo-"));
+async function runOpsCli(
+	command: "slo" | "cycle",
+	results: readonly (OpsSloResult | OpsCycleResult)[],
+	args: readonly string[],
+) {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-ops-"));
 	const path = join(home, "gateway.sock");
+	let connections = 0;
 	const requests: Array<{ verb: string; params: unknown }> = [];
 	const listener = Bun.listen<{ buffer: string }>({
 		unix: path,
 		socket: {
 			open(socket) {
+				connections++;
 				socket.data = { buffer: "" };
 			},
 			data(socket, data) {
@@ -47,6 +53,7 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 					else if (frame.type === "request") {
 						if (frame.verb === undefined) throw new Error("gateway request omitted verb");
 						requests.push({ verb: frame.verb, params: frame.params });
+						const result = results[Math.min(requests.length - 1, results.length - 1)];
 						socket.write(`${JSON.stringify({ v: "0.1", type: "response", id: frame.id, result })}\n`);
 					}
 					newline = socket.data.buffer.indexOf("\n");
@@ -56,7 +63,7 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 	});
 	try {
 		const child = Bun.spawn(
-			[process.execPath, join(import.meta.dir, "../src/main.ts"), "--socket", path, "ops", "slo", ...args],
+			[process.execPath, join(import.meta.dir, "../src/main.ts"), "--socket", path, "ops", command, ...args],
 			{
 				cwd: join(import.meta.dir, "../../.."),
 				stdin: "ignore",
@@ -70,36 +77,26 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
-		return { requests, stdout, stderr, exitCode };
+		return { requests, stdout, stderr, exitCode, connections };
 	} finally {
 		listener.stop(true);
 		await rm(home, { recursive: true, force: true });
 	}
 }
 
-async function runOpsCycleCli(result: OpsCycleResult, args: readonly string[]) {
-	const requests: Array<{ verb: string; params: unknown }> = [];
-	const lines: string[] = [];
-	const errors: string[] = [];
-	const client: GajaewayClient = Object.create(GajaewayClient.prototype);
-	client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
-		requests.push({ verb, params });
-		return result as T;
+function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
+	return runOpsCli("slo", [result], args);
+}
+
+async function runOpsCycleCli(result: OpsCycleResult | readonly OpsCycleResult[], args: readonly string[]) {
+	const results: readonly OpsCycleResult[] = Array.isArray(result) ? result : [result as OpsCycleResult];
+	if (results.length === 0) throw new Error("ops cycle CLI harness requires at least one snapshot");
+	const output = await runOpsCli("cycle", results, args);
+	return {
+		...output,
+		lines: output.stdout ? output.stdout.replace(/\n$/, "").split("\n") : [],
+		errors: output.stderr ? output.stderr.replace(/\n$/, "").split("\n") : [],
 	};
-	client.close = async () => {};
-	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
-	const log = spyOn(console, "log").mockImplementation((line) => lines.push(String(line)));
-	const error = spyOn(console, "error").mockImplementation((line) => errors.push(String(line)));
-	const previousExit = process.exitCode;
-	try {
-		await main(["--socket", "/test/ops-cycle.sock", "ops", "cycle", ...args]);
-		return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
-	} finally {
-		connect.mockRestore();
-		log.mockRestore();
-		error.mockRestore();
-		process.exitCode = previousExit ?? 0;
-	}
 }
 
 function sampleSloResult(status: "ok" | "failed" | "insufficient" | "pending"): OpsSloResult {
@@ -210,6 +207,19 @@ describe("ops cycle paging CLI", () => {
 		expect(() => renderCycle(legacy)).toThrow("paging is unsupported by the running gateway");
 	});
 
+	test("rejects gateways without inbox reconciliation diagnostics in text and JSON modes", async () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		for (const args of [[], ["--json"]]) {
+			const output = await runOpsCycleCli(olderGatewayResult as OpsCycleResult, args);
+			expect(output.requests).toEqual([{ verb: "ops.cycle", params: {} }]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain(
+				"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+			);
+			expect(output.exitCode).toBe(1);
+		}
+	});
+
 	test("rejects malformed paging options before connecting", async () => {
 		for (const args of [
 			["--limit"],
@@ -224,6 +234,62 @@ describe("ops cycle paging CLI", () => {
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
 			expect(output.errors[0]).toContain("usage: gajaeway ops cycle");
+		}
+	});
+});
+describe("ops cycle wait CLI", () => {
+	test("rejects a later poll missing inbox diagnostics before printing JSON", async () => {
+		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
+		const { inboxReconciliations: _, ...older } = cycleResult();
+		const output = await runOpsCycleCli([degraded, older as OpsCycleResult], ["--wait", "1", "--json"]);
+		expect(output.requests).toHaveLength(2);
+		expect(output.lines).toEqual([]);
+		expect(output.errors[0]).toContain("ops.cycle inbox reconciliation diagnostics are unsupported");
+		expect(output.exitCode).toBe(1);
+	});
+
+	test("waits through monitor settlement degradation and prints only the healthy final JSON", async () => {
+		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
+		const healthy = cycleResult({ generatedAt: "2026-08-26T00:00:00.500Z" });
+		const output = await runOpsCycleCli([degraded, healthy], ["--wait", "1", "--json"]);
+		expect(output.connections).toBe(1);
+		expect(output.requests).toEqual([
+			{ verb: "ops.cycle", params: {} },
+			{ verb: "ops.cycle", params: {} },
+		]);
+		expect(output.lines).toEqual([JSON.stringify(healthy)]);
+		expect(output.errors).toEqual([]);
+		expect(output.exitCode).toBe(0);
+	});
+
+	test("persistent identity and memory closure gates exit nonzero with only the final JSON", async () => {
+		const degraded = cycleResult({
+			phase: "degraded",
+			gates: ["stale_session_identity", "memory_closure_blocked"],
+			memoryClosing: true,
+		});
+		const final = cycleResult({ ...degraded, generatedAt: "2026-08-26T00:00:00.500Z" });
+		const output = await runOpsCycleCli([degraded, final], ["--wait", "1", "--json"]);
+		expect(output.connections).toBe(1);
+		expect(output.requests).toHaveLength(2);
+		for (const request of output.requests) expect(request).toEqual({ verb: "ops.cycle", params: {} });
+		expect(output.lines).toEqual([JSON.stringify(final)]);
+		expect(output.errors).toEqual([]);
+		expect(output.exitCode).toBe(1);
+	});
+
+	test("rejects zero, over-limit, and duplicate wait options before connecting", async () => {
+		for (const args of [
+			["--wait", "0", "--json"],
+			["--wait", "301", "--json"],
+			["--wait", "1", "--wait", "1", "--json"],
+		]) {
+			const output = await runOpsCycleCli(cycleResult(), args);
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain("usage: gajaeway ops cycle");
+			expect(output.exitCode).not.toBe(0);
 		}
 	});
 });
@@ -925,6 +991,61 @@ describe("monitor update", () => {
 		});
 });
 
+describe("monitor add coverage capability", () => {
+	async function run(capabilities: readonly string[], spec: unknown) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { monitorId: "monitor-42" } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main(["--socket", "/test/monitor-add.sock", "monitors", "add", "--json", JSON.stringify(spec)]);
+			return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	const coverageSpec = {
+		name: "coverage",
+		eventTypes: ["webhook"],
+		trigger: { kind: "webhook" },
+		continuousCoverage: true,
+	};
+
+	test("refuses continuousCoverage when the gateway did not negotiate monitor.coverage", async () => {
+		const result = await run(["gateway.core"], coverageSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.coverage");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends continuousCoverage after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], coverageSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: coverageSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+});
+
 function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",
@@ -941,6 +1062,7 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 		monitorFailures: [],
 		monitorAuthoringLost: [],
 		silentOrigins: [],
+		inboxReconciliations: [],
 		deliveries: { pending: 0, inflight: 0, confirmed: 0, failedAmbiguous: 0, expired: 0 },
 		inFlightInbound: 0,
 		pendingInbound: 0,
@@ -1129,6 +1251,7 @@ describe("cycle rendering", () => {
 			}),
 		);
 		expect(lines).toContain("gates: origin_silent");
+		expect(cycleExitCode(cycleResult({ gates: ["origin_silent"] }))).toBe(1);
 		expect(lines).toContain(
 			"origin silent: discord/channel/1508659103637966858 unanswered=18 oldest=41m reason=operation_state_unknown op=gw-p-held",
 		);
@@ -1136,6 +1259,47 @@ describe("cycle rendering", () => {
 		expect(renderCycle(cycleResult())).toContain("origin silence: none");
 		const older = { ...cycleResult(), silentOrigins: undefined } as unknown as OpsCycleResult;
 		expect(renderCycle(older)).toContain("origin silence: not reported by the running gateway");
+	});
+
+	test("cycle renderer exposes no-owner per-item intervention metadata (#935)", () => {
+		const lines = renderCycle(
+			cycleResult({
+				inboxReconciliations: [
+					{
+						messageId: "old",
+						originKey: "discord/channel/source",
+						opRef: "op-old",
+						sourceEpoch: 0,
+						checkedAt: "2026-12-01T12:00:00.000Z",
+						outcome: "held",
+						semanticCompletion: "unverified",
+						reason: "admission_unknown",
+						nextCheckAt: null,
+						intervention: "Inspect original operation; do not replay.",
+						owner: null,
+						evidence: {
+							sessionId: "session",
+							turnState: "accepted",
+							sendAttempted: true,
+							promptJournalPresent: false,
+							terminalDeliveryIds: [],
+						},
+					},
+				],
+			}),
+		);
+		expect(lines.join("\n")).toContain("message=old epoch=0 op=op-old outcome=held reason=admission_unknown");
+		expect(lines.join("\n")).toContain(
+			"owner=unconfigured semanticCompletion=unverified next=Inspect original operation; do not replay.",
+		);
+	});
+
+	test("cycle renderer explicitly rejects gateways without inbox reconciliation diagnostics", () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		expect(() => renderCycle(olderGatewayResult as OpsCycleResult)).toThrow(
+			"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+		);
+		expect(() => renderCycle(cycleResult())).not.toThrow();
 	});
 
 	test("cycle renderer explicitly rejects gateways without monitor failure diagnostics", () => {
@@ -1697,6 +1861,48 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"superseded",
+				"--evidence",
+				"review",
+				"--key",
+				"decision-1",
+				"--dry-run",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "superseded",
+					evidence: "review",
+					key: "decision-1",
+					dryRun: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work dispose missing reason never connects", async () => {
+		const output = await run(
+			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
+			{},
+		);
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--reason");
+	});
+
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);
@@ -1748,19 +1954,20 @@ describe("work operator commands", () => {
 			});
 			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
 			expect(output.lines).toEqual([`retired: work/task/fix session=session-1 closed=${closed}`]);
+			expect(output.exitCode ?? 0).toBe(0);
 			expect(output.closed).toBe(true);
 		});
 	}
 
-	test("work retire prints refusal without inventing a session", async () => {
-		const output = await run(["retire", "fix"], {
-			retired: false,
-			sessionKey: "work/task/fix",
-			reason: "active attempt",
+	for (const reason of ["no bound lane for that name", "active attempt"]) {
+		test(`work retire exits 1 on refusal: ${reason}`, async () => {
+			const output = await run(["retire", "fix"], { retired: false, sessionKey: "work/task/fix", reason });
+			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+			expect(output.lines).toEqual([`not retired: ${reason}`]);
+			expect(output.closed).toBe(true);
+			expect(output.exitCode).toBe(1);
 		});
-		expect(output.lines).toEqual(["not retired: active attempt"]);
-		expect(output.closed).toBe(true);
-	});
+	}
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {

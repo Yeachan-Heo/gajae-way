@@ -92,7 +92,7 @@ import { MonitorRegistry } from "../monitors/registry";
 import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
-import { RuntimeCycleProjector } from "../ops/cycle";
+import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
@@ -121,6 +121,7 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldLocalDeliveryId,
 	deterministicHeldPostDeliveryId,
@@ -140,6 +141,7 @@ import {
 } from "../store/groups/inbox";
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { ExpiredDeliveryRow } from "../store/groups/outbox";
+import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -169,6 +171,7 @@ import {
 	watchRegistrationId,
 	watchWakeMessageId,
 } from "./handoff";
+import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
 import {
 	applyModelCommand,
@@ -177,6 +180,11 @@ import {
 	modelChangeRefusedText,
 	ProviderModelCatalog,
 } from "./model-command";
+import {
+	applyMonitorModelCommand,
+	monitorModelCommandReceiptKey,
+	parseMonitorModelCommandReceipt,
+} from "./monitor-model-command";
 import { checkOutboundFile, deterministicFileDeliveryId } from "./outbound-files";
 import { type PanelResponseKind, PermissionPanels } from "./permission-panels";
 import { RestartNotices, restartNoticeText } from "./restart-notice";
@@ -233,6 +241,7 @@ function updatedAgentsMdSection(snapshot: AgentsMdSnapshot): string {
 interface Connection {
 	readonly decoder: FrameDecoder;
 	negotiated: boolean;
+	adapterDeclared?: boolean;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
 	/**
@@ -245,6 +254,12 @@ interface Connection {
 	platformOwnerIds?: readonly string[];
 	/** The platform `platformOwnerIds` was reported for; undefined when none. */
 	platformOwnerPlatform?: string;
+	/**
+	 * Directories the adapter uploads `MEDIA:` files from, with the platform they
+	 * belong to (reported on the hello, #731). Used only to describe where
+	 * outbound files may live; the adapter still enforces the list.
+	 */
+	platformMedia?: { readonly platform: string; readonly directories: readonly string[] };
 	write(frame: Frame): void;
 	close(): void;
 	settle(): Promise<void>;
@@ -343,7 +358,10 @@ export interface GatewayServerOptions {
 	readonly personaNow?: () => number;
 	/** Test seam for periodic delivery recovery; production sweeps every 15s. */
 	readonly deliverySweepIntervalMs?: number;
-
+	/** Test seam for the periodic persona/lane reconciliation sweep; production runs it every 60s. */
+	readonly reconcileIntervalMs?: number;
+	/** Mid-work speech gating configuration (issue #71). */
+	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
 }
@@ -1021,6 +1039,9 @@ export async function sweepIdleSessions(
 
 function createRuntime(options: GatewayServerOptions): Runtime {
 	const sessionPort = options.sessionPort;
+	// One sweep read bound for every periodic sweep in this process (persona,
+	// observers, work lanes, lane retirement, monitors).
+	const sweep = new SweepLimiter();
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
@@ -1062,6 +1083,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const personaSessions = new PersonaSessionManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		instanceId: options.database.instanceId,
 		repo: workspace,
 		brokerAgentDir: options.broker?.agentDir,
@@ -1186,6 +1208,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		database: options.database,
 		registry,
 		sessionPort,
+		sweep,
 		memory,
 		delivery,
 		ownerTarget: options.config.ownerTarget,
@@ -1232,6 +1255,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const lanes = new LaneGovernor({
 		database: options.database,
 		sessionPort,
+		sweep,
 		laneRoot: options.config.home,
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
@@ -1239,6 +1263,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
+		sweep,
 		lanes,
 		gajaewayHome: options.config.home,
 		serviceDirectory: getServiceDirectory(),
@@ -1252,26 +1277,35 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
 	});
-	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin);
+	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
+		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
+	});
+	// Each chain runs at most once at a time: a sweep still in flight when the
+	// next tick fires is not started a second time (the slow sweep is the load).
+	const personaReconcile = skipWhileInFlight(
+		async () => {
+			await personaSessions.recover();
+			await personaSessions.sweepIdleHosts();
+			await sweep.run(async () => await sweepIdleSessions(runtime, options.database));
+		},
+		() => console.info("reconcile_sweep_skipped subsystem=persona reason=in_flight"),
+	);
+	const laneReconcile = skipWhileInFlight(
+		async () => {
+			await work.recover();
+			await lanes.sweep();
+			await sweep.run(async () => await lanes.retireAllDead());
+		},
+		() => console.info("reconcile_sweep_skipped subsystem=lane reason=in_flight"),
+	);
 	const reconcileTimer = setInterval(() => {
 		alertSilentOrigins(runtime, originSilent);
 		void monitors.reconcile();
-		void personaSessions
-			.recover()
-			.then(async () => {
-				await personaSessions.sweepIdleHosts();
-				await sweepIdleSessions(runtime, options.database);
-			})
-			.catch((error: unknown) => console.error(`persona recovery sweep failed: ${diagnostic(error)}`));
-		void work
-			.recover()
-			.then(async () => {
-				await lanes.sweep();
-				// Also release dead/disowned lanes via reconciliation
-				await lanes.retireAllDead();
-			})
-			.catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
-	}, 60_000);
+		void personaReconcile().catch((error: unknown) =>
+			console.error(`persona recovery sweep failed: ${diagnostic(error)}`),
+		);
+		void laneReconcile().catch((error: unknown) => console.error(`lane recovery/sweep failed: ${diagnostic(error)}`));
+	}, options.reconcileIntervalMs ?? 60_000);
 	const deliverySweepTimer = setInterval(() => {
 		try {
 			// The age TTL runs with or without an adapter: an unsettled row must reach
@@ -1518,6 +1552,11 @@ function confirmAndSettleMonitorDelivery(
 	});
 }
 
+function reportSlowHandler(phase: "hello" | "hello.delivery_sweep" | "gateway.status", startedAt: number): void {
+	const elapsedMs = performance.now() - startedAt;
+	if (elapsedMs > 1_000) console.warn(`gateway slow handler: phase=${phase} elapsedMs=${elapsedMs.toFixed(1)}`);
+}
+
 async function handleFrame(
 	connection: Connection,
 	frame: Frame,
@@ -1526,6 +1565,13 @@ async function handleFrame(
 	stop: (reason?: string) => Promise<void>,
 	isStopping: () => boolean,
 ): Promise<void> {
+	const diagnosticPhase =
+		!connection.negotiated && frame.type === "hello"
+			? "hello"
+			: connection.negotiated && frame.type === "request" && frame.verb === "gateway.status"
+				? "gateway.status"
+				: undefined;
+	const handlerStartedAt = diagnosticPhase === undefined ? undefined : performance.now();
 	try {
 		if (!connection.negotiated) {
 			if (frame.type !== "hello") throw new ProtocolError("negotiation_required", "send hello before requests");
@@ -1547,6 +1593,7 @@ async function handleFrame(
 			// as its own application's owners (issue #862). Kept per connection:
 			// they are authority only for this adapter's own platform.
 			const reportedAdapter = hello.adapter;
+			connection.adapterDeclared = reportedAdapter !== undefined;
 			const ownerIds = reportedAdapter?.ownerIds;
 			if (reportedAdapter && Array.isArray(ownerIds) && isChatPlatform(reportedAdapter.platform as OriginPlatform))
 				connection.platformOwnerPlatform = reportedAdapter.platform;
@@ -1554,13 +1601,35 @@ async function handleFrame(
 				connection.platformOwnerIds = [
 					...new Set(ownerIds.filter((id): id is string => typeof id === "string" && id.length > 0)),
 				];
+			// The adapter may also report where it uploads MEDIA: files from (#731).
+			// Only the platform's own directories count, and only non-empty strings
+			// that survived trimming; an empty result is reported as nothing.
+			const mediaDirectories = Array.isArray(reportedAdapter?.mediaDirectories)
+				? [
+						...new Set(
+							reportedAdapter.mediaDirectories
+								.filter((directory): directory is string => typeof directory === "string")
+								.map((directory) => directory.trim())
+								.filter((directory) => directory.length > 0),
+						),
+					]
+				: [];
+			if (reportedAdapter && mediaDirectories.length > 0 && isChatPlatform(reportedAdapter.platform as OriginPlatform))
+				connection.platformMedia = { platform: reportedAdapter.platform, directories: mediaDirectories };
 			connection.client = {
 				name: typeof info?.name === "string" && info.name ? info.name : "unidentified",
 				...(typeof info?.startedAt === "string" && info.startedAt ? { startedAt: info.startedAt } : {}),
 				connectedAt: new Date().toISOString(),
 			};
 			connection.write({ v: PROFILE_VERSION, type: "negotiated", payload: result.negotiated });
-			const sweep = runtime.delivery.sweep(Date.now(), true);
+			const sweepStartedAt = performance.now();
+			const sweep = (() => {
+				try {
+					return runtime.delivery.sweep(Date.now(), true);
+				} finally {
+					reportSlowHandler("hello.delivery_sweep", sweepStartedAt);
+				}
+			})();
 			for (const expired of sweep.expired) reportDeliveryExpired(runtime, options.database, expired, "age");
 			for (const payload of sweep.payloads)
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
@@ -1571,6 +1640,10 @@ async function handleFrame(
 			await handleRequest(connection, frame, options, runtime, stop);
 		}
 	} catch (error) {
+		if (error instanceof CoverageInputError && frame.type === "request") {
+			writeError(connection, new ProtocolError("invalid_params", error.message), frame.id);
+			return;
+		}
 		// Non-protocol failures are sanitized on the wire and in daemon logs: SDK
 		// envelopes can carry provider text containing credentials.
 		if (!(error instanceof ProtocolError))
@@ -1578,6 +1651,9 @@ async function handleFrame(
 				`gateway request failed${frame.type === "request" ? ` (${frame.verb})` : ""}: ${diagnostic(error)}`,
 			);
 		writeError(connection, error, frame.type === "request" ? frame.id : undefined);
+	} finally {
+		if (diagnosticPhase !== undefined && handlerStartedAt !== undefined)
+			reportSlowHandler(diagnosticPhase, handlerStartedAt);
 	}
 }
 
@@ -1937,6 +2013,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.dispose": {
+			const result = await runtime.work.dispose(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.directive": {
 			const result = await runtime.work.directive(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -1988,6 +2069,7 @@ async function handleRequest(
 						...bound,
 						// The job is the primary object; the current attempt is a detail.
 						accepted_at: record.createdAt,
+						...(record.disposition ? { disposition: record.disposition } : {}),
 						attempt: attempt
 							? {
 									op_ref: attempt.opRef,
@@ -2126,12 +2208,7 @@ async function handleRequest(
 					"invalid_params",
 					`ops.cycle has ${result.sessionsTotal} sessions; request limit/offset paging to retrieve a complete session list`,
 				);
-			connection.write({
-				v: PROFILE_VERSION,
-				type: "response",
-				id: request.id,
-				result,
-			});
+			connection.write(cycleResponse(request.id, result));
 			return;
 		}
 		case "ops.integrity":
@@ -2310,11 +2387,14 @@ async function handleRequest(
 				v: PROFILE_VERSION,
 				type: "response",
 				id: request.id,
-				result: { monitors, schedules },
+				result: { monitors, schedules, invalid: runtime.registry.invalid() },
 			});
 			return;
 		}
 		case "monitor.inspect": {
+			const offset = (request.params as { coverageOffset?: unknown } | undefined)?.coverageOffset ?? 0;
+			if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0)
+				throw new ProtocolError("invalid_params", "invalid coverageOffset");
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string") throw new ProtocolError("invalid_params", "unknown monitorId");
 			const monitor = runtime.registry.get(monitorId);
@@ -2344,9 +2424,22 @@ async function handleRequest(
 					monitor,
 					schedule: scheduleProjection(monitor, new Date()),
 					recentEvents,
+					coverage: coveragePage(options.database.monitors.coverage(monitorId), offset),
 					...(catchUp ? { catchUp: { skippedTotal: catchUp.skippedTotal, lastSkip: catchUp.lastSkip } } : {}),
 				},
 			});
+			return;
+		}
+		case "monitor.coverage.resolve": {
+			if (connection.adapterDeclared)
+				throw new ProtocolError("unauthorized", "monitor.coverage.resolve is not available to adapter connections");
+			const params = request.params as
+				| { monitorId: string; claimId: string; from: string; to: string; evidence: string }
+				| undefined;
+			if (!params || typeof params.monitorId !== "string" || !runtime.registry.get(params.monitorId))
+				throw new ProtocolError("invalid_params", "unknown monitorId");
+			options.database.transaction((tx) => options.database.monitors.resolveCoverage(tx, params.monitorId, params));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { done: true } });
 			return;
 		}
 		case "monitor.test": {
@@ -2355,6 +2448,13 @@ async function handleRequest(
 				throw new ProtocolError("invalid_params", "monitor.test requires monitorId");
 			const monitor = runtime.registry.get(params.monitorId);
 			if (!monitor) throw new ProtocolError("invalid_params", "unknown monitorId");
+			// Test submissions are synthetic evidence: a declared adapter must not be
+			// able to mint coverage claims that subtract real gaps.
+			if (connection.adapterDeclared && monitor.continuousCoverage)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.test is not available to adapter connections for continuous-coverage monitors",
+				);
 			const eventId = runtime.monitors.submit(
 				params.monitorId,
 				// biome-ignore lint/style/noNonNullAssertion: monitor.eventTypes is guaranteed to be non-empty when monitor exists
@@ -2664,6 +2764,18 @@ async function handleRequest(
 function isInternalReportMessageId(messageId: string): boolean {
 	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
 }
+
+const BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@[A-Za-z0-9_]+(?=$|[ \t])/;
+
+/**
+ * Telegram group commands are addressed as `/command@bot_username`. Strip that
+ * suffix from recognised control commands so they dispatch like `/command`,
+ * while leaving ordinary messages and unknown commands untouched.
+ */
+function normalizeBotAddressedControlCommand(text: string): string {
+	const match = text.match(BOT_ADDRESSED_CONTROL_COMMAND);
+	return match ? `/${match[1]}${text.slice(match[0].length)}` : text;
+}
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -2676,6 +2788,7 @@ async function sendChat(
 				text?: unknown;
 				images?: unknown;
 				messageId?: unknown;
+				recovery?: unknown;
 				receivedAt?: unknown;
 				voice?: unknown;
 				engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown; replyTo?: { messageId?: unknown } };
@@ -2697,16 +2810,19 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires non-empty text");
 	if (typeof params.messageId === "string" && isInternalReportMessageId(params.messageId))
 		throw new ProtocolError("invalid_params", "internal report identifiers cannot be sent to chat");
-	const userText: string =
+	const rawUserText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
+	const userText = normalizeBotAddressedControlCommand(rawUserText);
 	if (
 		promptImages.length > 0 &&
 		(userText === "/new" ||
 			userText === "/reset" ||
 			userText === "/restart" ||
 			userText === "/model" ||
-			userText.startsWith("/model "))
+			userText.startsWith("/model ") ||
+			userText === "/monitor" ||
+			userText.startsWith("/monitor "))
 	)
 		throw new ProtocolError("invalid_params", "chat.send cannot combine prompt images with control commands");
 	let origin: ReturnType<typeof validateOriginRef>;
@@ -2716,6 +2832,18 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires a valid origin");
 	}
 	const key = originKey(origin);
+	const sweptDuplicate = (id: string): boolean => {
+		const sweptOrigin = options.database.inbox.discordSweptOrigin(id);
+		if (sweptOrigin === undefined) return false;
+		if (sweptOrigin === key) return true;
+		if (
+			origin.kind === "channel" &&
+			(options.database.inbox.discordSweptStarterParent(id) === origin.conversationId ||
+				options.database.inbox.discordLegacyStarterParent(id) === origin.conversationId)
+		)
+			return true;
+		throw new ProtocolError("invalid_params", "messageId was already accepted in another origin");
+	};
 	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
 	const replyToMessageId =
 		typeof params.engagement?.replyTo?.messageId === "string" && params.engagement.replyTo.messageId
@@ -2781,7 +2909,140 @@ async function sendChat(
 		}
 		return;
 	}
-	if (params.text === "/restart") {
+	if (userText === "/monitor" || userText.startsWith("/monitor ")) {
+		// `/monitor model` changes a scheduled monitor's model, the same authority
+		// as `/model`: engagement authorization first, then the owner gate.
+		if (
+			!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection) ||
+			(origin.platform !== "loopback" && !ownerAuthoredOn(origin, runtime.config, params.engagement, connection))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: false },
+			});
+			return;
+		}
+		const inboundMessageId = typeof params.messageId === "string" && params.messageId ? params.messageId : undefined;
+		const receiptKey =
+			origin.platform !== "loopback" && inboundMessageId
+				? monitorModelCommandReceiptKey(key, inboundMessageId)
+				: undefined;
+		const receipt = receiptKey ? parseMonitorModelCommandReceipt(options.database.core.metaGet(receiptKey)) : undefined;
+		if (receipt) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: receipt.turnId, engaged: true },
+			});
+			const delivery = runtime.delivery.prepare(
+				receipt.turnId,
+				origin,
+				receipt.text,
+				receipt.replyToMessageId,
+				receipt.deliveryId,
+			);
+			if (delivery) broadcastDelivery(runtime, delivery);
+			return;
+		}
+		// Before `/monitor` was extracted as a command, an addressed message was
+		// persisted as ordinary chat under its mention-thread origin. A recovered
+		// Slack message from that version must be acknowledged as already accepted,
+		// not reinterpreted as a fresh monitor mutation, even after inbox retention
+		// pruned its row and left only the sweep's durable identity marker.
+		if (
+			receiptKey &&
+			inboundMessageId &&
+			(options.database.inbox.messageExists(inboundMessageId) ||
+				options.database.inbox.slackSweptOrigin(inboundMessageId) !== undefined ||
+				(origin.platform === "discord" && sweptDuplicate(inboundMessageId)))
+		) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+		// A pre-/monitor Slack binary handled such a message as ordinary chat and its
+		// older sweep deleted the inbox row without a durable marker. Messages older
+		// than the upgrade cutover are legacy history, not a fresh command.
+		if (receiptKey && inboundMessageId && origin.platform === "slack") {
+			const legacyCutoffMs = options.database.inbox.slackMonitorCommandLegacyCutoffMs();
+			const messageTimestampMs = slackMessageTimestampMs(inboundMessageId);
+			if (legacyCutoffMs !== undefined && messageTimestampMs !== undefined && messageTimestampMs < legacyCutoffMs) {
+				connection.write({
+					v: PROFILE_VERSION,
+					type: "response",
+					id: request.id,
+					result: { turnId: null, engaged: true },
+				});
+				return;
+			}
+		}
+		const sharedOrigin = origin.platform !== "loopback" && origin.kind !== "dm";
+		const providerModels = sharedOrigin ? [] : await (runtime.providerModels?.list() ?? []);
+		const turnId = crypto.randomUUID();
+		const deliveryId = origin.platform === "loopback" ? undefined : crypto.randomUUID();
+		const outcome = await applyMonitorModelCommand(userText, {
+			registry: runtime.registry,
+			agentDir: options.broker?.agentDir ?? runtime.config.gjc.agentDir,
+			configModel: runtime.config.model,
+			providerModels,
+			sharedOrigin,
+			...(receiptKey && deliveryId
+				? {
+						persistReceipt: (outcome) => {
+							const stored = {
+								text: outcome.text,
+								turnId,
+								deliveryId,
+								...(replyToMessageId ? { replyToMessageId } : {}),
+								...(outcome.changed
+									? {
+											effect: {
+												monitorId: outcome.changed.monitorId,
+												model: outcome.changed.model ?? null,
+												effectiveModelChanged: outcome.effectiveModelChanged === true,
+												recreatedSessions: Boolean(outcome.recreateSessions),
+											},
+										}
+									: {}),
+							};
+							options.database.core.metaSet(receiptKey, JSON.stringify(stored));
+						},
+					}
+				: {}),
+		});
+		if (outcome.recreateSessions)
+			await runtime.monitors.recreateMonitorSessions(outcome.recreateSessions.monitorId, "model_default_changed");
+		if (outcome.changed && outcome.effectiveModelChanged) void runtime.monitorRuntime.refresh();
+		const payload = {
+			turnId,
+			origin,
+			role: "assistant" as const,
+			text: outcome.text,
+			final: true,
+			...(replyToMessageId ? { replyToMessageId } : {}),
+		};
+		connection.write({
+			v: PROFILE_VERSION,
+			type: "response",
+			id: request.id,
+			result: { turnId: payload.turnId, engaged: true },
+		});
+		if (origin.platform === "loopback")
+			connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", id: request.id, payload });
+		else if (deliveryId) {
+			const delivery = runtime.delivery.prepare(payload.turnId, origin, payload.text, replyToMessageId, deliveryId);
+			if (delivery) broadcastDelivery(runtime, delivery);
+		}
+		return;
+	}
+	if (userText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -2897,7 +3158,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (params.text === "/new" || params.text === "/reset") {
+	if (userText === "/new" || userText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {
@@ -2992,6 +3253,29 @@ async function sendChat(
 	const receivedAt = parseReceivedAt(params.receivedAt);
 	const imagesJson = promptImages.length > 0 ? JSON.stringify(promptImages) : undefined;
 	const expectedImagesJson = imagesJson ?? null;
+	// Discord history returns the original ID even when only an edit triggered a turn.
+	// Both adapter paths render the same text, so match that revision, not every future edit.
+	// Older Discord adapters omit `recovery` during cursor replay; derive the
+	// completed edit identity unconditionally so a replayed edit still dedupes.
+	const recoveredEditId =
+		origin.platform === "discord" && inboundMessageId && params.text
+			? messageEditId(inboundMessageId, params.text)
+			: undefined;
+	const discordDuplicate = (id: string, edit = false): boolean =>
+		sweptDuplicate(id) || ((edit || params.recovery === true) && options.database.inbox.discordCompleted(key, id));
+	const duplicate = (id: string): boolean =>
+		discordDuplicate(id) || (recoveredEditId !== undefined && discordDuplicate(recoveredEditId, true));
+	if (origin.platform === "discord" && inboundMessageId) {
+		if (duplicate(inboundMessageId)) {
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { turnId: null, engaged: true },
+			});
+			return;
+		}
+	}
 	if (engaged && inboundMessageId) {
 		const existingImagesJson = options.database.inbox.messageImagesJson(inboundMessageId, key);
 		if (existingImagesJson !== undefined && existingImagesJson !== expectedImagesJson)
@@ -3099,6 +3383,9 @@ async function sendChat(
 	// transaction commits. Auto-wakes carry metadata, never the source message.
 	const admission = ingestOrReportDrop(key, messageId, true, () =>
 		options.database.transaction((tx) => {
+			// A sweep can run while the speech gate is awaited.
+			if (origin.platform === "discord" && duplicate(messageId))
+				return { accepted: false, imageConflict: false, watchWakeOrigins: [], memoryIntentIds: [] };
 			const accepted = options.database.inbox.enqueue(tx, {
 				messageId,
 				originKey: key,
@@ -3587,10 +3874,9 @@ async function createInboundTurnLifecycle(
 	// Stable per origin: the persona actor sends it only when the session's
 	// context may not hold it. The bootstrap and a changed-AGENTS.md section are
 	// one-shot and ride their own send.
-	const sessionBootstrap = [bootstrap?.text, agentsMdSection].filter(Boolean).join("\n\n");
 	const systemPreamble = [
 		await runtime.persona.systemPreamble(),
-		currentConversationNotice(origin),
+		currentConversationNotice(origin, adapterMediaDirectoriesFor(runtime, origin.platform)),
 		ATTACHMENT_SCOPE_NOTICE,
 		ACTION_GUARD_SYSTEM_NOTICE,
 		SECRET_GUARD_SYSTEM_NOTICE,
@@ -4770,7 +5056,25 @@ async function createInboundTurnLifecycle(
 		text: turnText,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
-		...(sessionBootstrap ? { sessionBootstrap } : {}),
+		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),
+		...(agentsMdSection ? { agentsMdSection } : {}),
+		// The epoch's bootstrap went in once. If the session compacts before this
+		// send, the actor asks for it again so the summary is not all that is left
+		// of the origin's channel record and rules index.
+		...(bootstrap
+			? {}
+			: {
+					rebuildSessionBootstrap: async () =>
+						(
+							await buildSessionBootstrap({
+								home: runtime.config.home,
+								origin,
+								epoch: input.epoch,
+								engagement,
+								config: runtime.config,
+							})
+						).text,
+				}),
 		...(effectiveModel ? { effectiveModel } : {}),
 		...(runtime.config.serviceTier ? { effectiveServiceTier: runtime.config.serviceTier } : {}),
 		contextMessageIds: new Set(contextMessageIds),
@@ -5222,11 +5526,28 @@ export function replyTargetConversation(
 }
 
 /**
+ * Directories the adapter serving `platform` reported it uploads MEDIA: files
+ * from (#731). Only negotiated connections count, so the hint disappears when
+ * that adapter disconnects. Two adapters on one platform is unexpected; the
+ * union keeps every reported directory visible to the session.
+ */
+function adapterMediaDirectoriesFor(runtime: Runtime, platform: string): readonly string[] {
+	const directories = new Set<string>();
+	for (const connection of runtime.connections) {
+		if (!connection.negotiated || connection.platformMedia?.platform !== platform) continue;
+		for (const directory of connection.platformMedia.directories) directories.add(directory);
+	}
+	return [...directories];
+}
+/**
  * Session-context grounding (live finding: without it the persona could not
  * tell which conversation it was in and imported other origins' memory as if
  * it had been said here).
  */
-export function currentConversationNotice(origin: OriginRef): string {
+export function currentConversationNotice(origin: OriginRef, adapterMediaDirectories: readonly string[] = []): string {
+	// The Discord adapter uploads MEDIA: files itself (#731), so its hint names the
+	// adapter's configured directories instead of the gateway's workspace rule.
+	const discordMediaDirectories = origin.platform === "discord" ? adapterMediaDirectories : [];
 	const where =
 		origin.kind === "dm"
 			? `a PRIVATE direct-message conversation (${origin.platform} DM ${origin.conversationId}, peer ${origin.peerId})`
@@ -5285,6 +5606,11 @@ export function currentConversationNotice(origin: OriginRef): string {
 					`File attachments: to upload a file into this conversation (same thread as the reply), put MEDIA:<absolute path> on a line of its own. The line is removed from the text; one line per file, at most ${OUTBOUND_FILES_PER_TURN_CAP} per reply and ${Math.floor(OUTBOUND_FILE_MAX_BYTES / (1024 * 1024))} MB each. Write the file into your workspace first: only files inside the workspace (or a configured outbound root) are sent, everything else is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
+		...(discordMediaDirectories.length > 0
+			? [
+					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
+				]
+			: []),
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.
@@ -5307,6 +5633,14 @@ function isDiscordSnowflake(value: string): boolean {
 /** A Slack platform message id is `channel:ts`; synthetic trigger ids (`slash-…`, `edit:…`) never thread. */
 function isSlackMessageId(value: string): boolean {
 	return /^[A-Z][A-Z0-9]+:\d+\.\d+$/.test(value);
+}
+
+/** Slack message ids carry the message's Unix-seconds timestamp after the channel id. */
+function slackMessageTimestampMs(messageId: string): number | undefined {
+	const match = /^[^:]+:(\d+\.\d+)$/.exec(messageId);
+	if (!match?.[1]) return undefined;
+	const seconds = Number(match[1]);
+	return Number.isFinite(seconds) ? seconds * 1000 : undefined;
 }
 
 /**

@@ -1071,6 +1071,7 @@ export class ScriptedTailHandle implements TailHandle {
 	readonly #previousTurnIds = new Set<string>();
 	#running = false;
 	#closed = false;
+	#connectionLost = false;
 	#connectionEpoch = 1;
 
 	constructor(input: TailAttachInput, remove: () => void) {
@@ -1089,7 +1090,7 @@ export class ScriptedTailHandle implements TailHandle {
 	}
 
 	get connectionEpoch(): number | undefined {
-		return this.#closed ? undefined : this.#connectionEpoch;
+		return this.#closed || this.#connectionLost ? undefined : this.#connectionEpoch;
 	}
 
 	async control(
@@ -1176,6 +1177,18 @@ export class ScriptedTailHandle implements TailHandle {
 			leaseId: "lease-scripted",
 			payload: { method: "permission.request", payload: {} },
 		});
+	}
+
+	/** Simulates the relay reconnecting on its own under a new connection epoch. */
+	reconnect(): void {
+		if (this.#closed) return;
+		this.#connectionEpoch++;
+		this.#connectionLost = false;
+	}
+
+	/** Simulates the stream disappearing between polls: no connection epoch, no lost/dead notice. */
+	disconnect(): void {
+		if (!this.#closed) this.#connectionLost = true;
 	}
 
 	/** Simulates the relay process dying under a running turn. */

@@ -67,6 +67,11 @@ export const TREE_INDEX_CAP = 200;
 export const RECENT_INDEX_CAP = 20;
 /** Hard UTF-8 byte ceiling shared by generated navigation and session bootstrap reads. */
 export const NAVIGATION_SOURCE_MAX_BYTES = 24 * 1024;
+/**
+ * The operating rules index. The session bootstrap reads it whole or not at
+ * all, so the audit and the de-bloat scan hold it to the same ceiling.
+ */
+export const RULES_INDEX_PATH = "ops/rules/index.md";
 
 const ID = /^[a-z][a-z0-9-]*$/;
 // Lowercase only: a case-insensitive filesystem would happily let `Ops` and `ops`

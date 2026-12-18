@@ -332,14 +332,15 @@ test("starvation is judged per origin from turn_state: an old accepted trigger i
 				receivedAt: old,
 			}),
 		);
-		// The long turn has been answering (an interim reply landed), so the origin is not silent (#688).
+		// A delivery on a different turn covers the queue, not the accepted trigger.
 		database.transaction((tx) => {
 			database.outbox.create(tx, { deliveryId: "gw-d-interim", turnId: "t", originKey: key, payloadJson: "{}" });
 			database.outbox.confirm(tx, "gw-d-interim");
 		});
 		const busy = new RuntimeCycleProjector(database, { queueDepth: 0 }).project();
-		expect(busy.gates).toEqual([]);
-		expect(busy.phase).toBe("dispatching");
+		expect(busy.gates).toEqual(["origin_silent"]);
+		expect(busy.silentOrigins.map((origin) => origin.oldestMessageId)).toEqual(["long"]);
+		expect(busy.phase).toBe("degraded");
 		expect(busy.inFlightInbound).toBe(1);
 		// Another origin with an old unbound row and nothing in flight is stuck.
 		const other = { ...discordDm, conversationId: "c2", peerId: "p2" };
@@ -357,7 +358,7 @@ test("starvation is judged per origin from turn_state: an old accepted trigger i
 		const starved = new RuntimeCycleProjector(database, { queueDepth: 0 }).project();
 		// Its user has also gone unanswered for 20 minutes (#688).
 		expect(starved.gates).toEqual(["inbound_starved", "origin_silent"]);
-		expect(starved.silentOrigins.map((origin) => origin.originKey)).toEqual([otherKey]);
+		expect(starved.silentOrigins.map((origin) => origin.originKey).sort()).toEqual([key, otherKey].sort());
 	} finally {
 		database.close();
 	}

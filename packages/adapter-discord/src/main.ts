@@ -1752,7 +1752,7 @@ export async function handleSlashCommand(
 	// Discord fails an interaction not acknowledged within 3s ("application did
 	// not respond") even when the command still applies, so the reply is
 	// deferred before the gateway round trip and edited with the outcome.
-	let deferred = false;
+	let deferredContent: string | undefined;
 	try {
 		let text = `/${command}`;
 		if (command === "model") {
@@ -1769,7 +1769,15 @@ export async function handleSlashCommand(
 			} else if (subcommand === "clear") text = "/model clear";
 		}
 		await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-		deferred = true;
+		if (command === "model") {
+			deferredContent =
+				text === "/model"
+					? "The gateway did not confirm the model lookup. Try `/model show` again shortly."
+					: "The gateway did not confirm this command. Check `/model show` before retrying.";
+		} else {
+			deferredContent =
+				"The gateway did not confirm the reset. It may already have applied; retrying could reset the session again.";
+		}
 		const origin = discordMessageOrigin({ author: { id: interaction.user.id }, channel: interaction.channel });
 		const interactionServerTag = resolveServerTag(interaction.user);
 		const result = await gateway.requestInbound(`slash-${interaction.id}`, origin, text, {
@@ -1788,8 +1796,10 @@ export async function handleSlashCommand(
 		// the resulting selection itself. When no owner is resolvable anywhere
 		// (no `ownerTarget` and the application lookup found nothing, #862) the
 		// refusal names the fix instead of a dead end.
-		await interaction.editReply({
-			content: result?.engaged
+		if (result === null) {
+			deferredContent = "gateway not ready; command not sent, try again shortly";
+		} else if (result?.engaged !== undefined) {
+			deferredContent = result.engaged
 				? command === "model"
 					? "🦞 model command accepted"
 					: "🦞 session reset"
@@ -1797,12 +1807,13 @@ export async function handleSlashCommand(
 					? ownerResolved
 						? "not authorized: /model is owner-only"
 						: "not authorized: /model is owner-only (no owner resolved; set ownerTarget)"
-					: "not authorized for session commands here",
-		});
+					: "not authorized for session commands here";
+		}
+		await interaction.editReply({ content: deferredContent });
 	} catch (error) {
 		log.error(`Discord slash command failed: ${error instanceof Error ? error.message : String(error)}`);
-		// A deferred interaction otherwise stays on "thinking…" forever.
-		if (deferred) await interaction.editReply({ content: `/${command} failed; try again` }).catch(() => undefined);
+		// Retry only the edit, preserving any known verdict even if Discord failed.
+		if (deferredContent) await interaction.editReply({ content: deferredContent }).catch(() => undefined);
 	}
 }
 
@@ -1949,6 +1960,9 @@ export class ReconnectingGateway {
 				clientName: "adapter-discord",
 				requiredCapabilities: ["chat.images"],
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
+				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
+				// mediaDirectories, so report them on every hello to enable the hint.
+				...(this.config.mediaDirectories?.length ? { adapterMediaDirectories: this.config.mediaDirectories } : {}),
 				onRetry: (attempt: number, delayMs: number, error: unknown) =>
 					console.warn(
 						`gateway_socket_waiting client=adapter-discord path=${this.socketPath} attempt=${attempt} retry_in_ms=${delayMs} detail=${error instanceof Error ? error.message : String(error)}`,
@@ -2550,7 +2564,7 @@ export class ReconnectingGateway {
 		return result.choices;
 	}
 
-	/** Like sendInbound but reports the gateway's engagement decision to the caller. */
+	/** Gateway decision, null if never sent, undefined if the outcome is unknown. */
 	async requestInbound(
 		messageId: string,
 		origin: OriginRef,
@@ -2566,15 +2580,18 @@ export class ReconnectingGateway {
 		 */
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
-	): Promise<{ engaged?: boolean; turnId?: string | null } | undefined> {
+	): Promise<{ engaged?: boolean; turnId?: string | null } | null | undefined> {
 		if (origin.platform === "discord" && origin.kind === "dm") {
 			await this.ensureCursors();
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
 		let result: { engaged?: boolean; turnId?: string | null } | undefined;
+		let notSent = false;
 		const verdict = await this.#inbound.join(messageId, async () => {
 			const client = this.#client;
 			if (!client) {
+				// The link can drop after gatewayAvailable(), while Discord defers.
+				notSent = true;
 				this.scheduleReconnect();
 				return "unavailable";
 			}
@@ -2611,7 +2628,8 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 		});
-		return verdict === "acked" ? result : undefined;
+		if (notSent) return null;
+		return verdict === "acked" ? (result ?? undefined) : undefined;
 	}
 
 	/**
@@ -2647,6 +2665,7 @@ export class ReconnectingGateway {
 					text,
 					engagement,
 					messageId,
+					recovery: true,
 					...(images?.length ? { images } : {}),
 				});
 				return "acked";
