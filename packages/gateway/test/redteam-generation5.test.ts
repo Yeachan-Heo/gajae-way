@@ -655,6 +655,7 @@ ALTER TABLE inbound_messages ADD COLUMN accepted_at TEXT;
 ALTER TABLE inbound_messages ADD COLUMN bound_session_id TEXT;
 ALTER TABLE inbound_messages ADD COLUMN dispatched_at TEXT;
 ALTER TABLE inbound_messages ADD COLUMN terminal_delivery_id TEXT;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 18;
 INSERT INTO inbound_messages (message_id, origin_key, origin_ref_json, body, engagement_json, state, received_at, batch_key, batch_role, batch_epoch, batch_state, attributed_op_ref, accepted_at, bound_session_id, dispatched_at, terminal_delivery_id) VALUES
  ('ride-trigger', 'migration/ride', '{}', 'first', NULL, 'pending', '2026-09-04T00:00:00.000Z', 'batch', 'trigger', 7, 'settled', 'gw-p-ride', NULL, 'session-ride', '2026-09-04T00:00:00.001Z', NULL),

@@ -1,11 +1,16 @@
+import { lstatSync, realpathSync } from "node:fs";
+import { basename, dirname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import {
 	eventTypeOrigin,
 	isChatPlatform,
 	type MonitorChannelTarget,
 	type MonitorInvalidRecord,
+	type MonitorPublication,
 	type MonitorRecord,
 	type MonitorSpec,
 	type MonitorUpdateParams,
+	type OriginRef,
 	OriginRefError,
 	parseOriginKey,
 	type TriggerSpec,
@@ -13,16 +18,202 @@ import {
 } from "@gajae-gateway/protocol";
 import type { Store } from "../store";
 import type { MonitorCronState } from "../store/groups/monitors";
+import { coverageEnabledKey, coverageInterval } from "../store/monitor-coverage";
 import { validateProcedureFiles } from "./procedure";
-import { cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
+import { cronMatches, cronScheduleStartProblem, validateCronSchedule } from "./triggers/cron";
+import * as watcherPath from "./triggers/watcher-path";
 
 const monitorCronMetaKey = (monitorId: string) => `monitor_cron:${monitorId}`;
 const monitorReportToMetaKey = (monitorId: string) => `monitor_report_to:${monitorId}`;
+const monitorWatcherMetaKey = (monitorId: string) => `monitor_watcher_checkpoints:${monitorId}`;
+const monitorCoverageSourcesMetaKey = (monitorId: string) => `monitor_coverage_sources:${monitorId}`;
+
+export type WatcherCheckpointEligibility = "armed" | "settled" | "refused";
+type CoverageSourceInterval = { readonly from: string; readonly to: string };
+type CoverageSourceIntervals = Map<string, CoverageSourceInterval>;
+
+function coverageSourceIntervals(trigger: TriggerSpec): CoverageSourceIntervals {
+	const intervals: CoverageSourceIntervals = new Map();
+	if (trigger.kind === "webhook" || !trigger.coverageCheckpoints?.length) return intervals;
+	for (const { source, from, to } of trigger.coverageCheckpoints)
+		intervals.set(coverageSourceIdentity(trigger, source), { from, to });
+	return intervals;
+}
+
+function parseCoverageSourceIntervals(raw: string | undefined, trigger?: TriggerSpec): CoverageSourceIntervals {
+	const intervals: CoverageSourceIntervals = new Map();
+	if (!raw) return intervals;
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return intervals;
+		for (const [source, value] of Object.entries(parsed as Record<string, unknown>)) {
+			if (!value || typeof value !== "object") continue;
+			const { from, to } = value as { from?: unknown; to?: unknown };
+			if (typeof from === "string" && typeof to === "string")
+				intervals.set(trigger ? coverageSourceIdentity(trigger, source) : source, { from, to });
+		}
+		return intervals;
+	} catch {
+		return intervals;
+	}
+}
+
+function serializeCoverageSourceIntervals(intervals: CoverageSourceIntervals): string {
+	return JSON.stringify(Object.fromEntries(intervals));
+}
+
+function parseWatcherCheckpointStates(
+	raw: string | undefined,
+	trigger?: TriggerSpec,
+): Record<string, WatcherCheckpointEligibility> {
+	if (!raw) return {};
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+		const states: Record<string, WatcherCheckpointEligibility> = {};
+		for (const [source, value] of Object.entries(parsed as Record<string, unknown>)) {
+			if (value === "armed" || value === "settled" || value === "refused")
+				states[trigger ? coverageSourceIdentity(trigger, source) : source] = value;
+		}
+		return states;
+	} catch {
+		return {};
+	}
+}
+
+/** Resolve symlinks in the longest existing prefix so missing paths still share one spelling. */
+function canonicalPath(path: string): string {
+	const resolved = resolve(path);
+	const missing: string[] = [];
+	let current = resolved;
+	while (true) {
+		try {
+			const actual = realpathSync(current);
+			return missing.length ? join(actual, ...missing.reverse()) : actual;
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException).code;
+			if (code !== "ENOENT" && code !== "ENOTDIR") return resolved;
+			const parent = dirname(current);
+			if (parent === current) return resolved;
+			missing.push(basename(current));
+			current = parent;
+		}
+	}
+}
+
+/** Canonicalize only the checkpoint's parent so a symlinked checkpoint leaf stays a leaf identity. */
+export function canonicalWatcherCheckpointSource(source: string): string {
+	if (resolve(source) !== source) return source;
+	const parent = dirname(source);
+	const canonicalParent = canonicalPath(parent);
+	return canonicalParent === parent ? source : join(canonicalParent, basename(source));
+}
+
+function watcherCaseInsensitive(root: string): boolean {
+	return watcherPath.isCaseInsensitiveVolume(canonicalPath(root));
+}
+
+/** Normalize a watcher checkpoint source to one filesystem identity for history, state, and receipts. */
+export function watcherCheckpointIdentity(
+	source: string,
+	root: string,
+	caseInsensitive = watcherCaseInsensitive(root),
+): string {
+	return watcherPath.watcherPathKey(canonicalWatcherCheckpointSource(source), caseInsensitive);
+}
+
+/** Stable canonical watcher spelling for payloads so alias updates keep one receipt hash. */
+export function normalizedWatcherCheckpointSource(
+	source: string,
+	root: string,
+	caseInsensitive = watcherCaseInsensitive(root),
+): string {
+	const canonical = canonicalWatcherCheckpointSource(source);
+	if (!caseInsensitive) return canonical;
+	return join(dirname(canonical), watcherPath.watcherPathKey(basename(canonical), true));
+}
+
+function coverageSourceIdentity(trigger: TriggerSpec, source: string): string {
+	if (trigger.kind !== "watcher") return source;
+	return watcherCheckpointIdentity(source, trigger.root);
+}
+
+function normalizeWatcherTrigger(trigger: TriggerSpec): TriggerSpec {
+	if (
+		!trigger ||
+		typeof trigger !== "object" ||
+		trigger.kind !== "watcher" ||
+		typeof trigger.root !== "string" ||
+		!Array.isArray(trigger.coverageCheckpoints)
+	)
+		return trigger;
+	const root = canonicalPath(trigger.root);
+	let changed = root !== trigger.root;
+	const coverageCheckpoints = trigger.coverageCheckpoints.map((checkpoint) => {
+		if (!checkpoint || typeof checkpoint !== "object" || typeof checkpoint.source !== "string") return checkpoint;
+		const source = canonicalWatcherCheckpointSource(checkpoint.source);
+		if (source === checkpoint.source) return checkpoint;
+		changed = true;
+		return { ...checkpoint, source };
+	});
+	if (!changed) return trigger;
+	return { ...trigger, root, coverageCheckpoints };
+}
+
+/** Cron slots at or before the effective cursor are never enumerated by the scheduler. */
+function validateCronCheckpointReachability(
+	trigger: TriggerSpec,
+	cursor: string,
+	exemptSources: ReadonlySet<string> = new Set(),
+): void {
+	if (trigger.kind !== "cron" || !trigger.coverageCheckpoints?.length) return;
+	const cursorMs = Date.parse(cursor);
+	if (!Number.isFinite(cursorMs)) return;
+	for (const checkpoint of trigger.coverageCheckpoints) {
+		if (exemptSources.has(checkpoint.source)) continue;
+		if (Date.parse(checkpoint.source) <= cursorMs)
+			throw new Error(
+				"monitor cron coverage checkpoint source must be after the monitor creation time or durable cron cursor",
+			);
+	}
+}
+
+/** A pre-existing checkpoint path is stale; only paths absent at activation may be recovered later. */
+function watcherCheckpointEligibility(source: string): WatcherCheckpointEligibility {
+	try {
+		lstatSync(source);
+		return "settled";
+	} catch {
+		return "armed";
+	}
+}
+const monitorReportToProvenanceMetaKey = (monitorId: string) => `monitor_report_to_provenance:${monitorId}`;
+
+type ReportToProvenance = "follow" | "null";
+
+function defaultReportTo(target: MonitorSpec["channelTarget"]): OriginRef | undefined {
+	const origin = target?.origin;
+	return origin && (isChatPlatform(origin.platform) || origin.platform === "loopback") ? origin : undefined;
+}
+
+// Persist only base-gateway-readable JSON in monitor_report_to: an origin object, or null for an explicit opt-out.
+// Unknown representations from pre-release drafts are ignored rather than making the monitor unloadable.
+function parseReportToBinding(raw: string | undefined): OriginRef | null | undefined {
+	if (raw === undefined) return undefined;
+	const value: unknown = JSON.parse(raw);
+	if (value === null || typeof value === "object") return value as OriginRef | null;
+	return undefined;
+}
+
+function parseReportToProvenance(raw: string | undefined): ReportToProvenance | undefined {
+	return raw === "follow" || raw === "null" ? raw : undefined;
+}
 
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
 const SERVICE_TIERS = new Set(["none", "auto", "default", "flex", "scale", "priority", "openai-only", "claude-only"]);
 const MONITOR_UPDATE_FIELDS = new Set([
+	"continuousCoverage",
 	"name",
 	"trigger",
 	"eventTypes",
@@ -35,9 +226,23 @@ const MONITOR_UPDATE_FIELDS = new Set([
 	"reportTo",
 	"enabled",
 	"procedureFiles",
+	"publication",
+	"changeOnlyPolicy",
 ]);
+/** Durable unresolved interval recorded when a native checkpoint cannot be admitted as trusted evidence. */
+export interface MonitorCoverageObligation {
+	readonly eventType: string;
+	readonly payload: unknown;
+	readonly firedAt: string;
+	readonly code: string;
+	readonly detail: string;
+}
 /** Upper bound on a per-monitor authoring instruction, in characters. */
 export const MONITOR_INSTRUCTION_MAX_LENGTH = 4000;
+
+function legacyPublication(target: MonitorSpec["channelTarget"]): MonitorPublication {
+	return target ? { kind: "target", target } : { kind: "owner" };
+}
 
 export class MonitorRegistry {
 	readonly #database: Store;
@@ -45,16 +250,23 @@ export class MonitorRegistry {
 		this.#database = database;
 	}
 	add(spec: MonitorSpec): MonitorRecord {
-		validateSpec(spec);
-		if (spec.trigger.kind === "cron") validateCronSchedule(spec.trigger.schedule, spec.trigger.timezone);
+		const createdAt = new Date().toISOString();
+		const normalizedTrigger = normalizeWatcherTrigger(spec.trigger);
+		validateSpec(normalizedTrigger === spec.trigger ? spec : { ...spec, trigger: normalizedTrigger });
+		if (normalizedTrigger.kind === "cron") {
+			validateCronSchedule(normalizedTrigger.schedule, normalizedTrigger.timezone);
+			validateCronCheckpointReachability(normalizedTrigger, createdAt);
+		}
 		const trigger: TriggerSpec =
-			spec.trigger.kind === "webhook"
-				? { ...spec.trigger, route: crypto.randomUUID() }
-				: spec.trigger.kind === "cron"
-					? { ...spec.trigger, timezone: spec.trigger.timezone ?? localTimezone() }
-					: spec.trigger;
+			normalizedTrigger.kind === "webhook"
+				? { ...normalizedTrigger, route: crypto.randomUUID() }
+				: normalizedTrigger.kind === "cron"
+					? { ...normalizedTrigger, timezone: normalizedTrigger.timezone ?? localTimezone() }
+					: normalizedTrigger;
 		const instruction = spec.instruction?.trim() || undefined;
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
+		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
+		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
 		const record: MonitorRecord = {
 			...spec,
 			trigger,
@@ -62,11 +274,18 @@ export class MonitorRegistry {
 			burstPolicy: spec.burstPolicy ?? "coalesce",
 			overlap: spec.overlap ?? "queue",
 			enabled: spec.enabled ?? true,
+			changeOnlyPolicy: spec.changeOnlyPolicy ?? false,
 			instruction,
 			procedureFiles,
-			createdAt: new Date().toISOString(),
+			reportTo,
+			publication,
+			createdAt,
 		};
+		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
 		this.#database.transaction((tx) => {
+			const reportToKey = monitorReportToMetaKey(record.monitorId);
+			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
+			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
 			this.#database.monitors.create(tx, {
 				id: record.monitorId,
 				name: record.name,
@@ -81,9 +300,34 @@ export class MonitorRegistry {
 				serviceTier: record.serviceTier ?? null,
 				contextRollTokens: record.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
+				changeOnlyPolicy: record.changeOnlyPolicy,
+				createdAt: record.createdAt,
 			});
-			if (record.reportTo)
-				this.#database.core.metaSet(monitorReportToMetaKey(record.monitorId), JSON.stringify(record.reportTo));
+			if (spec.reportTo !== undefined) {
+				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
+				if (spec.reportTo === null) this.#database.core.metaSet(provenanceKey, "null");
+				else this.#database.core.metaDelete(provenanceKey);
+			} else {
+				this.#database.core.metaSet(provenanceKey, "follow");
+				if (reportTo !== undefined) this.#database.core.metaSet(reportToKey, JSON.stringify(reportTo));
+				else this.#database.core.metaDelete(reportToKey);
+			}
+			const coverageSources = coverageSourceIntervals(record.trigger);
+			if (coverageSources.size)
+				this.#database.core.metaSet(
+					monitorCoverageSourcesMetaKey(record.monitorId),
+					serializeCoverageSourceIntervals(coverageSources),
+				);
+			if (record.continuousCoverage && record.trigger.kind === "watcher") {
+				const states = Object.fromEntries(
+					(record.trigger.coverageCheckpoints ?? []).map(
+						({ source }) =>
+							[coverageSourceIdentity(record.trigger, source), watcherCheckpointEligibility(source)] as const,
+					),
+				);
+				this.#database.core.metaSet(monitorWatcherMetaKey(record.monitorId), JSON.stringify(states));
+			}
 		});
 		return record;
 	}
@@ -119,9 +363,16 @@ export class MonitorRegistry {
 		for (const row of this.#database.monitors.rows()) {
 			let record: MonitorRecord;
 			try {
-				record = rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+				record = this.#record(row);
 			} catch (error) {
-				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable: false });
+				let loadable = false;
+				try {
+					this.#record(row, false);
+					loadable = true;
+				} catch {
+					loadable = false;
+				}
+				invalid.push({ monitorId: row.monitor_id, name: row.name, reason: errorReason(error), loadable });
 				continue;
 			}
 			records.push(record);
@@ -143,11 +394,34 @@ export class MonitorRegistry {
 		}
 		return { records, invalid };
 	}
+	#record(row: ReturnType<Store["monitors"]["rows"]>[number], checkCoverageCheckpoints = true): MonitorRecord {
+		const reportToKey = monitorReportToMetaKey(row.monitor_id);
+		const provenance = parseReportToProvenance(
+			this.#database.core.metaGet(monitorReportToProvenanceMetaKey(row.monitor_id)),
+		);
+		let reportToJson = this.#database.core.metaGet(reportToKey);
+		// A base-gateway update deletes monitor_report_to when reportTo is null; restore it from the marker.
+		if (provenance === "null" && reportToJson !== "null") {
+			reportToJson = "null";
+			this.#database.core.metaSet(reportToKey, reportToJson);
+		}
+		return rowToRecord(
+			row,
+			reportToJson,
+			provenance,
+			this.#database.core.metaGet(coverageEnabledKey(row.monitor_id)) === "true",
+			checkCoverageCheckpoints,
+		);
+	}
 	get(monitorId: string): MonitorRecord | undefined {
+		return this.#read(monitorId)?.record;
+	}
+	#read(monitorId: string, checkCoverageCheckpoints = true) {
 		const row = this.#database.monitors.row(monitorId);
 		if (!row) return undefined;
 		try {
-			return rowToRecord(row, this.#database.core.metaGet(monitorReportToMetaKey(row.monitor_id)));
+			const record = this.#record(row, checkCoverageCheckpoints);
+			return { record, publicationJson: row.publication_json };
 		} catch {
 			return undefined;
 		}
@@ -164,8 +438,9 @@ export class MonitorRegistry {
 		if (schedule === undefined && Object.keys(patch).length === 0) throw new Error("monitor update requires a change");
 
 		return this.#database.transaction((tx) => {
-			const current = this.get(monitorId);
-			if (!current) return undefined;
+			const stored = this.#read(monitorId, false);
+			if (!stored) return undefined;
+			const current = stored.record;
 			let trigger = current.trigger;
 			if (patch.trigger !== undefined) {
 				if (!patch.trigger || typeof patch.trigger !== "object") throw new Error("invalid monitor trigger");
@@ -182,6 +457,11 @@ export class MonitorRegistry {
 				if (!schedule.trim()) throw new Error("monitor schedule is required");
 				trigger = { ...current.trigger, schedule };
 			}
+			trigger = normalizeWatcherTrigger(trigger);
+			// Capture the effective zone like add(), so persisted checkpoint slots keep matching
+			// even if the gateway restarts in another local timezone or with a different TZ.
+			if (trigger.kind === "cron" && trigger.timezone === undefined)
+				trigger = { ...trigger, timezone: localTimezone() };
 			const instruction = Object.hasOwn(patch, "instruction")
 				? patch.instruction?.trim() || undefined
 				: current.instruction;
@@ -194,13 +474,119 @@ export class MonitorRegistry {
 			const contextRollTokens = Object.hasOwn(patch, "contextRollTokens")
 				? (patch.contextRollTokens ?? undefined)
 				: current.contextRollTokens;
-			const updated: MonitorRecord = { ...current, ...patch, trigger, instruction, procedureFiles, contextRollTokens };
+			const reportToKey = monitorReportToMetaKey(current.monitorId);
+			const provenanceKey = monitorReportToProvenanceMetaKey(current.monitorId);
+			const storedBinding = this.#database.core.metaGet(reportToKey);
+			const storedProvenance = parseReportToProvenance(this.#database.core.metaGet(provenanceKey));
+			// A routing patch replaces the old choice. Validate both fields when supplied together.
+			const routing =
+				patch.publication !== undefined
+					? { channelTarget: patch.channelTarget ?? null }
+					: patch.channelTarget !== undefined
+						? { publication: legacyPublication(patch.channelTarget) }
+						: {};
+			const reportToChannelTarget =
+				patch.publication !== undefined ? (patch.channelTarget ?? null) : patch.channelTarget;
+			let reportTo = current.reportTo;
+			let binding: { readonly raw: string | null } | undefined;
+			let provenance: ReportToProvenance | null | undefined;
+			if (patch.reportTo !== undefined) {
+				reportTo = patch.reportTo;
+				binding = { raw: JSON.stringify(reportTo) };
+				provenance = reportTo === null ? "null" : null;
+			} else if (Object.hasOwn(patch, "channelTarget") || patch.publication !== undefined) {
+				const followsChannel =
+					storedProvenance === "follow" || (storedBinding === undefined && storedProvenance !== "null");
+				if (followsChannel) {
+					reportTo = defaultReportTo(reportToChannelTarget);
+					binding = { raw: reportTo === undefined ? null : JSON.stringify(reportTo) };
+					provenance = "follow";
+				}
+			}
+			const updated: MonitorRecord = {
+				...current,
+				...patch,
+				...routing,
+				trigger,
+				instruction,
+				procedureFiles,
+				contextRollTokens,
+				reportTo,
+			};
 			if (typeof updated.enabled !== "boolean") throw new Error("monitor enabled must be a boolean");
 			validateSpec(updated);
+			// Never persist the inferred mode as an explicit publication on unrelated edits.
+			const publicationJson =
+				patch.publication !== undefined
+					? JSON.stringify(patch.publication)
+					: patch.channelTarget !== undefined
+						? null
+						: stored.publicationJson;
 			// A changed schedule is checked like a new one; an unchanged stored one is left as it is
 			// (so an operator can still disable or rename a monitor saved before this check).
 			if (updated.trigger.kind === "cron" && (schedule !== undefined || patch.trigger !== undefined))
 				validateCronSchedule(updated.trigger.schedule, updated.trigger.timezone);
+			if (updated.trigger.kind === "cron" && updated.continuousCoverage) {
+				const currentCronSources = new Set(
+					(current.trigger.kind === "cron" ? current.trigger.coverageCheckpoints : undefined)?.map(
+						({ source }) => source,
+					) ?? [],
+				);
+				const created = Date.parse(current.createdAt);
+				const durable = this.cronCursor(current.monitorId);
+				const durableMs = durable === undefined ? created : Date.parse(durable);
+				const effective = Number.isFinite(durableMs) ? Math.max(created, durableMs) : created;
+				validateCronCheckpointReachability(
+					updated.trigger,
+					Number.isFinite(effective) ? new Date(effective).toISOString() : current.createdAt,
+					currentCronSources,
+				);
+			}
+			const storedSources = parseCoverageSourceIntervals(
+				this.#database.core.metaGet(monitorCoverageSourcesMetaKey(current.monitorId)),
+				current.trigger,
+			);
+			const previousSources = storedSources.size ? storedSources : coverageSourceIntervals(current.trigger);
+			const nextSources = coverageSourceIntervals(updated.trigger);
+			const immutableSources = new Map(previousSources);
+			for (const [source, interval] of nextSources) {
+				const prior = previousSources.get(source);
+				if (prior && (prior.from !== interval.from || prior.to !== interval.to))
+					throw new Error(`monitor coverage checkpoint source ${JSON.stringify(source)} interval is immutable`);
+				immutableSources.set(source, interval);
+			}
+			const previousWatcherStates = parseWatcherCheckpointStates(
+				this.#database.core.metaGet(monitorWatcherMetaKey(current.monitorId)),
+				current.trigger,
+			);
+			const nextWatcherStates = { ...previousWatcherStates };
+			const currentWatcherSources =
+				current.continuousCoverage && current.trigger.kind === "watcher"
+					? (current.trigger.coverageCheckpoints ?? []).map(({ source }) =>
+							coverageSourceIdentity(current.trigger, source),
+						)
+					: [];
+			const nextWatcherSources =
+				updated.continuousCoverage && updated.trigger.kind === "watcher"
+					? new Map(
+							(updated.trigger.coverageCheckpoints ?? []).map(
+								({ source }) => [coverageSourceIdentity(updated.trigger, source), source] as const,
+							),
+						)
+					: new Map<string, string>();
+			let watcherStatesChanged = false;
+			for (const source of currentWatcherSources) {
+				if (!nextWatcherSources.has(source) && nextWatcherStates[source] === "armed") {
+					nextWatcherStates[source] = "settled";
+					watcherStatesChanged = true;
+				}
+			}
+			for (const [source, path] of nextWatcherSources) {
+				if (nextWatcherStates[source] === undefined) {
+					nextWatcherStates[source] = watcherCheckpointEligibility(path);
+					watcherStatesChanged = true;
+				}
+			}
 			const persisted = this.#database.monitors.update(tx, {
 				id: current.monitorId,
 				name: updated.name,
@@ -214,11 +600,28 @@ export class MonitorRegistry {
 				serviceTier: updated.serviceTier ?? null,
 				contextRollTokens: updated.contextRollTokens ?? null,
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
+				publicationJson,
+				changeOnlyPolicy: updated.changeOnlyPolicy,
 			});
 			if (!persisted) return undefined;
-			const reportToKey = monitorReportToMetaKey(current.monitorId);
-			if (updated.reportTo) this.#database.core.metaSet(reportToKey, JSON.stringify(updated.reportTo));
-			else this.#database.core.metaDelete(reportToKey);
+			const coverageKey = coverageEnabledKey(current.monitorId);
+			if (updated.continuousCoverage) this.#database.core.metaSet(coverageKey, "true");
+			else this.#database.core.metaDelete(coverageKey);
+			if (binding !== undefined) {
+				if (binding.raw === null) this.#database.core.metaDelete(reportToKey);
+				else this.#database.core.metaSet(reportToKey, binding.raw);
+			}
+			if (provenance !== undefined) {
+				if (provenance === null) this.#database.core.metaDelete(provenanceKey);
+				else this.#database.core.metaSet(provenanceKey, provenance);
+			}
+			if (immutableSources.size)
+				this.#database.core.metaSet(
+					monitorCoverageSourcesMetaKey(current.monitorId),
+					serializeCoverageSourceIntervals(immutableSources),
+				);
+			if (watcherStatesChanged)
+				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
 			return updated;
 		});
 	}
@@ -233,9 +636,13 @@ export class MonitorRegistry {
 	 */
 	remove(monitorId: string): boolean {
 		return this.#database.transaction((tx) => {
+			this.#database.outbox.forgetMonitorFacts(tx, monitorId);
 			const deleted = this.#database.monitors.delete(tx, monitorId);
 			this.#database.core.metaDelete(monitorCronMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorWatcherMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorCoverageSourcesMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {
@@ -249,6 +656,7 @@ export class MonitorRegistry {
 				}
 			}
 			if (!deleted) return false;
+			this.#database.core.metaDelete(coverageEnabledKey(monitorId));
 			for (const event of this.#database.monitors.eventsAwaitingDispatch(monitorId)) {
 				this.#database.monitors.eventTerminalFail(
 					tx,
@@ -259,6 +667,36 @@ export class MonitorRegistry {
 			}
 			this.#database.monitors.slotsDelete(tx, monitorId);
 			return true;
+		});
+	}
+
+	watcherCheckpointStates(monitorId: string): Readonly<Record<string, WatcherCheckpointEligibility>> {
+		const trigger = this.#monitorTrigger(monitorId);
+		return parseWatcherCheckpointStates(this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)), trigger);
+	}
+
+	#monitorTrigger(monitorId: string): TriggerSpec | undefined {
+		const row = this.#database.monitors.row(monitorId);
+		if (!row) return undefined;
+		try {
+			return JSON.parse(row.trigger_json) as TriggerSpec;
+		} catch {
+			return undefined;
+		}
+	}
+
+	setWatcherCheckpointStates(monitorId: string, updates: Readonly<Record<string, WatcherCheckpointEligibility>>): void {
+		if (!Object.keys(updates).length) return;
+		this.#database.transaction(() => {
+			const trigger = this.#monitorTrigger(monitorId);
+			const states = parseWatcherCheckpointStates(
+				this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)),
+				trigger,
+			);
+			for (const [source, state] of Object.entries(updates)) {
+				states[trigger ? coverageSourceIdentity(trigger, source) : source] = state;
+			}
+			this.#database.core.metaSet(monitorWatcherMetaKey(monitorId), JSON.stringify(states));
 		});
 	}
 
@@ -275,27 +713,92 @@ export class MonitorRegistry {
 		return raw === undefined ? undefined : (JSON.parse(raw) as MonitorCronState);
 	}
 
+	recordCoverageObligation(monitorId: string, obligation: MonitorCoverageObligation): string {
+		return this.#database.transaction((tx) =>
+			this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			}),
+		);
+	}
+
+	/**
+	 * Refuse an armed watcher checkpoint and record its unresolved obligation atomically.
+	 * A crash between the two writes cannot leave an armed checkpoint with a duplicate obligation.
+	 */
+	refuseWatcherCheckpoint(
+		monitorId: string,
+		source: string,
+		obligation: MonitorCoverageObligation,
+	): string | undefined {
+		return this.#database.transaction((tx) => {
+			const trigger = this.#monitorTrigger(monitorId);
+			const states = parseWatcherCheckpointStates(
+				this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)),
+				trigger,
+			);
+			const key = trigger ? coverageSourceIdentity(trigger, source) : source;
+			if (states[key] !== "armed") return undefined;
+			const eventId = this.#database.monitors.recordCoverageObligation(tx, {
+				monitorId,
+				eventType: obligation.eventType,
+				payloadJson: JSON.stringify(obligation.payload ?? null),
+				firedAt: obligation.firedAt,
+				code: obligation.code,
+				detail: obligation.detail,
+			});
+			states[key] = "refused";
+			this.#database.core.metaSet(monitorWatcherMetaKey(monitorId), JSON.stringify(states));
+			return eventId;
+		});
+	}
+
 	recordCronSkip(
 		monitorId: string,
 		skip: { count: number; oldest: string; newest: string },
 		recordedAt: string,
+		obligations: readonly MonitorCoverageObligation[] = [],
 	): MonitorCronState {
-		return this.#database.transaction(() => {
+		return this.#database.transaction((tx) => {
 			const previous = this.cronState(monitorId);
 			const state: MonitorCronState = {
 				cursor: skip.newest,
 				skippedTotal: (previous?.skippedTotal ?? 0) + skip.count,
 				lastSkip: { ...skip, recordedAt },
 			};
+			for (const obligation of obligations) {
+				this.#database.monitors.recordCoverageObligation(tx, {
+					monitorId,
+					eventType: obligation.eventType,
+					payloadJson: JSON.stringify(obligation.payload ?? null),
+					firedAt: obligation.firedAt,
+					code: obligation.code,
+					detail: obligation.detail,
+				});
+			}
 			this.#database.core.metaSet(monitorCronMetaKey(monitorId), JSON.stringify(state));
 			return state;
 		});
 	}
 }
 
-function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportToJson?: string): MonitorRecord {
+function rowToRecord(
+	row: ReturnType<Store["monitors"]["rows"]>[number],
+	reportToJson?: string,
+	reportToProvenance?: ReportToProvenance,
+	continuousCoverage = false,
+	checkCoverageCheckpoints = true,
+): MonitorRecord {
 	const trigger = JSON.parse(row.trigger_json) as TriggerSpec;
+	const channelTarget: MonitorChannelTarget | null = row.channel_target_json
+		? JSON.parse(row.channel_target_json)
+		: null;
 	const record: MonitorRecord = {
+		continuousCoverage,
 		monitorId: row.monitor_id,
 		name: row.name,
 		trigger:
@@ -303,21 +806,30 @@ function rowToRecord(row: ReturnType<Store["monitors"]["rows"]>[number], reportT
 		eventTypes: JSON.parse(row.event_types_json),
 		burstPolicy: row.burst_policy as MonitorRecord["burstPolicy"],
 		overlap: row.overlap as MonitorRecord["overlap"],
-		channelTarget: row.channel_target_json ? JSON.parse(row.channel_target_json) : null,
+		channelTarget,
 		enabled: Boolean(row.enabled),
 		instruction: row.instruction ?? undefined,
 		model: row.model_json ? JSON.parse(row.model_json) : undefined,
 		serviceTier: (row.service_tier as MonitorRecord["serviceTier"]) ?? undefined,
 		contextRollTokens: row.context_roll_tokens ?? undefined,
 		procedureFiles: row.procedure_files_json ? JSON.parse(row.procedure_files_json) : undefined,
-		reportTo: reportToJson ? JSON.parse(reportToJson) : undefined,
+		reportTo:
+			reportToProvenance === "null"
+				? null
+				: reportToProvenance === "follow"
+					? defaultReportTo(channelTarget)
+					: parseReportToBinding(reportToJson),
+		publication: row.publication_json === null ? legacyPublication(channelTarget) : JSON.parse(row.publication_json),
+		changeOnlyPolicy: Boolean(row.change_only_policy),
 		createdAt: row.created_at,
 	};
-	validateSpec(record);
+	validateSpec(record, { checkCoverageCheckpoints });
 	return record;
 }
 
-export function validateSpec(spec: MonitorSpec): void {
+export function validateSpec(spec: MonitorSpec, options: { checkCoverageCheckpoints?: boolean } = {}): void {
+	if (spec.continuousCoverage !== undefined && typeof spec.continuousCoverage !== "boolean")
+		throw new Error("monitor continuousCoverage must be a boolean");
 	if (!spec || typeof spec.name !== "string" || !spec.name.trim()) throw new Error("monitor name is required");
 	if (
 		!Array.isArray(spec.eventTypes) ||
@@ -344,14 +856,67 @@ export function validateSpec(spec: MonitorSpec): void {
 	if (spec.overlap !== undefined && !OVERLAP_POLICIES.has(spec.overlap))
 		throw new Error('monitor overlap must be "queue" or "skip"');
 	validateTrigger(spec.trigger);
-	if (spec.channelTarget) {
+	if (options.checkCoverageCheckpoints !== false) validateCoverageCheckpoints(spec);
+	if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
 		validateOriginRef(spec.channelTarget.origin);
 		validateMentionUserIds(spec.channelTarget);
+		const { origin, callbackMessageId } = spec.channelTarget;
+		if (
+			callbackMessageId !== undefined &&
+			(origin.platform !== "telegram" ||
+				typeof callbackMessageId !== "string" ||
+				!/^-?\d+:[1-9]\d*$/.test(callbackMessageId) ||
+				callbackMessageId.split(":")[0] !== (origin.parentId ?? origin.conversationId))
+		)
+			throw new Error("callbackMessageId must be a Telegram chatId:messageId in the target chat");
 	}
 	if (spec.reportTo !== undefined && spec.reportTo !== null) {
 		validateOriginRef(spec.reportTo);
 		if (!isChatPlatform(spec.reportTo.platform) && spec.reportTo.platform !== "loopback")
 			throw new Error("monitor reportTo must target a chat or loopback conversation origin");
+	}
+	if (spec.publication !== undefined) {
+		if (!spec.publication || typeof spec.publication !== "object" || Array.isArray(spec.publication))
+			throw new Error("monitor publication must be an object");
+		// Reject ambiguous configs where both publication and channelTarget are specified and they conflict.
+		// If only one is specified, that's fine (the other is derived/inferred).
+		// If both are specified and consistent, that's also fine (both point to the same destination).
+		if (spec.channelTarget !== undefined && spec.channelTarget !== null) {
+			// Both are specified. Check if they're consistent.
+			if (
+				spec.publication.kind === "target" &&
+				spec.publication.target &&
+				!isDeepStrictEqual(spec.publication.target, spec.channelTarget)
+			) {
+				throw new Error("monitor publication.target and channelTarget must specify the same destination and audience");
+			}
+			if (spec.publication.kind === "none" || spec.publication.kind === "owner") {
+				// publication is not a target, but channelTarget is specified
+				throw new Error(
+					`monitor publication kind '${spec.publication.kind}' conflicts with specified channelTarget; use publication and remove channelTarget`,
+				);
+			}
+		}
+		if (!spec.publication.kind) throw new Error("monitor publication must have a kind field");
+		switch (spec.publication.kind) {
+			case "none":
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'none' must not have a target field");
+				break;
+			case "owner":
+				// No additional validation needed; target must not be present
+				if ((spec.publication as unknown as Record<string, unknown>).target !== undefined)
+					throw new Error("monitor publication kind 'owner' must not have a target field");
+				break;
+			case "target":
+				if (!spec.publication.target) throw new Error("monitor publication kind 'target' requires a target field");
+				validateOriginRef(spec.publication.target.origin);
+				validateMentionUserIds(spec.publication.target);
+				break;
+			default:
+				throw new Error(`monitor publication has unknown kind: ${(spec.publication as { kind?: unknown }).kind}`);
+		}
 	}
 	if (spec.model !== undefined) {
 		const valid =
@@ -371,6 +936,8 @@ export function validateSpec(spec: MonitorSpec): void {
 		(!Number.isInteger(spec.contextRollTokens) || spec.contextRollTokens < 10_000 || spec.contextRollTokens > 2_000_000)
 	)
 		throw new Error("monitor contextRollTokens is invalid");
+	if (spec.changeOnlyPolicy !== undefined && typeof spec.changeOnlyPolicy !== "boolean")
+		throw new Error("monitor changeOnlyPolicy must be a boolean");
 	if (spec.instruction !== undefined) {
 		if (typeof spec.instruction !== "string") throw new Error("monitor instruction must be a string");
 		if (spec.instruction.length > MONITOR_INSTRUCTION_MAX_LENGTH)
@@ -390,6 +957,60 @@ function validateMentionUserIds(target: MonitorChannelTarget): void {
 	if (!pattern) throw new Error(`monitor channelTarget.mentionUserIds is not supported for ${target.origin.platform}`);
 	if (!Array.isArray(ids) || ids.some((id) => typeof id !== "string" || !pattern.test(id)))
 		throw new Error(`monitor channelTarget.mentionUserIds must be a list of ${target.origin.platform} user ids`);
+}
+function validateCoverageCheckpoints(spec: MonitorSpec): void {
+	const checkpoints: unknown = (spec.trigger as { coverageCheckpoints?: unknown }).coverageCheckpoints;
+	if (!spec.continuousCoverage || spec.trigger.kind === "webhook") {
+		if (checkpoints !== undefined)
+			throw new Error("monitor trigger.coverageCheckpoints requires continuousCoverage on a native monitor");
+		return;
+	}
+	if (!Array.isArray(checkpoints) || checkpoints.length < 1 || checkpoints.length > 256)
+		throw new Error(
+			"continuousCoverage requires a webhook monitor with explicit payload.coverage bounds or a native monitor with 1..256 trigger.coverageCheckpoints",
+		);
+	const sources = new Set<string>();
+	const watcherCaseInsensitive =
+		spec.trigger.kind === "watcher" ? watcherPath.isCaseInsensitiveVolume(canonicalPath(spec.trigger.root)) : false;
+	for (const checkpoint of checkpoints) {
+		if (
+			!checkpoint ||
+			typeof checkpoint !== "object" ||
+			Array.isArray(checkpoint) ||
+			typeof checkpoint.source !== "string" ||
+			!checkpoint.source.trim() ||
+			checkpoint.source.length > 512
+		)
+			throw new Error("monitor coverage checkpoint source must be a non-empty string of at most 512 characters");
+		const source = checkpoint.source;
+		if (spec.trigger.kind === "script" && source !== source.trim())
+			throw new Error("monitor script coverage checkpoint source must be trimmed");
+		const identity = spec.trigger.kind === "watcher" ? canonicalWatcherCheckpointSource(source) : source;
+		if (spec.trigger.kind === "watcher") {
+			const root = canonicalPath(spec.trigger.root);
+			if (resolve(source) !== source || identity === root || dirname(identity) !== root)
+				throw new Error("monitor watcher coverage checkpoint source must be a direct child of the watcher root");
+		}
+		const uniquenessKey =
+			spec.trigger.kind === "watcher" ? watcherPath.watcherPathKey(identity, watcherCaseInsensitive) : identity;
+		if (sources.has(uniquenessKey)) throw new Error("monitor coverage checkpoint source must be unique");
+		sources.add(uniquenessKey);
+		if (
+			spec.trigger.kind === "cron" &&
+			(!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(source) ||
+				!Number.isFinite(Date.parse(source)) ||
+				new Date(source).toISOString() !== source)
+		)
+			throw new Error("monitor cron coverage checkpoint source must be a canonical UTC slot");
+		if (spec.trigger.kind === "cron") {
+			const slot = new Date(source);
+			if (slot.getUTCSeconds() !== 0 || slot.getUTCMilliseconds() !== 0)
+				throw new Error("monitor cron coverage checkpoint source must be minute-aligned");
+			if (!cronMatches(spec.trigger.schedule, slot, spec.trigger.timezone))
+				throw new Error("monitor cron coverage checkpoint source must match a slot of the monitor schedule");
+		}
+		coverageInterval(checkpoint);
+	}
 }
 function validateTrigger(trigger: TriggerSpec): void {
 	if (!trigger || typeof trigger !== "object") throw new Error("monitor trigger is required");

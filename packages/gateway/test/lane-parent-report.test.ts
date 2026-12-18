@@ -3,11 +3,17 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { eventTypeOrigin, monitorSessionOrigin, type OriginRef, originKey } from "@gajae-gateway/protocol";
+import {
+	eventTypeOrigin,
+	type MonitorPublication,
+	monitorSessionOrigin,
+	type OriginRef,
+	originKey,
+} from "@gajae-gateway/protocol";
 import { maybeCreateThreadOnMention, settleDiscordDelivery, UnnamedThreads } from "../../adapter-discord/src/main";
 import { discordMessageOrigin } from "../../adapter-discord/src/origin";
 import type { GatewayConfig } from "../src/config";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { type GatewayServer, startUnixServer, sweepIdleSessions } from "../src/server/server";
 import { Store } from "../src/store";
 import { resolveLaneReportOrigin, workAttemptDeliveryId } from "../src/store/groups/work";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
@@ -382,6 +388,7 @@ const monitorTargetOrigin: OriginRef = {
 function createMonitor(
 	f: Awaited<ReturnType<typeof fixture>>,
 	channelTarget: { readonly origin: unknown } | null,
+	publication?: MonitorPublication,
 ): { readonly monitorId: string; readonly sessionKey: string } {
 	const monitorId = crypto.randomUUID();
 	f.database.transaction((tx) =>
@@ -392,6 +399,7 @@ function createMonitor(
 			eventTypesJson: JSON.stringify(["github.activity"]),
 			burstPolicy: "coalesce",
 			channelTargetJson: channelTarget ? JSON.stringify(channelTarget) : null,
+			publicationJson: publication ? JSON.stringify(publication) : null,
 			enabled: false,
 			instruction: null,
 			modelJson: null,
@@ -403,8 +411,8 @@ function createMonitor(
 
 async function captureParentLog<T>(run: () => Promise<T>): Promise<{ readonly value: T; readonly lines: string[] }> {
 	const lines: string[] = [];
-	const original = console.error;
-	console.error = (...args: unknown[]) => {
+	const original = console.info;
+	console.info = (...args: unknown[]) => {
 		const line = args.map(String).join(" ");
 		if (line.startsWith("work_parent_")) lines.push(line);
 		original(...args);
@@ -412,7 +420,7 @@ async function captureParentLog<T>(run: () => Promise<T>): Promise<{ readonly va
 	try {
 		return { value: await run(), lines };
 	} finally {
-		console.error = original;
+		console.info = original;
 	}
 }
 
@@ -502,6 +510,85 @@ test("a lane started from a legacy unscoped monitor session falls back to the ow
 	expect(lines).toEqual([
 		"work_parent_resolved verb=start name=monitor-legacy source=owner kind=persona fallback=monitor_id_missing",
 	]);
+});
+
+test("a lane started from a monitor turn reports to its standalone publication target", async () => {
+	const f = await fixture();
+	const targetKey = originKey(monitorTargetOrigin);
+	const ownerSessionId = await bindPersonaSession(f, rootKey);
+	const targetSessionId = await bindPersonaSession(f, targetKey);
+	const monitor = createMonitor(f, null, {
+		kind: "target",
+		target: { origin: monitorTargetOrigin },
+	});
+	const monitorSessionId = await bindPersonaSession(f, monitor.sessionKey);
+	const { value: lane, lines } = await captureParentLog(() =>
+		startLane(f, "monitor-publication-target", monitorSessionId),
+	);
+	expect(lane.error).toBeUndefined();
+	expect(lines).toEqual([
+		`work_parent_resolved verb=start name=monitor-publication-target source=monitor kind=persona monitor=${monitor.monitorId}`,
+	]);
+	await settleLane(f, lane.result.opRef, "standalone target result");
+	const runtime = f.database.work.workAttemptGet(lane.result.opRef)!;
+	expect(runtime.parent).toEqual({ kind: "persona", originKey: targetKey, origin: monitorTargetOrigin });
+	const sends = await eventually(
+		() => f.port.sends,
+		(items) => items.some((send) => send.text.includes("[Internal report from another Gajae session")),
+		"monitor publication target report turn",
+	);
+	const reportSend = sends.find((send) => send.text.includes("[Internal report from another Gajae session"))!;
+	expect(reportSend.sessionId).toBe(targetSessionId);
+	expect(reportSend.sessionId).not.toBe(ownerSessionId);
+	expect(f.database.inbox.turnRows(reportSend.opRef)).toMatchObject([
+		expect.objectContaining({ message_id: runtime.reportId, source: "lane_report", origin_key: targetKey }),
+	]);
+	await silencePersona(f, reportSend.opRef);
+});
+
+test("a lane started from a monitor turn with publication:none suppresses the owner fallback", async () => {
+	const f = await fixture();
+	await bindPersonaSession(f, rootKey);
+	const monitor = createMonitor(f, { origin: monitorTargetOrigin }, { kind: "none" });
+	const monitorSessionId = await bindPersonaSession(f, monitor.sessionKey);
+	const { value: lane, lines } = await captureParentLog(() =>
+		startLane(f, "monitor-publication-none", monitorSessionId),
+	);
+	expect(lane.error).toBeUndefined();
+	expect(lines).toEqual([
+		`work_parent_resolved verb=start name=monitor-publication-none source=none kind=none fallback=monitor_publication_none monitor=${monitor.monitorId}`,
+	]);
+	await settleLane(f, lane.result.opRef, "suppressed result");
+	expect(f.database.work.workAttemptGet(lane.result.opRef)).toMatchObject({ parent: null, decision: "no_target" });
+	expect(f.database.outbox.rows()).toEqual([]);
+	expect(f.port.sends.some((send) => send.text.includes("[Internal report from another Gajae session"))).toBe(false);
+});
+
+test("a lane started from a monitor turn with publication:owner routes to the owner target", async () => {
+	const f = await fixture();
+	await bindPersonaSession(f, rootKey);
+	const monitor = createMonitor(f, null, { kind: "owner" });
+	const monitorSessionId = await bindPersonaSession(f, monitor.sessionKey);
+	const { value: lane, lines } = await captureParentLog(() =>
+		startLane(f, "monitor-publication-owner", monitorSessionId),
+	);
+	expect(lane.error).toBeUndefined();
+	expect(lines).toEqual([
+		`work_parent_resolved verb=start name=monitor-publication-owner source=monitor kind=persona monitor=${monitor.monitorId}`,
+	]);
+	await settleLane(f, lane.result.opRef, "owner result");
+	expect(f.database.work.workAttemptGet(lane.result.opRef)).toMatchObject({
+		parent: { kind: "persona", originKey: rootKey },
+	});
+	const sends = await eventually(
+		() => f.port.sends,
+		(items) => items.some((send) => send.text.includes("[Internal report from another Gajae session")),
+		"monitor owner publication report turn",
+	);
+	await silencePersona(
+		f,
+		sends.find((send) => send.text.includes("[Internal report from another Gajae session"))!.opRef,
+	);
 });
 
 test("a monitor without a usable target and no ownerTarget records the reason on the no-target line", async () => {
@@ -1100,6 +1187,22 @@ for (const ownerTarget of [false, rootOrigin] as const) {
 			});
 			if (state === "busy") await silencePersona(f, report.opRef);
 			await settleLane(f, followup.result.opRef, "[SILENT]");
+			const followupRuntime = f.database.work.workAttemptGet(followup.result.opRef)!;
+			const followupReport = await eventually(
+				() =>
+					f.port.sends.find((send) =>
+						f.database.inbox.turnRows(send.opRef).some((row) => row.message_id === followupRuntime.reportId),
+					),
+				Boolean,
+				"Slack follow-up silent-end report wake",
+			);
+			const followupRow = f.database.inbox
+				.turnRows(followupReport!.opRef)
+				.find((row) => row.message_id === followupRuntime.reportId)!;
+			expect(followupRow.body).toContain("lane ended with no text");
+			expect(followupRow.body).not.toContain("[SILENT]");
+			expect(chatMessages(f)).toHaveLength(0);
+			await silencePersona(f, followupReport!.opRef);
 		});
 	}
 }
@@ -1165,3 +1268,327 @@ for (const type of [12, undefined] as const) {
 		expect(settlements).toEqual(["delivery.fail"]);
 	});
 }
+
+// Issue #924 Ask (1): Lane ending with [SILENT] should reach parent as a report, not suppressed
+test("#924 Ask (1): lane ending with [SILENT] delivers a silent-end report to its parent (not chat message)", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-1",
+		parentId: "channel-1",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "channel-1": { engagement: "open", audience: "all" } },
+	});
+	const persona = await startPersonaTurn(f, origin, "silent-lane-trigger");
+	const lane = await startLane(f, "silent-worker", persona.sessionId);
+	expect(lane.error).toBeUndefined();
+	const work = lane.result;
+	// Lane ends with [SILENT]
+	await settleLane(f, work.opRef, "[SILENT]");
+	const runtime = f.database.work.workAttemptGet(work.opRef)!;
+	try {
+		expect(runtime.decision).toBe("reported");
+		expect(runtime.output.disposition).toBe("unavailable");
+		expect(runtime.output.knownSilence).toBeNull();
+		expect(runtime.output.reportedSilence).toBe(true);
+		expect(runtime.output.proof).not.toBeNull();
+		// Verify the report reaches the parent as internal lane-report (not chat)
+		const reportRow = await eventually(
+			() => f.database.inbox.turnRows(persona.opRef),
+			(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+			"silent lane report admission",
+		);
+		expect(reportRow.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
+			expect.objectContaining({
+				source: "lane_report",
+				origin_key: originKey(origin),
+				turn_role: "steer",
+				turn_state: "done",
+			}),
+		]);
+		// Verify no chat.message was posted (silent reports don't have fallbackPayload)
+		const silentReport = reportRow.find((row) => row.message_id === runtime.reportId)!;
+		expect(silentReport.body).toContain("lane ended with no text");
+		expect(silentReport.body).not.toContain("[SILENT]");
+		expect(chatMessages(f)).toHaveLength(0);
+	} finally {
+		await silencePersona(f, persona.opRef);
+	}
+});
+
+// Issue #924 Ask (1): Parentless [SILENT] lane is suppressed
+test("#924 Ask (1): lane ending with [SILENT] without parent is suppressed (internal only)", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "channel",
+		conversationId: "orphan-channel",
+	};
+	const f = await fixture({
+		ownerTarget: false, // No ownerTarget, so report will have no parent
+	});
+	// Start a lane with no parent (no persona caller)
+	const lane = await startLane(f, "orphan-silent-lane");
+	expect(lane.error).toBeUndefined();
+	const work = lane.result;
+	// Lane ends with [SILENT]
+	await settleLane(f, work.opRef, "[SILENT]");
+	const runtime = f.database.work.workAttemptGet(work.opRef)!;
+	// Ask (1) requirement: parentless [SILENT] lane is suppressed
+	expect(runtime.decision).toBe("suppressed");
+	expect(runtime.output.disposition).toBe("silent");
+	expect(runtime.output.knownSilence).not.toBe(null);
+	// Verify no report was posted
+	const reportRows = f.database.inbox.turnRows(runtime.reportId);
+	expect(reportRows).toHaveLength(0);
+	f.client.close();
+});
+
+// Issue #924 Ask (2): Refuse restart from different conversation while attempt is open
+test("#924 Ask (2): refuse work.start from different conversation while attempt is open", async () => {
+	const thread1Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-1",
+		parentId: "channel-1",
+	};
+	const thread2Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-2",
+		parentId: "channel-1",
+	};
+	const f = await fixture({
+		ownerTarget: thread1Origin,
+		channels: { "channel-1": { engagement: "open", audience: "all" } },
+	});
+	// First persona (thread-1) starts the lane
+	const thread1Persona = await startPersonaTurn(f, thread1Origin, "lane-starter");
+	const firstLane = await startLane(f, "ask2-test-lane", thread1Persona.sessionId);
+	expect(firstLane.error).toBeUndefined();
+	const firstOpRef = firstLane.result.opRef;
+	const runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	expect(runtime.parent?.kind).toBe("persona");
+	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
+	expect(runtime.parent.originKey).toBe(originKey(thread1Origin));
+	// Attempt is still open
+	const laneKey = `work-ask2-test-lane`;
+	const openAttempt = f.database.work.workAttemptOpenByLane(laneKey);
+	expect(openAttempt?.opRef).toBe(firstOpRef);
+	// Different conversation (thread-2) tries to restart - should be refused
+	const thread2Persona = await startPersonaTurn(f, thread2Origin, "thread2-requester");
+	const secondLane = await startLane(f, "ask2-test-lane", thread2Persona.sessionId);
+	// Ask (2) requirement: should be refused with attempt_open_different_origin error
+	expect(secondLane.error).toBeDefined();
+	expect(secondLane.error?.code).toBe("invalid_params");
+	expect(f.database.work.workAttemptOpenByLane(laneKey)?.opRef).toBe(firstOpRef);
+	expect(f.database.work.workAttemptGet(firstOpRef)?.parent).toEqual(runtime.parent);
+	await settleLane(f, firstOpRef, "original caller result");
+	const firstReportRows = await eventually(
+		() => f.database.inbox.turnRows(thread1Persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"original pinned recipient report after refused restart",
+	);
+	expect(firstReportRows.find((row) => row.message_id === runtime.reportId)?.origin_key).toBe(originKey(thread1Origin));
+	expect(f.database.inbox.turnRows(thread2Persona.opRef).some((row) => row.message_id === runtime.reportId)).toBe(
+		false,
+	);
+	await silencePersona(f, thread1Persona.opRef);
+	await silencePersona(f, thread2Persona.opRef);
+	expect(secondLane.error?.detail?.reasonCode).toBe("attempt_open_different_origin");
+});
+
+// Issue #924 Ask (2): After attempt ends, restart from different conversation reports to new caller
+test("#924 Ask (2): after attempt ends, restart from different conversation reports to that conversation", async () => {
+	const thread3Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-3",
+		parentId: "channel-3",
+	};
+	const thread4Origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-4",
+		parentId: "channel-3",
+	};
+	const f = await fixture({
+		ownerTarget: thread3Origin,
+		channels: { "channel-3": { engagement: "open", audience: "all" } },
+	});
+	// First persona (thread-3) starts and settles the lane
+	const thread3Persona = await startPersonaTurn(f, thread3Origin, "lane-starter-2");
+	const firstLane = await startLane(f, "ask2-test-lane-2", thread3Persona.sessionId);
+	expect(firstLane.error).toBeUndefined();
+	const firstOpRef = firstLane.result.opRef;
+	let runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	expect(runtime.parent?.kind).toBe("persona");
+	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
+	const firstParentOriginKey = runtime.parent.originKey;
+	expect(firstParentOriginKey).toBe(originKey(thread3Origin));
+	// First attempt settles
+	await settleLane(f, firstOpRef, "first result");
+	runtime = f.database.work.workAttemptGet(firstOpRef)!;
+	expect(runtime.decision).toBe("reported");
+	// Verify first attempt's report went to thread-3 origin
+	const firstReportRows = await eventually(
+		() => f.database.inbox.turnRows(thread3Persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"first lane report",
+	);
+	expect(firstReportRows.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
+		expect.objectContaining({
+			source: "lane_report",
+			origin_key: originKey(thread3Origin),
+		}),
+	]);
+	// Different conversation (thread-4) restarts the lane after first attempt ended
+	const thread4Persona = await startPersonaTurn(f, thread4Origin, "thread4-requester-2");
+	const { value: secondLane, lines: parentLines } = await captureParentLog(() =>
+		startLane(f, "ask2-test-lane-2", thread4Persona.sessionId),
+	);
+	expect(secondLane.error).toBeUndefined();
+	expect(parentLines).toContain(
+		`work_parent_changed name=ask2-test-lane-2 from=persona:${originKey(thread3Origin)} to=persona:${originKey(thread4Origin)}`,
+	);
+	const secondOpRef = secondLane.result.opRef;
+	expect(secondOpRef).not.toBe(firstOpRef);
+	runtime = f.database.work.workAttemptGet(secondOpRef)!;
+	// Ask (2) requirement: second attempt should report to thread-4 origin (new caller)
+	expect(runtime.parent?.kind).toBe("persona");
+	if (runtime.parent?.kind !== "persona") throw new Error("parent must be persona");
+	expect(runtime.parent.originKey).toBe(originKey(thread4Origin));
+	// Settle the second attempt
+	await settleLane(f, secondOpRef, "second result");
+	runtime = f.database.work.workAttemptGet(secondOpRef)!;
+	// Verify second attempt's report went to thread-4 origin (not thread-3 origin)
+	const secondReportRows = await eventually(
+		() => f.database.inbox.turnRows(thread4Persona.opRef),
+		(rows) => rows.some((row) => row.source === "lane_report" && row.message_id === runtime.reportId),
+		"second lane report to thread4",
+	);
+	expect(secondReportRows.filter((row) => row.message_id === runtime.reportId)).toMatchObject([
+		expect.objectContaining({
+			source: "lane_report",
+			origin_key: originKey(thread4Origin),
+		}),
+	]);
+	// Verify thread-3 persona DID NOT receive the second attempt's report
+	const thread3Reports = f.database.inbox.turnRows(thread3Persona.opRef);
+	const secondReportInThread3 = thread3Reports.find((row) => row.message_id === runtime.reportId);
+	expect(secondReportInThread3).toBeUndefined();
+	expect(f.database.work.workAttemptGet(firstOpRef)?.parent).toMatchObject({
+		kind: "persona",
+		originKey: firstParentOriginKey,
+	});
+	expect(f.database.work.workAttemptGet(firstOpRef)?.reportId).not.toBe(runtime.reportId);
+	expect(f.database.work.workAttemptGet(secondOpRef)?.decision).toBe("reported");
+	await silencePersona(f, thread3Persona.opRef);
+	await silencePersona(f, thread4Persona.opRef);
+});
+
+// Issue #924 Ask (2): Slack channel turns with distinct trigger threads have distinct report destinations.
+test("#924 Slack thread parent changes within one channel are logged with trigger identity", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_parent_change" };
+	const firstTrigger = "C_parent_change:1700000000.000001";
+	const secondTrigger = "C_parent_change:1700000000.000002";
+	const firstDestination = originKey({
+		platform: "slack",
+		kind: "thread",
+		conversationId: firstTrigger,
+		parentId: origin.conversationId,
+	});
+	const secondDestination = originKey({
+		platform: "slack",
+		kind: "thread",
+		conversationId: secondTrigger,
+		parentId: origin.conversationId,
+	});
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_parent_change": { engagement: "open", audience: "all" } },
+	});
+	const firstPersona = await startPersonaTurn(f, origin, firstTrigger);
+	const firstLane = await startLane(f, "slack-parent-change", firstPersona.sessionId);
+	expect(firstLane.error).toBeUndefined();
+	expect(f.database.work.workAttemptGet(firstLane.result.opRef)?.parent).toEqual({
+		kind: "persona",
+		originKey: originKey(origin),
+		origin,
+		triggerMessageId: firstTrigger,
+	});
+	await silencePersona(f, firstPersona.opRef);
+	await settleLane(f, firstLane.result.opRef, "first slack result");
+	const firstReport = await eventually(
+		() => f.port.sends.find((send) => send.text.includes("[Internal report from another Gajae session")),
+		Boolean,
+		"first Slack parent report wake",
+	);
+	await silencePersona(f, firstReport!.opRef);
+	const secondPersona = await startPersonaTurn(f, origin, secondTrigger);
+	const { value: secondLane, lines: parentLines } = await captureParentLog(() =>
+		startLane(f, "slack-parent-change", secondPersona.sessionId),
+	);
+	expect(secondLane.error).toBeUndefined();
+	expect(parentLines).toContain(
+		`work_parent_changed name=slack-parent-change from=persona:${firstDestination} to=persona:${secondDestination}`,
+	);
+	expect(f.database.work.workAttemptGet(secondLane.result.opRef)?.parent).toEqual({
+		kind: "persona",
+		originKey: originKey(origin),
+		origin,
+		triggerMessageId: secondTrigger,
+	});
+	await silencePersona(f, secondPersona.opRef);
+});
+
+test("#924 processed silent Slack lane report keeps channel session origin aligned for idle reset", async () => {
+	const origin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C_idle_reset" };
+	const key = originKey(origin);
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "slack:C_idle_reset": { engagement: "open", audience: "all" } },
+	});
+	const persona = await startPersonaTurn(f, origin, "C_idle_reset:1700000000.000001");
+	const lane = await startLane(f, "slack-idle-reset", persona.sessionId);
+	expect(lane.error).toBeUndefined();
+	await silencePersona(f, persona.opRef);
+	const runtime = (await settleLane(f, lane.result.opRef, "[SILENT]"))!;
+	expect(runtime.decision).toBe("reported");
+	const reportSend = await eventually(
+		() =>
+			f.port.sends.find((send) =>
+				f.database.inbox.turnRows(send.opRef).some((row) => row.message_id === runtime.reportId),
+			),
+		Boolean,
+		"Slack silent lane report wake",
+	);
+	const reportRow = f.database.inbox.turnRows(reportSend!.opRef).find((row) => row.message_id === runtime.reportId)!;
+	expect(reportRow.origin_key).toBe(key);
+	expect(JSON.parse(reportRow.origin_ref_json)).toMatchObject({ kind: "thread", parentId: "C_idle_reset" });
+	f.port.complete(reportSend!.opRef, "[SILENT]");
+	await eventually(
+		() => f.database.inbox.turnRow(reportSend!.opRef),
+		(row) => row?.turn_state === "done",
+		"processed Slack silent lane report turn",
+	);
+	const sessionRow = f.database.bindings.sessionIdentityRows().find((row) => row.origin_key === key)!;
+	expect(JSON.parse(sessionRow.origin_ref_json!)).toEqual(origin);
+	const resets: Array<{ key: string; originRefJson: string }> = [];
+	const rotated = await sweepIdleSessions(
+		{
+			config: { sessions: { idleResetMs: 60_000 } },
+			personaSessions: {
+				state: () => "idle",
+				reset: async (resetKey: string, originRefJson: string) => {
+					resets.push({ key: resetKey, originRefJson });
+				},
+			},
+		} as never,
+		f.database,
+		Date.now() + 24 * 60 * 60 * 1000,
+	);
+	expect(rotated).toContain(key);
+	expect(resets).toContainEqual({ key, originRefJson: JSON.stringify(origin) });
+});

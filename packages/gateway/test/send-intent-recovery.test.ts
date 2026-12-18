@@ -236,45 +236,65 @@ test("a durable busy refusal on a stamped turn is positive non-admission evidenc
 	}
 });
 
-test("a host that stays busy without progress during pre-send wait is ended and the turn answered on a resumed host (#687)", async () => {
-	const f = await fixture("busy-stalled");
-	let stalled = 0;
-	const refused = new Set<string>();
-	const port = f.port;
-	const send = port.send.bind(port);
-	Object.assign(port, {
-		promptRefusal: ({ opRef }: { opRef: string }) => (refused.has(opRef) ? "busy" : undefined),
-		send: async (input: SessionSendInput) => {
-			if (stalled++ === 0) {
-				port.sendAttempts.push(input);
-				refused.add(input.opRef);
-				throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, "activity=active@1000");
+for (const owed of [false, true])
+	test(`a host that stays busy without progress during pre-send wait is ended and the turn answered on a resumed host (#687)${owed ? ", settling an owed yield report (#993)" : ""}`, async () => {
+		const f = await fixture(owed ? "busy-stalled-owed" : "busy-stalled");
+		// A settled yield owes its continuation's report; the busy host may be running it.
+		if (owed) {
+			f.db.core.metaSet(`agent_run_owed:${f.originKey}`, JSON.stringify([f.binding.sessionId, 0, "gw-p-yielded"]));
+			f.db.transaction((tx) =>
+				f.db.bindings.touch(
+					tx,
+					f.originKey,
+					JSON.stringify({ platform: "loopback", kind: "loopback", conversationId: "busy-stalled-owed" }),
+				),
+			);
+		}
+		let stalled = 0;
+		const refused = new Set<string>();
+		const port = f.port;
+		const send = port.send.bind(port);
+		Object.assign(port, {
+			promptRefusal: ({ opRef }: { opRef: string }) => (refused.has(opRef) ? "busy" : undefined),
+			send: async (input: SessionSendInput) => {
+				if (stalled++ === 0) {
+					port.sendAttempts.push(input);
+					refused.add(input.opRef);
+					throw new SessionBusyStalledError(input.sessionId, input.opRef, 300_000, "activity=active@1000");
+				}
+				return await send(input);
+			},
+		});
+		const manager = f.startManager();
+		try {
+			await manager.recover();
+			await until(() => port.sendAttempts.length === 2);
+			const [wedged, retried] = port.sendAttempts;
+			expect(retried!.opRef).not.toBe(wedged!.opRef);
+			expect(retried!.text).toContain("answer me exactly once");
+			// The wedged host was ended and the stored binding resumed, not replaced.
+			expect(port.closes.map((close) => close.sessionId)).toEqual([f.binding.sessionId]);
+			expect(port.resumes.map((resume) => resume.sessionId)).toEqual([f.binding.sessionId]);
+			expect(f.logs.some((line) => line.startsWith("session_busy_stalled") && line.includes("silentMs=300000"))).toBe(
+				true,
+			);
+			expect(
+				f.logs.some((line) => line.startsWith("session_busy_host_terminated") && line.includes("outcome=terminated")),
+			).toBe(true);
+			await until(() => f.db.inbox.turnRow(retried!.opRef)?.turn_state === "done");
+			expect(f.db.inbox.turnRow(wedged!.opRef)).toBeUndefined();
+			if (owed) {
+				// The gateway's own stop reports the owed continuation once, never again as a spontaneous exit.
+				expect(f.db.core.metaGet(`agent_run_owed:${f.originKey}`)).toBeUndefined();
+				expect(f.logs.some((line) => /^agent_run_notice_(enqueued|coalesced) .*reason=gateway_exit/.test(line))).toBe(
+					true,
+				);
+				expect(f.logs.some((line) => line.includes("reason=host_gone"))).toBe(false);
 			}
-			return await send(input);
-		},
+		} finally {
+			await manager.stop();
+		}
 	});
-	const manager = f.startManager();
-	try {
-		await manager.recover();
-		await until(() => port.sendAttempts.length === 2);
-		const [wedged, retried] = port.sendAttempts;
-		expect(retried!.opRef).not.toBe(wedged!.opRef);
-		expect(retried!.text).toContain("answer me exactly once");
-		// The wedged host was ended and the stored binding resumed, not replaced.
-		expect(port.closes.map((close) => close.sessionId)).toEqual([f.binding.sessionId]);
-		expect(port.resumes.map((resume) => resume.sessionId)).toEqual([f.binding.sessionId]);
-		expect(f.logs.some((line) => line.startsWith("session_busy_stalled") && line.includes("silentMs=300000"))).toBe(
-			true,
-		);
-		expect(
-			f.logs.some((line) => line.startsWith("session_busy_host_terminated") && line.includes("outcome=terminated")),
-		).toBe(true);
-		await until(() => f.db.inbox.turnRow(retried!.opRef)?.turn_state === "done");
-		expect(f.db.inbox.turnRow(wedged!.opRef)).toBeUndefined();
-	} finally {
-		await manager.stop();
-	}
-});
 
 test("upgrading to schema 39 stamps legacy bound/accepted turns so recovery reconciles, never replays, them (#685)", async () => {
 	const f = await fixture("legacy-upgrade");
@@ -317,6 +337,7 @@ test("upgrading to schema 39 stamps legacy bound/accepted turns so recovery reco
 	raw.exec(
 		"ALTER TABLE inbound_messages DROP COLUMN send_attempted_at; ALTER TABLE inbound_messages DROP COLUMN send_context_json",
 	);
+	raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 	raw.exec("DELETE FROM schema_migrations WHERE version >= 39");
 	raw.close();
 
@@ -329,6 +350,7 @@ test("upgrading to schema 39 stamps legacy bound/accepted turns so recovery reco
 	// Idempotent: a rerun keeps the existing stamps.
 	upgraded.close();
 	const rerun = new Database(path);
+	rerun.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 	rerun.exec("DELETE FROM schema_migrations WHERE version >= 39");
 	rerun.close();
 	database = await Store.open(path);
@@ -398,6 +420,7 @@ test("upgrading to schema 39 leaves a quarantined legacy turn untouched instead 
 	raw.exec(
 		"ALTER TABLE inbound_messages DROP COLUMN send_attempted_at; ALTER TABLE inbound_messages DROP COLUMN send_context_json",
 	);
+	raw.exec("ALTER TABLE monitors DROP COLUMN publication_json");
 	raw.exec("DELETE FROM schema_migrations WHERE version >= 39");
 	raw.exec(
 		"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES ('inbound', 'm-retired', 'cutover-old')",
