@@ -2351,6 +2351,7 @@ export class WorkLaneManager {
 							...job.attempts.map((attempt) => workAttemptReportId(this.#db.instanceId, job.jobId, attempt.opRef)),
 							...(job.holdEvents ?? []).map((event) => event.id),
 							...(job.holdReportIds ?? []),
+							...this.#db.work.laneReportIdsForJob(job.jobId),
 						]),
 					];
 					if (reportIds.length > 0) this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
@@ -4896,6 +4897,7 @@ export class WorkLaneManager {
 		});
 	}
 	async #recover(): Promise<void> {
+		this.#db.reconcileLaneReportSources();
 		for (const row of this.#db.work.laneJobRows()) {
 			if (this.#stopped) return;
 			if (!row.lane_key.startsWith("work-")) continue;

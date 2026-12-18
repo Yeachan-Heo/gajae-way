@@ -65,7 +65,7 @@ import {
 	type WorkLaneManagerOptions,
 } from "../src/orchestrator/work-lane";
 import { BrokerAuthorityError, Store } from "../src/store";
-import { WorkAttemptStateError } from "../src/store/groups/work";
+import { WorkAttemptStateError, workAttemptReportId } from "../src/store/groups/work";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
 import {
 	createOwnedSessionFixture,
@@ -597,6 +597,170 @@ test("#934 dispose cancel covers a pending hold notice evicted from bounded hist
 	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
 }, 30_000);
 
+test("#942 dispose cancels a linked synthetic checks report admitted before send intent", async () => {
+	const publicOrigin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: `handoff:${"d".repeat(32)}`,
+		parentId: "942",
+		threadVisibility: "public",
+	};
+	const ownerKey = originKey(publicOrigin);
+	const checks = scriptedChecks({ prNumber: 942, status: "pending", failingChecks: [] });
+	const f = await fixture({ checkStatusClient: checks.client, ownerTarget: () => publicOrigin, pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await laneRepo(f.directory, "fix/synthetic-dispose", false);
+	const first = await f.manager.start({ name: "a", text: "work", cwd: f.directory });
+	if (!first.started) throw new Error("unexpected hold");
+	pushLaneHead(f, "fix/synthetic-dispose");
+	f.port.complete(first.opRef, "work");
+	await until(() => f.job().state === "awaiting_checks");
+	checks.set({ prNumber: 942, status: "red", failingChecks: ["lint"], prState: "open" });
+	for (const retry of [1, 2]) {
+		await pollUntil(f, () => f.port.sends.length === retry + 1);
+		f.port.complete(f.port.sends[retry]!.opRef, "fixed");
+		await until(() => f.job().state === "awaiting_checks");
+	}
+	await pollUntil(f, () => f.job().state === "awaiting_operator");
+	const job = f.job();
+	expect(job.holdEvents).toHaveLength(1);
+	expect(job.holdEvents![0]).toMatchObject({ routing: "no_target" });
+	const known = new Set([
+		...job.attempts.map((attempt) => workAttemptReportId(f.db.instanceId, job.jobId, attempt.opRef)),
+		...(job.holdEvents ?? []).map((event) => event.id),
+	]);
+	const synthetic = f.db.work.laneReportIdsForJob(job.jobId).filter((id) => !known.has(id));
+	expect(synthetic).toHaveLength(1);
+	expect(f.db.inbox.messageRow(synthetic[0]!, ownerKey)).toMatchObject({
+		source: "lane_report",
+		state: "pending",
+	});
+	expect(f.db.work.laneReportSourceJobId(synthetic[0]!)).toBe(job.jobId);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: job.attempts.at(-1)!.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-synthetic",
+	});
+	expect(f.job().state).toBe("disposed");
+	for (const reportId of f.db.work.laneReportIdsForJob(job.jobId)) {
+		const row = f.db.inbox.messageRow(reportId, ownerKey);
+		if (row) expect(row.state).toBe("done");
+	}
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+	const sends = f.port.sends.length;
+	await f.restart();
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+});
+
+test("#942 recovery quarantines a legacy source-less disposed lane report", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	expect(f.job().state).toBe("awaiting_operator");
+	const reportId = `lane-report-${"e".repeat(64)}`;
+	f.db.transaction((tx) => {
+		expect(
+			f.db.inbox.enqueue(tx, {
+				messageId: reportId,
+				originKey: ownerKey,
+				originRefJson: JSON.stringify(origin),
+				body: "[lane a] checks passed: head=legacy pr=942",
+				receivedAt: new Date().toISOString(),
+				source: "lane_report",
+			}),
+		).toBe(true);
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: attempt.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-legacy",
+	});
+	expect(f.job().state).toBe("disposed");
+	expect(f.db.inbox.messageRow(reportId, ownerKey)?.state).toBe("pending");
+	const sends = f.port.sends.length;
+	await f.restart();
+	expect(f.db.bindings.isQuarantined("inbound", reportId)).toBe(true);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOldest(ownerKey)).toBeUndefined();
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+	expect(f.port.sends).toHaveLength(sends);
+});
+
+test("#942 pre-send fence quarantine terminalizes an unproven legacy lane report", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await started(f);
+	const reportId = `lane-report-${"f".repeat(64)}`;
+	const opRef = "gw-p-legacy-unproven";
+	f.db.transaction((tx) => {
+		expect(
+			f.db.inbox.enqueue(tx, {
+				messageId: reportId,
+				originKey: ownerKey,
+				originRefJson: JSON.stringify(origin),
+				body: "[lane a] legacy report",
+				receivedAt: new Date().toISOString(),
+				source: "lane_report",
+			}),
+		).toBe(true);
+		f.db.inbox.bindTurn(tx, {
+			messageId: reportId,
+			originKey: ownerKey,
+			epoch: 0,
+			opRef,
+			sessionId: crypto.randomUUID(),
+		});
+	});
+	expect(f.db.transaction((tx) => f.db.markSendAttempted(tx, opRef))).toBe(false);
+	expect(f.db.bindings.isQuarantined("inbound", reportId)).toBe(true);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+});
+
+test("#942 recovery backfills a provable legacy attempt report source", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f);
+	const reportId = workAttemptReportId(f.db.instanceId, f.job().jobId, attempt.opRef);
+	f.db.transaction((tx) => {
+		expect(
+			f.db.inbox.enqueue(tx, {
+				messageId: reportId,
+				originKey: ownerKey,
+				originRefJson: JSON.stringify(origin),
+				body: "[lane a] legacy attempt report",
+				receivedAt: new Date().toISOString(),
+				source: "lane_report",
+			}),
+		).toBe(true);
+	});
+	expect(f.db.work.laneReportSourceJobId(reportId)).toBeUndefined();
+	await f.restart();
+	expect(f.db.work.laneReportSourceJobId(reportId)).toBe(f.job().jobId);
+	expect(f.db.inbox.messageRow(reportId, ownerKey)).toMatchObject({ state: "pending" });
+	expect(f.db.bindings.isQuarantined("inbound", reportId)).toBe(false);
+});
+
 test("#934 dispose fences a hold report bound before send intent and rechecks at pre-send", async () => {
 	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
 	const ownerKey = originKey(origin);
@@ -659,7 +823,12 @@ test("#934 dispose fences a hold report bound before send intent and rechecks at
 		});
 	});
 	expect(f.db.transaction((tx) => f.db.markSendAttempted(tx, survivedOpRef))).toBe(false);
-	expect(f.db.inbox.messageRow(survivedId, ownerKey)).toMatchObject({ state: "pending", turn_state: "bound" });
+	expect(f.db.inbox.messageRow(survivedId, ownerKey)).toMatchObject({ state: "done", turn_state: "done" });
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOldest(ownerKey)).toBeUndefined();
+	await f.restart();
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOldest(ownerKey)).toBeUndefined();
 });
 
 test("#934 recovery creates one idempotent no_target receipt for a legacy failed-bind hold", async () => {

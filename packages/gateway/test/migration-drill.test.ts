@@ -870,7 +870,7 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 	}
 });
 
-test("a dev-56 database upgrades to schema 59 with lane report owner_json and no synthetic 57/58 rows", async () => {
+test("a dev-56 database upgrades to schema 60 with lane report owner_json and no synthetic 57/58 rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -884,7 +884,7 @@ test("a dev-56 database upgrades to schema 59 with lane report owner_json and no
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(59);
+		expect(LATEST_SCHEMA_VERSION).toBe(60);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -893,7 +893,7 @@ test("a dev-56 database upgrades to schema 59 with lane report owner_json and no
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [59]]);
+			).toEqual([[56], [59], [60]]);
 		} finally {
 			after.close();
 		}

@@ -331,6 +331,32 @@ export function workAttemptReportId(instanceId: string, jobId: string, opRef: st
 	return `lane-report-${hash.digest("hex")}`;
 }
 
+/** Known inbox lane-report -> source job links derivable from durable job and attempt records. */
+export function collectKnownLaneReportSources(
+	instanceId: string,
+	input: {
+		readonly jobs: readonly { readonly jobId: string; readonly recordJson: string }[];
+		readonly attempts: readonly { readonly jobId: string; readonly opRef: string }[];
+	},
+): ReadonlyMap<string, string> {
+	const sources = new Map<string, string>();
+	for (const row of input.jobs) {
+		let job: LaneJobRecord;
+		try {
+			job = parseLaneJobRecord(row.recordJson);
+		} catch {
+			continue;
+		}
+		if (job.jobId !== row.jobId) continue;
+		for (const event of job.holdEvents ?? []) sources.set(event.id, row.jobId);
+		for (const id of job.holdReportIds ?? []) sources.set(id, row.jobId);
+		for (const attempt of job.attempts)
+			sources.set(workAttemptReportId(instanceId, row.jobId, attempt.opRef), row.jobId);
+	}
+	for (const row of input.attempts) sources.set(workAttemptReportId(instanceId, row.jobId, row.opRef), row.jobId);
+	return sources;
+}
+
 export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
 }
@@ -1595,9 +1621,52 @@ export class WorkGroup {
 		this.#core.metaSet(`lane-report-source:${reportId}`, jobId);
 	}
 
+	/** True only when the id has the WorkLaneManager report identity shape. */
+	isWorkLaneReportId(reportId: string): boolean {
+		return /^lane-report-[0-9a-f]{64}$/.test(reportId);
+	}
+
+	laneReportSourceJobId(reportId: string): string | undefined {
+		return this.#core.metaGet(`lane-report-source:${reportId}`);
+	}
+
+	/** Inbox report ids whose recorded source job is `jobId`. */
+	laneReportIdsForJob(jobId: string): readonly string[] {
+		const prefix = "lane-report-source:";
+		return (
+			this.#db
+				.prepare("SELECT key FROM meta WHERE key >= ? AND key < ? AND value = ? ORDER BY key")
+				.all(prefix, `${prefix}\uffff`, jobId) as Array<{ key: string }>
+		).map((row) => row.key.slice(prefix.length));
+	}
+
+	/** Reconstruct legacy report provenance from durable job and attempt records. */
+	knownLaneReportSources(): ReadonlyMap<string, string> {
+		const jobs = this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
+			job_id: string;
+			record_json: string;
+		}>;
+		const attempts = this.#db.prepare("SELECT job_id, op_ref FROM work_attempt_runtime").all() as Array<{
+			job_id: string;
+			op_ref: string;
+		}>;
+		return collectKnownLaneReportSources(this.instanceId, {
+			jobs: jobs.map((row) => ({ jobId: row.job_id, recordJson: row.record_json })),
+			attempts: attempts.map((row) => ({ jobId: row.job_id, opRef: row.op_ref })),
+		});
+	}
+
+	laneJobSourceState(jobId: string): "live" | "disposed" | "missing" {
+		const row = this.#db.prepare("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId) as {
+			state: string;
+		} | null;
+		if (!row) return "missing";
+		return row.state === "disposed" ? "disposed" : "live";
+	}
+
 	/** True only when this report's source lane is durably disposed. */
 	laneReportSourceDisposed(reportId: string): boolean {
-		const jobId = this.#core.metaGet(`lane-report-source:${reportId}`);
+		const jobId = this.laneReportSourceJobId(reportId);
 		if (jobId === undefined) return false;
 		return this.#laneJobDisposed(jobId);
 	}

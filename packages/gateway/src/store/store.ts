@@ -125,10 +125,76 @@ export class Store {
 		return this.core.transaction(fn);
 	}
 
-	/** Pre-send boundary: fence disposed lane-report sources atomically with send intent. */
+	/**
+	 * Reconcile pending work-lane reports against durable source provenance.
+	 * Provable legacy links are backfilled, disposed sources are cancelled, and
+	 * rows whose source cannot be established are quarantined instead of sent.
+	 */
+	reconcileLaneReportSources(tx?: WriteTx): {
+		readonly linked: number;
+		readonly cancelled: number;
+		readonly quarantined: number;
+	} {
+		const reconcile = (writeTx: WriteTx) => {
+			const result = { linked: 0, cancelled: 0, quarantined: 0 };
+			const candidates = this.inbox.pendingUnsubmittedLaneReportIds().filter((id) => this.work.isWorkLaneReportId(id));
+			if (candidates.length === 0) return result;
+			let known: ReadonlyMap<string, string> | undefined;
+			const cancelled: string[] = [];
+			for (const reportId of candidates) {
+				let jobId = this.work.laneReportSourceJobId(reportId);
+				if (jobId === undefined) {
+					known ??= this.work.knownLaneReportSources();
+					jobId = known.get(reportId);
+					if (jobId !== undefined) {
+						this.work.recordLaneReportSource(writeTx, reportId, jobId);
+						result.linked++;
+					}
+				}
+				if (jobId === undefined) {
+					this.bindings.quarantineUnprovenLaneReport(writeTx, reportId);
+					result.quarantined++;
+					continue;
+				}
+				const sourceState = this.work.laneJobSourceState(jobId);
+				if (sourceState === "disposed") cancelled.push(reportId);
+				else if (sourceState === "missing") {
+					this.bindings.quarantineUnprovenLaneReport(writeTx, reportId);
+					result.quarantined++;
+				}
+			}
+			if (cancelled.length > 0) result.cancelled = this.inbox.cancelPendingLaneReports(writeTx, cancelled);
+			return result;
+		};
+		return tx ? reconcile(tx) : this.transaction(reconcile);
+	}
+
+	/**
+	 * Pre-send boundary: fence disposed or unproven work-lane sources atomically
+	 * with send intent, terminalizing a rejected unsubmitted trigger.
+	 */
 	markSendAttempted(tx: WriteTx, opRef: string, contextMessageIds: readonly string[] = []): boolean {
 		const trigger = this.inbox.turnRow(opRef);
-		if (trigger?.source === "lane_report" && this.work.laneReportSourceDisposed(trigger.message_id)) return false;
+		if (trigger?.source === "lane_report" && this.work.isWorkLaneReportId(trigger.message_id)) {
+			let jobId = this.work.laneReportSourceJobId(trigger.message_id);
+			if (jobId === undefined) {
+				jobId = this.work.knownLaneReportSources().get(trigger.message_id);
+				if (jobId === undefined) {
+					this.bindings.quarantineUnprovenLaneReport(tx, trigger.message_id);
+					return false;
+				}
+				this.work.recordLaneReportSource(tx, trigger.message_id, jobId);
+			}
+			const sourceState = this.work.laneJobSourceState(jobId);
+			if (sourceState === "disposed") {
+				this.inbox.cancelPendingLaneReports(tx, [trigger.message_id]);
+				return false;
+			}
+			if (sourceState === "missing") {
+				this.bindings.quarantineUnprovenLaneReport(tx, trigger.message_id);
+				return false;
+			}
+		}
 		return this.inbox.markSendAttempted(tx, opRef, contextMessageIds);
 	}
 

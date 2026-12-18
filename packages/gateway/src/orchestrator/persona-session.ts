@@ -3214,6 +3214,7 @@ class OriginActor {
 
 	async recover(): Promise<void> {
 		this.#recoveryScanned = true;
+		this.#manager.database.reconcileLaneReportSources();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
 		await this.#probeLateTerminalTexts();

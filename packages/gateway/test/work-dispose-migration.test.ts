@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import { expect, test } from "bun:test";
+import { workAttemptReportId } from "../src/store/groups/work";
 import { runMigrations } from "../src/store/migrations";
 
 test("v44 disposition upgrade preserves lane rows and journal sequence with closed state constraints", () => {
@@ -152,6 +153,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[55],
 			[56],
 			[59],
+			[60],
 		]);
 	} finally {
 		missing.close();
@@ -170,7 +172,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [59]]);
+		).toEqual([[55], [56], [59], [60]]);
 	} finally {
 		existing.close();
 	}
@@ -198,7 +200,73 @@ test("a dev-56 database upgrades to schema 59 with lane report owner persistence
 		expect(db.query("SELECT report_id, owner_json FROM lane_reports").all()).toEqual([
 			{ report_id: `lane-report-${"a".repeat(64)}`, owner_json: null },
 		]);
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[56], [59]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[56], [59], [60]]);
+	} finally {
+		db.close();
+	}
+});
+
+test("v60 reconciles legacy pending work-lane reports against disposed-source provenance", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		INSERT INTO schema_migrations VALUES (59, 'before');
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE broker_quarantine (kind TEXT NOT NULL, subject_id TEXT NOT NULL, cutover_id TEXT NOT NULL, PRIMARY KEY(kind, subject_id));
+		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, state TEXT NOT NULL, record_json TEXT NOT NULL);
+		CREATE TABLE work_attempt_runtime (job_id TEXT NOT NULL, op_ref TEXT NOT NULL);
+		CREATE TABLE inbound_messages (
+			message_id TEXT PRIMARY KEY,
+			source TEXT NOT NULL,
+			state TEXT NOT NULL,
+			turn_state TEXT,
+			send_attempted_at TEXT
+		);`);
+		const disposedAttemptId = workAttemptReportId("test", "job-disposed", "gw-op-disposed");
+		const liveAttemptId = workAttemptReportId("test", "job-live", "gw-op-live");
+		const syntheticId = `lane-report-${"a".repeat(64)}`;
+		const accountId = "platform-for-test";
+		db.query("INSERT INTO lane_jobs VALUES (?, 'disposed', '{}')").run("job-disposed");
+		db.query("INSERT INTO lane_jobs VALUES (?, 'running', '{}')").run("job-live");
+		db.query("INSERT INTO work_attempt_runtime VALUES (?, ?)").run("job-disposed", "gw-op-disposed");
+		db.query("INSERT INTO work_attempt_runtime VALUES (?, ?)").run("job-live", "gw-op-live");
+		for (const id of [disposedAttemptId, liveAttemptId, syntheticId, accountId])
+			db.query("INSERT INTO inbound_messages VALUES (?, 'lane_report', 'pending', NULL, NULL)").run(id);
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 59,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(
+			(db.query("SELECT key, value FROM meta ORDER BY key").all() as Array<{ key: string; value: string }>).sort(
+				(left, right) => left.key.localeCompare(right.key),
+			),
+		).toEqual(
+			[
+				{ key: `lane-report-source:${disposedAttemptId}`, value: "job-disposed" },
+				{ key: `lane-report-source:${liveAttemptId}`, value: "job-live" },
+			].sort((left, right) => left.key.localeCompare(right.key)),
+		);
+		expect(
+			(
+				db.query("SELECT message_id, state, turn_state FROM inbound_messages ORDER BY message_id").all() as Array<{
+					message_id: string;
+				}>
+			).sort((left, right) => left.message_id.localeCompare(right.message_id)),
+		).toEqual(
+			[
+				{ message_id: disposedAttemptId, state: "done", turn_state: null },
+				{ message_id: liveAttemptId, state: "pending", turn_state: null },
+				{ message_id: syntheticId, state: "pending", turn_state: null },
+				{ message_id: accountId, state: "pending", turn_state: null },
+			].sort((left, right) => left.message_id.localeCompare(right.message_id)),
+		);
+		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine").all()).toEqual([
+			{ kind: "inbound", subject_id: syntheticId, cutover_id: "lane-report-source-reconcile" },
+		]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[59], [60]]);
 	} finally {
 		db.close();
 	}
