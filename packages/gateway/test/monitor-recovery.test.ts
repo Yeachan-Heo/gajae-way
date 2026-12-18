@@ -23,6 +23,7 @@ import {
 	SessionRequestTimeoutError,
 	SessionTerminalError,
 } from "../src/orchestrator/session-port";
+import { currentSweep, inSweep, SweepLimiter } from "../src/orchestrator/sweep-limiter";
 import { RelayHelloError, RelayRefusedError } from "../src/orchestrator/tail-runner";
 import { startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
@@ -55,6 +56,7 @@ async function harness(
 	options: {
 		ownerTarget?: { origin: { platform: "loopback"; kind: "loopback"; conversationId: "loopback" } };
 		now?: () => number;
+		sweep?: SweepLimiter;
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
@@ -77,6 +79,7 @@ async function harness(
 		emit: () => {},
 		...(options.ownerTarget ? { ownerTarget: options.ownerTarget } : {}),
 		...(options.now ? { now: options.now } : {}),
+		...(options.sweep ? { sweep: options.sweep } : {}),
 	});
 	propagators.push(propagator);
 	return { propagator, monitor, database, registry, sessionPort };
@@ -178,6 +181,85 @@ function seedEvent(db: Store, monitorId: string, stage: string, batchId: string 
 function backdateMonitor(db: Store, monitorId: string, createdAt: Date): void {
 	db.transaction((tx) => db.monitors.setCreatedAt(tx, monitorId, createdAt.toISOString()));
 }
+
+test("below-limit persisted replay waits behind an active shared read and scopes only read leaves", async () => {
+	const sweep = new SweepLimiter();
+	const {
+		database: db,
+		monitor,
+		propagator,
+		sessionPort,
+	} = await harness(
+		async () => {
+			throw new Error("a completed persisted turn must not be resent");
+		},
+		{ sweep },
+	);
+	const eventId = seedEvent(db, monitor.monitorId, "batched", "persisted-batch");
+	const opRef = "persisted-authoring-turn";
+	db.core.metaSet(`monitor_authoring_turn:${eventId}`, JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }));
+	sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "recovered" }]));
+	const controls: boolean[] = [];
+	const bind = sessionPort.bind.bind(sessionPort);
+	sessionPort.bind = async (input) => {
+		controls.push(inSweep());
+		return await bind(input);
+	};
+	let enteredStatus!: () => void;
+	const statusEntered = new Promise<void>((resolve) => {
+		enteredStatus = resolve;
+	});
+	const scopes: boolean[] = [];
+	let reads = 0;
+	const status = sessionPort.status.bind(sessionPort);
+	sessionPort.status = async (input) => {
+		scopes.push(inSweep());
+		enteredStatus();
+		const read = async () => {
+			reads++;
+			return await status(input);
+		};
+		return await (currentSweep()?.read(read) ?? read());
+	};
+	const output = sessionPort.fetchWorkerOutput.bind(sessionPort);
+	sessionPort.fetchWorkerOutput = async (input) => {
+		scopes.push(inSweep());
+		const read = async () => {
+			reads++;
+			return await output(input);
+		};
+		return await (currentSweep()?.read(read) ?? read());
+	};
+	let release!: () => void;
+	let active!: () => void;
+	const activeRead = new Promise<void>((resolve) => {
+		active = resolve;
+	});
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const otherRead = sweep.run(() =>
+		sweep.read(async () => {
+			active();
+			await held;
+		}),
+	);
+	await activeRead;
+	const replay = propagator.reconcile();
+	try {
+		await statusEntered;
+		expect(reads).toBe(0);
+		expect(controls).toEqual([false]);
+	} finally {
+		release();
+		await otherRead;
+		await replay;
+	}
+	expect(reads).toBeGreaterThanOrEqual(3);
+	expect(scopes.every(Boolean)).toBe(true);
+	expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	expect(inSweep()).toBe(false);
+});
 
 test("monitor.inspect exposes quarantined accepted and failed history without recovery sends", async () => {
 	let sends = 0;
@@ -651,12 +733,18 @@ describe("monitor crash-boundary state machine", () => {
 		propagators.push(propagator);
 		db.transaction((tx) => db.monitors.delete(tx, monitor.monitorId));
 
-		const reconciling = propagator.reconcile();
-		createOutput(db, eventId, "completed response");
-		updateEvent(db, eventId, "authored");
-		await reconciling;
+		// Race the status lookup, not the earlier await before eventsOpen().
+		const status = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			const report = await status(input);
+			createOutput(db, eventId, "completed response");
+			updateEvent(db, eventId, "authored");
+			return report;
+		};
+		await propagator.reconcile();
 
 		expect(stage(db, eventId)).toBe("authored");
+		expect(db.monitors.authoredOutput(eventId)).toBe("completed response");
 		expect(db.monitors.failure(eventId)).toBeUndefined();
 	});
 
@@ -1468,6 +1556,74 @@ describe("durable cron slot catch-up (#157)", () => {
 		expect(admitted(fixture.database, fixture.monitor.monitorId)).toEqual(expected);
 		for (const slot of expected)
 			expect(fixture.database.monitors.slotExists(fixture.monitor.monitorId, slot)).toBe(true);
+	});
+
+	test("restart before saving the authoring pointer recovers catch-up siblings as their original batch", async () => {
+		let clock = Math.floor(Date.now() / 60_000) * 60_000;
+		const prompts: string[][] = [];
+		const {
+			database: db,
+			registry,
+			propagator,
+		} = await harness(
+			async (_id, text) => {
+				const events = eventsFromPrompt(text);
+				prompts.push(events.map(({ eventId }) => eventId));
+				return JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "recovered catch-up slot" })));
+			},
+			{ now: () => clock },
+		);
+		const monitor = registry.add({
+			name: "interrupted-catch-up",
+			trigger: { kind: "cron", schedule: "* * * * *" },
+			eventTypes: ["memory.canonicalize"],
+			burstPolicy: "coalesce",
+			enabled: true,
+		});
+		const eventIds = Array.from({ length: 3 }, () => crypto.randomUUID());
+		const batchId = "interrupted-catch-up-batch";
+		// Persist exactly the crash window: membership is committed, but no
+		// authoring operation has been saved. No live in-process dispatch exists.
+		db.transaction((tx) => {
+			for (const [index, eventId] of eventIds.entries()) {
+				const slotAt = new Date(clock - (eventIds.length - index) * 60_000).toISOString();
+				expect(
+					db.monitors.slotClaimWithEvent(tx, {
+						monitorId: monitor.monitorId,
+						slotAt,
+						eventId,
+						eventType: "memory.canonicalize",
+						payloadJson: JSON.stringify({ at: slotAt }),
+					}),
+				).toEqual({ admitted: true, skippedBy: undefined });
+				db.monitors.eventUpdate(tx, eventId, "batched", batchId);
+			}
+		});
+		for (const eventId of eventIds) expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		// A crash may leave per-event leases with different expiry times. Do not
+		// dispatch the free siblings individually while one old lease survives.
+		expect(acquireLease(db, eventIds[2]!, "dead-process", "old-lease", 1000, clock)).toBe(true);
+		await propagator.reconcile();
+		expect(prompts).toHaveLength(0);
+		for (const eventId of eventIds) {
+			expect(stage(db, eventId)).toBe("batched");
+			expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(0);
+		}
+		clock += 1001;
+		await propagator.reconcile();
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]?.slice().sort()).toEqual(eventIds.slice().sort());
+		for (const eventId of eventIds) {
+			const row = db.monitors.eventGet(eventId);
+			expect(row?.stage).toBe("authored_no_delivery");
+			expect(row?.batch_id).toBe(batchId);
+			expect(row?.skipped_by).toBeNull();
+			expect(row?.dispatch_attempts).toBe(1);
+			expect(db.monitors.authoredOutput(eventId)).toBe("recovered catch-up slot");
+			expect(db.monitors.failure(eventId)).toBeUndefined();
+		}
+		await propagator.reconcile();
+		expect(prompts).toHaveLength(1);
 	});
 
 	test("duplicate startup and live sweeps admit each scheduled slot exactly once", async () => {
@@ -2299,6 +2455,76 @@ describe("monitor overlap policy (issue #83)", () => {
 	});
 });
 
+test("#704: exhausted event with incomplete terminal turn settles atomically with pointer retirement (#760)", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-704-incomplete-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const db = database;
+	const monitor = new MonitorRegistry(db).add({
+		name: "test",
+		trigger: { kind: "cron", schedule: "* * * * *" },
+		eventTypes: ["test.event"],
+	});
+
+	const eventId = crypto.randomUUID();
+	const opRef = crypto.randomUUID();
+	createEvent(db, {
+		eventId,
+		monitorId: monitor.monitorId,
+		eventType: "test.event",
+		payloadJson: "{}",
+		firedAt: new Date().toISOString(),
+	});
+
+	// Exhaust dispatch attempts
+	for (let i = 0; i < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; i++) {
+		updateEvent(db, eventId, "failed");
+		db.transaction((tx) => db.monitors.eventIncrementAttempts(tx, eventId));
+	}
+
+	const pointer = JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] });
+	db.core.metaSet(`monitor_authoring_turn:${eventId}`, pointer);
+
+	let prompts = 0;
+	const sessionPort = fakeSessionPort(async () => {
+		prompts++;
+		return "[]";
+	});
+
+	// Seed operation as terminal_ok with incomplete reason (max_tokens)
+	sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "incomplete" }]));
+	const status = sessionPort.status.bind(sessionPort);
+	sessionPort.status = async (input) => {
+		const report = await status(input);
+		if (input.opRef !== opRef) return report;
+		return { ...report, status: { ...report.status, outcome: { reason: "max_tokens" } } } as typeof report;
+	};
+
+	const clock = Date.now();
+	const propagator = new MonitorPropagator({
+		database: db,
+		registry: new MonitorRegistry(db),
+		sessionPort,
+		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+		delivery: new DeliveryService(db),
+		emit: () => {},
+		now: () => clock,
+	});
+	propagators.push(propagator);
+
+	// Run reconcile - the event should be marked as failed_no_retry and the pointer should be deleted
+	await propagator.reconcile();
+
+	// Verify the event is settled
+	expect(stage(db, eventId)).toBe("failed_no_retry");
+	expect(db.monitors.authoredOutput(eventId)).toBeUndefined();
+
+	// Verify the pointer is deleted
+	expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+
+	// Verify no new prompt was sent (operation was not resent)
+	expect(prompts).toBe(0);
+});
+
 describe("#702: an exhausted event held on an unresolvable authoring turn", () => {
 	async function heldSkipMonitor(status: "unknown" | "throws" | "accepted" | "in_flight", batchSize = 1) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-702-"));
@@ -2415,15 +2641,19 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		});
 	}
 
-	test("an authored output that lands during the status read is not overwritten", async () => {
-		const { db, eventId, propagator, advance } = await heldSkipMonitor("unknown");
+	test("a late answer without a delivery target is preserved and releases overlap skip", async () => {
+		const { db, eventId, propagator, advance, fire } = await heldSkipMonitor("unknown");
 		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
 		const reconciling = propagator.reconcile();
 		createOutput(db, eventId, "late response");
 		updateEvent(db, eventId, "authored");
 		await reconciling;
-		expect(stage(db, eventId)).toBe("authored");
+		expect(db.monitors.authoredOutput(eventId)).toBe("late response");
+		expect(db.memory.coversEvent(eventId)).toBe(true);
+		expect(db.outbox.rows()).toHaveLength(0);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
 		expect(db.monitors.failure(eventId)).toBeUndefined();
+		expect(stage(db, fire())).toBe("admitted");
 	});
 	for (const status of ["accepted", "in_flight"] as const) {
 		test(`status ${status}: a turn reported running is never aged out and keeps overlap protection`, async () => {
@@ -2440,6 +2670,24 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 			expect(prompts()).toBe(0);
 		});
 	}
+
+	test("reconcile reads exhausted and given-up turns in sweep scope", async () => {
+		const { sessionPort, propagator, advance } = await heldSkipMonitor("unknown");
+		const scopes: boolean[] = [];
+		const status = sessionPort.status.bind(sessionPort);
+		sessionPort.status = async (input) => {
+			scopes.push(inSweep());
+			return await status(input);
+		};
+		// Held on the exhausted-turn disposition read, then given up and rescanned as a late result.
+		await propagator.reconcile();
+		advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+		await propagator.reconcile();
+		await propagator.reconcile();
+		expect(scopes.length).toBeGreaterThanOrEqual(3);
+		expect(scopes.every(Boolean)).toBe(true);
+		expect(inSweep()).toBe(false);
+	});
 
 	test("a late result reopens the whole given-up batch and is harvested from its own op, never resent", async () => {
 		const { db, eventIds, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown", 2);
@@ -2518,6 +2766,69 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(db.monitors.eventGet(eventId)).toBeUndefined();
 		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
 	});
+
+	for (const receiptState of ["unknown", "missing"]) {
+		test(`a given-up batch whose late terminal_ok op has a ${receiptState} receipt keeps its pointer (#760 review)`, async () => {
+			const { db, eventIds, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown", 2);
+			advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+			await propagator.reconcile();
+			for (const id of eventIds) expect(stage(db, id)).toBe("failed_no_retry");
+			const pointers = eventIds.map((id) => db.core.metaGet(`monitor_authoring_turn:${id}`));
+			sessionPort.seedOperation(
+				opRef,
+				"s1",
+				"terminal_ok",
+				JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `uncertain ${eventId}` }))),
+			);
+			const status = sessionPort.status.bind(sessionPort);
+			sessionPort.status = async (input) => {
+				const report = await status(input);
+				if (input.opRef !== opRef) return report;
+				return {
+					...report,
+					status: { ...report.status, outcome: { reason: "end_turn" }, receiptState },
+				} as typeof report;
+			};
+			await propagator.reconcile();
+			eventIds.forEach((id, index) => {
+				expect(stage(db, id)).toBe("failed_no_retry");
+				expect(db.monitors.authoredOutput(id)).toBeUndefined();
+				expect(pointers[index]).toBeDefined();
+				expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBe(pointers[index]);
+			});
+			expect(prompts()).toBe(0);
+		});
+	}
+
+	for (const reason of ["cancelled", "max_tokens", "refusal"]) {
+		test(`a given-up batch whose late op ended terminal_ok but ${reason} is never authored from its body (#704 review)`, async () => {
+			const { db, eventIds, opRef, sessionPort, propagator, prompts, advance } = await heldSkipMonitor("unknown", 2);
+			advance(MONITOR_EVENT_MAX_OPEN_AGE_MS + 60_000);
+			await propagator.reconcile();
+			for (const id of eventIds) expect(stage(db, id)).toBe("failed_no_retry");
+			// The body is a valid event array, but the turn did not complete.
+			sessionPort.seedOperation(
+				opRef,
+				"s1",
+				"terminal_ok",
+				JSON.stringify(eventIds.map((eventId) => ({ eventId, note: `incomplete ${eventId}` }))),
+			);
+			const status = sessionPort.status.bind(sessionPort);
+			sessionPort.status = async (input) => {
+				const report = await status(input);
+				if (input.opRef !== opRef) return report;
+				return { ...report, status: { ...report.status, outcome: { reason } } } as typeof report;
+			};
+			await propagator.reconcile();
+			for (const id of eventIds) {
+				expect(stage(db, id)).toBe("failed_no_retry");
+				expect(db.monitors.authoredOutput(id)).toBeUndefined();
+				expect(db.core.metaGet(`monitor_authoring_turn:${id}`)).toBeUndefined();
+			}
+			expect(sessionPort.sendAttempts).toHaveLength(0);
+			expect(prompts()).toBe(0);
+		});
+	}
 });
 
 test("#702: failureDetail names an unlisted Error subclass and keeps only a token-shaped code", () => {
@@ -2545,6 +2856,7 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 
 	async function dispatchWithPriorPointer(options: {
 		priorStatus: PriorStatus;
+		manualCron?: boolean;
 		currentSessionId?: string;
 		priorSessionId?: string;
 		priorReceiptState?: "missing" | "unknown";
@@ -2559,13 +2871,19 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 		};
 		batchSize?: number;
 		withoutAuthority?: boolean;
+		firedAt?: string;
+		firedAts?: string[];
+		rejectUnboundedRequest?: boolean;
+		withoutPointer?: boolean;
 	}) {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-prior-pointer-"));
 		database = await Store.open(join(home, "gateway.db"));
 		const db = database;
 		const priorSessionId = options.priorSessionId ?? "s1";
 		const currentSessionId = options.currentSessionId ?? priorSessionId;
-		const eventIds = Array.from({ length: options.batchSize ?? 1 }, () => crypto.randomUUID());
+		const eventIds = Array.from({ length: options.batchSize ?? options.firedAts?.length ?? 1 }, () =>
+			crypto.randomUUID(),
+		);
 		const eventId = eventIds[0] as string;
 		const priorOpRef = crypto.randomUUID();
 		let prompts = 0;
@@ -2583,17 +2901,25 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			eventTypes: ["test.event"],
 		});
 		db.transaction((tx) => {
-			const pointer = JSON.stringify({ sessionId: priorSessionId, opRef: priorOpRef, eventIds });
-			for (const id of eventIds) {
+			const pointer = JSON.stringify({
+				sessionId: priorSessionId,
+				opRef: priorOpRef,
+				eventIds,
+				manualCron: options.manualCron,
+			});
+			for (const [index, id] of eventIds.entries()) {
 				db.monitors.eventCreate(tx, {
 					eventId: id,
 					monitorId: monitor.monitorId,
 					eventType: "test.event",
 					payloadJson: JSON.stringify({}),
-					firedAt: new Date().toISOString(),
+					firedAt:
+						options.firedAts?.[index] ??
+						options.firedAt ??
+						new Date(Math.floor(Date.now() / 60_000) * 60_000 + 30_000).toISOString(),
 				});
 				db.monitors.eventUpdate(tx, id, "admitted");
-				db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
+				if (!options.withoutPointer) db.core.metaSet(`monitor_authoring_turn:${id}`, pointer);
 			}
 		});
 
@@ -2645,11 +2971,20 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			);
 		}
 
+		const request = sessionPort.request.bind(sessionPort);
+		let requests = 0;
+		const requestBudgets: (number | undefined)[] = [];
+		sessionPort.request = (input) => {
+			requests++;
+			requestBudgets.push(input.maxWaitMs);
+			if (options.rejectUnboundedRequest && input.maxWaitMs === undefined) throw new Error("unbounded session request");
+			return request(input);
+		};
 		const originalStatus = sessionPort.status.bind(sessionPort);
 		const statusCalls: Array<{ sessionId: string; opRef: string }> = [];
 		sessionPort.status = async (input) => {
 			statusCalls.push({ sessionId: input.sessionId, opRef: input.opRef });
-			if (input.opRef !== priorOpRef) return originalStatus(input);
+			if (input.opRef !== priorOpRef || requests > 0) return originalStatus(input);
 			if (options.priorStatus === "throws") throw new Error("broker_unavailable");
 			return {
 				operationRef: input.opRef,
@@ -2680,6 +3015,8 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 			priorOpRef,
 			priorSessionId,
 			statusCalls,
+			requests,
+			requestBudgets,
 			sessionPort,
 			prompts: () => prompts,
 			pointerAtPrompt: () => pointerAtPrompt,
@@ -2689,6 +3026,67 @@ describe("#742: accepted authoring turns held when status is unknown or throws",
 	function expectOldPointerStatus(result: Awaited<ReturnType<typeof dispatchWithPriorPointer>>): void {
 		expect(result.statusCalls).toContainEqual({ sessionId: result.priorSessionId, opRef: result.priorOpRef });
 	}
+
+	test("a manual cron pointer keeps waiting on the same operation", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight", manualCron: true });
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(1);
+		expect(result.pointerAtPrompt()).toContain(result.priorOpRef);
+	});
+
+	test("a base scheduled pointer after slot retention is probe-only and keeps its operation identity", async () => {
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "in_flight",
+			firedAt: new Date(Math.floor(Date.now() / 60_000) * 60_000).toISOString(),
+		});
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(0);
+		expect(result.pointerAtPrompt()).toBeUndefined();
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);
+	});
+
+	test("a known scheduled turn without a retained slot is probed without restarting a wait", async () => {
+		const result = await dispatchWithPriorPointer({ priorStatus: "in_flight", manualCron: false });
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(0);
+		expect(result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`)).toContain(result.priorOpRef);
+	});
+
+	test("a pointerless base-pruned scheduled event keeps its scheduled wait bound", async () => {
+		const nextMinute = new Date(Math.ceil(Date.now() / 60_000) * 60_000).toISOString();
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "in_flight",
+			withoutPointer: true,
+			firedAt: nextMinute,
+			rejectUnboundedRequest: true,
+		});
+		expect(result.requests).toBe(1);
+		expect(result.requestBudgets[0]).toBeGreaterThan(0);
+		expect(result.requestBudgets[0]).toBeLessThanOrEqual(120_000);
+		const pointerAtPrompt = result.pointerAtPrompt();
+		expect(pointerAtPrompt).toBeDefined();
+		expect(JSON.parse(pointerAtPrompt ?? "{}").manualCron).toBe(false);
+	});
+
+	test("a legacy mixed cron/manual pointer after slot retention keeps the scheduled wait bound", async () => {
+		const minute = Math.floor(Date.now() / 60_000) * 60_000;
+		const result = await dispatchWithPriorPointer({
+			priorStatus: "in_flight",
+			firedAts: [
+				new Date(minute - 60_000).toISOString(), // scheduled slot pruned by base retention
+				new Date(minute - 30_000).toISOString(), // manual submission off the slot minute
+			],
+			rejectUnboundedRequest: true,
+		});
+		expectOldPointerStatus(result);
+		expect(result.requests).toBe(0);
+		expect(result.requestBudgets).toEqual([]);
+		const pointerRaw = result.db.core.metaGet(`monitor_authoring_turn:${result.eventId}`);
+		expect(pointerRaw).toBeDefined();
+		const pointer = JSON.parse(pointerRaw ?? "{}");
+		expect(pointer.opRef).toBe(result.priorOpRef);
+		expect(pointer.manualCron).toBe(false);
+	});
 
 	test("dispatch does not author fresh when existing pointer status is unknown", async () => {
 		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-742-unknown-dispatch-"));

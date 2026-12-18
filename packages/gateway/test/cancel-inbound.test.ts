@@ -284,9 +284,9 @@ test("aged cancellations remain replayable until the receipt retention period ex
 	);
 	const params = { restartId: RESTART_ID, messageIds: ["old-pending"] };
 	await client.opsCancelInbound(params);
-	// The pre-cancellation gateway rejects newer schemas before its received_at
-	// sweep or adapter context replay can run.
-	expect(database.schemaVersion).toBeGreaterThan(45);
+	// Schema 52 fences older gateways: they reject it at startup before their
+	// received_at sweep or adapter context replay can reinterpret the receipt.
+	expect(database.schemaVersion).toBeGreaterThan(51);
 	database.sweep();
 	expect(database.inbox.messageExists("old-pending")).toBe(true);
 	expect((await client.opsCancelInbound(params)).cancelledMessageIds).toEqual(params.messageIds);

@@ -39,6 +39,8 @@ export interface StdioTransport {
 
 export interface GajaewayClientOptions {
 	requestTimeoutMs?: number;
+	/** Bound hello independently of requests made after negotiation. */
+	negotiationTimeoutMs?: number;
 	/** Refuse gateways that cannot preserve these required input semantics. */
 	requiredCapabilities?: readonly string[];
 	/** Identifies this process in `gateway.status` generation diagnostics. */
@@ -49,6 +51,8 @@ export interface GajaewayClientOptions {
 	adapterOwnerIds?: readonly string[];
 	/** Platform the adapter actually reports those fields for; defaults to the discord adapter's. */
 	adapterOwnerPlatform?: string;
+	/** Chat platform this adapter connection serves, declared on hello for replay routing. */
+	adapterPlatform?: string;
 	/** Directories the adapter uploads `MEDIA:` files from (Discord adapter, #731). */
 	adapterMediaDirectories?: readonly string[];
 }
@@ -197,7 +201,16 @@ export class GajaewayClient {
 
 		for (;;) {
 			try {
-				return await GajaewayClient.connectSocket(path, clientOptions);
+				const timeout = clientOptions.negotiationTimeoutMs;
+				return await GajaewayClient.connectSocket(
+					path,
+					timeout === undefined || deadlineMs === undefined
+						? clientOptions
+						: {
+								...clientOptions,
+								negotiationTimeoutMs: Math.min(timeout, Math.max(1, deadlineMs - (Date.now() - startedAt))),
+							},
+				);
 			} catch (error) {
 				if (clientOptions.signal?.aborted) throw error;
 				const remainingMs = deadlineMs === undefined ? Number.POSITIVE_INFINITY : deadlineMs - (Date.now() - startedAt);
@@ -257,12 +270,16 @@ export class GajaewayClient {
 	 */
 	readonly #undelivered = new Map<string, Array<{ payload: unknown; frame: Frame }>>();
 	#negotiated?: Promise<void>;
+	/** Capabilities advertised by the gateway in the negotiated hello; empty before connect. */
+	negotiatedCapabilities: readonly string[] = [];
 	#requestTimeoutMs: number;
+	#negotiationTimeoutMs: number;
 	#clientName: string;
 	readonly #requiredCapabilities: readonly string[];
 	/** Adapter-resolved application owner ids (#862); reported on the hello when set. */
 	#adapterOwnerIds?: readonly string[];
 	#adapterOwnerPlatform: string | undefined;
+	#adapterPlatform?: string;
 	/** Adapter upload roots (#731); reported on the hello when set. */
 	#adapterMediaDirectories?: readonly string[];
 	#id = 0;
@@ -270,10 +287,12 @@ export class GajaewayClient {
 	private constructor(transport?: Transport, options?: GajaewayClientOptions) {
 		this.#transport = transport;
 		this.#requestTimeoutMs = options?.requestTimeoutMs ?? 30_000;
+		this.#negotiationTimeoutMs = options?.negotiationTimeoutMs ?? this.#requestTimeoutMs;
 		this.#clientName = options?.clientName ?? "@gajae-gateway/sdk";
 		this.#requiredCapabilities = [...(options?.requiredCapabilities ?? [])];
 		this.#adapterOwnerIds = options?.adapterOwnerIds;
-		this.#adapterOwnerPlatform = options?.adapterOwnerPlatform ?? "discord";
+		this.#adapterPlatform = options?.adapterPlatform;
+		this.#adapterOwnerPlatform = options?.adapterOwnerPlatform ?? options?.adapterPlatform ?? "discord";
 		this.#adapterMediaDirectories = options?.adapterMediaDirectories;
 	}
 
@@ -325,7 +344,7 @@ export class GajaewayClient {
 		const promise = new Promise<T>((resolve, reject) => {
 			const timer = setTimeout(() => {
 				this.#pending.delete(id);
-				reject(new ProtocolError("verb_failed", `request timed out after ${this.#requestTimeoutMs}ms`));
+				reject(new ProtocolError("verb_failed", `request timed out after ${this.#requestTimeoutMs}ms (${verb})`));
 			}, this.#requestTimeoutMs);
 			this.#pending.set(id, { resolve: resolve as (value: unknown) => void, reject, timer });
 		});
@@ -406,8 +425,8 @@ export class GajaewayClient {
 				return;
 			}
 			timer = setTimeout(() => {
-				this.#fail(new Error(`gateway negotiation timed out after ${this.#requestTimeoutMs}ms`));
-			}, this.#requestTimeoutMs);
+				this.#fail(new Error(`gateway negotiation timed out after ${this.#negotiationTimeoutMs}ms (hello)`));
+			}, this.#negotiationTimeoutMs);
 			void transport
 				.write({
 					v: PROFILE_VERSION,
@@ -416,7 +435,7 @@ export class GajaewayClient {
 						supportedVersions: [PROFILE_VERSION],
 						requiredCapabilities: this.#requiredCapabilities,
 						clientInfo: { name: this.#clientName, startedAt: processStartedAt() },
-						...(this.#adapterOwnerIds || this.#adapterMediaDirectories
+						...(this.#adapterPlatform || this.#adapterOwnerIds || this.#adapterMediaDirectories
 							? {
 									adapter: {
 										platform: this.#adapterOwnerPlatform,
@@ -457,6 +476,10 @@ export class GajaewayClient {
 		for (const frame of frames) {
 			if (this.#disconnectError) break;
 			if (frame.type === "negotiated") {
+				const capabilities = (frame.payload as { capabilities?: unknown } | null)?.capabilities;
+				this.negotiatedCapabilities = Array.isArray(capabilities)
+					? capabilities.filter((capability): capability is string => typeof capability === "string")
+					: [];
 				this.#emit("__negotiated", frame.payload, frame);
 				continue;
 			}
