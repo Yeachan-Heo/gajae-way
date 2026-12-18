@@ -6,6 +6,7 @@ import {
 	type BrokerDiscovery,
 	brokerHealthArgs,
 	GJC_ATTACH_ONLY_ENV,
+	GjcCliOutputLimitError,
 	GjcCommandQueueTimeoutError,
 	GlobalGjcClient,
 	HEALTH_PROBE_SESSION_ID,
@@ -1047,6 +1048,57 @@ test("session payload values equal to --json are preserved while output mode is 
 	expect(invocation).toEqual([...cursorArgs, "--json", "--agent-dir", value.agentDir]);
 	expect(() => value.cli(["sdk", "session", "list", "--json", "--json"])).toThrow("duplicate --json flags");
 	expect(() => value.cli(["sdk", "session", "list", "--", "--json"])).toThrow("option delimiters");
+});
+
+test("bounded CLI output stops the child while consuming stdout beyond the byte ceiling", async () => {
+	const chunk = new Uint8Array(1024).fill(65);
+	let pulls = 0;
+	let killed = false;
+	let finish = (_code: number) => {};
+	const exited = new Promise<number>((resolve) => {
+		finish = resolve;
+	});
+	const stdout = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulls++;
+			controller.enqueue(chunk);
+		},
+	});
+	const spawn = (() => ({
+		exited,
+		stdout,
+		stderr: new ReadableStream(),
+		kill() {
+			killed = true;
+			finish(0);
+		},
+	})) as unknown as SpawnFn;
+	const value = client({ spawn, command: undefined });
+	await value.start();
+	try {
+		await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 4_096 })).rejects.toBeInstanceOf(
+			GjcCliOutputLimitError,
+		);
+		expect(killed).toBe(true);
+		// Reading stops at the first chunk over the ceiling instead of draining the stream.
+		expect(pulls).toBeLessThanOrEqual(6);
+	} finally {
+		await value.stop();
+	}
+});
+
+test("injected CLI runner receives the stdout ceiling and oversized returns still fail", async () => {
+	const seen: Array<{ readonly maxStdoutBytes?: number }> = [];
+	const value = client({
+		command: async (_args, options) => {
+			seen.push({ ...(options?.maxStdoutBytes === undefined ? {} : { maxStdoutBytes: options.maxStdoutBytes }) });
+			return { exitCode: 0, stdout: "A".repeat(64), stderr: "" };
+		},
+	});
+	await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 32 })).rejects.toBeInstanceOf(
+		GjcCliOutputLimitError,
+	);
+	expect(seen).toEqual([{ maxStdoutBytes: 32 }]);
 });
 
 test("relay stdout and stderr are decoded independently: a multibyte character split across stdout chunks survives interleaved stderr and stderr EOF", async () => {

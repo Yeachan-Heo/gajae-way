@@ -135,6 +135,7 @@ export function steerRefused(message = "no running turn"): GjcCliError {
 }
 
 export class ScriptedSessionPort implements SessionPort {
+	availableTailSlots?: () => number;
 	readonly sends: SessionSendInput[] = [];
 	readonly sendAttempts: SessionSendInput[] = [];
 	readonly steers: SessionSteerInput[] = [];
