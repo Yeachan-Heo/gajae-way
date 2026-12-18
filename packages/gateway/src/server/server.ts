@@ -40,6 +40,7 @@ import {
 	type PromptImage,
 	ProtocolError,
 	parseFileReply,
+	parseOpsCancelInboundParams,
 	parseOriginKey,
 	parseReactionReply,
 	platformSupportsFiles,
@@ -1311,13 +1312,14 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		onReadinessFailure: ({ code, detail, originKey, at }) =>
 			readiness.recordFailure({
-				category: "monitor_delivery",
+				category: code === "monitor_bind_degraded" ? "monitor_bind" : "monitor_delivery",
 				code,
 				detail,
 				origin: originKey,
 				at,
 			}),
 		onReadinessSuccess: () => readiness.recordSuccess("monitor_delivery"),
+		onFirstAttemptBindSuccess: () => readiness.recordSuccess("monitor_bind"),
 		// AC7: the ONE production compaction seam. Native compaction runs through the
 		// broker-bound SessionPort, whose authenticated control receipt is the only
 		// affirmative compaction observation (logged by the TailRunner); the monitor
@@ -1359,6 +1361,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		ownerTarget: () => runtime.config.ownerTarget?.origin,
 		brokerGeneration: () => options.broker?.generation ?? 0,
 		allowNested: () => runtime.config.work?.allowNested === true,
+		commons: options.config.work?.commons,
 		personaHold: (originKey) => personaSessions.admissionHold(originKey),
 		notifyPersona: (originKey) => {
 			void personaSessions.notifyInbound(originKey);
@@ -1977,6 +1980,7 @@ async function handleRequest(
 								},
 							};
 						}
+						runtime.monitors.refreshBindReadiness();
 						return runtime.readiness.snapshot();
 					})(),
 					sessions: { active: options.database.bindings.activeSessionCount },
@@ -2115,6 +2119,42 @@ async function handleRequest(
 					runtime.restartDrainOwners.delete(restartId);
 				throw error;
 			}
+			return;
+		}
+		case "ops.cancelInbound": {
+			const { restartId, messageIds } = parseOpsCancelInboundParams(request.params);
+			const assertHeld = () => {
+				const owner = runtime.restartDrainOwners.get(restartId);
+				if (owner !== undefined && owner !== connection)
+					throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+				if (
+					runtime.stopping ||
+					runtime.pendingOwnerRestartId !== undefined ||
+					runtime.personaSessions.restartDrainId !== restartId
+				)
+					throw new ProtocolError("verb_failed", "matching restart drain is not held");
+			};
+			assertHeld();
+			// The ID fences new admissions before actors finish rendering existing
+			// prompts. Probe both prepare barriers, including for inherited drains.
+			if (
+				(await runtime.personaSessions.drainForRestart(restartId, 0)) !== "drained" ||
+				!(await waitForRestartTerminalDeliveries(runtime, options.database, 0))
+			)
+				throw new ProtocolError("verb_failed", "restart drain is not ready for cancellation");
+			assertHeld();
+			// No await between checking the drain and committing the batch: admission
+			// cannot release the fence or bind a selected row during this transaction.
+			const cancelledMessageIds = options.database.transaction((tx) =>
+				options.database.inbox.cancelPending(tx, restartId, messageIds),
+			);
+			await runtime.personaSessions.discardInbound(cancelledMessageIds);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { restartId, cancelledMessageIds },
+			});
 			return;
 		}
 		case "gateway.restart.cancel": {
@@ -2805,6 +2845,7 @@ async function handleRequest(
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
+				runtime.monitors.refreshBindReadiness();
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -2919,6 +2960,7 @@ async function handleRequest(
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");
+			runtime.monitors.refreshBindReadiness();
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { removed: true } });
 			void runtime.monitorRuntime.refresh();
 			return;

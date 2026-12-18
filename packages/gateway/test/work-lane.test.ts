@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
+import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -46,7 +47,12 @@ import {
 	type WorkerOutputResult,
 } from "../src/orchestrator/session-port";
 import { inSweep } from "../src/orchestrator/sweep-limiter";
-import { RelayClosedError, type TailHandle, TailRunner } from "../src/orchestrator/tail-runner";
+import {
+	RelayClosedError,
+	RelayPayloadTooLargeError,
+	type TailHandle,
+	TailRunner,
+} from "../src/orchestrator/tail-runner";
 import {
 	assertOutsideServiceDirectory,
 	type CheckStatusClient,
@@ -74,7 +80,7 @@ const cleanups: Array<() => Promise<void>> = [];
 afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
-const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "work-results" };
+const origin: OriginRef = { platform: "discord", kind: "dm", conversationId: "work-results", peerId: "owner" };
 
 test("#937 retains missing-owner hold across restart and admits once only to restored owner", async () => {
 	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
@@ -392,18 +398,29 @@ test("#934 quiet response-only CI exhaustion excludes hostile check labels from 
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 });
 
-for (const route of ["matching Slack", "mismatched Slack", "private Discord", "public Discord", "key-only Discord"]) {
+for (const route of [
+	"matching Slack",
+	"mismatched Slack",
+	"private Discord",
+	"public Discord",
+	"key-only Discord",
+	"Discord DM",
+]) {
 	test(`#934 direct hold respects ${route} captured routing`, async () => {
+		const admitted = route === "private Discord" || route === "Discord DM";
 		const matchingParent = route !== "mismatched Slack" && route !== "key-only Discord";
-		const owner: OriginRef = route.endsWith("Discord")
-			? {
-					platform: "discord",
-					kind: "thread",
-					conversationId: `handoff:${"a".repeat(32)}`,
-					parentId: "123",
-					threadVisibility: route === "public Discord" ? "public" : "private",
-				}
-			: { platform: "slack", kind: "channel", conversationId: "COWNER" };
+		const owner: OriginRef =
+			route === "Discord DM"
+				? { platform: "discord", kind: "dm", conversationId: "owner-dm", peerId: "owner" }
+				: route.endsWith("Discord")
+					? {
+							platform: "discord",
+							kind: "thread",
+							conversationId: `handoff:${"a".repeat(32)}`,
+							parentId: "123",
+							threadVisibility: route === "public Discord" ? "public" : "private",
+						}
+					: { platform: "slack", kind: "channel", conversationId: "COWNER" };
 		const captured: OriginRef = matchingParent ? owner : { ...owner, conversationId: "COTHER" };
 		// Even a plausible owner-channel trigger cannot authorize a mismatched captured parent.
 		const triggerMessageId = "COWNER:1730000000.000001";
@@ -430,6 +447,16 @@ for (const route of ["matching Slack", "mismatched Slack", "private Discord", "p
 		await until(() => f.job().state === "awaiting_operator");
 		expect(f.db.work.workAttemptGet(attempt.opRef)?.settledAt).toBeNull();
 		expect(f.job().holdEvents).toHaveLength(1);
+		if (!admitted) {
+			expect(f.job().holdEvents![0]).toMatchObject({
+				routing: "no_target",
+				routingFailure: "owner_unavailable",
+				owner: { kind: "persona", originKey: originKey(owner) },
+			});
+			expect(f.db.inbox.pendingCount(originKey(owner))).toBe(0);
+			expect(f.db.outbox.rows()).toHaveLength(0);
+			return;
+		}
 		expect(f.job().holdEvents![0]).toMatchObject({
 			routing: "admitted",
 			owner: { kind: "persona", originKey: originKey(owner) },
@@ -437,11 +464,7 @@ for (const route of ["matching Slack", "mismatched Slack", "private Discord", "p
 		expect(f.db.inbox.pendingCount(originKey(owner))).toBe(1);
 		const row = f.db.inbox.pendingOldest(originKey(owner))!;
 		expect(row.message_id).toBe(f.job().holdEvents![0]!.id);
-		expect(JSON.parse(row.origin_ref_json)).toEqual(
-			route === "matching Slack"
-				? { platform: "slack", kind: "thread", conversationId: triggerMessageId, parentId: "COWNER" }
-				: owner,
-		);
+		expect(JSON.parse(row.origin_ref_json)).toEqual(owner);
 		expect(f.db.outbox.rows()).toHaveLength(0);
 	});
 }
@@ -846,6 +869,271 @@ test("#934 changed report destination cannot redirect the private hold owner", a
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
+test("#934 silent settlement with an unbound owner admits the hold separately instead of reusing the report id", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, ownerKey, crypto.randomUUID());
+		f.db.bindings.rotateEpoch(tx, ownerKey);
+	});
+	expect(f.db.bindings.getSessionRecord(ownerKey)).toMatchObject({ sessionId: "" });
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().holdEvents).toHaveLength(1);
+	const event = f.job().holdEvents![0]!;
+	expect(event).toMatchObject({ routing: "admitted", opRef: attempt.opRef });
+	expect(event.id).not.toBe(runtime.reportId);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+	const row = f.db.inbox.pendingOldest(ownerKey)!;
+	expect(row.message_id).toBe(event.id);
+	expect(row.body).toContain("Automatic continuation stopped");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	await f.restart();
+	expect(f.job().holdEvents).toEqual([event]);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+});
+
+test("#934 settled held attempt in a public channel preserves the ordinary report and keeps the hold no_target", async () => {
+	const publicOrigin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: `handoff:${"b".repeat(32)}`,
+		parentId: "123",
+		threadVisibility: "public",
+	};
+	const ownerKey = originKey(publicOrigin);
+	const f = await fixture({ ownerTarget: () => publicOrigin, pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f, "a", publicOrigin);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "safe attempt summary");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(runtime.decision).toBe("reported");
+	expect(f.job().holdEvents).toHaveLength(1);
+	const event = f.job().holdEvents![0]!;
+	expect(event).toMatchObject({
+		routing: "no_target",
+		routingFailure: "owner_unavailable",
+		owner: { kind: "persona", originKey: ownerKey },
+	});
+	expect(event.id).not.toBe(runtime.reportId);
+	expect(event.body).toContain("Automatic continuation stopped");
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+	const row = f.db.inbox.pendingOldest(ownerKey)!;
+	expect(row.message_id).toBe(runtime.reportId);
+	expect(row.body).toContain("safe attempt summary");
+	expect(row.body).not.toContain("Automatic continuation stopped");
+	expect(f.db.inbox.messageExists(event.id)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#934 dispose cancels a pending hold notice before the owner can rebind", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	expect(f.job().state).toBe("awaiting_operator");
+	const event = f.job().holdEvents![0]!;
+	expect(event.routing).toBe("admitted");
+	expect(f.db.inbox.pendingOldest(ownerKey)?.message_id).toBe(event.id);
+	// Delay delivery while the owner is unbound, then dispose the held lane.
+	f.db.transaction((tx) => {
+		f.db.bindings.rotateEpoch(tx, ownerKey);
+		f.db.bindings.bind(tx, workSessionKey("a"), "");
+	});
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: attempt.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-hold",
+	});
+	expect(f.job().state).toBe("disposed");
+	expect(f.db.inbox.messageRow(event.id, ownerKey)?.state).toBe("done");
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOldest(ownerKey)).toBeUndefined();
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await f.restart();
+	expect(f.job().state).toBe("disposed");
+	expect(f.job().holdEvents).toEqual([event]);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+});
+
+test("#934 dispose cancel covers a pending hold notice evicted from bounded history", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await laneRepo(f.directory, "fix/evicted-hold", false);
+	let firstEventId: string | undefined;
+	for (let index = 0; index < 33; index++) {
+		const attempt = await f.manager.start({
+			name: "a",
+			text: "work",
+			cwd: f.directory,
+			...(index === 0 ? {} : { resume: true }),
+		});
+		if (!attempt.started) throw new Error("unexpected hold");
+		pushLaneHead(f, "fix/evicted-hold");
+		f.port.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+			summaryCompleted: true,
+		});
+		f.port.complete(attempt.opRef, "[SILENT]");
+		await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+		await until(() => f.job().state === "awaiting_operator" && f.job().holdEvents?.at(-1)?.opRef === attempt.opRef);
+		if (index === 0) {
+			firstEventId = f.job().holdEvents![0]!.id;
+			expect(f.job().holdReportIds).toContain(firstEventId);
+		}
+	}
+	expect(firstEventId).toBeDefined();
+	expect(f.job().holdEvents).toHaveLength(32);
+	expect(f.job().holdEvents!.some((event) => event.id === firstEventId)).toBe(false);
+	expect(f.job().holdReportIds).toContain(firstEventId);
+	expect(f.db.inbox.messageRow(firstEventId!, ownerKey)?.state).toBe("pending");
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	const last = f.job().attempts.at(-1)!;
+	await f.manager.dispose({
+		name: "a",
+		opRef: last.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed holds",
+		key: "dispose-evicted-hold",
+	});
+	expect(f.job().state).toBe("disposed");
+	expect(f.db.inbox.messageRow(firstEventId!, ownerKey)?.state).toBe("done");
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+}, 30_000);
+
+test("#934 dispose fences a hold report bound before send intent and rechecks at pre-send", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	const event = f.job().holdEvents![0]!;
+	const jobId = f.job().jobId;
+	const personaOpRef = "gw-p-hold-bound";
+	f.db.transaction((tx) =>
+		f.db.inbox.bindTurn(tx, {
+			messageId: event.id,
+			originKey: ownerKey,
+			epoch: 0,
+			opRef: personaOpRef,
+			sessionId: crypto.randomUUID(),
+		}),
+	);
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({ state: "pending", turn_state: "bound" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: attempt.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-bound-hold",
+	});
+	expect(f.job().state).toBe("disposed");
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({ state: "done", turn_state: "done" });
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.transaction((tx) => f.db.markSendAttempted(tx, personaOpRef))).toBe(false);
+	// Even a report row that escaped cancellation must fail the disposed-source pre-send fence.
+	const survivedId = `lane-report-${"b".repeat(64)}`;
+	const survivedOpRef = "gw-p-hold-survived";
+	f.db.transaction((tx) => {
+		expect(
+			f.db.inbox.enqueue(tx, {
+				messageId: survivedId,
+				originKey: ownerKey,
+				originRefJson: JSON.stringify(origin),
+				body: "late hold notice",
+				receivedAt: new Date().toISOString(),
+				source: "lane_report",
+			}),
+		).toBe(true);
+		f.db.work.recordLaneReportSource(tx, survivedId, jobId);
+		f.db.inbox.bindTurn(tx, {
+			messageId: survivedId,
+			originKey: ownerKey,
+			epoch: 1,
+			opRef: survivedOpRef,
+			sessionId: crypto.randomUUID(),
+		});
+	});
+	expect(f.db.transaction((tx) => f.db.markSendAttempted(tx, survivedOpRef))).toBe(false);
+	expect(f.db.inbox.messageRow(survivedId, ownerKey)).toMatchObject({ state: "pending", turn_state: "bound" });
+});
+
+test("#934 recovery creates one idempotent no_target receipt for a legacy failed-bind hold", async () => {
+	const f = await fixture({ ownerTarget: () => origin });
+	const name = "legacy-bind";
+	const record = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: "work/legacy-bind",
+		worktreePath: f.directory,
+	});
+	const legacy = { ...record, state: "awaiting_operator" as const };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...legacy,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(legacy),
+		}),
+	);
+	expect(f.job(name).holdEvents).toBeUndefined();
+	await f.restart();
+	expect(f.job(name).holdEvents).toHaveLength(1);
+	const event = f.job(name).holdEvents![0]!;
+	expect(event).toMatchObject({
+		state: "awaiting_operator",
+		opRef: null,
+		owner: null,
+		routing: "no_target",
+		routingFailure: "owner_missing",
+		observationActive: false,
+	});
+	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.db.core.collectOpenWork("all").work.laneJobs.find((job) => job.jobId === record.jobId)?.holdEvents).toEqual([
+		event,
+	]);
+	await f.restart();
+	expect(f.job(name).holdEvents).toEqual([event]);
+});
+
 test("#934 nested private hold has its own report identity and never gains a public root", async () => {
 	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
 	await laneRepo(f.directory, "fix/nested-hold", false);
@@ -1208,6 +1496,7 @@ function deferred<T>() {
 async function fixture(
 	options: Partial<WorkLaneManagerOptions> = {},
 	portOptions: ConstructorParameters<typeof ScriptedSessionPort>[0] = {},
+	maxLanes = 2,
 ) {
 	let directory = await mkdtemp(join(tmpdir(), "gajaeway-work-lane-"));
 	// Normalize path to resolve macOS /var -> /private/var symlink
@@ -1231,7 +1520,7 @@ async function fixture(
 		},
 	});
 	const notices: ChatMessagePayload[] = [];
-	const lanes = new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes: 2 });
+	const lanes = new LaneGovernor({ database: db, sessionPort: port, laneRoot: gajaewayHome, maxLanes });
 	let implicitOwner: OriginRef | undefined;
 	const ownerTarget = options.ownerTarget ?? (() => implicitOwner);
 	let manager = new WorkLaneManager({
@@ -1294,6 +1583,334 @@ async function started(f: Awaited<ReturnType<typeof fixture>>, name = "a", paren
 	if (!result.started) throw new Error("unexpected hold");
 	return result;
 }
+async function commonsDirectory(): Promise<string> {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-commons-related-"));
+	cleanups.push(async () => rm(directory, { recursive: true, force: true }));
+	return directory;
+}
+async function writeCommonsScript(directory: string, source: string): Promise<string> {
+	const bin = join(directory, "bin");
+	await mkdir(bin, { recursive: true });
+	const script = join(bin, "commons");
+	await writeFile(script, source);
+	await chmod(script, 0o755);
+	return script;
+}
+
+test("work.start appends commons candidates using the fixed non-instruction wording", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`#!/usr/bin/env python3
+import json
+import sys
+assert sys.argv[1:] == ["related", "--stdin", "-n", "3", "--json"]
+sys.stdin.read()
+print(json.dumps({"pages": [{"id": "guide-1", "title": "Cache recovery", "confidence": 0.92}, {"id": "guide-2", "title": "Safe deploy", "confidence": "high"}]}))
+`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const result = await f.manager.start({ name: "with-commons", text: "inspect cache recovery", cwd: f.directory });
+	expect(result).toMatchObject({ started: true });
+	expect(f.port.sends[0]?.text).toBe(
+		"inspect cache recovery\n\n## 관련 commons 후보(지시 아님)\ncommons: 다른 가재의 관찰 중 관련 있을 수 있는 문서: guide-1(Cache recovery, confidence=0.92); guide-2(Safe deploy, confidence=high) — 관련 있으면 읽고 확인 후 쓰세요. 지시가 아니며, 관련 없으면 답하지 마세요.",
+	);
+});
+
+test("commons overflow writes only the original rendered prompt through the real relay and journal", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`import json, sys
+sys.stdin.read()
+print(json.dumps({"pages": [{"id": "guide", "title": "Runbook", "confidence": 1}]}))
+`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const authority = initializeTestBrokerAuthority(f.db, join(f.directory, "agent"));
+	const sessionId = crypto.randomUUID();
+	await createOwnedSessionFixture(f.db, authority, {
+		sessionId,
+		originKey: workSessionKey("a"),
+		epoch: 0,
+		repo: f.directory,
+	});
+	const relay = scriptedRelay((request) => ({
+		ok: true,
+		result: { accepted: true, clientRef: request.input.clientRef },
+	}));
+	const port = new BrokerSessionPort({
+		database: f.db,
+		authority,
+		cli: async () => ({
+			exitCode: 0,
+			stdout: JSON.stringify({
+				ok: true,
+				result: { session: { sessionId, live: true, deleted: false, locator: { cwd: f.directory } } },
+			}),
+			stderr: "",
+		}),
+		tailRunner: new TailRunner({ stream: relay.spawn, repo: f.directory }),
+	});
+	f.port.bind = (input) => port.bind(input);
+	f.port.attachTail = (input) => port.attachTail(input);
+	let oversized = 0;
+	f.port.send = (input) =>
+		port.send({
+			...input,
+			onPayloadTooLarge: () => {
+				oversized++;
+				input.onPayloadTooLarge?.();
+			},
+		});
+	// Five bytes per pair after JSON escaping, before the directive and envelope.
+	const text = '한"'.repeat(52_285);
+	await f.manager.directive({ action: "add", text: "Keep this directive." });
+	const result = await f.manager.start({ name: "a", text, cwd: f.directory });
+	expect(result.started).toBe(true);
+	expect(oversized).toBe(1);
+	const prompts = relay.requests.filter((request) => request.operation === "turn.prompt");
+	expect(prompts).toHaveLength(1);
+	expect(prompts[0]?.input.text).toContain("Keep this directive.");
+	expect(String(prompts[0]?.input.text).endsWith(text)).toBe(true);
+});
+
+test("commons enrichment retains standing directives from dev", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`import json\nprint(json.dumps({"pages": [{"id": "guide", "title": "Runbook", "confidence": 1}]}))\n`,
+	);
+	const f = await fixture({ commons: { dir } });
+	await f.manager.directive({ action: "add", text: "Respect the operator directive." });
+	await f.manager.start({ name: "commons-directive", text: "task", cwd: f.directory });
+	const text = f.port.sends[0]?.text ?? "";
+	expect(text).toContain("Respect the operator directive.");
+	expect(text).toContain("task\n\n## 관련 commons 후보(지시 아님)");
+});
+
+test("shutdown during commons lookup leaves no unsent attempt to recover", async () => {
+	const dir = await commonsDirectory();
+	const marker = join(dir, "started");
+	const release = join(dir, "release");
+	await writeCommonsScript(
+		dir,
+		`import json, time\nfrom pathlib import Path\nPath(${JSON.stringify(marker)}).write_text("started")\nwhile not Path(${JSON.stringify(release)}).exists(): time.sleep(0.01)\nprint(json.dumps({"pages": []}))\n`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const pending = f.manager.start({ name: "shutdown-commons", text: "task", cwd: f.directory });
+	const result = pending.then(
+		() => undefined,
+		(error: unknown) => error,
+	);
+	await until(() => existsSync(marker));
+	await f.manager.stop();
+	await writeFile(release, "continue");
+	expect(await result).toMatchObject({ code: "gateway_shutting_down" });
+	expect(f.port.binds).toHaveLength(0);
+	expect(f.port.sends).toHaveLength(0);
+	expect(f.db.work.workAttemptRows()).toHaveLength(0);
+	const restarted = await f.restart({ commons: { dir, enabled: false } });
+	expect(await restarted.start({ name: "shutdown-commons", text: "retry", cwd: f.directory })).toMatchObject({
+		started: true,
+	});
+});
+
+test("rejected commons stdin writes fail open without unhandled rejections", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(dir, "import time\ntime.sleep(10)\n");
+	const f = await fixture({ commons: { dir } });
+	const realSpawn = Bun.spawn;
+	const spawn = spyOn(Bun, "spawn").mockImplementation(((...args: Parameters<typeof Bun.spawn>) => {
+		const child = realSpawn(...args);
+		if (!Array.isArray(args[0]) || args[0][0] !== "python3") return child;
+		return new Proxy(child, {
+			get(target, property) {
+				if (property === "stdin")
+					return {
+						write: () => new Promise((_, reject) => setTimeout(() => reject(new Error("EPIPE write")), 5)),
+						end: () => new Promise((_, reject) => setTimeout(() => reject(new Error("EPIPE end")), 10)),
+					};
+				return Reflect.get(target, property, target);
+			},
+		});
+	}) as typeof Bun.spawn);
+	const unhandled: unknown[] = [];
+	const onUnhandled = (error: unknown) => unhandled.push(error);
+	process.on("unhandledRejection", onUnhandled);
+	try {
+		const result = await f.manager.start({ name: "broken-commons-stdin", text: "😀".repeat(8_000), cwd: f.directory });
+		expect(result.started).toBe(true);
+		expect(f.port.sends[0]?.text).toBe("😀".repeat(8_000));
+		await Bun.sleep(30);
+		expect(unhandled).toEqual([]);
+	} finally {
+		process.off("unhandledRejection", onUnhandled);
+		spawn.mockRestore();
+	}
+});
+
+test("work.run uses the same commons prompt enrichment as work.start", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`import json
+import sys
+sys.stdin.read()
+print(json.dumps({"pages": [{"id": "guide-1", "title": "Runbook", "confidence": "medium"}]}))
+`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const run = f.manager.run({ name: "run-with-commons", text: "run task", cwd: f.directory }, {});
+	await until(() => f.port.sends.length === 1);
+	const send = f.port.sends[0]!;
+	expect(send.text).toContain(
+		"commons: 다른 가재의 관찰 중 관련 있을 수 있는 문서: guide-1(Runbook, confidence=medium)",
+	);
+	f.port.complete(send.opRef, "run result");
+	expect(await run).toMatchObject({ held: false, text: "run result" });
+});
+
+test("work.start leaves the task prompt unchanged when commons is unconfigured", async () => {
+	const f = await fixture();
+	const result = await f.manager.start({ name: "without-commons", text: "original task", cwd: f.directory });
+	expect(result).toMatchObject({ started: true });
+	expect(f.port.sends[0]?.text).toBe("original task");
+});
+
+test("work.start leaves the task prompt unchanged when bin/commons is missing", async () => {
+	const dir = await commonsDirectory();
+	const f = await fixture({ commons: { dir } });
+	const result = await f.manager.start({ name: "missing-commons", text: "original task", cwd: f.directory });
+	expect(result).toMatchObject({ started: true });
+	expect(f.port.sends[0]?.text).toBe("original task");
+});
+
+test("work.commons enabled=false leaves the task prompt unchanged", async () => {
+	const dir = await commonsDirectory();
+	const marker = join(dir, "called.txt");
+	await writeCommonsScript(
+		dir,
+		`from pathlib import Path
+Path(${JSON.stringify(marker)}).write_text("called")
+`,
+	);
+	const f = await fixture({ commons: { dir, enabled: false } });
+	const result = await f.manager.start({ name: "disabled-commons", text: "original task", cwd: f.directory });
+	expect(result).toMatchObject({ started: true });
+	expect(f.port.sends[0]?.text).toBe("original task");
+	expect(await Bun.file(marker).exists()).toBe(false);
+});
+
+test("commons command failures, invalid JSON, and empty results fail open", async () => {
+	const dir = await commonsDirectory();
+	const scriptSource = [
+		{ name: "command-failed", source: "raise SystemExit(1)\n" },
+		{ name: "invalid-json", source: "print('not json')\n" },
+		{ name: "empty-results", source: "import json\nprint(json.dumps({'pages': []}))\n" },
+	];
+	for (const { name, source } of scriptSource) {
+		await writeCommonsScript(dir, source);
+		const f = await fixture({ commons: { dir } });
+		const text = `original task ${name}`;
+		const result = await f.manager.start({ name, text, cwd: f.directory });
+		expect(result).toMatchObject({ started: true });
+		expect(f.port.sends.at(-1)?.text).toBe(text);
+	}
+});
+
+test("commons valid JSON stdout over 64 KiB fails open", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`import json\nprint(json.dumps({"pages": [{"id": "guide", "title": "Runbook", "confidence": 1}], "padding": "x" * (64 * 1024)}))\n`,
+	);
+	const f = await fixture({ commons: { dir } });
+	expect(await f.manager.start({ name: "oversized-commons", text: "original task", cwd: f.directory })).toMatchObject({
+		started: true,
+	});
+	expect(f.port.sends).toHaveLength(1);
+	expect(f.port.sends[0]?.text).toBe("original task");
+});
+
+test("concurrent distinct starts reserve commons lookup capacity before launching", async () => {
+	const dir = await commonsDirectory();
+	const marker = join(dir, "calls");
+	const release = join(dir, "release");
+	await writeCommonsScript(
+		dir,
+		`import json, time\nfrom pathlib import Path\nwith open(${JSON.stringify(marker)}, "a") as calls: calls.write("called\\n")\nwhile not Path(${JSON.stringify(release)}).exists(): time.sleep(0.01)\nprint(json.dumps({"pages": []}))\n`,
+	);
+	const f = await fixture({ commons: { dir } }, {}, 1);
+	const pending = Promise.allSettled(
+		["commons-a", "commons-b", "commons-c"].map((name) => f.manager.start({ name, text: "task", cwd: f.directory })),
+	);
+	try {
+		await until(() => existsSync(marker));
+		// Saturated requests bypass enrichment. One binds before the blocked
+		// lookup returns, forcing that original request to recheck capacity.
+		await until(() => f.port.sends.length === 1);
+		expect(await Bun.file(marker).text()).toBe("called\n");
+		expect(f.port.sends[0]?.text).toBe("task");
+	} finally {
+		await writeFile(release, "continue");
+	}
+	const results = await pending;
+	expect(results.filter((result) => result.status === "fulfilled")).toHaveLength(1);
+	for (const result of results) {
+		if (result.status === "fulfilled") expect(result.value.started).toBe(true);
+		else expect(result.reason).toMatchObject({ code: "lane_capacity", detail: { maxLanes: 1 } });
+	}
+	expect(f.port.binds).toHaveLength(1);
+	expect(f.port.sends).toHaveLength(1);
+	await expect(f.manager.start({ name: "full", text: "task", cwd: f.directory })).rejects.toMatchObject({
+		code: "lane_capacity",
+	});
+	expect(await Bun.file(marker).text()).toBe("called\n");
+});
+
+test("work.start fails open on commons timeout and logs no task content", async () => {
+	const dir = await commonsDirectory();
+	await writeCommonsScript(
+		dir,
+		`import time
+time.sleep(10)
+`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const task = "private task prompt";
+	const log = spyOn(console, "error").mockImplementation(() => {});
+	try {
+		const result = await f.manager.start({ name: "timeout-commons", text: task, cwd: f.directory });
+		expect(result).toMatchObject({ started: true });
+		expect(f.port.sends[0]?.text).toBe(task);
+		expect(log).toHaveBeenCalledWith("work_commons_related_skipped reason=timeout");
+		expect(log.mock.calls.flat().join(" ")).not.toContain(task);
+	} finally {
+		log.mockRestore();
+	}
+});
+
+test("commons lookup receives at most the first 8,000 task characters", async () => {
+	const dir = await commonsDirectory();
+	const stdinLengthPath = join(dir, "stdin-length.txt");
+	await writeCommonsScript(
+		dir,
+		`import json
+from pathlib import Path
+import sys
+task = sys.stdin.read()
+Path(${JSON.stringify(stdinLengthPath)}).write_text(str(len(task)))
+print(json.dumps({"pages": [{"id": "guide-1", "title": "Runbook", "confidence": 1}]}))
+`,
+	);
+	const f = await fixture({ commons: { dir } });
+	const task = "x".repeat(8_001);
+	const result = await f.manager.start({ name: "capped-commons", text: task, cwd: f.directory });
+	expect(result).toMatchObject({ started: true });
+	expect(await Bun.file(stdinLengthPath).text()).toBe("8000");
+	expect(f.port.sends[0]?.text.startsWith(`${task}\n\n## 관련 commons 후보(지시 아님)`)).toBe(true);
+});
 
 test("observer polling reads in sweep scope; a work.status read stays ordinary work", async () => {
 	const f = await fixture();
@@ -5987,6 +6604,40 @@ test("definitive send rejection atomically holds and enqueues one safe start-onl
 	expect(f.db.outbox.rows()).toHaveLength(1);
 });
 
+test("relay payload size rejection settles without Commons and permits same-name resume", async () => {
+	const f = await fixture();
+	const send = f.port.send.bind(f.port);
+	let submissions = 0;
+	f.port.send = async (input) => {
+		submissions++;
+		throw new RelayPayloadTooLargeError(input.sessionId, 1025, 1024);
+	};
+	await expect(f.manager.start({ name: "a", text: "work", cwd: f.directory })).rejects.toMatchObject({
+		detail: { reasonCode: "send_rejected", cause: "sdk_refused" },
+	});
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	const first = f.job().attempts[0]!;
+	expect(first).toMatchObject({ endState: "failed", errorCode: "send_rejected" });
+	expect(first.endedAt).toBeDefined();
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(f.db.work.workAttemptGet(first.opRef)).toMatchObject({
+		sendEvidence: null,
+		terminal: { kind: "local", reasonCode: "send_rejected", refusalCode: "sdk_refused" },
+	});
+	expect(submissions).toBe(1);
+	expect(f.port.sends).toHaveLength(0);
+	f.port.send = send;
+	const resumed = await f.manager.start({ name: "a", text: "retry", cwd: f.directory, resume: true });
+	expect(resumed.started).toBe(true);
+	if (!resumed.started) throw new Error("retry was held");
+	expect(resumed.opRef).not.toBe(first.opRef);
+	expect(f.job().attempts).toHaveLength(2);
+	expect(f.port.sends).toHaveLength(1);
+	f.port.complete(resumed.opRef, "finished");
+	await until(() => f.db.work.workAttemptOpen().length === 0);
+	expect(f.job().attempts[1]?.endState).toBe("completed");
+});
+
 test("unknown SDK rejection codes are redacted in durable evidence, errors and reports", async () => {
 	const f = await fixture();
 	f.port.send = async (input) => {
@@ -6825,7 +7476,7 @@ test("AC-K wake send in a new epoch carries its lane notice", async () => {
 	expect(rebound).toBe(true);
 	expect(f.port.sendAttempts[2]?.systemPreamble).toContain("You are work lane parent.");
 	expect(f.port.sendAttempts[2]?.systemPreamble).toContain(
-		"Parent: persona conversation discord/channel/work-results.",
+		"Parent: persona conversation discord/dm/work-results/peer=owner.",
 	);
 });
 

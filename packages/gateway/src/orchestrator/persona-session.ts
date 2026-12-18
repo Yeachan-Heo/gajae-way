@@ -4525,7 +4525,7 @@ class OriginActor {
 					// The exact frame is already validated; persist intent and context before it can land.
 					if (
 						!this.#manager.database.transaction((tx) =>
-							this.#manager.database.inbox.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
+							this.#manager.database.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
 						)
 					)
 						throw new SendTurnNoLongerBoundError();

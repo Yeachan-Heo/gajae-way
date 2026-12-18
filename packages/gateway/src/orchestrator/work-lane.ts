@@ -54,7 +54,7 @@ import {
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "@gajae-gateway/subsession";
-import type { GjcModelSelection } from "../config";
+import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
@@ -97,7 +97,7 @@ import {
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
 import { SweepLimiter } from "./sweep-limiter";
-import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
+import { isRelayTransportFailure, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
@@ -146,12 +146,30 @@ const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
+
+/** Platform metadata must establish a private destination before routing hold state into it. */
+function isPrivatePersonaDestination(origin: OriginRef): boolean {
+	if (origin.kind === "dm" || origin.kind === "loopback") return true;
+	return origin.platform === "discord" && origin.kind === "thread" && origin.threadVisibility === "private";
+}
+/** Parse a captured persona delivery origin only when it is canonical and proven private. */
+function privatePersonaDeliveryOrigin(originRefJson: string, expectedKey: string): OriginRef | undefined {
+	try {
+		const origin = validateOriginRef(JSON.parse(originRefJson) as OriginRef);
+		return originKey(origin) === expectedKey && isPrivatePersonaDestination(origin) ? origin : undefined;
+	} catch {
+		return undefined;
+	}
+}
 /** Re-steers on red PR checks before the lane settles failed (#481). */
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
 /** How long a lane may wait in awaiting_checks before it settles with a timeout. */
 const AWAITING_CHECKS_TIMEOUT_MS = 3_600_000;
 /** Bound concurrent GitHub/remote probes so one slow lane does not serialize recovery. */
 const AWAITING_CHECKS_POLL_CONCURRENCY = 16;
+const COMMONS_RELATED_TIMEOUT_MS = 4_000;
+const COMMONS_MAX_OUTPUT_BYTES = 64 * 1024;
+const COMMONS_RELATED_EXCERPT_CHARS = 8_000;
 /** Bytes of sanitized completion-check output a re-steer prompt may carry. */
 const COMPLETION_CHECK_SUMMARY_BYTES = 1_500;
 
@@ -163,6 +181,154 @@ const pendingOutput = () => ({
 	proof: null,
 	knownSilence: null,
 });
+function commonsSkip(reason: "script_missing" | "command_failed" | "timeout" | "invalid_json" | "no_pages"): void {
+	console.error(`work_commons_related_skipped reason=${reason}`);
+}
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+function commonsDisplayValue(value: string): string {
+	return sanitizeDiagnostic(value).replace(/\s+/g, " ").trim();
+}
+function taskExcerpt(text: string): string {
+	let end = 0;
+	let count = 0;
+	for (const character of text) {
+		if (count === COMMONS_RELATED_EXCERPT_CHARS) break;
+		end += character.length;
+		count++;
+	}
+	return text.slice(0, end);
+}
+function killCommonsProcessGroup(pid: number): void {
+	try {
+		process.kill(-pid, "SIGKILL");
+	} catch {
+		try {
+			process.kill(pid, "SIGKILL");
+		} catch {
+			/* Already exited. */
+		}
+	}
+}
+async function readCommonsOutput(stream: ReadableStream<Uint8Array>): Promise<string> {
+	const buffer = new Uint8Array(COMMONS_MAX_OUTPUT_BYTES);
+	let size = 0;
+	const reader = stream.getReader();
+	try {
+		while (true) {
+			const { done, value } = await reader.read();
+			if (done) return new TextDecoder().decode(buffer.subarray(0, size));
+			if (size + value.byteLength > buffer.length) {
+				void reader.cancel().catch(() => undefined);
+				// Reject immediately so the caller kills the group without waiting for exit.
+				throw new Error("commons output limit exceeded");
+			}
+			buffer.set(value, size);
+			size += value.byteLength;
+		}
+	} finally {
+		reader.releaseLock();
+	}
+}
+async function appendCommonsRelated(text: string, config: WorkCommonsConfig): Promise<string> {
+	let child: { readonly pid: number; readonly exited: Promise<number> } | undefined;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		const script = join(config.dir, "bin", "commons");
+		if (!existsSync(script)) {
+			commonsSkip("script_missing");
+			return text;
+		}
+		const spawned = Bun.spawn(["python3", script, "related", "--stdin", "-n", "3", "--json"], {
+			cwd: config.dir,
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "ignore",
+			detached: true,
+		});
+		child = spawned;
+		const stdout = readCommonsOutput(spawned.stdout);
+		// Handle every pending stream promise immediately, including when a later
+		// synchronous stdin operation throws before Promise.all is constructed.
+		stdout.catch(() => undefined);
+		const timeout = new Promise<{ readonly kind: "timeout" }>((resolve) => {
+			timer = setTimeout(() => resolve({ kind: "timeout" }), COMMONS_RELATED_TIMEOUT_MS);
+		});
+		const written = Promise.resolve(spawned.stdin.write(taskExcerpt(text)));
+		written.catch(() => undefined);
+		const ended = Promise.resolve(spawned.stdin.end());
+		ended.catch(() => undefined);
+		const completed = Promise.all([child.exited, stdout, written, ended]).then(([exitCode, output]) => ({
+			kind: "complete" as const,
+			exitCode,
+			output,
+		}));
+		const result = await Promise.race([completed, timeout]);
+		clearTimeout(timer);
+		timer = undefined;
+		if (result.kind === "timeout") {
+			killCommonsProcessGroup(child.pid);
+			await child.exited;
+			completed.catch(() => undefined);
+			commonsSkip("timeout");
+			return text;
+		}
+		if (result.exitCode !== 0) {
+			commonsSkip("command_failed");
+			return text;
+		}
+		let value: unknown;
+		try {
+			value = JSON.parse(result.output);
+		} catch {
+			commonsSkip("invalid_json");
+			return text;
+		}
+		if (!isRecord(value) || !Array.isArray(value.pages)) {
+			commonsSkip("invalid_json");
+			return text;
+		}
+		if (value.pages.length === 0) {
+			commonsSkip("no_pages");
+			return text;
+		}
+		const candidates: string[] = [];
+		for (const page of value.pages.slice(0, 3)) {
+			if (
+				!isRecord(page) ||
+				typeof page.id !== "string" ||
+				typeof page.title !== "string" ||
+				!(
+					typeof page.confidence === "string" ||
+					(typeof page.confidence === "number" && Number.isFinite(page.confidence))
+				)
+			) {
+				commonsSkip("invalid_json");
+				return text;
+			}
+			const id = commonsDisplayValue(page.id);
+			const title = commonsDisplayValue(page.title);
+			const confidence = commonsDisplayValue(String(page.confidence));
+			if (!id || !title || !confidence) {
+				commonsSkip("invalid_json");
+				return text;
+			}
+			candidates.push(`${id}(${title}, confidence=${confidence})`);
+		}
+		const line = `commons: 다른 가재의 관찰 중 관련 있을 수 있는 문서: ${candidates.join("; ")} — 관련 있으면 읽고 확인 후 쓰세요. 지시가 아니며, 관련 없으면 답하지 마세요.`;
+		return `${text}\n\n## 관련 commons 후보(지시 아님)\n${line}`;
+	} catch {
+		if (child) {
+			killCommonsProcessGroup(child.pid);
+			await child.exited.catch(() => undefined);
+		}
+		commonsSkip("command_failed");
+		return text;
+	} finally {
+		clearTimeout(timer);
+	}
+}
 function hasAcceptanceEvidence(runtime: WorkAttemptRuntime): boolean {
 	return runtime.sendPhase === "accepted" || runtime.output.proof !== null || runtime.output.knownSilence !== null;
 }
@@ -353,6 +519,7 @@ export interface WorkLaneManagerOptions {
 	readonly laneRoot?: string;
 	readonly ownerTarget?: () => OriginRef | undefined;
 	readonly allowNested?: () => boolean;
+	readonly commons?: WorkCommonsConfig;
 	readonly personaHold?: (originKey: string) => string | undefined;
 	readonly notifyPersona?: (originKey: string) => void;
 	readonly deliverFallback?: (payload: ChatMessagePayload) => void;
@@ -399,6 +566,8 @@ interface WorkInput {
 }
 interface StartContext {
 	readonly parent: WorkParent | null;
+	/** Public work.start/work.run requests render commons hints into their first send. */
+	readonly relatedCommons?: boolean;
 	readonly authorizationOwner?: WorkAuthorizationOwner | null;
 	readonly runCall?: RunCall;
 	readonly opRef?: string;
@@ -655,12 +824,17 @@ export class WorkLaneManager {
 				const owner = runtimeAuthorizationOwner(current);
 				// Only enrich an admission proven private in this transaction. The
 				// existing sanitized public attempt fallback must not gain hold evidence.
+				// Reuse the ordinary report id only when the captured delivery origin is
+				// verified private and settlement will admit that report. A silent attempt
+				// suppresses its report when the owner is unbound, so an unbound session
+				// must take separate hold admission.
 				const reuse =
 					admission?.kind === "persona" &&
 					owner?.kind === "persona" &&
 					owner.originKey === admission.row.originKey &&
+					privatePersonaDeliveryOrigin(admission.row.originRefJson, owner.originKey) !== undefined &&
 					!admission.holdReason &&
-					checks.personaSessionExists &&
+					checks.personaSessionBound &&
 					!checks.personaMessageExists;
 				record = this.#recordHold(tx, current.sessionKey.slice("work/task/".length), record, {
 					runtime: { ...current, ...patch, decision: current.decision },
@@ -693,6 +867,7 @@ export class WorkLaneManager {
 						source: "lane_report",
 					}),
 				);
+				this.#db.work.recordLaneReportSource(tx, admission.row.messageId, settled.runtime.jobId);
 			}
 			for (const payload of [settled.fallbackPayload, settled.childFallback]) {
 				if (!payload) continue;
@@ -1413,9 +1588,10 @@ export class WorkLaneManager {
 			parent,
 			authorizationOwner: this.#callerAuthorizationOwner(caller),
 			runCall,
+			relatedCommons: true,
 			...(queuedOpRef ? { opRef: queuedOpRef } : {}),
 		};
-		if (this.#job(input.name)) return this.#startAdmitted(input, mode, context);
+		if (this.#job(input.name)) return await this.#startAdmitted(input, mode, context);
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
 		if (admitting && admitting.failedAt === undefined)
@@ -1519,6 +1695,7 @@ export class WorkLaneManager {
 			refuse("successor_source_changed");
 		return current;
 	}
+	#commonsInFlight = 0;
 	async #startLocked(input: WorkInput, mode: "start" | "run", context: StartContext): Promise<WorkStartResult> {
 		this.#live();
 		if (input.successorOf) {
@@ -1721,6 +1898,24 @@ export class WorkLaneManager {
 				};
 			job = acknowledgeHold({ record: job, note: "operator resumed the work lane", at: this.#at() });
 		}
+		// Finish the optional lookup before binding or persisting an attempt. Shutdown
+		// during the lookup must not leave an unsent attempt that recovery treats as open.
+		let prompt = input.text;
+		const { commons, lanes } = this.#options;
+		if (context.relatedCommons && commons && commons.enabled !== false) {
+			// Distinct names can race this preflight. Bound helpers independently
+			// and still recheck lane capacity under the admission lock before bind.
+			lanes.assertAdmission(input.name);
+			if (this.#commonsInFlight < lanes.maxLanes) {
+				this.#commonsInFlight++;
+				try {
+					prompt = await appendCommonsRelated(input.text, commons);
+				} finally {
+					this.#commonsInFlight--;
+				}
+			}
+		}
+		this.#live();
 		let createdWorktree: CreatedRepoWorktree | undefined;
 		if (!job) {
 			let worktreePath = input.cwd;
@@ -1883,6 +2078,7 @@ export class WorkLaneManager {
 			input.text,
 			notice?.text,
 			binding.startupModelApplied === true ? undefined : input.model,
+			prompt,
 		);
 	}
 	async #sendPrepared(
@@ -1890,6 +2086,7 @@ export class WorkLaneManager {
 		text: string,
 		preamble?: string,
 		model?: WorkInput["model"],
+		relatedText?: string,
 	): Promise<WorkStartResult> {
 		const runtime = observer.runtime;
 		const { opRef, jobId, sessionKey } = runtime;
@@ -1914,26 +2111,51 @@ export class WorkLaneManager {
 		let refusalCode: string | undefined;
 		let source: "receipt" | "status" = "receipt";
 		let transportUnavailableError = false;
+		let writeStarted = false;
+		let sizeRejected = false;
 		const standing = this.#activeDirectives(runtime);
 		this.#writeDelivery(opRef, standing, { state: "pending", provenance: "initial", clientRef: opRef });
 		try {
-			const receipt = await this.#port.send({
+			const baseText = standing.length ? `${directiveText(standing, "standing")}\n\n${text}` : text;
+			const suffix = relatedText && relatedText.length > text.length ? relatedText.slice(text.length) : "";
+			const request = {
 				sessionId: runtime.sessionId,
 				repo: runtime.cwd,
 				opRef,
-				text: standing.length ? `${directiveText(standing, "standing")}\n\n${text}` : text,
+				text: baseText,
+				beforeWrite: () => {
+					writeStarted = true;
+				},
+				onPayloadTooLarge: () => {
+					sizeRejected = true;
+				},
 				...(observer.tail ? { relay: observer.tail } : {}),
 				...(preamble ? { systemPreamble: preamble } : {}),
 				codingRegister: true,
 				...(model ? { model } : {}),
-			});
+			};
+			// Let the relay budget the exact serialized envelope, including its live IDs.
+			// Only an unwritten first submission releases the journal fingerprint;
+			// never change the prompt after a write (including a busy refusal).
+			let receipt: Awaited<ReturnType<SessionPort["send"]>>;
+			try {
+				receipt = await this.#port.send(suffix ? { ...request, text: baseText + suffix } : request);
+			} catch (error) {
+				if (!suffix || writeStarted || !sizeRejected || !(error instanceof RelayPayloadTooLargeError)) throw error;
+				sizeRejected = false;
+				this.#live();
+				if (!this.#writeCurrent(observer)) throw error;
+				receipt = await this.#port.send(request);
+			}
 			observer.tail?.correlate(opRef, receipt);
 			accepted = receipt.operationRef === opRef && receipt.sessionId === runtime.sessionId;
 		} catch (error) {
-			rejected = definitiveRefusal(error);
+			const tooLarge = error instanceof RelayPayloadTooLargeError && (!writeStarted || sizeRejected);
+			rejected = tooLarge || definitiveRefusal(error);
 			if (rejected) refusalCode = safeRefusal(error);
-			const code =
-				typeof error === "object" && error !== null && "details" in error
+			const code = tooLarge
+				? error.code
+				: typeof error === "object" && error !== null && "details" in error
 					? (error.details as { code?: unknown } | undefined)?.code
 					: undefined;
 			// Track transport_unavailable specifically: the message was definitely not delivered
@@ -2369,8 +2591,23 @@ export class WorkLaneManager {
 					at: this.#at(),
 					priorState: "awaiting_operator" as const,
 				};
-				if (!job.disposition && input.dryRun !== true)
-					this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+				if (input.dryRun !== true) {
+					if (!job.disposition)
+						this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+					// Pending hold notices and attempt reports linked to this lane must
+					// not dispatch later around a disposed lane after its owner rebinds.
+					const reportIds = [
+						...new Set([
+							...job.attempts.map((attempt) => workAttemptReportId(this.#db.instanceId, job.jobId, attempt.opRef)),
+							...(job.holdEvents ?? []).map((event) => event.id),
+							...(job.holdReportIds ?? []),
+						]),
+					];
+					if (reportIds.length > 0) {
+						this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
+						for (const id of reportIds) this.#db.work.laneReportUndeliverable(tx, id);
+					}
+				}
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
 		});
@@ -4160,6 +4397,7 @@ export class WorkLaneManager {
 							source: "lane_report",
 						}),
 					);
+					this.#db.work.recordLaneReportSource(tx, reportId, job.jobId);
 					return { persona: parent.originKey };
 				}
 				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId) };
@@ -4249,12 +4487,17 @@ export class WorkLaneManager {
 			retainedMap.set(event.id, retainedReportFromHold(event));
 		}
 		const retainedReports = [...retainedMap.values()];
+		const priorTracked =
+			previous?.holdReportIds ??
+			job.holdReportIds ??
+			history.filter((event) => event.routing === "admitted").map((event) => event.id);
+		const retainedSeed = history.length ? { ...job, holdEvents: history } : job;
 		const retained: LaneJobRecord = {
-			...job,
-			...(history.length ? { holdEvents: history } : {}),
+			...retainedSeed,
 			...(retainedReports.length > 0 || job.retainedReports !== undefined || previous?.retainedReports !== undefined
 				? { retainedReports }
 				: {}),
+			...(priorTracked.length > 0 ? { holdReportIds: priorTracked } : {}),
 		};
 		if (job.state !== "awaiting_operator" && job.state !== "stalled") return retained;
 		const last = job.attempts.at(-1);
@@ -4263,9 +4506,18 @@ export class WorkLaneManager {
 			// Recovery or settlement may backfill a pre-upgrade open attempt.
 			// Never announce completed historical holds or unrelated attempts.
 			const prior = previous.attempts.at(-1);
-			if (!runtime || runtime.opRef !== last?.opRef) return retained;
-			if (existing ? existing.opRef !== runtime.opRef : prior?.opRef !== runtime.opRef || prior.endedAt !== undefined)
-				return retained;
+			const legacyNoAttemptHold =
+				!runtime &&
+				last === undefined &&
+				existing === undefined &&
+				history.length === 0 &&
+				job.state === "awaiting_operator" &&
+				previous.attempts.length === 0;
+			if (!legacyNoAttemptHold) {
+				if (!runtime || runtime.opRef !== last?.opRef) return retained;
+				if (existing ? existing.opRef !== runtime.opRef : prior?.opRef !== runtime.opRef || prior.endedAt !== undefined)
+					return retained;
+			}
 		}
 		runtime ??= last ? this.#attemptByOpRef(last.opRef) : undefined;
 		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : null;
@@ -4319,23 +4571,33 @@ export class WorkLaneManager {
 			if (target && PERSONA_PARENT_PLATFORMS.includes(target.platform)) {
 				const parent = runtime?.parent;
 				const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
-				const origin = matchingParent?.origin ?? target;
-				// Keys omit visibility. Never allow synthetic thread fallback without explicit public visibility.
-				const deliveryOrigin =
-					origin.platform === "discord" && origin.kind === "thread" && !origin.threadVisibility
-						? { ...origin, threadVisibility: "private" }
-						: origin;
-				workAssert(
-					this.#db.inbox.enqueue(tx, {
-						messageId: id,
-						originKey: owner.originKey,
-						originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
-						body: text,
-						receivedAt: job.updatedAt,
-						source: "lane_report",
-					}),
-				);
-				routing = "admitted";
+				let deliveryOrigin: OriginRef = matchingParent?.origin ?? target;
+				if (!matchingParent) {
+					const stored = this.#db.bindings.getOriginByKey(owner.originKey);
+					if (stored) {
+						try {
+							const admitted = validateOriginRef(stored as unknown as OriginRef);
+							if (originKey(admitted) === owner.originKey) deliveryOrigin = admitted;
+						} catch {
+							/* Unreadable stored metadata cannot establish a private destination. */
+						}
+					}
+				}
+				// Hold state may leave the private owner only when the platform contract proves it private.
+				if (isPrivatePersonaDestination(deliveryOrigin)) {
+					workAssert(
+						this.#db.inbox.enqueue(tx, {
+							messageId: id,
+							originKey: owner.originKey,
+							originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
+							body: text,
+							receivedAt: job.updatedAt,
+							source: "lane_report",
+						}),
+					);
+					this.#db.work.recordLaneReportSource(tx, id, job.jobId);
+					routing = "admitted";
+				}
 			}
 		} else if (
 			!privateReportId &&
@@ -4402,10 +4664,31 @@ export class WorkLaneManager {
 							retainedReportFromHold(event, retainedReportOriginRefJson(runtime?.parent ?? null, owner)),
 						]
 				: undefined;
+		return this.#withOutstandingHoldReports(
+			nextRetainedReports === undefined ? retained : { ...retained, retainedReports: nextRetainedReports },
+			[...history, event].slice(-32),
+			priorTracked,
+			routing === "admitted" ? id : undefined,
+		);
+	}
+	#withOutstandingHoldReports(
+		retained: LaneJobRecord,
+		holdEvents: NonNullable<LaneJobRecord["holdEvents"]>,
+		candidates: readonly string[],
+		admittedId: string | undefined,
+	): LaneJobRecord {
+		const ids = [...new Set(candidates)];
+		const outstanding = [
+			...new Set([...this.#db.inbox.cancelableLaneReportIds(ids), ...this.#db.work.cancelableLaneReportIds(ids)]),
+		];
+		// A report admitted later in the same transaction is not visible to the
+		// cancelable-row lookup yet, so retain its id unconditionally.
+		if (admittedId !== undefined && !outstanding.includes(admittedId)) outstanding.push(admittedId);
+		const { holdReportIds: _previous, ...base } = retained;
 		return {
-			...retained,
-			holdEvents: [...history, event].slice(-32),
-			...(nextRetainedReports === undefined ? {} : { retainedReports: nextRetainedReports }),
+			...base,
+			holdEvents,
+			...(outstanding.length > 0 ? { holdReportIds: outstanding } : {}),
 		};
 	}
 	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
@@ -4836,6 +5119,12 @@ export class WorkLaneManager {
 						console.error(`completion_check_resteer_abandon_failed name=${name} reason=${failureReason(error)}`);
 						return undefined;
 					}
+				}
+				// Pre-upgrade failed-bind holds have no attempt to observe. Give the
+				// active job one idempotent no_target receipt without inventing an owner.
+				if (job?.state === "awaiting_operator" && job.attempts.length === 0 && !job.holdEvents?.length) {
+					this.#putJob(name, job);
+					return;
 				}
 				if (!job || !open) return;
 				const runtime = this.#db.work.workAttemptGet(open.opRef);

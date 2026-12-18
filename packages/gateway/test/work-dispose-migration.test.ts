@@ -31,6 +31,7 @@ test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates s
 			{ version: 51 },
 			{ version: 52 },
 			{ version: 53 },
+			{ version: 54 },
 		]);
 		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
 			{ job_id: "job-0", record_json: "{}" },

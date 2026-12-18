@@ -237,6 +237,12 @@ export type LaneJobRecord = {
 	/** Routing failures and terminal receipts are never pruned with hold history. */
 	readonly retainedReports?: readonly RetainedLaneReport[];
 	/**
+	 * Admitted hold-report identities that may still be pending. Retained
+	 * independently of the bounded holdEvents history so disposal can cancel
+	 * notices whose sequence has fallen out of that window.
+	 */
+	readonly holdReportIds?: readonly string[];
+	/**
 	 * The lane's STARTING head at job creation. Context, not progress:
 	 * checkpoints only ever record moves BEYOND this SHA.
 	 */
@@ -443,6 +449,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		escalations,
 		...(record.holdEvents === undefined ? {} : { holdEvents: parseHoldEvents(record.holdEvents) }),
 		...(record.retainedReports === undefined ? {} : { retainedReports: parseRetainedReports(record.retainedReports) }),
+		...(record.holdReportIds === undefined ? {} : { holdReportIds: parseHoldReportIds(record.holdReportIds) }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
 		...(completionCheck === undefined ? {} : { completionCheck }),
 	});
@@ -662,6 +669,19 @@ function parseEscalations(value: unknown): readonly string[] {
 		throw new LaneJobError("escalations must be an array of strings");
 	}
 	return Object.freeze(value.map((entry) => asString(entry)));
+}
+
+function parseHoldReportIds(value: unknown): readonly string[] {
+	if (!Array.isArray(value)) throw new LaneJobError("holdReportIds must be an array");
+	const seen = new Set<string>();
+	const ids = value.map((entry): string => {
+		const id = asString(entry);
+		if (!/^lane-report-[0-9a-f]{64}$/.test(id)) throw new LaneJobError("invalid hold report id");
+		if (seen.has(id)) throw new LaneJobError("duplicate hold report id");
+		seen.add(id);
+		return id;
+	});
+	return Object.freeze(ids);
 }
 
 function parseHoldEvents(value: unknown): readonly LaneHoldEvent[] {

@@ -57,6 +57,73 @@ test("coverage storage fences schema-45 binaries on fresh databases and upgrades
 	}
 });
 
+test("schema 54 fences operator_cancelled receipts across upgrades, sweep, and adapter replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-cancel-schema-"));
+	const path = join(directory, "gateway.db");
+	const originKey = "discord:dm:owner";
+	const messageId = "cancelled-before-upgrade";
+	try {
+		const fresh = await Store.open(path);
+		try {
+			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			fresh.transaction((tx) =>
+				fresh.inbox.enqueue(tx, {
+					messageId,
+					originKey,
+					originRefJson: '{"platform":"discord","kind":"dm","conversationId":"owner"}',
+					body: "old pending request",
+					receivedAt: "2000-01-01T00:00:00.000Z",
+				}),
+			);
+			fresh.transaction((tx) => fresh.inbox.cancelPending(tx, "restart-52", [messageId]));
+		} finally {
+			fresh.close();
+		}
+
+		// A schema-51 database (from the base feature line) re-applies the marker.
+		const legacy = new Database(path);
+		try {
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 51");
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 51 });
+		} finally {
+			legacy.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			// The older received_at would let a base sweeper purge the row; the
+			// cancellation receipt retains it and adapter replay cannot recreate context.
+			upgraded.sweep();
+			expect(upgraded.inbox.messageExists(messageId)).toBe(true);
+			upgraded.transaction((tx) =>
+				upgraded.inbox.contextRecord(tx, {
+					messageId,
+					originKey,
+					body: "old pending request",
+					receivedAt: "2000-01-01T00:00:00.000Z",
+				}),
+			);
+			expect(upgraded.inbox.recentContext(originKey, 10, "1999-01-01T00:00:00.000Z")).toEqual([]);
+		} finally {
+			upgraded.close();
+		}
+
+		const persisted = new Database(path, { readonly: true });
+		try {
+			// Old binaries read this same maximum before allowing any migrations or work.
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(LATEST_SCHEMA_VERSION).toBeGreaterThan(51);
+		} finally {
+			persisted.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 /** Remove broker-authority and v22-v24 schema objects before replaying historical DDL; missing objects are fixture errors. */
 function dropBrokerAuthoritySchema(database: Database): void {
 	for (const table of ["inbound_messages", "lane_jobs", "work_attempt_runtime", "monitor_events", "authored_outputs"])

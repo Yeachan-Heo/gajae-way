@@ -2351,6 +2351,7 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 		id: "queued-turn",
 		verb: "chat.send",
 		params: {
+			messageId: "queued-for-restart",
 			origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
 			text: "wait through restart",
 			engagement: { mentioned: false, group: false, authorId: "p2" },
@@ -2361,6 +2362,18 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	expect(responses).toBe(1);
 	expect(client.frames.some((frame) => frame.id === "prepare-restart")).toBe(false);
 
+	const assertNotDrained = async (id: string) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "ops.cancelInbound",
+			params: { restartId: "restart-602", messageIds: ["queued-for-restart"] },
+		});
+		await client.waitForFrame(id);
+		expect(client.frames.find((frame) => frame.id === id)?.error?.message).toContain("not ready for cancellation");
+	};
+	await assertNotDrained("cancel-during-turn");
 	releaseTurn();
 	await waitFrame(client.frames, "active-turn");
 	for (
@@ -2377,6 +2390,7 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	);
 	if (!replyDelivery || replyDelivery.type !== "event" || !replyDelivery.payload.deliveryId)
 		throw new Error("terminal reply delivery was not broadcast");
+	await assertNotDrained("cancel-before-confirm");
 	client.send({
 		v: "0.1",
 		type: "request",

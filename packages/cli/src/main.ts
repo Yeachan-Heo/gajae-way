@@ -9,6 +9,7 @@ import type {
 	MonitorRecord,
 	MonitorScheduleProjection,
 	MonitorUpdateParams,
+	OpsCancelInboundParams,
 	OpsCycleParams,
 	OpsCycleResult,
 	OpsDeliveriesParams,
@@ -42,6 +43,7 @@ import {
 	OPS_HOLDS_MAX_LIMIT,
 	originKey,
 	ProtocolError,
+	parseOpsCancelInboundParams,
 	SESSION_LIST_MAX_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 	WORK_PROGRESS_MAX_LIMIT,
@@ -546,7 +548,21 @@ export function sloExitCode(result: OpsSloResult): number {
 }
 
 const OPS_USAGE =
-	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|holds [--offset N] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
+	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|holds [--offset N] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|cancel-inbound --restart-id ID --message-id ID [--message-id ID ...]|restart-stack [--status|--recover --confirm-service-manager-settled]";
+
+function parseOpsCancelInboundArgs(args: readonly string[]): OpsCancelInboundParams {
+	let restartId: string | undefined;
+	const messageIds: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const flag = args[index];
+		const value = args[++index];
+		if (!value || value.startsWith("--")) throw new Error(OPS_USAGE);
+		if (flag === "--restart-id" && restartId === undefined) restartId = value;
+		else if (flag === "--message-id") messageIds.push(value);
+		else throw new Error(OPS_USAGE);
+	}
+	return parseOpsCancelInboundParams({ restartId, messageIds });
+}
 
 const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json] (1-300 seconds)";
 
@@ -998,14 +1014,24 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, path] = parsed.rest;
 				if (
 					command === undefined ||
-					!["backup", "deliveries", "holds", "redeliver", "integrity", "slo", "cycle", "restart-stack"].includes(
-						command,
-					)
+					![
+						"backup",
+						"deliveries",
+						"holds",
+						"redeliver",
+						"integrity",
+						"slo",
+						"cycle",
+						"cancel-inbound",
+						"restart-stack",
+					].includes(command)
 				)
 					throw new Error(`unknown ops command: ${command ?? "(missing)"}\n${OPS_USAGE}`);
 				const deliveries = command === "deliveries" ? parseOpsDeliveriesArgs(parsed.rest.slice(1)) : undefined;
 				const slo = command === "slo" ? parseOpsSloArgs(parsed.rest.slice(1)) : undefined;
 				const cycle = command === "cycle" ? parseOpsCycleArgs(parsed.rest.slice(1)) : undefined;
+				const cancelInbound =
+					command === "cancel-inbound" ? parseOpsCancelInboundArgs(parsed.rest.slice(1)) : undefined;
 				if (command === "restart-stack") {
 					// Deliberately socket-free: the reason to run this is a gateway that
 					// has to come back, so it must not need the gateway to answer first.
@@ -1158,6 +1184,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						else for (const line of renderDeliveries(result)) console.log(line);
 					} else if (redeliverParams)
 						console.log(JSON.stringify(await client.request("ops.redeliver", redeliverParams)));
+					else if (cancelInbound) console.log(JSON.stringify(await client.opsCancelInbound(cancelInbound)));
 					else if (command === "integrity") console.log(JSON.stringify(await client.request("ops.integrity")));
 					else if (cycle) {
 						const result = await readCycle(client, cycle.params, cycle.waitMs);

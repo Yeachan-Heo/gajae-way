@@ -722,9 +722,29 @@ test("a saturated CLI pool times out only the queued call and never marks the br
 	hold = true;
 	const commands = Array.from({ length: 4 }, () => value.cli(["sdk", "session", "list"], { timeoutMs: 500 }));
 	await eventually(() => active === 4);
-	await expect(value.cli(["sdk", "session", "list"], { timeoutMs: 5 })).rejects.toBeInstanceOf(
-		GjcCommandQueueTimeoutError,
-	);
+	const queued = value
+		.cli(["sdk", "request", "--op", "session.create", "--args", '{"text":"private-prompt"}'], {
+			timeoutMs: 500,
+			queueTimeoutMs: 5,
+		})
+		.catch((error: unknown) => error);
+	// Delay timer handling beyond its budget to distinguish actual waiting from the timeout setting.
+	const blockUntil = Date.now() + 40;
+	while (Date.now() < blockUntil) {}
+	const timeout = await queued;
+	expect(timeout).toBeInstanceOf(GjcCommandQueueTimeoutError);
+	if (!(timeout instanceof GjcCommandQueueTimeoutError)) throw new Error("expected queue timeout");
+	expect(timeout.timeoutMs).toBe(5);
+	expect(timeout.timeoutMs).not.toBe(500);
+	expect(timeout.queueWaitMs).toBeGreaterThanOrEqual(40);
+	expect(timeout.message).toContain("gjc command queue timed out after 5ms (local CLI pool saturated)");
+	expect(timeout.message).toContain(`queueWaitMs=${timeout.queueWaitMs}`);
+	expect(timeout.cliSubcommand).toBe("sdk request");
+	expect(timeout.operation).toBe("session.create");
+	expect(timeout.message).toContain('cliSubcommand="sdk request"');
+	expect(timeout.message).not.toContain("--args");
+	expect(timeout.message).not.toContain("private-prompt");
+	expect(timeout.message).not.toContain("--agent-dir");
 	expect(value.isAvailable).toBe(true);
 	expect(outages).toEqual([]);
 	hold = false;
