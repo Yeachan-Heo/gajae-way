@@ -684,7 +684,10 @@ function classifyBrokerReplacementEvidence(receipt: unknown, restartId: string):
 		const entry = step as Record<string, unknown>;
 		if (entry.label === "dev.gajaeway.broker") {
 			brokerStep = entry;
-			if (entry.result === "ok") brokerVerified = true;
+			// Base producers verified broker restore before recording the recovered marker
+			// while keeping the terminal step result failed.
+			if (entry.result === "ok" || (entry.result === "failed" && entry.brokerRecoveryState === "recovered"))
+				brokerVerified = true;
 		} else if (entry.label === "dev.gajaeway.gateway" && entry.result === "ok") {
 			gatewayVerified = true;
 		}

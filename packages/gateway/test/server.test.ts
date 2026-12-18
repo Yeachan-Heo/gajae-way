@@ -4954,6 +4954,122 @@ test("gateway releases the restart drain for a recovered-broker receipt with a v
 	}
 });
 
+test("owner handoff transfers a base recovered-broker receipt while retaining the committed fence", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-base-recovered-handoff-"));
+	const ownerOrigin = { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } as const;
+	const restartId = "base-recovered-handoff";
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+		ownerTarget: { origin: ownerOrigin },
+	};
+	let exitCode: number | undefined;
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "unexpected dispatch during base recovered handoff",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		exitProcess: (code) => {
+			exitCode = code;
+		},
+		ownerRestartSupervisorWaitMs: 20,
+		ownerRestartSupervisorCancelWaitMs: 1_000,
+		ownerRestartDrainWaitMs: 300,
+	});
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-base-recovered",
+			verb: "gateway.restart.prepare",
+			params: { restartId, waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-base-recovered");
+		expect(client.frames.find((frame) => frame.id === "prepare-base-recovered")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		await writeFile(
+			join(directory, "restart-stack.json"),
+			JSON.stringify({
+				id: restartId,
+				trigger: "update",
+				state: "failed",
+				drainPrepared: true,
+				steps: [
+					{
+						label: "dev.gajaeway.broker",
+						result: "failed",
+						detail:
+							"persona turn delivery was not confirmed before the restart drain deadline; broker recovered and verified",
+						brokerRecoveryState: "recovered",
+					},
+					{ label: "dev.gajaeway.gateway", result: "skipped" },
+				],
+			}),
+			{ mode: 0o600 },
+		);
+		client.send({ v: "0.1", type: "request", id: "status-held", verb: "gateway.status" });
+		await client.waitForFrame("status-held");
+		const readiness = client.frames.find((frame) => frame.id === "status-held")?.result.readiness;
+		expect(readiness.ready).toBe(false);
+		expect(readiness.failure).toMatchObject({ code: "restart_drain_held" });
+		expect(readiness.failure.detail).toContain(`id=${restartId}`);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "owner-restart",
+			verb: "chat.send",
+			params: {
+				origin: ownerOrigin,
+				text: "/restart",
+				engagement: { mentioned: false, group: false, authorId: "owner" },
+			},
+		});
+		await client.waitForFrame("owner-restart");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.restart.superseded");
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(client.frames.some((frame) => frame.type === "event" && frame.event === "gateway.restart.superseded")).toBe(
+			true,
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "transfer-base-recovered",
+			verb: "gateway.restart.transfer",
+			params: { restartId },
+		});
+		await client.waitForFrame("transfer-base-recovered");
+		expect(client.frames.find((frame) => frame.id === "transfer-base-recovered")?.result).toEqual({
+			transferred: true,
+		});
+		for (let attempt = 0; attempt < 400 && exitCode === undefined; attempt++) await Bun.sleep(5);
+		expect(exitCode).toBe(75);
+	} finally {
+		client.close();
+	}
+});
+
 async function assertBrokerProvisionExit4LiveFence(
 	client: Awaited<ReturnType<typeof connect>>,
 	restartId: string,
