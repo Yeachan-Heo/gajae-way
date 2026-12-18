@@ -760,6 +760,94 @@ test("observer snapshot: resumed host startup idle checkpoint is not an autonomo
 	expect(port.tailsOf(sessionId)).toHaveLength(0);
 });
 
+test("observer snapshot: prior-host discovery start does not complete against a resumed host's idle state", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	port.setSessionState(sessionId, { live: true });
+	port.setHostIncarnation(sessionId, "host-h1");
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "discovery observer was not attached before the snapshot wait").toBeDefined();
+	tail!.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false });
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_autonomous_start ")),
+		"observed autonomous start was not handled",
+	);
+	// The same session resumes on a new host with unchanged epoch/generation and goes idle.
+	port.setHostIncarnation(sessionId, "host-h2");
+	port.setActivity(sessionId, "idle", Date.now());
+	gate.resolve();
+	await recovering;
+	expect(noticeTimers).toHaveLength(0);
+	expect(logs.some((line) => line.startsWith("agent_run_notice_"))).toBe(false);
+	expect(database!.inbox.hasPendingAgentRunNotice(origin!.key)).toBe(false);
+});
+
+test("observer snapshot: pending completion replay defers while running jobs are active", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer was not attached before the snapshot wait").toBeDefined();
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origin!.key}`) !== undefined,
+		"observed autonomous end was not recorded durably",
+	);
+	await manager.stop();
+	gate.resolve();
+	await recovering;
+	// On restart, a background job is still active: replay must retain the pending marker.
+	port.setSessionState(sessionId, { live: true });
+	port.hostJobs.set(sessionId, [{ id: "background", type: "task", label: "running" }]);
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	port.observerSnapshot = async () => new Map();
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(logs.some((line) => line.startsWith("agent_run_notice_deferred ") && line.includes("jobs=1"))).toBe(true);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	// Once the background job finishes, a later recovery replays the retained completion.
+	port.hostJobs.set(sessionId, []);
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
+});
+
 test("observer snapshot: confirmed host exit without activity consumes proven snapshot completion", async () => {
 	const port = new CountingReadPort();
 	const [origin] = await restartIdlePopulation(port, 1);
@@ -778,6 +866,7 @@ test("observer snapshot: confirmed host exit without activity consumes proven sn
 		},
 	});
 	port.setSessionState(send.sessionId, { live: true });
+	port.setHostIncarnation(send.sessionId, "host-a");
 	const gate = Promise.withResolvers<void>();
 	let listing = false;
 	let completedAt = 0;
@@ -799,7 +888,7 @@ test("observer snapshot: confirmed host exit without activity consumes proven sn
 	);
 	completedAt = Date.now();
 	port.setSessionState(send.sessionId, { live: false });
-	port.liveness = async () => ({ live: false, disowned: false });
+	port.liveness = async () => ({ live: false, disowned: false, hostIncarnation: "host-a" });
 	gate.resolve();
 	await recovering;
 	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(true);

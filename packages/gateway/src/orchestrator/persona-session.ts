@@ -3257,7 +3257,7 @@ class OriginActor {
 
 	async recover(): Promise<void> {
 		this.#recoveryScanned = true;
-		this.#replayPendingAutonomousCompletion();
+		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
 		const turns = this.#manager.database.inbox.nonterminalTurns(this.originKey);
@@ -5528,8 +5528,8 @@ class OriginActor {
 		)
 			return false;
 		if (
-			evidence.hostIncarnation !== undefined &&
-			live.hostIncarnation !== undefined &&
+			evidence.hostIncarnation === undefined ||
+			live.hostIncarnation === undefined ||
 			evidence.hostIncarnation !== live.hostIncarnation
 		)
 			return false;
@@ -5577,7 +5577,7 @@ class OriginActor {
 		if (!observer) return true;
 		observer.discovery = false;
 		observer.active = true;
-		this.#observerLifecycle("agent_end");
+		await this.#observerLifecycle("agent_end");
 		const persisted = await this.#persistObserverNoticeBeforeClose(observer);
 		await this.#closeObserver("host_terminated");
 		return persisted;
@@ -5706,7 +5706,7 @@ class OriginActor {
 			if (!observer) return true;
 			observer.discovery = false;
 			if (active || completedWhileDiscovering) observer.active = true;
-			if (completedWhileDiscovering) this.#observerLifecycle("agent_end");
+			if (completedWhileDiscovering) await this.#observerLifecycle("agent_end");
 			// Nothing was watching while the gateway was down.
 			if (owedHere) observer.lost = true;
 			await this.sweepObserver(this.#manager.now());
@@ -5795,14 +5795,32 @@ class OriginActor {
 		);
 	}
 
-	#observerLifecycle(kind: "agent_start" | "agent_end" | "agent_failed", correlated = false, inferred = false): void {
+	async #observerLifecycle(
+		kind: "agent_start" | "agent_end" | "agent_failed",
+		correlated = false,
+		inferred = false,
+	): Promise<void> {
 		const observer = this.#observer;
 		if (!observer) return;
 		if (kind === "agent_start") {
 			if (!correlated) {
 				observer.active = true;
 				observer.tail?.setObserving(true);
-				this.#recordObserverDiscoveryActive(observer.sessionId, observer.epoch, this.#manager.now());
+				const activeAt = this.#manager.now();
+				let hostIncarnation: string | undefined;
+				if (this.#observerDiscoveryPending && this.#observerDiscoveryTurnSerial === this.#turnSerial) {
+					try {
+						const live = await this.#manager.port.liveness?.({
+							sessionId: observer.sessionId,
+							repo: this.#manager.repo,
+						});
+						if (live?.live === true && !live.disowned) hostIncarnation = live.hostIncarnation;
+					} catch {
+						/* Unknown host provenance fails closed for discovery completion. */
+					}
+					if (this.#observer !== observer) return;
+				}
+				this.#recordObserverDiscoveryActive(observer.sessionId, observer.epoch, activeAt, hostIncarnation);
 				this.#manager.log(`agent_run_autonomous_start origin=${this.originKey} session=${observer.sessionId}`);
 			}
 			return;
@@ -5965,7 +5983,7 @@ class OriginActor {
 	}
 
 	/** Replay an observed autonomous end that was durably recorded before a restart. */
-	#replayPendingAutonomousCompletion(): void {
+	async #replayPendingAutonomousCompletion(): Promise<void> {
 		const key = pendingAutonomousCompletionKey(this.originKey);
 		const raw = this.#manager.database.core.metaGet(key);
 		if (raw === undefined) return;
@@ -5996,6 +6014,22 @@ class OriginActor {
 		const owedKey = agentRunOwedKey(this.originKey);
 		const owedOpRef = agentRunOwedOpRef(this.#manager.database.core.metaGet(owedKey), pending.sessionId, pending.epoch);
 		if (owedOpRef !== undefined && this.#owedTurnUnsettled(owedOpRef)) return;
+		if (this.#manager.port.runningJobs) {
+			try {
+				const jobs = await this.#manager.port.runningJobs({
+					sessionId: pending.sessionId,
+					repo: this.#manager.repo,
+				});
+				if (jobs?.length) {
+					this.#manager.log(
+						`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} jobs=${jobs.length}`,
+					);
+					return;
+				}
+			} catch {
+				/* An unavailable job report must not indefinitely suppress the notice. */
+			}
+		}
 		try {
 			this.#enqueueAgentRunReport(pending.sessionId, pending.batchId, owedOpRef !== undefined, "agent_end");
 		} catch (error) {
@@ -6095,7 +6129,7 @@ class OriginActor {
 				observer.tail?.setObserving(true);
 			}
 			if ((!observer.tail || observer.lost) && observer.active && !active && !this.#current)
-				this.#observerLifecycle("agent_end", false, true);
+				await this.#observerLifecycle("agent_end", false, true);
 			if (
 				(!observer.tail || observer.lost) &&
 				observer.firstEndAt === undefined &&
@@ -6111,7 +6145,7 @@ class OriginActor {
 				// goes through the notice delay, so a continuation that is only about to
 				// start supersedes it with its own lifecycle (#993).
 				observer.active = true;
-				this.#observerLifecycle("agent_end", false, true);
+				await this.#observerLifecycle("agent_end", false, true);
 			}
 		} catch {
 			/* Liveness unavailable: retain observation until the hard cap. */
@@ -6191,7 +6225,7 @@ class OriginActor {
 									this.#observer.epoch === epoch &&
 									this.#observer.generation === generation)
 							)
-								this.#observerLifecycle(kind, correlated);
+								await this.#observerLifecycle(kind, correlated);
 							else if (
 								!observer &&
 								!correlated &&
@@ -7589,7 +7623,7 @@ class OriginActor {
 			// Evidence received from this broker generation stays valid after its relay
 			// died; a generation fence already discarded anything older.
 			if (bound.brokerGeneration === this.#manager.brokerGeneration)
-				for (const kind of early) this.#observerLifecycle(kind);
+				for (const kind of early) await this.#observerLifecycle(kind);
 		}
 		try {
 			if (!observing) await bound.tail?.close();
