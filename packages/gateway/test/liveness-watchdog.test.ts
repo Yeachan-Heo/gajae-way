@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { advanceWatchdogState } from "../src/liveness-watchdog";
+import { advanceWatchdogState, installStartupWatchdog } from "../src/liveness-watchdog";
 
 const watchdogModule = join(import.meta.dir, "../src/liveness-watchdog.ts");
 
@@ -56,6 +56,36 @@ test("a serviced event loop is never killed and the watchdog does not hold the p
 	expect(result.exitCode).toBe(0);
 	expect(result.stdout).toContain("done");
 	expect(result.stderr).not.toContain("event_loop_stalled");
+});
+
+test("the startup watchdog fires on a never-settling boot and can be disposed", async () => {
+	let fired = 0;
+	const neverSettling = new Promise<void>(() => {});
+	const outcome = await Promise.race([
+		neverSettling.then(() => "settled"),
+		new Promise<string>((resolve) => {
+			const dispose = installStartupWatchdog({
+				deadlineMs: 20,
+				onTimeout: () => {
+					dispose();
+					fired++;
+					resolve("timed_out");
+				},
+			});
+		}),
+	]);
+	expect(outcome).toBe("timed_out");
+	expect(fired).toBe(1);
+
+	const cancelled = installStartupWatchdog({
+		deadlineMs: 20,
+		onTimeout: () => {
+			fired++;
+		},
+	});
+	cancelled();
+	await Bun.sleep(50);
+	expect(fired).toBe(1);
 });
 
 test("a whole-process suspension longer than the deadline is not a stall", () => {

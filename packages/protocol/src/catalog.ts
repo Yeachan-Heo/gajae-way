@@ -63,6 +63,14 @@ export interface AdapterOwnersResult {
 	readonly ownerIds?: readonly string[];
 }
 
+/**
+ * Maximum pre-listener startup window after acquiring the gateway lease. Covers
+ * the two bounded broker waits (10 minutes each) plus boot overhead while still
+ * bounding a stalled pre-bind startup: status probes fail past it and the
+ * daemon boot watchdog exits for a supervisor restart.
+ */
+export const GATEWAY_STARTING_GRACE_MS = 25 * 60_000;
+
 export type GatewayRestartExitCause =
 	| "running"
 	| "shutdown"

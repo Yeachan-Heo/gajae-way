@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { exitOnLeaseHeld, LeaseError, LeaseHeldError } from "@gajae-gateway/home";
-
 import { installStructuredLogging } from "@gajae-gateway/log";
+import { GATEWAY_STARTING_GRACE_MS } from "@gajae-gateway/protocol";
 import { type BootedGateway, bootGateway } from "./boot";
 import { runBrokerAgentCommand } from "./broker-agent/command";
 import { runBrokerHost } from "./broker-host";
@@ -9,7 +9,7 @@ import { gatewayHome, loadConfig } from "./config";
 import { checkConfigFile, configCheckExitCode, defaultConfigPath, renderConfigCheck } from "./config-check";
 import { DEFAULT_EXIT_WRITER, installExitReporter } from "./exit-report";
 import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
-import { installLivenessWatchdog } from "./liveness-watchdog";
+import { installLivenessWatchdog, installStartupWatchdog } from "./liveness-watchdog";
 import { assertNoRestoreJournal } from "./offline";
 import { runCensus } from "./ops/census";
 import { runCutover } from "./ops/cutover";
@@ -133,10 +133,13 @@ if (command === "config" && args[0] === "check") {
 				cause !== "uncaught_exception" &&
 				cause !== "unhandled_rejection" &&
 				cause !== "unexpected_exit" &&
-				cause !== "event_loop_stalled"
+				cause !== "event_loop_stalled" &&
+				cause !== "boot_failure"
 			)
 				return;
-			const stopReason = typeof detail === "string" ? detail : detail instanceof Error ? detail.message : null;
+			const raw = typeof detail === "string" ? detail : detail instanceof Error ? detail.message : null;
+			// Match the exit-report path: never persist a raw fatal message that may carry a credential.
+			const stopReason = raw === null ? null : sanitizeDiagnostic(raw) || null;
 			recordGatewayStop(gatewayHome(), { pid: process.pid, exitCause: cause, stopReason });
 		},
 	});
@@ -157,11 +160,27 @@ if (command === "config" && args[0] === "check") {
 		setTimeout(exit, SHUTDOWN_DEADLINE_MS);
 		void booted.stop("broker unreachable").then(exit, exit);
 	};
+	let cancelStartupWatchdog: (() => void) | undefined;
 	try {
+		// A boot that never reaches the listener still holds the lease; bound it end to end
+		// so the process exits for the supervisor instead of looking healthy as `starting` forever.
+		cancelStartupWatchdog = installStartupWatchdog({
+			onTimeout: () => {
+				reporter.report(
+					"boot_failure",
+					`gateway startup exceeded ${GATEWAY_STARTING_GRACE_MS}ms; exiting for supervisor restart`,
+					1,
+				);
+				disposeLogging();
+				process.exit(1);
+			},
+		});
 		const server = await bootGateway({
 			stdio,
 			broker: { onLiveOutageExceeded },
 		});
+		cancelStartupWatchdog();
+		cancelStartupWatchdog = undefined;
 		booted = server;
 		// A wedged main thread never exits on its own, so Restart=always never fires (#615).
 		installLivenessWatchdog();
@@ -194,6 +213,8 @@ if (command === "config" && args[0] === "check") {
 		process.once("SIGINT", () => shutdown("SIGINT"));
 		process.once("SIGTERM", () => shutdown("SIGTERM"));
 	} catch (error) {
+		cancelStartupWatchdog?.();
+		cancelStartupWatchdog = undefined;
 		if (error instanceof LeaseHeldError) exitOnLeaseHeld(error);
 		const detail =
 			error instanceof LeaseError

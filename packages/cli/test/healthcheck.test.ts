@@ -2,8 +2,13 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, writeGatewayStoppingMarker } from "@gajae-gateway/home";
-import { GATEWAY_STOPPING_GRACE_MS, probeGatewayStatus, readGatewayStatus } from "../src/gateway-status";
+import { acquireLease, homeLayout, writeGatewayStoppingMarker } from "@gajae-gateway/home";
+import {
+	GATEWAY_STARTING_GRACE_MS,
+	GATEWAY_STOPPING_GRACE_MS,
+	probeGatewayStatus,
+	readGatewayStatus,
+} from "../src/gateway-status";
 import {
 	decideHealthcheck,
 	HEALTHCHECK_FAILURE_THRESHOLD,
@@ -45,6 +50,30 @@ test("status probe reports a live booting gateway as degraded starting instead o
 	expect(probe.status?.lifecycle).toBe("starting");
 });
 
+test("status probe fails a stalled pre-listener boot past the startup grace", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-stalled-"));
+	lease = await acquireLease(directory, "gateway");
+	const socketPath = join(directory, "gateway.sock");
+	await writeFile(
+		homeLayout(directory).lease("gateway"),
+		`${JSON.stringify({
+			pid: process.pid,
+			token: lease.token,
+			startedAt: new Date(Date.now() - GATEWAY_STARTING_GRACE_MS - 1_000).toISOString(),
+		})}\n`,
+	);
+	const probe = await probeGatewayStatus(socketPath, directory, 1_000);
+	expect(probe.ok).toBe(false);
+	expect(probe.error).toContain("gateway starting probe timed out");
+	await expect(
+		readGatewayStatus(socketPath, directory, {
+			negotiationTimeoutMs: 50,
+			requestTimeoutMs: 50,
+			connectDeadlineMs: 50,
+		}),
+	).rejects.toThrow("gateway starting probe timed out");
+});
+
 test("CLI status emits the starting fallback and healthcheck dry-run as JSON", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-e2e-"));
 	const socketPath = join(directory, "gateway.sock");
@@ -82,6 +111,103 @@ test("CLI status emits the starting fallback and healthcheck dry-run as JSON", a
 	]);
 	expect(statusCode, statusErr).toBe(0);
 	expect(JSON.parse(statusOut.trim())).toMatchObject({ lifecycle: "starting", pid: process.pid });
+
+	const ready = Bun.spawn([process.execPath, cli, "--socket", socketPath, "status", "--ready"], {
+		cwd,
+		env,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [readyOut, readyErr, readyCode] = await Promise.all([
+		new Response(ready.stdout).text(),
+		new Response(ready.stderr).text(),
+		ready.exited,
+	]);
+	expect(readyCode, readyErr).toBe(1);
+	expect(JSON.parse(readyOut.trim())).toMatchObject({ lifecycle: "starting", readiness: { ready: false } });
+});
+
+test("CLI status --ready exits 0 only for a running readiness.ready gateway", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-ready-"));
+	const socketPath = join(directory, "gateway.sock");
+	const cli = join(import.meta.dir, "../src/main.ts");
+	const cwd = join(import.meta.dir, "../../..");
+	const env = { ...process.env, GAJAEWAY_HOME: directory };
+	let ready = false;
+	const listener = Bun.listen<{ buffer: string }>({
+		unix: socketPath,
+		socket: {
+			open(socket) {
+				socket.data = { buffer: "" };
+			},
+			data(socket, data) {
+				socket.data.buffer += Buffer.from(data).toString("utf8");
+				let newline = socket.data.buffer.indexOf("\n");
+				while (newline >= 0) {
+					const line = socket.data.buffer.slice(0, newline);
+					socket.data.buffer = socket.data.buffer.slice(newline + 1);
+					const frame = JSON.parse(line) as { type: string; id?: string };
+					if (frame.type === "hello")
+						socket.write(`${JSON.stringify({ v: "0.1", type: "negotiated", payload: { profileVersion: "v0.1" } })}\n`);
+					else if (frame.type === "request")
+						socket.write(
+							`${JSON.stringify({
+								v: "0.1",
+								type: "response",
+								id: frame.id,
+								result: {
+									profileVersion: "1.0",
+									capabilities: [],
+									pid: 123,
+									startedAt: new Date().toISOString(),
+									schemaVersion: 1,
+									readiness: {
+										ready,
+										state: ready ? "ready" : "degraded",
+										windowMs: 0,
+										failureThreshold: 0,
+										reason: null,
+										failure: null,
+									},
+									sessions: { active: 0 },
+								},
+							})}\n`,
+						);
+					newline = socket.data.buffer.indexOf("\n");
+				}
+			},
+		},
+	});
+	const spawnStatus = async () => {
+		const child = Bun.spawn([process.execPath, cli, "--socket", socketPath, "status", "--ready"], {
+			cwd,
+			env,
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+			child.exited,
+		]);
+		return { stdout, stderr, code };
+	};
+	try {
+		const notReady = await spawnStatus();
+		expect(notReady.code, notReady.stderr).toBe(1);
+		expect(JSON.parse(notReady.stdout.trim())).toMatchObject({ readiness: { ready: false } });
+		ready = true;
+		const readyResult = await spawnStatus();
+		expect(readyResult.code, readyResult.stderr).toBe(0);
+		expect(JSON.parse(readyResult.stdout.trim())).toMatchObject({ readiness: { ready: true } });
+	} finally {
+		listener.stop(true);
+	}
+});
+
+test("compose gateway healthcheck requires readiness", async () => {
+	const compose = await readFile(join(import.meta.dir, "../../../compose.yaml"), "utf8");
+	expect(compose).toContain('test: ["CMD", "gajaeway", "status", "--ready"]');
 });
 
 test("status probe still fails fast when no live lease owns the socket", async () => {

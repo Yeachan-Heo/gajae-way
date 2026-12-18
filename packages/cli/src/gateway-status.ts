@@ -1,8 +1,15 @@
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { homeLayout, type LeaseOwner, leaseHeld, readGatewayStoppingMarker, readLeaseOwner } from "@gajae-gateway/home";
-import { CAPABILITIES, type GatewayStatusResult, PROFILE_VERSION } from "@gajae-gateway/protocol";
+import {
+	CAPABILITIES,
+	GATEWAY_STARTING_GRACE_MS,
+	type GatewayStatusResult,
+	PROFILE_VERSION,
+} from "@gajae-gateway/protocol";
 import { GajaewayClient, type GajaewayClientOptions } from "@gajae-gateway/sdk";
+
+export { GATEWAY_STARTING_GRACE_MS };
 
 /** Identifies the read-only liveness client in gateway.status generation diagnostics. */
 export const STATUS_CLIENT_NAME = "gajaeway-cli-status";
@@ -20,7 +27,9 @@ export interface GatewayStatusReadOptions extends Pick<GajaewayClientOptions, "s
  * A live gateway lease without a listening socket means the process is booting
  * (for example, waiting up to 10 minutes for a recovering broker) or stopping.
  * Treating that window as a failed liveness probe made the healthcheck restart
- * the gateway before boot could finish (#998).
+ * the gateway before boot could finish (#998). A boot older than
+ * GATEWAY_STARTING_GRACE_MS is stalled, not legitimately starting, and fails
+ * the probe so the healthcheck can restart it.
  */
 export async function liveGatewayLease(home: string): Promise<LeaseOwner | undefined> {
 	try {
@@ -147,6 +156,12 @@ export async function readGatewayStatus(
 					);
 				return stoppingGatewayStatus(owner);
 			}
+			const startedAtMs = Date.parse(owner.startedAt);
+			const elapsedMs = Date.now() - startedAtMs;
+			if (!Number.isFinite(startedAtMs) || elapsedMs > GATEWAY_STARTING_GRACE_MS)
+				throw new Error(
+					`gateway starting probe timed out pid=${owner.pid} elapsedMs=${Number.isFinite(elapsedMs) ? Math.max(0, Math.floor(elapsedMs)) : "unknown"} graceMs=${GATEWAY_STARTING_GRACE_MS}`,
+				);
 			return bootingGatewayStatus(owner);
 		}
 	}

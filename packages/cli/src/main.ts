@@ -166,7 +166,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -188,6 +188,19 @@ export function parseArgs(args: string[]): { command?: string; rest: string[]; s
 
 function gatewayHome(): string {
 	return process.env.GAJAEWAY_HOME ?? `${process.env.HOME ?? "~"}/.gajaeway`;
+}
+
+const STATUS_USAGE = "usage: gajaeway status [--ready]";
+
+function parseStatusArgs(args: readonly string[]): { readonly requireReady: boolean } {
+	let requireReady = false;
+	for (const arg of args) {
+		if (arg === "--ready") {
+			if (requireReady) throw new Error(STATUS_USAGE);
+			requireReady = true;
+		} else throw new Error(STATUS_USAGE);
+	}
+	return { requireReady };
 }
 
 const HEALTHCHECK_USAGE = "usage: gajaeway healthcheck [--dry-run] [--json] [--timeout-ms N]";
@@ -951,10 +964,17 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 	try {
 		switch (parsed.command) {
 			case "status": {
+				const statusArgs = parseStatusArgs(parsed.rest);
 				// A live gateway lease without a listening socket is booting/stopping, not wedged.
 				// The fallback returns a degraded `starting` status with exit 0 instead of
 				// hanging until an external liveness timeout restarts the gateway (#998).
-				console.log(JSON.stringify(await readGatewayStatus(parsed.socket, gatewayHome())));
+				const status = await readGatewayStatus(parsed.socket, gatewayHome());
+				console.log(JSON.stringify(status));
+				// `--ready` is the readiness gate for service managers/Compose: the
+				// starting/stopping fallback stays available to status callers, but only a
+				// running gateway reporting readiness.ready=true is healthy.
+				if (statusArgs.requireReady && (status.lifecycle !== undefined || status.readiness?.ready !== true))
+					process.exitCode = 1;
 				break;
 			}
 			case "healthcheck": {

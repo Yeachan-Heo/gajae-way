@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -56,6 +56,49 @@ test("records starts and stops with bounded stop reasons, newest last", async ()
 	});
 	expect(stopped?.stopReason?.startsWith("owner /restart x")).toBe(true);
 	expect(stopped?.stopReason?.length).toBe(300);
+});
+
+test("fatal stop reasons are sanitized before persistence and when reading legacy history", async () => {
+	const dir = await tempHome();
+	const secret = "sk_live_1234567890abcdef";
+	recordGatewayStart(dir, {
+		bootId: "boot-secret",
+		pid: 101,
+		startedAt: "2026-12-17T00:00:00.000Z",
+		now: Date.parse("2026-12-17T00:00:00.000Z"),
+	});
+	expect(
+		recordGatewayStop(dir, {
+			pid: 101,
+			exitCause: "uncaught_exception",
+			stopReason: `fatal Authorization: Bearer ${secret} password=hunter2supersecret`,
+			now: Date.parse("2026-12-17T00:01:00.000Z"),
+		}),
+	).toBe(true);
+	const raw = await readFile(gatewayRestartHistoryPath(dir), "utf8");
+	expect(raw).not.toContain(secret);
+	expect(raw).not.toContain("hunter2supersecret");
+	const [stored] = readGatewayRestartHistory(dir);
+	expect(stored?.stopReason).not.toContain(secret);
+	expect(stored?.stopReason).toContain("[redacted]");
+
+	await writeFile(
+		gatewayRestartHistoryPath(dir),
+		JSON.stringify([
+			{
+				bootId: "legacy-secret",
+				pid: 102,
+				startedAt: "2026-12-17T00:00:00.000Z",
+				stoppedAt: "2026-12-17T00:02:00.000Z",
+				exitCause: "uncaught_exception",
+				stopReason: `Authorization: Bearer ${secret}`,
+			},
+		]),
+		"utf8",
+	);
+	const [legacy] = readGatewayRestartHistory(dir);
+	expect(legacy?.stopReason).not.toContain(secret);
+	expect(legacy?.stopReason).toContain("[redacted]");
 });
 
 test("a still-running predecessor is surfaced as unclean_exit at next boot and old history is bounded", async () => {

@@ -930,7 +930,16 @@ export class MonitorPropagator {
 					// process must not re-author concurrently. Only unclaimed events
 					// are reclaimed here (the dispatcher acquires its own lease).
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
-					if (row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
+					const legacyCompensated =
+						row.stage === "failed" &&
+						row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS &&
+						// Legacy (pre-#998) gateway_shutdown rows consumed a dispatch attempt without
+						// refunding. Compensate before cap terminalization so a pre-pointer
+						// interruption recovers; pointer-bearing rows keep their saved-operation path.
+						this.#database.transaction((tx) =>
+							this.#database.monitors.eventCompensateLegacyShutdownAttempt(tx, row.event_id),
+						);
+					if (!legacyCompensated && row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
 						// Exhausting dispatch attempts does not settle the turn they may have started.
 						const disposition = await this.#sweep.run(() => this.#exhaustedTurnDisposition(row));
 						if (disposition.kind === "hold") {

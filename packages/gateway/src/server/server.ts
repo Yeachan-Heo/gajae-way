@@ -15,6 +15,7 @@ import {
 	encodeFrame,
 	type Frame,
 	FrameDecoder,
+	GATEWAY_STARTING_GRACE_MS,
 	type HelloPayload,
 	isChatPlatform,
 	isPlatformMessageId,
@@ -380,6 +381,10 @@ export interface GatewayServerOptions {
 	readonly leaseToken?: string;
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
+	/** Test seam: pre-listener monitor startup operation; production starts the monitor runtime. */
+	readonly monitorStartup?: () => Promise<void>;
+	/** Test seam: pre-listener monitor startup deadline; production uses GATEWAY_STARTING_GRACE_MS. */
+	readonly monitorStartupDeadlineMs?: number;
 }
 interface InboundContext {
 	readonly turnId: string;
@@ -767,6 +772,36 @@ async function markGatewayStopping(options: GatewayServerOptions): Promise<void>
 	}
 }
 
+function disposeFailedStartup(runtime: Runtime): void {
+	clearInterval(runtime.reconcileTimer);
+	clearInterval(runtime.deliverySweepTimer);
+	clearInterval(runtime.panelExpirySweepTimer);
+	clearInterval(runtime.stallTimer);
+	clearInterval(runtime.contextMaintenanceTimer);
+	clearInterval(runtime.memoryOpsCleanupTimer);
+	runtime.stopRetention();
+	runtime.monitorRuntime.cancel();
+}
+
+async function awaitMonitorStartup(runtime: Runtime, options: GatewayServerOptions): Promise<void> {
+	const deadlineMs = options.monitorStartupDeadlineMs ?? GATEWAY_STARTING_GRACE_MS;
+	const startup = (options.monitorStartup ?? (() => runtime.monitorRuntime.start()))();
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	try {
+		await Promise.race([
+			startup,
+			new Promise<never>((_resolve, reject) => {
+				timer = setTimeout(() => {
+					runtime.monitorRuntime.cancel();
+					reject(new Error(`gateway monitor startup deadline exceeded after ${deadlineMs}ms`));
+				}, deadlineMs);
+			}),
+		]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
 export async function startUnixServer(options: GatewayServerOptions): Promise<GatewayServer> {
 	try {
 		await unlink(options.config.socketPath);
@@ -774,8 +809,13 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 		if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
 	}
 	const runtime = createRuntime(options);
-	void runtime.memory.initialize();
-	await runtime.monitorRuntime.start();
+	try {
+		void runtime.memory.initialize();
+		await awaitMonitorStartup(runtime, options);
+	} catch (error) {
+		disposeFailedStartup(runtime);
+		throw error;
+	}
 	// Catch-up admissions must supersede stale unattempted slots before recovery dispatches them.
 	void runtime.monitors.reconcile();
 	let stopping = false;

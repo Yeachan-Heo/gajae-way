@@ -1162,6 +1162,30 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.run(tx, eventId);
 	}
 
+	/**
+	 * Pre-#998 gateway_shutdown rows persisted a failed event without refunding the
+	 * dispatch attempt. Compensate once per failure row before cap terminalization;
+	 * pointer-bearing rows keep their saved-operation checks and are left untouched.
+	 */
+	eventCompensateLegacyShutdownAttempt(tx: WriteTx, eventId: string): boolean {
+		if (this.#core.metaGet(`monitor_authoring_turn:${eventId}`) !== undefined) return false;
+		const latest = this.#db
+			.prepare("SELECT rowid, code FROM monitor_failures WHERE event_id = ? ORDER BY rowid DESC LIMIT 1")
+			.get(eventId) as { rowid: number; code: string } | undefined;
+		if (latest?.code !== "gateway_shutdown") return false;
+		const markerKey = `monitor_legacy_shutdown_refund:${eventId}`;
+		const marker = String(latest.rowid);
+		if (this.#core.metaGet(markerKey) === marker) return false;
+		const changed = this.#db
+			.prepare(
+				"UPDATE monitor_events SET dispatch_attempts = CASE WHEN dispatch_attempts > 0 THEN dispatch_attempts - 1 ELSE 0 END WHERE event_id = ? AND stage = 'failed' AND dispatch_attempts > 0",
+			)
+			.run(tx, eventId).changes;
+		if (changed === 0) return false;
+		this.#core.metaSet(markerKey, marker);
+		return true;
+	}
+
 	eventDispatchAttempts(eventId: string): number {
 		return (
 			(
@@ -1539,6 +1563,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
+			this.#core.metaDelete(`monitor_legacy_shutdown_refund:${event_id}`);
 		}
 		const slots = this.#db
 			.prepare(

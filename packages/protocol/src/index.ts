@@ -31,6 +31,7 @@ export {
 	type EventName,
 	type FunctionalReadinessCategory,
 	type FunctionalReadinessFailure,
+	GATEWAY_STARTING_GRACE_MS,
 	type GatewayHoldReport,
 	type GatewayReadinessResult,
 	type GatewayRestartExitCause,

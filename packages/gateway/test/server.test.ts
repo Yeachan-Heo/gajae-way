@@ -415,6 +415,39 @@ test("gateway.status stays responsive while monitor authoring is in flight (#998
 	}
 });
 
+test("pre-listener monitor startup rejects a never-settling boot at the startup deadline (#998)", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-startup-deadline-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	try {
+		const sessionPort = sessionPortFromResponder({ respond: async () => "mock reply" });
+		const started = performance.now();
+		await expect(
+			startUnixServer({
+				config,
+				database,
+				sessionPort,
+				onStop: () => database.close(),
+				monitorStartup: () => new Promise<void>(() => {}),
+				monitorStartupDeadlineMs: 25,
+			}),
+		).rejects.toThrow("gateway monitor startup deadline exceeded");
+		expect(performance.now() - started).toBeLessThan(1_000);
+		await expect(stat(config.socketPath)).rejects.toThrow();
+	} finally {
+		database.close();
+	}
+});
+
 test("chat.send validates image inputs before acceptance and rejects images attached to control commands", async () => {
 	const { client, database, sessionPort } = await startDeliveryServer();
 	const image = await makePromptImage();

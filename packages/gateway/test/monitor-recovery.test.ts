@@ -1373,6 +1373,81 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
 	});
 
+	test("upgrade compensates a legacy capped gateway_shutdown row without a saved pointer (#998)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(
+				tx,
+				eventId,
+				"gateway_shutdown",
+				"dispatch interrupted by gateway shutdown (gateway_shutdown): legacy stop",
+			);
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		await propagator.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("legacy capped gateway_shutdown compensation is idempotent per failure row (#998)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown interruption");
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 1);
+	});
+
+	test("a capped gateway_shutdown row with a saved operation keeps saved-operation recovery (#998)", async () => {
+		let turns = 0;
+		const {
+			propagator,
+			monitor,
+			database: db,
+			sessionPort,
+		} = await harness(async () => {
+			turns++;
+			throw new Error("saved operation must be harvested, not resent");
+		});
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		const opRef = "legacy-saved-authoring-turn";
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown interruption");
+			db.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId: "s1", opRef, eventIds: [eventId] }),
+			);
+		});
+		sessionPort.seedOperation(opRef, "s1", "terminal_ok", JSON.stringify([{ eventId, note: "recovered" }]));
+		await propagator.reconcile();
+		expect(turns).toBe(0);
+		expect(stage(db, eventId)).toBe("authored_no_delivery");
+		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+	});
+
 	test("a late response after shutdown drain keeps the authoring-turn pointer for recovery (#743)", async () => {
 		let release: (() => void) | undefined;
 		const parked = new Promise<void>((resolve) => {

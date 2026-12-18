@@ -1,3 +1,4 @@
+import { GATEWAY_STARTING_GRACE_MS } from "@gajae-gateway/protocol";
 import { renderExitReport } from "./exit-report";
 
 /** A main thread that serviced no timer for this long is wedged, not busy (#615). */
@@ -7,6 +8,28 @@ const BEAT_MS = 1_000;
 export interface LivenessWatchdogOptions {
 	readonly stallMs?: number;
 	readonly beatMs?: number;
+}
+
+export interface StartupWatchdogOptions {
+	readonly deadlineMs?: number;
+	readonly onTimeout: () => void;
+}
+
+/**
+ * End-to-end boot deadline: a pre-listener boot that never settles (for example,
+ * an unresponsive filesystem wait during monitor activation) leaves the lease
+ * held and no socket bound. The daemon exits on expiry so the service manager
+ * can restart it; the status probe independently fails past the same grace.
+ */
+export function installStartupWatchdog(options: StartupWatchdogOptions): () => void {
+	const deadlineMs = options.deadlineMs ?? GATEWAY_STARTING_GRACE_MS;
+	const timer = setTimeout(options.onTimeout, deadlineMs);
+	let disposed = false;
+	return () => {
+		if (disposed) return;
+		disposed = true;
+		clearTimeout(timer);
+	};
 }
 
 interface WatchdogState {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GatewayRestartExitCause, GatewayRestartRecord } from "@gajae-gateway/protocol";
+import { sanitizeDiagnostic } from "./orchestrator/rebind";
 
 /** Durable gateway process generation history; bounded so status reads stay O(1). */
 export const GATEWAY_RESTART_HISTORY_FILE = "gateway-restarts.json";
@@ -28,7 +29,7 @@ export function gatewayRestartHistoryPath(home: string): string {
 
 function cleanReason(value: unknown): string | null {
 	if (typeof value !== "string") return null;
-	const cleaned = value
+	const cleaned = sanitizeDiagnostic(value)
 		.replace(/[\r\n\0]+/g, " ")
 		.trim()
 		.slice(0, STOP_REASON_MAX);
@@ -51,7 +52,7 @@ function validRecord(value: unknown): GatewayRestartRecord | undefined {
 		startedAt: row.startedAt,
 		stoppedAt: row.stoppedAt as string | null,
 		exitCause: row.exitCause as GatewayRestartExitCause,
-		stopReason: row.stopReason as string | null,
+		stopReason: cleanReason(row.stopReason),
 	};
 }
 
