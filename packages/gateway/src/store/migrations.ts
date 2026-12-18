@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 50;
+export const LATEST_SCHEMA_VERSION = 51;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1144,6 +1144,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(50, new Date().toISOString());
+		});
+	}
+	if (current < 51) {
+		// Native continuous-coverage checkpoints persist monitor metadata that schema-50
+		// binaries reject and can terminalize during recovery, so fence them explicitly.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(51, new Date().toISOString());
 		});
 	}
 }

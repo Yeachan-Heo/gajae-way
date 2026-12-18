@@ -496,6 +496,22 @@ test("reportTo defaults to channelTarget.origin and follows channelTarget update
 	}
 });
 
+test("registry.add returns the same createdAt that is persisted", async () => {
+	const { home, database } = await openTestStore();
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "consistent-created-at",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["created.at.test"],
+		});
+		expect(registry.get(monitor.monitorId)?.createdAt).toBe(monitor.createdAt);
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
 test("reportTo remains unset for a non-conversation channelTarget", async () => {
 	const { home, database } = await openTestStore();
 	try {
