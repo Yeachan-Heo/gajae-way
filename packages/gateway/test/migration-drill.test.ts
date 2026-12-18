@@ -725,7 +725,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("migrations 46, 47, and 55 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 46, 47, and 56 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -786,11 +786,11 @@ test("migrations 46, 47, and 55 are idempotent when a partially upgraded databas
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }]);
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -829,6 +829,39 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 				{ name: "monitor_delivery_facts" },
 				{ name: "monitor_fact_reservations" },
 			]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 56", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v55-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"DROP INDEX recall_snippets_dedupe_key; ALTER TABLE recall_snippets DROP COLUMN dedupe_key; DELETE FROM schema_migrations WHERE version >= 56;",
+			);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT 1 FROM pragma_table_info('recall_snippets') WHERE name = 'dedupe_key'").get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'").get(),
+			).toBeTruthy();
 		} finally {
 			after.close();
 		}

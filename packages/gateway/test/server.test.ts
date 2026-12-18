@@ -1657,6 +1657,70 @@ test("ops.redeliver requeues expired rows by id or since and immediately publish
 	client.close();
 });
 
+test("chat.preflight checks allowed and denied Slack DMs without recording or dispatch", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-chat-preflight-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "allowlist",
+		mentionAllowlist: ["allowed"],
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = new ScriptedSessionPort({ onBind: (input) => bindWorkFixture(input.originKey, input.epoch) });
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await waitFor(client.frames, 1);
+	const inspection = new Database(config.dbPath, { readonly: true });
+	try {
+		const snapshot = () => {
+			const tables = inspection.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as {
+				name: string;
+			}[];
+			return tables.map(({ name }) => ({
+				name,
+				rows: inspection.query(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all(),
+			}));
+		};
+		const before = snapshot();
+		for (const [authorId, trust, engaged] of [
+			["allowed", "member", true],
+			["intruder", "member", false],
+			["allowed", "guest", false],
+			["allowed", "unverified", false],
+		] as const) {
+			const id = `${authorId}-${trust}`;
+			client.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "chat.preflight",
+				params: {
+					origin: { platform: "slack", kind: "dm", conversationId: "D1", peerId: authorId },
+					engagement: { mentioned: false, group: false, authorId, trust },
+				},
+			});
+			await waitFrame(client.frames, id);
+			expect(client.frames.find((frame) => frame.id === id)).toMatchObject({
+				result: { engaged },
+			});
+		}
+		expect(snapshot()).toEqual(before);
+		expect(sessionPort.binds).toEqual([]);
+		expect(sessionPort.sends).toEqual([]);
+		expect(client.frames.filter((frame) => frame.type === "event")).toEqual([]);
+	} finally {
+		inspection.close();
+		client.close();
+	}
+});
+
 test("unauthorized direct messages cannot invoke /new or /model", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-command-auth-"));
 	const config: GatewayConfig = {

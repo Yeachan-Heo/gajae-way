@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 55;
+export const LATEST_SCHEMA_VERSION = 56;
 
 export interface MigrationHost {
 	readonly database: {
@@ -55,6 +55,25 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 		);
 		CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
 	`);
+}
+
+/** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
+function ensureRecallDedupeSchema(host: MigrationHost): void {
+	// Minimal fixtures can reach v55 without the v3 recall table. Production
+	// databases that already have it keep their rows and gain the column below.
+	host.database.execute(
+		"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+	);
+	const recallColumns = new Set(
+		host.database
+			.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
+			.all()
+			.map((row) => row.name),
+	);
+	if (!recallColumns.has("dedupe_key")) host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
+	host.database.execute(
+		"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
+	);
 }
 
 export function runMigrations(host: MigrationHost): void {
@@ -1222,7 +1241,19 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 55) {
+		// Late-answer callbacks replay after a crash before watch cleanup; the
+		// dedupe key makes their recall insertion idempotent.
 		host.withTransaction(() => {
+			ensureRecallDedupeSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(55, new Date().toISOString());
+		});
+	}
+	if (current < 56) {
+		host.withTransaction(() => {
+			// Heal a database stamped 55 by the monitor-only branch before recall dedupe.
+			ensureRecallDedupeSchema(host);
 			const columns = new Set(
 				host.database
 					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
@@ -1271,7 +1302,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(55, new Date().toISOString());
+				.run(56, new Date().toISOString());
 		});
 	}
 }
