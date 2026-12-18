@@ -557,6 +557,7 @@ async function defaultQueueRestart(
 		trigger,
 		gatewaySocketPath,
 		gjcVersionToPinAfterBrokerRestart: gjcVersion,
+		servicesLeaseHeld: true,
 	});
 	return { receiptId: receipt.id, supervisorPid };
 }

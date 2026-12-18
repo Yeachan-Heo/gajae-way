@@ -535,8 +535,23 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 		lease = await acquireLease(options.home, "update");
 		console.info(`lease_acquired name=update pid=${process.pid}`);
 	} catch (error) {
-		if (error instanceof LeaseHeldError) console.error(error.message);
-		else console.error(`lease_failed name=update detail=${error instanceof Error ? error.message : String(error)}`);
+		if (error instanceof LeaseHeldError) {
+			console.error(error.message);
+			try {
+				const queued = await readRestartReceipt(options.home);
+				if (queued?.id === options.id && queued.state === "queued") {
+					queued.state = "failed";
+					queued.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+					queued.detail = `update lease held before restart worker could start: ${error.message}`;
+					for (const step of queued.steps) step.result = "skipped";
+					await writeReceipt(options.home, queued);
+				}
+			} catch (reconcileError) {
+				console.error(
+					`failed to reconcile queued restart receipt id=${options.id}: ${reconcileError instanceof Error ? reconcileError.message : String(reconcileError)}`,
+				);
+			}
+		} else console.error(`lease_failed name=update detail=${error instanceof Error ? error.message : String(error)}`);
 		throw error;
 	}
 	let preparedDrain: { readonly lease: RestartDrainLease; readonly receipt: RestartReceipt } | undefined;
@@ -1154,6 +1169,8 @@ export interface LaunchRestartOptions {
 	readonly systemdRun?: (command: readonly string[]) => Bun.Subprocess;
 	/** Maximum time to wait for systemd-run to acknowledge the worker exec. */
 	readonly systemdRunTimeoutMs?: number;
+	/** Caller already holds the services handoff lease for this launch (update path). */
+	readonly servicesLeaseHeld?: boolean;
 }
 
 const SYSTEMD_RUN_TIMEOUT_MS = 30_000;
@@ -1171,67 +1188,73 @@ export async function launchRestartStack(
 	options: LaunchRestartOptions,
 ): Promise<{ readonly receipt: RestartReceipt; readonly supervisorPid: number }> {
 	const platform = options.platform ?? currentPlatform();
-	if (await leaseHeld(options.home, "update"))
-		throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
-	const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
-	await writeReceipt(options.home, receipt);
-	const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
-	const workerEnv = options.env ?? process.env;
-	const gatewaySocketPath = options.gatewaySocketPath ?? workerEnv.GAJAEWAY_SOCKET_PATH;
-	const argv = supervisorArgv(
-		platform,
-		worker,
-		options.home,
-		receipt.id,
-		options.binDir,
-		gatewaySocketPath,
-		options.gjcVersionToPinAfterBrokerRestart,
-	);
-	const spawnOptions = {
-		detached: true,
-		stdin: "ignore" as const,
-		stdout: "ignore" as const,
-		stderr: "ignore" as const,
-		env: {
-			...workerEnv,
-			GAJAEWAY_HOME: options.home,
-			...(options.gatewaySocketPath === undefined ? {} : { GAJAEWAY_SOCKET_PATH: options.gatewaySocketPath }),
-			...(options.binDir === undefined ? {} : { GAJAEWAY_BIN_DIR: options.binDir }),
-			...(options.launchAgentsDir === undefined ? {} : { GAJAEWAY_LAUNCH_AGENTS_DIR: options.launchAgentsDir }),
-			...(options.gjcVersionToPinAfterBrokerRestart === undefined
-				? {}
-				: { GAJAEWAY_GJC_VERSION_TO_PIN: options.gjcVersionToPinAfterBrokerRestart }),
-		},
-	};
-	let child: Bun.Subprocess;
+	let servicesLease: Lease | undefined;
 	try {
-		child =
-			platform === "linux"
-				? (options.systemdRun ?? ((command) => Bun.spawn([...command], spawnOptions)))(argv)
-				: Bun.spawn(argv, spawnOptions);
-	} catch (error) {
-		const detail =
-			platform === "linux"
-				? `supervisor systemd-run could not be started (${error instanceof Error ? error.message : String(error)}); without a service manager here, restart through the host's own supervisor`
-				: `supervisor ${argv[0]} could not be started (${error instanceof Error ? error.message : String(error)})`;
-		await failLaunch(options.home, receipt, detail);
-		throw new Error(`restart-stack ${receipt.id}: failed: ${detail}`);
-	}
-	if (platform === "linux") {
-		const outcome = await waitForLauncher(child, options.systemdRunTimeoutMs ?? SYSTEMD_RUN_TIMEOUT_MS);
-		if (outcome.kind === "timed_out") {
-			const detail = `supervisor systemd-run timed out after ${options.systemdRunTimeoutMs ?? SYSTEMD_RUN_TIMEOUT_MS}ms; handoff outcome is indeterminate`;
+		if (!options.servicesLeaseHeld) servicesLease = await acquireLease(options.home, "services");
+		if (await leaseHeld(options.home, "update"))
+			throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
+		const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
+		await writeReceipt(options.home, receipt);
+		const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
+		const workerEnv = options.env ?? process.env;
+		const gatewaySocketPath = options.gatewaySocketPath ?? workerEnv.GAJAEWAY_SOCKET_PATH;
+		const argv = supervisorArgv(
+			platform,
+			worker,
+			options.home,
+			receipt.id,
+			options.binDir,
+			gatewaySocketPath,
+			options.gjcVersionToPinAfterBrokerRestart,
+		);
+		const spawnOptions = {
+			detached: true,
+			stdin: "ignore" as const,
+			stdout: "ignore" as const,
+			stderr: "ignore" as const,
+			env: {
+				...workerEnv,
+				GAJAEWAY_HOME: options.home,
+				...(options.gatewaySocketPath === undefined ? {} : { GAJAEWAY_SOCKET_PATH: options.gatewaySocketPath }),
+				...(options.binDir === undefined ? {} : { GAJAEWAY_BIN_DIR: options.binDir }),
+				...(options.launchAgentsDir === undefined ? {} : { GAJAEWAY_LAUNCH_AGENTS_DIR: options.launchAgentsDir }),
+				...(options.gjcVersionToPinAfterBrokerRestart === undefined
+					? {}
+					: { GAJAEWAY_GJC_VERSION_TO_PIN: options.gjcVersionToPinAfterBrokerRestart }),
+			},
+		};
+		let child: Bun.Subprocess;
+		try {
+			child =
+				platform === "linux"
+					? (options.systemdRun ?? ((command) => Bun.spawn([...command], spawnOptions)))(argv)
+					: Bun.spawn(argv, spawnOptions);
+		} catch (error) {
+			const detail =
+				platform === "linux"
+					? `supervisor systemd-run could not be started (${error instanceof Error ? error.message : String(error)}); without a service manager here, restart through the host's own supervisor`
+					: `supervisor ${argv[0]} could not be started (${error instanceof Error ? error.message : String(error)})`;
 			await failLaunch(options.home, receipt, detail);
 			throw new Error(`restart-stack ${receipt.id}: failed: ${detail}`);
 		}
-		if (outcome.exitStatus !== 0) {
-			const detail = `supervisor systemd-run exited with status ${outcome.exitStatus}`;
-			await failLaunch(options.home, receipt, detail);
-			throw new Error(`restart-stack ${receipt.id}: failed: ${detail}`);
+		if (platform === "linux") {
+			const outcome = await waitForLauncher(child, options.systemdRunTimeoutMs ?? SYSTEMD_RUN_TIMEOUT_MS);
+			if (outcome.kind === "timed_out") {
+				const detail = `supervisor systemd-run timed out after ${options.systemdRunTimeoutMs ?? SYSTEMD_RUN_TIMEOUT_MS}ms; handoff outcome is indeterminate`;
+				await failLaunch(options.home, receipt, detail);
+				throw new Error(`restart-stack ${receipt.id}: failed: ${detail}`);
+			}
+			if (outcome.exitStatus !== 0) {
+				const detail = `supervisor systemd-run exited with status ${outcome.exitStatus}`;
+				await failLaunch(options.home, receipt, detail);
+				throw new Error(`restart-stack ${receipt.id}: failed: ${detail}`);
+			}
 		}
+		child.unref();
+		return { receipt, supervisorPid: child.pid };
+	} finally {
+		await servicesLease?.release();
 	}
-	child.unref();
-	return { receipt, supervisorPid: child.pid };
 }
 
 async function failLaunch(home: string, receipt: RestartReceipt, detail: string): Promise<void> {
