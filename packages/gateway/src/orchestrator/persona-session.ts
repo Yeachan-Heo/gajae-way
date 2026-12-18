@@ -5607,9 +5607,16 @@ class OriginActor {
 			return true;
 		}
 		// Snapshot membership is only a hint: an entry from before discovery
-		// started can skip exact reads, while a fresh idle stamp may be a run or
-		// same-session resume after that stamp and must be revalidated exactly.
-		if (skipDiscovery && !snapshotObservation && !owedHere && this.observerDiscoveryBinding()) {
+		// started can skip exact reads only while a confirmed discovery tail is
+		// still attached, while a fresh idle stamp may be a run or same-session
+		// resume after that stamp and must be revalidated exactly.
+		if (
+			skipDiscovery &&
+			!snapshotObservation &&
+			!owedHere &&
+			this.observerDiscoveryBinding() &&
+			this.#observerDiscoveryTailAvailable(binding)
+		) {
 			this.#observerDiscoverySnapshotSkipped = true;
 			await this.#closeDiscoveryObserver("discovery_deferred");
 			return false;
@@ -5625,8 +5632,8 @@ class OriginActor {
 				(confirmedLive || confirmedHostExit) &&
 				this.#completedWhileDiscovering(binding, live.activity, discoverySince, discoveryTurnSerial, live);
 			if (confirmedHostExit) {
-				this.#releaseConfirmedHostExit(binding.sessionId);
 				this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
+				await this.#releaseConfirmedHostExit(binding.sessionId);
 			}
 			const observedDiscoveryEnd = existing?.discovery === true && existing.firstEndAt !== undefined;
 			if (!confirmedLive) {
@@ -5861,12 +5868,46 @@ class OriginActor {
 		}, AGENT_RUN_NOTICE_DELAY_MS);
 	}
 
-	/** A confirmed dead host no longer owns a live-host slot, whatever notice uncertainty remains. */
-	#releaseConfirmedHostExit(sessionId: string): void {
+	/**
+	 * A host with positive process-exit evidence no longer owns a live-host slot,
+	 * whatever notice uncertainty remains. Broker liveness=false alone only means
+	 * the broker no longer serves the id; its process may still be running.
+	 */
+	async #releaseConfirmedHostExit(sessionId: string): Promise<void> {
+		if (this.#hostSessionId !== sessionId) return;
+		if (!(await this.#hostProcessExited(sessionId))) return;
 		if (this.#hostSessionId !== sessionId) return;
 		const wasLive = this.hostLive;
 		this.#hostSessionId = undefined;
 		if (wasLive && !this.hostLive) this.#manager.hostFreed();
+	}
+
+	/** True only on the port's positive process-exit evidence for a session host. */
+	async #hostProcessExited(sessionId: string): Promise<boolean> {
+		const port = this.#manager.port;
+		if (port.hostExited === undefined) return false;
+		try {
+			return (await port.hostExited({ sessionId, repo: this.#manager.repo })) === true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
+	}
+
+	/** Defer exact discovery only while a confirmed tail for this binding remains attached. */
+	#observerDiscoveryTailAvailable(binding: { readonly sessionId: string; readonly epoch: number }): boolean {
+		const observer = this.#observer;
+		if (!observer || observer.discovery !== true || observer.active || observer.firstEndAt !== undefined) return false;
+		if (observer.sessionId !== binding.sessionId || observer.epoch !== binding.epoch) return false;
+		if (observer.generation !== this.#manager.brokerGeneration) return false;
+		if (observer.lost) return false;
+		const tail = observer.tail;
+		return (
+			tail !== undefined &&
+			tail.sessionId === binding.sessionId &&
+			tail.brokerGeneration === this.#manager.brokerGeneration &&
+			tail.connectionEpoch !== undefined
+		);
 	}
 
 	/**
@@ -5923,12 +5964,17 @@ class OriginActor {
 		}
 	}
 
-	/** Affirmative foreground-idle evidence: the host is gone or reports its own activity idle. */
+	/**
+	 * Affirmative foreground-idle evidence: the host reports idle, or its process
+	 * exit is proven. Broker liveness=false or a disowned id does not prove the
+	 * host process exited, so it is not host_gone evidence.
+	 */
 	async #foregroundActivity(sessionId: string): Promise<"idle" | "host_gone" | "active" | "unknown"> {
 		if (!this.#manager.port.liveness) return "unknown";
 		try {
 			const live = await this.#manager.port.liveness({ sessionId, repo: this.#manager.repo });
-			if (live.live === false || live.disowned) return "host_gone";
+			if (live.live === false || live.disowned)
+				return (await this.#hostProcessExited(sessionId)) ? "host_gone" : "unknown";
 			if (live.activity?.state === "idle") return "idle";
 			return live.activity?.state === undefined ? "unknown" : "active";
 		} catch {
@@ -8058,14 +8104,7 @@ class OriginActor {
 
 	/** True only on the port's positive process-exit evidence; no probe, a failed probe, or a present process is false. */
 	async #producerExited(bound: BoundTurn): Promise<boolean> {
-		const port = this.#manager.port;
-		if (port.hostExited === undefined) return false;
-		try {
-			return (await port.hostExited({ sessionId: bound.sessionId, repo: this.#manager.repo })) === true;
-		} catch (error) {
-			if (error instanceof BrokerAuthorityError) throw error;
-			return false;
-		}
+		return await this.#hostProcessExited(bound.sessionId);
 	}
 
 	/** Posts a hold's escalation notice again, once, when its ledger row is gone; logged as an audit line. */

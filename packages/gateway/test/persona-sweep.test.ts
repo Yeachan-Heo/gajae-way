@@ -965,10 +965,11 @@ test("observer snapshot: confirmed host exit without activity releases capacity 
 	const { a, first } = await liveIdleOrigin(port, { maxLiveHosts: 1, log: (line) => logs.push(line) });
 	expect(manager!.liveHostCount()).toBe(1);
 	port.setSessionState(first.sessionId, { live: false });
+	port.setHostExited(first.sessionId, true);
 	port.liveness = async () => ({ live: false, disowned: false });
 	port.observerSnapshot = async () => inactiveSnapshot([first.sessionId], Date.now());
 	await manager!.recover();
-	// The confirmed-exit host no longer occupies the single live-host slot,
+	// The proven-exit host no longer occupies the single live-host slot,
 	// while its unresolved snapshot proof stays withheld from the notice.
 	expect(manager!.liveHostCount()).toBe(0);
 	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
@@ -977,6 +978,139 @@ test("observer snapshot: confirmed host exit without activity releases capacity 
 	enqueueAt(b, "b1", "from b");
 	await manager!.notifyInbound(b.key);
 	expect(port.sends.some((send) => send.text === "from b")).toBe(true);
+});
+
+test("observer snapshot: broker liveness=false without process exit retains the capacity reservation", async () => {
+	const port = new CountingReadPort();
+	const { first } = await liveIdleOrigin(port, { maxLiveHosts: 1 });
+	expect(manager!.liveHostCount()).toBe(1);
+	port.setSessionState(first.sessionId, { live: false });
+	port.liveness = async () => ({ live: false, disowned: false });
+	port.observerSnapshot = async () => inactiveSnapshot([first.sessionId], Date.now());
+	await manager!.recover();
+	// The broker no longer reports the row live, but without OS process-exit
+	// evidence the old host may still be running and holds the slot.
+	expect(manager!.liveHostCount()).toBe(1);
+	const b = sweepOrigin(1);
+	enqueueAt(b, "b1", "from b");
+	await manager!.notifyInbound(b.key);
+	expect(manager!.admissionHold(b.key)).toBe("host_capacity");
+	expect(port.sends.some((send) => send.text === "from b")).toBe(false);
+	// Positive process-exit evidence lets a later recovery release the slot.
+	port.setHostExited(first.sessionId, true);
+	await manager!.recover();
+	await eventually(
+		() => port.sends.some((send) => send.text === "from b"),
+		"capacity waiter did not dispatch after proven host exit",
+	);
+});
+
+test("observer snapshot: snapshot deferral requires a confirmed discovery tail", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	let attachFailures = 1;
+	const attachTail = port.attachTail.bind(port);
+	port.attachTail = async (input) => {
+		if (attachFailures > 0) {
+			attachFailures--;
+			throw new Error("scripted discovery attach failure");
+		}
+		return await attachTail(input);
+	};
+	port.observerSnapshot = async () => inactiveSnapshot([sessionId], 1);
+	await manager!.recover();
+	// The stale inactive hint cannot defer discovery without an attached tail.
+	expect(readsFor(port, sessionId)).toContain(`liveness:${sessionId}`);
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "exact discovery did not retain completion observation").toBeDefined();
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origin!.key}`) !== undefined,
+		"autonomous end was not observed after failed discovery attach",
+	);
+	await eventually(() => noticeTimers.length === 1, "observed run end did not schedule its notice");
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(true);
+});
+
+test("observer snapshot: disconnected discovery tail does not defer exact discovery", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return inactiveSnapshot([sessionId], 1);
+	};
+	const recovering = manager!.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer was not attached before the snapshot wait").toBeDefined();
+	tail!.disconnect();
+	gate.resolve();
+	await recovering;
+	expect(readsFor(port, sessionId)).toContain(`liveness:${sessionId}`);
+	// Exact discovery retained the active observer instead of closing it.
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origin!.key}`) !== undefined,
+		"autonomous end was not observed after the discovery tail disconnected",
+	);
+});
+
+test("observer snapshot: pending completion replay does not treat session absence as process exit", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	const binding = database!.bindings.getSessionRecord(origin!.key)!;
+	const logs: string[] = [];
+	await manager!.stop();
+	database!.core.metaSet(
+		`agent_run_pending:${origin!.key}`,
+		JSON.stringify([sessionId, binding.epoch, "batch-pending", Date.now()]),
+	);
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "idle");
+	port.hostJobs.set(sessionId, [{ id: "background", type: "task", label: "running" }]);
+	// The broker no longer serves the id, but its orphaned host can still be running jobs.
+	port.liveness = async () => ({ live: undefined, disowned: true });
+	port.observerSnapshot = async () => new Map();
+	await manager!.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(
+		logs.some((line) => line.startsWith("agent_run_notice_deferred ") && line.includes("reason=foreground_unknown")),
+	).toBe(true);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	// Broker not-live is also not process-exit evidence.
+	port.liveness = async () => ({ live: false, disowned: false });
+	await manager!.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	// Positive process-exit evidence permits skipping the job check and replaying.
+	port.setHostExited(sessionId, true);
+	await manager!.recover();
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeUndefined();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
 });
 
 test("observer snapshot: pending completion replay retains the marker when job evidence is unknown", async () => {
@@ -1294,6 +1428,7 @@ test("observer snapshot: unknown non-exclusive liveness keeps discovery pending 
 		disowned: false,
 		activity: { state: "idle", at: idleAt },
 	});
+	port.setHostExited(send.sessionId, true);
 	port.observerSnapshot = async () => new Map();
 	await manager!.recover();
 	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(true);
