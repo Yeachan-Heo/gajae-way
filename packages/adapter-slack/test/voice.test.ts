@@ -475,12 +475,14 @@ test.each([
 	try {
 		for (const handler of gateway.handlers) handler(delivery({ voiceText: "hi" }));
 		await started.promise;
-		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:2.000" } },
+		]);
 		for (const handler of gateway.handlers) handler(delivery({ deliveryId: "d2", text: "next" }));
 		await Bun.sleep(0);
 		expect(gateway.requests).toEqual([
-			{ verb: "delivery.confirm", params: { deliveryId: "d1" } },
-			{ verb: "delivery.confirm", params: { deliveryId: "d2" } },
+			{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:2.000" } },
+			{ verb: "delivery.confirm", params: { deliveryId: "d2", platformMessageId: "C1:2.000" } },
 		]);
 	} finally {
 		pending.resolve();
@@ -509,7 +511,9 @@ test("a voiceText delivery posts the text, confirms, then uploads the WAV into t
 		"post C1 1700000000.000100 세 시 회의입니다.",
 		"upload C1 1700000000.000100 voice-reply.wav",
 	]);
-	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:2.000" } },
+	]);
 	expect(api.uploads[0]?.bytes).toEqual(WAV);
 	expect(JSON.parse(String(tts.calls[0]?.init?.body))).toEqual({
 		model: "example-tts",
@@ -545,7 +549,9 @@ test("an upload or synthesis failure never fails the delivery", async () => {
 			replies,
 		);
 		await Bun.sleep(0);
-		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:2.000" } },
+		]);
 		expect(api.uploads).toEqual([]);
 		expect(logs.length).toBe(1);
 	}
@@ -556,7 +562,9 @@ test("without speech configured a voiceText delivery is text only", async () => 
 	const gateway = new Gateway();
 	await settleSlackDelivery(gateway, api, delivery({ voiceText: "hi" }));
 	expect(api.events).toEqual(["post C1 1700000000.000100 세 시 회의입니다."]);
-	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "d1" } }]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "d1", platformMessageId: "C1:2.000" } },
+	]);
 });
 
 test("a delivery without voiceText never synthesizes", async () => {

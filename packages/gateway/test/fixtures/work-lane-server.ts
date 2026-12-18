@@ -4,6 +4,7 @@ import { mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import type { StatusReport } from "@gajae-gateway/subsession";
+import type { WorkLaneConfig } from "../../src/config";
 import type {
 	SessionBindInput,
 	SessionSendInput,
@@ -351,7 +352,7 @@ async function serve(home: string, barrier?: Barrier) {
 		return result;
 	};
 	const storedConfig = json<{
-		readonly work?: { readonly allowNested?: boolean };
+		readonly work?: WorkLaneConfig;
 		readonly rootless?: boolean;
 	}>(join(home, "config.json"), {});
 	const config = {
@@ -410,7 +411,11 @@ export async function wire(socketPath: string) {
 		},
 	});
 	const send = (value: unknown) => socket.write(`${JSON.stringify(value)}\n`);
-	send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	await eventually(
 		() => frames,
 		(items) => items.some((frame) => frame.type === "negotiated"),
@@ -436,15 +441,21 @@ export class WorkFixture {
 	get socket() {
 		return join(this.home, "gateway.sock");
 	}
-	static async create(options: { readonly allowNested?: boolean; readonly rootless?: boolean } = {}) {
+	static async create(
+		options: Pick<WorkLaneConfig, "allowNested" | "completionCheck"> & { readonly rootless?: boolean } = {},
+	) {
 		const fixture = new WorkFixture(await mkdtemp(join(tmpdir(), "work-crash-")));
+		const work = {
+			...(options.allowNested === undefined ? {} : { allowNested: options.allowNested }),
+			...(options.completionCheck === undefined ? {} : { completionCheck: options.completionCheck }),
+		};
 		await Bun.write(
 			join(fixture.home, "config.json"),
 			JSON.stringify({
 				schemaVersion: 1,
 				ownerTarget: { origin: noticeOrigin },
+				...(Object.keys(work).length === 0 ? {} : { work }),
 				...(options.rootless ? { rootless: true } : {}),
-				...(options.allowNested === undefined ? {} : { work: { allowNested: options.allowNested } }),
 			}),
 		);
 		return fixture;
