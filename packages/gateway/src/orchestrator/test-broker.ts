@@ -10,6 +10,8 @@ type StubOperation = {
 	readonly startedAt: number;
 	terminalAt?: number;
 	reply?: string;
+	/** The run ended on an awaited tool result with no reply, so its receipt stays missing. */
+	yielded?: boolean;
 	state: "in_flight" | "terminal_ok";
 };
 
@@ -30,7 +32,16 @@ type Relay = {
  * `agent_start`, `event/message_end` and `agent_end` frames, stamped with the
  * turn's commandId/turnId — exactly what `gjc sdk serve --stdio` forwards.
  */
-export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) => string } = {}) {
+export function testOnlyBrokerDependencies(
+	options: {
+		reply?: (prompt: string) => string;
+		/**
+		 * Ends the turn the way gjc ends a run that launched `await: true` work: an
+		 * assistant tool call, its tool result, then agent_end with no reply text.
+		 */
+		awaitedYield?: (prompt: string, sessionId: string) => "task" | "monitor" | undefined;
+	} = {},
+) {
 	const sessions = new Map<string, string>();
 	const repositories = new Map<string, string>();
 	const operations = new Map<string, StubOperation>();
@@ -38,6 +49,7 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 	const reverseReplies = new Map<string, (frame: Record<string, unknown>) => void>();
 	const jobs = new Map<string, number>();
 	const jobsUnavailable = new Set<string>();
+	const activityUnavailable = new Set<string>();
 	const activeRuns = new Set<string>();
 	const submitted: Array<{ sessionId: string; text: string }> = [];
 	let connections = 0;
@@ -60,6 +72,11 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 		const correlation = { commandId: operation.commandId, turnId: operation.turnId };
 		setTimeout(() => {
 			lifecycle(operation.sessionId, { type: "agent_start", sessionId: operation.sessionId, ...correlation }, relay);
+			const awaited = options.awaitedYield?.(operation.text, operation.sessionId);
+			if (awaited) {
+				yieldToAwaitedJobs(relay, operation, awaited);
+				return;
+			}
 			operation.reply = options.reply?.(operation.text) ?? stubReply(operation.text);
 			emit(relay, {
 				type: "event",
@@ -91,6 +108,38 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 			);
 		}, 50);
 	};
+	const yieldToAwaitedJobs = (relay: Relay, operation: StubOperation, tool: "task" | "monitor") => {
+		const correlation = { commandId: operation.commandId, turnId: operation.turnId };
+		const toolCallId = `${operation.opRef}:${tool}`;
+		const args =
+			tool === "task"
+				? { agent: "critic", tasks: [{ id: "Review", assignment: "review", await: true }] }
+				: { command: "tail -F log", kind: "log", description: "watch", await: true };
+		const event = (kind: string, body: Record<string, unknown>) =>
+			emit(relay, {
+				type: "event",
+				kind,
+				payload: { event_type: kind, event: { type: kind, ...body } },
+				...correlation,
+			});
+		event("message_end", {
+			message: {
+				role: "assistant",
+				id: `${operation.opRef}:assistant`,
+				content: [{ type: "toolCall", id: toolCallId, name: tool, arguments: args }],
+			},
+		});
+		event("tool_execution_start", { toolCallId, toolName: tool, args });
+		event("tool_execution_end", { toolCallId, toolName: tool, isError: false });
+		operation.yielded = true;
+		operation.terminalAt = Date.now();
+		operation.state = "terminal_ok";
+		lifecycle(
+			operation.sessionId,
+			{ type: "agent_end", sessionId: operation.sessionId, ...correlation, outcome: { reason: "end_turn" } },
+			relay,
+		);
+	};
 	const statusOf = (opRef: string | undefined, sessionId: string | undefined) => {
 		const operation = typeof opRef === "string" ? operations.get(opRef) : undefined;
 		if (!operation || operation.sessionId !== sessionId) return { status: "unknown" };
@@ -101,11 +150,29 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 			clientRef: opRef,
 			acceptedAt: operation.startedAt,
 			startedAt: operation.startedAt,
-			receiptState: "present",
+			receiptState: operation.yielded ? "missing" : "present",
 			...(operation.state === "terminal_ok"
 				? { terminalAt: operation.terminalAt, outcome: { reason: "end_turn" } }
 				: {}),
 		};
+	};
+	/** `turn.result`: the status record plus the invocation's own reply body, the same over the relay and the CLI. */
+	const turnResultOf = (opRef: string | undefined, sessionId: string | undefined) => {
+		const operation = opRef ? operations.get(opRef) : undefined;
+		const status = statusOf(opRef, sessionId) as Record<string, unknown>;
+		const content =
+			operation?.state === "terminal_ok" && operation.reply !== undefined
+				? {
+						content: {
+							version: 1,
+							type: "text",
+							text: operation.reply,
+							byteLength: new TextEncoder().encode(operation.reply).length,
+							truncated: false,
+						},
+					}
+				: {};
+		return { kind: "prompt", ...status, ...content };
 	};
 	const handleRelayLine = (relay: Relay, line: string) => {
 		let frame: Record<string, unknown>;
@@ -172,7 +239,7 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 			if (frame.query === "turn.result") {
 				const input = (frame.input ?? {}) as { clientRef?: unknown };
 				const opRef = typeof input.clientRef === "string" ? input.clientRef : undefined;
-				return emit(relay, { type: "query_response", id, ok: true, result: statusOf(opRef, relay.sessionId) });
+				return emit(relay, { type: "query_response", id, ok: true, result: turnResultOf(opRef, relay.sessionId) });
 			}
 			return emit(relay, { type: "query_response", id, ok: false, error: { code: "unsupported_query" } });
 		}
@@ -216,27 +283,16 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 			const sessionId = args[args.indexOf("query") + 1];
 			const input = JSON.parse(argument(args, "--json-input") ?? "{}") as { clientRef?: unknown };
 			const opRef = typeof input.clientRef === "string" ? input.clientRef : undefined;
-			const operation = opRef ? operations.get(opRef) : undefined;
-			const status = statusOf(opRef, sessionId) as Record<string, unknown>;
-			const content =
-				operation?.state === "terminal_ok" && operation.reply !== undefined
-					? {
-							content: {
-								version: 1,
-								type: "text",
-								text: operation.reply,
-								byteLength: new TextEncoder().encode(operation.reply).length,
-								truncated: false,
-							},
-						}
-					: {};
-			return success({ kind: "prompt", ...status, ...content });
+			return success(turnResultOf(opRef, sessionId));
 		}
 		if (args.includes("transcript.list")) {
 			const sessionId = args[args.indexOf("query") + 1];
 			if (!sessionId || !repositories.has(sessionId)) return failure("session_unavailable");
 			const items = [...operations.values()]
-				.filter((operation) => operation.sessionId === sessionId && operation.state === "terminal_ok")
+				.filter(
+					(operation) =>
+						operation.sessionId === sessionId && operation.state === "terminal_ok" && operation.reply !== undefined,
+				)
 				.sort((left, right) => left.terminalAt! - right.terminalAt!)
 				.map((operation) => ({
 					role: "assistant",
@@ -257,7 +313,10 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 				stdout: JSON.stringify({
 					type: "query_response",
 					ok: true,
-					page: { items: operation?.state === "terminal_ok" ? [operation.reply] : [], complete: true },
+					page: {
+						items: operation?.state === "terminal_ok" && operation.reply !== undefined ? [operation.reply] : [],
+						complete: true,
+					},
 				}),
 				stderr: "",
 			};
@@ -298,7 +357,9 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 					live: true,
 					deleted: false,
 					locator: { cwd: repo },
-					activity: { state: activeRuns.has(sessionId!) ? "working" : "idle", at: Date.now() },
+					...(activityUnavailable.has(sessionId!)
+						? {}
+						: { activity: { state: activeRuns.has(sessionId!) ? "working" : "idle", at: Date.now() } }),
 				},
 			});
 		}
@@ -341,6 +402,11 @@ export function testOnlyBrokerDependencies(options: { reply?: (prompt: string) =
 		},
 		setRunningJobs: (sessionId: string, count: number) => {
 			jobs.set(sessionId, count);
+		},
+		/** `inspect` reports the session live but omits its activity, as for a missing or malformed state. */
+		setActivityUnavailable: (sessionId: string, unavailable: boolean) => {
+			if (unavailable) activityUnavailable.add(sessionId);
+			else activityUnavailable.delete(sessionId);
 		},
 		setJobsUnavailable: (sessionId: string, unavailable: boolean) => {
 			if (unavailable) jobsUnavailable.add(sessionId);

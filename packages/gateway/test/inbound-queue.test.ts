@@ -464,9 +464,12 @@ test("an accepted turn with a delivered steer requeues its trigger for fresh att
 	expect(db.transaction((tx) => db.inbox.steerAccepted(tx, { messageId: "steer-1", epoch: 0, opRef }))).toBe(true);
 	expect(db.transaction((tx) => db.inbox.claimTerminal(tx, opRef, 0, "gw-t-requeue"))).toBe("gw-t-requeue");
 
+	db.core.metaSet(`relay_unavailable:${opRef}`, String(now));
 	expect(db.transaction((tx) => retryInboundTurn(db, tx, opRef))).toBe(1);
 	expect(freshTurnAttempt(db, ORIGIN_KEY, 0, "trigger")).toBe(1);
 	expect(db.inbox.turnRow(opRef)).toBeUndefined();
+	// The old opRef has no turn left to clear its relay outage evidence (#969).
+	expect(db.core.metaGet(`relay_unavailable:${opRef}`)).toBeUndefined();
 	expect(db.inbox.pendingOldest(ORIGIN_KEY)).toMatchObject({
 		message_id: "trigger",
 		state: "pending",

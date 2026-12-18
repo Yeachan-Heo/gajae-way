@@ -77,6 +77,26 @@ test("file config is canonical while per-process CLI overrides win", async () =>
 	expect(config.logVerbosity).toBe("warn");
 });
 
+test("locale and Slack guest policy reload together or not at all", async () => {
+	const path = await home();
+	const write = (locale: string, channel: string) =>
+		Bun.write(
+			join(path, "config.json"),
+			JSON.stringify({ schemaVersion: 1, locale, slack: { guestPolicy: { channel } } }),
+		);
+	await write("en", "allow");
+	const current = await loadConfig({ home: path });
+	await write("ko", "drop");
+	const updated = await reloadConfig(current);
+	expect(updated.ok).toBe(true);
+	expect(updated.config.locale).toBe("ko");
+	expect(updated.config.slack?.guestPolicy?.channel).toBe("drop");
+	await write("invalid", "allow");
+	const rejected = await reloadConfig(updated.config);
+	expect(rejected.ok).toBe(false);
+	expect(rejected.config).toBe(updated.config);
+});
+
 test("Slack policy typos fail parsing and cannot replace a live channel restriction", async () => {
 	const path = await home();
 	const write = (slack: unknown) => Bun.write(join(path, "config.json"), JSON.stringify({ schemaVersion: 1, slack }));

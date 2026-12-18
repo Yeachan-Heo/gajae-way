@@ -1,5 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { type WebhookAdmissionReceipt, WebhookIdempotencyConflict } from "../../store/groups/monitors";
+import { InvalidCoverageBoundsError } from "../../store/monitor-coverage";
 
 export interface WebhookMonitor {
 	readonly monitorId: string;
@@ -63,6 +64,7 @@ export function startWebhook(options: {
 					? new Response(null, { status: 202 })
 					: Response.json({ eventId, state: "admitted" }, { status: 202 });
 			} catch (error) {
+				if (error instanceof InvalidCoverageBoundsError) return new Response(error.message, { status: 400 });
 				if (key === null) throw error;
 				if (error instanceof WebhookIdempotencyConflict) return new Response(error.message, { status: 409 });
 				return new Response("admission unavailable; reconcile receipt before retrying", { status: 503 });

@@ -181,6 +181,8 @@ export interface GatewayConfigFile {
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
 	readonly restartNotice?: RestartNoticeConfig;
+	/** Default locale for gateway system notices; unset means `en`. Detected per-conversation from recent human message language. */
+	readonly locale?: "en" | "ko";
 	/** Platform-specific policies. */
 	readonly slack?: SlackGatewayPolicy;
 }
@@ -820,6 +822,11 @@ function parseDmPolicy(value: unknown): DmPolicy {
 	return value as DmPolicy;
 }
 
+function parseLocale(value: unknown): "en" | "ko" {
+	if (value !== "en" && value !== "ko") throw new ConfigError("config_invalid", 'locale must be "en" or "ko"');
+	return value;
+}
+
 function parseSlackConfig(value: unknown): SlackGatewayPolicy {
 	if (typeof value !== "object" || value === null || Array.isArray(value))
 		throw new ConfigError("config_invalid", "slack must be an object");
@@ -947,6 +954,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(parseInterimSpeech(input.interimSpeech) ? { interimSpeech: parseInterimSpeech(input.interimSpeech) } : {}),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
+		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
 	};
 }
@@ -1071,6 +1079,7 @@ export const RELOADABLE_FIELDS = [
 	"handoffTargets",
 	"sessions",
 	"restartNotice",
+	"locale",
 	"slack",
 ] as const;
 
