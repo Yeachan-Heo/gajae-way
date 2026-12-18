@@ -726,6 +726,11 @@ test("#934 nested private hold has its own report identity and never gains a pub
 	expect(event).toMatchObject({ owner: { kind: "lane", name: "parent" }, routing: "admitted" });
 	const hold = f.db.work.laneReportsByParent("parent").find((row) => row.report_id === event.id)!;
 	expect(hold.root_json).toBeNull();
+	expect(JSON.parse(hold.owner_json!)).toEqual({
+		kind: "lane",
+		name: "parent",
+		rootOriginKey: originKey(origin),
+	});
 	expect(hold.child_op_ref).not.toBe(child.opRef);
 	const job = { ...f.job("child"), stalledContinuations: 2 };
 	f.db.transaction((tx) =>
@@ -749,6 +754,192 @@ test("#934 nested private hold has its own report identity and never gains a pub
 	await f.restart();
 	expect(f.job("child").holdEvents).toHaveLength(2);
 	expect(f.db.work.laneReportsByParent("parent")).toHaveLength(3);
+});
+
+test("#934 nested private hold is refused after the parent lane is resumed by another owner", async () => {
+	const alice = origin;
+	const bob: OriginRef = { platform: "discord", kind: "dm", conversationId: "bob-results", peerId: "bob" };
+	let currentOwner = alice;
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => currentOwner, pollMs: 1 });
+	for (const target of [alice, bob])
+		f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(target), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(parent.opRef, "parent failed", { code: "sdk_failed" });
+	await until(
+		() => f.job("parent").state === "awaiting_operator" && f.db.work.workAttemptGet(parent.opRef)?.settledAt != null,
+	);
+	currentOwner = bob;
+	const resumed = await f.manager.start({
+		name: "parent",
+		text: "resume parent",
+		cwd: f.job("parent").lane.worktreePath,
+		resume: true,
+	});
+	expect(resumed).toMatchObject({ started: true });
+	if (!resumed.started) throw new Error("parent did not resume");
+	expect(f.db.work.workAttemptGet(resumed.opRef)?.authorizationOwner).toEqual({
+		kind: "persona",
+		originKey: originKey(bob),
+	});
+	const status = f.port.status.bind(f.port);
+	const liveness = f.port.liveness.bind(f.port);
+	f.port.status = async (input) => {
+		if (input.opRef === child.opRef) throw new Error("offline");
+		return status(input);
+	};
+	f.port.liveness = async (input) => {
+		if (input.sessionId === child.sessionId) throw new Error("offline");
+		return liveness(input);
+	};
+	await until(() => f.job("child").state === "awaiting_operator" && (f.job("child").holdEvents?.length ?? 0) === 1);
+	const event = f.job("child").holdEvents![0]!;
+	expect(event).toMatchObject({
+		owner: { kind: "lane", name: "parent", rootOriginKey: originKey(alice) },
+		routing: "no_target",
+		routingFailure: "owner_unavailable",
+	});
+	expect(f.db.work.laneReportsByParent("parent")).toEqual([]);
+	expect(f.db.outbox.rows()).toEqual([]);
+	expect(f.port.steers).toHaveLength(0);
+});
+
+test("#934 recovery refuses a persisted nested hold report whose captured owner changed", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin });
+	await started(f, "parent");
+	const reportId = `lane-report-${"c".repeat(64)}`;
+	const staleOwner = { ...origin, conversationId: "alice-old" };
+	f.db.transaction((tx) =>
+		f.db.work.laneReportInsert(
+			tx,
+			{
+				reportId,
+				parentName: "parent",
+				childName: "ghost",
+				childOpRef: "gw-child-hold-ownercheck",
+				body: "private nested hold",
+				root: null,
+				owner: { kind: "lane", name: "parent", rootOriginKey: originKey(staleOwner) },
+			},
+			new Date().toISOString(),
+		),
+	);
+	await f.manager.recover();
+	expect(f.db.work.laneReportGet(reportId)?.state).toBe("undeliverable");
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#934 dispose invalidates a claimed nested hold report and recovery fences its disposed source", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	const parent = await started(f, "parent");
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const steer = f.port.steer.bind(f.port);
+	let holdSteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.includes("Automatic continuation stopped")) {
+			holdSteers++;
+			throw new Error("steer transport torn");
+		}
+		return steer(input);
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(child.opRef, "child failed", { code: "sdk_failed" });
+	await until(() =>
+		f.db.work.laneReportsByParent("parent").some((row) => row.owner_json !== null && row.state === "claimed"),
+	);
+	const hold = f.db.work.laneReportsByParent("parent").find((row) => row.owner_json !== null)!;
+	expect(hold).toMatchObject({ child_name: "child", state: "claimed", claim_kind: "steer" });
+	expect(holdSteers).toBeGreaterThanOrEqual(1);
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("child"), ""));
+	await f.manager.dispose({
+		name: "child",
+		opRef: child.opRef,
+		reason: "operator closed child",
+		evidence: "reviewed hold",
+		key: "dispose-child-hold",
+	});
+	expect(f.job("child").state).toBe("disposed");
+	expect(f.db.work.laneReportGet(hold.report_id)?.state).toBe("undeliverable");
+	const steersAfterDispose = holdSteers;
+	// Simulate a claimed row that escaped disposal cancellation before restart recovery.
+	const raw = new Database(join(f.directory, "gateway.db"));
+	try {
+		raw.query("UPDATE lane_reports SET state = 'claimed' WHERE report_id = ?").run(hold.report_id);
+	} finally {
+		raw.close();
+	}
+	await f.restart();
+	await until(() => f.db.work.laneReportGet(hold.report_id)?.state === "undeliverable");
+	expect(holdSteers).toBe(steersAfterDispose);
+	expect(f.port.steers.some((entry) => entry.text.includes("Automatic continuation stopped"))).toBe(false);
+});
+
+test("#934 dispose during async steer attachment fences the final nested hold write", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	const parent = await started(f, "parent");
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const entered = deferred<void>();
+	const release = deferred<void>();
+	const settled = deferred<void>();
+	const steer = f.port.steer.bind(f.port);
+	let holdSteers = 0;
+	f.port.steer = async (input) => {
+		if (input.text.includes("Automatic continuation stopped")) {
+			holdSteers++;
+			entered.resolve();
+			await release.promise;
+			try {
+				return await steer(input);
+			} finally {
+				settled.resolve();
+			}
+		}
+		return steer(input);
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(child.opRef, "child failed", { code: "sdk_failed" });
+	await entered.promise;
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("child"), ""));
+	await f.manager.dispose({
+		name: "child",
+		opRef: child.opRef,
+		reason: "operator closed child",
+		evidence: "reviewed hold",
+		key: "dispose-child-race",
+	});
+	release.resolve();
+	await settled.promise;
+	expect(holdSteers).toBe(1);
+	expect(f.port.steers.some((entry) => entry.text.includes("Automatic continuation stopped"))).toBe(false);
+	expect(
+		f.db.work
+			.laneReportsByParent("parent")
+			.filter((row) => row.owner_json !== null)
+			.every((row) => row.state === "undeliverable"),
+	).toBe(true);
 });
 
 async function disposableFixture(broker = false) {

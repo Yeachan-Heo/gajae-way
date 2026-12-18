@@ -59,6 +59,7 @@ import { BrokerAuthorityError, type Store } from "../store";
 import {
 	isDurablePersonaHoldReason,
 	type LaneReportRow,
+	laneReportOwner,
 	resolveLaneReportOrigin,
 	terminalEvidence,
 	unresolvedTerminalReceipt,
@@ -144,6 +145,9 @@ const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
+
+/** A lane-report effect was fenced before the transport write; never resend or consume it. */
+class LaneReportEffectFencedError extends Error {}
 
 /** Platform metadata must establish a private destination before routing hold state into it. */
 function isPrivatePersonaDestination(origin: OriginRef): boolean {
@@ -1079,6 +1083,42 @@ export class WorkLaneManager {
 		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
 		const rootOriginKey = owner?.kind === "persona" ? owner.originKey : (owner?.rootOriginKey ?? null);
 		return { kind: "lane", name: caller.name, rootOriginKey };
+	}
+	/** The lane's current effective owner identity derived from its latest attempt. */
+	#currentLaneOwner(name: string): WorkAuthorizationOwner | null {
+		const runtime = this.#latestRuntime(name);
+		if (!runtime) return null;
+		const owner = runtimeAuthorizationOwner(runtime);
+		if (!owner) return null;
+		return {
+			kind: "lane",
+			name,
+			rootOriginKey: owner.kind === "persona" ? owner.originKey : owner.rootOriginKey,
+		};
+	}
+	#laneOwnerMatchesCurrent(parentName: string, owner: WorkAuthorizationOwner | null): boolean {
+		if (!owner || owner.kind !== "lane" || owner.name !== parentName) return false;
+		return sameAuthorizationOwner(owner, this.#currentLaneOwner(parentName));
+	}
+	#laneReportOwnerEligible(row: LaneReportRow): boolean {
+		let owner: WorkAuthorizationOwner | null;
+		try {
+			owner = laneReportOwner(row);
+		} catch {
+			return false;
+		}
+		if (owner === null) return true;
+		return this.#laneOwnerMatchesCurrent(row.parent_name, owner);
+	}
+	#laneReportBlockedReason(row: LaneReportRow): "source_disposed" | "owner_mismatch" | undefined {
+		if (this.#db.work.laneReportChildDisposed(row.child_name)) return "source_disposed";
+		if (!this.#laneReportOwnerEligible(row)) return "owner_mismatch";
+		return undefined;
+	}
+	#invalidateLaneReport(row: LaneReportRow, reason: string): boolean {
+		const changed = this.#reportMutation((tx) => this.#db.work.laneReportInvalidateUnsent(tx, row.report_id));
+		if (changed) this.#logLaneReportTransition(row, row.state, "undeliverable", reason);
+		return changed;
 	}
 	#assertNoNestedCycle(childName: string, parentName: string): void {
 		const visited = new Set<string>();
@@ -2306,10 +2346,9 @@ export class WorkLaneManager {
 							...(job.holdReportIds ?? []),
 						]),
 					];
-					if (reportIds.length > 0) {
-						this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
-						for (const id of reportIds) this.#db.work.laneReportUndeliverable(tx, id);
-					}
+					if (reportIds.length > 0) this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
+					for (const row of this.#db.work.laneReportsByChild(name))
+						this.#db.work.laneReportInvalidateUnsent(tx, row.report_id);
 				}
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
@@ -4244,6 +4283,7 @@ export class WorkLaneManager {
 				],
 			};
 		let routing: "admitted" | "no_target" = privateReportId ? "admitted" : "no_target";
+		const laneOwnerMatches = owner?.kind === "lane" && this.#laneOwnerMatchesCurrent(owner.name, owner);
 		if (
 			!privateReportId &&
 			owner?.kind === "persona" &&
@@ -4285,13 +4325,22 @@ export class WorkLaneManager {
 		} else if (
 			!privateReportId &&
 			owner?.kind === "lane" &&
+			laneOwnerMatches &&
 			this.#db.work.laneParentAvailable(owner.name) &&
 			!["awaiting_operator", "stalled"].includes(this.#job(owner.name)!.state)
 		) {
 			// Private control evidence never falls back to the root's public chat.
 			this.#db.work.laneReportInsert(
 				tx,
-				{ reportId: id, parentName: owner.name, childName: name, childOpRef: reportRef, body: text, root: null },
+				{
+					reportId: id,
+					parentName: owner.name,
+					childName: name,
+					childOpRef: reportRef,
+					body: text,
+					root: null,
+					owner,
+				},
 				job.updatedAt,
 			);
 			routing = "admitted";
@@ -4404,6 +4453,11 @@ export class WorkLaneManager {
 					}
 				}
 				if (["consumed", "fallback", "undeliverable"].includes(row.state)) continue;
+				const blockedReason = this.#laneReportBlockedReason(row);
+				if (blockedReason) {
+					const invalidated = this.#invalidateLaneReport(row, blockedReason);
+					if (invalidated || blockedReason === "owner_mismatch") continue;
+				}
 				if (unavailable || !job) {
 					await this.#resolveUnavailableLaneReport(row);
 					continue;
@@ -4604,6 +4658,11 @@ export class WorkLaneManager {
 	}
 
 	async #claimAndSteerLaneReport(row: LaneReportRow, job: LaneJobRecord, runtime: WorkAttemptRuntime): Promise<void> {
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		if (!this.#steerAdmissible(row.parent_name, runtime)) return;
 		const claimSeq = row.claim_seq + 1;
 		const clientRef = laneSteerClientRef(row.report_id, claimSeq);
@@ -4616,6 +4675,11 @@ export class WorkLaneManager {
 	}
 
 	async #replayLaneSteer(row: LaneReportRow, job: LaneJobRecord): Promise<void> {
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		const runtime = this.#attemptByOpRef(row.claim_target_op_ref);
 		if (!runtime) {
 			if (this.#reportMutation((tx) => this.#db.work.laneReportHold(tx, row.report_id, "steer_acceptance_uncertain")))
@@ -4629,16 +4693,33 @@ export class WorkLaneManager {
 
 	async #sendLaneSteer(row: LaneReportRow, job: LaneJobRecord, runtime: WorkAttemptRuntime): Promise<void> {
 		const clientRef = row.claim_ref!;
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		try {
 			await this.#port.steer({
 				sessionId: runtime.sessionId,
 				repo: job.lane.worktreePath,
 				text: this.#laneReportText(row),
 				clientRef,
+				beforeWrite: () => {
+					const fencedReason = this.#laneReportBlockedReason(row);
+					if (fencedReason) {
+						this.#invalidateLaneReport(row, fencedReason);
+						throw new LaneReportEffectFencedError();
+					}
+					const current = this.#db.work.laneReportGet(row.report_id);
+					if (!current || (current.state !== "claimed" && current.state !== "held") || current.claim_ref !== clientRef)
+						throw new LaneReportEffectFencedError();
+					if (!this.#steerAdmissible(row.parent_name, runtime)) throw new LaneReportEffectFencedError();
+				},
 			});
 			if (this.#reportMutation((tx) => this.#db.work.laneReportConsume(tx, row.report_id, clientRef)))
 				this.#logLaneReportTransition(row, row.state, "consumed", "steer_accepted");
 		} catch (error) {
+			if (error instanceof LaneReportEffectFencedError) return;
 			if (definitiveSteerRefusal(error)) {
 				if (safeRefusal(error) === "session_not_found") {
 					if (
@@ -4656,6 +4737,11 @@ export class WorkLaneManager {
 	}
 
 	async #wakeLaneReport(row: LaneReportRow, job: LaneJobRecord): Promise<void> {
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		// Leave the report queued until recovery durably reports a failed start.
 		if (job.completionCheck?.pendingResteer) return;
 		let claimed = row;

@@ -104,7 +104,11 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 				.query("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)")
 				.run("origin", "{}", "second", "now", "key"),
 		).toThrow();
-		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[54], [55]]);
+		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[54],
+			[55],
+			[56],
+		]);
 	} finally {
 		missing.close();
 	}
@@ -122,5 +126,33 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		expect(existing.query("SELECT version FROM schema_migrations WHERE version = 55").get()).toEqual({ version: 55 });
 	} finally {
 		existing.close();
+	}
+});
+
+test("v56 adds lane report owner persistence without dropping existing rows", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE lane_reports (
+			report_id TEXT PRIMARY KEY, parent_name TEXT NOT NULL, child_name TEXT NOT NULL,
+			child_op_ref TEXT NOT NULL, body TEXT NOT NULL, root_json TEXT, state TEXT NOT NULL,
+			claim_kind TEXT, claim_ref TEXT, claim_target_op_ref TEXT, claim_seq INTEGER NOT NULL,
+			hold_reason TEXT, consumed_op_ref TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+		);
+		INSERT INTO schema_migrations VALUES (55, 'before');
+		INSERT INTO lane_reports VALUES ('lane-report-${"a".repeat(64)}', 'parent', 'child', 'gw-child', 'body', NULL, 'pending', NULL, NULL, NULL, 0, NULL, NULL, 'now', 'now');`);
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 55,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT report_id, owner_json FROM lane_reports").all()).toEqual([
+			{ report_id: `lane-report-${"a".repeat(64)}`, owner_json: null },
+		]);
+		expect(db.query("SELECT version FROM schema_migrations WHERE version = 56").get()).toEqual({ version: 56 });
+	} finally {
+		db.close();
 	}
 });

@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 55;
+export const LATEST_SCHEMA_VERSION = 56;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1244,6 +1244,24 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(55, new Date().toISOString());
+		});
+	}
+	if (current < 56) {
+		// Nested private hold reports persist the captured effective owner so
+		// cross-owner resumption can fail closed at delivery and recovery.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
+					.all()
+					.map((row) => row.name),
+			);
+			// Minimal fixtures can reach v56 without the v24 lane_reports table.
+			if (columns.size > 0 && !columns.has("owner_json"))
+				host.database.execute("ALTER TABLE lane_reports ADD COLUMN owner_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(56, new Date().toISOString());
 		});
 	}
 }
