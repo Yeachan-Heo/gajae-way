@@ -56,6 +56,8 @@ const AUTHORITY_CENSUS_TABLES = [
 	"conversation_model",
 	"session_tail_cursors",
 	"work_attempt_runtime",
+	"work_queue",
+	"work_queue_limit",
 	"lane_reports",
 	"broker_owned_bindings",
 	"broker_tail_cursors",
@@ -100,6 +102,7 @@ export class StoreCore {
 			if (options.canonicalAgentDir !== undefined) core.assertInitialAuthority(options.canonicalAgentDir);
 			core.migrate();
 			core.integrityCheck();
+			core.enableAutoVacuum();
 			return core;
 		} catch (error) {
 			core.close();
@@ -250,6 +253,13 @@ export class StoreCore {
 		this.#database.query("DELETE FROM meta WHERE key >= ? AND key < ?").run(start, end);
 	}
 
+	metaInsert(key: string, value: string): boolean {
+		return (
+			this.#database.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(key, value)
+				.changes > 0
+		);
+	}
+
 	metaSet(key: string, value: string): void {
 		this.#database
 			.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
@@ -306,8 +316,65 @@ export class StoreCore {
 		return counts;
 	}
 
+	getPageCount(): number {
+		return this.#database.query<{ page_count: number }, []>("PRAGMA page_count").get()?.page_count ?? 0;
+	}
+
+	getFreelistCount(): number {
+		return this.#database.query<{ freelist_count: number }, []>("PRAGMA freelist_count").get()?.freelist_count ?? 0;
+	}
+
+	getPageSize(): number {
+		return this.#database.query<{ page_size: number }, []>("PRAGMA page_size").get()?.page_size ?? 4096;
+	}
+
+	enableAutoVacuum(): void {
+		const currentAutoVacuum =
+			this.#database.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()?.auto_vacuum ?? 0;
+
+		if (currentAutoVacuum === 2) return; // Already INCREMENTAL
+
+		const pagesBefore = this.getPageCount();
+		const startMs = Date.now();
+
+		try {
+			// Converting an existing file requires VACUUM after changing the pragma.
+			this.#database.exec("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+			const mode = this.#database.query<{ auto_vacuum: number }, []>("PRAGMA auto_vacuum").get()?.auto_vacuum;
+			if (mode !== 2) throw new Error(`unexpected auto_vacuum mode: ${mode ?? "unknown"}`);
+			if (pagesBefore > 1) {
+				console.info(
+					JSON.stringify({
+						store_auto_vacuum_enabled: {
+							pages_before: pagesBefore,
+							pages_after: this.getPageCount(),
+							ms: Date.now() - startMs,
+						},
+					}),
+				);
+			}
+		} catch (error) {
+			console.warn(`store_auto_vacuum_conversion_failed: ${error instanceof Error ? error.message : String(error)}`);
+		}
+	}
+
 	maintain(): void {
 		this.#database.exec("PRAGMA wal_checkpoint(PASSIVE); PRAGMA optimize;");
+
+		const pageCount = this.getPageCount();
+		const freelistCount = this.getFreelistCount();
+
+		if (pageCount > 0 && freelistCount / pageCount > 0.25) {
+			const pagesBeforeVacuum = freelistCount;
+			// Run incremental_vacuum with bounded N (e.g. 4096 pages)
+			this.#database.exec("PRAGMA incremental_vacuum(4096);");
+			const pagesAfterVacuum = this.getFreelistCount();
+			const freedPages = pagesBeforeVacuum - pagesAfterVacuum;
+
+			if (freedPages > 0) {
+				console.info(JSON.stringify({ store_incremental_vacuum: { freed_pages: freedPages } }));
+			}
+		}
 	}
 
 	collectOpenWork(scope: OpenWorkScope) {
@@ -340,6 +407,12 @@ export class StoreCore {
 				`SELECT message_id, origin_key, origin_ref_json, body, source, state, turn_role, turn_state, turn_op_ref, bound_session_id, received_at, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = inbound_messages.message_id) AS cutover_id FROM inbound_messages WHERE (state <> 'done' OR turn_state IN ('bound','accepted')) AND ${quarantine("inbound", "inbound_messages", "message_id")} ORDER BY received_at, message_id`,
 			),
 			...work,
+			queued: read<OpenWorkRows["queued"][number]>(
+				`SELECT w.id, w.name, w.conversation_origin_key, w.text, q.cutover_id
+				FROM work_queue w LEFT JOIN broker_quarantine q ON q.kind = 'work' AND q.subject_id = 'queue:' || w.id
+				WHERE w.state = 'queued' AND ${scope === "all" ? "1 = 1" : scope === "quarantined" ? "q.cutover_id IS NOT NULL" : "q.cutover_id IS NULL"}
+				ORDER BY w.created_at, w.rowid`,
+			),
 			monitors: read<OpenWorkRows["monitors"][number]>(
 				`SELECT monitor_events.event_id, monitor_events.monitor_id, monitors.name AS monitor_name, monitor_events.event_type, monitor_events.stage, monitor_events.batch_id, monitor_events.fired_at, (SELECT cutover_id FROM broker_quarantine q WHERE q.kind = 'monitor' AND q.subject_id = monitor_events.event_id) AS cutover_id FROM monitor_events LEFT JOIN monitors ON monitors.monitor_id = monitor_events.monitor_id WHERE monitor_events.stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet') AND ${quarantine("monitor", "monitor_events", "event_id")} ORDER BY monitor_events.fired_at, monitor_events.event_id`,
 			),

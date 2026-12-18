@@ -959,22 +959,22 @@ async function sendFirstDiscordPart(
 	channel: DiscordTextChannelLike,
 	part: { content: string; files?: readonly unknown[] },
 	reference: string | undefined,
-): Promise<void> {
-	const plain = part.files ? { files: part.files, content: part.content } : part.content;
-	if (!reference) {
-		await channel.send(plain);
-		return;
-	}
+): Promise<string | undefined> {
+	const plain = part.files ? part : part.content;
+	let msg: unknown;
 	try {
-		await channel.send({ ...part, reply: { messageReference: reference, failIfNotExists: false } });
+		msg = await channel.send(
+			reference ? { ...part, reply: { messageReference: reference, failIfNotExists: false } } : plain,
+		);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? String(error.code) : "";
-		if (code !== "50035") throw error;
+		if (!reference || code !== "50035") throw error;
 		console.log(
 			`discord reply_reference_rejected reference=${JSON.stringify(reference.slice(0, 80))}; resending without it`,
 		);
-		await channel.send(plain);
+		msg = await channel.send(plain);
 	}
+	return msg && typeof msg === "object" && "id" in msg && typeof msg.id === "string" ? msg.id : undefined;
 }
 
 export async function settleDiscordDelivery(
@@ -998,6 +998,7 @@ export async function settleDiscordDelivery(
 	// cannot be retried as if nothing was sent.
 	let sentParts = 0;
 	let resolved = false;
+	let firstMessageId: string | undefined;
 	try {
 		const { channel, notice } = await resolveDeliveryChannel(discord, message.origin, deliveryId);
 		resolved = true;
@@ -1019,13 +1020,13 @@ export async function settleDiscordDelivery(
 		const reference = message.replyToMessageId && !notice ? message.replyToMessageId : undefined;
 		try {
 			if (files.length > 0 && chunks.length === 0) {
-				await sendFirstDiscordPart(channel, { files, content: "" }, reference);
+				firstMessageId = await sendFirstDiscordPart(channel, { files, content: "" }, reference);
 				sentParts++;
 			} else {
 				for (let index = 0; index < chunks.length; index++) {
 					const chunk = chunks[index] as string;
 					if (index === 0)
-						await sendFirstDiscordPart(
+						firstMessageId = await sendFirstDiscordPart(
 							channel,
 							files.length > 0 ? { content: chunk, files } : { content: chunk },
 							reference,
@@ -1060,7 +1061,7 @@ export async function settleDiscordDelivery(
 		await gateway.request("delivery.fail", { deliveryId, reason: failure.reason, ambiguous: failure.ambiguous });
 		return;
 	}
-	await confirmDiscordDelivery(gateway, deliveryId);
+	await confirmDiscordDelivery(gateway, deliveryId, firstMessageId);
 }
 
 /** Pause before each re-send of a lost `delivery.confirm` (the ledger transition is idempotent). */
@@ -1071,10 +1072,14 @@ const DELIVERY_CONFIRM_RETRY_DELAYS_MS = [100, 500] as const;
  * confirm the gateway does not acknowledge is retried; once retries run out the
  * row stays inflight and the ACK-timeout replay carries the duplicate label.
  */
-async function confirmDiscordDelivery(gateway: Pick<GatewayClientLike, "request">, deliveryId: string): Promise<void> {
+async function confirmDiscordDelivery(
+	gateway: Pick<GatewayClientLike, "request">,
+	deliveryId: string,
+	platformMessageId?: string,
+): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
 		try {
-			await gateway.request("delivery.confirm", { deliveryId });
+			await gateway.request("delivery.confirm", { deliveryId, ...(platformMessageId ? { platformMessageId } : {}) });
 			return;
 		} catch (error) {
 			const delay = DELIVERY_CONFIRM_RETRY_DELAYS_MS[attempt];
@@ -3212,6 +3217,7 @@ export class ReconnectingGateway {
 			}
 			const options = {
 				clientName: "adapter-discord",
+				adapterPlatform: "discord",
 				requiredCapabilities: ["chat.images", "gateway.status.databaseIdentity"],
 				...(this.#appOwnerIds ? { adapterOwnerIds: this.#appOwnerIds } : {}),
 				// The adapter uploads MEDIA: files itself (#731); the gateway cannot see
@@ -3469,11 +3475,8 @@ export class ReconnectingGateway {
 			// unreadable channel must not starve a healthy repaired intent.
 			this.#blockedRecoveryChannels.clear();
 			for (const channelId of blocked) this.#blockedRecoveryChannels.add(channelId);
-			if (completed) {
-				this.#retryAttempt = 0;
-				if (this.#retryTimer) clearTimeout(this.#retryTimer);
-				this.#retryTimer = undefined;
-			} else this.scheduleRecoveryRetry();
+			if (completed) this.cancelRecoveryRetry();
+			else this.scheduleRecoveryRetry();
 			// A resolved pass means its progress is on disk. Persists stay fire-and-forget
 			// during the pass, then the pass joins the chain before reporting completion.
 			await this.cursorsFlushed;
@@ -3523,6 +3526,12 @@ export class ReconnectingGateway {
 	 */
 	get reconnectCount(): number {
 		return this.#reconnectCount;
+	}
+
+	cancelRecoveryRetry(): void {
+		this.#retryAttempt = 0;
+		if (this.#retryTimer) clearTimeout(this.#retryTimer);
+		this.#retryTimer = undefined;
 	}
 
 	/** Recovers one conversation and discovers child threads when this is a configured parent. */
@@ -4311,6 +4320,7 @@ export class ReconnectingGateway {
 					text,
 					engagement,
 					messageId,
+					recovery: true,
 				});
 				return "acked";
 			} catch (error) {

@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, expect, spyOn, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, expect, spyOn, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -291,20 +291,22 @@ test("an acknowledgement still in flight across a database restore cannot suppre
 	expect(gate.acked("message-1")).toBe(false);
 	expect(await gate.join("message-1", async () => "acked")).toBe("acked");
 });
-test("gateway rejection is retried inside the pass and then persisted once", async () => {
+test("gateway rejection is retried inside the pass and a duplicate ack advances the cursor", async () => {
 	const cursorPath = join(home, "retry", "recovery-cursor.json");
 	const inbound = message(snowflakeFromTimestamp(Date.now()));
 	const channel = fakeChannel([inbound]);
 	const requests: string[] = [];
+	const requestParams: unknown[] = [];
 	let reject = true;
 	const client = {
-		request: async (verb: string) => {
+		request: async (verb: string, params: unknown) => {
 			requests.push(verb);
+			requestParams.push(params);
 			if (verb === "chat.send" && reject) {
 				reject = false;
 				throw new Error("gateway unavailable");
 			}
-			return {};
+			return { engaged: true, turnId: null };
 		},
 	};
 	const firstGateway = wiredGateway(channel, client, cursorPath);
@@ -314,6 +316,9 @@ test("gateway rejection is retried inside the pass and then persisted once", asy
 	// one watermark. A reconnect afterwards has nothing left to replay. (The first status
 	// poll of the database identity is a separate, additive request.)
 	expect(requests.filter((verb) => verb !== "gateway.status")).toEqual(["chat.send", "chat.send"]);
+	for (const params of requestParams) {
+		expect(params).toMatchObject({ messageId: inbound.id, recovery: true });
+	}
 	await settle();
 	const persisted = await loadRecoveryCursors(cursorPath);
 	expect(persisted.recoveredThrough).toEqual({ "channel-1": inbound.id });
@@ -720,6 +725,13 @@ test("cursor file survives an interrupted persist without truncation", async () 
 	expect(await loadRecoveryCursors(path)).toEqual(cursorState({ c: "777" }));
 });
 
+const gateways: ReconnectingGateway[] = [];
+
+afterEach(() => {
+	// Unref'ed retries still run while other suites are active, logging and recreating cursor files.
+	for (const gateway of gateways.splice(0)) gateway.cancelRecoveryRetry();
+});
+
 /** Fake gateway client + one fake Discord channel behind a real ReconnectingGateway. */
 function wiredGateway(
 	channel: RecoverableChannel,
@@ -734,7 +746,7 @@ function wiredGateway(
 		if (statusIdentity !== null && verb === "gateway.status") return { database: { identity: statusIdentity } };
 		return client.request(verb, params);
 	};
-	return new ReconnectingGateway(
+	const gateway = new ReconnectingGateway(
 		"socket",
 		{ channels: { fetch: async () => channel } },
 		{ tokenFile: "token", token: "redacted", configPath: "config", channels } as never,
@@ -748,6 +760,8 @@ function wiredGateway(
 		undefined,
 		prepareImages,
 	);
+	gateways.push(gateway);
+	return gateway;
 }
 
 /**
@@ -966,7 +980,12 @@ test("failure classification never guesses in favour of discarding", () => {
 		"terminal-message",
 	);
 	expect(classifyRecoveryFailure(new Error("chat.send: message too long for this platform"))).toBe("terminal-message");
-	expect(classifyRecoveryFailure(Object.assign(new Error("reset"), { code: "ECONNRESET" }))).toBe("retryable");
+	for (const code of ["EPIPE", "ECONNRESET"]) {
+		expect(classifyRecoveryFailure(Object.assign(new Error("peer disconnected"), { code }))).toBe("retryable");
+	}
+	expect(classifyRecoveryFailure(Object.assign(new Error("unexpected I/O failure"), { code: "EIO" }))).toBe(
+		"write-path-unknown",
+	);
 	expect(classifyRecoveryFailure(new Error("request timed out after 5000ms"))).toBe("retryable");
 	expect(classifyRecoveryFailure(new Error("SQLITE_BUSY: database is locked"))).toBe("retryable");
 	expect(classifyRecoveryFailure(Object.assign(new Error("boom"), { code: "verb_failed" }))).toBe("write-path-unknown");
@@ -1001,6 +1020,20 @@ test("an unclassifiable failure never advances the cursor and is never dead-lett
 	const state = await loadRecoveryCursors(cursorPath);
 	expect(BigInt(state.recoveredThrough["channel-1"] ?? "0") < BigInt(inbound.id)).toBe(true);
 	expect(state.deadLetters).toEqual([]);
+});
+
+test("cancelling recovery prevents a pending retry from fetching after teardown", async () => {
+	const channel = fakeChannel([message(snowflakeFromTimestamp(Date.now() - 60_000))]);
+	let botUser: unknown;
+	const cursorPath = join(home, "cancel-retry", "recovery-cursor.json");
+	const gateway = wiredGateway(channel, { request: async () => ({}) }, cursorPath, { "channel-1": {} }, () => botUser);
+	await gateway.recoverMissedMessages();
+	expect(gateway.recoveryRetryPending).toBe(true);
+	gateway.cancelRecoveryRetry();
+	botUser = bot;
+	await settle(RECOVERY_RETRY_BASE_MS + 200);
+	expect(gateway.recoveryRetryPending).toBe(false);
+	expect(channel.fetches).toHaveLength(0);
 });
 
 test("a scheduled retry that cannot proceed reschedules itself", async () => {
@@ -1764,28 +1797,36 @@ test("a rejected engagement.reaction is logged, never a reconnect (live: 313 rec
 	const logs: string[] = [];
 	const original = console.error;
 	console.error = (line: unknown) => void logs.push(String(line));
+	let reactions = 0;
 	try {
 		const gateway = wiredGateway(
 			fakeChannel([]),
 			{
 				request: async (verb: string) => {
-					if (verb === "engagement.reaction") throw new Error("unhealthy_failed_closed");
+					if (verb === "engagement.reaction" && ++reactions === 1) throw new Error("unhealthy_failed_closed");
 					return {};
 				},
 			},
 			cursorPath,
 		);
-		gateway.sendReaction(
-			{ emoji: { name: "👍" }, message: { id: "154471973767270411", channel: { id: "channel-1", name: "general" } } },
-			{ id: "user-1" },
-			"add",
-			bot,
-		);
+		const reaction = {
+			emoji: { name: "👍" },
+			message: { id: "154471973767270411", channel: { id: "channel-1", name: "general" } },
+		};
+		expect(gateway.gatewayAvailable()).toBe(true);
+		gateway.sendReaction(reaction, { id: "user-1" }, "add", bot);
 		// sendReaction is fire-and-forget; wait for the observable, not a fixed
 		// 20 ms (that lost the race on loaded CI runners - three PRs in a row).
 		const failed = () => logs.some((line) => line.includes("engagement.reaction failed: unhealthy_failed_closed"));
 		for (let attempt = 0; attempt < 200 && !failed(); attempt++) await settle(5);
 		expect(failed()).toBe(true);
+		// Scheduling a reconnect drops this client immediately. Probe it directly:
+		// other Discord gateways can log reconnects during the same test.
+		gateway.sendReaction(reaction, { id: "user-1" }, "remove", bot);
+		expect(reactions).toBe(2);
+		// scheduleReconnect clears this gateway's client synchronously. Other
+		// Discord instances can log reconnects while the rejection is pending.
+		expect(gateway.gatewayAvailable()).toBe(true);
 		// Only THIS adapter's reconnects count. The reconnect log line is
 		// process-global and identical for every adapter, so a leaked timer from an
 		// earlier test file can fire into this window (CI, linux-arm64:

@@ -6,12 +6,13 @@ const thread = { platform: "slack", kind: "thread", conversationId: "C1:1.0", pa
 
 test("a share is claimed once, by its own file id, whatever order the events arrive in", () => {
 	const shares = new SlackFileShares();
-	shares.expect("F1", thread);
-	shares.expect("F2", channel);
-	expect(shares.claim("F3")).toBeUndefined();
-	expect(shares.claim("F2")).toEqual(channel);
-	expect(shares.claim("F1")).toEqual(thread);
-	expect(shares.claim("F1")).toBeUndefined();
+	shares.expect("F1", thread, "delivery-1");
+	shares.expect("F2", channel, "delivery-2");
+	expect(shares.claimShare("F3")).toBeUndefined();
+	expect(shares.claimShare("F2")).toEqual({ origin: channel, deliveryId: "delivery-2" });
+	expect(shares.claimShare("F1")).toEqual({ origin: thread, deliveryId: "delivery-1" });
+	expect(shares.claimShare("F1")).toBeUndefined();
+	expect(shares.claim("F2")).toBeUndefined();
 });
 
 test("a failed upload is withdrawn, a stale one expires, and the pending set stays bounded", () => {
