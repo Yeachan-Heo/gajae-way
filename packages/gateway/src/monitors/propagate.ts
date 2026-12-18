@@ -934,9 +934,9 @@ export class MonitorPropagator {
 					const legacyCompensated =
 						row.stage === "failed" &&
 						// Legacy (pre-#998) gateway_shutdown rows consumed dispatch attempts without
-						// refunding. Compensate every unmarked shutdown row before cap terminalization
-						// so pre-pointer interruptions recover; pointer-bearing rows keep their
-						// saved-operation path.
+						// refunding. Compensate unmarked shutdown rows from the current retry
+						// budget before cap terminalization so pre-pointer interruptions recover;
+						// pointer-bearing rows keep their saved-operation path.
 						this.#database.transaction((tx) =>
 							this.#database.monitors.eventCompensateLegacyShutdownAttempt(tx, row.event_id),
 						);

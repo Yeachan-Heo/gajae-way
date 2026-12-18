@@ -1,3 +1,4 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -1452,6 +1453,63 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
 		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
+	});
+
+	test("upgrade compensation ignores ambiguous pre-provenance rows after a base operator retry (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "shutdown before retry");
+		});
+		db.transaction((tx) => {
+			expect(db.monitors.eventOperatorRetry(tx, eventId)).toMatchObject({ retried: true });
+		});
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "failure after retry");
+		});
+		// Rewrite the rows as schema-54 state: operator retry left the pre-retry
+		// shutdown row in place without any generation provenance.
+		const raw = new Database(join(home, "gateway.db"));
+		try {
+			raw
+				.query("UPDATE monitor_events SET dispatch_attempts = 1, retry_budget_generation = 0 WHERE event_id = ?")
+				.run(eventId);
+			raw.query("UPDATE monitor_failures SET retry_budget_generation = NULL WHERE event_id = ?").run(eventId);
+		} finally {
+			raw.close();
+		}
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+	});
+
+	test("shutdown compensation refunds only rows from the current retry budget generation (#999)", async () => {
+		const { monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "shutdown before retry");
+		});
+		db.transaction((tx) => {
+			expect(db.monitors.eventOperatorRetry(tx, eventId)).toMatchObject({ retried: true });
+		});
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "session_bind_failed", "failure after retry");
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "shutdown after retry");
+		});
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(true);
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(db.transaction((tx) => db.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(false);
 	});
 
 	test("new shutdown refunds are marked so legacy compensation does not refund them twice (#999)", async () => {

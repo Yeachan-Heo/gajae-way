@@ -1,5 +1,5 @@
 import { lstat, readFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import {
 	homeLayout,
 	type LeaseOwner,
@@ -116,6 +116,9 @@ export async function effectiveGatewaySocketPath(home: string): Promise<string |
 		const configured = (parsed as Record<string, unknown>).socketPath;
 		if (configured === undefined) return homeLayout(resolvedHome).socket;
 		if (typeof configured !== "string" || configured.length === 0) return undefined;
+		// Gateway config rejects relative socket paths; an old relative config has no stable
+		// shared base, so never resolve it against the caller's working directory.
+		if (!isAbsolute(configured)) return undefined;
 		return resolve(configured);
 	} catch {
 		return undefined;

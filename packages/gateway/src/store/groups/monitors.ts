@@ -1095,7 +1095,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
-				"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, updated_at = ? WHERE event_id = ? AND stage IN ('failed','failed_no_retry') AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+				"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, retry_budget_generation = retry_budget_generation + 1, updated_at = ? WHERE event_id = ? AND stage IN ('failed','failed_no_retry') AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
 			)
 			.run(tx, nowIso, eventId, nowIso).changes;
 		if (changed === 0) {
@@ -1173,22 +1173,32 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 
 	/**
 	 * Pre-#998 gateway_shutdown rows persisted a failed event without refunding the
-	 * dispatch attempt. Refund every unmarked shutdown failure row once before
-	 * retry-cap terminalization; pointer-bearing rows keep their saved-operation
-	 * checks and are left untouched.
+	 * dispatch attempt. Refund only unmarked shutdown rows attributable to the
+	 * event's current retry budget before retry-cap terminalization; pointer-bearing
+	 * rows keep their saved-operation checks and pre-provenance (NULL) rows are
+	 * ambiguous and never refunded. Each row is compensated once.
 	 */
 	eventCompensateLegacyShutdownAttempt(tx: WriteTx, eventId: string): boolean {
 		if (this.#core.metaGet(`monitor_authoring_turn:${eventId}`) !== undefined) return false;
 		const refunded = this.#shutdownRefundedRowids(eventId);
-		const failureRows = this.#db
-			.prepare("SELECT id FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id ASC")
-			.all(eventId) as Array<{ id: number }>;
-		const pending = failureRows.map((failure) => failure.id).filter((failureId) => !refunded.has(failureId));
-		if (pending.length === 0) return false;
 		const row = this.#db
-			.prepare("SELECT stage, dispatch_attempts FROM monitor_events WHERE event_id = ?")
-			.get(eventId) as { stage: string; dispatch_attempts: number } | undefined;
+			.prepare("SELECT stage, dispatch_attempts, retry_budget_generation FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { stage: string; dispatch_attempts: number; retry_budget_generation: number } | undefined;
 		if (row?.stage !== "failed") return false;
+		const failureRows = this.#db
+			.prepare(
+				"SELECT id, retry_budget_generation FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id ASC",
+			)
+			.all(eventId) as Array<{ id: number; retry_budget_generation: number | null }>;
+		const pending = failureRows
+			.filter(
+				(failure) =>
+					!refunded.has(failure.id) &&
+					failure.retry_budget_generation !== null &&
+					failure.retry_budget_generation === row.retry_budget_generation,
+			)
+			.map((failure) => failure.id);
+		if (pending.length === 0) return false;
 		const refund = Math.min(pending.length, row.dispatch_attempts);
 		if (refund > 0) {
 			const changed = this.#db
@@ -1457,9 +1467,12 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				throw new Error("invalid monitor protocol response entry count");
 		}
 		const failedAt = new Date().toISOString();
+		const event = this.#db
+			.prepare("SELECT retry_budget_generation FROM monitor_events WHERE event_id = ?")
+			.get(eventId) as { retry_budget_generation: number } | null;
 		this.#db
 			.prepare(
-				"INSERT INTO monitor_failures (event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+				"INSERT INTO monitor_failures (event_id, code, detail, failed_at, protocol_reason, response_byte_length, response_entry_count, session_id, op_ref, retry_budget_generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			)
 			.run(
 				tx,
@@ -1472,6 +1485,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 				protocolFailure?.responseEntryCount ?? null,
 				options?.sessionId ?? null,
 				options?.opRef ?? null,
+				event?.retry_budget_generation ?? null,
 			);
 		this.#db
 			.prepare(

@@ -280,6 +280,55 @@ test("compose gateway healthcheck requires readiness", async () => {
 	expect(compose).toContain('test: ["CMD", "gajaeway", "status", "--ready"]');
 });
 
+test("Docker image healthcheck requires readiness", async () => {
+	const dockerfile = await readFile(join(import.meta.dir, "../../../Dockerfile"), "utf8");
+	expect(dockerfile).toContain("CMD gajaeway status --ready > /dev/null 2>&1 || exit 1");
+});
+
+test("status fallback ignores a relative configured socket path instead of resolving it from caller cwd", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-relative-"));
+	lease = await acquireLease(directory, "gateway");
+	await writeFile(join(directory, "config.json"), JSON.stringify({ socketPath: "gateway.sock" }));
+	const probe = await probeGatewayStatus(join(directory, "gateway.sock"), directory, 100);
+	expect(probe.ok).toBe(false);
+	await expect(
+		readGatewayStatus(join(directory, "gateway.sock"), directory, {
+			negotiationTimeoutMs: 50,
+			requestTimeoutMs: 50,
+			connectDeadlineMs: 50,
+		}),
+	).rejects.toThrow();
+});
+
+test("CLI healthcheck refuses a relative configured socket path", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-relative-"));
+	const statePath = join(directory, "healthcheck.json");
+	await writeFile(join(directory, "config.json"), JSON.stringify({ socketPath: "gateway.sock" }));
+	const cli = join(import.meta.dir, "../src/main.ts");
+	const cwd = join(import.meta.dir, "../../..");
+	const env: Record<string, string | undefined> = {
+		...process.env,
+		GAJAEWAY_HOME: directory,
+		GAJAEWAY_HEALTHCHECK_STATE: statePath,
+	};
+	delete env.GAJAEWAY_SOCKET_PATH;
+	const child = Bun.spawn([process.execPath, cli, "healthcheck", "--json", "--timeout-ms", "50"], {
+		cwd,
+		env: env as Record<string, string>,
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+		child.exited,
+	]);
+	expect(code).toBe(1);
+	expect(stdout).toBe("");
+	expect(stderr).toContain("healthcheck cannot verify the managed gateway socket");
+	await expect(readFile(statePath, "utf8")).rejects.toThrow();
+});
+
 test("status probe still fails fast when no live lease owns the socket", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-none-"));
 	const probe = await probeGatewayStatus(join(directory, "missing.sock"), directory, 50);

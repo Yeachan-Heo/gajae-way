@@ -39,7 +39,7 @@ interface PendingExitMarker {
 	readonly stopReason: string | null;
 }
 
-function takePendingExitMarker(home: string): PendingExitMarker | undefined {
+function readPendingExitMarker(home: string): PendingExitMarker | undefined {
 	const path = gatewayPendingExitMarkerPath(home);
 	let raw: string;
 	try {
@@ -47,9 +47,6 @@ function takePendingExitMarker(home: string): PendingExitMarker | undefined {
 	} catch {
 		return undefined;
 	}
-	try {
-		unlinkSync(path);
-	} catch {}
 	try {
 		const value = JSON.parse(raw) as Record<string, unknown>;
 		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
@@ -64,6 +61,12 @@ function takePendingExitMarker(home: string): PendingExitMarker | undefined {
 	} catch {
 		return undefined;
 	}
+}
+
+function removePendingExitMarker(home: string): void {
+	try {
+		unlinkSync(gatewayPendingExitMarkerPath(home));
+	} catch {}
 }
 
 function cleanReason(value: unknown): string | null {
@@ -142,7 +145,7 @@ export interface RecordGatewayStartResult {
 export function recordGatewayStart(home: string, input: RecordGatewayStartInput): RecordGatewayStartResult {
 	const nowIso = new Date(input.now ?? Date.now()).toISOString();
 	const history = readGatewayRestartHistory(home);
-	const pendingExit = takePendingExitMarker(home);
+	const pendingExit = readPendingExitMarker(home);
 	let previous: GatewayRestartRecord | undefined;
 	for (let index = 0; index < history.length; index++) {
 		const entry = history[index];
@@ -169,6 +172,9 @@ export function recordGatewayStart(home: string, input: RecordGatewayStartInput)
 	});
 	const bounded = history.slice(-GATEWAY_RESTART_HISTORY_LIMIT);
 	writeGatewayRestartHistory(home, bounded);
+	// Consume the watchdog marker only after the attributed generation is durable,
+	// so an interruption before the history replacement cannot lose its cause.
+	removePendingExitMarker(home);
 	return { bootId, history: bounded, ...(previous ? { previous } : {}) };
 }
 
