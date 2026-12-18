@@ -2764,6 +2764,112 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
 	});
 
+	test("#910: base crash after operator reset attempt increment survives schema-57 upgrade", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-interrupted-reset-"));
+		database = await Store.open(join(home, "gateway.db"));
+		let db = database;
+		attachTestBrokerOwnership(
+			db,
+			fakeSessionPort(async () => "[]"),
+			join(home, "agent"),
+		);
+		const { monitorId } = new MonitorRegistry(db).add({
+			name: "hourly",
+			trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+			eventTypes: ["hourly.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		const slotAt = "2030-12-01T00:35:00.000Z";
+		const resetAt = Date.parse("2030-12-01T00:45:00.000Z");
+		db.transaction((tx) => {
+			db.monitors.slotClaimWithEvent(tx, {
+				monitorId,
+				eventId,
+				eventType: "hourly.tick",
+				payloadJson: "{}",
+				slotAt,
+			});
+			db.monitors.eventUpdate(tx, eventId, "failed");
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			db.monitors.eventOperatorRetry(tx, eventId, resetAt);
+		});
+		// Base reconciliation committed the attempt increment in a separate
+		// transaction, then crashed before dispatch persisted its turn pointer.
+		db.transaction((tx) => db.monitors.eventIncrementAttempts(tx, eventId));
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		// Simulate the schema-55 base: the reset provenance marker and upgrade
+		// markers were never written, and the event stayed pointerless.
+		db.core.metaDelete(`monitor_operator_retry:${eventId}`);
+		db.core.metaDelete("monitor_retry_budget_upgrade_v1");
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 55");
+		} finally {
+			legacy.close();
+		}
+		db.close();
+		database = await Store.open(join(home, "gateway.db"));
+		db = database;
+		const upgraded = db.monitors.eventGet(eventId);
+		expect(upgraded?.stage).toBe("failed");
+		expect(upgraded?.dispatch_attempts).toBe(1);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(db.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(upgraded?.updated_at);
+		// Align the persisted failure time with the injected clock used below.
+		const aligned = new Database(join(home, "gateway.db"));
+		try {
+			aligned
+				.query("UPDATE monitor_events SET updated_at = ? WHERE event_id = ?")
+				.run("2030-12-01T00:45:00.000Z", eventId);
+		} finally {
+			aligned.close();
+		}
+
+		let clock = Date.parse("2030-12-01T00:56:00.000Z");
+		let failRequest = true;
+		const sessionPort = fakeSessionPort(async () => "[]");
+		attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (failRequest) {
+				failRequest = false;
+				throw new Error("request transport lost before result");
+			}
+			return await request(input);
+		};
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => clock,
+		});
+		propagators.push(propagator);
+
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+		const pointer = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
+		expect(pointer).toBeDefined();
+
+		// Even after the next scheduled slot, the restored operator-retry
+		// exemption keeps ordinary retry progression instead of expiry.
+		clock = Date.parse("2030-12-01T02:00:00.000Z");
+		sessionPort.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(3);
+		expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_turn_unresolved");
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+	});
+
 	for (const claimant of ["legacy", "ambiguous", "manual"] as const) {
 		const ambiguous = claimant === "ambiguous";
 		test(
