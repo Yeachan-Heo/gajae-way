@@ -1225,6 +1225,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// Late-answer callbacks replay after a crash before watch cleanup; the
 		// dedupe key makes their recall insertion idempotent.
 		host.withTransaction(() => {
+			// Minimal fixtures can reach v55 without the v3 recall table. Production
+			// databases that already have it keep their rows and gain the column below.
+			host.database.execute(
+				"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+			);
 			const recallColumns = new Set(
 				host.database
 					.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
