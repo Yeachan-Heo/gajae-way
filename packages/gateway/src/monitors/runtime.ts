@@ -4,10 +4,15 @@ import { stripControlCharacters } from "@gajae-gateway/log";
 import type { MonitorRecord } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../config";
 import type { MonitorPropagator } from "./propagate";
-import { canonicalWatcherCheckpointSource, type MonitorRegistry } from "./registry";
+import {
+	canonicalWatcherCheckpointSource,
+	type MonitorRegistry,
+	normalizedWatcherCheckpointSource,
+	watcherCheckpointIdentity,
+} from "./registry";
 import { type CronCatchUpPolicy, startCron } from "./triggers/cron";
 import { startScript } from "./triggers/script";
-import type { WatcherFireResult } from "./triggers/watcher";
+import type { WatcherCheckpointEligibility, WatcherFireResult } from "./triggers/watcher";
 import * as watcherTrigger from "./triggers/watcher";
 import * as watcherPath from "./triggers/watcher-path";
 import { startWebhook, type WebhookMonitor } from "./triggers/webhook";
@@ -57,13 +62,17 @@ function submitCheckpointAdmission(
 			? checkpoints.find((entry) => watcherPath.sameWatcherPath(entry.source, requestedIdentity, caseInsensitive))
 			: undefined);
 	if (!checkpoint) return null;
-	const identity = trigger.kind === "watcher" ? checkpoint.source : requestedIdentity;
+	const identity =
+		trigger.kind === "watcher" ? watcherCheckpointIdentity(checkpoint.source, trigger.root) : requestedIdentity;
 	const coverage = { from: checkpoint.from, to: checkpoint.to };
 	if (trigger.kind === "cron") {
 		const eventId = propagator.submitSlot(monitorId, eventType, { at: identity, coverage }, new Date(identity));
 		return eventId === null ? null : { eventId, checkpointSource: checkpoint.source };
 	}
-	const payload = trigger.kind === "watcher" ? { path: identity, coverage } : { stdout: identity, coverage };
+	const payload =
+		trigger.kind === "watcher"
+			? { path: normalizedWatcherCheckpointSource(checkpoint.source, trigger.root), coverage }
+			: { stdout: identity, coverage };
 	// Receipt identity is the persistent source identity, not the current event type, so an
 	// eventTypes update cannot re-admit a source that was already consumed.
 	const key = createHash("sha256")
@@ -265,6 +274,8 @@ export class MonitorRuntime {
 			const watcherStates = monitor.continuousCoverage
 				? { ...this.#registry.watcherCheckpointStates(monitor.monitorId) }
 				: undefined;
+			const watcherStateKey = (source: string) =>
+				monitor.trigger.kind === "watcher" ? watcherCheckpointIdentity(source, monitor.trigger.root) : source;
 			const stop = await watcherTrigger.startWatcher(
 				monitor.trigger.root,
 				this.#config.watcherRoots,
@@ -281,10 +292,12 @@ export class MonitorRuntime {
 					: undefined,
 				watcherStates
 					? {
-							get: (source) => watcherStates[source],
-							set: (updates) => {
-								Object.assign(watcherStates, updates);
-								this.#registry.setWatcherCheckpointStates(monitor.monitorId, updates);
+							get: (source) => watcherStates[watcherStateKey(source)],
+							set: (updates: Readonly<Record<string, WatcherCheckpointEligibility>>) => {
+								const normalized: Record<string, WatcherCheckpointEligibility> = {};
+								for (const [source, state] of Object.entries(updates)) normalized[watcherStateKey(source)] = state;
+								Object.assign(watcherStates, normalized);
+								this.#registry.setWatcherCheckpointStates(monitor.monitorId, normalized);
 							},
 						}
 					: undefined,

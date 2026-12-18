@@ -47,6 +47,7 @@ export {
 	type MemorySearchResult,
 	type MonitorCatchUpDiagnostic,
 	type MonitorChannelTarget,
+	type MonitorCoverageCheckpoint,
 	type MonitorCoverageClaim,
 	type MonitorCoverageInterval,
 	type MonitorCoverageState,

@@ -1466,6 +1466,88 @@ test("watcher coverage checkpoints reject Unicode normalization aliases on case-
 	}
 });
 
+async function expectWatcherAliasReplacementAfterSettle(firstName: string, secondName: string) {
+	const home = await mkdtemp(join(tmpdir(), "watcher-alias-update-"));
+	homes.push(home);
+	const root = await realpath(await mkdtemp(join(tmpdir(), "watcher-alias-update-root-")));
+	homes.push(root);
+	const store = await Store.open(join(home, "gateway.db"));
+	stores.push(store);
+	const registry = new MonitorRegistry(store);
+	const spy = spyOn(watcherPath, "isCaseInsensitiveVolume").mockReturnValue(true);
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const first = join(root, firstName);
+		const second = join(root, secondName);
+		const identity = watcherPath.watcherPathKey(first, true);
+		const monitor = registry.add({
+			name: "alias-update",
+			eventTypes: ["poll"],
+			continuousCoverage: true,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source: first, from: at(1), to: at(2) }],
+			},
+		});
+		expect(registry.watcherCheckpointStates(monitor.monitorId)).toEqual({ [identity]: "armed" });
+		propagator = new MonitorPropagator({
+			database: store,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "event-session" }),
+				respond: async () => "[SILENT]",
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(store),
+			emit: () => {},
+		});
+		const eventId = submitCheckpoint(registry, propagator, monitor, first, { caseInsensitiveOverride: true });
+		if (!eventId) throw new Error("expected checkpoint admission");
+		store.transaction((tx) => {
+			store.monitors.authoredOutputCreate(tx, eventId, "Verified bounded read.");
+			store.monitors.eventUpdate(tx, eventId, "authored_no_delivery");
+			store.monitors.reconcileCoverage(tx, monitor.monitorId);
+		});
+		registry.setWatcherCheckpointStates(monitor.monitorId, { [first]: "settled" });
+		expect(registry.watcherCheckpointStates(monitor.monitorId)).toEqual({ [identity]: "settled" });
+		expect(() =>
+			registry.update({
+				monitorId: monitor.monitorId,
+				trigger: {
+					kind: "watcher",
+					root,
+					coverageCheckpoints: [{ source: second, from: at(2), to: at(3) }],
+				},
+			}),
+		).toThrow("immutable");
+		const updated = registry.update({
+			monitorId: monitor.monitorId,
+			trigger: {
+				kind: "watcher",
+				root,
+				coverageCheckpoints: [{ source: second, from: at(1), to: at(2) }],
+			},
+		});
+		if (!updated) throw new Error("expected updated monitor");
+		expect(registry.watcherCheckpointStates(monitor.monitorId)).toEqual({ [identity]: "settled" });
+		expect(submitCheckpoint(registry, propagator, updated, second, { caseInsensitiveOverride: true })).toBe(eventId);
+		expect(submitCheckpoint(registry, propagator, updated, first, { caseInsensitiveOverride: true })).toBe(eventId);
+		expect(store.monitors.eventRows(monitor.monitorId)).toHaveLength(1);
+	} finally {
+		propagator?.dispose();
+		spy.mockRestore();
+	}
+}
+
+test("sequential watcher case-alias replacement after settle cannot rebind coverage or re-admit", async () => {
+	await expectWatcherAliasReplacementAfterSettle("READY", "ready");
+});
+
+test("sequential watcher Unicode-alias replacement after settle cannot rebind coverage or re-admit", async () => {
+	await expectWatcherAliasReplacementAfterSettle("caf\u00e9", "cafe\u0301");
+});
+
 test("watcher startup refusal commits obligation and refused marker atomically across interruption", async () => {
 	const home = await mkdtemp(join(tmpdir(), "watcher-refusal-atomic-"));
 	homes.push(home);

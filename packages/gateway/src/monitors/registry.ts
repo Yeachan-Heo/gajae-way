@@ -35,11 +35,12 @@ type CoverageSourceIntervals = Map<string, CoverageSourceInterval>;
 function coverageSourceIntervals(trigger: TriggerSpec): CoverageSourceIntervals {
 	const intervals: CoverageSourceIntervals = new Map();
 	if (trigger.kind === "webhook" || !trigger.coverageCheckpoints?.length) return intervals;
-	for (const { source, from, to } of trigger.coverageCheckpoints) intervals.set(source, { from, to });
+	for (const { source, from, to } of trigger.coverageCheckpoints)
+		intervals.set(coverageSourceIdentity(trigger, source), { from, to });
 	return intervals;
 }
 
-function parseCoverageSourceIntervals(raw: string | undefined): CoverageSourceIntervals {
+function parseCoverageSourceIntervals(raw: string | undefined, trigger?: TriggerSpec): CoverageSourceIntervals {
 	const intervals: CoverageSourceIntervals = new Map();
 	if (!raw) return intervals;
 	try {
@@ -48,7 +49,8 @@ function parseCoverageSourceIntervals(raw: string | undefined): CoverageSourceIn
 		for (const [source, value] of Object.entries(parsed as Record<string, unknown>)) {
 			if (!value || typeof value !== "object") continue;
 			const { from, to } = value as { from?: unknown; to?: unknown };
-			if (typeof from === "string" && typeof to === "string") intervals.set(source, { from, to });
+			if (typeof from === "string" && typeof to === "string")
+				intervals.set(trigger ? coverageSourceIdentity(trigger, source) : source, { from, to });
 		}
 		return intervals;
 	} catch {
@@ -60,14 +62,18 @@ function serializeCoverageSourceIntervals(intervals: CoverageSourceIntervals): s
 	return JSON.stringify(Object.fromEntries(intervals));
 }
 
-function parseWatcherCheckpointStates(raw: string | undefined): Record<string, WatcherCheckpointEligibility> {
+function parseWatcherCheckpointStates(
+	raw: string | undefined,
+	trigger?: TriggerSpec,
+): Record<string, WatcherCheckpointEligibility> {
 	if (!raw) return {};
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
 		const states: Record<string, WatcherCheckpointEligibility> = {};
 		for (const [source, value] of Object.entries(parsed as Record<string, unknown>)) {
-			if (value === "armed" || value === "settled" || value === "refused") states[source] = value;
+			if (value === "armed" || value === "settled" || value === "refused")
+				states[trigger ? coverageSourceIdentity(trigger, source) : source] = value;
 		}
 		return states;
 	} catch {
@@ -101,6 +107,35 @@ export function canonicalWatcherCheckpointSource(source: string): string {
 	const parent = dirname(source);
 	const canonicalParent = canonicalPath(parent);
 	return canonicalParent === parent ? source : join(canonicalParent, basename(source));
+}
+
+function watcherCaseInsensitive(root: string): boolean {
+	return watcherPath.isCaseInsensitiveVolume(canonicalPath(root));
+}
+
+/** Normalize a watcher checkpoint source to one filesystem identity for history, state, and receipts. */
+export function watcherCheckpointIdentity(
+	source: string,
+	root: string,
+	caseInsensitive = watcherCaseInsensitive(root),
+): string {
+	return watcherPath.watcherPathKey(canonicalWatcherCheckpointSource(source), caseInsensitive);
+}
+
+/** Stable canonical watcher spelling for payloads so alias updates keep one receipt hash. */
+export function normalizedWatcherCheckpointSource(
+	source: string,
+	root: string,
+	caseInsensitive = watcherCaseInsensitive(root),
+): string {
+	const canonical = canonicalWatcherCheckpointSource(source);
+	if (!caseInsensitive) return canonical;
+	return join(dirname(canonical), watcherPath.watcherPathKey(basename(canonical), true));
+}
+
+function coverageSourceIdentity(trigger: TriggerSpec, source: string): string {
+	if (trigger.kind !== "watcher") return source;
+	return watcherCheckpointIdentity(source, trigger.root);
 }
 
 function normalizeWatcherTrigger(trigger: TriggerSpec): TriggerSpec {
@@ -287,7 +322,8 @@ export class MonitorRegistry {
 			if (record.continuousCoverage && record.trigger.kind === "watcher") {
 				const states = Object.fromEntries(
 					(record.trigger.coverageCheckpoints ?? []).map(
-						({ source }) => [source, watcherCheckpointEligibility(source)] as const,
+						({ source }) =>
+							[coverageSourceIdentity(record.trigger, source), watcherCheckpointEligibility(source)] as const,
 					),
 				);
 				this.#database.core.metaSet(monitorWatcherMetaKey(record.monitorId), JSON.stringify(states));
@@ -508,6 +544,7 @@ export class MonitorRegistry {
 			}
 			const storedSources = parseCoverageSourceIntervals(
 				this.#database.core.metaGet(monitorCoverageSourcesMetaKey(current.monitorId)),
+				current.trigger,
 			);
 			const previousSources = storedSources.size ? storedSources : coverageSourceIntervals(current.trigger);
 			const nextSources = coverageSourceIntervals(updated.trigger);
@@ -520,16 +557,23 @@ export class MonitorRegistry {
 			}
 			const previousWatcherStates = parseWatcherCheckpointStates(
 				this.#database.core.metaGet(monitorWatcherMetaKey(current.monitorId)),
+				current.trigger,
 			);
 			const nextWatcherStates = { ...previousWatcherStates };
 			const currentWatcherSources =
 				current.continuousCoverage && current.trigger.kind === "watcher"
-					? (current.trigger.coverageCheckpoints ?? []).map(({ source }) => source)
+					? (current.trigger.coverageCheckpoints ?? []).map(({ source }) =>
+							coverageSourceIdentity(current.trigger, source),
+						)
 					: [];
 			const nextWatcherSources =
 				updated.continuousCoverage && updated.trigger.kind === "watcher"
-					? new Set((updated.trigger.coverageCheckpoints ?? []).map(({ source }) => source))
-					: new Set<string>();
+					? new Map(
+							(updated.trigger.coverageCheckpoints ?? []).map(
+								({ source }) => [coverageSourceIdentity(updated.trigger, source), source] as const,
+							),
+						)
+					: new Map<string, string>();
 			let watcherStatesChanged = false;
 			for (const source of currentWatcherSources) {
 				if (!nextWatcherSources.has(source) && nextWatcherStates[source] === "armed") {
@@ -537,9 +581,9 @@ export class MonitorRegistry {
 					watcherStatesChanged = true;
 				}
 			}
-			for (const source of nextWatcherSources) {
+			for (const [source, path] of nextWatcherSources) {
 				if (nextWatcherStates[source] === undefined) {
-					nextWatcherStates[source] = watcherCheckpointEligibility(source);
+					nextWatcherStates[source] = watcherCheckpointEligibility(path);
 					watcherStatesChanged = true;
 				}
 			}
@@ -627,14 +671,31 @@ export class MonitorRegistry {
 	}
 
 	watcherCheckpointStates(monitorId: string): Readonly<Record<string, WatcherCheckpointEligibility>> {
-		return parseWatcherCheckpointStates(this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)));
+		const trigger = this.#monitorTrigger(monitorId);
+		return parseWatcherCheckpointStates(this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)), trigger);
+	}
+
+	#monitorTrigger(monitorId: string): TriggerSpec | undefined {
+		const row = this.#database.monitors.row(monitorId);
+		if (!row) return undefined;
+		try {
+			return JSON.parse(row.trigger_json) as TriggerSpec;
+		} catch {
+			return undefined;
+		}
 	}
 
 	setWatcherCheckpointStates(monitorId: string, updates: Readonly<Record<string, WatcherCheckpointEligibility>>): void {
 		if (!Object.keys(updates).length) return;
 		this.#database.transaction(() => {
-			const states = parseWatcherCheckpointStates(this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)));
-			Object.assign(states, updates);
+			const trigger = this.#monitorTrigger(monitorId);
+			const states = parseWatcherCheckpointStates(
+				this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)),
+				trigger,
+			);
+			for (const [source, state] of Object.entries(updates)) {
+				states[trigger ? coverageSourceIdentity(trigger, source) : source] = state;
+			}
 			this.#database.core.metaSet(monitorWatcherMetaKey(monitorId), JSON.stringify(states));
 		});
 	}
@@ -675,8 +736,13 @@ export class MonitorRegistry {
 		obligation: MonitorCoverageObligation,
 	): string | undefined {
 		return this.#database.transaction((tx) => {
-			const states = parseWatcherCheckpointStates(this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)));
-			if (states[source] !== "armed") return undefined;
+			const trigger = this.#monitorTrigger(monitorId);
+			const states = parseWatcherCheckpointStates(
+				this.#database.core.metaGet(monitorWatcherMetaKey(monitorId)),
+				trigger,
+			);
+			const key = trigger ? coverageSourceIdentity(trigger, source) : source;
+			if (states[key] !== "armed") return undefined;
 			const eventId = this.#database.monitors.recordCoverageObligation(tx, {
 				monitorId,
 				eventType: obligation.eventType,
@@ -685,7 +751,7 @@ export class MonitorRegistry {
 				code: obligation.code,
 				detail: obligation.detail,
 			});
-			states[source] = "refused";
+			states[key] = "refused";
 			this.#database.core.metaSet(monitorWatcherMetaKey(monitorId), JSON.stringify(states));
 			return eventId;
 		});
