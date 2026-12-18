@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 51;
+export const LATEST_SCHEMA_VERSION = 53;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1153,6 +1153,63 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(51, new Date().toISOString());
+		});
+	}
+	if (current < 52) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS work_queue (
+					id TEXT PRIMARY KEY,
+					conversation_origin_key TEXT NOT NULL,
+					name TEXT NOT NULL,
+					text TEXT NOT NULL,
+					cwd TEXT,
+					repo TEXT,
+					base_ref TEXT,
+					model TEXT,
+					notify_origin_key TEXT,
+					state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+					lane_attempt_name TEXT,
+					created_at TEXT NOT NULL,
+					last_error TEXT,
+					UNIQUE(conversation_origin_key, name)
+				);
+				CREATE TABLE IF NOT EXISTS work_queue_limit (
+					conversation_origin_key TEXT PRIMARY KEY,
+					"limit" INTEGER NOT NULL DEFAULT 4
+				);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(52, new Date().toISOString());
+		});
+	}
+	if (current < 53) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE work_queue_v53 (
+					id TEXT PRIMARY KEY,
+					conversation_origin_key TEXT NOT NULL,
+					name TEXT NOT NULL,
+					text TEXT NOT NULL,
+					cwd TEXT,
+					repo TEXT,
+					base_ref TEXT,
+					model TEXT,
+					notify_origin_key TEXT,
+					state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+					lane_attempt_name TEXT,
+					created_at TEXT NOT NULL,
+					last_error TEXT
+				);
+				INSERT INTO work_queue_v53 SELECT * FROM work_queue;
+				DROP TABLE work_queue;
+				ALTER TABLE work_queue_v53 RENAME TO work_queue;
+				CREATE UNIQUE INDEX work_queue_active_name ON work_queue(conversation_origin_key, name) WHERE state = 'queued';
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(53, new Date().toISOString());
 		});
 	}
 }

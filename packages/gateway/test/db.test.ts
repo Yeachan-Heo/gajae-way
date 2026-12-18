@@ -7,6 +7,55 @@ import { LOOPBACK_ORIGIN, originKey } from "@gajae-gateway/protocol";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { type DatabaseStartupError, LATEST_SCHEMA_VERSION, Store, StoreCore } from "../src/store";
 
+test("schema 53 preserves schema 52 queue history and permits inactive name reuse", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-queue-migration-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		const old = new Database(path);
+		old.exec(`
+			DROP TABLE work_queue;
+			CREATE TABLE work_queue (
+				id TEXT PRIMARY KEY, conversation_origin_key TEXT NOT NULL, name TEXT NOT NULL, text TEXT NOT NULL,
+				cwd TEXT, repo TEXT, base_ref TEXT, model TEXT, notify_origin_key TEXT,
+				state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+				lane_attempt_name TEXT, created_at TEXT NOT NULL, last_error TEXT,
+				UNIQUE(conversation_origin_key, name)
+			);
+			DELETE FROM schema_migrations WHERE version = 53;
+			INSERT INTO work_queue VALUES ('history', 'discord/channel/queue', 'reuse', 'task', '/tmp', NULL, NULL, NULL, NULL, 'removed', NULL, '2026-01-01', 'retained');
+		`);
+		old.close();
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.transaction((tx) => migrated.workQueue.list(tx, "discord/channel/queue"))[0]).toMatchObject({
+				id: "history",
+				state: "removed",
+				last_error: "retained",
+			});
+			const add = (id: string) =>
+				migrated.transaction((tx) =>
+					migrated.workQueue.add(tx, {
+						id,
+						originKey: "discord/channel/queue",
+						name: "reuse",
+						text: "new task",
+						state: "queued",
+						createdAt: "2026-01-02",
+					}),
+				);
+			add("new");
+			expect(() => add("duplicate")).toThrow("UNIQUE constraint failed");
+			expect(migrated.transaction((tx) => migrated.workQueue.list(tx, "discord/channel/queue"))).toHaveLength(2);
+		} finally {
+			migrated.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("migrates the sessions foundation", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
 	try {
@@ -286,13 +335,14 @@ test("schema 51 fences native continuous checkpoint state and preserves open eve
 				firedAt: "2030-12-01T01:00:00.000Z",
 			}),
 		);
-		expect(database.schemaVersion).toBe(51);
 		expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		// The admitted base supports schema 50 and refuses newer versions.
 		expect(database.schemaVersion).toBeGreaterThan(50);
 		database.close();
 		const baseView = new Database(path);
-		expect(baseView.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 51 });
+		expect(baseView.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+			version: LATEST_SCHEMA_VERSION,
+		});
 		// A schema-50 database carrying native checkpoint state still upgrades in place with its open event intact.
 		baseView.exec("DELETE FROM schema_migrations WHERE version > 50");
 		baseView.close();

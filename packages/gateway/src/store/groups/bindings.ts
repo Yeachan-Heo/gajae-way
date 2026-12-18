@@ -646,7 +646,13 @@ export class BindingsGroup {
 		if (input.disposition !== undefined && input.disposition !== "quarantine")
 			throw new Error("invalid cutover disposition");
 
-		let openWork = 0;
+		// Queue identities share the work quarantine but never the lanejob- namespace.
+		const pendingQueue = this.#db
+			.prepare(
+				"SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id)",
+			)
+			.all() as Array<{ subject: string }>;
+		let openWork = pendingQueue.length;
 		for (const row of this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
 			job_id: string;
 			record_json: string;
@@ -717,6 +723,7 @@ export class BindingsGroup {
 			);
 
 		const quarantines: ReadonlyArray<readonly [BrokerQuarantineKind, string[]]> = [
+			["work", pendingQueue.map((row) => row.subject)],
 			[
 				"inbound",
 				(this.#db.prepare("SELECT message_id AS id FROM inbound_messages").all() as Array<{ id: string }>).map(
