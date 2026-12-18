@@ -1,14 +1,21 @@
 import { expect, test } from "bun:test";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { advanceWatchdogState, installStartupWatchdog } from "../src/liveness-watchdog";
 
 const watchdogModule = join(import.meta.dir, "../src/liveness-watchdog.ts");
 
 /** Runs a child that installs the watchdog and then executes `body`. */
-async function runChild(body: string, whileRunning?: (child: Bun.Subprocess) => Promise<void>) {
+async function runChild(
+	body: string,
+	whileRunning?: (child: Bun.Subprocess) => Promise<void>,
+	options: { readonly exitMarkerPath?: string } = {},
+) {
+	const installOptions = JSON.stringify({ stallMs: 400, beatMs: 50, ...options });
 	const script = `
 		const { installLivenessWatchdog } = await import(${JSON.stringify(watchdogModule)});
-		installLivenessWatchdog({ stallMs: 400, beatMs: 50 });
+		installLivenessWatchdog(${installOptions});
 		${body}
 	`;
 	const child = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
@@ -40,6 +47,34 @@ test("#615: a main thread wedged in a synchronous child wait is SIGKILLed with o
 		"gateway_exit cause=event_loop_stalled detail=main thread serviced no timer for 400ms",
 	);
 	expect(Date.now() - startedAt).toBeLessThan(6_000);
+});
+
+test("the watchdog persists its exit cause before SIGKILL for next-boot restart history", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-watchdog-marker-"));
+	const markerPath = join(directory, "gateway.pending-exit.json");
+	try {
+		const result = await runChild(
+			`
+			setTimeout(() => {
+				Bun.spawnSync(["sleep", "6.15"]);
+			}, 200);
+		`,
+			undefined,
+			{ exitMarkerPath: markerPath },
+		);
+		Bun.spawnSync(["pkill", "-f", "sleep 6.15"]);
+		expect(result.signalCode).toBe("SIGKILL");
+		const marker = JSON.parse(await readFile(markerPath, "utf8")) as {
+			pid: number;
+			exitCause: string;
+			stopReason: string;
+		};
+		expect(marker.exitCause).toBe("event_loop_stalled");
+		expect(marker.pid).toBeGreaterThan(0);
+		expect(marker.stopReason).toContain("main thread serviced no timer for 400ms");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
 });
 
 test("a serviced event loop is never killed and the watchdog does not hold the process open", async () => {

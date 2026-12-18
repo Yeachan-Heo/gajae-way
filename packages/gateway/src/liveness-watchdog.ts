@@ -8,6 +8,8 @@ const BEAT_MS = 1_000;
 export interface LivenessWatchdogOptions {
 	readonly stallMs?: number;
 	readonly beatMs?: number;
+	/** Persisted synchronously by the worker before SIGKILL for next-boot attribution. */
+	readonly exitMarkerPath?: string;
 }
 
 export interface StartupWatchdogOptions {
@@ -52,7 +54,7 @@ export function advanceWatchdogState(state: WatchdogState, currentBeat: number, 
 // which embeds no separate worker entrypoint. Serialize the state transition so
 // the worker and deterministic clock test exercise the same implementation.
 const WORKER_SOURCE = `
-const { writeSync } = require("node:fs");
+const { writeFileSync, writeSync } = require("node:fs");
 const advanceWatchdogState = (${advanceWatchdogState.toString()});
 self.onmessage = ({ data }) => {
 	const beat = new Int32Array(data.buffer);
@@ -64,6 +66,11 @@ self.onmessage = ({ data }) => {
 		try {
 			writeSync(2, data.line);
 		} catch {}
+		if (data.exitMarkerPath && data.exitMarker) {
+			try {
+				writeFileSync(data.exitMarkerPath, data.exitMarker, { mode: 0o600 });
+			} catch {}
+		}
 		process.kill(data.pid, "SIGKILL");
 	}, data.checkMs);
 };
@@ -86,15 +93,19 @@ export function installLivenessWatchdog(options: LivenessWatchdogOptions = {}): 
 	worker.unref();
 	const timer = setInterval(() => Atomics.add(beat, 0, 1), beatMs);
 	timer.unref();
+	const detail = `main thread serviced no timer for ${stallMs}ms; SIGKILL for supervisor restart`;
 	worker.postMessage({
 		buffer,
 		pid: process.pid,
 		stallMs,
 		checkMs: Math.max(1, Math.min(beatMs, Math.floor(stallMs / 4))),
-		line: renderExitReport(
-			"event_loop_stalled",
-			`main thread serviced no timer for ${stallMs}ms; SIGKILL for supervisor restart`,
-		),
+		line: renderExitReport("event_loop_stalled", detail),
+		...(options.exitMarkerPath
+			? {
+					exitMarkerPath: options.exitMarkerPath,
+					exitMarker: JSON.stringify({ pid: process.pid, exitCause: "event_loop_stalled", stopReason: detail }),
+				}
+			: {}),
 	});
 	let disposed = false;
 	return () => {

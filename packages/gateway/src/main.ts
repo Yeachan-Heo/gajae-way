@@ -15,7 +15,7 @@ import { runCensus } from "./ops/census";
 import { runCutover } from "./ops/cutover";
 import { runRestore } from "./ops/restore";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
-import { recordGatewayStop } from "./restart-history";
+import { gatewayPendingExitMarkerPath, recordGatewayStop } from "./restart-history";
 
 /**
  * Hard ceiling on an ordered stop. Below the 40s gateway `TimeoutStopSec` the service
@@ -183,7 +183,7 @@ if (command === "config" && args[0] === "check") {
 		cancelStartupWatchdog = undefined;
 		booted = server;
 		// A wedged main thread never exits on its own, so Restart=always never fires (#615).
-		installLivenessWatchdog();
+		installLivenessWatchdog({ exitMarkerPath: gatewayPendingExitMarkerPath(gatewayHome()) });
 		const shutdown = (signal: NodeJS.Signals) => {
 			reporter.report("signal", signal, 0);
 			// The stop is bounded and the exit explicit (#225): relays, session hosts

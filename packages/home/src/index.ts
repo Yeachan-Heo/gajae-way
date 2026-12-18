@@ -12,6 +12,13 @@ export {
 	tryLockFile,
 } from "./lease";
 export {
+	clearGatewayServingMarker,
+	type GatewayServingMarker,
+	markGatewayServingDrain,
+	readGatewayServingMarker,
+	writeGatewayServingMarker,
+} from "./serving";
+export {
 	clearGatewayStoppingMarker,
 	type GatewayStoppingMarker,
 	readGatewayStoppingMarker,

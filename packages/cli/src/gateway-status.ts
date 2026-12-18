@@ -1,6 +1,15 @@
 import { lstat, readFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { homeLayout, type LeaseOwner, leaseHeld, readGatewayStoppingMarker, readLeaseOwner } from "@gajae-gateway/home";
+import {
+	homeLayout,
+	type LeaseOwner,
+	leaseHeld,
+	markGatewayServingDrain,
+	readGatewayServingMarker,
+	readGatewayStoppingMarker,
+	readLeaseOwner,
+	writeGatewayServingMarker,
+} from "@gajae-gateway/home";
 import {
 	CAPABILITIES,
 	GATEWAY_STARTING_GRACE_MS,
@@ -21,6 +30,8 @@ export interface GatewayStatusReadOptions extends Pick<GajaewayClientOptions, "s
 	readonly negotiationTimeoutMs?: number;
 	readonly requestTimeoutMs?: number;
 	readonly connectDeadlineMs?: number;
+	/** Record successful running observations and legacy drain starts under the home. */
+	readonly observeServing?: boolean;
 }
 
 /**
@@ -83,7 +94,7 @@ export function stoppingGatewayStatus(owner: LeaseOwner): GatewayStatusResult {
 }
 
 /** The socket path this home's gateway config actually binds, or undefined when it cannot be verified. */
-async function effectiveGatewaySocketPath(home: string): Promise<string | undefined> {
+export async function effectiveGatewaySocketPath(home: string): Promise<string | undefined> {
 	const resolvedHome = resolve(home);
 	const configPath = join(resolvedHome, "config.json");
 	let raw: string;
@@ -156,6 +167,24 @@ export async function readGatewayStatus(
 					);
 				return stoppingGatewayStatus(owner);
 			}
+			// A base daemon does not write the stopping marker. If the head CLI has
+			// observed this lease serving before, the missing socket is an orderly drain
+			// bounded by the stopping grace rather than a stalled boot.
+			const serving = await readGatewayServingMarker(home);
+			if (serving?.pid === owner.pid && serving.token === owner.token) {
+				const now = Date.now();
+				let drainingSinceMs = serving.drainingSinceMs;
+				if (drainingSinceMs === undefined) {
+					drainingSinceMs =
+						options.observeServing === false ? now : ((await markGatewayServingDrain(home, owner, now)) ?? now);
+				}
+				const elapsedMs = now - drainingSinceMs;
+				if (elapsedMs > GATEWAY_STOPPING_GRACE_MS)
+					throw new Error(
+						`gateway stopping probe timed out pid=${owner.pid} elapsedMs=${Math.max(0, Math.floor(elapsedMs))} graceMs=${GATEWAY_STOPPING_GRACE_MS}`,
+					);
+				return stoppingGatewayStatus(owner);
+			}
 			const startedAtMs = Date.parse(owner.startedAt);
 			const elapsedMs = Date.now() - startedAtMs;
 			if (!Number.isFinite(startedAtMs) || elapsedMs > GATEWAY_STARTING_GRACE_MS)
@@ -179,7 +208,23 @@ export async function readGatewayStatus(
 		throw new Error("gateway status probe aborted");
 	}
 	try {
-		return await client.status();
+		const status = await client.status();
+		if (options.observeServing !== false && status.lifecycle === undefined) {
+			const owner = await liveGatewayLease(home);
+			if (owner && owner.pid === status.pid) {
+				try {
+					await writeGatewayServingMarker(home, {
+						pid: owner.pid,
+						token: owner.token,
+						startedAt: owner.startedAt,
+						observedAtMs: Date.now(),
+					});
+				} catch {
+					// The serving observation is a best-effort liveness hint.
+				}
+			}
+		}
+		return status;
 	} finally {
 		options.signal?.removeEventListener("abort", onAbort);
 		await client.close();
@@ -192,11 +237,16 @@ export interface GatewayStatusProbeResult {
 	readonly error?: string;
 }
 
+export interface GatewayStatusProbeOptions {
+	readonly observeServing?: boolean;
+}
+
 /** Bounded liveness probe used by `gajaeway healthcheck`. */
 export async function probeGatewayStatus(
 	socketPath: string,
 	home: string,
 	timeoutMs: number,
+	options: GatewayStatusProbeOptions = {},
 ): Promise<GatewayStatusProbeResult> {
 	const controller = new AbortController();
 	const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
@@ -207,6 +257,7 @@ export async function probeGatewayStatus(
 			requestTimeoutMs: Math.min(10_000, Math.max(1, timeoutMs)),
 			connectDeadlineMs: Math.max(1, timeoutMs),
 			signal: controller.signal,
+			...(options.observeServing === undefined ? {} : { observeServing: options.observeServing }),
 		});
 		return { ok: true, status };
 	} catch (error) {

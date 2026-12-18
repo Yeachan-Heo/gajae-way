@@ -50,7 +50,7 @@ import {
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
-import { probeGatewayStatus, readGatewayStatus } from "./gateway-status";
+import { effectiveGatewaySocketPath, probeGatewayStatus, readGatewayStatus } from "./gateway-status";
 import type { GjcInstallRunner } from "./gjc-install";
 import { defaultHealthcheckStatePath, HEALTHCHECK_PROBE_TIMEOUT_MS, runHealthcheck } from "./healthcheck";
 import {
@@ -979,12 +979,34 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "healthcheck": {
 				const healthcheck = parseHealthcheckArgs(parsed.rest);
+				const home = gatewayHome();
+				const managedSocket = await effectiveGatewaySocketPath(home);
+				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
+				let targetSocket: string;
+				if (healthcheck.dryRun) {
+					targetSocket = explicitSocketOverride ? parsed.socket : (managedSocket ?? parsed.socket);
+				} else {
+					if (managedSocket === undefined)
+						throw new Error(
+							`healthcheck cannot verify the managed gateway socket from ${join(home, "config.json")}; refusing automatic restart`,
+						);
+					if (explicitSocketOverride && resolve(parsed.socket) !== managedSocket)
+						throw new Error(
+							`healthcheck socket override ${parsed.socket} does not match managed gateway socket ${managedSocket}; refusing automatic restart`,
+						);
+					targetSocket = managedSocket;
+				}
 				const statePath = process.env.GAJAEWAY_HEALTHCHECK_STATE || defaultHealthcheckStatePath(process.env);
 				const result = await runHealthcheck({
 					statePath,
 					timeoutMs: healthcheck.timeoutMs,
 					dryRun: healthcheck.dryRun,
-					probe: async () => (await probeGatewayStatus(parsed.socket, gatewayHome(), healthcheck.timeoutMs)).ok,
+					probe: async () =>
+						(
+							await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
+								observeServing: !healthcheck.dryRun,
+							})
+						).ok,
 					restart: restartGatewayService,
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});

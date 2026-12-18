@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	GATEWAY_RESTART_HISTORY_LIMIT,
+	gatewayPendingExitMarkerPath,
 	gatewayRestartHistoryPath,
 	readGatewayRestartHistory,
 	recordGatewayStart,
@@ -124,6 +125,39 @@ test("a still-running predecessor is surfaced as unclean_exit at next boot and o
 	expect(predecessor?.exitCause).toBe("unclean_exit");
 	expect(predecessor?.stopReason).toContain("without recording a stop");
 	expect(history.at(-1)).toMatchObject({ bootId: `boot-${total - 1}`, exitCause: "running" });
+});
+
+test("a liveness-watchdog exit marker attributes the predecessor as event_loop_stalled", async () => {
+	const dir = await tempHome();
+	recordGatewayStart(dir, {
+		bootId: "boot-before-watchdog",
+		pid: 101,
+		startedAt: "2026-12-17T00:00:00.000Z",
+		now: Date.parse("2026-12-17T00:00:00.000Z"),
+	});
+	const markerPath = gatewayPendingExitMarkerPath(dir);
+	await writeFile(
+		markerPath,
+		JSON.stringify({
+			pid: 101,
+			exitCause: "event_loop_stalled",
+			stopReason: "main thread serviced no timer for 120000ms; SIGKILL for supervisor restart",
+		}),
+		"utf8",
+	);
+	const next = recordGatewayStart(dir, {
+		bootId: "boot-after-watchdog",
+		pid: 102,
+		startedAt: "2026-12-17T00:05:00.000Z",
+		now: Date.parse("2026-12-17T00:05:00.000Z"),
+	});
+	expect(next.previous).toMatchObject({
+		bootId: "boot-before-watchdog",
+		exitCause: "event_loop_stalled",
+	});
+	expect(next.previous?.stopReason).toContain("main thread serviced no timer");
+	expect(readGatewayRestartHistory(dir).at(-2)?.exitCause).toBe("event_loop_stalled");
+	await expect(readFile(markerPath, "utf8")).rejects.toThrow();
 });
 
 test("a second stop is a no-op and a corrupt history file is treated as absent", async () => {

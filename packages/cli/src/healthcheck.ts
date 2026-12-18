@@ -41,7 +41,13 @@ export type HealthcheckDecision =
 			readonly action: "suppress_circuit";
 			readonly state: HealthcheckState;
 			readonly retryAtMs: number;
+	  }
+	| {
+			readonly action: "suppress_invalid_state";
+			readonly reason: string;
 	  };
+
+export type HealthcheckPolicyDecision = Exclude<HealthcheckDecision, { action: "suppress_invalid_state" }>;
 
 export function defaultHealthcheckStatePath(env: NodeJS.ProcessEnv = process.env): string {
 	const stateHome = env.XDG_STATE_HOME || join(env.HOME || homedir(), ".local", "state");
@@ -71,13 +77,35 @@ function validState(value: unknown): HealthcheckState | undefined {
 	};
 }
 
-export async function loadHealthcheckState(path: string): Promise<HealthcheckState> {
+export type HealthcheckStateLoad =
+	| { readonly kind: "absent"; readonly state: HealthcheckState }
+	| { readonly kind: "valid"; readonly state: HealthcheckState }
+	| { readonly kind: "invalid"; readonly reason: string };
+
+function emptyHealthcheckState(): HealthcheckState {
+	return { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null };
+}
+
+export async function loadHealthcheckState(path: string): Promise<HealthcheckStateLoad> {
+	let raw: string;
 	try {
-		const raw = await readFile(path, "utf8");
-		return validState(JSON.parse(raw)) ?? { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null };
-	} catch {
-		return { consecutiveFailures: 0, restartTimes: [], lastSuccessAt: null };
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { kind: "absent", state: emptyHealthcheckState() };
+		return {
+			kind: "invalid",
+			reason: `unreadable healthcheck state: ${error instanceof Error ? error.message : String(error)}`,
+		};
 	}
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return { kind: "invalid", reason: "invalid healthcheck state JSON" };
+	}
+	const state = validState(parsed);
+	if (!state) return { kind: "invalid", reason: "invalid healthcheck state schema" };
+	return { kind: "valid", state };
 }
 
 export async function saveHealthcheckState(path: string, state: HealthcheckState): Promise<void> {
@@ -108,7 +136,7 @@ function restartBackoffMs(priorRestartsInWindow: number): number {
  * rolling restart window and per-restart cooldown put a hard ceiling on how
  * often a healthcheck timer can kill and restart the gateway (#998).
  */
-export function decideHealthcheck(previous: HealthcheckState, ok: boolean, nowMs: number): HealthcheckDecision {
+export function decideHealthcheck(previous: HealthcheckState, ok: boolean, nowMs: number): HealthcheckPolicyDecision {
 	const restarts = recentRestarts(previous.restartTimes, nowMs);
 	if (ok) {
 		return {
@@ -200,7 +228,18 @@ async function runHealthcheckUnlocked(options: RunHealthcheckOptions): Promise<R
 	const now = options.now ?? Date.now;
 	const timeoutMs = options.timeoutMs ?? HEALTHCHECK_PROBE_TIMEOUT_MS;
 	const log = options.log ?? ((line: string) => console.log(line));
-	const previous = await loadHealthcheckState(options.statePath);
+	const loaded = await loadHealthcheckState(options.statePath);
+	if (loaded.kind === "invalid") {
+		const decision: HealthcheckDecision = { action: "suppress_invalid_state", reason: loaded.reason };
+		const message = `healthcheck state ${options.statePath} is invalid (${loaded.reason}); refusing automatic restart until repaired`;
+		if (options.dryRun) {
+			log(`dry-run: ${message}`);
+			return { decision, restarted: false, message };
+		}
+		log(message);
+		return { decision, restarted: false, message };
+	}
+	const previous = loaded.state;
 	let ok = false;
 	try {
 		ok = await options.probe();

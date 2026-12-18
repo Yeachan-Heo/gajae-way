@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GatewayRestartExitCause, GatewayRestartRecord } from "@gajae-gateway/protocol";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
@@ -7,6 +7,7 @@ import { sanitizeDiagnostic } from "./orchestrator/rebind";
 /** Durable gateway process generation history; bounded so status reads stay O(1). */
 export const GATEWAY_RESTART_HISTORY_FILE = "gateway-restarts.json";
 export const GATEWAY_RESTART_HISTORY_LIMIT = 20;
+const GATEWAY_PENDING_EXIT_FILE = "gateway.pending-exit.json";
 const STOP_REASON_MAX = 300;
 
 const EXIT_CAUSES: ReadonlySet<string> = new Set<GatewayRestartExitCause>([
@@ -25,6 +26,44 @@ const EXIT_CAUSES: ReadonlySet<string> = new Set<GatewayRestartExitCause>([
 
 export function gatewayRestartHistoryPath(home: string): string {
 	return join(home, GATEWAY_RESTART_HISTORY_FILE);
+}
+
+/** Written by the off-thread liveness watchdog immediately before SIGKILL. */
+export function gatewayPendingExitMarkerPath(home: string): string {
+	return join(home, GATEWAY_PENDING_EXIT_FILE);
+}
+
+interface PendingExitMarker {
+	readonly pid: number;
+	readonly exitCause: GatewayRestartExitCause;
+	readonly stopReason: string | null;
+}
+
+function takePendingExitMarker(home: string): PendingExitMarker | undefined {
+	const path = gatewayPendingExitMarkerPath(home);
+	let raw: string;
+	try {
+		raw = readFileSync(path, "utf8");
+	} catch {
+		return undefined;
+	}
+	try {
+		unlinkSync(path);
+	} catch {}
+	try {
+		const value = JSON.parse(raw) as Record<string, unknown>;
+		if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+		if (typeof value.pid !== "number" || !Number.isSafeInteger(value.pid) || value.pid <= 0) return undefined;
+		if (typeof value.exitCause !== "string" || !EXIT_CAUSES.has(value.exitCause)) return undefined;
+		if (value.exitCause === "running" || value.exitCause === "unclean_exit") return undefined;
+		return {
+			pid: value.pid,
+			exitCause: value.exitCause as GatewayRestartExitCause,
+			stopReason: cleanReason(value.stopReason),
+		};
+	} catch {
+		return undefined;
+	}
 }
 
 function cleanReason(value: unknown): string | null {
@@ -103,15 +142,19 @@ export interface RecordGatewayStartResult {
 export function recordGatewayStart(home: string, input: RecordGatewayStartInput): RecordGatewayStartResult {
 	const nowIso = new Date(input.now ?? Date.now()).toISOString();
 	const history = readGatewayRestartHistory(home);
+	const pendingExit = takePendingExitMarker(home);
 	let previous: GatewayRestartRecord | undefined;
 	for (let index = 0; index < history.length; index++) {
 		const entry = history[index];
 		if (entry?.exitCause !== "running") continue;
+		const attributed = pendingExit?.pid === entry.pid ? pendingExit : undefined;
 		previous = {
 			...entry,
 			stoppedAt: nowIso,
-			exitCause: "unclean_exit",
-			stopReason: "process ended without recording a stop (detected at next boot)",
+			exitCause: attributed?.exitCause ?? "unclean_exit",
+			stopReason: attributed
+				? (attributed.stopReason ?? "liveness watchdog ended the process before a stop could be recorded")
+				: "process ended without recording a stop (detected at next boot)",
 		};
 		history[index] = previous;
 	}
