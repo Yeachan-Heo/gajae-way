@@ -217,6 +217,16 @@ export interface PromptImage {
 	readonly mimeType: "image/jpeg";
 }
 
+/** Read-only engagement check before preparing inbound media; does not reserve admission. */
+export interface ChatPreflightParams {
+	readonly origin: OriginRef;
+	readonly engagement?: EngagementContext;
+}
+
+export interface ChatPreflightResult {
+	readonly engaged: boolean;
+}
+
 export interface ChatSendParams {
 	readonly origin: OriginRef;
 	readonly text: string;
@@ -1809,6 +1819,7 @@ export interface VerbCatalogV01 {
 	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
+	"chat.preflight": { params: ChatPreflightParams; result: ChatPreflightResult };
 	"chat.edit": { params: ChatEditParams; result: ChatEditResult };
 	"delivery.confirm": { params: DeliveryConfirmParams; result: { readonly settled: true } };
 	"delivery.fail": { params: DeliveryFailParams; result: { readonly recorded: true } };
@@ -1933,6 +1944,7 @@ export const VERBS_V01 = [
 	"gateway.restart.cancel",
 	"gateway.adapterOwners",
 	"chat.send",
+	"chat.preflight",
 	"chat.edit",
 	"delivery.confirm",
 	"delivery.fail",

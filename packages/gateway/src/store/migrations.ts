@@ -15,7 +15,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 54;
+export const LATEST_SCHEMA_VERSION = 55;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1369,6 +1369,31 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(54, new Date().toISOString());
+		});
+	}
+	if (current < 55) {
+		// Late-answer callbacks replay after a crash before watch cleanup; the
+		// dedupe key makes their recall insertion idempotent.
+		host.withTransaction(() => {
+			// Minimal fixtures can reach v55 without the v3 recall table. Production
+			// databases that already have it keep their rows and gain the column below.
+			host.database.execute(
+				"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+			);
+			const recallColumns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!recallColumns.has("dedupe_key"))
+				host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
+			host.database.execute(
+				"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
+			);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(55, new Date().toISOString());
 		});
 	}
 }
