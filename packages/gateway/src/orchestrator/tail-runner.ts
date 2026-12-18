@@ -695,7 +695,8 @@ class ManagedTailHandle implements TailHandle {
 		const stream = this.#stream;
 		const connectionId = this.#connectionId;
 		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open", false);
-		const id = `gw-${this.brokerGeneration}-${++this.#requestSeq}`;
+		// A rejected optional payload must not grow the fallback frame's ID (e.g. 9 → 10).
+		const id = `gw-${this.brokerGeneration}-${this.#requestSeq + 1}`;
 		let serialized: string;
 		let rebuildOmitted = false;
 		try {
@@ -722,6 +723,7 @@ class ManagedTailHandle implements TailHandle {
 			if (error instanceof RelayPayloadTooLargeError) options?.onPayloadTooLarge?.(error);
 			throw error;
 		}
+		this.#requestSeq++;
 		if (rebuildOmitted) options?.onRebuildOmitted?.();
 		options?.beforeWrite?.();
 		const timeoutMs = options?.timeoutMs ?? this.#runner.requestTimeoutMs;
