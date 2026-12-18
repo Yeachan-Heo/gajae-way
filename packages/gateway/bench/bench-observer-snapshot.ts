@@ -8,6 +8,7 @@
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { type ObserverSnapshot, parseObserverSnapshot } from "../src/orchestrator/observer-snapshot";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { currentSweep, sweepControl } from "../src/orchestrator/sweep-limiter";
@@ -23,7 +24,7 @@ if (
 	indexRows < population
 )
 	throw new Error("positive integer samples/origins/indexRows required; indexRows >= origins");
-const child = new URL("../test/observer-snapshot-bench-child.ts", import.meta.url).pathname;
+const child = fileURLToPath(new URL("../test/observer-snapshot-bench-child.ts", import.meta.url));
 const round = (n: number) => Math.round(n * 100) / 100;
 const aggregateRssSupported = process.platform === "linux";
 const p95 = (values: number[]) => [...values].sort((a, b) => a - b)[Math.ceil(values.length * 0.95) - 1] ?? 0;

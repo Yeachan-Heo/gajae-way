@@ -3971,6 +3971,7 @@ class OriginActor {
 			this.#retired.set(retiredKey(bound), bound);
 			if (detached) this.#scheduleRetiredReattach(bound);
 		} else {
+			this.#fenceObserverDiscovery();
 			this.#current = bound;
 			this.#turnSerial++;
 			this.#state = "turn-running";
@@ -4400,7 +4401,12 @@ class OriginActor {
 		// with no observer and the current-turn guard would hide the later probe.
 		// Dispatch is interactive work: keep this probe in the current scope
 		// (usually outside sweep) instead of queueing behind a sweep read slot.
-		if (stored && this.#observerDiscoveryPending && !this.#observer && !this.#current) {
+		if (
+			stored &&
+			this.#observerDiscoveryPending &&
+			!this.#current &&
+			(!this.#observer || this.#observer.discovery === true)
+		) {
 			const settled = await this.recoverObserver();
 			if (settled) this.clearObserverDiscoveryPending();
 		}
@@ -4535,6 +4541,7 @@ class OriginActor {
 			agentErrorRetryScheduled: false,
 			...(dispatchedAtMs === undefined ? {} : { dispatchedAtMs }),
 		};
+		this.#fenceObserverDiscovery();
 		tail.beginTurn(opRef);
 		this.#current = current;
 		this.#turnSerial++;
@@ -5716,6 +5723,22 @@ class OriginActor {
 		}
 	}
 
+	/** A gateway-owned turn owns lifecycle attribution; never reuse a discovery observation window. */
+	#fenceObserverDiscovery(): void {
+		const observer = this.#observer;
+		if (observer?.discovery === true) observer.discovery = false;
+	}
+
+	/** The run end belongs to an independent discovery window, not a gateway-owned turn. */
+	#hasIndependentDiscoveryProvenance(observer: AgentRunObserver): boolean {
+		if (observer.discovery !== true) return false;
+		if (!this.#observerDiscoveryPending || this.#observerDiscoverySince === undefined) return false;
+		if (this.#current !== undefined) return false;
+		if (this.#observerDiscoveryTurnSerial !== this.#turnSerial) return false;
+		const binding = this.observerDiscoveryIdentity();
+		return binding?.sessionId === observer.sessionId && binding.epoch === observer.epoch;
+	}
+
 	#armObserver(sessionId: string, epoch: number, tail: TailHandle | undefined, reason: string, touchHost = true): void {
 		const now = this.#manager.now();
 		if (this.#observer?.sessionId === sessionId && this.#observer.epoch === epoch) {
@@ -5785,9 +5808,10 @@ class OriginActor {
 			return;
 		}
 		if (!observer.active) {
-			// An uncorrelated end on a discovery observer is an independently
-			// observed lifecycle end even when its start predates observation.
-			if (!correlated && observer.discovery === true) observer.active = true;
+			// An uncorrelated end on an untouched discovery observer is an
+			// independently observed lifecycle end even when its start predates
+			// observation. A gateway-owned turn fences that attribution.
+			if (!correlated && this.#hasIndependentDiscoveryProvenance(observer)) observer.active = true;
 			else {
 				if (!correlated)
 					this.#manager.log(`agent_run_unattributed_end origin=${this.originKey} session=${observer.sessionId}`);
@@ -6135,6 +6159,7 @@ class OriginActor {
 	async #attachTail(sessionId: string, epoch: number, retired: boolean, observing = false): Promise<TailHandle> {
 		if (this.#observer && (this.#observer.sessionId !== sessionId || this.#observer.epoch !== epoch))
 			await this.#closeObserver("binding_changed");
+		if (!retired && !observing) this.#fenceObserverDiscovery();
 		// Reuse without awaiting another slot inside the origin mailbox.
 		// Transport callbacks carry the turn identity captured at receipt.
 		if (!retired && !observing && this.#observer?.tail) return this.#observer.tail;

@@ -370,6 +370,66 @@ test("observer snapshot: admission during a blocked list keeps active-run discov
 	);
 });
 
+test("observer snapshot: an uncorrelated end after gateway dispatch fences discovery-only completion", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port, 1);
+	const origin = origins[0]!;
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "idle");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	enqueueAt(origin, "dispatch-during-snapshot", "hello");
+	await manager.notifyInbound(origin.key);
+	expect(port.sends).toHaveLength(2);
+	const tail = port.tailsOf(sessionId).at(-1)!;
+	// The gateway-owned turn reuses or replaces the session relay during
+	// discovery. An uncorrelated end without an observed start is not an
+	// autonomous completion of an independent run.
+	tail.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await Bun.sleep(10);
+	expect(noticeTimers).toHaveLength(0);
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_pending:${origin.key}`)).toBeUndefined();
+	gate.resolve();
+	await recovering;
+	port.complete(port.sends[1]!.opRef, "done");
+	await eventually(
+		() => database!.inbox.turnRow(port.sends[1]!.opRef)?.turn_state === "done",
+		"admitted turn did not settle",
+	);
+	// Settlement arms the successor observer from a fenced window as well.
+	port
+		.tailsOf(sessionId)
+		.at(-1)!
+		.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await Bun.sleep(10);
+	expect(noticeTimers).toHaveLength(0);
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_pending:${origin.key}`)).toBeUndefined();
+	expect(logs.some((line) => line.startsWith("agent_run_notice_"))).toBe(false);
+});
+
 async function liveIdleOrigin(port: CountingReadPort, options: { maxLiveHosts: number; hostIdleRetireMs?: number }) {
 	let clock = 1_000_000;
 	home = await mkdtemp(join(tmpdir(), "gajaeway-persona-sweep-"));
