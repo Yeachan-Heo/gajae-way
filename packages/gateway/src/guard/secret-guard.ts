@@ -1,8 +1,10 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import { readAuthCredentialData } from "../broker-agent/agent-db";
+import { resolveBrokerAgentDataSource } from "../broker-agent/allowlist";
 
 /**
  * Outbound secret redaction: the last step before a chat-bound frame leaves the
@@ -78,6 +80,8 @@ export interface SecretSources {
 	readonly env: Readonly<Record<string, string | undefined>>;
 	/** gjc agent.db: the live, refreshed subscription credentials. */
 	readonly gjcDatabase?: string;
+	/** Configured operator dataSource agent.db: the source whose rotating OAuth rows are filtered from the broker copy. */
+	readonly operatorDatabase?: string;
 }
 
 /**
@@ -95,12 +99,31 @@ export function secretSourcesFromEnv(
 			.split(separator)
 			.map((item) => item.trim())
 			.filter(Boolean);
+	const gjcDatabase = agentDir ? join(agentDir, "agent.db") : undefined;
+	const operatorDatabase = gatewayHome ? operatorDatabaseForHome(gatewayHome) : undefined;
 	return {
 		files: [...(gatewayHome ? [join(gatewayHome, "secrets")] : []), ...list(env.GAJAEWAY_SECRET_GUARD_FILES, /:/)],
 		envNames: list(env.GAJAEWAY_SECRET_GUARD_ENV, /,/),
 		env,
-		...(agentDir ? { gjcDatabase: join(agentDir, "agent.db") } : {}),
+		...(gjcDatabase ? { gjcDatabase } : {}),
+		...(operatorDatabase && operatorDatabase !== gjcDatabase ? { operatorDatabase } : {}),
 	};
+}
+
+/** Resolve the operator credential database recorded by the broker provision manifest. */
+function operatorDatabaseForHome(gatewayHome: string): string | undefined {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(readFileSync(homeLayout(gatewayHome).brokerProvisionManifest, "utf8"));
+	} catch {
+		return undefined;
+	}
+	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+	const manifest = parsed as { source?: unknown; dataSource?: unknown };
+	if (typeof manifest.dataSource === "string" && isAbsolute(manifest.dataSource))
+		return join(resolve(manifest.dataSource), "agent.db");
+	if (typeof manifest.source !== "string" || !isAbsolute(manifest.source)) return undefined;
+	return join(resolveBrokerAgentDataSource(resolve(manifest.source)), "agent.db");
 }
 
 export interface Redaction {
@@ -747,9 +770,10 @@ export function collectSecretValues(sources: SecretSources): Set<string> {
 			// Unreadable or vanished between listing and reading: next reload retries.
 		}
 	}
-	if (sources.gjcDatabase) {
+	for (const database of new Set([sources.gjcDatabase, sources.operatorDatabase])) {
+		if (!database) continue;
 		try {
-			for (const data of readAuthCredentialData(sources.gjcDatabase)) addContent(data, add);
+			for (const data of readAuthCredentialData(database)) addContent(data, add);
 		} catch {
 			// No agent.db yet, or no auth table: nothing to index.
 		}

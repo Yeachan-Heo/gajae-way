@@ -1152,6 +1152,15 @@ test("restart status reads the persisted lease diagnostics without a gateway con
 test("update-triggered broker restart provisions and verifies while manual restarts never provision", async () => {
 	for (const provisionStatus of [0, 1, 3, 4]) {
 		const { home, cleanup } = await tempHome();
+		const source = join(home, "custom-gjc-agent");
+		const dataSource = join(home, "custom-gjc-data");
+		await mkdir(source);
+		await mkdir(dataSource);
+		await writeFile(
+			join(home, "broker", "provision", "manifest.json"),
+			`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+			{ mode: 0o600 },
+		);
 		let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 		let running = true;
 		const commands: string[][] = [];
@@ -1194,31 +1203,93 @@ test("update-triggered broker restart provisions and verifies while manual resta
 				"provision",
 				"--mode",
 				"update",
+				"--from",
+				source,
+				"--data-source",
+				dataSource,
 				"--lease-wait-ms",
 				"35000",
 			]);
 			const brokerStep = receipt.steps[0];
 			expect(brokerStep?.agentSync?.exitStatus).toBe(provisionStatus);
-			if (provisionStatus === 0) {
+			if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
 				expect(receipt.state).toBe("ok");
 				expect(commands.at(-1)?.[1]).toBe("bootstrap");
 				expect(brokerStep?.result).toBe("ok");
-				expect(brokerStep?.agentSync?.error).toBeUndefined();
+				expect(brokerStep?.agentSync?.error).toBe(
+					provisionStatus === 0 ? undefined : `broker-agent provision exited with status ${provisionStatus}`,
+				);
 			} else {
 				expect(receipt.state).toBe("failed");
 				expect(commands.some((command) => command[1] === "bootstrap")).toBe(false);
 				expect(brokerStep?.result).toBe("failed");
-				expect(brokerStep?.agentSync?.error).toBe(
-					provisionStatus === 4
-						? "broker_agent_unrecoverable"
-						: `broker-agent provision exited with status ${provisionStatus}`,
-				);
+				expect(brokerStep?.agentSync?.error).toBe("broker_agent_unrecoverable");
 				expect(brokerStep?.detail).toContain("broker left stopped");
 			}
 		} finally {
 			await brokerLease?.release();
 			await cleanup();
 		}
+	}
+});
+
+test.each([
+	1, 3,
+] as const)("update restart starts and verifies an intact v3 broker after recoverable provisioning status %s", async (provisionStatus) => {
+	const { home, cleanup } = await tempHome();
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	let running = true;
+	const commands: string[][] = [];
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: `update-v3-restore-${provisionStatus}`,
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command.includes("provision")) return provisionStatus;
+				if (command[1] === "bootout") {
+					await brokerLease?.release();
+					brokerLease = undefined;
+					running = false;
+					return 0;
+				}
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					running = true;
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("ok");
+		expect(
+			commands.map((command) => (command.includes("provision") ? "provision" : (command[1] ?? command[0]))),
+		).toEqual(["bootout", "provision", "bootstrap"]);
+		expect(receipt.steps[0]?.result).toBe("ok");
+		expect(receipt.steps[0]?.agentSync?.exitStatus).toBe(provisionStatus);
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
 	}
 });
 

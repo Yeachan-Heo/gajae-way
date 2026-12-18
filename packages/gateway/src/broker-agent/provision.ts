@@ -131,7 +131,7 @@ interface BrokerAgentManifest {
 	readonly entries: Record<string, ManifestEntry>;
 }
 
-const DB_FILES = ["agent.db", "agent.db-wal", "agent.db-shm"] as const;
+const DB_FILES = ["agent.db", "agent.db-wal", "agent.db-shm", "agent.db-journal"] as const;
 const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 
@@ -713,16 +713,26 @@ async function finishCommit(provisionDir: string, journal: ProvisionJournal): Pr
 	const previousExists = await identityOrNull(previousDir);
 	if (prevExists) {
 		await rm(previousDir, { recursive: true, force: true });
+		// The replaced database may still contain legacy copied rotating OAuth rows.
+		// Keep the old configuration generation, but never retain live credential files.
+		await removeRetainedDatabaseFiles(journal.prevDir);
 		await rename(journal.prevDir, previousDir);
 		await syncDirectory(provisionDir);
 	} else if (!previousExists) {
 		await mkdir(previousDir, { mode: DIRECTORY_MODE });
 		await chmod(previousDir, DIRECTORY_MODE);
 		await syncDirectory(provisionDir);
+	} else {
+		await removeRetainedDatabaseFiles(previousDir);
 	}
 	await rm(journal.stagedDir, { recursive: true, force: true });
 	await rm(join(provisionDir, "journal.json"), { force: true });
 	await syncDirectory(provisionDir);
+}
+
+async function removeRetainedDatabaseFiles(directory: string): Promise<void> {
+	for (const name of DB_FILES) await rm(join(directory, name), { recursive: true, force: true });
+	await syncDirectory(directory);
 }
 
 async function writeJsonAtomic(directory: string, destination: string, value: unknown): Promise<void> {

@@ -259,8 +259,14 @@ export function assertAgentDb(path: string): void {
 export function readAuthCredentialData(path: string): string[] {
 	const database = new Database(path, { readonly: true });
 	try {
-		const rows = database.query("SELECT data FROM auth_credentials").all() as Array<{ data: unknown }>;
-		return rows.flatMap((row) => (typeof row.data === "string" ? [row.data] : []));
+		const columns = database.query("PRAGMA table_info(auth_credentials)").all() as Array<{ name: string }>;
+		const selected = ["data", "token"].filter((name) => columns.some((column) => column.name === name));
+		if (selected.length === 0) return [];
+		const quoted = selected.map((name) => `"${name.replaceAll('"', '""')}"`).join(", ");
+		const rows = database.query(`SELECT ${quoted} FROM auth_credentials`).all() as Array<Record<string, unknown>>;
+		return rows.flatMap((row) =>
+			selected.flatMap((name) => (typeof row[name] === "string" ? [row[name] as string] : [])),
+		);
 	} finally {
 		database.close();
 	}

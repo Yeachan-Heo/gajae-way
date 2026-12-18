@@ -1135,6 +1135,43 @@ describe("broker agent allowlist provisioning", () => {
 		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
 	});
 
+	test("legacy v2 migration removes the replaced credential database and sidecars from the retained previous generation", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const marker = join(f.root, "legacy-writer.ready");
+		const writerScript = `
+			import { writeFileSync } from "node:fs";
+			import { Database } from "bun:sqlite";
+			const db = new Database(${JSON.stringify(join(f.agentDir, "agent.db"))});
+			db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+			db.query("UPDATE auth_credentials SET data = 'stale-copied-oauth-with-wal' WHERE provider = 'anthropic'").run();
+			writeFileSync(${JSON.stringify(marker)}, "ready");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+		`;
+		const writer = Bun.spawn([process.execPath, "--eval", writerScript], {
+			stdout: "pipe",
+			stderr: "pipe",
+			stdin: "ignore",
+		});
+		processes.push(writer);
+		await waitForFile(marker);
+		writer.kill("SIGKILL");
+		await writer.exited;
+		expect(await fileDigest(join(f.agentDir, "agent.db-wal"))).toBeDefined();
+		expect(await fileDigest(join(f.agentDir, "agent.db-shm"))).toBeDefined();
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		const previousDir = join(homeLayout(f.home).brokerProvisionDir, "previous");
+		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm", "agent.db-journal"])
+			expect(await Bun.file(join(previousDir, name)).exists()).toBe(false);
+		expect((await readdir(previousDir)).filter((name) => name.startsWith("agent.db"))).toEqual([]);
+		expect(await Bun.file(join(f.agentDir, "agent.db-wal")).exists()).toBe(false);
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+	});
+
 	test.each([
 		["rotated", "force"],
 		["deleted", "force"],

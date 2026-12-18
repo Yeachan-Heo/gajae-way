@@ -1083,12 +1083,7 @@ async function runRestartStackWithLease(
 							? { error: "broker_agent_unrecoverable" }
 							: {}),
 				};
-				if (provisionStatus === 4) {
-					delete step.command;
-					step.exitStatus = 4;
-					step.result = "failed";
-					step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
-				} else if (provisionStatus === 0) {
+				const startBroker = async (): Promise<void> => {
 					const startCommand = serviceBootstrapCommand(options, platform, step.label);
 					step.command = startCommand;
 					issuedAt = now();
@@ -1103,11 +1098,31 @@ async function runRestartStackWithLease(
 						brokerStepStartedNewBroker = true;
 						await verifyStep(step, issuedAt);
 					}
-				} else if (provisionStatus === 1 || provisionStatus === 3) {
+				};
+				if (provisionStatus === 4) {
 					delete step.command;
-					step.exitStatus = provisionStatus;
+					step.exitStatus = 4;
 					step.result = "failed";
-					step.detail = `broker left stopped: broker-agent provision exited with status ${provisionStatus}; previous generation not started`;
+					step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
+				} else if (provisionStatus === 0) {
+					await startBroker();
+				} else if (provisionStatus === 1 || provisionStatus === 3) {
+					const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
+					// A preflight rejection or a successful rollback leaves an intact v3
+					// generation. Start it and let the broker host validate v3 and its
+					// database. Legacy v2 must stay stopped until it is migrated.
+					if (currentManifest.version === 3) {
+						await startBroker();
+					} else {
+						delete step.command;
+						step.exitStatus = provisionStatus;
+						step.result = "failed";
+						step.detail = `broker left stopped: broker-agent provision exited with status ${provisionStatus}; ${
+							currentManifest.version === 2
+								? "legacy v2 broker database was not migrated"
+								: "previous generation is not a validated v3 broker"
+						}`;
+					}
 				} else {
 					delete step.command;
 					step.exitStatus = provisionStatus;
