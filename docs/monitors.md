@@ -279,12 +279,92 @@ Receipts persist in the existing SQLite `meta` table in the event admission tran
 
 ### Continuous coverage accounting
 
-Webhook monitors may opt into `continuousCoverage: true` (default false). Every
-admission then requires `payload.coverage` with explicit `from` and `to` bounds,
+Webhook, cron, script and watcher monitors may opt into `continuousCoverage: true`
+(default false). They share the same coverage accounting contract: every
+admission requires `payload.coverage` with explicit `from` and `to` bounds,
 for example `{"coverage":{"from":"2026-12-01T01:00:00.000Z","to":"2026-12-01T02:00:00.000Z"}}`.
 Bounds are canonical UTC timestamps and describe a half-open interval `[from,to)`;
 malformed, missing or inverted bounds are rejected before admission. They are a
 producer's coverage contract, not a range inferred from polling time or prose.
+
+For native cron, script and watcher triggers, a trusted local operator must
+predeclare `trigger.coverageCheckpoints` in the persisted monitor configuration:
+an array of 1–256 `{source, from, to}` string-valued entries. The runtime copies
+the matching entry's bounds into `payload.coverage`; a notification without an
+exact source match is ignored, not admitted. Source identity is:
+
+- **Cron:** the scheduled slot's canonical UTC ISO timestamp, such as
+  `2026-12-01T02:00:00.000Z`, not its local display time or the time of execution.
+  A declared checkpoint slot skipped by cron catch-up policy is persisted as an
+  unresolved coverage obligation instead of being forgotten with the cursor.
+- **Script:** the entire trimmed stdout token, and only when the script exits 0.
+  Configure the source without leading or trailing whitespace.
+  Keep diagnostics out of stdout; a failed script does not establish coverage.
+- **Watcher:** each declared path is debounced independently. Use the absolute
+  path emitted by the watcher, resolved from the real
+  watched root and the reported filename. A checkpoint must be a direct child of
+  the watched root; nested checkpoint paths are rejected because the watcher does
+  not recursively observe subdirectories. Use that exact path, not a relative
+  filename or a symlink alias of the root. Checkpoint eligibility is tracked
+  durably: a declared path that already existed when the monitor was activated is
+  treated as stale and is never admitted. A path created while the gateway was
+  stopped has no observed writer provenance at restart recovery, so it is refused
+  rather than admitted and its declared interval is persisted as an unresolved
+  coverage obligation for verified operator resolution.
+
+Sources are deduplicated per monitor. Treat a source identity and its declared
+interval as immutable and never reuse it for new work, even after restart or a
+configuration update. In particular, do not overwrite one watched filename for
+successive intervals: publish a new immutable checkpoint file at a new path.
+Only matching triggers are admitted, and admission is not successful completion.
+Slot time, polling time, file modification time and elapsed time are never proof
+of coverage. The operator must verify that the declared interval is justified by
+the source evidence; matching a configured source does not independently audit it.
+
+For example, persist this script monitor after verifying a complete audit receipt
+for the declared interval. The command must be under configured `scriptRoot`:
+
+```json
+{
+  "name": "bounded-audit",
+  "continuousCoverage": true,
+  "trigger": {
+    "kind": "script",
+    "command": ["/srv/monitor-scripts/read-audit-receipt"],
+    "intervalMs": 60000,
+    "coverageCheckpoints": [
+      {
+        "source": "audit-2026-12-01-01-v1",
+        "from": "2026-12-01T01:00:00.000Z",
+        "to": "2026-12-01T02:00:00.000Z"
+      }
+    ]
+  },
+  "eventTypes": ["audit.complete"],
+  "instruction": "Read the immutable audit receipt, verify its evidence, and persist a non-silent note describing the result.",
+  "enabled": true
+}
+```
+
+The executable below uses `jq` to read an operator-verified immutable receipt.
+It performs no writes or external actions, emits only the configured token on
+success, and exits nonzero for a missing, malformed or nonmatching receipt:
+
+```sh
+#!/bin/sh
+exec jq -er 'select(.complete == true
+  and .source == "audit-2026-12-01-01-v1"
+  and .from == "2026-12-01T01:00:00.000Z"
+  and .to == "2026-12-01T02:00:00.000Z") | .source' \
+  /srv/audit-receipts/audit-2026-12-01-01-v1.json
+```
+
+Repeated successful reads of this token do not admit new work. For the next
+verified interval, use a fresh source and predeclare its bounds. Cron and watcher
+triggers use the same checkpoint array with their respective source identities.
+Manual admission (`monitors test` / `monitor.test`) still requires explicit
+`payload.coverage`, including for native monitors; it does not look up a checkpoint
+from a manually supplied source. Webhook producers also supply bounds explicitly.
 
 `failed` and `failed_no_retry` retain durable gaps, their original intervals,
 failure references, remaining ranges and recovery claims in `monitor.inspect.coverage`.
@@ -312,7 +392,8 @@ evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
 as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
-admissions; rollback requires restoring the corresponding pre-upgrade database.
+admissions, and schema 51 fences older binaries that predate native coverage
+checkpoints; rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects
@@ -330,14 +411,12 @@ therefore remain restricted to trusted processes.
 The caller is responsible for verifying the referenced
 evidence before asserting bounded backfill or supersession.
 
-Native cron, script and watcher monitors cannot opt in: their current payloads do
-not establish explicit coverage bounds. To migrate a scheduled check, use a
-scheduled external producer that persists its source checkpoint and posts bounded
-payloads to a webhook monitor. Never derive coverage solely from the wall clock.
+An external scheduled producer may instead persist its source checkpoint and post
+bounded payloads to a webhook monitor. Never derive coverage solely from the wall clock.
 A change-driven producer's local skip receipt is not automatically gateway proof;
 unresolved gateway gaps must prevent skipping, or be reconciled with bounded
-verified evidence through the operator RPC. Trusted native scheduled-producer
-bounds remain separate follow-up work.
+verified evidence through the operator RPC. Native checkpoints supply declared
+bounds, not automatic proof for a producer's local skip receipt.
 
 `monitors add` returns the monitor ID and effective `reportTo` when configured. Omit `reportTo` to follow a chat or loopback delivery target as it changes, specify an origin to pin it, or set it to `null` for one-way notifications. The `monitors list` table shows `review` for a delivery target with no report destination (including legacy monitors); an explicit `null` opt-out renders `-`. Legacy monitors keep their existing behavior (no internal report) until you set `reportTo` or update their delivery target.
 

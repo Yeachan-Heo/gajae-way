@@ -12,6 +12,7 @@ import { MemoryGroup } from "./groups/memory";
 import { MonitorsGroup } from "./groups/monitors";
 import { OutboxGroup } from "./groups/outbox";
 import { WorkAttemptStateError, WorkGroup } from "./groups/work";
+import { WorkQueueGroup } from "./groups/work-queue";
 import { type OwnedTable, TABLE_OWNER } from "./ownership";
 import type { WriteTx } from "./tx";
 
@@ -47,6 +48,7 @@ export class Store {
 	readonly outbox: OutboxGroup;
 	readonly inbox: InboxGroup;
 	readonly work: WorkGroup;
+	readonly workQueue: WorkQueueGroup;
 	readonly monitors: MonitorsGroup;
 	readonly memory: MemoryGroup;
 	readonly journal: JournalGroup;
@@ -67,6 +69,7 @@ export class Store {
 		});
 		this.inbox = new InboxGroup(core);
 		this.work = new WorkGroup(core);
+		this.workQueue = new WorkQueueGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);
 		this.journal = new JournalGroup(core);
@@ -164,6 +167,7 @@ export class Store {
 				if (runtime?.settledAt === null) openWork++;
 			}
 			openWork += this.work.laneReportOpenCount();
+			openWork += this.workQueue.openCount();
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}
