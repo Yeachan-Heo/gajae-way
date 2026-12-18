@@ -86,7 +86,7 @@ export interface TailFrame {
 	readonly payload: Record<string, unknown>;
 	/** Assistant speech of a `message_end` frame. */
 	readonly assistantText?: string;
-	/** True for user/tool/custom rows: attribution evidence, never chat output. */
+	/** User-message candidate; the owning actor verifies it against this turn's injected steers. */
 	readonly steerEcho: boolean;
 	readonly idle: boolean;
 }
@@ -1335,7 +1335,7 @@ function decodeEvent(kind: string, event: Record<string, unknown>, correlation: 
 			...(id ? { eventId: id } : {}),
 			payload: { role, ...(message.content === undefined ? {} : { content: message.content }) },
 			...(text ? { assistantText: text } : {}),
-			steerEcho: role !== "assistant",
+			steerEcho: role === "user",
 			idle: false,
 		};
 	}
@@ -1456,4 +1456,14 @@ export function deterministicHeldPostDeliveryId(
 		.update(text)
 		.digest("hex");
 	return `gw-ph-${digest.slice(0, 32)}`;
+}
+
+/**
+ * Identity of a refused-target [POST:] body retained from mid-work speech and
+ * delivered locally at the turn's end: keyed on text so crash recovery cannot
+ * send the same deferred body twice.
+ */
+export function deterministicHeldLocalDeliveryId(originKey: string, triggerMessageId: string, text: string): string {
+	const digest = createHash("sha256").update(`${originKey}|${triggerMessageId}|held-local|`).update(text).digest("hex");
+	return `gw-hl-${digest.slice(0, 32)}`;
 }

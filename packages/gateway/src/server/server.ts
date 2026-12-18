@@ -123,6 +123,7 @@ import {
 import type { SessionPort } from "../orchestrator/session-port";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
+	deterministicHeldLocalDeliveryId,
 	deterministicHeldPostDeliveryId,
 	deterministicInterimDeliveryId,
 	deterministicPostDeliveryId,
@@ -3468,7 +3469,12 @@ async function sendChat(
 							`${origin.platform} ${origin.kind} ${origin.conversationId}`,
 						sender: watchSender ?? "unknown sender",
 					}),
-					engagementJson: JSON.stringify({ mentioned: false, group: watcherOrigin.kind !== "dm", handoff: provenance }),
+					engagementJson: JSON.stringify({
+						mentioned: false,
+						group: watcherOrigin.kind !== "dm",
+						handoff: provenance,
+						internalWatchWake: true,
+					}),
 					receivedAt: matchedAt,
 				});
 				if (!wakeAccepted) throw new Error(`watch wake ${wakeId} already exists before watch ${watch.watch_id} fired`);
@@ -3917,9 +3923,9 @@ async function createInboundTurnLifecycle(
 	let assistantDeliveryStarted = false;
 	let reactionTokensSeen = false;
 	const maxTurnParts = 10;
-	// Mid-work speech gate (issue #71/#351): holds back pure procedural narration and
-	// near-repeats; count/pacing limits apply only when configured.
-	const interimSpeech = new InterimSpeechGate(options.interimSpeech);
+	// Mid-work speech gate (issue #71/#914): delivers mid-work assistant text only
+	// when it responds to a human steer echoed in frame.steerEcho.
+	const interimSpeech = new InterimSpeechGate();
 	/**
 	 * Raw messages whose reaction tokens have already been claimed this turn. The
 	 * terminal path re-runs over text the tail already shipped as interim (to
@@ -4168,14 +4174,89 @@ async function createInboundTurnLifecycle(
 			deliveredParts.length,
 		);
 	};
-	/** [POST:] parts seen in mid-work speech, keyed `<target key>\n<body>`, posted at the turn's end. */
-	const heldPosts = new Map<string, { body: string; post: NonNullable<PlannedPart["post"]> }>();
 	/** [POST:] parts the final answer itself carried; a held copy of one is not posted twice. */
 	const terminalPosts = new Set<string>();
 	/** A refused [POST:] part is logged once, not on every pass over the same text. */
 	const postRefusalsLogged = new Set<string>();
 	/** Requested paths this turn already handled, so the terminal pass and the cap see each file once. */
 	const filesHandled = new Set<string>();
+	/** Held attachment requests are validated and delivered through the normal terminal file path. */
+	const heldFilesMetaKey = `held-files:${input.turn.opRef}`;
+	const heldMediaMetaKey = `held-media:${input.turn.opRef}`;
+	const heldPostsMetaKey = `held-posts:${input.turn.opRef}`;
+	const heldLocalMetaKey = `held-local:${input.turn.opRef}`;
+	const readMetaList = (metaKey: string): string[] => {
+		const raw = options.database.core.metaGet(metaKey);
+		if (!raw) return [];
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			return Array.isArray(parsed) ? parsed.filter((entry): entry is string => typeof entry === "string") : [];
+		} catch {
+			return [];
+		}
+	};
+	const writeMetaList = (metaKey: string, values: Iterable<string>) => {
+		const list = [...values];
+		if (list.length === 0) options.database.core.metaDelete(metaKey);
+		else options.database.core.metaSet(metaKey, JSON.stringify(list));
+	};
+	const heldFiles = new Set<string>(readMetaList(heldFilesMetaKey));
+	const heldNativeMedia = new Set<string>(readMetaList(heldMediaMetaKey));
+	const readHeldPosts = (): Map<string, HeldPostRecord> => {
+		const records = new Map<string, HeldPostRecord>();
+		const raw = options.database.core.metaGet(heldPostsMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, post } = entry as { body?: unknown; post?: unknown };
+				if (typeof body !== "string" || !body || !post || typeof post !== "object") continue;
+				const { origin, key: targetKey } = post as { origin?: unknown; key?: unknown };
+				if (!origin || typeof origin !== "object" || typeof targetKey !== "string" || !targetKey) continue;
+				records.set(`${targetKey}\n${body}`, {
+					body,
+					post: { origin: origin as NonNullable<PlannedPart["post"]>["origin"], key: targetKey },
+				});
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldPosts = readHeldPosts();
+	const writeHeldPosts = () => {
+		if (heldPosts.size === 0) options.database.core.metaDelete(heldPostsMetaKey);
+		else options.database.core.metaSet(heldPostsMetaKey, JSON.stringify([...heldPosts.values()]));
+	};
+	const readHeldLocal = (): Map<string, HeldLocalRecord> => {
+		const records = new Map<string, HeldLocalRecord>();
+		const raw = options.database.core.metaGet(heldLocalMetaKey);
+		if (!raw) return records;
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (!Array.isArray(parsed)) return records;
+			for (const entry of parsed) {
+				if (!entry || typeof entry !== "object") continue;
+				const { body, replyTo } = entry as { body?: unknown; replyTo?: unknown };
+				if (typeof body !== "string" || !body) continue;
+				const record: HeldLocalRecord = {
+					body,
+					...(typeof replyTo === "string" && replyTo ? { replyTo } : {}),
+				};
+				records.set(`${record.replyTo ?? ""}\n${body}`, record);
+			}
+		} catch {
+			return records;
+		}
+		return records;
+	};
+	const heldLocal = readHeldLocal();
+	const writeHeldLocal = () => {
+		if (heldLocal.size === 0) options.database.core.metaDelete(heldLocalMetaKey);
+		else options.database.core.metaSet(heldLocalMetaKey, JSON.stringify([...heldLocal.values()]));
+	};
 	/**
 	 * Uploads the reply's MEDIA:<path> attachments into the same place its text
 	 * went. Each file is its own ledger delivery under a deterministic id; a file
@@ -4219,15 +4300,59 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal") => {
+	/**
+	 * `held` is mid-work text the speech gate suppressed: its reactions still
+	 * apply and its [POST:] parts and files are held for the turn's end, but none
+	 * of its text or files reach this conversation before then.
+	 */
+	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		if (!nonLoopback) return;
+		// Slack replies default INTO a thread when the persona names no target:
+		// - a channel mention is answered in a thread rooted at the triggering
+		//   message (the room stays readable; the conversation continues in the
+		//   thread, which is its own session);
+		// - a DM that arrived inside a thread keeps its DM session identity (the
+		//   origin has no thread), so the root survives only in the trigger's
+		//   engagement metadata and is reused here.
+		// Thread origins already carry their root; explicit [REPLY:…] always wins.
+		// Slack only: a Discord DM's reply metadata is an ordinary "replied to X"
+		// note whose delivery would otherwise turn into a quoted reply nobody asked for.
+		const inboundThreadRoot = laneReport
+			? undefined
+			: origin.platform !== "slack"
+				? undefined
+				: origin.kind === "channel" &&
+						nonLoopback &&
+						isSlackMessageId(editedOriginalId(row.message_id) ?? row.message_id)
+					? (editedOriginalId(row.message_id) ?? row.message_id)
+					: origin.kind === "dm" && typeof engagement?.replyTo?.messageId === "string" && engagement.replyTo.messageId
+						? engagement.replyTo.messageId
+						: undefined;
+		// A terminal reply with no visible text (reaction-only, directive-only) must
+		// still flush files held during the turn.
+		const flushHeldFilesAtTurnEnd = async () => {
+			if (source !== "terminal") return;
+			await deliverFiles([...heldFiles], inboundThreadRoot);
+			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
+		};
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
 		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
 		let message = routed.text;
+		if (source === "terminal" && !platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			const parsed = parseFileReply(message);
+			const already = new Set(parsed?.paths ?? []);
+			const missing = [...heldNativeMedia].filter((path) => !already.has(path));
+			const body = parsed?.body ?? message;
+			const allPaths = [...new Set([...already, ...missing])];
+			if (isSilentOutput(body) || isShutupToken(body)) message = allPaths.map((path) => `MEDIA:${path}`).join("\n");
+			else if (missing.length > 0) message = `${message}\n${missing.map((path) => `MEDIA:${path}`).join("\n")}`.trim();
+		}
 		if (!message) {
+			await flushHeldFilesAtTurnEnd();
 			await handOffAll(handoffsAfterDelivery);
 			return;
 		}
@@ -4235,6 +4360,7 @@ async function createInboundTurnLifecycle(
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return;
 			}
@@ -4310,6 +4436,7 @@ async function createInboundTurnLifecycle(
 			}
 			message = reactionReply.body;
 			if (!message) {
+				await flushHeldFilesAtTurnEnd();
 				await handOffAll(handoffsAfterDelivery);
 				return;
 			}
@@ -4319,6 +4446,14 @@ async function createInboundTurnLifecycle(
 		// the text for an adapter that attaches them natively.
 		const fileReply = platformSupportsFiles(origin.platform) ? parseFileReply(message) : undefined;
 		if (fileReply) message = fileReply.body;
+		if (source === "held") {
+			for (const path of fileReply?.paths ?? []) heldFiles.add(path);
+			if (heldFiles.size > 0) writeMetaList(heldFilesMetaKey, heldFiles);
+			if (!platformSupportsFiles(origin.platform)) {
+				for (const path of parseFileReply(message)?.paths ?? []) heldNativeMedia.add(path);
+				if (heldNativeMedia.size > 0) writeMetaList(heldMediaMetaKey, heldNativeMedia);
+			}
+		}
 		// Control tokens are internal protocol, never user-visible. Models routinely
 		// wrap them in a "reasoning" preamble ("...nothing to add.\n\n[SILENT]"), so a
 		// part is judged by whether it CLOSES with the token, not whether it equals
@@ -4340,27 +4475,6 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
-		// Slack replies default INTO a thread when the persona names no target:
-		// - a channel mention is answered in a thread rooted at the triggering
-		//   message (the room stays readable; the conversation continues in the
-		//   thread, which is its own session);
-		// - a DM that arrived inside a thread keeps its DM session identity (the
-		//   origin has no thread), so the root survives only in the trigger's
-		//   engagement metadata and is reused here.
-		// Thread origins already carry their root; explicit [REPLY:…] always wins.
-		// Slack only: a Discord DM's reply metadata is an ordinary "replied to X"
-		// note whose delivery would otherwise turn into a quoted reply nobody asked for.
-		const inboundThreadRoot = laneReport
-			? undefined
-			: origin.platform !== "slack"
-				? undefined
-				: origin.kind === "channel" &&
-						nonLoopback &&
-						isSlackMessageId(editedOriginalId(row.message_id) ?? row.message_id)
-					? (editedOriginalId(row.message_id) ?? row.message_id)
-					: origin.kind === "dm" && typeof engagement?.replyTo?.messageId === "string" && engagement.replyTo.messageId
-						? engagement.replyTo.messageId
-						: undefined;
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
@@ -4370,6 +4484,7 @@ async function createInboundTurnLifecycle(
 			// (token stripped) so its content is never lost.
 			let part = rawPart;
 			let post: PlannedPart["post"];
+			let refusedPost = false;
 			const refused = (target: string, reason: string) => {
 				if (reason === "current_conversation" || postRefusalsLogged.has(rawPart)) return;
 				postRefusalsLogged.add(rawPart);
@@ -4382,7 +4497,10 @@ async function createInboundTurnLifecycle(
 				part = rawPart.slice(postMatch[0].length);
 				const resolved = resolvePostTarget(postMatch[1] ?? "", origin, runtime.config);
 				if (resolved.ok) post = { origin: resolved.target, key: resolved.key };
-				else refused(postMatch[1] ?? "", resolved.reason);
+				else {
+					refusedPost = true;
+					refused(postMatch[1] ?? "", resolved.reason);
+				}
 			}
 			// Reply-threading: a part may open with [REPLY:<platform message id>] to
 			// answer a specific message; mentions are plain <@author id> in the text.
@@ -4415,7 +4533,7 @@ async function createInboundTurnLifecycle(
 				replyTarget = undefined;
 			}
 			const replyTo = replyTarget || inboundThreadRoot;
-			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
+			planned.push({ body, ...(replyTo ? { replyTo } : {}), ...(refusedPost ? { refusedPost: true } : {}) });
 		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
@@ -4432,8 +4550,9 @@ async function createInboundTurnLifecycle(
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
-				if (source === "interim") {
+				if (source !== "terminal") {
 					heldPosts.set(postKey, { body: step.body, post: step.post });
+					writeHeldPosts();
 					continue;
 				}
 				terminalPosts.add(postKey);
@@ -4443,6 +4562,17 @@ async function createInboundTurnLifecycle(
 				);
 				if (claimed !== postId) continue;
 				postElsewhere(step.body, step.post, postId);
+				continue;
+			}
+			if (source === "held") {
+				if (step.refusedPost) {
+					const localKey = `${step.replyTo ?? ""}\n${step.body}`;
+					heldLocal.set(localKey, {
+						body: step.body,
+						...(step.replyTo ? { replyTo: step.replyTo } : {}),
+					});
+					writeHeldLocal();
+				}
 				continue;
 			}
 			// Interim parts are keyed on (trigger, text, part): distinct findings get
@@ -4483,8 +4613,15 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && source !== "held")
+			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (source === "terminal") {
+			await deliverFiles([...heldFiles], planned.at(-1)?.replyTo ?? inboundThreadRoot);
+			heldFiles.clear();
+			writeMetaList(heldFilesMetaKey, []);
+		}
 		await handOffAll(handoffsAfterDelivery);
+		if (source === "held" && (local.length > 0 || fileReply?.paths.length)) return "held" as const;
 	};
 	/**
 	 * Sends one [POST:] part to its target conversation through the ordinary
@@ -4521,13 +4658,13 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal") => {
+	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal" | "held") => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
 		const watchOutput = extractWatchLines(wakeOutput.text);
-		await deliverTurnText(watchOutput.text, source);
-		if (source !== "terminal" || !nonLoopback) return;
+		const disposition = await deliverTurnText(watchOutput.text, source);
+		if (source !== "terminal" || !nonLoopback) return disposition;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
 		for (const [postKey, held] of heldPosts) {
@@ -4537,6 +4674,34 @@ async function createInboundTurnLifecycle(
 				held.post,
 				deterministicHeldPostDeliveryId(key, held.post.key, input.turn.triggerMessageId, held.body),
 			);
+		}
+		if (heldPosts.size > 0) {
+			heldPosts.clear();
+			writeHeldPosts();
+		}
+		for (const held of heldLocal.values()) {
+			if (deliveredParts.includes(held.body)) continue;
+			const payload = runtime.delivery.prepare(
+				turnId,
+				origin,
+				held.body,
+				held.replyTo,
+				deterministicHeldLocalDeliveryId(key, input.turn.triggerMessageId, held.body),
+				false,
+			);
+			if (!payload) continue;
+			deliveredParts.push(held.body);
+			deliveredIds.push(payload.deliveryId as string);
+			assistantDeliveryStarted = true;
+			broadcastDelivery(runtime, payload);
+		}
+		if (heldLocal.size > 0) {
+			heldLocal.clear();
+			writeHeldLocal();
+		}
+		if (!platformSupportsFiles(origin.platform) && heldNativeMedia.size > 0) {
+			heldNativeMedia.clear();
+			writeMetaList(heldMediaMetaKey, []);
 		}
 	};
 
@@ -4604,22 +4769,49 @@ async function createInboundTurnLifecycle(
 		emitProgress(lastKnown, true);
 	};
 
+	// Classify only the local text of a streamed frame: routing blocks ([POST:],
+	// [SEND:], [HANDOFF:], wake/watch directives) are processed separately and
+	// must not turn work narration into a steer reply or consume its credit.
+	const localReplyText = (raw: string): string => {
+		const withoutWake = extractWakeLines(raw).text;
+		const withoutWatch = extractWatchLines(withoutWake).text;
+		return extractRoutingBlocks(withoutWatch)
+			.text.split(/\n\s*\[BREAK\]\s*\n?/)
+			.map((part) => part.trim())
+			.filter((part) => part.length > 0 && !/^\[POST:[^\]]*\]\s*/.test(part))
+			.join("\n");
+	};
 	// biome-ignore lint/correctness/noUnusedFunctionParameters: sessionId provided by caller
 	const onFrame = async ({ frame, sessionId }: PersonaTailFrameInput) => {
 		if (ended) return false;
-		// Every assistant message the owned relay delivers before the final answer
-		// is mid-work speech. The persona's own instructions decide what it says
-		// mid-turn; the gateway delivers it. The stream delivers each message
-		// once, so there is nothing to de-duplicate here.
+		let disposition: "held" | undefined;
+		// Mid-work speech gate (issue #71/#914): deliver assistant text only when it
+		// answers a human steer injected mid-turn. Steers are signaled by frame.steerEcho:
+		// true, and procedural work steps leave the reply available.
+		if (frame.steerEcho) {
+			interimSpeech.notifySteered();
+		}
 		if (frame.assistantText?.trim() && !frame.steerEcho) {
 			lastKnown = {
 				toolCalls: lastKnown.toolCalls,
 				outputTokens: lastKnown.outputTokens + Math.ceil(frame.assistantText.length / 4),
 			};
 			try {
-				const decision = interimSpeech.admit(frame.assistantText, Date.now());
-				if (decision.deliver) await deliverAssistantText(frame.assistantText, "interim");
-				else console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+				const localText = localReplyText(frame.assistantText);
+				const decision = interimSpeech.admit(localText, frame.payload.content);
+				if (decision.deliver) {
+					const before = deliveredParts.length;
+					try {
+						await deliverAssistantText(frame.assistantText, "interim");
+					} finally {
+						// Reactions, held posts and duplicate frames aren't replies.
+						// A closing SILENT marker after prose also declines the steer.
+						if (deliveredParts.length === before && !isSilentOutput(localText)) interimSpeech.restoreAdmission();
+					}
+				} else {
+					console.error(`gateway mid-work speech suppressed (${turnId}, ${decision.reason}).`);
+					disposition = await deliverAssistantText(frame.assistantText, "held");
+				}
 			} catch (error) {
 				console.error(`gateway intermediate delivery failed (${turnId}): ${diagnostic(error)}`);
 			}
@@ -4647,7 +4839,7 @@ async function createInboundTurnLifecycle(
 					: lastKnown.outputTokens,
 		};
 		emitProgress(lastKnown, false, activityChanged);
-		return assistantDeliveryStarted;
+		return disposition ?? assistantDeliveryStarted;
 	};
 
 	const renderSteer = (steered: InboundMessageRow): string => {
@@ -4712,7 +4904,15 @@ async function createInboundTurnLifecycle(
 				);
 			});
 			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return;
+			if (
+				deliveredParts.length === 0 &&
+				heldPosts.size === 0 &&
+				heldFiles.size === 0 &&
+				heldLocal.size === 0 &&
+				heldNativeMedia.size === 0 &&
+				isSilentOutput(text)
+			)
+				return;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) return;
@@ -4819,8 +5019,7 @@ async function createInboundTurnLifecycle(
 			// the ordinary terminal slot. It then counts as a visible reply, and the
 			// failure stays in the operator log instead of replacing the answer.
 			if (recoveredText) applyShutup(recoveredText);
-			if (nonLoopback && recoveredText && !assistantDeliveryStarted)
-				await deliverAssistantText(recoveredText, "terminal");
+			if (nonLoopback && recoveredText) await deliverAssistantText(recoveredText, "terminal");
 			if (nonLoopback && assistantDeliveryStarted)
 				options.database.transaction((tx) =>
 					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision),
@@ -5238,6 +5437,17 @@ interface PlannedPart {
 	readonly body: string;
 	readonly replyTo?: string;
 	readonly post?: { readonly origin: OriginRef; readonly key: string };
+	readonly refusedPost?: boolean;
+}
+
+interface HeldPostRecord {
+	readonly body: string;
+	readonly post: NonNullable<PlannedPart["post"]>;
+}
+
+interface HeldLocalRecord {
+	readonly body: string;
+	readonly replyTo?: string;
 }
 
 /** A part that opens with `[POST:<origin key>]` is meant for that conversation. */
@@ -5425,6 +5635,7 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		"Only answers to user messages injected as steers into the running turn are delivered mid-turn. Other mid-work assistant text is not shown; put the result in your final answer instead of relying on progress narration reaching the user.",
 		'Answer in words first. Never block a conversation turn on a foreground wait: no `gh run watch`, `gh pr checks --watch`, `sleep N; <poll>` loops, or repeated `gajaeway work jobs` / `work status` polling. Run a long wait as a background job (bash with async), or delegate to a lane with `gajaeway work start <name> --cwd "$PWD" "<task>"` from the target checkout, or use `--repo <path-or-url>` to create an isolated repository worktree. Its result returns here as an internal report, not a chat post. Say what you started and end the turn.',
 		`When a new message arrives while you are working, it interrupts you: any foreground command is moved to the background so you can answer. Always answer it in words, right away; a reaction alone is never the whole answer to a message from the owner.${isChatPlatform(origin.platform) ? " The gateway already marks the message 👀 when it lands, so do not spend your reply on another reaction." : ""}`,
 	].join("\n");

@@ -356,9 +356,12 @@ export class ScriptedSessionPort implements SessionPort {
 		return { sessionId: input.sessionId, operationRef: input.opRef, ...correlation } as SendReceipt;
 	}
 
+	/** Like gjc, an accepted steer is echoed on the running turn's tail as a user row. */
 	async steer(input: SessionSteerInput): Promise<void> {
 		this.steers.push(input);
 		await this.onSteer?.(input, this);
+		if (this.#inFlightOpRef(input.sessionId))
+			this.emitSteerEcho(input.sessionId, input.text, `steer-${input.clientRef}`);
 	}
 
 	/** Session controls/queries the caller routed over a live relay handle instead of the CLI (issue #316). */
@@ -716,7 +719,7 @@ export class ScriptedSessionPort implements SessionPort {
 			kind: "message_end",
 			rawKind: "message_end",
 			eventId,
-			payload: { role: "user", content: [{ text }] },
+			payload: { role: "user", content: [{ type: "text", text }] },
 			steerEcho: true,
 			idle: false,
 		});
