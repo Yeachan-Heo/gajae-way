@@ -22,6 +22,11 @@ import {
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
 	type WorkProgressResult,
+	type WorkQueueAddParams,
+	type WorkQueueAddResult,
+	type WorkQueueLimitResult,
+	type WorkQueueListResult,
+	type WorkQueueRemoveResult,
 	type WorkStartResult,
 	type WorkStatusResult,
 	type WorkSteerResult,
@@ -388,6 +393,10 @@ export class WorkLaneManager {
 	readonly #detachedOwners = new WeakSet<object>();
 	#generationRecovery?: Promise<void>;
 	#recovery?: Promise<void>;
+	#queueDrain?: Promise<void>;
+	#queueRecovered = false;
+	readonly #queueStarting = new Set<string>();
+	readonly #queueReservations = new Set<{ originKey: string; name: string }>();
 	#stopped = false;
 	#stopPromise?: Promise<void>;
 	constructor(options: WorkLaneManagerOptions) {
@@ -398,6 +407,7 @@ export class WorkLaneManager {
 		this.#port = options.port;
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		options.lanes.setRecoveryGate(() => this.recover());
+		options.lanes.setCapacityReleased(() => this.#scheduleQueue());
 		options.lanes.setForceRetireSettlement((name, opRef, reason, endedAt) =>
 			this.settleForceRetiredAttempt(name, opRef, reason, endedAt),
 		);
@@ -499,6 +509,14 @@ export class WorkLaneManager {
 		return this.#db.transaction((tx) => {
 			const current = this.#db.work.workAttemptGet(opRef);
 			const updated = this.#db.work.workAttemptUpdate(tx, opRef, expectedVersion, patch);
+			if (
+				current &&
+				updated &&
+				!hasAcceptanceEvidence(current) &&
+				hasAcceptanceEvidence(updated) &&
+				opRef.startsWith("gw-work-queue-")
+			)
+				this.#scheduleQueue(this.#rootForLane(updated.sessionKey.slice("work/task/".length))?.originKey);
 			if (
 				current &&
 				updated &&
@@ -1045,6 +1063,196 @@ export class WorkLaneManager {
 		}
 		return { text, hash };
 	}
+	queueOriginKey(params: unknown): string {
+		if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
+		const callerSessionId = (params as { callerSessionId?: string } | undefined)?.callerSessionId;
+		if (callerSessionId !== undefined && (typeof callerSessionId !== "string" || !callerSessionId))
+			invalid("callerSessionId");
+		const parent = this.#resolveCaller(
+			{ name: "queue", text: "queue", callerSessionId, resume: false, successorOf: undefined },
+			"start",
+		);
+		const key =
+			parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+		if (!key) throw new ProtocolError("invalid_params", "work queue requires a conversation origin");
+		return key;
+	}
+	async queueAdd(params: unknown): Promise<WorkQueueAddResult> {
+		this.#live();
+		try {
+			const p = params as WorkQueueAddParams;
+			const { notifyOriginKey, ...fields } = p;
+			const input = parseInput(fields);
+			if (!input.text.trim()) invalid("text");
+			const key = this.queueOriginKey(params);
+			this.#queueNotificationOrigin(notifyOriginKey ?? key);
+			const id = randomUUID();
+			const result = this.#db.transaction((tx): WorkQueueAddResult => {
+				const conflict = this.#db.workQueue.nameConflict(tx, key, input.name);
+				if (conflict === "quarantined")
+					return { queued: false, reason: "remove the quarantined queue entry before resubmitting this name" };
+				if (conflict === "queued") return { queued: false, reason: "a lane with this name is already queued" };
+				if (
+					this.#latestRuntime(input.name)?.settledAt === null ||
+					(this.#admissions.get(input.name)?.failedAt === undefined && this.#admissions.has(input.name))
+				)
+					return { queued: false, reason: "a lane with this name is already running" };
+				if (input.cwd === undefined && input.repo === undefined && !this.#job(input.name))
+					return { queued: false, reason: "work lane requires cwd or repo" };
+				this.#db.workQueue.add(tx, {
+					id,
+					originKey: key,
+					name: input.name,
+					text: input.text,
+					cwd: input.cwd,
+					repo: input.repo,
+					base: input.base,
+					model: input.model === undefined ? undefined : JSON.stringify(input.model),
+					notify: notifyOriginKey,
+					state: "queued",
+					createdAt: this.#at(),
+				});
+				return { queued: true, id };
+			});
+			if (result.queued) await this.#autoAdvanceQueue(key);
+			return result;
+		} catch (error) {
+			return { queued: false, reason: error instanceof Error ? error.message : String(error) };
+		}
+	}
+	async queueList(key: string): Promise<WorkQueueListResult> {
+		return {
+			entries: this.#db
+				.transaction((tx) => this.#db.workQueue.list(tx, key))
+				.map((row) => ({
+					id: row.id,
+					name: row.name,
+					state: row.state,
+					createdAt: row.created_at,
+					...(row.lane_attempt_name ? { laneAttemptName: row.lane_attempt_name } : {}),
+					...(row.last_error ? { lastError: row.last_error } : {}),
+				})),
+		};
+	}
+	async queueRemove(key: string, name: string): Promise<WorkQueueRemoveResult> {
+		this.#live();
+		if (this.#queueStarting.has(name)) return { removed: false, reason: "queue entry is being admitted" };
+		if (!this.#db.transaction((tx) => this.#db.workQueue.removeByName(tx, key, name)))
+			return { removed: false, reason: "queued entry not found" };
+		this.#scheduleQueue(key);
+		return { removed: true };
+	}
+	async queueSetLimit(key: string, limit?: number): Promise<WorkQueueLimitResult> {
+		this.#live();
+		if (limit === undefined)
+			return { current: this.#db.transaction((tx) => this.#db.workQueue.getLimit(tx, key)) ?? 1 };
+		if (!Number.isSafeInteger(limit) || limit < 1)
+			return { set: false, reason: "limit must be a positive safe integer" };
+		this.#db.transaction((tx) => this.#db.workQueue.setLimit(tx, key, limit));
+		await this.#autoAdvanceQueue(key);
+		return { set: true, limit };
+	}
+	#queueNotificationOrigin(key: string): OriginRef {
+		const target = validateOriginRef((this.#db.bindings.getOriginByKey(key) ?? parseOriginKey(key)) as OriginRef);
+		if (target.platform === "monitor" || target.platform === "work")
+			throw new ProtocolError("invalid_params", "queue notifications require a chat or loopback origin");
+		return target;
+	}
+	#scheduleQueue(origin?: string): void {
+		if (this.#stopped) return;
+		queueMicrotask(() => {
+			void this.#autoAdvanceQueue(origin).catch((error) => console.error("work_queue_advance_failed", error));
+		});
+	}
+	async #autoAdvanceQueue(origin?: string): Promise<void> {
+		if (this.#stopped) return;
+		if (this.#queueDrain) {
+			await this.#queueDrain;
+			return this.#autoAdvanceQueue(origin);
+		}
+		const drain = Promise.resolve().then(async () => {
+			const origins = origin === undefined ? this.#db.workQueue.listQueuedOrigins() : [origin];
+			for (const key of origins) {
+				for (const entry of this.#db.workQueue.getQueued(key)) {
+					if (this.#stopped) return;
+					if (this.#db.transaction((tx) => this.#db.workQueue.getByName(tx, key, entry.name))?.id !== entry.id)
+						continue;
+					const queuedOpRef = `gw-work-queue-${entry.id}`;
+					const prepared = this.#db.work.workAttemptGet(queuedOpRef);
+					const limit = this.#db.transaction((tx) => this.#db.workQueue.getLimit(tx, key)) ?? 1;
+					if (!prepared) {
+						// A reservation overlaps its durable attempt until the send returns.
+						const occupied = new Set<string>();
+						for (const slot of this.#queueReservations) if (slot.originKey === key) occupied.add(slot.name);
+						for (const lane of this.#options.lanes.activeLanes())
+							if (lane.attemptOpen && this.#rootForLane(lane.name)?.originKey === key) occupied.add(lane.name);
+						if (occupied.size >= limit) break;
+					}
+					this.#queueStarting.add(entry.name);
+					try {
+						const target = entry.notify_origin_key ?? key;
+						const notificationOrigin = this.#queueNotificationOrigin(target);
+						if (prepared && !hasAcceptanceEvidence(prepared))
+							throw new Error(prepared.terminal?.reasonCode ?? "send_acceptance_uncertain");
+						if (!prepared) this.#options.lanes.assertAdmission(entry.name);
+						const parentOrigin = validateOriginRef(
+							(this.#db.bindings.getOriginByKey(key) ?? parseOriginKey(key)) as OriginRef,
+						);
+						const input = parseInput({
+							name: entry.name,
+							text: entry.text,
+							...(entry.cwd ? { cwd: entry.cwd } : {}),
+							...(entry.repo ? { repo: entry.repo } : {}),
+							...(entry.base_ref ? { base: entry.base_ref } : {}),
+							...(entry.model ? { model: JSON.parse(entry.model) } : {}),
+							resume: false,
+							successorOf: undefined,
+							callerSessionId: undefined,
+						});
+						if (!prepared) {
+							const result = await this.#start(
+								input,
+								"start",
+								undefined,
+								undefined,
+								{ kind: "persona", originKey: key, origin: parentOrigin },
+								queuedOpRef,
+							);
+							if (!result.started) throw new Error(result.reason ?? "lane admission refused");
+						}
+						const accepted = this.#db.work.workAttemptGet(queuedOpRef);
+						if (!accepted || !hasAcceptanceEvidence(accepted)) throw new Error("send_acceptance_uncertain");
+						this.#db.transaction((tx) => {
+							this.#db.workQueue.updateState(tx, entry.id, "started", queuedOpRef);
+							const remaining = this.#db.workQueue.getQueued(key).length;
+							this.#db.inbox.enqueue(tx, {
+								messageId: `work-queue:${entry.id}`,
+								originKey: target,
+								originRefJson: JSON.stringify(notificationOrigin),
+								body: `[queue] started ${entry.name} (${remaining} queued remaining)`,
+								receivedAt: this.#at(),
+								source: "lane_report",
+							});
+						});
+						this.#options.notifyPersona?.(entry.notify_origin_key ?? key);
+					} catch (error) {
+						this.#db.transaction((tx) =>
+							this.#db.workQueue.setError(tx, entry.id, error instanceof Error ? error.message : String(error)),
+						);
+						break;
+					} finally {
+						this.#queueStarting.delete(entry.name);
+					}
+				}
+			}
+		});
+		this.#queueDrain = drain;
+		try {
+			await drain;
+		} finally {
+			if (this.#queueDrain === drain) this.#queueDrain = undefined;
+		}
+	}
 	async start(params: unknown, principal?: SessionPrincipal): Promise<WorkStartResult> {
 		return this.#start(parseInput(params), "start", undefined, principal);
 	}
@@ -1081,6 +1289,8 @@ export class WorkLaneManager {
 		mode: "start" | "run",
 		runCall?: RunCall,
 		principal?: SessionPrincipal,
+		queueParent?: WorkParent,
+		queuedOpRef?: string,
 	): Promise<WorkStartResult> {
 		this.#live();
 		if (input.requestId) {
@@ -1089,10 +1299,15 @@ export class WorkLaneManager {
 			this.#db.answers.validateRequest(input.requestId, owner);
 		}
 		if (input.successorOf && mode !== "start") invalid("successorOf");
-		const caller = this.#resolveCaller(input, mode);
+		const caller = queueParent ?? this.#resolveCaller(input, mode);
 		const parent = mode === "start" ? caller : null;
-		const context: StartContext = { parent, authorizationOwner: this.#callerAuthorizationOwner(caller), runCall };
-		if (this.#job(input.name)) return await this.#startAdmitted(input, mode, context);
+		const context: StartContext = {
+			parent,
+			authorizationOwner: this.#callerAuthorizationOwner(caller),
+			runCall,
+			...(queuedOpRef ? { opRef: queuedOpRef } : {}),
+		};
+		if (this.#job(input.name)) return this.#startAdmitted(input, mode, context);
 		const admitting = this.#admissions.get(input.name);
 		// Do not queue another admission behind an in-flight start of this name.
 		if (admitting && admitting.failedAt === undefined)
@@ -1118,9 +1333,23 @@ export class WorkLaneManager {
 		}
 	}
 	async #startAdmitted(input: WorkInput, mode: "start" | "run", context: StartContext): Promise<WorkStartResult> {
-		await this.recover();
-		this.#live();
-		return this.#port.runExclusive(workSessionKey(input.name), () => this.#startLocked(input, mode, context));
+		const { parent } = context;
+		const key =
+			parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+		// Reserve before recovery can trigger a drain, including for existing lanes.
+		const slot = key ? { originKey: key, name: input.name } : undefined;
+		if (slot) this.#queueReservations.add(slot);
+		try {
+			await this.recover();
+			this.#live();
+			return await this.#port.runExclusive(workSessionKey(input.name), () => this.#startLocked(input, mode, context));
+		} finally {
+			if (slot) {
+				this.#queueReservations.delete(slot);
+				// A failed direct bind also frees capacity. Never retry a failed drain here.
+				if (!context.opRef) this.#scheduleQueue(slot.originKey);
+			}
+		}
 	}
 	/** New authorized work, never execution settlement, prompt replay, or writer transfer. */
 	async #successorSource(
@@ -1265,6 +1494,10 @@ export class WorkLaneManager {
 				reasonCode: "lane_cwd_mismatch",
 				name: input.name,
 			});
+		// A failed bind can leave this queue operation's checkout persisted.
+		// Reuse its pinned baseline, never re-resolve a moving branch on retry.
+		if (job && context.opRef && job.creationOpRef === context.opRef && !job.attempts.length)
+			input = { ...input, base: undefined };
 		if (job && input.base !== undefined)
 			throw new ProtocolError("invalid_params", "base can only be selected when creating a work lane", {
 				reasonCode: "lane_base_already_bound",
@@ -1342,7 +1575,13 @@ export class WorkLaneManager {
 						: "the lane is complete; retire it before creating another lane with this name",
 			};
 		if (job && (job.state === "awaiting_operator" || job.state === "stalled")) {
-			if (!input.resume)
+			// A queue entry retries its own failed-bind hold; it never acknowledges an unrelated operator hold.
+			const queueRetry =
+				job.state === "awaiting_operator" &&
+				context.opRef !== undefined &&
+				context.opRef === job.creationOpRef &&
+				!job.attempts.length;
+			if (!input.resume && !queueRetry)
 				return {
 					started: false,
 					held: true,
@@ -1381,6 +1620,7 @@ export class WorkLaneManager {
 				branch: facts?.branch ?? managedLaneBranchName(input.name),
 				worktreePath,
 				baselineSha: createdWorktree?.baseSha ?? facts?.headSha,
+				...(context.opRef ? { creationOpRef: context.opRef } : {}),
 				...(input.repo !== undefined ? { repository: input.repo } : {}),
 				...(repositoryPath !== undefined ? { repositoryPath } : {}),
 			});
@@ -3133,6 +3373,10 @@ export class WorkLaneManager {
 		}
 	}
 	#finishWaiters(opRef: string): void {
+		const parent = this.#db.work.workAttemptGet(opRef)?.parent;
+		const key =
+			parent?.kind === "persona" ? parent.originKey : parent?.kind === "lane" ? parent.root?.originKey : undefined;
+		if (key) this.#scheduleQueue(key);
 		for (const waiter of [...(this.#waiters.get(opRef) ?? [])]) waiter.finish();
 	}
 	/**
@@ -3882,6 +4126,10 @@ export class WorkLaneManager {
 		if (this.#recovery) return this.#recovery;
 		const recovery = this.#recover().finally(() => {
 			if (this.#recovery === recovery) this.#recovery = undefined;
+			if (!this.#queueRecovered) {
+				this.#queueRecovered = true;
+				this.#scheduleQueue();
+			}
 		});
 		this.#recovery = recovery;
 		return recovery;
@@ -4182,6 +4430,7 @@ export class WorkLaneManager {
 			for (const waiter of [...set]) waiter.finish(new ProtocolError("gateway_shutting_down", "gateway is stopping"));
 		const lanesStopped = this.#options.lanes.stop();
 		this.#stopPromise = (async () => {
+			await this.#queueDrain;
 			await this.#detachObservers();
 			await this.#recovery;
 			await lanesStopped;

@@ -5,6 +5,7 @@ export type OwnerGroup =
 	| "inbox"
 	| "work"
 	| "answers"
+	| "work-queue"
 	| "monitors"
 	| "memory"
 	| "journal";
@@ -37,6 +38,8 @@ export const TABLE_OWNER = {
 	work_attempt_runtime: "work",
 	lane_reports: "work",
 	requester_answers: "answers",
+	work_queue: "work-queue",
+	work_queue_limit: "work-queue",
 	monitors: "monitors",
 	monitor_events: "monitors",
 	authored_outputs: "monitors",
@@ -56,6 +59,7 @@ export const OWNER_FILE: Readonly<Record<OwnerGroup, string>> = {
 	inbox: "store/groups/inbox.ts",
 	work: "store/groups/work.ts",
 	answers: "store/groups/answers.ts",
+	"work-queue": "store/groups/work-queue.ts",
 	monitors: "store/groups/monitors.ts",
 	memory: "store/groups/memory.ts",
 	journal: "store/groups/journal.ts",
