@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
-import { MonitorRegistry, validateSpec } from "../src/monitors/registry";
+import {
+	MonitorRegistry,
+	normalizedWatcherCheckpointSource,
+	validateSpec,
+	watcherCheckpointIdentity,
+} from "../src/monitors/registry";
 import { MonitorRuntime, submitCheckpoint } from "../src/monitors/runtime";
 import * as watcherTrigger from "../src/monitors/triggers/watcher";
 import * as watcherPath from "../src/monitors/triggers/watcher-path";
@@ -161,7 +166,7 @@ test("watcher checkpoints recover after downtime and ignore stale pre-activation
 		// provenance: do not admit it and do not settle its interval as trusted evidence.
 		expect(calls).toEqual([]);
 		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
-			[source]: "refused",
+			[watcherCheckpointIdentity(source, root)]: "refused",
 		});
 		const refusedCoverage = store.monitors.coverage(monitor.monitorId);
 		expect(refusedCoverage.gaps).toEqual([
@@ -241,8 +246,8 @@ test("watcher checkpoints under a symlink root admit live events and recover aft
 			]);
 		}
 		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
-			[liveCanonical]: "armed",
-			[recoveryCanonical]: "armed",
+			[watcherCheckpointIdentity(liveCanonical, realRoot)]: "armed",
+			[watcherCheckpointIdentity(recoveryCanonical, realRoot)]: "armed",
 		});
 		const calls: Array<{ monitorId: string; eventType: string; payload: unknown }> = [];
 		const propagator = {
@@ -284,8 +289,8 @@ test("watcher checkpoints under a symlink root admit live events and recover aft
 			},
 		]);
 		expect(new MonitorRegistry(store).watcherCheckpointStates(monitor.monitorId)).toEqual({
-			[liveCanonical]: "settled",
-			[recoveryCanonical]: "refused",
+			[watcherCheckpointIdentity(liveCanonical, realRoot)]: "settled",
+			[watcherCheckpointIdentity(recoveryCanonical, realRoot)]: "refused",
 		});
 		expect(store.monitors.coverage(monitor.monitorId).gaps).toEqual([
 			expect.objectContaining({
@@ -338,7 +343,7 @@ test("watcher checkpoint admission matches case-insensitive volume identities wi
 		{
 			monitorId: monitor.monitorId,
 			eventType: "poll",
-			payload: { path: declared, coverage: { from: at(1), to: at(2) } },
+			payload: { path: normalizedWatcherCheckpointSource(declared, root), coverage: { from: at(1), to: at(2) } },
 		},
 	]);
 
@@ -364,7 +369,7 @@ test("watcher checkpoint admission matches case-insensitive volume identities wi
 		{
 			monitorId: linkMonitor.monitorId,
 			eventType: "poll",
-			payload: { path: linkDeclared, coverage: { from: at(2), to: at(3) } },
+			payload: { path: normalizedWatcherCheckpointSource(linkDeclared, root), coverage: { from: at(2), to: at(3) } },
 		},
 	]);
 });
@@ -1353,7 +1358,9 @@ test("stdio monitor.remove waits for initial watcher checkpoint recovery", async
 	const reopened = await Store.open(join(home, "gateway.db"));
 	try {
 		expect(reopened.monitors.row(monitorId)).toBeDefined();
-		expect(new MonitorRegistry(reopened).watcherCheckpointStates(monitorId)).toEqual({ [source]: "refused" });
+		expect(new MonitorRegistry(reopened).watcherCheckpointStates(monitorId)).toEqual({
+			[watcherCheckpointIdentity(source, root)]: "refused",
+		});
 	} finally {
 		reopened.close();
 	}
@@ -1479,7 +1486,7 @@ async function expectWatcherAliasReplacementAfterSettle(firstName: string, secon
 	try {
 		const first = join(root, firstName);
 		const second = join(root, secondName);
-		const identity = watcherPath.watcherPathKey(first, true);
+		const identity = watcherCheckpointIdentity(first, root);
 		const monitor = registry.add({
 			name: "alias-update",
 			eventTypes: ["poll"],
@@ -1600,7 +1607,9 @@ test("watcher startup refusal commits obligation and refused marker atomically a
 		await interrupted.stop();
 		// The obligation and refused marker committed together even though persistence of the
 		// in-memory update was interrupted; a later restart must not duplicate the obligation.
-		expect(registry.watcherCheckpointStates(monitor.monitorId)).toEqual({ [source]: "refused" });
+		expect(registry.watcherCheckpointStates(monitor.monitorId)).toEqual({
+			[watcherCheckpointIdentity(source, root)]: "refused",
+		});
 		expect(store.monitors.coverage(monitor.monitorId).gaps).toHaveLength(1);
 		expect(store.monitors.eventRows()).toHaveLength(1);
 		const restarted = makeRuntime(new MonitorRegistry(store));
