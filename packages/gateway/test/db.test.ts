@@ -383,6 +383,94 @@ test("schema 55 is a marker-only fence for operator-retry provenance", async () 
 	}
 });
 
+test("schema 55 commit is atomic with the retry-provenance backfill fence", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-backfill-fence-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const eventId = crypto.randomUUID();
+		const initial = await Store.open(path);
+		try {
+			const monitor = new MonitorRegistry(initial).add({
+				name: "retry-provenance-fence",
+				trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+				eventTypes: ["hourly.tick"],
+			});
+			initial.transaction((tx) => {
+				initial.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: "2030-12-01T00:35:00.000Z",
+					eventId,
+					eventType: "hourly.tick",
+					payloadJson: "{}",
+				});
+				initial.monitors.eventUpdate(tx, eventId, "failed");
+				initial.monitors.eventIncrementAttempts(tx, eventId);
+				initial.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			});
+			initial.core.metaSet(
+				`monitor_authoring_turn:${eventId}`,
+				JSON.stringify({ sessionId: "s1", opRef: "op", eventIds: [eventId] }),
+			);
+		} finally {
+			initial.close();
+		}
+
+		// Simulate a schema-54 database whose schema-55 upgrade is interrupted after
+		// the backfill would have run but before the rollback fence commits.
+		const interrupting = new Database(path);
+		interrupting.exec(`
+			DELETE FROM schema_migrations WHERE version = 55;
+			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+			CREATE TRIGGER interrupt_schema_55 BEFORE INSERT ON schema_migrations
+			WHEN NEW.version = 55
+			BEGIN SELECT RAISE(ABORT, 'interrupted before schema 55 fence'); END;
+		`);
+		interrupting.close();
+		await expect(Store.open(path)).rejects.toThrow("interrupted before schema 55 fence");
+
+		const interrupted = new Database(path, { readonly: true });
+		try {
+			expect(interrupted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 54 });
+			expect(
+				interrupted.query("SELECT value FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get(),
+			).toBeNull();
+			expect(
+				interrupted.query("SELECT value FROM meta WHERE key = ?").get(`monitor_operator_retry:${eventId}`),
+			).toBeNull();
+		} finally {
+			interrupted.close();
+		}
+
+		// A schema-54 binary can still start now and retry the event without
+		// writing a per-event provenance marker.
+		const baseRetryAt = "2030-12-01T01:00:00.000Z";
+		const base = new Database(path);
+		try {
+			base.exec("DROP TRIGGER interrupt_schema_55");
+			base
+				.query("UPDATE monitor_events SET stage = 'failed', dispatch_attempts = 0, updated_at = ? WHERE event_id = ?")
+				.run(baseRetryAt, eventId);
+		} finally {
+			base.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(55);
+			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
+			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(baseRetryAt);
+			const row = upgraded.monitors.eventGet(eventId);
+			expect(row).toBeDefined();
+			expect(row && upgraded.monitors.scheduledRetrySlot(row)).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("refuses a database from a newer schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
 	const path = join(directory, "gateway.db");

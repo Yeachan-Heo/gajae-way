@@ -57,6 +57,33 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 	`);
 }
 
+/** Preserve pre-upgrade operator retry budgets once, before scheduled expiry. */
+function backfillMonitorRetryProvenance(host: MigrationHost): void {
+	// Before scheduled expiry, an operator reset left no durable distinction
+	// from an ordinary retry, even after attempts incremented again. Preserve
+	// those outstanding budgets once, not on every restart. Untouched v11
+	// slots predate operator resets; unlinked legacy slots no longer qualify
+	// for next-slot expiry without an atomic claim.
+	host.database.execute(`
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e JOIN meta p ON p.key = 'monitor_authoring_turn:' || e.event_id
+		WHERE e.stage IN ('failed', 'dispatched', 'batched', 'admitted')
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND (s.event_id = e.event_id OR (s.event_id IS NULL
+					AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
+		INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
+	`);
+}
+
+function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
+	return (
+		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
+		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
+	);
+}
+
 export function runMigrations(host: MigrationHost): void {
 	// schema_migrations and broker_authority tables are created in open() before this method is called.
 	const current = host.schemaVersion;
@@ -1067,29 +1094,6 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(45, new Date().toISOString());
 		});
 	}
-	// Before scheduled expiry, an operator reset left no durable distinction
-	// from an ordinary retry, even after attempts incremented again. Preserve
-	// those outstanding budgets once, not on every restart. Untouched v11
-	// slots predate operator resets; unlinked legacy slots no longer qualify
-	// for next-slot expiry without an atomic claim.
-	if (
-		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
-		host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get()
-	) {
-		host.withTransaction(() => {
-			host.database.execute(`
-				INSERT OR IGNORE INTO meta (key, value)
-				SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
-				FROM monitor_events e JOIN meta p ON p.key = 'monitor_authoring_turn:' || e.event_id
-				WHERE e.stage IN ('failed', 'dispatched', 'batched', 'admitted')
-					AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
-						AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
-						AND (s.event_id = e.event_id OR (s.event_id IS NULL
-							AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
-				INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
-			`);
-		});
-	}
 	if (current < 46) {
 		// Coverage state lives in meta. Fence binaries that ignore its obligations.
 		host.withTransaction(() => {
@@ -1247,11 +1251,16 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 	if (current < 55) {
 		// Marker only: schema-54 gateways accept the database but do not record
 		// operator-retry provenance, so a rollback could otherwise write retries
-		// that a later upgrade's one-time backfill cannot distinguish.
+		// that a later upgrade's one-time backfill cannot distinguish. Commit the
+		// backfill and fence atomically so an interrupted upgrade cannot leave the
+		// completion marker without the fence.
 		host.withTransaction(() => {
+			if (monitorRetryProvenanceBackfillNeeded(host)) backfillMonitorRetryProvenance(host);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(55, new Date().toISOString());
 		});
+	} else if (monitorRetryProvenanceBackfillNeeded(host)) {
+		host.withTransaction(() => backfillMonitorRetryProvenance(host));
 	}
 }
