@@ -1070,7 +1070,8 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 	// Before scheduled expiry, an operator reset left no durable distinction
 	// from an ordinary retry, even after attempts incremented again. Preserve
 	// those outstanding budgets once, not on every restart. Untouched v11
-	// slots predate operator resets and still follow their scheduled deadline.
+	// slots predate operator resets; unlinked legacy slots no longer qualify
+	// for next-slot expiry without an atomic claim.
 	if (
 		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
 		host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get()

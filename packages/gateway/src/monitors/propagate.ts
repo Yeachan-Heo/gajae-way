@@ -1041,13 +1041,15 @@ export class MonitorPropagator {
 		}
 	}
 
-	// Do not split shared turns, expire manual events on a cron monitor, or
-	// override an operator's explicit reset of the dispatch budget.
+	// Do not split shared turns, expire manual events on a cron monitor, infer
+	// scheduled provenance from an unlinked legacy slot, or override an
+	// operator's explicit reset of the dispatch budget.
 	#expiredScheduledRetry(row: MonitorEventDbRow): string | undefined {
 		if (row.stage !== "failed" || !row.dispatch_attempts) return;
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 		const turn = raw && parseAuthoringTurnPointer(raw);
 		if (!turn || turn.eventIds.length !== 1 || turn.eventIds[0] !== row.event_id) return;
+		if (turn.manualCron === true) return;
 		const trigger = this.#registry.get(row.monitor_id)?.trigger;
 		if (trigger?.kind !== "cron") return;
 		const slot = this.#database.monitors.scheduledRetrySlot(row);

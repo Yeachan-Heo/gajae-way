@@ -1515,26 +1515,13 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		return (row?.n ?? 0) > 0;
 	}
 
-	/** Resolve the slot governing this retry, never an operator-granted budget. */
+	/** Resolve the atomically linked slot governing this retry, never an inferred legacy claim. */
 	scheduledRetrySlot(event: MonitorEventDbRow): string | undefined {
 		if (this.#core.metaGet(`monitor_operator_retry:${event.event_id}`) !== undefined) return;
-		// After v12 every scheduled event has a linked claim. A manual
-		// submission can copy a pruned event's payload, but not its pre-v12
-		// dispatch time. Only match legacy claims within that producer era.
-		const slot = this.#db
-			.prepare(
-				`SELECT s.slot_at FROM monitor_events e JOIN monitor_slots s ON s.monitor_id = e.monitor_id
-				WHERE e.event_id = ? AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
-				AND ((s.event_id = e.event_id AND s.slot_at = e.fired_at)
-					OR (s.event_id IS NULL AND s.slot_at <= e.fired_at AND e.payload_json = json_object('at', s.slot_at)
-						AND s.created_at <= e.fired_at
-						AND e.fired_at < (SELECT applied_at FROM schema_migrations WHERE version = 12)
-						AND NOT EXISTS (SELECT 1 FROM monitor_events other WHERE other.monitor_id = e.monitor_id
-							AND other.payload_json = e.payload_json AND other.event_id <> e.event_id)))
-				ORDER BY s.event_id IS NULL LIMIT 1`,
-			)
-			.get(event.event_id) as { slot_at: string } | null;
-		return slot?.slot_at;
+		// Only an atomic slot claim (schema 12+) proves scheduled provenance.
+		// Unlinked legacy slots can be matched by payload and dispatch time from a
+		// pre-v12 manual monitor.test event whose scheduled counterpart was pruned.
+		return this.isScheduledSlot(event) ? event.fired_at : undefined;
 	}
 
 	slotCursor(monitorId: string): string | undefined {

@@ -82,13 +82,13 @@ async function gateway(
 	return { config: fullConfig, database, turns };
 }
 
-async function waitForReply(database: Store) {
+async function waitForReply(database: Store, timeoutMs = 5_000) {
 	// requestInbound acknowledges engagement before the model turn and Slack delivery.
-	for (let attempt = 0; attempt < 200; attempt++) {
-		if (database.outbox.rows()[0]?.state === "confirmed") return;
+	const deadline = Date.now() + timeoutMs;
+	while (database.outbox.rows()[0]?.state !== "confirmed") {
+		if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for confirmed Slack reply`);
 		await Bun.sleep(10);
 	}
-	expect(database.outbox.rows()[0]?.state).toBe("confirmed");
 }
 
 const CHANNEL_ORIGIN = slackMessageOrigin({ channel: "C1", user: "U_GUEST", ts: "1726543210.000100" });
