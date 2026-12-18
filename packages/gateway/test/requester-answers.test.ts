@@ -296,6 +296,37 @@ test("parent report admission and unrelated confirmed answer do not close the re
 	expect(f.db.inbox.pendingOldest(key)?.body).not.toContain("private review result");
 });
 
+test("refused worker report fallback stays private while its requester answer is open", async () => {
+	const f = await fixture();
+	const started = await f.start();
+	if (!started.started) throw new Error("not started");
+	const runtime = required(f.db.work.workAttemptGet(started.opRef));
+	// An occupied inbound id forces the non-silent persona report into fallback.
+	f.db.transaction((tx) => {
+		f.db.inbox.enqueue(tx, {
+			messageId: runtime.reportId,
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "occupied report id",
+		});
+	});
+	f.port.complete(started.opRef, "worker prose must stay private");
+	await settled(f, started.opRef);
+	const settledRuntime = required(f.db.work.workAttemptGet(started.opRef));
+	expect(settledRuntime.decision).toBe("fallback");
+	expect(f.sent).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.answers().answers[0]).toMatchObject({ state: "open", deliveryId: null });
+	expect(settledRuntime.output.excerpt).toContain("worker prose must stay private");
+	f.answers({ action: "resolve", requestIds: ["request-1"], text: "Coordinator answer" });
+	expect(f.sent).toHaveLength(1);
+	expect(f.sent[0].text).toBe("Coordinator answer");
+	const id = required(f.sent[0].deliveryId);
+	f.db.transaction((tx) => f.db.outbox.confirm(tx, id));
+	f.answers({ action: "resolve", requestIds: ["request-1"], deliveryId: id });
+	expect(f.answers().answers[0].state).toBe("delivered");
+});
+
 test("confirmed same-route worker fallback lacks coordinator provenance", async () => {
 	const f = await fixture();
 	await f.start();

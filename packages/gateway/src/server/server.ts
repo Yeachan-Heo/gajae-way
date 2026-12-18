@@ -2237,7 +2237,7 @@ async function handleRequest(
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
-			assertRequesterAnswerDestination(runtime, connection, delivery);
+			assertRequesterAnswerDestination(runtime, connection, delivery, { allowReceiptConfirm: true });
 			const batchEvents = delivery ? options.database.monitors.eventsByBatch(delivery.turnId) : [];
 			const hasFailedMonitorEvent = batchEvents.some(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
@@ -5719,15 +5719,43 @@ function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void 
 		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
 }
 
-/** Linked requester answers settle only through the connection their delivery was routed to. */
+/**
+ * Linked requester answers settle only through the connection their delivery was routed to.
+ * After a destination disconnect or gateway restart the in-memory routing map is gone;
+ * a receipt-only confirmation may come back from the same authenticated logical adapter
+ * (the connection that declared the delivery origin's platform), without replaying it.
+ */
 function assertRequesterAnswerDestination(
 	runtime: Runtime,
 	connection: Connection,
-	delivery: { readonly deliveryId: string; readonly state: string } | undefined,
+	delivery: { readonly deliveryId: string; readonly state: string; readonly originKey: string } | undefined,
+	options: { readonly allowReceiptConfirm?: boolean } = {},
 ): void {
 	if (!delivery || delivery.state === "confirmed" || delivery.state === "expired") return;
 	if (!runtime.outbox.isRequesterAnswer(delivery.deliveryId)) return;
-	if (runtime.requesterAnswerDestinations.get(delivery.deliveryId) === connection) return;
+	const destination = runtime.requesterAnswerDestinations.get(delivery.deliveryId);
+	if (destination !== undefined) {
+		if (destination === connection) return;
+		throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
+	}
+	if (
+		options.allowReceiptConfirm === true &&
+		(delivery.state === "inflight" || delivery.state === "failed_ambiguous")
+	) {
+		let platform: string | undefined;
+		try {
+			platform = parseOriginKey(delivery.originKey).platform;
+		} catch {
+			platform = undefined;
+		}
+		if (
+			platform !== undefined &&
+			connection.negotiated &&
+			connection.adapterDeclared === true &&
+			connection.adapterPlatform === platform
+		)
+			return;
+	}
 	throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
 }
 

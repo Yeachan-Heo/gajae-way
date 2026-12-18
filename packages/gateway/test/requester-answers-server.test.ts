@@ -28,9 +28,16 @@ async function adapter(
 	let buffered = "";
 	let nextId = 0;
 	const pending = new Map<string, (frame: any) => void>();
+	let resolveClosed: () => void = () => {};
+	const closed = new Promise<void>((resolve) => {
+		resolveClosed = resolve;
+	});
 	const socket = await Bun.connect({
 		unix: socketPath,
 		socket: {
+			close() {
+				resolveClosed();
+			},
 			data(_socket, data) {
 				buffered += Buffer.from(data).toString("utf8");
 				let end = buffered.indexOf("\n");
@@ -80,7 +87,7 @@ async function adapter(
 		socket.write(`${JSON.stringify({ v: "0.1", type: "request", id, verb, params })}\n`);
 		return await response;
 	}
-	return { frames, request, close: () => socket.end() };
+	return { frames, request, close: () => socket.end(), closed };
 }
 
 async function answerServerFixture() {
@@ -229,6 +236,66 @@ for (const disconnected of [false, true]) {
 		}
 	}, 30_000);
 }
+
+test("requester answer receipt confirms after destination loss without replay", async () => {
+	const f = await answerServerFixture();
+	const { config, db, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const adapters: Array<Awaited<ReturnType<typeof adapter>>> = [];
+	try {
+		const destination = await adapter(config.socketPath, "slack");
+		adapters.push(destination);
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		expect(start.result.started).toBe(true);
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			text: "Answer for a disconnected destination",
+			callerSessionId,
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId;
+		await eventually(
+			() => destination.frames.find((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"requester answer delivery",
+		);
+		expect(db.outbox.get(id)?.state).toBe("inflight");
+		destination.close();
+		await destination.closed;
+		const diagnostic = await adapter(config.socketPath, "slack", { diagnosticNameOnly: true });
+		adapters.push(diagnostic);
+		const diagnosticConfirm = await diagnostic.request("delivery.confirm", { deliveryId: id });
+		expect(diagnosticConfirm.error?.code).toBe("unauthorized");
+		const replacement = await adapter(config.socketPath, "slack");
+		adapters.push(replacement);
+		await client.request("gateway.status");
+		expect(replacement.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id)).toBe(
+			false,
+		);
+		const confirmed = await eventually(
+			() => replacement.request("delivery.confirm", { deliveryId: id }),
+			(frame) => frame.type === "response",
+			"reconnected adapter confirms requester answer",
+		);
+		expect(confirmed.result).toEqual({ settled: true });
+		expect(db.outbox.get(id)?.state).toBe("confirmed");
+		expect(db.answers.get(requestId)?.state).toBe("delivered");
+		expect(replacement.frames.some((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id)).toBe(
+			false,
+		);
+	} finally {
+		for (const connection of adapters) connection.close();
+		client.close();
+	}
+}, 30_000);
 
 test("requester answer RPC rejects socket peers without the authenticated session principal", async () => {
 	const f = await answerServerFixture();

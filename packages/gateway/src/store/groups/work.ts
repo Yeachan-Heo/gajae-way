@@ -935,6 +935,17 @@ export class WorkGroup {
 		return next;
 	}
 
+	/** Worker prose must never publicly fall back while its request still owes a coordinator answer. */
+	#hasOpenRequesterAnswer(opRef: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link WHERE a.state = 'open' AND json_extract(link.value, '$.opRef') = ? LIMIT 1",
+				)
+				.get(opRef) !== null
+		);
+	}
+
 	workAttemptSettle(
 		tx: WriteTx,
 		opRef: string,
@@ -1000,7 +1011,7 @@ export class WorkGroup {
 						// transient refusals without falling back to chat.
 						if (silent && refused) return undefined;
 						decision = refused ? "fallback" : "reported";
-						if (refused) fallbackPayload = admission.fallbackPayload;
+						if (refused && !this.#hasOpenRequesterAnswer(opRef)) fallbackPayload = admission.fallbackPayload;
 					}
 				} else {
 					workAssert(draft.parent.kind === "lane");
@@ -1028,7 +1039,8 @@ export class WorkGroup {
 						decision = "suppressed";
 					} else {
 						decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
-						if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+						if (decision === "fallback" && admission.fallbackPayload !== null && !this.#hasOpenRequesterAnswer(opRef))
+							fallbackPayload = admission.fallbackPayload;
 					}
 				}
 			} else {
