@@ -4,7 +4,7 @@ import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
-import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
+import { GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "../src/orchestrator/broker";
 import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
@@ -438,6 +438,74 @@ test("session.create diagnostics are sanitized before failures reach callers", a
 	expect(JSON.stringify((failure as GjcCliError).details)).not.toContain(secret);
 	expect((failure as GjcCliError).details).toMatchObject({ code: "invalid_params" });
 });
+
+test("a local CLI queue timeout keeps its type through the session port sanitizer (#748)", async () => {
+	const run: CliRunner = async (args) => {
+		if (!args.includes("session.create")) throw new Error(`unexpected command ${args.join(" ")}`);
+		throw new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create");
+	};
+	const { port, repo } = await brokerPortFixture(run);
+	const failure = await port
+		.bind({ originKey: "discord/dm/queue-timeout-bind", epoch: 0, repo })
+		.catch((error: unknown) => error);
+
+	expect(failure).toBeInstanceOf(GjcCommandQueueTimeoutError);
+	expect((failure as GjcCommandQueueTimeoutError).timeoutMs).toBe(30000);
+});
+
+for (const persisted of [false, true]) {
+	test.each([
+		"typed",
+		"sanitized",
+	])(`a ${persisted ? "persisted" : "fresh"} bind propagates a %s inspect CLI queue timeout (#749)`, async (kind) => {
+		const timeout = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.inspect", 30001);
+		let failInspect = !persisted;
+		let createCalls = 0;
+		let inspectCalls = 0;
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) {
+				createCalls++;
+				return createSuccess("queue-timeout-session");
+			}
+			if (args.includes("inspect")) {
+				inspectCalls++;
+				if (failInspect) throw kind === "typed" ? timeout : new Error(timeout.message);
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({ ok: true, result: { session: { sessionId: args.at(-1), live: true } } }),
+					stderr: "",
+				};
+			}
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const { port, repo, database } = await brokerPortFixture(run);
+		const input = { originKey: "discord/dm/inspect-queue-timeout", epoch: 0, repo };
+		if (persisted) {
+			await port.bind(input);
+			failInspect = true;
+		}
+		const failure = await port.bind(input).catch((error: unknown) => error);
+		expect(isCliQueueTimeout(failure)).toBe(true);
+		expect(isBrokerUnavailable(failure)).toBe(false);
+		if (kind === "typed") {
+			expect(failure).toBe(timeout);
+			expect(failure).toMatchObject({
+				timeoutMs: 30000,
+				queueLength: 4,
+				poolOccupancy: 16,
+				poolSize: 16,
+				operation: "session.inspect",
+				queueWaitMs: 30001,
+			});
+		}
+		expect(createCalls).toBe(1);
+		expect(inspectCalls).toBe(persisted ? 2 : 1);
+		expect(database.bindings.getSessionRecord(input.originKey)).toMatchObject({
+			sessionId: "queue-timeout-session",
+			epoch: 0,
+		});
+	});
+}
 
 test("a binding recorded under a symlinked workspace stays owned when the runtime asks with the resolved path", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-symlink-repo-"));
@@ -1052,6 +1120,19 @@ const OUTCOME_UNKNOWN = {
 		error: { code: "operation_failed", message: "The operation failed. Its outcome could not be established." },
 	}),
 };
+
+test("bind surfaces a local resume queue timeout without replacing the saved session", async () => {
+	const timeout = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.resume", 35000);
+	const h = await resumeHarness({
+		onResume: () => {
+			throw timeout;
+		},
+	});
+	await expect(h.port.bind(h.target)).rejects.toThrow(timeout.message);
+	expect(h.resumeCalls()).toHaveLength(1);
+	expect(h.calls.some((args) => args.includes("session.create"))).toBe(false);
+	expect(database?.bindings.getSessionRecord(h.target.originKey)).toMatchObject({ sessionId: "saved-1", epoch: 3 });
+});
 
 test("가8: resume is the global lifecycle op with the saved transcript, the binding's workspace and a per-host idempotency key", async () => {
 	const h = await resumeHarness({
