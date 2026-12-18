@@ -141,6 +141,9 @@ test("Slack command extraction ignores quoted code, prose, attachments, and fore
 	expect(extractBotCommand(inbound({ text: "<@UBOT> /model model_with_underscores" }), "UBOT")).toBe(
 		"/model model_with_underscores",
 	);
+	expect(extractBotCommand(inbound({ text: "<@UBOT> /monitor model digest cheap-fast" }), "UBOT")).toBe(
+		"/monitor model digest cheap-fast",
+	);
 });
 
 test("Slack live and recovered top-level mentions and bot commands choose identical origins", async () => {
@@ -1712,7 +1715,7 @@ test("Slack adapter stop clears monitor and reconnect timers", async () => {
 	}
 });
 
-for (const command of ["/new", "/reset", "/restart", "/model", "/unknown"])
+for (const command of ["/new", "/reset", "/restart", "/model", "/monitor", "/unknown"])
 	test(`Slack slash ${command} delegates authorization and responds honestly`, async () => {
 		const f = await fixture();
 		try {
@@ -1739,7 +1742,9 @@ for (const command of ["/new", "/reset", "/restart", "/model", "/unknown"])
 										? "🦞 restarting the gateway"
 										: command === "/model"
 											? "🦞 model command accepted"
-											: "🦞 session reset"
+											: command === "/monitor"
+												? "🦞 monitor command accepted"
+												: "🦞 session reset"
 									: "not authorized for session commands here",
 					},
 				]);

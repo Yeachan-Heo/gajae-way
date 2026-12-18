@@ -22,6 +22,14 @@ afterEach(async () => {
 	directory = "";
 });
 
+async function waitFor(predicate: () => boolean, label: string, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!predicate()) {
+		if (Date.now() >= deadline) throw new Error(`timed out waiting for ${label}`);
+		await Bun.sleep(5);
+	}
+}
+
 function fakeSlackApi(): {
 	readonly api: Pick<SlackWebApi, "postMessage" | "addReaction" | "removeReaction">;
 	readonly posts: Array<{ channel: string; text: string; threadTs?: string }>;
@@ -159,7 +167,7 @@ test("a regular member in channel is unaffected by guest policy", async () => {
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await Bun.sleep(100);
+	await waitFor(() => turns.length >= 1 && slack.posts.length >= 1, "member response delivery");
 	expect(turns).toHaveLength(1);
 	expect(slack.posts).toHaveLength(1);
 	expect(slack.posts[0]?.text).toContain("member response");
@@ -188,7 +196,7 @@ test("a guest on allowUsers list bypasses guest policy restrictions", async () =
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await Bun.sleep(100);
+	await waitFor(() => turns.length >= 1 && slack.posts.length >= 1, "allowlisted guest response delivery");
 	expect(turns).toHaveLength(1);
 	expect(slack.posts).toHaveLength(1);
 	expect(slack.posts[0]?.text).toContain("allowed guest response");
@@ -334,7 +342,7 @@ test("a member's DM is answered under the default fail-closed policy", async () 
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await Bun.sleep(100);
+	await waitFor(() => turns.length >= 1, "direct message turn completion");
 	expect(turns).toHaveLength(1);
 });
 

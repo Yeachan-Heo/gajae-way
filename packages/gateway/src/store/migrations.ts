@@ -1046,6 +1046,10 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		// before unread selection; only post-migration human reactions enter context.
 		// The base reaction producer used the synthetic `reaction/...` message-id
 		// namespace; never match ordinary message text that merely starts `[reaction]`.
+		// The `/monitor` command also lands at schema 47. Its cutover timestamp is this
+		// migration's applied_at; older Slack messages may have been swept by a
+		// pre-/monitor binary without a durable identity marker and must not replay as
+		// fresh monitor mutations.
 		host.withTransaction(() => {
 			host.database
 				.statement(

@@ -237,6 +237,20 @@ Bearer authentication is unchanged. For keyed HMAC requests the signed bytes are
 
 Receipts persist in the existing SQLite `meta` table in the event admission transaction. There is no schema migration, time-based expiry or automatic pruning, including after event-history retention. Records therefore grow with admitted keys. Explicit audited pruning with a producer retention agreement is a follow-up; deleting keys prematurely would permit duplicate admission. Monitor removal revokes its route and does not transfer receipts to a replacement monitor.
 
+## Model command
+
+A monitor's `model` field can be changed from chat without editing its spec by hand:
+
+```
+/monitor model <name-or-id>                       # show the current model and available choices
+/monitor model <name-or-id> <preset-or-selector>  # set a model override
+/monitor model <name-or-id> default               # clear the override (inherit the gateway default)
+```
+
+Bare `default` clears the override. To select a profile literally named `default`, use `preset:default`; the show reply advertises that escape as `preset:default`.
+
+The command uses the same owner gate as `/model` and the same `MonitorRegistry.update` path as `monitor.update` / `gajaeway monitors update --json`. An ambiguous name is not applied and the reply lists the matching monitor ids.
+
 ## CLI
 
 ### Continuous coverage accounting

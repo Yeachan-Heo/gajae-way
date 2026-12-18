@@ -101,6 +101,7 @@ export class InboundTurnConflictError extends Error {
 export const CONVERSATION_DIFF_MAX_ROWS = 60;
 export const CONVERSATION_DIFF_MAX_AGE_MS = 6 * 60 * 60 * 1000;
 export const CONVERSATION_CONTEXT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
+export const HISTORY_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const RETENTION_BATCH_ROWS = 500;
 
 export interface ConversationContextRow {
@@ -156,6 +157,22 @@ export class InboxGroup {
 
 	discordSweptOrigin(messageId: string): string | undefined {
 		return this.#core.metaGet(`discord-swept:${messageId}`);
+	}
+
+	slackSweptOrigin(messageId: string): string | undefined {
+		return this.#core.metaGet(`slack-swept:${messageId}`);
+	}
+
+	/**
+	 * Migration 47 lands the `/monitor` command. A pre-/monitor binary swept
+	 * completed Slack rows without a durable identity marker, so messages older than
+	 * the history retention window at that migration are legacy chat, not commands.
+	 */
+	slackMonitorCommandLegacyCutoffMs(): number | undefined {
+		const appliedAt = this.#core.schemaMigrationAppliedAt(47);
+		if (appliedAt === undefined) return undefined;
+		const migratedAtMs = Date.parse(appliedAt);
+		return Number.isFinite(migratedAtMs) ? migratedAtMs - HISTORY_RETENTION_MS : undefined;
 	}
 
 	discordSweptStarterParent(messageId: string): string | undefined {
@@ -1458,7 +1475,12 @@ export class InboxGroup {
 		}[];
 		// Recovery can lag indefinitely. Commit identity evidence with the deletion, never the payload.
 		for (const row of deleted) {
-			if (row.source !== "platform" || !row.origin_key.startsWith("discord/")) continue;
+			if (row.source !== "platform") continue;
+			if (row.origin_key.startsWith("slack/")) {
+				this.#core.metaSet(`slack-swept:${row.message_id}`, row.origin_key);
+				continue;
+			}
+			if (!row.origin_key.startsWith("discord/")) continue;
 			this.#core.metaSet(`discord-swept:${row.message_id}`, row.origin_key);
 			// Discord assigns a public thread the ID of its starter in parent history.
 			// Visibility is not part of the canonical origin key.
