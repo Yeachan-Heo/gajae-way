@@ -41,8 +41,8 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 			assertNotQuarantined: () => {},
 		});
 		expect(
-			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 55 ORDER BY version").values(),
-		).toEqual([[44], [45], [46], [47], [48], [49], [50], [51], [52], [53], [54], [55]]);
+			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 56 ORDER BY version").values(),
+		).toEqual([[44], [45], [46], [47], [48], [49], [50], [51], [52], [53], [54], [55], [56]]);
 		expect(db.query("SELECT publication_json FROM monitors WHERE monitor_id = 'legacy'").get()).toEqual({
 			publication_json: null,
 		});
@@ -105,7 +105,11 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 				.query("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)")
 				.run("origin", "{}", "second", "now", "key"),
 		).toThrow();
-		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[54], [55]]);
+		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[54],
+			[55],
+			[56],
+		]);
 	} finally {
 		missing.close();
 	}
@@ -123,5 +127,45 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		expect(existing.query("SELECT version FROM schema_migrations WHERE version = 55").get()).toEqual({ version: 55 });
 	} finally {
 		existing.close();
+	}
+});
+
+test("v56 upgrades a database already at dev schema 55 with requester answers and delivery provenance", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		INSERT INTO schema_migrations VALUES (55, 'before');
+		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL);
+		CREATE TABLE recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT);
+		CREATE UNIQUE INDEX recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL;`);
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 55,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[55], [56]]);
+		expect(
+			db
+				.query("PRAGMA table_info(requester_answers)")
+				.all()
+				.map((row) => (row as { name: string }).name),
+		).toEqual(["request_id", "origin_key", "state", "created_at", "next_check_at", "delivery_id", "record_json"]);
+		expect(
+			db
+				.query("PRAGMA table_info(deliveries)")
+				.all()
+				.map((row) => (row as { name: string }).name),
+		).toContain("coordinator_origin_key");
+		expect(
+			db
+				.query(
+					"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'requester_answers' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+				)
+				.values(),
+		).toEqual([["requester_answers_delivery"], ["requester_answers_due"], ["requester_answers_origin"]]);
+	} finally {
+		db.close();
 	}
 });
