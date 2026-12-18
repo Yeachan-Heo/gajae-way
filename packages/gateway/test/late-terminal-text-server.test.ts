@@ -311,6 +311,195 @@ test.each([
 	expect(db.outbox.get(answerId)).toBeUndefined();
 }, 60_000);
 
+test.each([
+	"expired",
+	"pending",
+] as const)("an unconfirmed adopted legacy fallback still ends with the loss notice (%s receipt)", async (receiptState) => {
+	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-legacy-loss-")));
+	const workspace = join(home, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const originKey = "slack/channel/C1";
+	const triggerId = "C1:1796642202.765720";
+	const opRef = "gw-p-late-legacy-loss";
+	const port = new PendingOutputPort({ onBind: (input) => `session-${input.epoch}` });
+	let offsetMs = 0;
+	const personaNow = () => Date.now() + offsetMs;
+	let db = await Store.open(config.dbPath);
+	const bound = await port.bind({ originKey, epoch: 0, repo: workspace });
+	expect(db.transaction((tx) => db.bindings.bindAtEpoch(tx, originKey, bound.sessionId, 0))).toBe(true);
+	const sentAt = new Date(Date.now() - MINUTE).toISOString();
+	db.transaction((tx) => {
+		db.inbox.contextRecord(tx, {
+			messageId: triggerId,
+			originKey,
+			authorId: "U1",
+			body: "question",
+			receivedAt: sentAt,
+		});
+		db.inbox.enqueue(tx, {
+			messageId: triggerId,
+			originKey,
+			originRefJson: JSON.stringify(origin),
+			body: "question",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U1" }),
+			receivedAt: sentAt,
+		});
+		db.inbox.bindTurn(tx, {
+			messageId: triggerId,
+			originKey,
+			epoch: 0,
+			opRef,
+			sessionId: bound.sessionId,
+			dispatchedAt: sentAt,
+		});
+		db.inbox.markSendAttempted(tx, opRef, [triggerId], sentAt);
+		db.inbox.turnAccept(tx, opRef);
+	});
+	port.seedAcceptedSend({ sessionId: bound.sessionId, repo: workspace, text: "question", opRef });
+	port.complete(opRef, "LATE-ANSWER");
+	port.pending.add(opRef);
+	const legacyId = deterministicTerminalDeliveryId(originKey, triggerId, 0);
+	db.transaction((tx) => {
+		db.inbox.claimTerminal(tx, opRef, 0, legacyId);
+		db.outbox.enqueue(tx, {
+			deliveryId: legacyId,
+			turnId: "legacy-turn",
+			originKey,
+			payloadJson: JSON.stringify({
+				text: EN_CATALOG["turn.completed.text_unrecoverable"],
+				replyToMessageId: triggerId,
+			}),
+		});
+		if (receiptState === "expired") for (let attempt = 0; attempt < 5; attempt++) db.outbox.fail(tx, legacyId);
+		db.inbox.turnComplete(tx, opRef);
+	});
+	const start = async (database: Store) => {
+		server = await startUnixServer({
+			config,
+			database,
+			sessionPort: port,
+			workspace,
+			personaNow,
+			onStop: () => database.close(),
+		});
+	};
+	const restart = async () => {
+		await server?.stop("restart");
+		server = undefined;
+		db = await Store.open(config.dbPath);
+		await start(db);
+	};
+	const lateKey = `terminal-text-late:${originKey}#${opRef}`;
+	await start(db);
+	await until(() => db.core.metaGet(lateKey) !== undefined, "unconfirmed legacy notice was not adopted", 3000);
+	offsetMs += 31 * MINUTE;
+	await restart();
+	await until(() => db.core.metaGet(lateKey) === undefined, "unconfirmed legacy watch was not retired");
+	const lostId = deterministicBindHoldDeliveryId(originKey, triggerId, "terminal_text_lost");
+	const rows = db.outbox.list({}).filter((row) => row.originKey === originKey);
+	const lost = rows.find((row) => row.deliveryId === lostId);
+	expect(lost).toBeDefined();
+	expect(lost?.payloadJson).toContain("could not retrieve that session's answer");
+	expect(lost?.state).not.toBe("expired");
+	expect(db.outbox.get(legacyId)?.state).toBe("expired");
+	expect(rows.some((row) => row.deliveryId === deterministicTerminalDeliveryId(originKey, triggerId, 1))).toBe(false);
+}, 60_000);
+
+test("a pending notice queued before a crash is expired when recovery delivers the answer", async () => {
+	home = await realpath(await mkdtemp(join(tmpdir(), "gajaeway-late-crash-notice-")));
+	const workspace = join(home, "workspace");
+	await mkdir(workspace, { recursive: true });
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home,
+		gjc: { agentDir: join(home, "agent") },
+		configPath: join(home, "config.json"),
+		socketPath: join(home, "gateway.sock"),
+		dbPath: join(home, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const origin = { platform: "slack", kind: "channel", conversationId: "C1" } as const;
+	const originKey = "slack/channel/C1";
+	const triggerId = "C1:1796642202.765721";
+	const opRef = "gw-p-late-crash-notice";
+	const port = new PendingOutputPort({ onBind: (input) => `session-${input.epoch}` });
+	const db = await Store.open(config.dbPath);
+	const bound = await port.bind({ originKey, epoch: 0, repo: workspace });
+	expect(db.transaction((tx) => db.bindings.bindAtEpoch(tx, originKey, bound.sessionId, 0))).toBe(true);
+	const sentAt = new Date(Date.now() - MINUTE).toISOString();
+	const pendingNoticeId = deterministicBindHoldDeliveryId(originKey, triggerId, TERMINAL_TEXT_PENDING);
+	db.transaction((tx) => {
+		db.inbox.contextRecord(tx, {
+			messageId: triggerId,
+			originKey,
+			authorId: "U1",
+			body: "question",
+			receivedAt: sentAt,
+		});
+		db.inbox.enqueue(tx, {
+			messageId: triggerId,
+			originKey,
+			originRefJson: JSON.stringify(origin),
+			body: "question",
+			engagementJson: JSON.stringify({ mentioned: true, group: true, authorId: "U1" }),
+			receivedAt: sentAt,
+		});
+		db.inbox.bindTurn(tx, {
+			messageId: triggerId,
+			originKey,
+			epoch: 0,
+			opRef,
+			sessionId: bound.sessionId,
+			dispatchedAt: sentAt,
+		});
+		db.inbox.markSendAttempted(tx, opRef, [triggerId], sentAt);
+		db.inbox.turnAccept(tx, opRef);
+		db.outbox.enqueue(tx, {
+			deliveryId: pendingNoticeId,
+			turnId: "pending-notice",
+			originKey,
+			payloadJson: JSON.stringify({
+				text: EN_CATALOG["turn.completed.text_pending"],
+				replyToMessageId: triggerId,
+			}),
+		});
+	});
+	port.seedAcceptedSend({ sessionId: bound.sessionId, repo: workspace, text: "question", opRef });
+	port.complete(opRef, "RECOVERED-ANSWER");
+	server = await startUnixServer({
+		config,
+		database: db,
+		sessionPort: port,
+		workspace,
+		onStop: () => db.close(),
+	});
+	const answerId = deterministicTerminalDeliveryId(originKey, triggerId, 0);
+	await until(() => db.inbox.turnRow(opRef)?.turn_state === "done", "recovered turn did not settle");
+	await until(() => db.outbox.get(answerId) !== undefined, "recovered answer was not queued");
+	expect(db.outbox.get(pendingNoticeId)?.state).toBe("expired");
+	const answer = db.outbox.get(answerId);
+	expect(answer && JSON.parse(answer.payloadJson)).toMatchObject({
+		text: "RECOVERED-ANSWER",
+		replyToMessageId: triggerId,
+	});
+	expect(db.core.metaGet(`terminal-text-late:${originKey}#${opRef}`)).toBeUndefined();
+	expect(db.outbox.listUndelivered(24 * 60 * MINUTE, Date.now(), true).map((row) => row.deliveryId)).toEqual([
+		answerId,
+	]);
+}, 60_000);
+
 test("the documented rollback gate detects late watches even after their triggers settle", async () => {
 	const runbook = await Bun.file(new URL("../../../docs/runbooks/gajaeway-v1.md", import.meta.url)).text();
 	const sql = runbook.match(/```sql\n(-- rollback quiescence\n[\s\S]*?)```/)?.[1];

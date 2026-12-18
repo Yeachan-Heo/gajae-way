@@ -313,6 +313,35 @@ test("a late refund does not remove a newer bot turn from the rate window", () =
 	expect(guard.windowedTurns(ORIGIN, 90_000)).toBe(1);
 });
 
+test("a late refund still decrements its admission after more than 64 newer admissions", () => {
+	const guard = new BotAudienceTurnGuard();
+	const base = 1_000_000;
+	guard.recordBotAdmission(ORIGIN, "watched", base);
+	for (let turn = 0; turn < 64; turn++) guard.recordBotAdmission(ORIGIN, `newer-${turn}`, base + turn + 1);
+	const limits: BotAudienceLimits = { maxConsecutiveTurns: 65, maxTurnsPerWindow: 65 };
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(65);
+	expect(guard.canAdmit(ORIGIN, limits, base + 65)).toEqual({ admit: false, reason: "budget_spent" });
+
+	guard.releaseUnansweredAdmission(ORIGIN, "watched");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(64);
+	expect(guard.windowedTurns(ORIGIN, base + 65)).toBe(64);
+	expect(guard.canAdmit(ORIGIN, limits, base + 65).admit).toBe(true);
+
+	// A replayed refund of the evicted admission must not decrement another turn.
+	guard.releaseUnansweredAdmission(ORIGIN, "watched");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(64);
+});
+
+test("an answered admission evicted from the rolling history is no longer refundable", () => {
+	const guard = new BotAudienceTurnGuard();
+	const base = 1_000_000;
+	guard.recordBotAdmission(ORIGIN, "answered", base);
+	guard.acknowledgeBotAdmission(ORIGIN, "answered");
+	for (let turn = 0; turn < 64; turn++) guard.recordBotAdmission(ORIGIN, `newer-${turn}`, base + turn + 1);
+	guard.releaseUnansweredAdmission(ORIGIN, "answered");
+	expect(guard.consecutiveTurns(ORIGIN)).toBe(65);
+});
+
 test("replaying settlement refunds at most once and never below zero", async () => {
 	const { guard, port, opRef } = await startBotTurn(false);
 	port.fail(opRef, "prompt deadline exceeded");

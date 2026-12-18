@@ -5410,8 +5410,13 @@ async function createInboundTurnLifecycle(
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
 		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
+		if (engagement?.authorIsBot !== true) return;
+		if (terminalDeliveryId !== null) {
+			runtime.botAudienceTurns.acknowledgeBotAdmission(key, input.turn.triggerMessageId);
+			return;
+		}
 		// A pending watch owns this admission until it delivers or reports loss.
-		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null || answerPending) return;
+		if (answerPending) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does
 		// not claim this trigger's terminal reply slot. Refund from the durable slot
