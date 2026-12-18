@@ -1347,6 +1347,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		sessionPort,
 		sweep,
 		laneRoot: options.config.home,
+		serviceDirectory: getServiceDirectory(),
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
 		doneReclaimGraceMs: options.config.work?.doneReclaimGraceMs,

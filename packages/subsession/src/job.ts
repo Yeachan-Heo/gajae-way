@@ -194,6 +194,8 @@ export type LaneJobRecord = {
 	readonly reclaimedAt?: string;
 	/** Durable intent persisted immediately before worktree removal so a crash can finalize reclamation. */
 	readonly reclaimIntentAt?: string;
+	/** Exact HEAD proven and authorized for removal with {@link reclaimIntentAt}. */
+	readonly reclaimHeadSha?: string;
 	/** The integration branch this lane's work lands on (recorded by work.start). */
 	readonly integrationRef?: string;
 	/** Trusted original fetch URL for the integration repository, without credentials. */
@@ -405,6 +407,8 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		record.reclaimIntentAt === undefined
 			? undefined
 			: assertRequiredTimestamp(record.reclaimIntentAt, "reclaimIntentAt");
+	const reclaimHeadSha =
+		record.reclaimHeadSha === undefined ? undefined : assertFullSha(asString(record.reclaimHeadSha), "reclaimHeadSha");
 	const integrationRef =
 		record.integrationRef === undefined ? undefined : assertIntegrationRef(asString(record.integrationRef));
 	const integrationUrl = record.integrationUrl === undefined ? undefined : asString(record.integrationUrl);
@@ -445,6 +449,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
 		...(reclaimedAt === undefined ? {} : { reclaimedAt }),
 		...(reclaimIntentAt === undefined ? {} : { reclaimIntentAt }),
+		...(reclaimHeadSha === undefined ? {} : { reclaimHeadSha }),
 		escalations,
 		...(integrationRef === undefined ? {} : { integrationRef }),
 		...(integrationUrl === undefined ? {} : { integrationUrl }),

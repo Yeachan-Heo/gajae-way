@@ -147,6 +147,7 @@ async function fixture(options: Partial<ConstructorParameters<typeof LaneGoverno
 		database,
 		sessionPort,
 		laneRoot,
+		serviceDirectory,
 		now: () => NOW,
 		log: (line) => logs.push(line),
 		...options,
@@ -546,24 +547,31 @@ test("reclaimed work status and resume return an explicit error instead of recre
 	}
 });
 
-test("regression: stale git worktree registration after external deletion is pruned before reclaim", async () => {
+test("regression: missing done worktree requires a persisted reclaim intent before pruning registration", async () => {
 	const f = await fixture();
 	try {
 		const paths = await managedWorktree(f, "stale-registration");
 		persistJob(f.database, "stale-registration", paths, "done", NOW - DAY - 1);
 		// Simulate external deletion of the worktree directory
 		await rm(paths.worktreePath, { recursive: true });
-		// Verify it's still registered in git
+		// Without a persisted reclaim intent, preserve the registration and index.
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(savedJob(f.database, "stale-registration").reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain("lane_reclaim_skipped name=stale-registration reason=missing_worktree_needs_recovery");
 		const listBefore = Bun.spawnSync(["git", "worktree", "list", "--porcelain"], {
 			cwd: paths.repositoryPath,
 			stdout: "pipe",
 		}).stdout.toString();
 		expect(listBefore).toContain(paths.worktreePath);
-		// Reclaim should handle the stale registration by pruning
+		// A persisted intent naming the proven HEAD authorizes pruning/finalization.
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		rewriteSavedJobJson(f.database, "stale-registration", (raw) => {
+			raw.reclaimIntentAt = new Date(NOW - 60_000).toISOString();
+			raw.reclaimHeadSha = head;
+		});
 		const reclaimed = await f.governor.reclaimTerminalWorktrees(NOW);
 		expect(reclaimed).toBe(1);
 		expect(existsSync(paths.worktreePath)).toBe(false);
-		// Verify the registration is gone after reclaim
 		const listAfter = Bun.spawnSync(["git", "worktree", "list", "--porcelain"], {
 			cwd: paths.repositoryPath,
 			stdout: "pipe",
@@ -571,6 +579,32 @@ test("regression: stale git worktree registration after external deletion is pru
 		expect(listAfter).not.toContain(paths.worktreePath);
 		const job = savedJob(f.database, "stale-registration");
 		expect(job).toMatchObject({ state: "done", reclaimedAt: expect.any(String) });
+		expect(job.reclaimHeadSha).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
+
+test("a missing done worktree preserves its registration and staged index for recovery", async () => {
+	const f = await fixture();
+	try {
+		const name = "missing-done-staged";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "staged.txt"), "staged results must survive\n");
+		git(["add", "staged.txt"], paths.worktreePath);
+		const gitDirectory = git(["rev-parse", "--absolute-git-dir"], paths.worktreePath).trim();
+		const indexPath = join(gitDirectory, "index");
+		const indexBefore = await readFile(indexPath);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		await rm(paths.worktreePath, { recursive: true });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(git(["worktree", "list", "--porcelain"], paths.repositoryPath)).toContain(paths.worktreePath);
+		expect(await readFile(indexPath)).toEqual(indexBefore);
+		expect(git([`--git-dir=${gitDirectory}`, "show", ":staged.txt"], paths.repositoryPath)).toBe(
+			"staged results must survive\n",
+		);
 	} finally {
 		await f.close();
 	}
@@ -1271,8 +1305,10 @@ test("persisted reclaim intent finalizes a crash between removal and marker pers
 		const paths = await managedWorktree(f, name);
 		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
 		const intentAt = new Date(NOW - DAY).toISOString();
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
 		rewriteSavedJobJson(f.database, name, (raw) => {
 			raw.reclaimIntentAt = intentAt;
+			raw.reclaimHeadSha = head;
 		});
 		const removed = gitAllow(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
 		expect(removed.exitCode).toBe(0);
@@ -1281,6 +1317,7 @@ test("persisted reclaim intent finalizes a crash between removal and marker pers
 		const saved = savedJob(f.database, name);
 		expect(saved.reclaimedAt).toBe(new Date(NOW).toISOString());
 		expect(saved.reclaimIntentAt).toBeUndefined();
+		expect(saved.reclaimHeadSha).toBeUndefined();
 		expect(f.logs.some((line) => line.startsWith(`lane_worktree_reclaimed name=${name} state=attempt_ended `))).toBe(
 			true,
 		);
@@ -1289,10 +1326,39 @@ test("persisted reclaim intent finalizes a crash between removal and marker pers
 	}
 });
 
-test("legacy v3 remote lane derives proof provenance from its credential-free repository (issue #834 review, finding 5)", async () => {
+test("persisted reclaim intent without its proven head or with a moved branch does not finalize removal", async () => {
 	const f = await fixture();
 	try {
-		const name = "legacy-v3";
+		const noHead = "intent-no-head";
+		const noHeadPaths = await managedWorktree(f, noHead);
+		persistJob(f.database, noHead, noHeadPaths, "done", NOW - 2 * DAY);
+		rewriteSavedJobJson(f.database, noHead, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+		});
+		await rm(noHeadPaths.worktreePath, { recursive: true });
+		const moved = "intent-moved";
+		const movedPaths = await managedWorktree(f, moved);
+		persistJob(f.database, moved, movedPaths, "done", NOW - 2 * DAY);
+		const oldHead = git(["rev-parse", `refs/heads/${movedPaths.branch}`], movedPaths.repositoryPath).trim();
+		rewriteSavedJobJson(f.database, moved, (raw) => {
+			raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+			raw.reclaimHeadSha = oldHead;
+		});
+		await addCommit(movedPaths.worktreePath, "branch moved");
+		await rm(movedPaths.worktreePath, { recursive: true });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(savedJob(f.database, noHead).reclaimedAt).toBeUndefined();
+		expect(savedJob(f.database, moved).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${moved} reason=missing_worktree_identity_changed`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("legacy v3 lane with a local checkout repository fails closed for proof provenance (issue #834 review, finding 5)", async () => {
+	const f = await fixture();
+	try {
+		const name = "legacy-v3-local";
 		const paths = await managedWorktree(f, name);
 		await addCommit(paths.worktreePath, "legacy change");
 		await pushHead(paths);
@@ -1303,8 +1369,39 @@ test("legacy v3 remote lane derives proof provenance from its credential-free re
 			delete raw.integrationUrl;
 			delete raw.integrationRef;
 		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=remote_url_missing`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("legacy v3 lane derives proof provenance from a persisted remote URL, not a local path", async () => {
+	const f = await fixture();
+	const previous = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		const name = "legacy-v3-remote";
+		const paths = await managedWorktree(f, name);
+		await addCommit(paths.worktreePath, "legacy remote change");
+		await pushHead(paths);
+		await squashMergeLaneToBase(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY, { integrationRef: false });
+		const remoteUrl = "https://example.invalid/repo";
+		const config = join(f.directory, "gateway.gitconfig");
+		process.env.GIT_CONFIG_GLOBAL = config;
+		git(["config", "--file", config, `url.${paths.upstream}.insteadOf`, remoteUrl], f.directory);
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.schemaVersion = 3;
+			delete raw.integrationUrl;
+			delete raw.integrationRef;
+			(raw.lane as Record<string, unknown>).repository = remoteUrl;
+		});
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 	} finally {
+		if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = previous;
 		await f.close();
 	}
 });
@@ -1350,6 +1447,68 @@ test("SSH proof fetch preserves the gateway agent socket and reclaims (issue #83
 		else process.env.PATH = previousPath;
 		if (previousSock === undefined) delete process.env.SSH_AUTH_SOCK;
 		else process.env.SSH_AUTH_SOCK = previousSock;
+		await f.close();
+	}
+});
+
+test("reclamation and disk census support a symlinked lanes directory (issue #834 review, finding 1)", async () => {
+	const f = await fixture();
+	try {
+		await rm(join(f.laneRoot, "lanes"), { recursive: true, force: true });
+		const realLanes = join(f.directory, "real-lanes");
+		await mkdir(realLanes, { recursive: true });
+		await symlink(realLanes, join(f.laneRoot, "lanes"));
+		const expired = await managedWorktree(f, "symlink-expired");
+		persistJob(f.database, "symlink-expired", expired, "done", NOW - 2 * DAY);
+		const kept = await managedWorktree(f, "symlink-kept");
+		await writeFile(join(kept.worktreePath, "keep.txt"), "kept bytes\n");
+		persistJob(f.database, "symlink-kept", kept, "done", NOW - DAY + 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(expired.worktreePath)).toBe(false);
+		expect(existsSync(kept.worktreePath)).toBe(true);
+		const snapshot = f.governor.laneDiskSnapshot;
+		expect(snapshot?.totalBytes).toBeGreaterThan(0);
+	} finally {
+		await f.close();
+	}
+});
+
+test("symlinked lanes directory inside the service checkout is rejected", async () => {
+	const f = await fixture();
+	try {
+		await rm(join(f.laneRoot, "lanes"), { recursive: true, force: true });
+		await symlink(f.serviceDirectory, join(f.laneRoot, "lanes"));
+		const paths = await managedWorktree(f, "symlink-service");
+		persistJob(f.database, "symlink-service", paths, "done", NOW - 2 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(
+			f.logs.some((line) => line.startsWith("lane_reclaim_skipped name=symlink-service reason=path_validation")),
+		).toBe(true);
+	} finally {
+		await f.close();
+	}
+});
+
+test("automatic reclamation never runs worker-configured clean filters (issue #834 review, finding 2)", async () => {
+	const f = await fixture();
+	try {
+		const name = "filter-clean";
+		const paths = await managedWorktree(f, name);
+		const marker = join(f.directory, "filter-ran");
+		await writeFile(join(paths.worktreePath, ".gitattributes"), "*.txt filter=evil\n");
+		await writeFile(join(paths.worktreePath, "data.txt"), "clean data\n");
+		git(["add", ".gitattributes", "data.txt"], paths.worktreePath);
+		git(["commit", "-m", "add filtered files"], paths.worktreePath);
+		// Configure both clean and process filters only after committing so test
+		// setup itself never runs them. A worker can write this shared config.
+		git(["config", "filter.evil.clean", `touch '${marker}' && cat`], paths.repositoryPath);
+		git(["config", "filter.evil.process", `touch '${marker}' && cat`], paths.repositoryPath);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(existsSync(marker)).toBe(false);
+	} finally {
 		await f.close();
 	}
 });

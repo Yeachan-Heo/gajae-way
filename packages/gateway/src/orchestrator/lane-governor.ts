@@ -1,7 +1,8 @@
-import { existsSync, lstatSync, realpathSync, rmSync, statfsSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, realpathSync, rmSync, statfsSync, statSync } from "node:fs";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
 import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsession";
@@ -116,6 +117,8 @@ export interface LaneGovernorOptions {
 	readonly sessionPort: SessionPort;
 	/** Configured lane root used to prove managed repository ownership before deletion. */
 	readonly laneRoot?: string;
+	/** Service checkout that managed worktrees must never resolve inside. */
+	readonly serviceDirectory?: string;
 	readonly maxLanes?: number;
 	readonly idleRetireMs?: number;
 	readonly doneReclaimGraceMs?: number;
@@ -156,6 +159,7 @@ export class LaneGovernor {
 	readonly #port: SessionPort;
 	readonly #sweep: SweepLimiter;
 	readonly #laneRoot: string | undefined;
+	readonly #serviceDirectory: string | undefined;
 	readonly maxLanes: number;
 	readonly idleRetireMs: number;
 	readonly #now: () => number;
@@ -181,6 +185,8 @@ export class LaneGovernor {
 		this.#statfs = options.statfs ?? statfsSync;
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#laneRoot = options.laneRoot === undefined ? undefined : resolve(options.laneRoot);
+		this.#serviceDirectory =
+			options.serviceDirectory === undefined ? undefined : canonicalPathIncludingMissing(options.serviceDirectory);
 		this.maxLanes = positiveInteger(options.maxLanes, DEFAULT_WORK_MAX_LANES, "maxLanes");
 		this.idleRetireMs = positiveInteger(options.idleRetireMs, DEFAULT_WORK_IDLE_RETIRE_MS, "idleRetireMs");
 		this.#doneReclaimGraceMs = positiveInteger(
@@ -525,7 +531,7 @@ export class LaneGovernor {
 					}
 					try {
 						assertManagedRepositoryPath(laneRoot, name, repositoryPath);
-						assertManagedWorktreeLocation(laneRoot, name, worktreePath);
+						assertManagedWorktreeLocation(laneRoot, name, worktreePath, this.#serviceDirectory);
 					} catch (error) {
 						this.#log(
 							`lane_reclaim_skipped name=${name} reason=path_validation detail=${sanitizeDiagnostic(diagnostic(error))}`,
@@ -534,19 +540,41 @@ export class LaneGovernor {
 						return skipped;
 					}
 					if (!existsSync(worktreePath)) {
-						// The surviving worktree index may be the only record of staged work.
-						// A persisted reclaim intent proves an already-authorized removal was
-						// interrupted, so its completion can be finalized idempotently.
-						if (record.state === "attempt_ended" && !hasReclaimIntent) {
+						// A missing worktree's per-worktree index may be the only record of
+						// staged work. Only a persisted reclaim intent that names the exact
+						// proven HEAD can finalize an already-authorized removal; its branch
+						// must still point at that commit. Without that identity proof the
+						// registration and index are preserved for manual recovery.
+						if (!hasReclaimIntent || record.reclaimHeadSha === undefined) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_needs_recovery`, "warn");
 							return skipped;
 						}
+						let gitHome: string | undefined;
+						let releaseBranchLock: (() => Promise<void>) | undefined;
 						try {
-							let stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath));
+							gitHome = await mkdtemp(join(tmpdir(), "lane-reclaim-git-"));
+							const env = isolatedGitEnv(gitHome);
+							releaseBranchLock = await acquireFileLock(branchRefLockPath(repositoryPath, record.lane.branch));
+							if (!releaseBranchLock) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=git_locked`, "warn");
+								return skipped;
+							}
+							const branchHead = await isolatedRunGit(
+								["rev-parse", "--verify", "--quiet", `refs/heads/${record.lane.branch}^{commit}`],
+								{ cwd: repositoryPath, env },
+							);
+							if (branchHead.exitCode !== 0 || branchHead.stdout.trim() !== record.reclaimHeadSha) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_identity_changed`, "warn");
+								return skipped;
+							}
+							let stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath, env));
 							// If stale registration remains after external deletion (interrupted git worktree remove),
 							// prune it and verify it was unregistered.
 							if (stillRegistered) {
-								const pruneResult = await runGit(["worktree", "prune"], { cwd: repositoryPath });
+								const pruneResult = await isolatedRunGit(["worktree", "prune"], {
+									cwd: repositoryPath,
+									env,
+								});
 								if (pruneResult.exitCode !== 0) {
 									this.#log(
 										`lane_reclaim_failed name=${name} reason=git_worktree_prune_failed detail=${sanitizeDiagnostic(pruneResult.stderr.trim() || "unknown error")}`,
@@ -554,7 +582,7 @@ export class LaneGovernor {
 									);
 									return skipped;
 								}
-								stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath));
+								stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath, env));
 								if (stillRegistered) {
 									this.#log(
 										`lane_reclaim_failed name=${name} reason=missing_worktree_still_registered_after_prune`,
@@ -562,6 +590,97 @@ export class LaneGovernor {
 									);
 									return skipped;
 								}
+							}
+							if (!this.#markReclaimed(name, record, now)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
+								return skipped;
+							}
+							this.#log(
+								`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${new Date(now).toISOString()}`,
+								"info",
+							);
+							return { reclaimed: true, eligible: true, bytes: 0, dirty: false };
+						} catch (error) {
+							this.#log(
+								`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+								"error",
+							);
+							return skipped;
+						} finally {
+							await releaseBranchLock?.();
+							if (gitHome !== undefined) await rm(gitHome, { recursive: true, force: true });
+						}
+					}
+					// Lock the worktree HEAD and lane branch before reading or proving HEAD so
+					// an external Git writer cannot commit a new unmerged HEAD between proof
+					// and removal.
+					let gitHome: string | undefined;
+					let guard: Awaited<ReturnType<typeof acquireWorktreeWriterGuard>> | undefined;
+					try {
+						gitHome = await mkdtemp(join(tmpdir(), "lane-reclaim-git-"));
+						const env = isolatedGitEnv(gitHome);
+						guard = await acquireWorktreeWriterGuard(worktreePath, repositoryPath, env);
+						if (!guard.ok) {
+							this.#log(
+								`lane_reclaim_skipped name=${name} reason=${guard.reason === "locked" ? "git_locked" : "git_status_failed"}`,
+								"warn",
+							);
+							return skipped;
+						}
+						// Never trust the worker-controlled index, filters, attributes, or index
+						// flags: compare the raw worktree against HEAD without invoking filters.
+						const cleanliness = await independentWorktreeCleanliness(worktreePath, repositoryPath);
+						if (cleanliness.status === "error") {
+							this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+							return skipped;
+						}
+						if (cleanliness.status === "dirty") {
+							this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+							return { reclaimed: false, eligible: false, bytes: 0, dirty: true };
+						}
+						const headSha = cleanliness.headSha;
+						if (record.state === "attempt_ended") {
+							// A lane is reclaimable-as-merged only when its work provably landed on
+							// the integration base (issuecomment-6960912321): see #laneMergedIntoBase.
+							const merged = await this.#laneMergedIntoBase(name, record, headSha, repositoryPath);
+							if (!merged.ok) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=${merged.reason}`, "warn");
+								return skipped;
+							}
+						}
+						// Re-check immediately before deletion and require the proven HEAD to
+						// still be the worktree HEAD.
+						const finalCleanliness = await independentWorktreeCleanliness(worktreePath, repositoryPath);
+						if (finalCleanliness.status === "error") {
+							this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+							return skipped;
+						}
+						if (finalCleanliness.status === "dirty") {
+							this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+							return { reclaimed: false, eligible: false, bytes: 0, dirty: true };
+						}
+						if (finalCleanliness.headSha !== headSha) {
+							this.#log(`lane_reclaim_skipped name=${name} reason=git_head_changed`, "warn");
+							return skipped;
+						}
+						if (!this.#markReclaimIntent(name, record, now, headSha)) {
+							this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
+							return skipped;
+						}
+						if (existsSync(worktreePath)) {
+							const removed = await isolatedRunGit(
+								["-c", "core.fsmonitor=false", "worktree", "remove", "--force", "--", worktreePath],
+								{ cwd: repositoryPath, env },
+							);
+							if (removed.exitCode !== 0) {
+								this.#log(`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed`, "error");
+								return skipped;
+							}
+						}
+						try {
+							if (existsSync(worktreePath) || !(await worktreeIsUnregistered(repositoryPath, worktreePath, env))) {
+								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+								return skipped;
 							}
 						} catch (error) {
 							this.#log(
@@ -574,91 +693,13 @@ export class LaneGovernor {
 							this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
 							return skipped;
 						}
-						this.#log(
-							`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${new Date(now).toISOString()}`,
-							"info",
-						);
+						const at = new Date(now).toISOString();
+						this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
 						return { reclaimed: true, eligible: true, bytes: 0, dirty: false };
+					} finally {
+						if (guard?.ok) await guard.release();
+						if (gitHome !== undefined) await rm(gitHome, { recursive: true, force: true });
 					}
-					// Never trust the worker-controlled index flags: compare the worktree
-					// against HEAD through a fresh temporary index so assume-unchanged and
-					// skip-worktree entries cannot hide edits from deletion.
-					const cleanliness = await independentWorktreeCleanliness(worktreePath);
-					if (cleanliness === "error") {
-						this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
-						return skipped;
-					}
-					if (cleanliness === "dirty") {
-						this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-						return { reclaimed: false, eligible: false, bytes: 0, dirty: true };
-					}
-					if (record.state === "attempt_ended") {
-						const head = await runGit(["rev-parse", "--verify", "HEAD^{commit}"], { cwd: worktreePath });
-						if (head.exitCode !== 0 || !/^[0-9a-f]{40}\s*$/.test(head.stdout)) {
-							this.#log(`lane_reclaim_skipped name=${name} reason=git_head_failed`, "warn");
-							return skipped;
-						}
-						// A lane is reclaimable-as-merged only when its work provably landed on
-						// the integration base (issuecomment-6960912321): see #laneMergedIntoBase.
-						const merged = await this.#laneMergedIntoBase(name, record, head.stdout.trim(), repositoryPath);
-						if (!merged.ok) {
-							this.#log(`lane_reclaim_skipped name=${name} reason=${merged.reason}`, "warn");
-							return skipped;
-						}
-					}
-					// Re-check immediately before deletion so a mutation during the merge
-					// proof cannot be hidden by the worker's index flags.
-					const finalCleanliness = await independentWorktreeCleanliness(worktreePath);
-					if (finalCleanliness === "error") {
-						this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
-						return skipped;
-					}
-					if (finalCleanliness === "dirty") {
-						this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-						return { reclaimed: false, eligible: false, bytes: 0, dirty: true };
-					}
-					if (!this.#markReclaimIntent(name, record, now)) {
-						this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
-						return skipped;
-					}
-					if (existsSync(worktreePath)) {
-						const removed = await runGit(
-							[
-								"-c",
-								"core.fsmonitor=false",
-								"-c",
-								"core.hooksPath=/dev/null",
-								"worktree",
-								"remove",
-								"--",
-								worktreePath,
-							],
-							{ cwd: repositoryPath },
-						);
-						if (removed.exitCode !== 0) {
-							this.#log(`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed`, "error");
-							return skipped;
-						}
-					}
-					try {
-						if (existsSync(worktreePath) || !(await worktreeIsUnregistered(repositoryPath, worktreePath))) {
-							this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
-							return skipped;
-						}
-					} catch (error) {
-						this.#log(
-							`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
-							"error",
-						);
-						return skipped;
-					}
-					if (!this.#markReclaimed(name, record, now)) {
-						this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
-						return skipped;
-					}
-					const at = new Date(now).toISOString();
-					this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
-					return { reclaimed: true, eligible: true, bytes: 0, dirty: false };
 				});
 				if (outcome.eligible) eligiblePaths.push(managedLaneWorktreePath(laneRoot, name));
 				if (outcome.reclaimed) reclaimed++;
@@ -671,7 +712,10 @@ export class LaneGovernor {
 		try {
 			// A fresh gateway probes capacity before its first worktree exists.
 			await mkdir(lanesPath, { recursive: true, mode: 0o700 });
-			tree = await scanLaneTree(lanesPath, this.#censusMaxEntries);
+			// Scan the same canonical lanes directory identity lane creation uses, so a
+			// supported symlinked `lanes` directory is measured rather than rejected.
+			const canonicalLanesPath = canonicalPathIncludingMissing(lanesPath);
+			tree = await scanLaneTree(canonicalLanesPath, this.#censusMaxEntries);
 		} catch (error) {
 			this.#log(`lane_disk_scan_failed path=${lanesPath} reason=${sanitizeDiagnostic(diagnostic(error))}`, "warn");
 		}
@@ -716,7 +760,7 @@ export class LaneGovernor {
 		);
 	}
 
-	#markReclaimIntent(name: string, expected: LaneJobRecord, now: number): boolean {
+	#markReclaimIntent(name: string, expected: LaneJobRecord, now: number, headSha: string): boolean {
 		const current = this.#job(name);
 		if (
 			!current ||
@@ -728,8 +772,12 @@ export class LaneGovernor {
 			this.activeLanes().some((lane) => lane.name === name)
 		)
 			return false;
-		if (current.reclaimIntentAt !== undefined) return true;
-		const intentRecord: LaneJobRecord = { ...current, reclaimIntentAt: new Date(now).toISOString() };
+		if (current.reclaimIntentAt !== undefined && current.reclaimHeadSha === headSha) return true;
+		const intentRecord: LaneJobRecord = {
+			...current,
+			reclaimIntentAt: new Date(now).toISOString(),
+			reclaimHeadSha: headSha,
+		};
 		const { laneKey } = laneJobIdentity(name);
 		this.#database.transaction((tx) =>
 			this.#database.work.putLaneJob(tx, {
@@ -758,7 +806,7 @@ export class LaneGovernor {
 		)
 			return false;
 		const at = new Date(now).toISOString();
-		const { reclaimIntentAt: _reclaimIntentAt, ...rest } = current;
+		const { reclaimIntentAt: _reclaimIntentAt, reclaimHeadSha: _reclaimHeadSha, ...rest } = current;
 		const reclaimedRecord: LaneJobRecord = { ...rest, updatedAt: at, reclaimedAt: at };
 		const { laneKey } = laneJobIdentity(name);
 		this.#database.transaction((tx) =>
@@ -784,11 +832,17 @@ export class LaneGovernor {
 	 * one branch still points at that sha; none or an ambiguous match means the
 	 * recorded base is unknown and the caller fails closed.
 	 */
-	async #recordedBaseBranch(record: LaneJobRecord, repositoryPath: string): Promise<string | undefined> {
+	async #recordedBaseBranch(
+		record: LaneJobRecord,
+		repositoryPath: string,
+		env: Record<string, string | undefined>,
+	): Promise<string | undefined> {
 		const { baselineSha } = record;
 		if (baselineSha === undefined) return undefined;
-		const branches = await runGit(["for-each-ref", "refs/heads/", "--format=%(objectname) %(refname)"], {
+		const branches = await isolatedRunGit(["for-each-ref", "refs/heads/", "--format=%(objectname) %(refname)"], {
 			cwd: repositoryPath,
+			env,
+			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
 		});
 		if (branches.exitCode !== 0) return undefined;
 		const matches = branches.stdout
@@ -831,11 +885,12 @@ export class LaneGovernor {
 		headSha: string,
 		repositoryPath: string,
 	): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-		// Legacy records predate integrationUrl; recover only a validated,
-		// credential-free URL/path already persisted as the lane repository.
+		// Legacy records predate integrationUrl; recover only a persisted remote
+		// URL. A local checkout path is mutable and can contain a merge that was
+		// never pushed to the selected upstream, so it is never proof provenance.
 		const origin =
 			record.integrationUrl ??
-			(record.lane.repository === undefined ? undefined : credentialFreeIntegrationUrl(record.lane.repository));
+			(record.lane.repository === undefined ? undefined : remoteIntegrationUrl(record.lane.repository));
 		if (!origin) return { ok: false, reason: "remote_url_missing" };
 		// The integration ref is the lane's OWN record: what `work.start`
 		// selected (persisted as `integrationRef`), or for legacy records the
@@ -846,13 +901,6 @@ export class LaneGovernor {
 		// tracking ref either stalls eligible lanes forever or "proves" a lane
 		// merged onto an unrelated branch. No recorded ref (SHA/tag base, legacy
 		// record) fails closed with a distinct reason.
-		const recordedBase = record.integrationRef ?? (await this.#recordedBaseBranch(record, repositoryPath));
-		if (recordedBase === undefined) return { ok: false, reason: "integration_ref_unrecorded" };
-		const fetchRef = `refs/heads/${recordedBase}`;
-		const resolved = await runGit(["rev-parse", "--verify", "--quiet", `${fetchRef}^{commit}`], {
-			cwd: repositoryPath,
-		});
-		if (resolved.exitCode !== 0) return { ok: false, reason: "base_ref_unresolved" };
 		// Read lane objects, never the worker's configuration, hooks, or ref overrides.
 		const cwd = await mkdtemp(join(tmpdir(), "lane-proof-"));
 		try {
@@ -865,8 +913,17 @@ export class LaneGovernor {
 				GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
 				GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repositoryPath, "objects"),
 			};
+			const recordedBase = record.integrationRef ?? (await this.#recordedBaseBranch(record, repositoryPath, env));
+			if (recordedBase === undefined) return { ok: false, reason: "integration_ref_unrecorded" };
+			const fetchRef = `refs/heads/${recordedBase}`;
+			const resolved = await isolatedRunGit(["rev-parse", "--verify", "--quiet", `${fetchRef}^{commit}`], {
+				cwd: repositoryPath,
+				env,
+				maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+			});
+			if (resolved.exitCode !== 0) return { ok: false, reason: "base_ref_unresolved" };
 			const git = (args: string[], timeoutMs?: number, commandEnv: Record<string, string | undefined> = env) =>
-				runGit(["-c", "core.hooksPath=/dev/null", ...args], {
+				runGit(["-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", ...args], {
 					cwd,
 					env: commandEnv,
 					maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
@@ -1331,52 +1388,67 @@ export class LaneGovernor {
 			if (existsSync(worktreePath)) throw new Error("managed repository is missing while the worktree still exists");
 			return;
 		}
-		// Remove the worktree using git worktree remove --force
-		const removeResult = await runGit(["worktree", "remove", "--force", worktreePath], { cwd: repository });
-
-		if (removeResult.exitCode !== 0) {
-			const stderr = removeResult.stderr.trim() || "unknown error";
-			if (existsSync(worktreePath)) throw new Error(`git worktree remove failed: ${stderr}`);
-
-			// External deletion leaves a stale administrative worktree record. Prune
-			// only after confirming the path is absent, then verify it is unregistered.
-			const pruneResult = await runGit(["worktree", "prune"], { cwd: repository });
-			if (pruneResult.exitCode !== 0) {
-				const pruneError = pruneResult.stderr.trim() || "unknown error";
-				throw new Error(`git worktree prune failed: ${pruneError}`);
-			}
-			const listResult = await runGit(["worktree", "list", "--porcelain"], { cwd: repository });
-			if (listResult.exitCode !== 0) {
-				const listError = listResult.stderr.trim() || "unknown error";
-				throw new Error(`git worktree list failed: ${listError}`);
-			}
-			const canonicalWorktreePath = canonicalPathIncludingMissing(worktreePath);
-			const stillRegistered = listResult.stdout.split(/\r?\n/).some((line) => {
-				if (!line.startsWith("worktree ")) return false;
-				try {
-					return canonicalPathIncludingMissing(line.slice("worktree ".length)) === canonicalWorktreePath;
-				} catch {
-					// If a listed path cannot be canonicalized, do not delete the repository.
-					return true;
-				}
+		const gitHome = await mkdtemp(join(tmpdir(), "lane-cleanup-git-"));
+		try {
+			const env = isolatedGitEnv(gitHome);
+			// Remove the worktree using git worktree remove --force
+			const removeResult = await isolatedRunGit(["worktree", "remove", "--force", "--", worktreePath], {
+				cwd: repository,
+				env,
 			});
-			if (stillRegistered) throw new Error(`worktree remains registered after pruning: ${stderr}`);
-		}
 
-		// Delete the branch using git branch -D
-		const branchName = managedLaneBranchName(name);
-		// Branch deletion failure (including its deadline) is non-fatal; only log it
-		const branchResult = await runGit(["branch", "-D", branchName], { cwd: repository }).catch((error: unknown) => ({
-			exitCode: -1,
-			stdout: "",
-			stderr: error instanceof Error ? error.message : String(error),
-		}));
-		if (branchResult.exitCode !== 0) {
-			const stderr = branchResult.stderr.trim() || "unknown error";
-			this.#log(
-				`lane_branch_delete_failed name=${name} session=${sessionId} branch=${branchName} detail=${stderr}`,
-				"warn",
-			);
+			if (removeResult.exitCode !== 0) {
+				const stderr = removeResult.stderr.trim() || "unknown error";
+				if (existsSync(worktreePath)) throw new Error(`git worktree remove failed: ${stderr}`);
+
+				// External deletion leaves a stale administrative worktree record. Prune
+				// only after confirming the path is absent, then verify it is unregistered.
+				const pruneResult = await isolatedRunGit(["worktree", "prune"], { cwd: repository, env });
+				if (pruneResult.exitCode !== 0) {
+					const pruneError = pruneResult.stderr.trim() || "unknown error";
+					throw new Error(`git worktree prune failed: ${pruneError}`);
+				}
+				const listResult = await isolatedRunGit(["worktree", "list", "--porcelain"], {
+					cwd: repository,
+					env,
+				});
+				if (listResult.exitCode !== 0) {
+					const listError = listResult.stderr.trim() || "unknown error";
+					throw new Error(`git worktree list failed: ${listError}`);
+				}
+				const canonicalWorktreePath = canonicalPathIncludingMissing(worktreePath);
+				const stillRegistered = listResult.stdout.split(/\r?\n/).some((line) => {
+					if (!line.startsWith("worktree ")) return false;
+					try {
+						return canonicalPathIncludingMissing(line.slice("worktree ".length)) === canonicalWorktreePath;
+					} catch {
+						// If a listed path cannot be canonicalized, do not delete the repository.
+						return true;
+					}
+				});
+				if (stillRegistered) throw new Error(`worktree remains registered after pruning: ${stderr}`);
+			}
+
+			// Delete the branch using git branch -D
+			const branchName = managedLaneBranchName(name);
+			// Branch deletion failure (including its deadline) is non-fatal; only log it
+			const branchResult = await isolatedRunGit(["branch", "-D", branchName], {
+				cwd: repository,
+				env,
+			}).catch((error: unknown) => ({
+				exitCode: -1,
+				stdout: "",
+				stderr: error instanceof Error ? error.message : String(error),
+			}));
+			if (branchResult.exitCode !== 0) {
+				const stderr = branchResult.stderr.trim() || "unknown error";
+				this.#log(
+					`lane_branch_delete_failed name=${name} session=${sessionId} branch=${branchName} detail=${stderr}`,
+					"warn",
+				);
+			}
+		} finally {
+			await rm(gitHome, { recursive: true, force: true });
 		}
 		if (removeRepository) rmSync(repository, { recursive: true, force: true });
 	}
@@ -1490,8 +1562,15 @@ function isMissingPath(error: unknown): boolean {
 	return typeof error === "object" && error !== null && "code" in error && error.code === "ENOENT";
 }
 
-async function worktreeIsUnregistered(repositoryPath: string, worktreePath: string): Promise<boolean> {
-	const result = await runGit(["worktree", "list", "--porcelain"], { cwd: repositoryPath });
+async function worktreeIsUnregistered(
+	repositoryPath: string,
+	worktreePath: string,
+	env?: Record<string, string | undefined>,
+): Promise<boolean> {
+	const result =
+		env === undefined
+			? await runGit(["worktree", "list", "--porcelain"], { cwd: repositoryPath })
+			: await isolatedRunGit(["worktree", "list", "--porcelain"], { cwd: repositoryPath, env });
 	if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "git worktree list failed");
 	const expected = canonicalPathIncludingMissing(worktreePath);
 	for (const line of result.stdout.split(/\r?\n/)) {
@@ -1501,17 +1580,30 @@ async function worktreeIsUnregistered(repositoryPath: string, worktreePath: stri
 	return true;
 }
 
-function assertManagedWorktreeLocation(laneRoot: string, name: string, worktreePath: string): void {
+function assertManagedWorktreeLocation(
+	laneRoot: string,
+	name: string,
+	worktreePath: string,
+	serviceDirectory?: string,
+): void {
 	if (resolve(worktreePath) !== managedLaneWorktreePath(laneRoot, name))
 		throw new Error("managed worktree path does not match its lane name");
 	const lanesRoot = join(laneRoot, "lanes");
-	const lanesStat = lstatSync(lanesRoot);
-	if (!lanesStat.isDirectory() || lanesStat.isSymbolicLink()) throw new Error("lane directory is not a real directory");
-	const canonicalLaneRoot = realpathSync(laneRoot);
+	// Creation canonicalizes a symlinked `lanes` directory and rejects only a
+	// target inside the service checkout; validate the same resolved identity.
+	const lanesStat = statSync(lanesRoot);
+	if (!lanesStat.isDirectory()) throw new Error("lane directory is not a real directory");
 	const canonicalLanesRoot = realpathSync(lanesRoot);
-	const laneRootPrefix = canonicalLaneRoot.endsWith(sep) ? canonicalLaneRoot : `${canonicalLaneRoot}${sep}`;
+	const canonicalLanesStat = lstatSync(canonicalLanesRoot);
+	if (!canonicalLanesStat.isDirectory() || canonicalLanesStat.isSymbolicLink())
+		throw new Error("lane directory is not a real directory");
 	const expectedCanonicalPath = join(canonicalLanesRoot, Buffer.from(name, "utf8").toString("hex"));
-	if (!canonicalLanesRoot.startsWith(laneRootPrefix)) throw new Error("lane directory escapes its configured root");
+	if (serviceDirectory !== undefined) {
+		const canonicalService = canonicalPathIncludingMissing(serviceDirectory);
+		const servicePrefix = canonicalService.endsWith(sep) ? canonicalService : `${canonicalService}${sep}`;
+		if (expectedCanonicalPath === canonicalService || expectedCanonicalPath.startsWith(servicePrefix))
+			throw new Error("managed worktree path is inside the service directory");
+	}
 	if (canonicalPathIncludingMissing(worktreePath) !== expectedCanonicalPath)
 		throw new Error("managed worktree path escapes its configured lane root");
 	try {
@@ -1568,40 +1660,346 @@ function canonicalPathIncludingMissing(target: string): string {
 	}
 }
 
+type WorktreeCleanliness =
+	| { readonly status: "clean"; readonly headSha: string }
+	| { readonly status: "dirty" }
+	| { readonly status: "error" };
+
+const ISOLATED_GIT_CONFIG_ARGS = [
+	"-c",
+	"core.hooksPath=/dev/null",
+	"-c",
+	"core.fsmonitor=false",
+	"-c",
+	"core.attributesFile=/dev/null",
+] as const;
+
+/** Minimal environment for gateway Git children that must never see gateway secrets or user config. */
+function isolatedGitEnv(home: string): Record<string, string | undefined> {
+	return {
+		PATH: process.env.PATH,
+		HOME: home,
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+		GIT_OPTIONAL_LOCKS: "0",
+	};
+}
+
+function isolatedRunGit(
+	args: string[],
+	options: {
+		readonly cwd: string;
+		readonly env?: Record<string, string | undefined>;
+		readonly maxOutputBytes?: number;
+		readonly timeoutMs?: number;
+	},
+): ReturnType<typeof runGit> {
+	return runGit([...ISOLATED_GIT_CONFIG_ARGS, ...args], {
+		cwd: options.cwd,
+		...(options.env === undefined ? {} : { env: options.env }),
+		...(options.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
+		...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+	});
+}
+
+/** Only a persisted remote URL (never a local checkout path) is merge-proof provenance. */
+function remoteIntegrationUrl(value: string): string | undefined {
+	if (isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")) return undefined;
+	const cleaned = credentialFreeIntegrationUrl(value);
+	if (cleaned === undefined) return undefined;
+	try {
+		const url = new URL(cleaned);
+		if (url.protocol === "file:" || !url.hostname) return undefined;
+		return cleaned;
+	} catch {
+		return /^[^/@:\s]+@[^/:\s]+:.+/.test(cleaned) ? cleaned : undefined;
+	}
+}
+
+async function isStaleGatewayLock(path: string): Promise<boolean> {
+	try {
+		const content = await readFile(path, "utf8");
+		if (!/^[1-9][0-9]*\n?$/.test(content)) return false;
+		const pid = Number(content.trim());
+		if (!Number.isInteger(pid) || pid === process.pid) return false;
+		try {
+			process.kill(pid, 0);
+			return false;
+		} catch (error) {
+			return typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH";
+		}
+	} catch {
+		return false;
+	}
+}
+
+async function acquireFileLock(path: string): Promise<(() => Promise<void>) | undefined> {
+	await mkdir(dirname(path), { recursive: true });
+	let acquired = false;
+	for (let attempt = 0; attempt < 2 && !acquired; attempt++) {
+		try {
+			await writeFile(path, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
+			acquired = true;
+		} catch (error) {
+			if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "EEXIST") throw error;
+			if (attempt > 0 || !(await isStaleGatewayLock(path))) return undefined;
+			await rm(path, { force: true }).catch(() => undefined);
+		}
+	}
+	if (!acquired) return undefined;
+	return async () => {
+		await rm(path, { force: true }).catch(() => undefined);
+	};
+}
+
+function branchRefLockPath(repositoryPath: string, branch: string): string {
+	const canonicalRepository = realpathSync(repositoryPath);
+	const headsRoot = join(canonicalRepository, "refs", "heads");
+	const refPath = resolve(headsRoot, branch);
+	const prefix = headsRoot.endsWith(sep) ? headsRoot : `${headsRoot}${sep}`;
+	if (!refPath.startsWith(prefix) || refPath === headsRoot) throw new Error("lane branch ref escapes its repository");
+	return `${refPath}.lock`;
+}
+
+type WorktreeWriterGuard =
+	| { readonly ok: true; readonly release: () => Promise<void> }
+	| { readonly ok: false; readonly reason: "locked" | "unverifiable" };
+
+/** Holds the worktree HEAD and lane branch locks so no external writer can move HEAD during reclamation. */
+async function acquireWorktreeWriterGuard(
+	worktreePath: string,
+	repositoryPath: string,
+	env: Record<string, string | undefined>,
+): Promise<WorktreeWriterGuard> {
+	const gitDirResult = await isolatedRunGit(["rev-parse", "--absolute-git-dir"], {
+		cwd: worktreePath,
+		env,
+		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+	});
+	if (gitDirResult.exitCode !== 0) return { ok: false, reason: "unverifiable" };
+	const rawGitDir = gitDirResult.stdout.trim();
+	if (!rawGitDir) return { ok: false, reason: "unverifiable" };
+	let canonicalGitDir: string;
+	try {
+		canonicalGitDir = canonicalPathIncludingMissing(rawGitDir);
+	} catch {
+		return { ok: false, reason: "unverifiable" };
+	}
+	const worktreesRoot = canonicalPathIncludingMissing(join(repositoryPath, "worktrees"));
+	const worktreesPrefix = worktreesRoot.endsWith(sep) ? worktreesRoot : `${worktreesRoot}${sep}`;
+	if (!canonicalGitDir.startsWith(worktreesPrefix)) return { ok: false, reason: "unverifiable" };
+	const symbolic = await isolatedRunGit(["symbolic-ref", "--quiet", "HEAD"], {
+		cwd: worktreePath,
+		env,
+		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+	});
+	const locks: string[] = [];
+	if (symbolic.exitCode === 0) {
+		const ref = symbolic.stdout.trim();
+		if (!ref.startsWith("refs/heads/")) return { ok: false, reason: "unverifiable" };
+		try {
+			locks.push(branchRefLockPath(repositoryPath, ref.slice("refs/heads/".length)));
+		} catch {
+			return { ok: false, reason: "unverifiable" };
+		}
+	} else if (symbolic.exitCode !== 1) {
+		return { ok: false, reason: "unverifiable" };
+	}
+	locks.push(join(canonicalGitDir, "HEAD.lock"));
+	const releases: (() => Promise<void>)[] = [];
+	try {
+		for (const lock of locks) {
+			const release = await acquireFileLock(lock);
+			if (!release) {
+				for (const held of releases.reverse()) await held();
+				return { ok: false, reason: "locked" };
+			}
+			releases.push(release);
+		}
+	} catch (error) {
+		for (const held of releases.reverse()) await held();
+		throw error;
+	}
+	return {
+		ok: true,
+		release: async () => {
+			for (const release of releases.reverse()) await release();
+		},
+	};
+}
+
+function blobOid(data: Buffer, algorithm: string): string {
+	const hash = createHash(algorithm);
+	hash.update(`blob ${data.length}\0`);
+	hash.update(data);
+	return hash.digest("hex");
+}
+
+async function fileBlobOid(path: string, size: number, algorithm: string): Promise<string> {
+	const hash = createHash(algorithm);
+	hash.update(`blob ${size}\0`);
+	const handle = await open(path, "r");
+	try {
+		const buffer = Buffer.allocUnsafe(64 * 1024);
+		let offset = 0;
+		while (true) {
+			const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+			if (bytesRead === 0) break;
+			hash.update(buffer.subarray(0, bytesRead));
+			offset += bytesRead;
+		}
+	} finally {
+		await handle.close();
+	}
+	return hash.digest("hex");
+}
+
+type TreeEntry = {
+	readonly kind: "file" | "symlink" | "gitlink";
+	readonly executable: boolean;
+	readonly oid: string;
+};
+
+function parseTreeEntries(stdout: string): Map<string, TreeEntry> {
+	const entries = new Map<string, TreeEntry>();
+	for (const record of stdout.split("\0")) {
+		if (record.length === 0) continue;
+		const tab = record.indexOf("\t");
+		if (tab <= 0) throw new Error("malformed ls-tree record");
+		const [mode, type, oid] = record.slice(0, tab).split(" ");
+		const path = record.slice(tab + 1);
+		if (!mode || !type || !oid || (oid.length !== 40 && oid.length !== 64) || !/^[0-9a-f]+$/.test(oid))
+			throw new Error("malformed ls-tree entry");
+		if (type === "commit" && mode === "160000") {
+			entries.set(path, { kind: "gitlink", executable: false, oid });
+			continue;
+		}
+		if (type !== "blob") throw new Error(`unsupported tree entry type ${type}`);
+		if (mode === "120000") {
+			entries.set(path, { kind: "symlink", executable: false, oid });
+			continue;
+		}
+		if (mode === "100644" || mode === "100755") {
+			entries.set(path, { kind: "file", executable: mode === "100755", oid });
+			continue;
+		}
+		throw new Error(`unsupported tree entry mode ${mode}`);
+	}
+	return entries;
+}
+
 /**
- * Independent cleanliness check against HEAD using a fresh temporary index.
- * The worker controls its worktree index and can set assume-unchanged or
- * skip-worktree flags that hide edits from `git status` and `worktree remove`.
+ * Compares a worktree with its commit using raw filesystem content and the
+ * commit's tree objects only. It never runs `git status` or any worker
+ * configuration/attributes/filter/clean pipeline, so worker-controlled filters
+ * cannot execute and assume-unchanged/skip-worktree flags cannot hide edits.
  */
-async function independentWorktreeCleanliness(worktreePath: string): Promise<"clean" | "dirty" | "error"> {
+async function worktreeMatchesCommit(
+	root: string,
+	commitSha: string,
+	objectDir: string,
+	env: Record<string, string | undefined>,
+	depth: number,
+): Promise<boolean> {
+	if (depth > 8) throw new Error("submodule nesting too deep");
+	const treeScratch = await mkdtemp(join(tmpdir(), "lane-tree-"));
+	try {
+		const treeEnv = isolatedGitEnv(treeScratch);
+		const init = await isolatedRunGit(["init", "--bare", "--template="], { cwd: treeScratch, env: treeEnv });
+		if (init.exitCode !== 0) throw new Error(init.stderr.trim() || "proof init failed");
+		const list = await isolatedRunGit(["ls-tree", "-r", "-z", "--full-tree", commitSha], {
+			cwd: treeScratch,
+			env: { ...treeEnv, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
+			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+		});
+		if (list.exitCode !== 0) throw new Error(list.stderr.trim() || "ls-tree failed");
+		const entries = parseTreeEntries(list.stdout);
+		const algorithm = commitSha.length === 64 ? "sha256" : "sha1";
+		const resolvedRoot = resolve(root);
+		const seen = new Set<string>();
+		const stack: { readonly dir: string; readonly rel: string }[] = [{ dir: resolvedRoot, rel: "" }];
+		while (stack.length > 0) {
+			const frame = stack.pop()!;
+			const names = await readdir(frame.dir);
+			for (const name of names) {
+				if (frame.rel === "" && name === ".git") continue;
+				const rel = frame.rel === "" ? name : `${frame.rel}/${name}`;
+				const abs = join(frame.dir, name);
+				let stat: Awaited<ReturnType<typeof lstat>>;
+				try {
+					stat = await lstat(abs);
+				} catch (error) {
+					if (isMissingPath(error)) continue;
+					throw error;
+				}
+				const tracked = entries.get(rel);
+				if (stat.isDirectory() && !stat.isSymbolicLink()) {
+					if (tracked === undefined) {
+						stack.push({ dir: abs, rel });
+						continue;
+					}
+					if (tracked.kind !== "gitlink") return false;
+					const subHead = await isolatedRunGit(["rev-parse", "--verify", "HEAD^{commit}"], {
+						cwd: abs,
+						env,
+						maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+					});
+					if (subHead.exitCode !== 0 || subHead.stdout.trim() !== tracked.oid) return false;
+					const subGitDir = await isolatedRunGit(["rev-parse", "--absolute-git-dir"], {
+						cwd: abs,
+						env,
+						maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+					});
+					if (subGitDir.exitCode !== 0) return false;
+					const subObjects = join(resolve(subGitDir.stdout.trim()), "objects");
+					if (!(await worktreeMatchesCommit(abs, tracked.oid, subObjects, env, depth + 1))) return false;
+					seen.add(rel);
+					continue;
+				}
+				if (tracked === undefined) return false;
+				if (tracked.kind === "gitlink") return false;
+				if (tracked.kind === "symlink") {
+					if (!stat.isSymbolicLink()) return false;
+					const target = await readlink(abs);
+					if (blobOid(Buffer.from(target, "utf8"), algorithm) !== tracked.oid) return false;
+				} else {
+					if (!stat.isFile() || stat.isSymbolicLink()) return false;
+					if (Boolean(stat.mode & 0o100) !== tracked.executable) return false;
+					if ((await fileBlobOid(abs, stat.size, algorithm)) !== tracked.oid) return false;
+				}
+				seen.add(rel);
+			}
+		}
+		return seen.size === entries.size;
+	} finally {
+		await rm(treeScratch, { recursive: true, force: true });
+	}
+}
+
+/**
+ * Independent cleanliness check against HEAD using raw worktree content and
+ * trusted Git plumbing only. Worker-controlled index flags, filters, and
+ * attributes are never consulted.
+ */
+async function independentWorktreeCleanliness(
+	worktreePath: string,
+	repositoryPath: string,
+): Promise<WorktreeCleanliness> {
 	let directory: string | undefined;
 	try {
 		directory = await mkdtemp(join(tmpdir(), "lane-status-"));
-		const env = {
-			...process.env,
-			GIT_INDEX_FILE: join(directory, "index"),
-			GIT_CONFIG_NOSYSTEM: "1",
-			GIT_CONFIG_GLOBAL: "/dev/null",
-			GIT_OPTIONAL_LOCKS: "0",
-		};
-		const git = (args: string[]) =>
-			runGit(
-				["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", ...args],
-				{ cwd: worktreePath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
-			);
-		const readTree = await git(["read-tree", "HEAD"]);
-		if (readTree.exitCode !== 0) return "error";
-		const status = await git([
-			"status",
-			"--porcelain",
-			"--untracked-files=all",
-			"--ignored",
-			"--ignore-submodules=none",
-		]);
-		if (status.exitCode !== 0) return "error";
-		return status.stdout.length > 0 ? "dirty" : "clean";
+		const env = isolatedGitEnv(directory);
+		const head = await isolatedRunGit(["rev-parse", "--verify", "HEAD^{commit}"], {
+			cwd: worktreePath,
+			env,
+			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+		});
+		const headSha = head.stdout.trim();
+		if (head.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha)) return { status: "error" };
+		const clean = await worktreeMatchesCommit(worktreePath, headSha, join(resolve(repositoryPath), "objects"), env, 0);
+		return clean ? { status: "clean", headSha } : { status: "dirty" };
 	} catch {
-		return "error";
+		return { status: "error" };
 	} finally {
 		if (directory !== undefined) await rm(directory, { recursive: true, force: true });
 	}
