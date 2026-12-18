@@ -1,5 +1,18 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, writeFile } from "node:fs/promises";
+import {
+	chmod,
+	copyFile,
+	link,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	readlink,
+	realpath,
+	rm,
+	stat,
+	writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout, leaseHeld } from "@gajae-gateway/home";
@@ -9,6 +22,7 @@ import { main } from "../src/main";
 import {
 	type AssetDownloader,
 	CORE_BINARIES,
+	defaultFetchLatestRelease,
 	isNewer,
 	KNOWN_BINARIES,
 	parseUpdateArgs,
@@ -16,6 +30,7 @@ import {
 	type ReleaseInfo,
 	type RunUpdateOptions,
 	releaseAssetName,
+	releaseLookupHeaders,
 	releaseRepo,
 	releaseVersion,
 	renderUpdate,
@@ -26,7 +41,7 @@ import {
 	type UpdateDeps,
 } from "../src/update";
 
-const PINNED_GJC = "0.19.0";
+const PINNED_GJC = "0.22.0";
 
 async function homeWithConfig(): Promise<string> {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-update-home-"));
@@ -146,6 +161,61 @@ describe("update release metadata", () => {
 		expect(releaseRepo({ GAJAEWAY_UPDATE_REPO: "VC-Kyeongmin/gajae-way" })).toBe("VC-Kyeongmin/gajae-way");
 		expect(releaseRepo({ GAJAEWAY_UPDATE_REPO: "  " })).toBe("Yeachan-Heo/gajae-way");
 	});
+
+	test("release lookup headers use GH_TOKEN first, then GITHUB_TOKEN", () => {
+		expect(releaseLookupHeaders({})).toEqual({
+			Accept: "application/vnd.github+json",
+			"X-GitHub-Api-Version": "2022-11-28",
+		});
+		expect(releaseLookupHeaders({ GH_TOKEN: "  " })).not.toHaveProperty("Authorization");
+		expect(releaseLookupHeaders({ GH_TOKEN: "ghu_primary", GITHUB_TOKEN: "ghu_fallback" })).toMatchObject({
+			Authorization: "Bearer ghu_primary",
+		});
+		expect(releaseLookupHeaders({ GITHUB_TOKEN: "ghu_fallback" })).toMatchObject({
+			Authorization: "Bearer ghu_fallback",
+		});
+	});
+
+	test("default release lookup sends auth and API headers and parses the release", async () => {
+		let seenUrl: string | undefined;
+		let seenHeaders: Record<string, string> | undefined;
+		const fetchFn = (async (url: string, init?: RequestInit) => {
+			seenUrl = url;
+			seenHeaders = init?.headers as Record<string, string>;
+			return new Response(
+				JSON.stringify({
+					tag_name: "v1.2.3",
+					assets: [{ name: DARWIN_ASSET, browser_download_url: "https://example.com/asset" }],
+				}),
+				{ status: 200 },
+			);
+		}) as unknown as typeof fetch;
+		const info = await defaultFetchLatestRelease("Yeachan-Heo/gajae-way", { GITHUB_TOKEN: "ghu_secret" }, fetchFn);
+		expect(seenUrl).toBe("https://api.github.com/repos/Yeachan-Heo/gajae-way/releases/latest");
+		expect(seenHeaders).toMatchObject({
+			Accept: "application/vnd.github+json",
+			Authorization: "Bearer ghu_secret",
+			"X-GitHub-Api-Version": "2022-11-28",
+		});
+		expect(info).toEqual({ tag: "v1.2.3", assets: [{ name: DARWIN_ASSET, url: "https://example.com/asset" }] });
+	});
+
+	test("rate-limited release lookup explains the token env vars without leaking the token", async () => {
+		for (const status of [403, 429]) {
+			const fetchFn = (async () => new Response(null, { status })) as unknown as typeof fetch;
+			let message = "";
+			try {
+				await defaultFetchLatestRelease("Yeachan-Heo/gajae-way", { GH_TOKEN: "ghu_top_secret" }, fetchFn);
+			} catch (error) {
+				message = error instanceof Error ? error.message : String(error);
+			}
+			expect(message).toContain(`HTTP ${status}`);
+			expect(message).toContain("rate limit");
+			expect(message).toContain("GH_TOKEN");
+			expect(message).toContain("GITHUB_TOKEN");
+			expect(message).not.toContain("ghu_top_secret");
+		}
+	});
 });
 
 describe("update bin dir resolution", () => {
@@ -227,6 +297,127 @@ describe("runUpdate", () => {
 		}
 	});
 
+	test.if(process.platform === "linux")("a stale staging link cannot cause ETXTBSY during a live update", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		const target = join(dir, "gajaeway-gateway");
+		const stale = join(dir, ".update-gajaeway-gateway");
+		try {
+			await copyFile("/bin/sleep", target);
+			await chmod(target, 0o755);
+			await link(target, stale);
+			const child = Bun.spawn([target, "60"]);
+			try {
+				const result = await runUpdate({
+					args: { check: false, force: false, noRestart: true, binDir: dir },
+					home,
+					deps: {
+						fetchLatestRelease: async () => release("v0.2.0", ["gajaeway-linux-x64.tar.gz"]),
+						downloadAsset: noBytes,
+						extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: "new" }))),
+						gjcInstallRunner,
+						serviceRunner: async (command) => {
+							expect(command).toEqual(["systemctl", "--user", "daemon-reload"]);
+							return 0;
+						},
+						serviceOptions: serviceOptions(home),
+						platform: "linux",
+						arch: "x64",
+					},
+				});
+				expect(result.restartSkipped).toBe(true);
+				expect(child.exitCode).toBeNull();
+				expect((await stat(`/proc/${child.pid}/exe`)).ino).toBe((await stat(stale)).ino);
+				expect((await readFile(target, "utf8")).startsWith("new\n")).toBe(true);
+				expect((await readdir(dir)).filter((name) => name.startsWith(".update-"))).toEqual([
+					".update-gajaeway-gateway",
+				]);
+			} finally {
+				child.kill();
+				await child.exited;
+			}
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("reclaims stale update staging directories left by interrupted updates", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		const legacy = await mkdtemp(join(dir, ".update-"));
+		await writeFile(join(legacy, "gajaeway"), "partial");
+		const legacyEmpty = await mkdtemp(join(dir, ".update-"));
+		const staleMarked = await mkdtemp(join(dir, ".update-swap-"));
+		await writeFile(
+			join(staleMarked, ".gajaeway-update-staging"),
+			JSON.stringify({ home: await realpath(home), token: "previous-update-token" }),
+		);
+		await writeFile(join(staleMarked, "gajaeway"), "partial");
+		const unrelated = join(dir, ".update-notes");
+		await mkdir(unrelated);
+		await writeFile(join(unrelated, "keep.txt"), "operator notes");
+		try {
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: true, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+					downloadAsset: noBytes,
+					extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` }))),
+					gjcInstallRunner,
+					serviceOptions: serviceOptions(home),
+					platform: "darwin",
+					arch: "arm64",
+				},
+			});
+			expect(result.restartSkipped).toBe(true);
+			for (const removed of [legacy, legacyEmpty, staleMarked])
+				await expect(stat(removed)).rejects.toMatchObject({ code: "ENOENT" });
+			expect(await readFile(join(unrelated, "keep.txt"), "utf8")).toBe("operator notes");
+			expect((await readdir(dir)).filter((name) => name.startsWith(".update-swap-"))).toEqual([]);
+		} finally {
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("preserves an active update staging directory owned by another home's held lease", async () => {
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const home = await homeWithConfig();
+		const otherHome = await homeWithConfig();
+		const holder = await acquireLease(otherHome, "update");
+		let released = false;
+		const active = await mkdtemp(join(dir, ".update-swap-"));
+		await writeFile(
+			join(active, ".gajaeway-update-staging"),
+			JSON.stringify({ home: await realpath(otherHome), token: holder.token }),
+		);
+		await writeFile(join(active, "gajaeway"), "in-flight");
+		const deps: UpdateDeps = {
+			fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+			downloadAsset: noBytes,
+			extractTarball: extractorFor(CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` }))),
+			gjcInstallRunner,
+			serviceOptions: serviceOptions(home),
+			platform: "darwin",
+			arch: "arm64",
+		};
+		try {
+			await runUpdate({ args: { check: false, force: false, noRestart: true, binDir: dir }, home, deps });
+			expect(await readFile(join(active, "gajaeway"), "utf8")).toBe("in-flight");
+			await holder.release();
+			released = true;
+			await runUpdate({ args: { check: false, force: true, noRestart: true, binDir: dir }, home, deps });
+			await expect(stat(active)).rejects.toMatchObject({ code: "ENOENT" });
+		} finally {
+			if (!released) await holder.release();
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+			await rm(otherHome, { recursive: true, force: true });
+		}
+	});
+
 	test("an install replaces installed binaries, backs them up, marks the release, and queues the restart", async () => {
 		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway", "gajaeway-slack"]);
 		const previousManifest = JSON.stringify({ gjc: { version: "0.18.8" } });
@@ -277,7 +468,10 @@ describe("runUpdate", () => {
 				gjc: { version: PINNED_GJC },
 			});
 			expect(await readFile(join(dir, ".gajaeway-release"), "utf8")).toBe("0.2.0\n");
-			expect(await readlink(homeLayout(home).gjcCurrent)).toBe(PINNED_GJC);
+			// The gjc version is installed but pin is not flipped until after restart succeeds.
+			// Verify the pin still points to the previous version until the restart completes.
+			const gjcCurrent = await readlink(homeLayout(home).gjcCurrent).catch(() => undefined);
+			expect(gjcCurrent).toBeUndefined();
 			const backups = (await readdir(dir)).filter((name) => name.startsWith("backup-0.1.1-"));
 			expect(backups).toHaveLength(1);
 			for (const name of ["gajaeway", "gajaeway-gateway", "gajaeway-slack"])
@@ -668,6 +862,11 @@ describe("runUpdate", () => {
 		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
 		const home = await mkdtemp(join(tmpdir(), "gajaeway-update-held-"));
 		const holder = await acquireLease(home, "update");
+		const active = await mkdtemp(join(dir, ".update-swap-"));
+		await writeFile(
+			join(active, ".gajaeway-update-staging"),
+			JSON.stringify({ home: await realpath(home), token: holder.token }),
+		);
 		try {
 			await expect(
 				runUpdate({
@@ -684,8 +883,53 @@ describe("runUpdate", () => {
 				}),
 			).rejects.toThrow("another gajaeway update is running (lease_held name=update");
 			expect((await readFile(join(dir, "gajaeway"), "utf8")).startsWith("old-")).toBe(true);
+			expect((await stat(active)).isDirectory()).toBe(true);
 		} finally {
 			await holder.release();
+			await rm(dir, { recursive: true, force: true });
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+	test("an update defers gjc pin flip until after broker restart (issue #876)", async () => {
+		// When restart is queued, the gjc version should be passed to queueRestart
+		// so it can be pinned after the broker restarts successfully.
+		// This prevents the issue where the pin is flipped but the restart fails,
+		// leaving the broker on the old version while the pin points to the new version.
+		const dir = await binDirWith("0.1.1", ["gajaeway", "gajaeway-gateway"]);
+		const previousManifest = JSON.stringify({ gjc: { version: "0.19.0" } });
+		await writeFile(join(dir, "package.json"), `${previousManifest}\n`, "utf8");
+		const home = await homeWithConfig();
+		const newGjcVersion = "0.21.0";
+		let receivedGjcVersion: string | undefined;
+		try {
+			const result = await runUpdate({
+				args: { check: false, force: false, noRestart: false, binDir: dir },
+				home,
+				deps: {
+					fetchLatestRelease: async () => release("v0.2.0", [DARWIN_ASSET]),
+					downloadAsset: async () => new Uint8Array(0),
+					extractTarball: extractorFor(
+						CORE_BINARIES.map((name) => ({ name, marker: `staged-${name}` })),
+						newGjcVersion,
+					),
+					gjcInstallRunner,
+					serviceOptions: serviceOptions(home),
+					queueRestart: async (_home: string, _binDir: string, _trigger: string, gjcVersion?: string) => {
+						receivedGjcVersion = gjcVersion;
+						return { receiptId: "r-1", supervisorPid: 42 };
+					},
+					platform: "darwin",
+					arch: "arm64",
+				},
+			});
+			// Verify the new gjc version is passed to queueRestart for deferred pin flip
+			expect(receivedGjcVersion as string).toBe(newGjcVersion);
+			expect(result.restartQueued).toBe("r-1");
+			// Pin should NOT be flipped yet (it will be flipped after broker restarts)
+			const currentPin = await readlink(homeLayout(home).gjcCurrent).catch(() => undefined);
+			expect(currentPin).not.toBe(newGjcVersion);
+		} finally {
 			await rm(dir, { recursive: true, force: true });
 			await rm(home, { recursive: true, force: true });
 		}

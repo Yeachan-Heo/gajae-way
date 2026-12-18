@@ -628,7 +628,11 @@ test("RT-LEDGER-02 an ambiguous reaction failure survives and is re-emitted on r
 	// connection must be told about it again, reaction intact.
 	await Bun.sleep(2_050);
 	const reconnected = await connect(config.socketPath);
-	await reconnected.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await reconnected.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	await settle();
 	const redelivered = chatMessages(reconnected.frames);
 	expect(redelivered).toHaveLength(1);
@@ -655,7 +659,11 @@ test("RT-LEDGER-03 a definitive reaction failure is retried five times, then exp
 	// pretends the reaction happened.
 	expect(database.outbox.rows()[0]?.state).toBe("expired");
 	const reconnected = await connect(config.socketPath);
-	await reconnected.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+	await reconnected.send({
+		v: "0.1",
+		type: "hello",
+		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+	});
 	await settle();
 	expect(chatMessages(reconnected.frames)).toHaveLength(0);
 	reconnected.close();
@@ -727,7 +735,9 @@ test("RT-TOKEN-03 every malformed token sends the reply verbatim exactly once", 
 	const { client, database } = await gateway(malformed);
 	for (const [index] of malformed.entries()) {
 		await humanMessage(client, `c${index}`, `m${index}`);
-		await Bun.sleep(120);
+		// Socket writes don't signal turn completion. Keep each scripted reply in its own turn.
+		for (let attempt = 0; attempt < 400 && textEvents(client.frames).length <= index; attempt++) await Bun.sleep(5);
+		expect(textEvents(client.frames)).toHaveLength(index + 1);
 	}
 	await settle();
 	const texts = textEvents(client.frames).map((frame) => frame.payload.text);
@@ -837,7 +847,13 @@ test("RT-CAP-01 the caps hold across separate turns and every rejection is logge
 		const { client, database } = await gateway(["[REACT:👍@same]", "[REACT:👍@same]", "[REACT:🔥@same]"]);
 		for (let index = 0; index < 3; index++) {
 			await humanMessage(client, `c${index}`, `m${index}`);
-			await Bun.sleep(150);
+			// Wait for the turn to finish before the next message: on a slow runner a
+			// fixed sleep let the next message steer the running turn and earn its 👀
+			// acknowledgement, which is a different frame than the reply reaction here.
+			for (let attempt = 0; attempt < 600; attempt++) {
+				if (database.inbox.messageRow(`m${index}`, ORIGIN_KEY)?.state === "done") break;
+				await Bun.sleep(5);
+			}
 		}
 		await settle();
 		// Exactly one reaction ever lands on `same`, across three separate turns.
@@ -1268,7 +1284,7 @@ test("RT-TELEGRAM-02 no reaction path ever calls sendMessage, on any outcome", a
 			expect(requests[0]?.verb, label).toBe("delivery.confirm");
 		} else {
 			expect(requests[0]?.verb, label).toBe("delivery.fail");
-			expect((requests[0]?.params as { ambiguous: boolean }).ambiguous, label).toBe(expectedAmbiguous);
+			expect((requests[0]!.params as { ambiguous: boolean }).ambiguous, label).toBe(expectedAmbiguous);
 		}
 	}
 });
@@ -1291,7 +1307,7 @@ test("RT-TELEGRAM-03 markup and near-miss spellings can never reach Telegram", a
 	);
 	expect(harness.calls).toEqual([]);
 	expect(requests[0]?.verb).toBe("delivery.fail");
-	expect((requests[0]?.params as { ambiguous: boolean }).ambiguous).toBe(false);
+	expect((requests[0]!.params as { ambiguous: boolean }).ambiguous).toBe(false);
 });
 // ---------------------------------------------------------------------------
 // Requirement 8: allowlisted is NOT the same as deliverable. Telegram's Bot API

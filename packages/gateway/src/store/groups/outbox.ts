@@ -9,6 +9,17 @@ import {
 	type WorkJournalEventType,
 } from "./journal";
 
+/**
+ * A delivery that is not the escalation notice of a still-open hold. The persona
+ * layer links such a notice with an `escalation-notice-delivery:<deliveryId>`
+ * meta key and deletes it when the hold completes; until then the confirmed row
+ * is the proof that the user was told, so retention keeps it. Only a confirmed
+ * row is proof: an expired linked notice is swept like any other, so that it
+ * becomes missing and recovery can reissue it once.
+ */
+const UNLINKED_ESCALATION_NOTICE =
+	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
+
 export type DeliveryState = "pending" | "inflight" | "confirmed" | "failed_ambiguous" | "expired";
 export type LedgerOutcome = "unknown" | "transitioned" | "already_terminal";
 const MAX_DEFINITIVE_FAILURES = 5;
@@ -81,9 +92,50 @@ export class OutboxGroup {
 	readonly #db: GroupDb;
 	readonly #journal: JournalGroup;
 
-	constructor(core: StoreCore) {
+	constructor(
+		core: StoreCore,
+		private readonly onConfirmed?: (tx: WriteTx, id: string) => void,
+	) {
 		this.#db = core.groupDb("outbox");
 		this.#journal = new JournalGroup(core);
+	}
+
+	/** Cross-owner cascades are forbidden. Remove both sets in the monitor deletion transaction. */
+	forgetMonitorFacts(tx: WriteTx, monitorId: string): void {
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE monitor_id = ?").run(tx, monitorId);
+		this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE monitor_id = ?").run(tx, monitorId);
+		this.#db.prepare("DELETE FROM monitor_delivered_facts WHERE monitor_id = ?").run(tx, monitorId);
+	}
+
+	/** Reserve before composing the message. The deferred FK requires enqueue in this transaction. */
+	reserveMonitorFact(
+		tx: WriteTx,
+		deliveryId: string,
+		monitorId: string,
+		originKey: string,
+		factKey: string,
+		revision: string,
+	): boolean {
+		const reserved =
+			this.#db
+				.prepare(
+					`INSERT INTO monitor_fact_reservations (monitor_id, origin_key, fact_key, revision, delivery_id)
+					 SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS (
+					     SELECT 1 FROM monitor_delivered_facts WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ?
+					 ) ON CONFLICT(monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+				)
+				.run(tx, monitorId, originKey, factKey, revision, deliveryId, monitorId, originKey, factKey, revision)
+				.changes === 1;
+		if (!reserved) return false;
+		this.#db
+			.prepare(
+				`INSERT INTO monitor_delivery_facts (delivery_id, monitor_id, origin_key, fact_key, revision, admission)
+				 SELECT delivery_id, monitor_id, origin_key, fact_key, revision, admission FROM monitor_fact_reservations
+				 WHERE monitor_id = ? AND origin_key = ? AND fact_key = ? AND revision = ? AND delivery_id = ?
+				 ON CONFLICT(delivery_id, monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+			)
+			.run(tx, monitorId, originKey, factKey, revision, deliveryId);
+		return true;
 	}
 
 	/** Strict deduplicating enqueue used by composites: a reused id must name the same obligation. */
@@ -147,13 +199,53 @@ export class OutboxGroup {
 		this.#update(tx, deliveryId, "delivery_inflight", "inflight", row.attempts);
 	}
 
+	/** Cancel a queued notice whose obligation has resolved; never rewrite a posted or in-flight delivery. */
+	expirePending(tx: WriteTx, deliveryId: string): void {
+		if (this.get(deliveryId)?.state !== "pending") return;
+		this.#update(tx, deliveryId, "delivery_expired", "expired");
+		this.#releaseFacts(tx, deliveryId);
+	}
+
 	/** Terminal states are monotonic: late duplicate confirms/fails cannot rewrite them. */
 	confirm(tx: WriteTx, deliveryId: string): LedgerOutcome {
 		const row = this.get(deliveryId);
 		if (!row) return "unknown";
 		if (row.state === "confirmed" || row.state === "expired") return "already_terminal";
 		this.#update(tx, deliveryId, "delivery_confirmed", "confirmed");
+		// Use admission order, not ACK order: a late confirm must not undo a newer revision.
+		const recorded = this.#db
+			.prepare(
+				`INSERT INTO monitor_delivered_facts (monitor_id, origin_key, fact_key, revision, admission)
+				 SELECT monitor_id, origin_key, fact_key, revision, admission FROM monitor_delivery_facts
+				 WHERE delivery_id = ?
+				 ON CONFLICT(monitor_id, origin_key, fact_key) DO UPDATE
+				 SET revision = excluded.revision, admission = excluded.admission
+				 WHERE excluded.admission > monitor_delivered_facts.admission`,
+			)
+			.run(tx, deliveryId);
+		if (recorded.changes > 0) {
+			// Bound confirmed history per monitor. Pending obligations never count toward eviction.
+			const monitors = this.#db
+				.prepare("SELECT DISTINCT monitor_id FROM monitor_delivery_facts WHERE delivery_id = ?")
+				.all(deliveryId) as Array<{ monitor_id: string }>;
+			for (const { monitor_id } of monitors) {
+				this.#db
+					.prepare(
+						`DELETE FROM monitor_delivered_facts WHERE rowid IN (
+							SELECT rowid FROM monitor_delivered_facts WHERE monitor_id = ?
+							ORDER BY admission DESC LIMIT -1 OFFSET 4096
+						)`,
+					)
+					.run(tx, monitor_id);
+			}
+		}
+		this.#releaseFacts(tx, deliveryId);
+		this.onConfirmed?.(tx, deliveryId);
 		return "transitioned";
+	}
+
+	#releaseFacts(tx: WriteTx, deliveryId: string): void {
+		this.#db.prepare("DELETE FROM monitor_fact_reservations WHERE delivery_id = ?").run(tx, deliveryId);
 	}
 
 	fail(tx: WriteTx, deliveryId: string, ambiguous = false, reason?: string): LedgerOutcome {
@@ -167,6 +259,7 @@ export class OutboxGroup {
 				? "expired"
 				: "pending";
 		this.#update(tx, deliveryId, "delivery_failed", state, attempts, classifyDeliveryError(reason));
+		if (state === "expired") this.#releaseFacts(tx, deliveryId);
 		return "transitioned";
 	}
 
@@ -228,7 +321,10 @@ export class OutboxGroup {
 				"UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
 			)
 			.run(tx, expiredAt, before);
-		for (const row of rows) this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
+		for (const row of rows) {
+			this.#releaseFacts(tx, row.delivery_id);
+			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_expired");
+		}
 		return rows.map((row) => ({
 			deliveryId: row.delivery_id,
 			originKey: row.origin_key,
@@ -245,6 +341,7 @@ export class OutboxGroup {
 			)
 			.run(tx, new Date().toISOString(), deliveryId).changes;
 		if (changed !== 1) return [];
+		this.#restoreFactReservations(tx, deliveryId);
 		this.#journal.record(tx, "delivery", deliveryId, "delivery_requeued");
 		return [deliveryId];
 	}
@@ -261,8 +358,28 @@ export class OutboxGroup {
 				"UPDATE deliveries SET state = 'pending', attempts = 0, updated_at = ? WHERE state IN ('expired', 'failed_ambiguous', 'pending') AND updated_at >= ?",
 			)
 			.run(tx, new Date().toISOString(), since);
-		for (const row of rows) this.#journal.record(tx, "delivery", row.delivery_id, "delivery_requeued");
+		for (const row of rows) {
+			this.#restoreFactReservations(tx, row.delivery_id);
+			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_requeued");
+		}
 		return rows.map((row) => row.delivery_id);
+	}
+
+	/** Re-activate active reservations for a requeued delivery; association keeps its original admission. */
+	#restoreFactReservations(tx: WriteTx, deliveryId: string): void {
+		this.#db
+			.prepare(
+				`INSERT INTO monitor_fact_reservations (monitor_id, origin_key, fact_key, revision, delivery_id)
+				 SELECT f.monitor_id, f.origin_key, f.fact_key, f.revision, f.delivery_id
+				 FROM monitor_delivery_facts f
+				 WHERE f.delivery_id = ? AND NOT EXISTS (
+				     SELECT 1 FROM monitor_delivered_facts d
+				     WHERE d.monitor_id = f.monitor_id AND d.origin_key = f.origin_key
+				       AND d.fact_key = f.fact_key AND d.revision = f.revision
+				 )
+				 ON CONFLICT(monitor_id, origin_key, fact_key, revision) DO NOTHING`,
+			)
+			.run(tx, deliveryId);
 	}
 
 	getMany(deliveryIds: readonly string[]): DeliveryRow[] {
@@ -274,7 +391,9 @@ export class OutboxGroup {
 
 	prune(tx: WriteTx, deliveredOlderThanMs: number, now = Date.now()): number {
 		const ids = this.#db
-			.prepare("SELECT delivery_id FROM deliveries WHERE state = 'confirmed' AND updated_at < ?")
+			.prepare(
+				`SELECT delivery_id FROM deliveries WHERE state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}`,
+			)
 			.all(new Date(now - deliveredOlderThanMs).toISOString()) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);
 	}
@@ -363,16 +482,17 @@ export class OutboxGroup {
 			.all(Math.floor(nowMs / 1000)) as Array<{ origin_key: string; n: number; oldest_ms: number }>;
 	}
 
+	/** Confirmed non-reaction replies for one canonical origin, excluding deliveries already represented in context. */
 	confirmedConversation(
-		conversationId: string,
+		originKey: string,
 		floorAt: string,
 		limit: number,
 	): Array<{ created_at: string; payload_json: string }> {
 		return this.#db
 			.prepare(
-				"SELECT created_at, payload_json FROM deliveries WHERE state = 'confirmed' AND json_extract(payload_json, '$.origin.conversationId') = ? AND json_extract(payload_json, '$.reaction') IS NULL AND created_at >= ? AND NOT EXISTS (SELECT 1 FROM conversation_context WHERE conversation_context.message_id = 'post/' || deliveries.delivery_id) ORDER BY created_at DESC LIMIT ?",
+				"SELECT created_at, payload_json FROM deliveries WHERE origin_key = ? AND state = 'confirmed' AND json_extract(payload_json, '$.reaction') IS NULL AND created_at >= ? AND NOT EXISTS (SELECT 1 FROM conversation_context WHERE conversation_context.message_id = 'post/' || deliveries.delivery_id) ORDER BY created_at DESC LIMIT ?",
 			)
-			.all(conversationId, floorAt, limit) as Array<{ created_at: string; payload_json: string }>;
+			.all(originKey, floorAt, limit) as Array<{ created_at: string; payload_json: string }>;
 	}
 
 	unsettledTerminalDeliveryIds(): string[] {
@@ -382,6 +502,10 @@ export class OutboxGroup {
 			)
 			.all() as Array<{ delivery_id: string }>;
 		return rows.map((row) => row.delivery_id);
+	}
+
+	hasForTurn(turnId: string): boolean {
+		return this.#db.prepare("SELECT 1 FROM deliveries WHERE turn_id = ? LIMIT 1").get(turnId) != null;
 	}
 
 	terminalForTurns(turnIds: readonly string[]): Array<{ delivery_id: string; turn_id: string; state: string }> {
@@ -398,7 +522,7 @@ export class OutboxGroup {
 	sweep(tx: WriteTx, cutoffs: { deliveryCutoff: string; historyCutoff: string; batch: number }): number {
 		const ids = this.#db
 			.prepare(
-				"SELECT delivery_id FROM deliveries WHERE (state = 'confirmed' AND updated_at < ?) OR (state = 'expired' AND updated_at < ?) ORDER BY rowid LIMIT ?",
+				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE}) OR (state = 'expired' AND updated_at < ?)) ORDER BY rowid LIMIT ?`,
 			)
 			.all(cutoffs.deliveryCutoff, cutoffs.historyCutoff, cutoffs.batch) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);
@@ -414,8 +538,10 @@ export class OutboxGroup {
 	/** Make the outbox projection equal to the journaled snapshots; returns the number of rows rewritten. */
 	replayProjection(tx: WriteTx, deliveries: ReadonlyMap<string, JournalRows["delivery"] | null>): number {
 		const stale = staleJournalKeys("delivery", this.projectionRows(), deliveries);
-		for (const deliveryId of stale)
+		for (const deliveryId of stale) {
+			this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE delivery_id = ?").run(tx, deliveryId);
 			this.#db.prepare("DELETE FROM deliveries WHERE delivery_id = ?").run(tx, deliveryId);
+		}
 		for (const deliveryId of stale) {
 			const row = deliveries.get(deliveryId);
 			if (row)
@@ -440,8 +566,10 @@ export class OutboxGroup {
 	}
 
 	#delete(tx: WriteTx, rows: readonly { readonly delivery_id: string }[]): number {
+		const removeFacts = this.#db.prepare("DELETE FROM monitor_delivery_facts WHERE delivery_id = ?");
 		const remove = this.#db.prepare("DELETE FROM deliveries WHERE delivery_id = ?");
 		for (const row of rows) {
+			removeFacts.run(tx, row.delivery_id);
 			remove.run(tx, row.delivery_id);
 			this.#journal.record(tx, "delivery", row.delivery_id, "delivery_deleted");
 		}

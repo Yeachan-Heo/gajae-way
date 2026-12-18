@@ -306,23 +306,13 @@ export class BindingsGroup {
 		);
 	}
 
-	sessionRows(): Array<{
-		origin_ref_json: string | null;
-		created_at: string;
-		last_activity_at: string | null;
-		epoch: number;
-		last_bootstrapped_epoch: number;
-		bootstrap_applied_at: string | null;
-		bootstrap_sections_json: string;
-		bootstrap_byte_count: number;
-		bootstrap_truncated: number;
-		bootstrap_diagnostics_json: string;
-	}> {
-		return this.#db
-			.prepare(
-				"SELECT origin_ref_json, created_at, last_activity_at, epoch, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions ORDER BY created_at",
-			)
-			.all() as Array<{
+	/**
+	 * One page of session rows, oldest first, plus the matching total. Paged in
+	 * SQL: a home holds a row per conversation and lane, without bound (#814).
+	 */
+	sessionPage(page: { limit: number; offset: number; originKey?: string }): {
+		total: number;
+		rows: Array<{
 			origin_ref_json: string | null;
 			created_at: string;
 			last_activity_at: string | null;
@@ -334,6 +324,29 @@ export class BindingsGroup {
 			bootstrap_truncated: number;
 			bootstrap_diagnostics_json: string;
 		}>;
+	} {
+		const where = page.originKey === undefined ? "" : " WHERE origin_key = ?";
+		const filter = page.originKey === undefined ? [] : [page.originKey];
+		const total = (
+			this.#db.prepare(`SELECT COUNT(*) AS total FROM sessions${where}`).get(...filter) as { total: number }
+		).total;
+		const rows = this.#db
+			.prepare(
+				`SELECT origin_ref_json, created_at, last_activity_at, epoch, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions${where} ORDER BY created_at, origin_key LIMIT ? OFFSET ?`,
+			)
+			.all(...filter, page.limit, page.offset) as Array<{
+			origin_ref_json: string | null;
+			created_at: string;
+			last_activity_at: string | null;
+			epoch: number;
+			last_bootstrapped_epoch: number;
+			bootstrap_applied_at: string | null;
+			bootstrap_sections_json: string;
+			bootstrap_byte_count: number;
+			bootstrap_truncated: number;
+			bootstrap_diagnostics_json: string;
+		}>;
+		return { total, rows };
 	}
 
 	sessionIdentityRows(): Array<{
@@ -642,7 +655,8 @@ export class BindingsGroup {
 			if (job.jobId !== row.job_id) throw new Error("invalid lane job identity");
 			if (
 				!this.isQuarantined("work", job.jobId) &&
-				(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+				(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+					!["done", "aborted", "disposed"].includes(job.state))
 			)
 				openWork++;
 		}
@@ -1022,7 +1036,7 @@ export class BindingsGroup {
 								WHERE quarantine.kind = 'work' AND quarantine.subject_id = runtime.job_id
 							)
 					)
-				)) OR (state = 'pending' AND operation = 'session.close' AND created_at < ?)`,
+				)) OR (state = 'pending' AND operation IN ('session.close', 'session.close_if_idle') AND created_at < ?)`,
 			)
 			.run(tx, cutoff.completedBefore, JSON.stringify(BROKER_PROMPT_BUSY_REFUSAL), cutoff.pendingBefore).changes;
 	}
@@ -1052,7 +1066,12 @@ export class BindingsGroup {
 	}
 }
 
-export type BrokerOperationKind = "session.create" | "turn.prompt" | "session.close";
+/**
+ * `session.close` is the forced close; `session.close_if_idle` is the same broker op
+ * sent with `ifIdle: true`. Separate rows keep a replay from turning one kind into
+ * the other under a shared idempotency key.
+ */
+export type BrokerOperationKind = "session.create" | "turn.prompt" | "session.close" | "session.close_if_idle";
 
 /** Normalized authenticated control refusal, never an accepted prompt receipt. */
 export const BROKER_PROMPT_BUSY_REFUSAL = { ok: false, error: { code: "busy" } } as const;

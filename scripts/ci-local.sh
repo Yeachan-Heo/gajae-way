@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Local replica of .github/workflows/build.yml.
+# Local replica of the shared main and dev CI gates.
 #
 # Exists because hosted Actions runs for this private repo currently fail before
 # any step executes (billing block, see issue #78): every job reports steps=0
@@ -25,7 +25,7 @@ run() {
 	fi
 }
 
-expected_bun="$(grep -o 'bun-version: [0-9.]*' .github/workflows/build.yml | head -1 | awk '{print $2}')"
+expected_bun="$(grep -o 'bun-version: [0-9.]*' .github/workflows/ci.yml | head -1 | awk '{print $2}')"
 actual_bun="$(bun --version 2>/dev/null || echo missing)"
 printf 'bun: workflow pins %s, local has %s\n' "${expected_bun:-unknown}" "$actual_bun"
 if [ -n "${expected_bun:-}" ] && [ "$expected_bun" != "$actual_bun" ]; then
@@ -33,6 +33,7 @@ if [ -n "${expected_bun:-}" ] && [ "$expected_bun" != "$actual_bun" ]; then
 fi
 
 run "bun install --frozen-lockfile" bun install --frozen-lockfile
+run "CI workflow checks" bun test scripts/ci-workflows.test.ts
 run "biome ci packages/" bunx biome ci packages/
 run "tsc --noEmit" bunx tsc --noEmit -p tsconfig.json
 run "bun test packages/" env GAJAEWAY_E2E_GJC=0 bun test packages/

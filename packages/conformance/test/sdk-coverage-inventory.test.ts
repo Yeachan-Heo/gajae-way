@@ -26,6 +26,8 @@ const GJC_VENDOR_OPS = new Set([
 	"session.resume",
 	"session.last_assistant",
 	"session.close",
+	// Broker-operation journal kind for gjc's `session.close` sent with `ifIdle: true`.
+	"session.close_if_idle",
 	"session.get_endpoint",
 ]);
 
@@ -65,6 +67,11 @@ function harvest(pattern: RegExp): Set<string> {
 }
 
 describe("sdk-coverage-inventory", () => {
+	test("internal agent-run notices are not SDK events", () => {
+		expect(EVENTS_V01).not.toContain("gateway.notice.agent_run");
+		expect(EVENTS_V01).not.toContain("notice.agent_run");
+	});
+
 	test("every catalog verb is implemented by the gateway", () => {
 		const referenced = harvest(VERB_LITERAL_RE);
 		const missing = VERBS_V01.filter((verb) => !referenced.has(verb));

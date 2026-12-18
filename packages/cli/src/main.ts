@@ -1,22 +1,28 @@
 #!/usr/bin/env bun
 
-import { isAbsolute, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 
 import type {
 	MonitorEventOperatorResult,
 	MonitorEventRecord,
+	MonitorInvalidRecord,
 	MonitorRecord,
 	MonitorScheduleProjection,
-	MonitorSpec,
+	MonitorUpdateParams,
 	OpsCycleParams,
 	OpsCycleResult,
 	OpsDeliveriesParams,
 	OpsDeliveriesResult,
+	OpsHoldsResult,
 	OpsSloParams,
 	OpsSloResult,
+	SessionListParams,
+	SessionListResult,
 	WorkDirectiveResult,
 	WorkJobsParams,
 	WorkJobsResult,
+	WorkProgressParams,
+	WorkProgressResult,
 	WorkRetireResult,
 	WorkRunResult,
 	WorkStartParams,
@@ -24,11 +30,21 @@ import type {
 	WorkStatusResult,
 	WorkSteerResult,
 } from "@gajae-gateway/protocol";
-import { LOOPBACK_ORIGIN, OPS_CYCLE_MAX_LIMIT, originKey, WORK_JOBS_MAX_LIMIT } from "@gajae-gateway/protocol";
-
+import {
+	isWorkRefusalCause,
+	LOOPBACK_ORIGIN,
+	OPS_CYCLE_MAX_LIMIT,
+	OPS_HOLDS_MAX_LIMIT,
+	originKey,
+	ProtocolError,
+	SESSION_LIST_MAX_LIMIT,
+	WORK_JOBS_MAX_LIMIT,
+	WORK_PROGRESS_MAX_LIMIT,
+} from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
 
+import type { GjcInstallRunner } from "./gjc-install";
 import {
 	columnNames,
 	type ListOptions,
@@ -50,15 +66,67 @@ import {
 	renderRestartReceipt,
 	runRestartStack,
 } from "./restart-stack";
-import { type InstallServicesOptions, installServices, type ServicePlatform, serviceUsage } from "./services";
+import {
+	type InstallServicesOptions,
+	installPinnedGjcForServices,
+	installServices,
+	type ServicePlatform,
+	servicePinManifest,
+	serviceUsage,
+} from "./services";
 import { type RunSetupOptions, runSetup } from "./setup";
-import { parseUpdateArgs, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type UpdateDeps } from "./update";
+
+/**
+ * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
+ * Use this to sanitize untrusted error messages before logging to prevent control-character smuggling.
+ */
+function stripControlCharacters(value: string): string {
+	let stripped = "";
+	for (const character of value) {
+		const code = character.codePointAt(0) ?? 0;
+		if ((code >= 0 && code <= 0x1f) || code === 0x7f) {
+			stripped += " ";
+		} else {
+			stripped += character;
+		}
+	}
+	return stripped;
+}
 
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number } = {},
+	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
 ): Promise<GajaewayClient> {
 	return GajaewayClient.connectSocketWithBackoff(path, { ...options, deadlineMs: 30_000 });
+}
+
+function successorRefusalMessage(error: unknown): string | undefined {
+	if (!(error instanceof ProtocolError) || error.code !== "invalid_params") return undefined;
+	const detail = error.detail;
+	if (typeof detail !== "object" || detail === null || Array.isArray(detail) || !("reasonCode" in detail))
+		return undefined;
+	const reason = detail.reasonCode;
+	if (error.message === "isolated successor refused") {
+		switch (reason) {
+			case "successor_name_already_bound":
+			case "successor_source_changed":
+			case "successor_already_authorized":
+			case "successor_repository_mismatch":
+			case "successor_request_mismatch":
+			case "successor_report_owner_mismatch":
+			case "successor_requires_missing_execution_end":
+				return `${error.message}: ${reason}`;
+		}
+	}
+	if (
+		error.message === "successor already designated; inspect the original linked lane" &&
+		reason === "successor_already_authorized"
+	)
+		return `${error.message}: successor_already_authorized`;
+	if (error.message === "successor checkout does not match the reviewed commit" && reason === "successor_base_mismatch")
+		return `${error.message}: successor_base_mismatch`;
+	return undefined;
 }
 
 export function socketPath(home = process.env.GAJAEWAY_HOME): string {
@@ -88,7 +156,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -113,7 +181,9 @@ function gatewayHome(): string {
 }
 
 export interface MainOptions {
-	readonly services?: Pick<InstallServicesOptions, "loginPathRunner" | "writeFile">;
+	readonly services?: Pick<InstallServicesOptions, "loginPathRunner" | "writeFile"> & {
+		gjcInstallRunner?: GjcInstallRunner;
+	};
 	/** Test seams for `setup`: the platform fetch and the prompter. */
 	readonly setup?: Pick<RunSetupOptions, "fetch" | "prompter" | "env" | "binDir" | "runBrokerAgent">;
 	/** Test seams for `ops restart-stack`; the real path spawns the service manager. */
@@ -179,7 +249,7 @@ function parseMonitorUpdateArgs(args: readonly string[]): ParsedMonitorUpdateArg
 	const [monitorId, ...options] = args;
 	if (!monitorId || monitorId.startsWith("--") || options.length === 0) throw new Error(MONITOR_UPDATE_USAGE);
 
-	let jsonPatch: Partial<MonitorSpec> | undefined;
+	let jsonPatch: Omit<MonitorUpdateParams, "monitorId"> | undefined;
 	let schedule: string | undefined;
 	let enabled: boolean | undefined;
 	for (let i = 0; i < options.length; i++) {
@@ -195,7 +265,7 @@ function parseMonitorUpdateArgs(args: readonly string[]): ParsedMonitorUpdateArg
 				throw new Error(MONITOR_UPDATE_USAGE);
 			}
 			if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error(MONITOR_UPDATE_USAGE);
-			jsonPatch = parsed as Partial<MonitorSpec>;
+			jsonPatch = parsed as Omit<MonitorUpdateParams, "monitorId">;
 		} else if (option === "--schedule") {
 			const value = options[++i];
 			if (schedule !== undefined || !value || value.startsWith("--")) throw new Error(MONITOR_UPDATE_USAGE);
@@ -320,6 +390,8 @@ const OPS_CYCLE_PAGING_UNSUPPORTED =
 	"ops.cycle paging is unsupported by the running gateway; restart the gateway after updating it";
 const OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED =
 	"ops.cycle monitor failure diagnostics are unsupported by the running gateway; restart the gateway after updating it";
+const OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED =
+	"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it";
 
 function hasCyclePagingMetadata(cycle: OpsCycleResult): boolean {
 	return (
@@ -334,9 +406,14 @@ function requireCycleMonitorFailureDiagnostics(cycle: OpsCycleResult): void {
 	if (!Array.isArray(cycle.monitorFailures)) throw new Error(OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED);
 }
 
+function requireCycleInboxReconciliationDiagnostics(cycle: OpsCycleResult): void {
+	if (!Array.isArray(cycle.inboxReconciliations)) throw new Error(OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED);
+}
+
 export function renderCycle(cycle: OpsCycleResult): string[] {
 	if (!hasCyclePagingMetadata(cycle)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 	requireCycleMonitorFailureDiagnostics(cycle);
+	requireCycleInboxReconciliationDiagnostics(cycle);
 	const lines: string[] = [];
 	lines.push(`phase: ${cycle.phase}`);
 	if (cycle.gates.length > 0) lines.push(`gates: ${cycle.gates.join(", ")}`);
@@ -395,9 +472,16 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 	if ((cycle as Partial<OpsCycleResult>).silentOrigins === undefined)
 		lines.push("origin silence: not reported by the running gateway");
 	else if (cycle.silentOrigins.length === 0) lines.push("origin silence: none");
-	for (const silent of cycle.silentOrigins ?? [])
+	for (const silent of cycle.silentOrigins ?? []) {
+		let silentLine = `origin silent: ${silent.originKey} unanswered=${silent.unanswered} oldest=${Math.floor(silent.oldestPendingAgeMs / 60_000)}m reason=${silent.holdReason}${silent.blockingOpRef ? ` op=${silent.blockingOpRef}` : ""}`;
+		if (silent.pendingLaneReports && silent.pendingLaneReports > 0 && silent.oldestLaneReportAgeMs !== undefined) {
+			silentLine += ` laneReports=${silent.pendingLaneReports} oldestLaneReport=${Math.floor(silent.oldestLaneReportAgeMs / 60_000)}m`;
+		}
+		lines.push(silentLine);
+	}
+	for (const item of cycle.inboxReconciliations)
 		lines.push(
-			`origin silent: ${silent.originKey} unanswered=${silent.unanswered} oldest=${Math.floor(silent.oldestPendingAgeMs / 60_000)}m reason=${silent.holdReason}${silent.blockingOpRef ? ` op=${silent.blockingOpRef}` : ""}`,
+			`inbox reconciliation: ${item.originKey} message=${item.messageId} epoch=${item.sourceEpoch} op=${item.opRef} outcome=${item.outcome} reason=${item.reason} checked=${item.checkedAt} owner=${item.owner ?? "unconfigured"} semanticCompletion=${item.semanticCompletion}${item.intervention ? ` next=${item.intervention}` : ""}`,
 		);
 	if (cycle.monitorAuthoringLost.length > 0)
 		lines.push(
@@ -456,12 +540,13 @@ export function sloExitCode(result: OpsSloResult): number {
 }
 
 const OPS_USAGE =
-	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
+	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|holds [--offset N] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
 
-const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--json]";
+const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json] (1-300 seconds)";
 
-function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; json: boolean } {
+function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; json: boolean; waitMs: number } {
 	const params: { limit?: number; offset?: number } = {};
+	let waitMs = 0;
 	const seen = new Set<string>();
 	let json = false;
 	for (let index = 0; index < args.length; index++) {
@@ -471,7 +556,7 @@ function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; j
 			json = true;
 			continue;
 		}
-		if (flag !== "--limit" && flag !== "--offset") throw new Error(OPS_CYCLE_USAGE);
+		if (flag !== "--limit" && flag !== "--offset" && flag !== "--wait") throw new Error(OPS_CYCLE_USAGE);
 		if (seen.has(flag)) throw new Error(OPS_CYCLE_USAGE);
 		seen.add(flag);
 		const value = args[++index];
@@ -481,9 +566,49 @@ function parseOpsCycleArgs(args: readonly string[]): { params: OpsCycleParams; j
 		if (flag === "--limit") {
 			if (number < 1 || number > OPS_CYCLE_MAX_LIMIT) throw new Error(OPS_CYCLE_USAGE);
 			params.limit = number;
+		} else if (flag === "--wait") {
+			if (number < 1 || number > 300) throw new Error(OPS_CYCLE_USAGE);
+			waitMs = number * 1000;
 		} else params.offset = number;
 	}
-	return { params, json };
+	return { params, json, waitMs };
+}
+
+async function readCycle(client: GajaewayClient, params: OpsCycleParams, waitMs: number): Promise<OpsCycleResult> {
+	async function snapshot() {
+		const result = await client.opsCycle(params);
+		if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
+		requireCycleMonitorFailureDiagnostics(result);
+		requireCycleInboxReconciliationDiagnostics(result);
+		return result;
+	}
+	let result = await snapshot();
+	if (!waitMs || !cycleExitCode(result)) return result;
+
+	// Boot reconciliation runs asynchronously. Bound even a stalled follow-up
+	// request; on expiry report the last gated snapshot, never a synthetic pass.
+	const deadline = performance.now() + waitMs;
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<undefined>((resolve) => {
+		timer = setTimeout(() => resolve(undefined), waitMs);
+	});
+	try {
+		while (cycleExitCode(result)) {
+			// A fractional final sleep can round down and spin requests until expiry.
+			if (deadline - performance.now() <= 500) {
+				await expired;
+				break;
+			}
+			await Bun.sleep(500);
+			if (performance.now() >= deadline) break;
+			const next = await Promise.race([snapshot(), expired]);
+			if (!next || performance.now() >= deadline) break;
+			result = next;
+		}
+		return result;
+	} finally {
+		clearTimeout(timer);
+	}
 }
 
 function parseOpsSloArgs(args: readonly string[]): { params: OpsSloParams; json: boolean } {
@@ -553,6 +678,74 @@ function parseWorkJobsArgs(args: readonly string[], usage: string): WorkJobsPara
 		params[key] = number;
 	}
 	return params;
+}
+
+/**
+ * `work status <name> [--progress [--limit N] [--json]]`. Undefined for the
+ * plain durable status; anything else after the name is a usage error.
+ */
+function parseWorkProgressArgs(args: readonly string[], usage: string): { limit?: number; json: boolean } | undefined {
+	if (args.length === 0) return undefined;
+	let progress = false;
+	let json = false;
+	let limit: number | undefined;
+	for (let index = 0; index < args.length; index++) {
+		const flag = args[index];
+		if (flag === "--progress" && !progress) progress = true;
+		else if (flag === "--json" && !json) json = true;
+		else if (flag === "--limit" && limit === undefined) {
+			const value = args[++index];
+			if (value === undefined || !/^\d+$/.test(value)) throw new Error(usage);
+			limit = Number(value);
+			if (!Number.isSafeInteger(limit) || limit < 1 || limit > WORK_PROGRESS_MAX_LIMIT) throw new Error(usage);
+		} else throw new Error(usage);
+	}
+	if (!progress) throw new Error(usage);
+	return { ...(limit === undefined ? {} : { limit }), json };
+}
+
+/** One line per item; the current state comes last so a tail-truncated shell still shows it. */
+export function renderWorkProgress(result: WorkProgressResult): string[] {
+	const oneLine = (text: string) =>
+		text
+			.replace(/\s+/g, " ")
+			.replace(/[\p{Cc}\p{Cf}]/gu, (char) => `\\u{${(char.codePointAt(0) ?? char.charCodeAt(0)).toString(16)}}`)
+			.trim();
+	const call = (tool: WorkProgressResult["toolCalls"][number]) =>
+		`${oneLine(tool.name)}${tool.intent ? ` ${JSON.stringify(oneLine(tool.intent))}` : ""}`;
+	const attempt = result.attempt
+		? ` attempt=${result.attempt.opRef} started=${result.attempt.startedAt}${result.attempt.endedAt ? ` ended=${result.attempt.endedAt} end=${result.attempt.endState ?? "-"}` : ""}`
+		: "";
+	const lines = [`lane ${result.name}: ${result.state} session=${result.sessionId || "-"}${attempt}`];
+	const transcript = result.transcript;
+	if (transcript.status === "unavailable") lines.push(`transcript: unavailable (${transcript.reason})`);
+	else
+		lines.push(
+			`transcript: ${transcript.bytes}B, read last ${transcript.scannedBytes}B${transcript.complete ? "" : " (scan limit reached)"}${transcript.skippedRows > 0 ? `, ${transcript.skippedRows} rows skipped` : ""}`,
+		);
+	if (result.toolCalls.length > 0) {
+		lines.push("tool calls (oldest first):");
+		for (const tool of result.toolCalls) lines.push(`  ${tool.at ?? "-"} ${tool.status} ${call(tool)}`);
+	}
+	if (result.assistantTexts.length > 0) {
+		lines.push("assistant (oldest first):");
+		for (const text of result.assistantTexts) lines.push(`  ${text.at ?? "-"} ${oneLine(text.text)}`);
+	}
+	lines.push(`turn started: ${result.turnStartedAt ?? "-"}`);
+	lines.push(
+		result.toolInFlight
+			? result.toolInFlight.status === "unknown"
+				? `now running: unknown (unproven) ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
+				: `now running: ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
+			: transcript.status !== "ok"
+				? "now running: unknown (transcript unavailable)"
+				: !transcript.complete
+					? "now running: unknown (transcript scan incomplete)"
+					: transcript.skippedRows > 0 || result.toolCalls.some((tool) => tool.status === "unknown")
+						? "now running: unknown (skipped transcript rows)"
+						: "now running: no tool call",
+	);
+	return lines;
 }
 
 export function renderDeliveries(result: OpsDeliveriesResult): string[] {
@@ -626,6 +819,13 @@ async function chat(socket: string): Promise<void> {
 	}
 }
 
+export interface PollMemoryOpClock {
+	/** Epoch ms used for the CLI wait deadline. Defaults to Date.now. */
+	readonly now?: () => number;
+	/** Wait between status polls. Defaults to setTimeout. */
+	readonly sleep?: (ms: number) => Promise<void>;
+}
+
 /**
  * Poll for memory operation completion. Memory operations (audit, autolink) are
  * long-running and return an opRef immediately; this function polls for the result.
@@ -636,11 +836,14 @@ export async function pollMemoryOp(
 	opRef: string,
 	maxWaitMs = 300_000, // 5 min default CLI timeout
 	pollIntervalMs = 1_000,
+	clock: PollMemoryOpClock = {},
 ): Promise<{ status: "completed" | "failed" | "still_running"; elapsedMs: number; result?: unknown; error?: string }> {
-	const startTime = Date.now();
+	const now = clock.now ?? Date.now;
+	const sleep = clock.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+	const startTime = now();
 	let operationElapsedMs = 0;
 
-	while (Date.now() - startTime < maxWaitMs) {
+	while (now() - startTime < maxWaitMs) {
 		const status = await client.request<{
 			status: "pending" | "completed" | "failed";
 			elapsedMs: number;
@@ -658,11 +861,11 @@ export async function pollMemoryOp(
 		}
 
 		// Wait before polling again
-		await new Promise((resolve) => setTimeout(resolve, pollIntervalMs));
+		await sleep(pollIntervalMs);
 	}
 
 	// CLI wait expired, but operation may still be running on the server
-	const waitedMs = Date.now() - startTime;
+	const waitedMs = now() - startTime;
 	console.error(
 		`memory operation still running (${Math.round(operationElapsedMs / 1000)}s operation elapsed; CLI wait ended after ${Math.round(waitedMs / 1000)}s).\nCheck status: gajaeway memory status ${opRef}`,
 	);
@@ -683,7 +886,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 	try {
 		switch (parsed.command) {
 			case "status": {
-				const client = await connectGatewaySocket(parsed.socket);
+				// A socket accepted during restart can go silent before hello completes.
+				// Leave room to reconnect without retrying or shortening gateway.status.
+				const client = await connectGatewaySocket(parsed.socket, { negotiationTimeoutMs: 10_000 });
 				try {
 					console.log(JSON.stringify(await client.status()));
 				} finally {
@@ -711,40 +916,60 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			// Flag validation happens before the socket connect so a bad
 			// `--fields`/`--limit` fails fast without a running gateway.
 			case "sessions": {
-				const listOptions =
-					parsed.rest[0] === "list" ? parseListOptions(parsed.rest.slice(1), SESSION_COLUMNS) : undefined;
+				const [command, selector] = parsed.rest;
+				const sessionsUsage = `usage: gajaeway sessions list [--json] [--fields ${columnNames(SESSION_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <originKey-or-index>`;
+				// The gateway pages and filters (#814): the unpaged list outgrew the
+				// 1 MiB frame, so a client-side --limit could never make it fit.
+				let listOptions: ListOptions | undefined;
+				let params: SessionListParams;
+				if (command === "list") {
+					listOptions = parseListOptions(parsed.rest.slice(1), SESSION_COLUMNS);
+					if (listOptions.limit !== undefined && (listOptions.limit < 1 || listOptions.limit > SESSION_LIST_MAX_LIMIT))
+						throw new Error(`--limit expects 1..${SESSION_LIST_MAX_LIMIT}\n${sessionsUsage}`);
+					// Explicit offset zero opts into paging even for a bare `sessions list`.
+					params = {
+						...(listOptions.limit === undefined ? {} : { limit: listOptions.limit }),
+						...(listOptions.limit !== undefined && listOptions.offset === 0 ? {} : { offset: listOptions.offset }),
+					};
+				} else if (command === "inspect" && selector && parsed.rest.length === 2) {
+					const index = Number(selector);
+					if (Number.isInteger(index) && index < 0) throw new Error(`Unknown session: ${selector}`);
+					params = Number.isInteger(index) ? { limit: 1, offset: index } : { limit: 1, originKey: selector };
+				} else throw new Error(sessionsUsage);
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
-					const result = await client.request<{
-						sessions: Array<{
-							origin: Parameters<typeof originKey>[0];
-							epoch: number;
-							createdAt: string;
-							lastActivityAt: string | null;
-							bootstrap: {
-								epoch: number;
-								pending: boolean;
-								appliedAt: string | null;
-								includedSections: string[];
-								byteCount: number;
-								truncated: boolean;
-								diagnostics: string[];
-							};
-						}>;
-					}>("session.list");
-					const [command, selector] = parsed.rest;
+					const result = await client.request<SessionListResult>("session.list", params);
+					if (
+						!Number.isSafeInteger(result.total) ||
+						!Number.isSafeInteger(result.offset) ||
+						result.offset !== (params.offset ?? 0) ||
+						!Array.isArray(result.sessions)
+					)
+						throw new Error(
+							"Gateway does not support session paging; restart the gateway before listing or inspecting sessions",
+						);
 					if (command === "list") {
-						const options = listOptions as ListOptions;
-						for (const line of renderList(SESSION_COLUMNS, result.sessions satisfies SessionListRow[], options, {
-							key: "sessions",
-							result,
-						}))
+						for (const line of renderList(
+							SESSION_COLUMNS,
+							result.sessions satisfies readonly SessionListRow[],
+							listOptions as ListOptions,
+							{ key: "sessions", result, serverPageOffset: result.offset },
+						))
 							console.log(line);
-					} else if (command === "inspect" && selector) {
-						const index = Number(selector);
-						const session = Number.isInteger(index)
-							? result.sessions[index]
-							: result.sessions.find((candidate) => originKey(candidate.origin) === selector);
+						const shownEnd = result.offset + result.sessions.length;
+						if (result.sessions.length === 0 && result.total > 0)
+							console.error(`sessions: none at offset ${result.offset} of ${result.total}`);
+						else if (result.offset > 0 || shownEnd < result.total)
+							console.error(
+								`sessions ${result.offset + 1}-${shownEnd} of ${result.total}${shownEnd < result.total ? ` (next: --offset ${shownEnd})` : ""}`,
+							);
+					} else {
+						const session = result.sessions[0];
+						if (
+							result.sessions.length > 1 ||
+							(params.originKey && session && originKey(session.origin) !== params.originKey)
+						)
+							throw new Error("Gateway did not honor the session inspection filter; restart the gateway");
 						if (!session) throw new Error(`Unknown session: ${selector}`);
 						console.log(`origin: ${originKey(session.origin)}`);
 						console.log(`epoch: ${session.epoch}`);
@@ -757,10 +982,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						console.log(`bootstrapBytes: ${session.bootstrap.byteCount}`);
 						console.log(`bootstrapTruncated: ${session.bootstrap.truncated}`);
 						console.log(`bootstrapDiagnostics: ${session.bootstrap.diagnostics.join(", ") || "-"}`);
-					} else
-						throw new Error(
-							`usage: gajaeway sessions list [--json] [--fields ${columnNames(SESSION_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <originKey-or-index>`,
-						);
+					}
 				} finally {
 					await client.close();
 				}
@@ -770,7 +992,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, path] = parsed.rest;
 				if (
 					command === undefined ||
-					!["backup", "deliveries", "redeliver", "integrity", "slo", "cycle", "restart-stack"].includes(command)
+					!["backup", "deliveries", "holds", "redeliver", "integrity", "slo", "cycle", "restart-stack"].includes(
+						command,
+					)
 				)
 					throw new Error(`unknown ops command: ${command ?? "(missing)"}\n${OPS_USAGE}`);
 				const deliveries = command === "deliveries" ? parseOpsDeliveriesArgs(parsed.rest.slice(1)) : undefined;
@@ -785,6 +1009,20 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const home = gatewayHome();
 					const flag = parsed.rest[1];
 					if (flag === "--run" && parsed.rest.length === 3 && parsed.rest[2]) {
+						// Resolve the gjc version to pin after broker restart: the explicit
+						// env override wins, otherwise read the release manifest's pin.
+						let gjcVersionToPinAfterBrokerRestart = process.env.GAJAEWAY_GJC_VERSION_TO_PIN;
+						if (gjcVersionToPinAfterBrokerRestart === undefined) {
+							const binDir = process.env.GAJAEWAY_BIN_DIR;
+							if (binDir !== undefined) {
+								try {
+									gjcVersionToPinAfterBrokerRestart = await readPinnedGjcVersion(join(binDir, "package.json"));
+								} catch {
+									// Without a readable release manifest, restart without a pin flip.
+								}
+							}
+						}
+
 						const receipt = await runRestartStack({
 							...options.restartStack?.run,
 							home,
@@ -793,6 +1031,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
 								? {}
 								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
+							...(gjcVersionToPinAfterBrokerRestart === undefined ? {} : { gjcVersionToPinAfterBrokerRestart }),
 						});
 						for (const line of renderRestartReceipt(receipt)) console.log(line);
 						if (receipt.state !== "ok") process.exitCode = 1;
@@ -826,6 +1065,72 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					} else throw new Error(usage);
 					break;
 				}
+				if (command === "holds") {
+					const rest = parsed.rest.slice(1);
+					const params: { offset?: number; limit?: number } = {};
+					const seen = new Set<string>();
+					let valid = true;
+					for (let index = 0; index < rest.length; index++) {
+						const flag = rest[index]!;
+						if (seen.has(flag)) {
+							valid = false;
+							break;
+						}
+						seen.add(flag);
+						if (flag === "--json") continue;
+						if (flag !== "--offset" && flag !== "--limit") {
+							valid = false;
+							break;
+						}
+						const value = rest[++index];
+						const number = Number(value);
+						if (
+							!value ||
+							!/^\d+$/.test(value) ||
+							!Number.isSafeInteger(number) ||
+							(flag === "--limit" && (number < 1 || number > OPS_HOLDS_MAX_LIMIT))
+						) {
+							valid = false;
+							break;
+						}
+						if (flag === "--offset") params.offset = number;
+						else params.limit = number;
+					}
+					const json = seen.has("--json");
+					if (!valid) {
+						console.error("usage: gajaeway ops holds [--offset N] [--limit N] [--json] (limit 1-20)");
+						process.exitCode = USAGE_EXIT_CODE;
+						break;
+					}
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const result = await client.request<OpsHoldsResult>("ops.holds", params);
+						if (json) {
+							console.log(JSON.stringify(result));
+							break;
+						}
+						const holds = result.holds;
+						if (holds.length === 0) {
+							console.log(result.nextOffset === undefined ? "holds: none" : "holds: none in this page");
+						}
+						if (holds.length > 0)
+							console.log("ORIGIN                                      OPREF  STATE     HELD      DRAIN");
+						for (const hold of holds) {
+							const held = hold.heldForMs === undefined ? "-" : `${Math.round(hold.heldForMs / 60_000)}m`;
+							const drain = hold.wouldBlockDrain ? "blocks-drain" : "exempt";
+							console.log(
+								`${hold.originKey.padEnd(43)} ${hold.opRef.padEnd(30)} ${String(hold.turnState ?? "-").padEnd(9)} ${held.padEnd(9)} ${drain}${hold.parked ? " parked" : ""}`,
+							);
+						}
+						if (result.nextOffset !== undefined)
+							console.log(
+								`continue: gajaeway ops holds --offset ${result.nextOffset}${params.limit === undefined ? "" : ` --limit ${params.limit}`}`,
+							);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				let redeliverParams: { deliveryId: string } | { since: string } | undefined;
 				if (command === "redeliver") {
 					if (parsed.rest.length === 2 && path && path !== "--since") redeliverParams = { deliveryId: path };
@@ -849,9 +1154,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						console.log(JSON.stringify(await client.request("ops.redeliver", redeliverParams)));
 					else if (command === "integrity") console.log(JSON.stringify(await client.request("ops.integrity")));
 					else if (cycle) {
-						const result = await client.opsCycle(cycle.params);
-						if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
-						requireCycleMonitorFailureDiagnostics(result);
+						const result = await readCycle(client, cycle.params, cycle.waitMs);
 						if (cycle.json) console.log(JSON.stringify(result));
 						else for (const line of renderCycle(result)) console.log(line);
 						// Fail-closed: a gated/degraded cycle exits non-zero even though the
@@ -942,16 +1245,65 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
-					if (command === "add" && args[0] === "--json" && args[1])
-						console.log(JSON.stringify(await client.request("monitor.add", JSON.parse(args[1]))));
-					else if (command === "update" && update)
-						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", update.params)));
-					else if (command === "list") {
+					if (command === "add" && args[0] === "--json" && args[1]) {
+						const spec = JSON.parse(args[1]) as {
+							continuousCoverage?: unknown;
+							changeOnlyPolicy?: unknown;
+							publication?: unknown;
+						};
+						if (spec?.continuousCoverage === true && !client.negotiatedCapabilities.includes("monitor.coverage"))
+							throw new Error(
+								"gateway does not support continuousCoverage (missing capability monitor.coverage); restart it on a newer build first",
+							);
+						if (spec?.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
+							throw new Error(
+								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
+							);
+						if (
+							spec !== null &&
+							typeof spec === "object" &&
+							Object.hasOwn(spec, "publication") &&
+							!client.negotiatedCapabilities.includes("monitor.publication")
+						)
+							throw new Error(
+								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
+						console.log(JSON.stringify(await client.request("monitor.add", spec)));
+					} else if (command === "update" && update) {
+						const params = update.params as { changeOnlyPolicy?: unknown; publication?: unknown };
+						if (params.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
+							throw new Error(
+								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
+							);
+						if (
+							params !== null &&
+							typeof params === "object" &&
+							Object.hasOwn(params, "publication") &&
+							!client.negotiatedCapabilities.includes("monitor.publication")
+						)
+							throw new Error(
+								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
+						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", params)));
+					} else if (command === "list") {
 						const options = listOptions as ListOptions;
 						const result = await client.request<{
 							monitors: MonitorRecord[];
 							schedules: Record<string, MonitorScheduleProjection>;
+							invalid?: MonitorInvalidRecord[];
 						}>("monitor.list");
+						for (const bad of result.invalid ?? []) {
+							const escapedId = stripControlCharacters(bad.monitorId);
+							const escapedName = stripControlCharacters(bad.name);
+							const escapedReason = stripControlCharacters(bad.reason);
+							console.error(
+								`invalid monitor ${escapedId} (${escapedName})${bad.loadable ? "" : " does not run"}: ${escapedReason}. ${
+									bad.loadable
+										? `Fix it with: gajaeway monitors update ${escapedId} --schedule "<five-field cron>"`
+										: `Remove it with: gajaeway monitors remove ${escapedId}`
+								}`,
+							);
+						}
 						const rows: MonitorListRow[] = result.monitors.map((monitor) => ({
 							monitor,
 							schedule: result.schedules[monitor.monitorId] ?? null,
@@ -995,7 +1347,56 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+				if (command === "dispose") {
+					const [name, ...flags] = args;
+					const values: Record<string, string> = {};
+					let dryRun = false;
+					const disposeUsage =
+						"usage: gajaeway work dispose <name> --op-ref REF --reason TEXT --evidence REF --key KEY [--dry-run]";
+					if (!name || name.startsWith("--")) throw new Error(disposeUsage);
+					for (let i = 0; i < flags.length; i++) {
+						const flag = flags[i];
+						if (flag === "--dry-run" && !dryRun) {
+							dryRun = true;
+							continue;
+						}
+						const value = flags[i + 1];
+						if (
+							!flag ||
+							!value ||
+							!["--op-ref", "--reason", "--evidence", "--key"].includes(flag) ||
+							values[flag] !== undefined ||
+							!value.trim() ||
+							value.startsWith("--")
+						)
+							throw new Error(disposeUsage);
+						values[flag] = value;
+						i++;
+					}
+					const opRef = values["--op-ref"],
+						reason = values["--reason"],
+						evidence = values["--evidence"],
+						key = values["--key"];
+					if (!opRef || !reason || !evidence || !key) throw new Error(disposeUsage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const result = await client.request("work.dispose", {
+							name,
+							opRef,
+							reason,
+							evidence,
+							key,
+							dryRun,
+							...(callerSessionId ? { callerSessionId } : {}),
+						});
+						console.log(JSON.stringify(result, null, 2));
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "directive") {
 					const [action, ...rest] = args;
 					const text = rest.join(" ").trim();
@@ -1030,16 +1431,50 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				if (command === "status" || command === "steer") {
 					const name = args[0];
 					const text = args.slice(1).join(" ").trim();
+					// `status --progress` is the read-only question path (work.progress);
+					// `steer` is the only path that reaches the lane. They never share a verb.
+					const progress = command === "status" ? parseWorkProgressArgs(args.slice(1), usage) : undefined;
 					if (
 						!name ||
 						!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ||
-						(command === "status" ? args.length !== 1 : !text || args.slice(1).some((arg) => arg.startsWith("--")))
+						(command === "steer" && (!text || args.slice(1).some((arg) => arg.startsWith("--"))))
 					)
 						throw new Error(usage);
 					const client = await connectGatewaySocket(parsed.socket);
 					try {
-						if (command === "status") {
-							console.log(JSON.stringify(await client.request<WorkStatusResult>("work.status", { name })));
+						if (progress) {
+							const result = await client.request<WorkProgressResult>("work.progress", {
+								name,
+								operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+								...(progress.limit === undefined ? {} : { limit: progress.limit }),
+							} satisfies WorkProgressParams);
+							if (progress.json) {
+								console.log(
+									JSON.stringify(result).replace(/[\u0080-\u009f\p{Cf}]/gu, (character) =>
+										character
+											.split("")
+											.map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+											.join(""),
+									),
+								);
+							} else for (const line of renderWorkProgress(result)) console.log(line);
+						} else if (command === "status") {
+							try {
+								console.log(JSON.stringify(await client.request<WorkStatusResult>("work.status", { name })));
+							} catch (error) {
+								if (
+									error instanceof ProtocolError &&
+									typeof error.detail === "object" &&
+									error.detail !== null &&
+									"reasonCode" in error.detail &&
+									error.detail.reasonCode === "unknown_work_lane"
+								) {
+									throw new Error(
+										"unknown work lane; a previous start or run may still be admitted after a timeout or disconnect. Do not blindly retry, even with the same name; continue observing and reconcile the original request.",
+									);
+								}
+								throw error;
+							}
 						} else {
 							const result = await client.request<WorkSteerResult>("work.steer", { name, text });
 							console.log(result.steered ? `steered: ${result.clientRef}` : `not steered: ${result.reason}`);
@@ -1091,10 +1526,12 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}`
 										: `not retired: ${result.reason}`,
 								);
+								if (!result.retired) process.exitCode = 1;
 							}
 						} else {
 							const result = await client.request<WorkJobsResult>("work.jobs", jobsPage);
 							for (const job of result.jobs) {
+								if (job.disposition) console.log(`disposition: ${JSON.stringify(job.disposition)}`);
 								// lane_key is the stored `work-<name>`; print the name work.retire accepts.
 								const name = job.lane_key.startsWith("work-") ? job.lane_key.slice("work-".length) : job.lane_key;
 								const state = job.quarantined
@@ -1137,6 +1574,10 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				let repo: string | undefined;
 				let base: string | undefined;
 				let model: string | { preset: string } | undefined;
+				let sourceName: string | undefined;
+				let sourceOpRef: string | undefined;
+				let sourceSessionId: string | undefined;
+				let acknowledgeUnresolved = false;
 				const textParts: string[] = [];
 				for (let i = 1; i < args.length; i++) {
 					const arg = args[i];
@@ -1156,6 +1597,22 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 							if (model !== undefined) throw new Error(`${usage}\n--model and --preset are mutually exclusive`);
 							model = arg === "--preset" ? { preset: value } : value;
 						}
+					} else if (arg === "--successor-of" || arg === "--source-op" || arg === "--source-session") {
+						const value = args[++i];
+						if (!value?.trim() || value.startsWith("--")) throw new Error(usage);
+						if (arg === "--successor-of") {
+							if (sourceName !== undefined) throw new Error(usage);
+							sourceName = value;
+						} else if (arg === "--source-op") {
+							if (sourceOpRef !== undefined) throw new Error(usage);
+							sourceOpRef = value;
+						} else {
+							if (sourceSessionId !== undefined) throw new Error(usage);
+							sourceSessionId = value;
+						}
+					} else if (arg === "--acknowledge-unresolved") {
+						if (acknowledgeUnresolved) throw new Error(usage);
+						acknowledgeUnresolved = true;
 					} else if (arg === "--resume") resume = true;
 					else if (arg?.startsWith("--")) throw new Error(usage);
 					else textParts.push(arg as string);
@@ -1163,8 +1620,37 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const text = textParts.join(" ").trim();
 				if (!name || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) || !text) throw new Error(usage);
 				if (base !== undefined && repo === undefined) throw new Error(usage);
+				let successorOf: WorkStartParams["successorOf"];
+				if (
+					sourceName !== undefined ||
+					sourceOpRef !== undefined ||
+					sourceSessionId !== undefined ||
+					acknowledgeUnresolved
+				) {
+					if (
+						command !== "start" ||
+						!sourceName ||
+						!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(sourceName) ||
+						sourceName === name ||
+						!sourceOpRef ||
+						!sourceSessionId ||
+						!acknowledgeUnresolved ||
+						repo === undefined ||
+						base === undefined ||
+						!/^[a-f0-9]{40}$/.test(base) ||
+						cwd !== undefined ||
+						resume
+					)
+						throw new Error(usage);
+					successorOf = {
+						name: sourceName,
+						opRef: sourceOpRef,
+						sessionId: sourceSessionId,
+						acknowledgeUnresolved: true,
+					};
+				}
 				// This is a caller response-wait budget, never an attempt deadline.
-				// Timeout/disconnect leaves the attempt observable via work.status.
+				// Timeout/disconnect does not cancel admission or an accepted attempt.
 				const client = await connectGatewaySocket(parsed.socket, {
 					requestTimeoutMs: command === "run" ? 3_600_000 : 120_000,
 				});
@@ -1177,14 +1663,22 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						...(repo ? { repo } : {}),
 						...(base ? { base } : {}),
 						...(resume ? { resume: true } : {}),
+						...(successorOf === undefined ? {} : { successorOf }),
 						...(model === undefined ? {} : { model }),
 						...(callerSessionId ? { callerSessionId } : {}),
 					};
 					if (command === "start") {
-						const result = await client.request<WorkStartResult>("work.start", params);
+						let result: WorkStartResult;
+						try {
+							result = await client.request<WorkStartResult>("work.start", params);
+						} catch (error) {
+							const message = successorOf === undefined ? undefined : successorRefusalMessage(error);
+							if (message !== undefined) throw new Error(message);
+							throw error;
+						}
 						if (result.started) {
 							console.log(
-								`started: ${result.sessionKey} session=${result.sessionId} job=${result.jobId} op=${result.opRef}`,
+								`${result.alreadyStarted ? "already started" : "started"}: ${result.sessionKey} session=${result.sessionId} job=${result.jobId} op=${result.opRef}`,
 							);
 						} else {
 							console.log(`HELD: ${result.reason}\njob: ${result.jobId} state: ${result.state}`);
@@ -1204,6 +1698,12 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "services": {
 				const service = parseServicesArgs(parsed.rest);
+				const gjcVersion = await installPinnedGjcForServices({
+					home: gatewayHome(),
+					manifestPath: servicePinManifest(service.binDir),
+					...(options.services?.gjcInstallRunner === undefined ? {} : { runner: options.services.gjcInstallRunner }),
+				});
+				console.log(`installed pinned gjc ${gjcVersion}`);
 				const written = await installServices({
 					binDir: service.binDir,
 					...(service.launchAgentsDir === undefined ? {} : { launchAgentsDir: service.launchAgentsDir }),
@@ -1239,7 +1739,26 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				throw new Error(CLI_USAGE);
 		}
 	} catch (error) {
-		console.error(error instanceof Error ? error.message : String(error));
+		// The SDK and CLI may load different physical copies of the protocol package.
+		const protocolError =
+			error instanceof Error && error.name === "ProtocolError" && "code" in error && error.code === "verb_failed";
+		const detail = protocolError && "detail" in error ? error.detail : undefined;
+		if (
+			parsed.command === "work" &&
+			(parsed.rest[0] === "run" || parsed.rest[0] === "start") &&
+			protocolError &&
+			typeof detail === "object" &&
+			detail !== null &&
+			!Array.isArray(detail) &&
+			"reasonCode" in detail &&
+			detail.reasonCode === "send_rejected"
+		) {
+			// Never print structured detail or a remote refusal message. Only these
+			// exact diagnostic tokens are safe; none implies automatic replay.
+			const cause = "cause" in detail ? detail.cause : undefined;
+			const safeCause = isWorkRefusalCause(cause);
+			console.error(`work send rejected${safeCause ? ` cause=${cause}` : ""}`);
+		} else console.error(error instanceof Error ? error.message : String(error));
 		process.exitCode = 1;
 	}
 }

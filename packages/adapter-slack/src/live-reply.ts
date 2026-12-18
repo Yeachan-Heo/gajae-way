@@ -21,6 +21,8 @@ type Entry = {
 	/** Empty until the opening post landed; a failed open removes the entry. */
 	ts: string;
 	readonly parts: Part[];
+	/** Every top-level chunk the opening post created, in post order. */
+	readonly topLevelChunks: Array<{ readonly channel: string; readonly ts: string; readonly text: string }>;
 	/** False once this entry will never be edited again (turn over, overflow, refusal). */
 	open: boolean;
 	lastTouched: number;
@@ -28,10 +30,19 @@ type Entry = {
 	chain: Promise<unknown>;
 };
 
+/** Where the live message is and what it now says, after it was posted or edited. */
+export interface LiveMessage {
+	readonly channel: string;
+	readonly ts: string;
+	readonly text: string;
+	/** All top-level chunks of a split opening post, preserved as possible thread roots. */
+	readonly topLevel?: readonly { readonly channel: string; readonly ts: string; readonly text: string }[];
+}
+
 export type LiveDeliveryResult =
-	| { readonly kind: "posted" }
-	| { readonly kind: "folded" }
-	| { readonly kind: "replayed" }
+	| { readonly kind: "posted"; readonly message: LiveMessage }
+	| { readonly kind: "folded"; readonly message: LiveMessage }
+	| { readonly kind: "replayed"; readonly message: LiveMessage }
 	| { readonly kind: "untracked" };
 
 export interface LiveDeliveryInput {
@@ -43,6 +54,11 @@ export interface LiveDeliveryInput {
 	readonly text: string;
 	/** True on the turn's terminal delivery; the entry stops folding afterwards. */
 	readonly final: boolean;
+	/**
+	 * Called for each Slack message the opening post creates, as soon as it is visible:
+	 * an opening longer than one message posts several, and a later chunk may still fail.
+	 */
+	readonly onPosted?: (message: LiveMessage) => void;
 }
 
 /**
@@ -98,6 +114,7 @@ export class LiveReplyTracker {
 				channel: input.channel,
 				ts: "",
 				parts: [],
+				topLevelChunks: [],
 				open: true,
 				lastTouched: this.now(),
 				chain: Promise.resolve(),
@@ -113,19 +130,28 @@ export class LiveReplyTracker {
 	}
 
 	/**
-	 * The turn settled — terminal delivery or final progress tick. No further
-	 * edit is attempted, but the entry stays so a replayed part can still be
-	 * answered (re-confirmed when applied, posted when not) until TTL eviction.
+	 * Seal after already queued edits. Later deliveries run after the seal, while
+	 * applied replays can still be re-confirmed until TTL eviction.
 	 */
-	close(turnId: string): void {
+	close(turnId: string): Promise<void> {
 		const entry = this.#entries.get(turnId);
-		if (entry) entry.open = false;
+		if (!entry) return Promise.resolve();
+		const closed = entry.chain.then(() => {
+			entry.open = false;
+		});
+		entry.chain = closed;
+		return closed;
 	}
 
 	/** True while the turn has an open live message; tests and diagnostics. */
 	tracked(turnId: string): boolean {
 		const entry = this.#entries.get(turnId);
 		return entry?.open === true && entry.ts !== "";
+	}
+
+	/** True once more than one part was folded into the turn's live message. */
+	hasMultipleParts(turnId: string): boolean {
+		return (this.#entries.get(turnId)?.parts.length ?? 0) > 1;
 	}
 
 	async #open(entry: Entry, input: LiveDeliveryInput): Promise<LiveDeliveryResult> {
@@ -138,11 +164,23 @@ export class LiveReplyTracker {
 			for (const chunk of chunks) {
 				const sent = await this.api.postMessage(input.channel, chunk, input.threadTs);
 				tail = { ts: sent.ts, text: chunk };
+				if (input.threadTs === undefined)
+					entry.topLevelChunks.push({ channel: input.channel, ts: sent.ts, text: chunk });
+				input.onPosted?.({ channel: input.channel, ts: sent.ts, text: chunk });
 			}
 		} catch (error) {
 			// The reservation must not pin the turn to untracked mode: dropping
 			// it lets the ledger's retry of this part open a fresh live message.
 			this.#abandon(input.turnId, entry);
+			// Even a definite refusal of a later chunk leaves earlier chunks visible.
+			// Preserve the cause but report the overall delivery as ambiguous.
+			if (tail)
+				throw new Error(
+					`Slack live reply partially posted: ${error instanceof Error ? error.message : String(error)}`,
+					{
+						cause: error,
+					},
+				);
 			throw error;
 		}
 		if (!tail) {
@@ -153,7 +191,17 @@ export class LiveReplyTracker {
 		entry.parts.push({ deliveryId: input.deliveryId, text: tail.text, applied: true });
 		this.#touch(input.turnId, entry);
 		this.#sweep();
-		return { kind: "posted" };
+		return { kind: "posted", message: this.#message(entry, tail.text) };
+	}
+
+	/** The live message with its opening chunks when a delivery was split into several top-level messages. */
+	#message(entry: Entry, text: string): LiveMessage {
+		return {
+			channel: entry.channel,
+			ts: entry.ts,
+			text,
+			...(entry.topLevelChunks.length > 1 ? { topLevel: entry.topLevelChunks } : {}),
+		};
 	}
 
 	/** A failed opening post removes the reservation so the next part starts clean. */
@@ -169,7 +217,17 @@ export class LiveReplyTracker {
 		// Applied first, sealed second: a replay of an already-visible part
 		// re-confirms even after the turn ended (its confirm may have been lost).
 		const prior = entry.parts.find((part) => part.deliveryId === input.deliveryId);
-		if (prior?.applied) return { kind: "replayed" };
+		if (prior?.applied)
+			return {
+				kind: "replayed",
+				message: this.#message(
+					entry,
+					entry.parts
+						.filter((part) => part.applied)
+						.map((part) => part.text)
+						.join("\n\n"),
+				),
+			};
 		if (!entry.open) return { kind: "untracked" };
 		const part: Part = prior ?? { deliveryId: input.deliveryId, text: input.text, applied: false };
 		if (prior === undefined) entry.parts.push(part);
@@ -197,7 +255,7 @@ export class LiveReplyTracker {
 		}
 		part.applied = true;
 		if (input.final) entry.open = false;
-		return { kind: "folded" };
+		return { kind: "folded", message: this.#message(entry, rendered) };
 	}
 
 	#touch(turnId: string, entry: Entry): void {

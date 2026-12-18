@@ -2,7 +2,7 @@ import { expect, spyOn, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PROFILE_VERSION } from "@gajae-gateway/protocol";
+import { type HelloPayload, negotiate, PROFILE_VERSION } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "../src/client";
 
 type Peer = { end(): void; write(data: string): unknown };
@@ -51,6 +51,51 @@ function negotiated(): string {
 		payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
 	})}\n`;
 }
+
+test("required image capability refuses a text-only gateway before any request", async () => {
+	let requests = 0;
+	let requirements: readonly string[] | undefined;
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "request") requests++;
+			if (frame.type !== "hello") return;
+			const hello = (frame as unknown as { payload: HelloPayload }).payload;
+			requirements = hello.requiredCapabilities;
+			const result = negotiate(hello, [PROFILE_VERSION], ["chat.loopback"]);
+			if (result.ok) throw new Error("image client must reject text-only gateway");
+			socket.write(
+				`${JSON.stringify({
+					v: PROFILE_VERSION,
+					type: "error",
+					error: { code: result.code, message: result.detail },
+				})}\n`,
+			);
+		},
+		async (path) => {
+			await expect(
+				GajaewayClient.connectSocket(path, { requiredCapabilities: ["chat.images"], requestTimeoutMs: 500 }),
+			).rejects.toThrow("chat.images");
+			expect(requirements).toEqual(["chat.images"]);
+			expect(requests).toBe(0);
+		},
+	);
+});
+
+test("adapterPlatform declares the chat platform on hello without an owner set", async () => {
+	let adapter: HelloPayload["adapter"];
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type !== "hello") return;
+			adapter = (frame as unknown as { payload: HelloPayload }).payload.adapter;
+			socket.write(negotiated());
+		},
+		async (path) => {
+			const client = await GajaewayClient.connectSocket(path, { adapterPlatform: "slack", requestTimeoutMs: 500 });
+			expect(adapter).toEqual({ platform: "slack" });
+			await client.close();
+		},
+	);
+});
 
 test("invalid request params do not leak pending work or disconnect the client", async () => {
 	let held: { socket: Peer; id: string } | undefined;
@@ -355,6 +400,57 @@ test("socket close during negotiation rejects and releases the connection", asyn
 		async (path, peers) => {
 			await expect(GajaewayClient.connectSocket(path)).rejects.toThrow("gateway connection closed");
 			await until(() => peers.size === 0);
+		},
+	);
+});
+
+test("a silent first hello leaves room to reconnect without shortening gateway.status", async () => {
+	let hellos = 0;
+	const requests: (string | undefined)[] = [];
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "hello") {
+				if (++hellos > 1) socket.write(negotiated());
+				return;
+			}
+			requests.push(frame.verb);
+			const response = { v: PROFILE_VERSION, type: "response", id: frame.id, result: { pid: 123 } };
+			setTimeout(() => socket.write(`${JSON.stringify(response)}\n`), 100);
+		},
+		async (path, peers) => {
+			const client = await GajaewayClient.connectSocketWithBackoff(path, {
+				initialMs: 5,
+				deadlineMs: 500,
+				requestTimeoutMs: 500,
+				negotiationTimeoutMs: 50,
+			});
+			try {
+				expect((await client.status()).pid).toBe(123);
+				expect(hellos).toBe(2);
+				expect(requests).toEqual(["gateway.status"]);
+			} finally {
+				await client.close();
+			}
+			await until(() => peers.size === 0);
+		},
+	);
+});
+
+test("a negotiated but unanswered status identifies the request and is not replayed", async () => {
+	let requests = 0;
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type === "hello") socket.write(negotiated());
+			else requests++;
+		},
+		async (path) => {
+			const client = await GajaewayClient.connectSocketWithBackoff(path, { requestTimeoutMs: 50, deadlineMs: 500 });
+			try {
+				await expect(client.status()).rejects.toThrow("request timed out after 50ms (gateway.status)");
+				expect(requests).toBe(1);
+			} finally {
+				await client.close();
+			}
 		},
 	);
 });

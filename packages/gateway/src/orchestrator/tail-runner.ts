@@ -104,8 +104,8 @@ export interface TailAttachInput {
 	readonly originKey?: string;
 	/** Cancels attachment only; the returned handle remains owned by its caller. */
 	readonly signal?: AbortSignal;
-	/** Current tails may wait for capacity; parked retired holds must not consume it. */
-	priority?: "current" | "retired";
+	/** Only current tails may queue for capacity. */
+	priority?: "current" | "retired" | "immediate";
 	/** Lifecycle-only notification; no content stream capabilities required. */
 	onObserverLifecycle?: (
 		kind: "agent_start" | "agent_end" | "agent_failed",
@@ -140,6 +140,14 @@ export interface RelayRequestOptions {
 	readonly timeoutMs?: number;
 	/** Continuation cursor of a paged query, sent as the top-level `cursor` of `query_request` (as gjc's CLI does). */
 	readonly cursor?: string;
+	/** Called synchronously after exact-envelope validation and before the stream write. */
+	readonly beforeWrite?: () => void;
+	/** Called synchronously when exact-envelope validation proves the request was not written. */
+	readonly onPayloadTooLarge?: (error: RelayPayloadTooLargeError) => void;
+	/** Alternative turn.prompt text with only rebuilt context removed. */
+	readonly promptTextWithoutRebuild?: string;
+	/** Called after the alternative frame passes validation, before beforeWrite. */
+	readonly onRebuildOmitted?: () => void;
 }
 
 export type RelayResponse = {
@@ -208,6 +216,16 @@ const HELLO_TIMEOUT_MS = 15_000;
 const STREAM_REOPEN_GIVE_UP = 6;
 const REOPEN_BASE_BACKOFF_MS = 250;
 const UNKNOWN_KIND_DIAGNOSTIC_CAP = 20;
+export const MAX_RELAY_REQUEST_FRAME_BYTES = 262_144;
+
+/** Serializes one SDK request and rejects it before any stream write if it exceeds the wire limit. */
+export function serializeRelayRequestFrame(sessionId: string, frame: Record<string, unknown>): string {
+	const serialized = JSON.stringify(frame);
+	const frameBytes = Buffer.byteLength(serialized, "utf8");
+	if (frameBytes > MAX_RELAY_REQUEST_FRAME_BYTES)
+		throw new RelayPayloadTooLargeError(sessionId, frameBytes, MAX_RELAY_REQUEST_FRAME_BYTES);
+	return serialized;
+}
 
 export class TailCapacityError extends Error {
 	constructor() {
@@ -227,9 +245,26 @@ export class RelayClosedError extends Error {
 	}
 }
 
+/** A request exceeded the frame limit and was conclusively never submitted. */
+export class RelayPayloadTooLargeError extends Error {
+	readonly code = "prompt_too_large";
+	constructor(
+		readonly sessionId: string,
+		readonly frameBytes: number,
+		readonly maxBytes = MAX_RELAY_REQUEST_FRAME_BYTES,
+	) {
+		super(`relay request frame is ${frameBytes} bytes; limit is ${maxBytes}`);
+		this.name = "RelayPayloadTooLargeError";
+	}
+}
+
 /** The relay failed before the request frame was written, so the host never saw it. */
 export function isUnwrittenRelayRequest(error: unknown): boolean {
-	return (error instanceof RelayClosedError && !error.requestWritten) || error instanceof RelayHelloError;
+	return (
+		error instanceof RelayPayloadTooLargeError ||
+		(error instanceof RelayClosedError && !error.requestWritten) ||
+		error instanceof RelayHelloError
+	);
 }
 
 /** A relay never completed its hello handshake before a prompt could be sent. */
@@ -409,7 +444,7 @@ export class TailRunner {
 		);
 	}
 
-	async #acquireSlot(priority: "current" | "retired", signal?: AbortSignal): Promise<void> {
+	async #acquireSlot(priority: NonNullable<TailAttachInput["priority"]>, signal?: AbortSignal): Promise<void> {
 		signal?.throwIfAborted();
 		await this.reapIdle();
 		signal?.throwIfAborted();
@@ -425,7 +460,7 @@ export class TailRunner {
 				continue;
 			}
 			this.#logSaturation();
-			if (priority === "retired") throw new TailCapacityError();
+			if (priority !== "current") throw new TailCapacityError();
 			signal?.throwIfAborted();
 			await new Promise<void>((resolve, reject) => {
 				const wake = () => {
@@ -635,9 +670,12 @@ class ManagedTailHandle implements TailHandle {
 				frame.result = input.result;
 			}
 		}
+		// Serialize first: a bad result is the caller's error and must not retire a healthy stream.
+		const serialized = JSON.stringify(frame);
 		try {
-			stream.write(JSON.stringify(frame));
+			stream.write(serialized);
 		} catch (error) {
+			this.#retireStream(stream);
 			throw new RelayClosedError(
 				this.sessionId,
 				sanitizeDiagnostic(messageOf(error)) || "write_failed",
@@ -658,6 +696,34 @@ class ManagedTailHandle implements TailHandle {
 		const connectionId = this.#connectionId;
 		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open", false);
 		const id = `gw-${this.brokerGeneration}-${++this.#requestSeq}`;
+		let serialized: string;
+		let rebuildOmitted = false;
+		try {
+			try {
+				serialized = serializeRelayRequestFrame(this.sessionId, { type, id, connectionId, ...body });
+			} catch (error) {
+				if (
+					!(error instanceof RelayPayloadTooLargeError) ||
+					type !== "control_request" ||
+					body.operation !== "turn.prompt" ||
+					options?.promptTextWithoutRebuild === undefined
+				)
+					throw error;
+				serialized = serializeRelayRequestFrame(this.sessionId, {
+					type,
+					id,
+					connectionId,
+					...body,
+					input: { ...(body.input as Record<string, unknown>), text: options.promptTextWithoutRebuild },
+				});
+				rebuildOmitted = true;
+			}
+		} catch (error) {
+			if (error instanceof RelayPayloadTooLargeError) options?.onPayloadTooLarge?.(error);
+			throw error;
+		}
+		if (rebuildOmitted) options?.onRebuildOmitted?.();
+		options?.beforeWrite?.();
 		const timeoutMs = options?.timeoutMs ?? this.#runner.requestTimeoutMs;
 		return await new Promise<RelayResponse>((resolve, reject) => {
 			const timer = setTimeout(() => {
@@ -666,10 +732,11 @@ class ManagedTailHandle implements TailHandle {
 			}, timeoutMs);
 			this.#pending.set(id, { kind: responseType, resolve, reject, timer });
 			try {
-				stream.write(JSON.stringify({ type, id, connectionId, ...body }));
+				stream.write(serialized);
 			} catch (error) {
 				clearTimeout(timer);
 				this.#pending.delete(id);
+				this.#retireStream(stream);
 				// Only the stream's own pre-write refusal proves the host never saw the
 				// frame; a throw after stdin.write (e.g. its flush) may follow delivery.
 				reject(
@@ -681,6 +748,18 @@ class ManagedTailHandle implements TailHandle {
 				);
 			}
 		});
+	}
+
+	/**
+	 * A failed write leaves the transport in an unknown state, so the stream is
+	 * retired: its epoch ends now and the run loop reopens a fresh connection.
+	 * This keeps RelayClosedError an honest "this epoch is dead" signal.
+	 */
+	#retireStream(stream: TailStream): void {
+		if (this.#stream !== stream) return;
+		this.#stream = undefined;
+		this.#connectionId = undefined;
+		stream.close();
 	}
 
 	#failPending(detail: string): void {
@@ -952,7 +1031,8 @@ class ManagedTailHandle implements TailHandle {
 			this.#unknownDiagnostics++;
 			this.#input.onDiagnostic?.(`unknown_runtime_event session=${this.sessionId} kind=${frame.rawKind}`, "warn");
 		}
-		if (frame.commandId === undefined && frame.turnId === undefined) {
+		const correlated = frame.commandId !== undefined || frame.turnId !== undefined;
+		if (!correlated) {
 			// The SDK sends content to the original submitting connection, or an
 			// uncorrelated copy to explicitly negotiated session observers. Never
 			// invent an attempt correlation for that copy, even on a running handle.
@@ -963,7 +1043,7 @@ class ManagedTailHandle implements TailHandle {
 					this.#input.onDiagnostic?.(`tail_session_activity_failed session=${this.sessionId}`, "warn");
 				}
 			}
-			// Lifecycle/idle broadcasts retain their existing actor semantics.
+			// Lifecycle/idle broadcasts still reach the actor as a status hint.
 			if (!frame.idle) return;
 		} else if (!this.#matchesTurn(frame)) {
 			if (this.#droppedForeign++ === 0)
@@ -974,9 +1054,13 @@ class ManagedTailHandle implements TailHandle {
 			return;
 		}
 		// Only the turn's own activity moves the stall clock: hello, request
-		// replies and unrelated notifications say nothing about the turn.
-		this.#lastEventAt = this.#runner.now();
-		this.#stallReported = false;
+		// replies, unrelated notifications and uncorrelated lifecycle/idle
+		// broadcasts (which reach every relay on the session) say nothing about
+		// the turn. A stray uncorrelated end during a stall must not restart it.
+		if (correlated) {
+			this.#lastEventAt = this.#runner.now();
+			this.#stallReported = false;
+		}
 		if (!frame.idle) this.#input.onTurnActivity?.();
 		this.#deliveries = this.#deliveries
 			.then(async () => {

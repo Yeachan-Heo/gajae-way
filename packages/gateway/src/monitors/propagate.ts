@@ -1,8 +1,10 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import {
 	CATCH_ALL_EVENT_ORIGIN,
 	type ChatMessagePayload,
 	eventTypeOrigin,
 	isSilentOutput,
+	type MonitorChannelTarget,
 	type MonitorEventOperatorResult,
 	type MonitorEventRecord,
 	type MonitorRecord,
@@ -10,8 +12,16 @@ import {
 	type OriginRef,
 	originKey,
 	type ProtocolFailureReason,
+	parseOriginKey,
 } from "@gajae-gateway/protocol";
-import { envelopeErrorCode, GjcCliError, type StatusReport } from "@gajae-gateway/subsession";
+import {
+	envelopeErrorCode,
+	GjcCliError,
+	projectOpState,
+	requiresOperatorHold,
+	type StatusReport,
+	TranscriptIncompleteError,
+} from "@gajae-gateway/subsession";
 import type { GjcModelSelection, GjcServiceTier } from "../config";
 import type { DeliveryService } from "../delivery/delivery";
 import type { MemoryClosureQueue } from "../memory/closure";
@@ -21,13 +31,21 @@ import {
 	isSessionBusy,
 	LastAssistantUnreadableError,
 	type SessionPort,
+	type SessionRequestResult,
 	SessionRequestTimeoutError,
 	SessionTerminalError,
 	sessionRequestStep,
 	type WorkerOutputResult,
 } from "../orchestrator/session-port";
-import { RelayClosedError, RelayHelloError, RelayRefusedError } from "../orchestrator/tail-runner";
+import { SweepLimiter } from "../orchestrator/sweep-limiter";
+import {
+	isRelayTransportFailure,
+	RelayClosedError,
+	RelayHelloError,
+	RelayRefusedError,
+} from "../orchestrator/tail-runner";
 import { BrokerAuthorityError, type Store } from "../store";
+import { isBrokerPromptBusyRefusal } from "../store/groups/bindings";
 import {
 	MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS,
 	MONITOR_EVENT_MAX_OPEN_AGE_MS,
@@ -61,9 +79,50 @@ import {
 } from "./compaction";
 import { readMonitorProcedure } from "./procedure";
 import type { MonitorRegistry } from "./registry";
+import { cronMatches, nextCronFire } from "./triggers/cron";
+
+function cronPeriodMs(monitor: MonitorRecord, firedAt: string): number | undefined {
+	const trigger = monitor.trigger;
+	if (trigger.kind !== "cron") return undefined;
+	const from = new Date(firedAt);
+	const next = nextCronFire(
+		trigger.schedule,
+		from,
+		trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+	);
+	return next ? next.getTime() - from.getTime() : undefined;
+}
+
+/**
+ * Legacy scheduled slots carried exact cron-minute timestamps even after an
+ * older retention sweep deleted their monitor_slots row. Manual submissions
+ * carry ordinary arrival timestamps. This is only used for pre-marker pointers.
+ */
+function isCronSlotTimestamp(monitor: MonitorRecord, firedAt: string): boolean {
+	const trigger = monitor.trigger;
+	if (trigger.kind !== "cron") return false;
+	const at = new Date(firedAt);
+	if (!Number.isFinite(at.getTime()) || at.getUTCSeconds() !== 0 || at.getUTCMilliseconds() !== 0) return false;
+	try {
+		return cronMatches(trigger.schedule, at, trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone);
+	} catch {
+		return false;
+	}
+}
+
+// A blank note is still an authored answer, but has nothing to deliver.
+function isSilentNote(note: string): boolean {
+	return note.trim() === "" || isSilentOutput(note);
+}
 
 /** Candidate notes read per digest slot, so skipped echo/silent notes do not starve the digest. */
 const DIGEST_NOTE_SCAN_FACTOR = 4;
+// turn.result has a 16 KiB ceiling and no cursor. Preserve the 200-event
+// single-turn contract: compact UUID + [SILENT] entries use 13,801 bytes,
+// leaving room for separators/formatting. At 238 even compact JSON fails.
+const MAX_BURST_EVENTS_PER_TURN = 200;
+const ECHO_FAILURE_CODE = "authored_echo_suspected";
+const ECHO_FAILURE_DETAIL = "delivery suppressed: note echoes the monitor contract without new evidence";
 
 export const MONITOR_REPORT_MESSAGE_ID_PREFIX = "monitor-report:";
 
@@ -74,7 +133,7 @@ const MAINTENANCE_GUIDANCE: Record<string, string | undefined> = {
 	"memory.audit":
 		"For memory.audit events: run the memory validator (gajaeway memory audit) and put a one-line pass report or the failure diagnostics plus your repair attempt into the note.",
 	"memory.debloat":
-		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
+		"For memory.debloat events: the payload lists every memory file larger than thresholdBytes in oversized (path, bytes); an entry with limitBytes must end up under that lower limit, because new sessions load that file only below it; when oversized is empty the note is [SILENT]. Otherwise split each listed file into a routable structure under the same axis: a directory whose index.md holds only one-line pointers to topic- or date-sliced children, each under the threshold; an index.md that is itself listed is split the same way into sub-directories with their own index.md, so indexes nest instead of growing flat; preserve every original byte (move, never summarize-replace or delete), repoint every link to the moved content and keep it reachable from MEMORY.md, never hand-edit generated surfaces, then run the memory validator (gajaeway memory audit) and report each split file with its new layout plus the audit result.",
 };
 
 /** First line of every monitor authoring prompt: execute before reporting. */
@@ -82,7 +141,7 @@ export const MONITOR_AUTHORING_HEADER =
 	"Monitor events fired. Do the work they call for now, using your tools, before you reply.";
 /** The report rule that precedes the JSON response contract. */
 export const MONITOR_AUTHORING_REPORT_RULE =
-	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered.";
+	"Report only after the work is done. Each note states what you actually did and found: commands run, files changed, commits, links, results. A note that restates the task instead of reporting results is rejected and not delivered. Keep the entire JSON response under 16 KiB (UTF-8), including all events. Summarize long results and link to details.";
 
 /**
  * The authoring turn prompt. Execution comes first and the JSON report last:
@@ -96,14 +155,23 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly procedure?: string;
 	readonly digest?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
+	readonly changeOnlyPolicy?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
+	lines.push(MONITOR_AUTHORING_REPORT_RULE);
+	if (input.changeOnlyPolicy) {
+		const msg1 = "Include optional `factKey` and `revision` fields for stable facts. ";
+		const msg2 = "Use consistent keys (e.g., 'repo-A/pr/42/merge') and distinct revisions ";
+		const msg3 = "for each outcome (e.g., 'merged@abc123'). Identical pairs deliver once per ";
+		const msg4 = "audience; re-reports are recorded but not sent again.";
+		lines.push(msg1 + msg2 + msg3 + msg4);
+	}
+	const format = input.changeOnlyPolicy ? `{"eventId","note","factKey"?,"revision"?}` : `{"eventId","note"}`;
 	lines.push(
-		MONITOR_AUTHORING_REPORT_RULE,
-		`Respond ONLY with a JSON array containing exactly one {"eventId","note"} entry per event: ${JSON.stringify(input.events)}`,
+		`Respond ONLY with a JSON array containing exactly one ${format} entry per event: ${JSON.stringify(input.events)}`,
 	);
 	return lines.join("\n");
 }
@@ -180,10 +248,21 @@ interface LiveClaim {
 	readonly sessionId: () => string | undefined;
 }
 
+function canForgetUnavailableResult(turn: AuthoringTurnPointer, output: WorkerOutputResult): boolean {
+	// A capped turn.result proves neither loss nor permission to repeat completed work.
+	return (
+		output.status === "unavailable" &&
+		output.code !== "incomplete_body" &&
+		(!turn.sizeRolled || output.definitiveLoss === true)
+	);
+}
+
 interface AuthoringTurnPointer {
 	readonly sessionId: string;
 	readonly opRef: string;
 	readonly eventIds: readonly string[];
+	readonly manualCron?: boolean;
+	readonly sizeRolled?: boolean;
 }
 
 type ExhaustedTurnDisposition =
@@ -275,16 +354,41 @@ export interface MonitorSessionSafetyState {
 	priorRunBusyFailures: number;
 	/** Result of the last native-compaction attempt, or undefined if never attempted. */
 	nativeCompaction: NativeCompactionStatus | undefined;
+	/** Last observed context token count in the current session epoch. */
+	lastContextTokens: number | undefined;
 	/** Armed roll: consumed at the next dispatch boundary. */
 	pendingRoll: SessionRollReason | undefined;
 	/** Reason of the last roll actually performed. */
 	lastRoll: SessionRollReason | undefined;
 }
 
+/**
+ * Determine the effective external publication target based on the monitor's publication mode.
+ * Returns undefined if publication should not happen (kind: "none").
+ */
+function resolvePublicationTarget(
+	{ publication, channelTarget }: MonitorRecord,
+	ownerTarget: { readonly origin: OriginRef } | undefined,
+): MonitorChannelTarget | undefined {
+	if (!publication) return channelTarget ?? ownerTarget;
+
+	switch (publication.kind) {
+		case "none":
+			return undefined;
+		case "owner":
+			return ownerTarget;
+		case "target":
+			return publication.target;
+	}
+}
+
 export class MonitorPropagator {
 	readonly #database: Store;
 	readonly #registry: MonitorRegistry;
 	readonly #sessionPort: SessionPort;
+	readonly #sweep: SweepLimiter;
+	/** Marks replay only; controls stay outside sweep scope, and concurrent live dispatch is unaffected. */
+	readonly #replaying = new AsyncLocalStorage<boolean>();
 	readonly #memory: MemoryClosureQueue;
 	readonly #delivery: DeliveryService;
 	readonly #emit: (event: MonitorEventRecord) => void;
@@ -302,12 +406,15 @@ export class MonitorPropagator {
 	readonly #onReadinessSuccess: ((input: { readonly originKey: string; readonly at: number }) => void) | undefined;
 	readonly #now: () => number;
 	readonly #acquireLease: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
-	readonly #fencedUpdate: (eventId: string, leaseId: string, batchId: string, now: number) => boolean;
+	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 	#batches = new Map<string, { eventIds: string[]; timer: ReturnType<typeof setTimeout> }>();
 	/** Event ids this process is dispatching right now, so reconcile never double-runs them. */
 	#inFlight = new Set<string>();
 	/** Re-entrancy guard: only one reconcile sweep may run at a time in this process. */
 	#reconciling = false;
+	#retiredSweep: Promise<void> | undefined;
+	/** Shared by inline and background retirement attempts in this process. */
+	#retiringKeys = new Set<string>();
 	/** In-flight dispatch promises per event, for awaitable submission. */
 	#inFlightPromises = new Map<string, Promise<void>>();
 	/** Lease/batch identity per event this process is authoring right now. */
@@ -316,7 +423,7 @@ export class MonitorPropagator {
 	/** Per-origin serialization lives in SessionPort, shared with all SDK callers. */
 	readonly #repo: string;
 	readonly #memoryDebloat: { readonly root: string; readonly thresholdBytes: number } | undefined;
-	readonly #model: GjcModelSelection | undefined;
+	#model: GjcModelSelection | undefined;
 	readonly #serviceTier: GjcServiceTier | undefined;
 	readonly #appliedModels = new Map<string, string>();
 	readonly #appliedServiceTiers = new Map<string, GjcServiceTier>();
@@ -370,7 +477,7 @@ export class MonitorPropagator {
 		 */
 		acquireLease?: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
 		/** Injectable fenced-batching seam (tests): defaults to the durable fenced update. */
-		fencedUpdate?: (eventId: string, leaseId: string, batchId: string, now: number) => boolean;
+		fencedUpdate?: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
 		/** Native-compaction seam. Defaults to the honest `unavailable` port. */
 		compaction?: CompactionPort;
 		/**
@@ -386,8 +493,11 @@ export class MonitorPropagator {
 		 * MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD.
 		 */
 		protocolFailureRollThreshold?: number;
+		/** Process-wide sweep read bound shared with the other sweep drivers; a private one when omitted. */
+		sweep?: SweepLimiter;
 	}) {
 		this.#database = options.database;
+		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#model = options.model;
 		this.#serviceTier = options.serviceTier;
 		this.#registry = options.registry;
@@ -409,16 +519,19 @@ export class MonitorPropagator {
 				));
 		this.#fencedUpdate =
 			options.fencedUpdate ??
-			((eventId, lease, batch, at) =>
-				this.#database.transaction((tx) =>
-					this.#database.monitors.eventFencedUpdate(tx, eventId, lease, "batched", batch, at),
-				));
+			((tx, eventId, lease, batch, at) =>
+				this.#database.monitors.eventFencedUpdate(tx, eventId, lease, "batched", batch, at));
 		this.#compaction = options.compaction ?? unavailableCompactionPort;
 		this.#contextFailureRollThreshold = options.contextFailureRollThreshold ?? MONITOR_CONTEXT_FAILURE_ROLL_THRESHOLD;
 		this.#protocolFailureRollThreshold =
 			options.protocolFailureRollThreshold ?? MONITOR_PROTOCOL_FAILURE_ROLL_THRESHOLD;
 		this.#repo = options.repo ?? process.cwd();
 		this.#memoryDebloat = options.memoryDebloat;
+	}
+
+	/** Future monitor turns inherit the latest gateway default unless explicitly overridden. */
+	setDefaultModel(model: GjcModelSelection): void {
+		this.#model = model;
 	}
 
 	/**
@@ -450,13 +563,14 @@ export class MonitorPropagator {
 	async drain(timeoutMs = MONITOR_SHUTDOWN_DRAIN_MS): Promise<void> {
 		this.dispose();
 		const deadline = this.#now() + Math.max(0, timeoutMs);
-		while (this.#reconciling || this.#inFlightPromises.size > 0) {
+		while (this.#reconciling || this.#inFlightPromises.size > 0 || this.#retiredSweep) {
 			const remaining = deadline - this.#now();
 			if (remaining <= 0) {
 				this.#interruptClaims();
 				return;
 			}
 			const active = [...new Set(this.#inFlightPromises.values())];
+			if (this.#retiredSweep) active.push(this.#retiredSweep);
 			await Promise.race([Promise.all(active), Bun.sleep(Math.min(remaining, 50))]);
 		}
 	}
@@ -488,23 +602,83 @@ export class MonitorPropagator {
 		}
 		this.#claims.clear();
 	}
-	submit(monitorId: string, eventType: string, payload: unknown): string {
+	webhookReceipt(monitorId: string, key: string) {
+		return this.#database.monitors.webhookReceipt(monitorId, key);
+	}
+
+	submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotencyKey?: string,
+		scope: "webhook" | "native" = "webhook",
+	): string {
+		return this.#submit(
+			monitorId,
+			eventType,
+			payload,
+			idempotencyKey === undefined ? undefined : { scope, key: idempotencyKey },
+		);
+	}
+
+	/**
+	 * Admits a callback event idempotently by its stable source id and records any
+	 * callback context in the same transaction. A retried source event returns the
+	 * already-admitted event id without emitting or dispatching a second event.
+	 */
+	submitCallback(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		sourceEventId: string,
+		recordContext?: (tx: WriteTx) => void,
+	): string {
+		return this.#submit(monitorId, eventType, payload, {
+			scope: "callback",
+			key: sourceEventId,
+			...(recordContext ? { recordContext } : {}),
+		});
+	}
+
+	#submit(
+		monitorId: string,
+		eventType: string,
+		payload: unknown,
+		idempotency?:
+			| {
+					readonly scope: "webhook" | "callback" | "native";
+					readonly key: string;
+					readonly recordContext?: (tx: WriteTx) => void;
+			  }
+			| undefined,
+	): string {
 		if (this.#closing) throw new Error("monitor propagator is closing");
 		const monitor = this.#registry.get(monitorId);
 		if (!monitor?.enabled) throw new Error("unknown or disabled monitor");
 		if (typeof eventType !== "string" || !eventType) throw new Error("event type is required");
 		const eventId = crypto.randomUUID();
 		const firedAt = new Date().toISOString();
-		const skippedBy = this.#database.transaction((tx) =>
-			this.#database.monitors.eventCreate(tx, {
+		const admission = this.#database.transaction((tx) => {
+			const row = {
 				eventId,
 				monitorId,
 				eventType,
 				payloadJson: JSON.stringify(payload ?? null),
 				firedAt,
 				overlap: monitor.overlap,
-			}),
-		);
+			};
+			const admitted = idempotency
+				? idempotency.scope === "callback"
+					? this.#database.monitors.callbackAdmit(tx, idempotency.key, row)
+					: idempotency.scope === "native"
+						? this.#database.monitors.nativeAdmit(tx, idempotency.key, row)
+						: this.#database.monitors.webhookAdmit(tx, idempotency.key, row)
+				: { eventId, created: true, skippedBy: this.#database.monitors.eventCreate(tx, row) };
+			idempotency?.recordContext?.(tx);
+			return admitted;
+		});
+		if (!admission.created) return admission.eventId;
+		const { skippedBy } = admission;
 		if (skippedBy) {
 			this.#noteSkipped({ eventId, monitorId, eventType, firedAt }, skippedBy);
 			return eventId;
@@ -512,7 +686,7 @@ export class MonitorPropagator {
 		this.#emit({ eventId, monitorId, eventType, firedAt, stage: "admitted" });
 		const key = `${monitorId}\u0000${eventType}`;
 		if (monitor.burstPolicy === "serialize") {
-			void this.#dispatch([eventId]);
+			void this.#dispatch([eventId]).catch((error: unknown) => this.#reportBackgroundDispatchFailure(error));
 			return eventId;
 		}
 		const previous = this.#batches.get(key);
@@ -531,7 +705,9 @@ export class MonitorPropagator {
 			eventIds: [eventId],
 			timer: setTimeout(() => {
 				this.#batches.delete(key);
-				void this.#dispatch(batch.eventIds);
+				void this.#dispatchBurst(batch.eventIds).catch((error: unknown) =>
+					this.#reportBackgroundDispatchFailure(error),
+				);
 			}, 250),
 		};
 		this.#batches.set(key, batch);
@@ -590,9 +766,10 @@ export class MonitorPropagator {
 			return eventId;
 		}
 		this.#emit({ eventId, monitorId, eventType, firedAt: slotAt.toISOString(), stage: "admitted" });
-		const key = `${monitorId}\u0000${eventType}`;
+		// Manual monitor.test submissions must never inherit a slot deadline.
+		const key = `slot:${monitorId}\u0000${eventType}`;
 		if (monitor.burstPolicy === "serialize") {
-			void this.#dispatch([eventId]);
+			void this.#dispatch([eventId]).catch((error: unknown) => this.#reportBackgroundDispatchFailure(error));
 			return eventId;
 		}
 		const previous = this.#batches.get(key);
@@ -605,7 +782,9 @@ export class MonitorPropagator {
 			eventIds: [eventId],
 			timer: setTimeout(() => {
 				this.#batches.delete(key);
-				void this.#dispatch(batch.eventIds);
+				void this.#dispatchBurst(batch.eventIds).catch((error: unknown) =>
+					this.#reportBackgroundDispatchFailure(error),
+				);
 			}, 250),
 		};
 		this.#batches.set(key, batch);
@@ -641,7 +820,9 @@ export class MonitorPropagator {
 	 * than five consecutive sweeps (#179); BACKOFF_EXEMPT_FAILURES retry at once.
 	 */
 	async reconcile(): Promise<void> {
+		this.reconcileCoverage();
 		this.reapStale();
+		this.#startRetiredSessionSweep();
 		if (this.#reconciling) {
 			// Yield once so a caller racing the first sweep observes its claimed work
 			// rather than an artificial pre-bind microtask gap in the shared port.
@@ -679,9 +860,13 @@ export class MonitorPropagator {
 						if (row.stage === "authored") this.#database.monitors.eventUpdate(tx, row.event_id, "delivered");
 				});
 			}
-			await this.#recoverUnresolvedTurns();
+			// The late-result scan only reads: its status/output reads share the sweep read bound.
+			await this.#sweep.run(() => this.#recoverUnresolvedTurns());
 			// Replay oldest-first: recovery must re-author events in the order they fired.
 			const resumedAuthoringEvents = new Set<string>();
+			// Startup catch-up is already admitted but still inside its burst window.
+			// Leave these events to their timer instead of replaying them as singletons.
+			for (const batch of this.#batches.values()) for (const id of batch.eventIds) resumedAuthoringEvents.add(id);
 			for (const candidate of this.#database.monitors.eventsOpen()) {
 				if (resumedAuthoringEvents.has(candidate.event_id)) continue;
 				const row = this.#database.monitors.eventGet(candidate.event_id);
@@ -691,16 +876,34 @@ export class MonitorPropagator {
 				if (this.#closing) break;
 				if ((TERMINAL_STAGES as readonly string[]).includes(row.stage)) continue;
 				const output = this.#database.monitors.authoredOutput(row.event_id);
-				const hasMemory = this.#database.memory.coversEvent(row.event_id);
+				// A row that already holds persisted output is NEVER re-authored: the
+				// stored answer is authoritative and immutable (snowykr on #842).
+				// Route it through the same stored-answer repair as every reconcile
+				// path, so a stage regression (authored -> failed via eventFencedFail,
+				// then a reclaim) cannot strand the note at `failed` while a fresh
+				// dispatch answers [SILENT] over it. #author repairs the stage to
+				// `authored` (or `authored_no_delivery` when no outbox delivery is due),
+				// restores the memory intent from the STORED answer, and re-enqueues
+				// it for delivery — no fresh authoring turn is sent. Lease-guarded: a
+				// row whose dispatch lease another attempt holds is left alone, so a
+				// live authoring turn still completes and fences on its own lease.
+				if (output !== undefined) {
+					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
+					this.#author(row.event_id, output, isSilentNote(output), row);
+					continue;
+				}
 				// A silent note is never delivered, so `authored` would wait forever for a
 				// confirmation that cannot come (#94): settle it as authored_no_delivery.
-				if (output && !hasMemory)
-					this.#author(row.event_id, output, row.stage === "authored_no_delivery" || isSilentOutput(output), row);
-				else if (output && row.stage === "authored" && isSilentOutput(output))
+				// The stored output is gone but the memory intent may still name a
+				// silent reply (a pre-#842 row whose authored_outputs was swept):
+				// terminalize those the same way instead of authored-forever.
+				if (row.stage === "authored" && this.#sweptIntentWasSilent(row.event_id)) {
 					this.#database.transaction((tx) =>
 						this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery"),
 					);
-				else if (!output && this.#recoverable(row)) {
+					this.#emitStage(row, "authored_no_delivery");
+				}
+				if (this.#recoverable(row)) {
 					// Red-team blocker 1: a live dispatch lease owned by ANOTHER attempt
 					// means the authoring turn may still complete elsewhere; a new
 					// process must not re-author concurrently. Only unclaimed events
@@ -708,7 +911,7 @@ export class MonitorPropagator {
 					if (this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())) continue;
 					if (row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
 						// Exhausting dispatch attempts does not settle the turn they may have started.
-						const disposition = await this.#exhaustedTurnDisposition(row);
+						const disposition = await this.#sweep.run(() => this.#exhaustedTurnDisposition(row));
 						if (disposition.kind === "hold") {
 							// Bound the unresolved hold (#702). The authoring-turn pointer exempts this
 							// event from supersession and from the stale reaper, and overlap=skip counts
@@ -752,7 +955,7 @@ export class MonitorPropagator {
 						}
 						if (disposition.kind === "resume") {
 							for (const eventId of disposition.turn.eventIds) resumedAuthoringEvents.add(eventId);
-							await this.#dispatch([...disposition.turn.eventIds], disposition.turn);
+							await this.#replaying.run(true, () => this.#dispatch([...disposition.turn.eventIds], disposition.turn));
 							continue;
 						}
 						if (disposition.kind === "monitor_invalid") {
@@ -809,11 +1012,12 @@ export class MonitorPropagator {
 					)
 						continue;
 					const eventIds = this.#savedBatch(row, resumedAuthoringEvents) ?? [row.event_id];
+					if (!eventIds.length) continue;
 					for (const eventId of eventIds) resumedAuthoringEvents.add(eventId);
 					this.#database.transaction((tx) => {
 						for (const eventId of eventIds) this.#database.monitors.eventIncrementAttempts(tx, eventId);
 					});
-					await this.#dispatch(eventIds);
+					await this.#replaying.run(true, () => this.#dispatch(eventIds));
 				}
 			}
 		} finally {
@@ -870,41 +1074,66 @@ export class MonitorPropagator {
 	}
 
 	/**
-	 * Only an explicitly failed operation, or one whose own result is definitively
-	 * unreadable, can be discarded; a completed operation whose result is readable
-	 * is resumed under its original op-ref.
+	 * A canonically failed operation retains its terminal disposition. A raw
+	 * `failed` report whose receipt is missing/unknown is not a proven failure
+	 * (#827): it keeps the saved operation for a late receipt. A size-retired
+	 * pointer needs definitive output loss or its exact durable busy refusal before
+	 * retirement; its tag applies even after retry exhaustion.
 	 */
-	async #exhaustedTurnDisposition(row: MonitorEventDbRow): Promise<ExhaustedTurnDisposition> {
+	async #exhaustedTurnDisposition(row: MonitorEventDbRow, ownedLeaseId?: string): Promise<ExhaustedTurnDisposition> {
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 		if (raw === undefined) return { kind: "terminal", raw };
 		const turn = parseAuthoringTurnPointer(raw);
 		if (!turn?.eventIds.includes(row.event_id)) return { kind: "hold", reason: "unresolved" };
+		if (turn.sizeRolled && this.#promptBusyRefused(turn)) return { kind: "terminal", raw };
 		const monitor = this.#registry.get(row.monitor_id);
 		// The per-event pointer owns the original session/op-ref. Do not infer the
 		// session from row.event_type (including catch-all) or the current binding.
 		let report: StatusReport;
 		try {
-			report = await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+			report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 		} catch {
 			// An unreadable status is not proof that the turn stopped running.
 			return { kind: "hold", reason: "unresolved" };
 		}
 		const state = report.status?.status;
-		if (state === "failed") return { kind: "terminal", raw };
+		const projected = projectOpState(report.status);
+		// A failed report without a receipt is not execution-end proof, regardless
+		// of its error code. Retain the identity until correlated terminal or
+		// definitive no-send evidence resolves it (#827, #918).
+		if (!turn.sizeRolled && (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))))
+			return { kind: "terminal", raw };
 		if (state === "accepted" || state === "in_flight") return { kind: "hold", reason: "running" };
-		if (state !== "terminal_ok") return { kind: "hold", reason: "unresolved" };
+		if (state === "terminal_ok" && projected !== "completed") {
+			// An incomplete turn may have performed side effects before the size roll.
+			// Dropping its identity would allow a fresh prompt on the replacement session.
+			if (turn.sizeRolled || requiresOperatorHold(projected)) return { kind: "hold", reason: "unresolved" };
+			// Retire a definitively incomplete turn in the event settlement transaction.
+			return { kind: "terminal", raw };
+		}
+		if (state !== "terminal_ok" && !(state === "failed" && turn.sizeRolled)) {
+			// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
+			// are explicit evidence the operation was never sent. Forget the pointer and recover.
+			// HOWEVER: verify the failure belongs to this pointer's operation (#742).
+			const failure = this.#database.monitors.failure(row.event_id);
+			if (isDurableNoSendFailureForOperation(failure, turn.sessionId, turn.opRef)) {
+				return { kind: "terminal", raw };
+			}
+			return { kind: "hold", reason: "unresolved" };
+		}
 		// The turn has ended. If the monitor is gone, the events are now unrecoverable.
 		if (!monitor) return { kind: "monitor_invalid", raw };
 		const related: MonitorEventDbRow[] = [];
 		for (const eventId of turn.eventIds) {
 			const current = this.#database.monitors.eventGet(eventId);
+			const liveLeaseId = this.#database.monitors.eventLiveLeaseOwner(eventId, this.#now());
 			if (
 				!current ||
 				current.monitor_id !== row.monitor_id ||
 				current.event_type !== row.event_type ||
 				(TERMINAL_STAGES as readonly string[]).includes(current.stage) ||
 				this.#database.core.metaGet(authoringTurnKey(eventId)) !== raw ||
-				this.#database.monitors.eventLiveLeaseOwner(eventId, this.#now())
+				(liveLeaseId !== undefined && liveLeaseId !== ownedLeaseId)
 			)
 				return { kind: "hold", reason: "unresolved" };
 			related.push(current);
@@ -913,9 +1142,15 @@ export class MonitorPropagator {
 		// read is an unresolved hold (age-bounded); a definitively unreadable one is
 		// terminal: retrying could only resend the prompt.
 		const output = await this.#readAuthoringResult(turn, related, report);
-		if (output.status === "unavailable") return { kind: "terminal", raw };
-		if (output.status === "absent") return { kind: "hold", reason: "unresolved" };
+		if (canForgetUnavailableResult(turn, output)) return { kind: "terminal", raw };
+		if (output.status !== "proven") return { kind: "hold", reason: "unresolved" };
 		return { kind: "resume", turn };
+	}
+
+	/** Replay marks only these leaf reads as sweep work, never bind/request or other controls. */
+	#authoringStatus(input: Parameters<SessionPort["status"]>[0]): Promise<StatusReport> {
+		const read = () => this.#sessionPort.status(input);
+		return this.#replaying.getStore() ? this.#sweep.run(read) : read();
 	}
 
 	/**
@@ -934,13 +1169,15 @@ export class MonitorPropagator {
 				? startedAt
 				: Math.min(...rows.map((row) => Date.parse(row.fired_at)));
 		try {
-			return await this.#sessionPort.fetchWorkerOutput({
-				sessionId: turn.sessionId,
-				repo: this.#repo,
-				opRef: turn.opRef,
-				notBeforeMs,
-				terminalIdentity: report.status,
-			});
+			const read = () =>
+				this.#sessionPort.fetchWorkerOutput({
+					sessionId: turn.sessionId,
+					repo: this.#repo,
+					opRef: turn.opRef,
+					notBeforeMs,
+					terminalIdentity: report.status,
+				});
+			return await (this.#replaying.getStore() ? this.#sweep.run(read) : read());
 		} catch {
 			return { status: "absent", code: "transport_error" };
 		}
@@ -952,18 +1189,28 @@ export class MonitorPropagator {
 	 * the original operation is terminal_ok AND its own result is readable, every
 	 * event of that batch is reopened together with its exhausted budget kept, so
 	 * the exhausted-turn path resumes the saved session/op-ref and harvests that
-	 * result; it can never send a fresh prompt. A failed or definitively
+	 * result; it can never send a fresh prompt. A resolved failure or a definitively
 	 * unreadable operation's pointer is dropped: there is nothing left to recover.
+	 * A raw `failed` report whose receipt is still missing keeps its identity, so a
+	 * late completed receipt can still recover the original result (#827).
 	 */
 	async #recoverUnresolvedTurns(): Promise<void> {
-		const visited = new Set<string>();
-		for (const candidate of this.#database.monitors.eventsGivenUp(AUTHORING_TURN_UNRESOLVED)) {
-			if (this.#closing) return;
-			if (visited.has(candidate.event_id)) continue;
+		if (this.#closing) return;
+		const cursor = this.#database.core.metaGet(AUTHORING_RECOVERY_CURSOR) ?? "";
+		const candidates = this.#database.monitors.eventsGivenUp(AUTHORING_TURN_UNRESOLVED, cursor);
+		if (!candidates.length) {
+			// Nothing left after the cursor: wrap so the next sweep starts over instead
+			// of abandoning candidates that were running when they were last probed.
+			if (cursor !== "") this.#database.core.metaSet(AUTHORING_RECOVERY_CURSOR, "");
+			return;
+		}
+		for (const candidate of candidates) {
+			// Advance before probing. One saved operation per sweep bounds what unrelated
+			// open work waits behind, and a slow or unreadable read never pins the scan.
+			this.#database.core.metaSet(AUTHORING_RECOVERY_CURSOR, candidate.event_id);
 			const raw = this.#database.core.metaGet(authoringTurnKey(candidate.event_id));
 			const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
 			if (!raw || !turn?.eventIds.includes(candidate.event_id)) continue;
-			for (const eventId of turn.eventIds) visited.add(eventId);
 			const members = this.#database.monitors.eventsByIds([...turn.eventIds]);
 			const reopenable = (rows: readonly MonitorEventDbRow[]) =>
 				rows.length === turn.eventIds.length &&
@@ -979,20 +1226,30 @@ export class MonitorPropagator {
 						!this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now()),
 				);
 			if (!reopenable(members)) continue;
+			if (turn.sizeRolled && this.#promptBusyRefused(turn)) {
+				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				continue;
+			}
 			let report: StatusReport;
 			try {
-				report = await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+				report = await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
 				continue;
 			}
 			const state = report.status?.status;
-			if (state === "failed") {
-				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+			// Check status first: a completed result takes precedence over a busy marker.
+			// Without independent proof of non-admission, preserve the late receipt path.
+			if (isResolvedFailure(report.status) || (state === "failed" && this.#promptBusyRefused(turn))) {
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
-			if (state !== "terminal_ok") continue;
+			if (state !== "terminal_ok" || isUnaccountedTerminal(report.status)) continue;
+			if (!completedAuthoringTurn(report.status)) {
+				if (!turn.sizeRolled) this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
+				continue;
+			}
 			const output = await this.#readAuthoringResult(turn, members, report);
-			if (output.status === "unavailable") {
+			if (canForgetUnavailableResult(turn, output)) {
 				this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, raw));
 				continue;
 			}
@@ -1014,18 +1271,34 @@ export class MonitorPropagator {
 	}
 
 	/**
-	 * The other events of `row`'s saved authoring turn when the whole batch can be
-	 * dispatched again together, so a reused op-ref still matches its batch. A
-	 * lone event of a coalesced batch would otherwise forget the shared pointer
-	 * and author afresh.
+	 * Recover a saved turn together so its op-ref still matches its batch.
+	 * Before the first pointer is saved, restore catch-up siblings together
+	 * so a fresh dispatch batch ID doesn't make them supersede one another.
 	 */
 	#savedBatch(row: MonitorEventDbRow, skip: ReadonlySet<string>): string[] | undefined {
 		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
 		const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
-		if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
-		const rows = this.#database.monitors.eventsByIds([...turn.eventIds]);
+		const monitor = this.#registry.get(row.monitor_id);
+		const isScheduledMember = (member: MonitorEventDbRow): boolean =>
+			this.#database.monitors.isScheduledSlot(member) ||
+			(monitor !== undefined && monitor.trigger.kind === "cron" && isCronSlotTimestamp(monitor, member.fired_at));
+		let rows: MonitorEventDbRow[];
+		if (raw === undefined && row.stage === "batched" && row.batch_id && isScheduledMember(row)) {
+			// Legacy batches could also contain manual submissions. Recover those separately.
+			rows = this.#database.monitors
+				.eventsByBatch(row.batch_id)
+				.filter((member) => member.stage === "batched" && isScheduledMember(member));
+			if (rows.length < 2 || !rows.some((member) => member.event_id === row.event_id)) return undefined;
+			// Per-event leases can expire between sweeps. Defer instead of falling
+			// back to a singleton that its still-leased sibling could supersede.
+			const now = this.#now();
+			if (rows.some((member) => this.#database.monitors.eventLiveLeaseOwner(member.event_id, now))) return [];
+		} else {
+			if (!turn || turn.eventIds.length < 2 || !turn.eventIds.includes(row.event_id)) return undefined;
+			rows = this.#database.monitors.eventsByIds([...turn.eventIds]);
+			if (rows.length !== turn.eventIds.length) return undefined;
+		}
 		if (
-			rows.length !== turn.eventIds.length ||
 			!rows.every(
 				(member) =>
 					!skip.has(member.event_id) &&
@@ -1054,8 +1327,24 @@ export class MonitorPropagator {
 		if ((TERMINAL_STAGES as readonly string[]).includes(row.stage)) return false;
 		if (!RECONCILABLE_STAGES.includes(row.stage as never) && row.stage !== "authored_no_delivery") return false;
 		if (row.stage === "authored_no_delivery") return false;
-		if (row.stage === "batched") return !this.#inFlight.has(row.event_id);
-		return ["admitted", "dispatched", "failed"].includes(row.stage);
+		if (row.stage === "batched" || row.stage === "admitted") return !this.#inFlight.has(row.event_id);
+		return ["dispatched", "failed"].includes(row.stage);
+	}
+	// Split only new bursts, never the membership of a saved operation.
+	// Reserve queued rows against local reconciliation while earlier turns run.
+	async #dispatchBurst(eventIds: string[]): Promise<void> {
+		if (eventIds.length <= MAX_BURST_EVENTS_PER_TURN) return this.#dispatch(eventIds);
+		for (const id of eventIds) this.#inFlight.add(id);
+		let offset = 0;
+		try {
+			while (offset < eventIds.length && !this.#closing) {
+				const chunk = eventIds.slice(offset, offset + MAX_BURST_EVENTS_PER_TURN);
+				offset += chunk.length;
+				await this.#dispatch(chunk);
+			}
+		} finally {
+			for (const id of eventIds.slice(offset)) this.#inFlight.delete(id);
+		}
 	}
 	async #dispatch(eventIds: string[], resumeTurn?: AuthoringTurnPointer): Promise<void> {
 		for (const id of eventIds) this.#inFlight.add(id);
@@ -1076,13 +1365,15 @@ export class MonitorPropagator {
 			(resumeTurn.eventIds.length !== eventIds.length || !resumeTurn.eventIds.every((id) => eventIds.includes(id)))
 		)
 			return;
-		const savedTurnMatches = () =>
-			!resumeTurn ||
-			resumeTurn.eventIds.every((eventId) => {
+		const savedTurnMatches = () => {
+			const turn = resumeTurn;
+			if (!turn) return true;
+			return turn.eventIds.every((eventId) => {
 				const raw = this.#database.core.metaGet(authoringTurnKey(eventId));
 				const saved = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
-				return saved !== undefined && sameAuthoringTurn(saved, resumeTurn);
+				return saved !== undefined && sameAuthoringTurn(saved, turn);
 			});
+		};
 		const resumeRowsSafe = (candidateRows: readonly MonitorEventDbRow[]) => {
 			if (!resumeTurn) return true;
 			const first = candidateRows[0];
@@ -1131,7 +1422,16 @@ export class MonitorPropagator {
 			);
 			return;
 		}
-		const batchId = crypto.randomUUID();
+		// A second interruption between per-event fences must not split a
+		// recovered catch-up batch. The lease ID still identifies this attempt.
+		const priorBatch = rows[0]?.batch_id;
+		const recoveringBatch =
+			monitor.trigger.kind === "cron" &&
+			rows.length > 1 &&
+			priorBatch != null &&
+			rows.every((row) => row.stage === "batched" && row.batch_id === priorBatch);
+		const batchId = recoveringBatch ? priorBatch : crypto.randomUUID();
+		const requireWholeBatch = resumeTurn !== undefined || recoveringBatch;
 		// Red-team blocker 1: acquire a durable lease per event BEFORE claiming the
 		// batch. The lease survives this process (owner token + expiry), so a new
 		// gateway process whose reconcile sees the stranded `batched` rows will NOT
@@ -1149,7 +1449,7 @@ export class MonitorPropagator {
 				leased.push(row);
 			}
 		}
-		if (!leased.length || (resumeTurn && leased.length !== rows.length)) {
+		if (!leased.length || (requireWholeBatch && leased.length !== rows.length)) {
 			for (const row of leased)
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
 			return;
@@ -1160,540 +1460,1057 @@ export class MonitorPropagator {
 				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
 			return;
 		}
-		// Fence the initial stage claim: only rows we still own transition.
-		const claimed: typeof leased = [];
-		for (const row of leased) {
-			if (this.#fencedUpdate(row.event_id, leaseId, batchId, now())) claimed.push(row);
-		}
-		if (!claimed.length || (resumeTurn && claimed.length !== leased.length)) {
-			// Ownership changed during the claim: release every acquired lease and
-			// let a later sweep reclaim any rows already moved to `batched`.
-			for (const row of leased)
-				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
-			return;
-		}
-		for (const row of claimed) this.#emitStage(row, "batched");
-		const claimedEventType = claimed[0]?.event_type;
-		let sessionOrigin: OriginRef;
-		let sessionOriginKey: string;
-		try {
-			if (!claimedEventType) throw new Error("missing event type");
-			originKey(eventTypeOrigin(claimedEventType));
-			// The session is owned by THIS monitor (#177): monitors that declare the
-			// same event type must not share history, instruction, or failure domain.
-			sessionOrigin = monitorOriginForEvent(monitor, claimedEventType);
-			sessionOriginKey = originKey(sessionOrigin);
-		} catch {
-			const transitionedFailure = this.#database.transaction((tx) => {
-				let transitioned = false;
-				for (const row of claimed) {
-					const failed = this.#database.monitors.eventFencedFail(
-						tx,
-						row.event_id,
-						leaseId,
-						batchId,
-						"event_type_invalid",
-						"dispatch setup failed (event_type_invalid)",
-						now(),
-						true,
-					);
-					if (failed) {
-						transitioned = true;
-						this.#emitStage(row, "failed_no_retry");
-					}
-				}
+		const releaseOwnedLeases = () => {
+			this.#database.transaction((tx) => {
 				for (const row of leased) this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId);
-				return transitioned;
 			});
-			if (transitionedFailure)
-				this.#recordReadinessFailure({
-					code: "event_type_invalid",
-					detail: "monitor dispatch failed during event setup",
-					originKey: monitorReadinessOriginKey(monitor.monitorId),
-					at: now(),
-				});
-			console.error(
-				`monitor dispatch rejected invalid event type: events ${claimed.map((row) => row.event_id).join(",")}`,
+		};
+		try {
+			// Snowykr on #842 (claim-time recheck): a row this attempt just leased may
+			// already hold persisted authored output — an earlier attempt authored it,
+			// then its dispatch failed and the row regressed. The stored answer is
+			// authoritative and immutable, so a fresh authoring turn could answer
+			// [SILENT] over a persisted spoken answer. Under the lease THIS attempt
+			// holds, route such rows through the same stored-answer recovery as
+			// reconcile (#author's refusal branch repairs the stage and re-enqueues
+			// the STORED answer) and never claim them for fresh authoring.
+			const staleAuthoredRows: Array<{ row: MonitorEventDbRow; output: string }> = [];
+			for (const row of leased) {
+				const output = this.#database.monitors.authoredOutput(row.event_id);
+				if (output !== undefined) staleAuthoredRows.push({ row, output });
+			}
+			for (const stale of staleAuthoredRows) {
+				this.#author(stale.row.event_id, stale.output, isSilentNote(stale.output), stale.row);
+				// A failure of the fresh batch must not replace the recovered delivery's batch id.
+				this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, stale.row.event_id, leaseId));
+			}
+			const recovered = new Set(staleAuthoredRows.map((stale) => stale.row.event_id));
+			// Publish membership in one commit: a crash between fences must not
+			// leave a catch-up sibling looking like a separate, newer batch.
+			const claimed = this.#database.transaction((tx) =>
+				leased.filter((row) => {
+					if (recovered.has(row.event_id)) return false;
+					return this.#fencedUpdate(tx, row.event_id, leaseId, batchId, now());
+				}),
 			);
-			return;
-		}
-		// Heartbeat: renew the lease while the authoring turn is in flight so long
-		// turns (observed 14m+ canonicalizations) never expire mid-flight, while a
-		// dead owner's lease still times out (bounded expiry = TTL after the last
-		// heartbeat).
-		const stopHeartbeat = this.#startLeaseHeartbeat(
-			claimed.map((row) => row.event_id),
-			leaseId,
-			leaseTtlMs,
-		);
-		// Bound outside the try so the failure handler can ask the compaction port
-		// to act on the very session that failed, and can tell whether that
-		// session is still the live one.
-		let boundSessionId: string | undefined;
-		let boundSessionEpoch: number | undefined;
-		let dispatchPhase = "bind";
-		let dispatchOperation: string | undefined;
-		let dispatchOperationArgs: Record<string, unknown> | undefined;
-		// Registered before the per-origin queue: an event still waiting for its
-		// turn is just as interrupted by a shutdown as one mid-request.
-		for (const row of claimed)
-			this.#claims.set(row.event_id, {
-				leaseId,
-				batchId,
-				origin: sessionOriginKey,
-				attempt: row.dispatch_attempts + 1,
-				phase: () => dispatchPhase,
-				sessionId: () => boundSessionId,
-			});
-		// One generic port owns all same-origin authoring serialization; monitor
-		// leases remain active while a prior call is awaiting a terminal receipt.
-		await this.#sessionPort.runExclusive(sessionOriginKey, async () => {
-			// A replayed batch: reconcile bumps dispatch_attempts before re-dispatching
-			// a stranded or failed event, so a non-zero count means these events are
-			// not this session's own fresh work. Their context failure says nothing
-			// about the CURRENT session and must not feed its streak — the payload is
-			// old, and the failure may well have been produced against a session that
-			// no longer exists.
-			const replayedBatch = claimed.some((row) => row.dispatch_attempts > 0);
-			let protocolResponseByteLength: number | undefined;
-			let protocolResponseEntryCount: number | null = null;
-			let protocolValidationActive = false;
-			let readinessFailure: { readonly code: string; readonly detail: string } | undefined;
-			const flushReadinessFailure = () => {
-				if (!readinessFailure) return;
-				this.#recordReadinessFailure({
-					...readinessFailure,
-					originKey: sessionOriginKey,
-					at: this.#now(),
-				});
-				readinessFailure = undefined;
-			};
+			const expectedClaimCount = leased.length - recovered.size;
+			if (!claimed.length || (requireWholeBatch && claimed.length !== expectedClaimCount)) {
+				// Ownership changed during the claim: release every acquired lease and
+				// let a later sweep reclaim any rows already moved to `batched`.
+				for (const row of leased)
+					this.#database.transaction((tx) => this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId));
+				return;
+			}
+			for (const row of claimed) this.#emitStage(row, "batched");
+			const claimedEventType = claimed[0]?.event_type;
+			let sessionOrigin: OriginRef;
+			let sessionOriginKey: string;
 			try {
-				// A completed saved turn must be harvested before a pending roll changes
-				// its session ID. Fresh dispatches still roll at this boundary (#68).
-				const digest = resumeTurn
-					? undefined
-					: this.#rollSessionIfArmed(sessionOriginKey, JSON.stringify(sessionOrigin), monitor);
-				const effectiveModel = (monitor.model as GjcModelSelection | undefined) ?? this.#model;
-				const effectiveServiceTier = (monitor.serviceTier as GjcServiceTier | undefined) ?? this.#serviceTier;
-				let sessionId: string;
-				if (resumeTurn) {
-					sessionId = resumeTurn.sessionId;
-					const current = this.#database.bindings.getSessionRecord(sessionOriginKey);
-					boundSessionEpoch = current?.sessionId === sessionId ? current.epoch : undefined;
-					dispatchOperation = "request";
-					dispatchOperationArgs = { opRef: resumeTurn.opRef };
-					dispatchPhase = "procedure";
-				} else {
-					const boundEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
-					dispatchOperation = "bind";
-					dispatchOperationArgs = {
-						epoch: boundEpoch,
-						hasModel: effectiveModel !== undefined,
-					};
-					const binding = await this.#sessionPort.bind({
-						originKey: sessionOriginKey,
-						epoch: boundEpoch,
-						repo: this.#repo,
-						...(effectiveModel ? { model: effectiveModel } : {}),
-					});
-					sessionId = binding.sessionId;
-					boundSessionId = sessionId;
-					boundSessionEpoch = binding.epoch;
-					dispatchPhase = "configure";
-					const modelKey = effectiveModel
-						? typeof effectiveModel === "string"
-							? effectiveModel
-							: `preset:${effectiveModel.preset}`
-						: undefined;
-					if (effectiveModel && !binding.startupModelApplied && this.#appliedModels.get(sessionId) !== modelKey) {
-						dispatchOperation = "setModel";
-						dispatchOperationArgs = {
-							model: modelKey,
-						};
-						await this.#sessionPort.setModel({ sessionId, repo: this.#repo, selection: effectiveModel });
-						this.#appliedModels.set(sessionId, modelKey!);
-					} else if (effectiveModel && binding.startupModelApplied) {
-						this.#appliedModels.set(sessionId, modelKey!);
-					}
-					if (effectiveServiceTier && this.#appliedServiceTiers.get(sessionId) !== effectiveServiceTier) {
-						dispatchOperation = "setServiceTier";
-						dispatchOperationArgs = {
-							tier: effectiveServiceTier,
-						};
-						await this.#sessionPort.setServiceTier({ sessionId, repo: this.#repo, tier: effectiveServiceTier });
-						this.#appliedServiceTiers.set(sessionId, effectiveServiceTier);
-					}
-				}
-				boundSessionId = sessionId;
-				// Guidance order: the monitor's own instruction first (it is what the
-				// owner actually asked this monitor to do), then any built-in
-				// maintenance semantics for the claimed event types. Without either,
-				// the authoring turn only gets the receipt-note contract.
-				const maintenance = claimed
-					.map((row) => MAINTENANCE_GUIDANCE[row.event_type])
-					.filter((entry, index, all) => entry && all.indexOf(entry) === index);
-				const guidance = [monitor.instruction?.trim() || undefined, ...maintenance].filter(Boolean).join(" ");
-				// Issue #82: the session is long-lived, so declared procedure files are
-				// re-read at every firing and travel with this prompt, and the version
-				// each event was authored under is recorded on the event row.
-				dispatchPhase = "procedure";
-				const procedure = await readMonitorProcedure(this.#repo, monitor.procedureFiles ?? []);
-				if (procedure.versions.length) {
-					const versionsJson = JSON.stringify(procedure.versions);
-					this.#database.transaction((tx) => {
-						for (const row of claimed)
-							this.#database.monitors.eventFencedSetProcedure(tx, row.event_id, leaseId, versionsJson, now());
-					});
-				}
-				const prompt = buildMonitorAuthoringPrompt({
-					guidance,
-					procedure: procedure.prompt,
-					digest,
-					events: await Promise.all(
-						claimed.map(async (row) => ({
-							eventId: row.event_id,
-							eventType: row.event_type,
-							payload: await this.#authoringPayload(row),
-						})),
-					),
-				});
-				// #187: a request-phase failure does not mean the prompt was refused —
-				// the turn it started may still be running. Reuse its op-ref on retry.
-				const authoringEventIds = resumeTurn?.eventIds ?? claimed.map((row) => row.event_id);
-				const reusedOpRef = resumeTurn?.opRef ?? (await this.#reusableAuthoringTurn(authoringEventIds, sessionId));
-				const opRef = reusedOpRef ?? `gw-m-${batchId.replaceAll("-", "")}`;
-				const pendingTurn = JSON.stringify({ sessionId, opRef, eventIds: authoringEventIds });
-				this.#database.transaction((tx) => {
+				if (!claimedEventType) throw new Error("missing event type");
+				originKey(eventTypeOrigin(claimedEventType));
+				// The session is owned by THIS monitor (#177): monitors that declare the
+				// same event type must not share history, instruction, or failure domain.
+				sessionOrigin = monitorOriginForEvent(monitor, claimedEventType);
+				sessionOriginKey = originKey(sessionOrigin);
+			} catch {
+				const transitionedFailure = this.#database.transaction((tx) => {
+					let transitioned = false;
 					for (const row of claimed) {
-						const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
-						const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
-						if (prior && (prior.sessionId !== sessionId || prior.opRef !== opRef))
-							this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
-						this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
-					}
-				});
-				dispatchPhase = "request";
-				dispatchOperation = "request";
-				dispatchOperationArgs = {
-					opRef,
-				};
-				const requestInput = { sessionId, repo: this.#repo, originKey: sessionOriginKey, text: prompt, opRef };
-				const response =
-					reusedOpRef === undefined
-						? (await this.#sessionPort.request(requestInput)).assistant.text
-						: await this.#harvestAuthoringTurn(
-								requestInput,
-								{ sessionId, opRef, eventIds: authoringEventIds },
-								claimed,
-								pendingTurn,
-							);
-				protocolResponseByteLength = Buffer.byteLength(response, "utf8");
-				// The turn settled: a later retry must author afresh, never re-read it.
-				this.#database.transaction((tx) => {
-					this.#forgetAuthoringTurn(
-						tx,
-						claimed.map((row) => row.event_id),
-						pendingTurn,
-					);
-				});
-				dispatchPhase = "validate";
-				// The authoring turn is now part of the session transcript whatever its
-				// content, so it is counted here rather than after the response is
-				// validated. The count is OBSERVATIONAL: it is reported, and it never
-				// rolls a session on its own — native gjc compaction owns keeping the
-				// context bounded while the session is answering.
-				if (boundSessionEpoch !== undefined) {
-					const turns = this.#database.transaction((tx) =>
-						this.#database.bindings.incrementTurnCount(tx, sessionOriginKey, JSON.stringify(sessionOrigin)),
-					);
-					const safety = this.#safetyState(sessionOriginKey);
-					safety.turns = turns;
-					if (this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === boundSessionEpoch)
-						safety.priorRunBusyFailures = 0;
-				}
-				// A non-empty answer is proof the session still has usable context, so
-				// it clears the context-failure streak. A malformed answer is still an
-				// answer: it must not arm the safety net.
-				if (!response.trim()) throw new Error("authoring response is empty");
-				if (boundSessionEpoch !== undefined) {
-					const safety = this.#safetyState(sessionOriginKey);
-					safety.contextFailures = 0;
-					// The runtime accepted and finished a turn, so it is not stalled.
-					safety.busyFailures = 0;
-				}
-				// Lease fencing: after an await, this attempt may no longer own the
-				// claim (expired + stolen). Every write below is conditional on the
-				// live lease; a stale attempt's completion becomes a no-op.
-				// Atomic fencing: each stage write carries its live-lease check in the
-				// same UPDATE, so a lease stolen between check and write cannot be
-				// exploited (TOCTOU-free). `fenced` = rows whose write landed.
-				const fenced = claimed.filter((row) =>
-					this.#database.transaction((tx) =>
-						this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "dispatched", batchId),
-					),
-				);
-				if (!fenced.length) return;
-				protocolValidationActive = true;
-				for (const row of fenced) this.#emitStage(row, "dispatched");
-				const authored = parseAuthoredArray(response) as Array<{ eventId?: unknown; note?: unknown }>;
-				protocolResponseEntryCount = authored.length;
-				if (!Array.isArray(authored)) throw new Error("authoring response is not an array");
-				// Strict response contract: exactly one valid entry per claimed event —
-				// a partial/missing/duplicate/extra response is a structured failure.
-				// Omitted events must stay recoverable (dispatched/failed), never
-				// silently delivered alongside their batch.
-				const claimedIds = new Set(claimed.map((row) => row.event_id));
-				const seenIds = new Set<string>();
-				for (const entry of authored) {
-					if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
-						throw new Error("authoring response entry missing eventId or note");
-					}
-					if (!claimedIds.has(entry.eventId)) {
-						throw new Error(`authoring response contains unknown event ${entry.eventId}`);
-					}
-					if (seenIds.has(entry.eventId)) {
-						throw new Error(`authoring response duplicates event ${entry.eventId}`);
-					}
-					seenIds.add(entry.eventId);
-				}
-				for (const id of claimedIds) {
-					if (!seenIds.has(id)) throw new Error(`authoring response omits event ${id}`);
-				}
-				protocolValidationActive = false;
-				for (const entry of authored)
-					if (
-						typeof entry.eventId === "string" &&
-						fenced.some((row) => row.event_id === entry.eventId) &&
-						typeof entry.note === "string"
-					) {
-						const row = this.#database.monitors.eventGet(entry.eventId);
-						if (!row) continue;
-						const intentId = `monitor-event-intent:${entry.eventId}`;
-						const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
-						const authoredOk = this.#database.transaction((tx) => {
-							const authored = this.#database.monitors.authorFenced(
-								tx,
-								entry.eventId as string,
-								leaseId,
-								entry.note as string,
-							);
-							if (!authored) return false;
-							if (!this.#database.memory.get(intentId))
-								this.#database.memory.createIntent(tx, {
-									id: intentId,
-									kind: "monitor-event",
-									payloadJson: JSON.stringify({
-										kind: "monitor-event",
-										identity: `monitor-event:${entry.eventId}`,
-										originRefJson: JSON.stringify(eventTypeOrigin(row.event_type)),
-										userText: `Monitor event ${entry.eventId}: ${row.event_type}`,
-										replyText: entry.note,
-									}),
-								});
-							if (reportable) this.#enqueueMonitorReport(tx, monitor, row, entry.note as string);
-							return true;
-						});
-						if (!authoredOk) continue;
-						// Wake the closure queue so the atomically admitted intent is
-						// processed in the same run (no restart needed).
-						this.#memory.enqueueExistingId(intentId);
-						if (reportable && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
-						this.#emit({
-							eventId: entry.eventId,
-							monitorId: monitor.monitorId,
-							eventType: row.event_type,
-							firedAt: row.fired_at,
-							stage: "authored",
-						});
-					}
-				dispatchPhase = "delivery";
-				// A monitor without its own channel target reports to the configured owner
-				// target when one exists: a personal agent's maintenance and event notes go
-				// to the owner by default rather than vanishing into the logs. With no
-				// target at all the event settles terminally as `authored_no_delivery`
-				// instead of pretending a delivery is still pending (issue #29 defect 3).
-				const target = monitor.channelTarget ?? this.#ownerTarget;
-				if (!target) {
-					let noDeliveryRecorded = false;
-					for (const row of fenced) {
-						if (this.#database.monitors.authoredOutput(row.event_id) === undefined) continue;
-						const updated = this.#database.transaction((tx) =>
-							this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "authored_no_delivery", batchId),
-						);
-						if (updated) {
-							noDeliveryRecorded = true;
-							this.#emitStage(row, "authored_no_delivery");
-						}
-					}
-					if (noDeliveryRecorded) this.#recordReadinessSuccess(sessionOriginKey);
-					return;
-				}
-				// Fenced delivery admission: the ledger insert is conditional on every
-				// fenced event still holding its lease (same transaction). A stale
-				// attempt therefore cannot emit a second delivery.
-				const deliveryId = crypto.randomUUID();
-				// Evaluate silence PER NOTE BEFORE joining: a silent note in a batch
-				// must not leak, and a real note must not be swallowed by a neighbour's marker.
-				const nonSilentEntries = authored
-					.filter(
-						(entry): entry is { eventId: string; note: string } =>
-							typeof entry.eventId === "string" &&
-							typeof entry.note === "string" &&
-							fenced.some((row) => row.event_id === entry.eventId),
-					)
-					.filter((entry) => !isSilentOutput(entry.note));
-				const silentEntries = authored
-					.filter(
-						(entry): entry is { eventId: string; note: string } =>
-							typeof entry.eventId === "string" &&
-							typeof entry.note === "string" &&
-							fenced.some((row) => row.event_id === entry.eventId),
-					)
-					.filter((entry) => isSilentOutput(entry.note));
-				// Mark all silent notes as authored_no_delivery
-				let noDeliveryRecorded = false;
-				for (const entry of silentEntries) {
-					if (this.#database.monitors.authoredOutput(entry.eventId) === undefined) continue;
-					const updated = this.#database.transaction((tx) =>
-						this.#database.monitors.eventFencedUpdate(tx, entry.eventId, leaseId, "authored_no_delivery", batchId),
-					);
-					if (updated) noDeliveryRecorded = true;
-				}
-				const validDeliveryEntries: typeof nonSilentEntries = [];
-				for (const entry of nonSilentEntries) {
-					const eventRow = fenced.find((row) => row.event_id === entry.eventId);
-					const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
-					if (!isEcho) {
-						validDeliveryEntries.push(entry);
-						continue;
-					}
-					const updated = this.#database.transaction((tx) =>
-						this.#database.monitors.eventFencedContractUnmet(
-							tx,
-							entry.eventId,
-							leaseId,
-							batchId,
-							"authored_echo_suspected",
-							"delivery suppressed: note echoes the monitor contract without new evidence",
-							this.#now(),
-						),
-					);
-					if (updated) {
-						readinessFailure ??= {
-							code: "authored_echo_suspected",
-							detail: "monitor authoring result echoed its contract",
-						};
-						if (eventRow) this.#emitStage(eventRow, "contract_unmet");
-					}
-				}
-				// Deliver only non-silent notes that contain information beyond the contract.
-				const deliveryText = validDeliveryEntries.map((entry) => entry.note).join("\n");
-				if (deliveryText.length > 0) {
-					const origin = target.origin;
-					// Typed mentions (issue #180) are added here, in code: the author is
-					// never asked to remember who to ping, and the recipient list never
-					// has to be recovered from the event type or the instruction prose.
-					const mentions = (monitor.channelTarget?.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
-					const payload: ChatMessagePayload = {
-						turnId: batchId,
-						origin,
-						role: "assistant",
-						text: mentions ? `${mentions} ${deliveryText}` : deliveryText,
-						final: true,
-						deliveryId,
-					};
-					const preparedAt = this.#now();
-					const admitted = this.#database.transaction((tx) => {
-						for (const { event_id: eventId } of fenced) {
-							this.#database.core.assertNotQuarantined("monitor", eventId);
-							if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return false;
-						}
-						return this.#database.outbox.enqueue(
-							tx,
-							{
-								deliveryId,
-								turnId: batchId,
-								originKey: originKey(origin),
-								payloadJson: JSON.stringify(payload),
-							},
-							preparedAt,
-						);
-					});
-					if (!admitted) return;
-					this.#delivery.markInflight(deliveryId);
-					// Push to live adapters NOW: without this the note sat in the ledger
-					// until the next adapter reconnect flushed redeliveries (live finding:
-					// owner-DM canonicalize note stuck inflight for minutes).
-					this.#deliver?.(payload);
-				} else if (noDeliveryRecorded && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
-			} catch (error) {
-				// Public-safe structured evidence only: a stable phase code and event ids.
-				// The raw error body can carry secrets and is never persisted or logged.
-				const failureClass =
-					error instanceof LastAssistantUnreadableError ||
-					error instanceof AuthoringResultUnavailableError ||
-					sessionRequestStep(error) === "last_assistant"
-						? "executor"
-						: classifyAuthoringFailure(error);
-				const protocolFailure =
-					protocolValidationActive && failureClass === "protocol" && protocolResponseByteLength !== undefined
-						? {
-								protocolFailure: {
-									reason: classifyProtocolFailure(error),
-									responseByteLength: protocolResponseByteLength,
-									responseEntryCount: protocolResponseEntryCount,
-								},
-							}
-						: undefined;
-				const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
-				let transitionedFailure = false;
-				this.#database.transaction((tx) => {
-					for (const row of leased) {
 						const failed = this.#database.monitors.eventFencedFail(
 							tx,
 							row.event_id,
 							leaseId,
 							batchId,
-							code,
-							`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({ phase: dispatchPhase, operation: dispatchOperation, operation_args: dispatchOperationArgs, sessionId: boundSessionId ?? null, origin: sessionOriginKey, attempt: row.dispatch_attempts + 1 })}`,
+							"event_type_invalid",
+							"dispatch setup failed (event_type_invalid)",
 							now(),
-							false,
-							protocolFailure,
+							true,
 						);
 						if (failed) {
-							transitionedFailure = true;
-							this.#emitStage(row, "failed");
+							transitioned = true;
+							this.#emitStage(row, "failed_no_retry");
 						}
 					}
-				});
-				if (transitionedFailure) readinessFailure = { code, detail: `monitor dispatch failed during ${dispatchPhase}` };
-				flushReadinessFailure();
-				console.error(`monitor dispatch failed (${code}): events ${claimed.map((row) => row.event_id).join(",")}`);
-				await this.#recordAuthoringFailure({
-					sessionOriginKey,
-					failureClass,
-					// Passed for PURE classification only (executor sub-kind). The message
-					// is never logged or persisted from here.
-					error,
-					sessionId: boundSessionId,
-					boundEpoch: boundSessionEpoch,
-					replayed: replayedBatch,
-					monitor,
-				});
-			} finally {
-				flushReadinessFailure();
-				stopHeartbeat();
-				for (const row of claimed) this.#claims.delete(row.event_id);
-				// Release the leases this attempt holds. Lease-guarded: if this attempt
-				// expired and another process stole the claim, this release is a no-op,
-				// and a stale attempt's completion can never overwrite the newer claim.
-				this.#database.transaction((tx) => {
 					for (const row of leased) this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId);
+					return transitioned;
 				});
+				if (transitionedFailure)
+					this.#recordReadinessFailure({
+						code: "event_type_invalid",
+						detail: "monitor dispatch failed during event setup",
+						originKey: monitorReadinessOriginKey(monitor.monitorId),
+						at: now(),
+					});
+				console.error(
+					`monitor dispatch rejected invalid event type: events ${claimed.map((row) => row.event_id).join(",")}`,
+				);
+				return;
 			}
-		});
+			// Heartbeat: renew the lease while the authoring turn is in flight so long
+			// turns (observed 14m+ canonicalizations) never expire mid-flight, while a
+			// dead owner's lease still times out (bounded expiry = TTL after the last
+			// heartbeat).
+			const stopHeartbeat = this.#startLeaseHeartbeat(
+				claimed.map((row) => row.event_id),
+				leaseId,
+				leaseTtlMs,
+			);
+			// Bound outside the try so the failure handler can ask the compaction port
+			// to act on the very session that failed, and can tell whether that
+			// session is still the live one.
+			let boundSessionId: string | undefined;
+			let boundSessionEpoch: number | undefined;
+			let dispatchPhase = "bind";
+			let dispatchOperation: string | undefined;
+			let dispatchOperationArgs: Record<string, unknown> | undefined;
+			// Registered before the per-origin queue: an event still waiting for its
+			// turn is just as interrupted by a shutdown as one mid-request.
+			for (const row of claimed)
+				this.#claims.set(row.event_id, {
+					leaseId,
+					batchId,
+					origin: sessionOriginKey,
+					attempt: row.dispatch_attempts + 1,
+					phase: () => dispatchPhase,
+					sessionId: () => boundSessionId,
+				});
+			// One generic port owns all same-origin authoring serialization; monitor
+			// leases remain active while a prior call is awaiting a terminal receipt.
+			await this.#sessionPort.runExclusive(sessionOriginKey, async () => {
+				// A replayed batch: reconcile bumps dispatch_attempts before re-dispatching
+				// a stranded or failed event, so a non-zero count means these events are
+				// not this session's own fresh work. Their context failure says nothing
+				// about the CURRENT session and must not feed its streak — the payload is
+				// old, and the failure may well have been produced against a session that
+				// no longer exists.
+				const replayedBatch = claimed.some((row) => row.dispatch_attempts > 0);
+				let periodAlarm: ReturnType<typeof setTimeout> | undefined;
+				let protocolResponseByteLength: number | undefined;
+				let protocolResponseEntryCount: number | null = null;
+				let protocolValidationActive = false;
+				let readinessFailure: { readonly code: string; readonly detail: string } | undefined;
+				let opRef: string | undefined;
+				const flushReadinessFailure = () => {
+					if (!readinessFailure) return;
+					this.#recordReadinessFailure({
+						...readinessFailure,
+						originKey: sessionOriginKey,
+						at: this.#now(),
+					});
+					readinessFailure = undefined;
+				};
+				try {
+					// Recover legacy scheduled provenance from the durable slot or the
+					// event's exact cron timestamp when the slot row and pointer were both
+					// lost to base retention. Explicit manual turns stay manual.
+					const isScheduled = (row: MonitorEventDbRow): boolean => {
+						if (this.#database.monitors.isScheduledSlot(row)) return true;
+						if (monitor.trigger.kind !== "cron") return false;
+						if (resumeTurn?.manualCron === true) return false;
+						const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+						if (raw !== undefined) {
+							const saved = parseAuthoringTurnPointer(raw);
+							if (!saved || saved.manualCron === true) return false;
+						}
+						return isCronSlotTimestamp(monitor, row.fired_at);
+					};
+					const newerScheduledSuccessor = (row: MonitorEventDbRow): string | undefined => {
+						for (const candidate of this.#database.monitors.newerOpenEvents(
+							row.monitor_id,
+							row.event_type,
+							row.fired_at,
+							batchId,
+						)) {
+							if (this.#database.core.metaGet(authoringTurnKey(candidate.event_id)) !== undefined) continue;
+							if (isScheduled(candidate)) return candidate.event_id;
+						}
+						return undefined;
+					};
+					// Recheck after waiting for the origin, not just at admission. Only
+					// the durable turn pointer proves possible submission: reconcile
+					// increments dispatch_attempts even before the first prompt.
+					if (
+						monitor.trigger.kind === "cron" &&
+						!resumeTurn &&
+						monitor.burstPolicy === "coalesce" &&
+						monitor.overlap === "queue"
+					) {
+						for (const row of [...claimed]) {
+							if (!isScheduled(row)) continue;
+							const rowPeriod = cronPeriodMs(monitor, row.fired_at);
+							if (!rowPeriod || now() < Date.parse(row.fired_at) + rowPeriod) continue;
+							// A saved pointer may come from a pre-send attach timeout. Resolve
+							// the exact operation before fencing: only authoritative no-send
+							// evidence retires the pointer and lets the stale slot be skipped;
+							// otherwise keep the pointer and recovery identity.
+							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
+							if (prior) {
+								if (!this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior)) {
+									// Without exact no-send proof the saved operation stays authoritative;
+									// do not let this obsolete slot overwrite or resend it behind a successor.
+									if (newerScheduledSuccessor(row)) throw new AuthoringResultUnavailableError("output_pending");
+									continue;
+								}
+								this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw));
+							}
+							const successorEventId = newerScheduledSuccessor(row);
+							const successor = this.#database.transaction((tx) =>
+								this.#database.monitors.eventSkipForNewerSlot(
+									tx,
+									row.event_id,
+									leaseId,
+									batchId,
+									now(),
+									successorEventId,
+								),
+							);
+							if (!successor) continue;
+							claimed.splice(claimed.indexOf(row), 1);
+							this.#emitStage(row, "skipped");
+						}
+						if (!claimed.length) return;
+					}
+					// A catch-up batch covers the window through its newest scheduled member.
+					// A saved mixed turn is indivisible; its scheduled members still bound the wait.
+					const scheduled = monitor.trigger.kind === "cron" ? claimed.filter(isScheduled) : [];
+					const slot = scheduled.length
+						? scheduled.reduce((latest, row) => (row.fired_at > latest.fired_at ? row : latest))
+						: undefined;
+					const period = slot && cronPeriodMs(monitor, slot.fired_at);
+					const deadline = slot && period ? Date.parse(slot.fired_at) + period : undefined;
+					if (period) {
+						let remaining = period;
+						const armPeriodAlarm = () => {
+							const delay = Math.min(remaining, 2_147_483_647);
+							periodAlarm = setTimeout(() => {
+								remaining -= delay;
+								if (remaining > 0) {
+									if (!this.#closing) armPeriodAlarm();
+									return;
+								}
+								console.warn(
+									`monitor_origin_blocked origin=${sessionOriginKey} monitor=${monitor.monitorId} periodMs=${period} phase=${dispatchPhase}`,
+								);
+							}, delay);
+							periodAlarm.unref();
+						};
+						armPeriodAlarm();
+					}
+					if (!resumeTurn) {
+						const liveSessionId = this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId;
+						for (const row of claimed) {
+							const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const saved = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
+							// Only size-retired pointers need strict original-session evidence.
+							// Failure rotations retain the ordinary reuse path (#187).
+							if (!saved?.sizeRolled || saved.sessionId === liveSessionId) continue;
+							dispatchPhase = "request";
+							if (
+								saved.eventIds.length !== claimed.length ||
+								!claimed.every((member) => saved.eventIds.includes(member.event_id))
+							)
+								throw new AuthoringResultUnavailableError("output_pending");
+							if (this.#promptBusyRefused(saved)) {
+								this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, saved.eventIds, raw));
+								break;
+							}
+							const disposition = await this.#exhaustedTurnDisposition(row, leaseId);
+							if (disposition.kind === "resume") resumeTurn = disposition.turn;
+							else if (disposition.kind === "terminal")
+								this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, saved.eventIds, disposition.raw));
+							else throw new AuthoringResultUnavailableError("output_pending");
+							break;
+						}
+					}
+					// A completed saved turn must be harvested before a pending roll changes
+					// its session ID. Fresh dispatches still roll at this boundary (#68).
+					if (!resumeTurn) await this.#retireRolledSessions(sessionOriginKey);
+					const digest = resumeTurn
+						? undefined
+						: this.#rollSessionIfArmed(sessionOriginKey, JSON.stringify(sessionOrigin), monitor);
+					const effectiveModel = (monitor.model as GjcModelSelection | undefined) ?? this.#model;
+					const effectiveServiceTier = (monitor.serviceTier as GjcServiceTier | undefined) ?? this.#serviceTier;
+					let sessionId: string;
+					if (resumeTurn) {
+						sessionId = resumeTurn.sessionId;
+						const current = this.#database.bindings.getSessionRecord(sessionOriginKey);
+						boundSessionEpoch = current?.sessionId === sessionId ? current.epoch : undefined;
+						dispatchOperation = "request";
+						dispatchOperationArgs = { opRef: resumeTurn.opRef };
+						dispatchPhase = "procedure";
+					} else {
+						const boundEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+						dispatchOperation = "bind";
+						dispatchOperationArgs = {
+							epoch: boundEpoch,
+							hasModel: effectiveModel !== undefined,
+						};
+						const binding = await this.#sessionPort.bind({
+							originKey: sessionOriginKey,
+							epoch: boundEpoch,
+							repo: this.#repo,
+							...(effectiveModel ? { model: effectiveModel } : {}),
+						});
+						sessionId = binding.sessionId;
+						boundSessionId = sessionId;
+						boundSessionEpoch = binding.epoch;
+						dispatchPhase = "configure";
+						const modelKey = selectIdentity(effectiveModel);
+						if (effectiveModel && !binding.startupModelApplied && this.#appliedModels.get(sessionId) !== modelKey) {
+							dispatchOperation = "setModel";
+							dispatchOperationArgs = {
+								model: modelSelector(effectiveModel),
+							};
+							await this.#sessionPort.setModel({ sessionId, repo: this.#repo, selection: effectiveModel });
+							this.#appliedModels.set(sessionId, modelKey!);
+						} else if (effectiveModel && binding.startupModelApplied) {
+							this.#appliedModels.set(sessionId, modelKey!);
+						}
+						if (effectiveServiceTier && this.#appliedServiceTiers.get(sessionId) !== effectiveServiceTier) {
+							dispatchOperation = "setServiceTier";
+							dispatchOperationArgs = {
+								tier: effectiveServiceTier,
+							};
+							await this.#sessionPort.setServiceTier({ sessionId, repo: this.#repo, tier: effectiveServiceTier });
+							this.#appliedServiceTiers.set(sessionId, effectiveServiceTier);
+						}
+					}
+					boundSessionId = sessionId;
+					// Guidance order: the monitor's own instruction first (it is what the
+					// owner actually asked this monitor to do), then any built-in
+					// maintenance semantics for the claimed event types. Without either,
+					// the authoring turn only gets the receipt-note contract.
+					const maintenance = claimed
+						.map((row) => MAINTENANCE_GUIDANCE[row.event_type])
+						.filter((entry, index, all) => entry && all.indexOf(entry) === index);
+					const guidance = [monitor.instruction?.trim() || undefined, ...maintenance].filter(Boolean).join(" ");
+					// Issue #82: the session is long-lived, so declared procedure files are
+					// re-read at every firing and travel with this prompt, and the version
+					// each event was authored under is recorded on the event row.
+					dispatchPhase = "procedure";
+					const procedure = await readMonitorProcedure(this.#repo, monitor.procedureFiles ?? []);
+					if (procedure.versions.length) {
+						const versionsJson = JSON.stringify(procedure.versions);
+						this.#database.transaction((tx) => {
+							for (const row of claimed)
+								this.#database.monitors.eventFencedSetProcedure(tx, row.event_id, leaseId, versionsJson, now());
+						});
+					}
+					const prompt = buildMonitorAuthoringPrompt({
+						guidance,
+						procedure: procedure.prompt,
+						digest,
+						changeOnlyPolicy: monitor.changeOnlyPolicy,
+						events: await Promise.all(
+							claimed.map(async (row) => ({
+								eventId: row.event_id,
+								eventType: row.event_type,
+								payload: await this.#authoringPayload(row),
+								coalescedSlots: period ? this.#database.monitors.skippedSlotWindow(row.event_id) : undefined,
+							})),
+						),
+					});
+					// #187: a request-phase failure does not mean the prompt was refused —
+					// the turn it started may still be running. Reuse its op-ref on retry.
+					const authoringEventIds = resumeTurn?.eventIds ?? claimed.map((row) => row.event_id);
+					const reusedOpRef = resumeTurn?.opRef ?? (await this.#reusableAuthoringTurn(authoringEventIds, sessionId));
+					opRef = reusedOpRef ?? `gw-m-${batchId.replaceAll("-", "")}`;
+					// #742: Check if we should hold the pointer instead of overwriting it with a fresh opRef
+					let shouldThrowOutputPending = false;
+					const authority = this.#database.bindings.brokerAuthority();
+					if (reusedOpRef === undefined && !resumeTurn && authority) {
+						for (const row of claimed) {
+							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
+							if (prior && prior.sessionId === sessionId && prior.opRef !== opRef) {
+								// Check if we have positive evidence the prior opRef was never admitted
+								const brokerOp = this.#database.bindings.brokerOperation(
+									authority,
+									"turn.prompt",
+									JSON.stringify([sessionId, prior.opRef]),
+								);
+								if (!isBrokerPromptBusyRefusal(brokerOp)) {
+									// No positive never-admitted evidence: check actual status.
+									// A proven failure permits fresh authoring; every unresolved end holds
+									// the pointer instead of resending a prompt (#742, #827).
+									try {
+										const report = await this.#authoringStatus({
+											sessionId,
+											repo: this.#repo,
+											opRef: prior.opRef,
+										});
+										const state = report.status?.status;
+										if (isResolvedFailure(report.status)) {
+											// A proven failure or an ended attempt permits fresh authoring
+										} else {
+											// Durable no-send failures (busy-refused, submission-wedged, host-unavailable)
+											// are explicit evidence the operation was never sent. Permit fresh authoring.
+											// HOWEVER: verify the failure belongs to this pointer's operation (#742).
+											const failure = this.#database.monitors.failure(row.event_id);
+											if (isDurableNoSendFailureForOperation(failure, prior.sessionId, prior.opRef)) {
+												// Durable failure: permit fresh authoring
+											} else {
+												// Unknown status, throwing, or other states: hold the pointer (#742)
+												shouldThrowOutputPending = true;
+												break;
+											}
+										}
+									} catch {
+										// Unable to check status: hold the pointer instead
+										shouldThrowOutputPending = true;
+										break;
+									}
+								}
+							}
+						}
+					}
+					if (shouldThrowOutputPending) {
+						throw new AuthoringResultUnavailableError("output_pending");
+					}
+					// #742: Check pointers with different sessionId before transaction.
+					// Resolve them against their own sessionId to decide whether to hold, forget, or harvest.
+					const eventIdsToForget: string[] = [];
+					if (reusedOpRef === undefined && !resumeTurn) {
+						for (const row of claimed) {
+							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
+							if (prior && prior.sessionId !== sessionId) {
+								// Binding moved after this pointer was created. A durable busy refusal for
+								// the exact old op proves it was never admitted, so it needs no status read
+								// from the old session, which may be unreachable after a roll.
+								if (
+									authority !== null &&
+									isBrokerPromptBusyRefusal(
+										this.#database.bindings.brokerOperation(
+											authority,
+											"turn.prompt",
+											JSON.stringify([prior.sessionId, prior.opRef]),
+										),
+									)
+								) {
+									eventIdsToForget.push(row.event_id);
+									continue;
+								}
+								// Otherwise resolve the old op against its own session.
+								// A terminal-but-unaccounted report (missing/unknown receipt or a
+								// terminal turn that did not complete) keeps its identity even across a
+								// failure roll; a completed turn whose result cannot be harvested
+								// cross-session still follows the documented failure-roll path.
+								let heldUnresolvedStatus = false;
+								try {
+									const report = await this.#authoringStatus({
+										sessionId: prior.sessionId,
+										repo: this.#repo,
+										opRef: prior.opRef,
+									});
+									const state = report.status?.status;
+									const resolvedFailure =
+										isResolvedFailure(report.status) ||
+										(state === "failed" && prior.eventIds.includes(row.event_id) && this.#batchNeverSent(prior));
+									heldUnresolvedStatus =
+										state === "terminal_ok"
+											? !completedAuthoringTurn(report.status)
+											: state === "failed" && !resolvedFailure;
+									if (state === "accepted" || state === "in_flight") {
+										// Old turn still running: hold this dispatch, keep the pointer.
+										throw new AuthoringResultUnavailableError("output_pending");
+									}
+									if (state === "terminal_ok") {
+										// Old turn finished: would harvest, but session context differs.
+										// For safety, hold instead of attempting cross-session harvest.
+										throw new AuthoringResultUnavailableError("output_pending");
+									}
+									if (resolvedFailure) {
+										// A proven failure or an ended attempt permits a fresh prompt.
+										eventIdsToForget.push(row.event_id);
+									} else if (state === "unknown" || typeof state === "undefined") {
+										// Unknown status: hold pointer for operator judgement (#742).
+										// Exception: explicit failure rolls invalidate old session context and allow fresh authoring.
+										const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
+										if (
+											lastRoll === "session_submission_wedged" ||
+											lastRoll === "session_busy_stalled" ||
+											lastRoll === "session_prior_run_busy_stalled" ||
+											lastRoll === "session_host_unavailable"
+										) {
+											// Explicit failure roll: old context is invalid, forget the pointer
+											eventIdsToForget.push(row.event_id);
+										} else {
+											// Size roll or other reasons: hold pointer
+											throw new AuthoringResultUnavailableError("output_pending");
+										}
+									} else {
+										// Other inconclusive status: hold pointer
+										throw new AuthoringResultUnavailableError("output_pending");
+									}
+								} catch (error) {
+									// A terminal-but-unaccounted report is never overridden by a failure
+									// roll: a missing/unknown receipt, or a terminal turn that did not
+									// complete, says nothing about whether the turn was sent or produced
+									// an authoring result, so the saved identity must survive the roll
+									// (#827). Exact durable no-send evidence was already checked before
+									// the status read. A completed turn whose cross-session result is
+									// unreadable still keeps origin/dev's failure-roll fresh-authoring path.
+									if (error instanceof AuthoringResultUnavailableError && heldUnresolvedStatus) throw error;
+									// Unreadable status in old session after explicit failure roll: forget the pointer (#742/#738).
+									// Failure codes (session_*_stalled, session_submission_wedged, session_host_unavailable)
+									// are definitive reasons to roll. The old session context is invalid.
+									const lastRoll = this.#safetyState(sessionOriginKey).lastRoll;
+									if (
+										lastRoll === "session_submission_wedged" ||
+										lastRoll === "session_busy_stalled" ||
+										lastRoll === "session_prior_run_busy_stalled" ||
+										lastRoll === "session_host_unavailable"
+									) {
+										// Explicit failure roll: forget the old pointer
+										eventIdsToForget.push(row.event_id);
+									} else {
+										// Other errors (size roll, unknown reason): hold the pointer
+										if (!(error instanceof AuthoringResultUnavailableError)) {
+											throw new AuthoringResultUnavailableError("output_pending");
+										}
+										throw error;
+									}
+								}
+							}
+						}
+					}
+					// Build turn with sizeRolled tracking from #738
+					const savedRaw = this.#database.core.metaGet(authoringTurnKey(authoringEventIds[0] ?? ""));
+					const savedTurn = savedRaw === undefined ? undefined : parseAuthoringTurnPointer(savedRaw);
+					const priorManualCron = (resumeTurn ?? savedTurn)?.manualCron;
+					const turn: AuthoringTurnPointer = {
+						sessionId,
+						opRef,
+						eventIds: authoringEventIds,
+						...(monitor.trigger.kind === "cron"
+							? { manualCron: reusedOpRef === undefined || slot ? !slot : priorManualCron }
+							: {}),
+						...(resumeTurn?.sizeRolled || (reusedOpRef !== undefined && savedTurn?.sizeRolled)
+							? { sizeRolled: true }
+							: {}),
+					};
+					const pendingTurn = JSON.stringify(turn);
+					this.#database.transaction((tx) => {
+						for (const row of claimed) {
+							const priorRaw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+							const prior = priorRaw === undefined ? undefined : parseAuthoringTurnPointer(priorRaw);
+							// Forget the prior pointer when same-session busy-refused OR in eventIdsToForget.
+							if (
+								eventIdsToForget.includes(row.event_id) ||
+								(prior && prior.sessionId === sessionId && prior.opRef !== opRef)
+							) {
+								this.#forgetAuthoringTurn(tx, [row.event_id], priorRaw);
+							}
+							this.#database.core.metaSet(authoringTurnKey(row.event_id), pendingTurn);
+						}
+					});
+					dispatchPhase = "request";
+					dispatchOperation = "request";
+					dispatchOperationArgs = {
+						opRef,
+					};
+					const requestInput = {
+						sessionId,
+						repo: this.#repo,
+						originKey: sessionOriginKey,
+						text: prompt,
+						opRef,
+						...(deadline !== undefined
+							? { maxWaitMs: Math.max(0, deadline - now()) }
+							: monitor.trigger.kind === "cron" &&
+									turn.manualCron === false &&
+									(resumeTurn || replayedBatch || reusedOpRef !== undefined)
+								? { maxWaitMs: 0 } // Scheduled turns after slot retention are probe-only.
+								: {}),
+						// Bind the answer to this operation (#809): request() reads the
+						// op-owned turn.result over its own relay before closing it.
+						fetchWorkerOutput: true,
+						...(reusedOpRef === undefined && this.#registry.get(monitor.monitorId)?.contextRollTokens !== undefined
+							? { sampleContext: true }
+							: {}),
+					};
+					const requestResult = reusedOpRef === undefined ? await this.#sessionPort.request(requestInput) : undefined;
+					const response =
+						requestResult !== undefined
+							? await this.#responseFromTurn(requestResult, turn, claimed)
+							: await this.#harvestAuthoringTurn(requestInput, turn, claimed, pendingTurn);
+					protocolResponseByteLength = Buffer.byteLength(response, "utf8");
+					dispatchPhase = "validate";
+					// The authoring turn is now part of the session transcript whatever its
+					// content, so it is counted here rather than after the response is
+					// validated. The count is OBSERVATIONAL: it is reported, and it never
+					// rolls a session on its own. Native compaction owns context bounds;
+					// an owner may separately opt in to a context-size roll.
+					if (boundSessionEpoch !== undefined) {
+						const answeredEpoch = boundSessionEpoch;
+						const turns = this.#database.transaction((tx) => {
+							const turns = this.#database.bindings.incrementTurnCount(
+								tx,
+								sessionOriginKey,
+								JSON.stringify(sessionOrigin),
+							);
+							const handoffKey = monitorRollHandoffKey(sessionOriginKey);
+							const handoffEpoch = parseRollHandoffEpoch(this.#database.core.metaGet(handoffKey));
+							if (
+								response.trim() &&
+								this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === answeredEpoch &&
+								handoffEpoch !== undefined &&
+								handoffEpoch <= answeredEpoch
+							)
+								this.#database.core.metaDelete(handoffKey);
+							return turns;
+						});
+						const safety = this.#safetyState(sessionOriginKey);
+						safety.turns = turns;
+						if (this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === boundSessionEpoch)
+							safety.priorRunBusyFailures = 0;
+					}
+					// A non-empty answer is proof the session still has usable context, so
+					// it clears the context-failure streak. A malformed answer is still an
+					// answer: it is not evidence of context exhaustion. An empty answer
+					// does not clear the context-failure streak here and never samples
+					// context or arms a size roll; it fails after the lease fence below.
+					if (boundSessionEpoch !== undefined && response.trim()) {
+						const safety = this.#safetyState(sessionOriginKey);
+						safety.contextFailures = 0;
+						// The runtime accepted and finished a turn, so it is not stalled.
+						safety.busyFailures = 0;
+						// Sampled inside request(); #responseFromTurn reads the op-owned
+						// turn.result and does not carry context data.
+						const contextUsage = requestResult?.contextUsage;
+						if (
+							contextUsage !== undefined &&
+							this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch === boundSessionEpoch
+						) {
+							safety.lastContextTokens = contextUsage.tokens;
+							const currentMonitor = this.#registry.get(monitor.monitorId);
+							const contextRollTokens = currentMonitor?.contextRollTokens;
+							if (contextRollTokens !== undefined && !safety.pendingRoll && contextUsage.tokens >= contextRollTokens) {
+								this.#database.transaction(() =>
+									this.#database.core.metaSet(
+										monitorContextBudgetArmKey(sessionOriginKey),
+										JSON.stringify({ epoch: boundSessionEpoch, tokens: contextUsage.tokens }),
+									),
+								);
+								safety.pendingRoll = "context_budget";
+								console.error(
+									`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=context_budget context_tokens=${contextUsage.tokens}/${contextRollTokens} turns=${safety.turns}`,
+								);
+							} else if (currentMonitor && safety.pendingRoll === "context_budget") {
+								this.#database.transaction(() =>
+									this.#database.core.metaSet(
+										monitorContextBudgetArmKey(sessionOriginKey),
+										JSON.stringify({ epoch: boundSessionEpoch, tokens: contextUsage.tokens }),
+									),
+								);
+							}
+						}
+					}
+					// Lease fencing: after an await, this attempt may no longer own the
+					// claim (expired + stolen). Every write below is conditional on the
+					// live lease; a stale attempt's completion becomes a no-op.
+					// Every stage write carries its live-lease check in the same UPDATE, so
+					// a stolen lease cannot be exploited (TOCTOU-free). `fenced` = rows
+					// whose write landed.
+					// The whole batch fences and retires its authoring pointers in ONE
+					// transaction. Per-row transactions let a crash mid-batch commit the
+					// fence and pointer retirement for some events but not others; recovery
+					// then sees a pointer that no longer covers the batch, rejects it, and
+					// re-authors work that already ran (duplicate monitor side effects).
+					// A stale attempt that loses the fenced transition is not included, so
+					// it can never erase a successor's reused pointer (#743).
+					// On empty response, the pointers are retired here, before the throw
+					// below, so the same answer is not re-harvested on the next attempt.
+					const fenced = this.#database.transaction((tx) => {
+						const rows = claimed.filter((row) =>
+							this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "dispatched", batchId),
+						);
+						if (rows.length)
+							this.#forgetAuthoringTurn(
+								tx,
+								rows.map((row) => row.event_id),
+								pendingTurn,
+							);
+						return rows;
+					});
+					if (!fenced.length) return;
+					// Check for empty response after retiring pointer for rows we still own.
+					// If we don't own the lease, we never reach this code (#743).
+					if (!response.trim()) throw new Error("authoring response is empty");
+					protocolValidationActive = true;
+					for (const row of fenced) this.#emitStage(row, "dispatched");
+					const authored = parseAuthoredArray(response) as Array<{
+						eventId?: unknown;
+						note?: unknown;
+						factKey?: unknown;
+						revision?: unknown;
+					}>;
+					const facts = new Map<string, { factKey: string; revision: string }>();
+					protocolResponseEntryCount = authored.length;
+					if (!Array.isArray(authored)) throw new Error("authoring response is not an array");
+					// Strict response contract: exactly one valid entry per claimed event —
+					// a partial/missing/duplicate/extra response is a structured failure.
+					// Omitted events must stay recoverable (dispatched/failed), never
+					// silently delivered alongside their batch.
+					const claimedIds = new Set(claimed.map((row) => row.event_id));
+					const seenIds = new Set<string>();
+					for (const entry of authored) {
+						if (typeof entry.eventId !== "string" || typeof entry.note !== "string") {
+							throw new Error("authoring response entry missing eventId or note");
+						}
+						if (monitor.changeOnlyPolicy && (entry.factKey !== undefined || entry.revision !== undefined)) {
+							const { factKey, revision } = entry;
+							if (typeof factKey !== "string" || !/^[\p{L}\p{N}\-._:/@+]{1,1024}$/u.test(factKey))
+								throw new Error("authoring response factKey is invalid");
+							if (typeof revision !== "string" || !/^[\p{L}\p{N}\-._@+]{1,512}$/u.test(revision))
+								throw new Error("authoring response revision is invalid");
+							facts.set(entry.eventId, { factKey, revision });
+						}
+						if (!claimedIds.has(entry.eventId)) {
+							throw new Error(`authoring response contains unknown event ${entry.eventId}`);
+						}
+						if (seenIds.has(entry.eventId)) {
+							throw new Error(`authoring response duplicates event ${entry.eventId}`);
+						}
+						seenIds.add(entry.eventId);
+					}
+					for (const id of claimedIds) {
+						if (!seenIds.has(id)) throw new Error(`authoring response omits event ${id}`);
+					}
+					protocolValidationActive = false;
+					const successfullyAuthoredIds = new Set<string>();
+					for (const entry of authored)
+						if (
+							typeof entry.eventId === "string" &&
+							fenced.some((row) => row.event_id === entry.eventId) &&
+							typeof entry.note === "string"
+						) {
+							const row = this.#database.monitors.eventGet(entry.eventId);
+							if (!row) continue;
+							const intentId = `monitor-event-intent:${entry.eventId}`;
+							const reportable = Boolean(monitor.reportTo && this.#isReportableResult(monitor, row, entry.note));
+							const fact = facts.get(entry.eventId);
+							let reportInserted = false;
+							const authoredOk = this.#database.transaction((tx) => {
+								const authored = this.#database.monitors.authorFenced(
+									tx,
+									entry.eventId as string,
+									leaseId,
+									entry.note as string,
+									false,
+									Date.now(),
+									fact,
+								);
+								if (!authored) return false;
+								if (!this.#database.memory.get(intentId))
+									this.#database.memory.createIntent(tx, {
+										id: intentId,
+										kind: "monitor-event",
+										payloadJson: JSON.stringify({
+											kind: "monitor-event",
+											identity: `monitor-event:${entry.eventId}`,
+											originRefJson: JSON.stringify(eventTypeOrigin(row.event_type)),
+											userText: `Monitor event ${entry.eventId}: ${row.event_type}`,
+											replyText: entry.note,
+										}),
+									});
+								if (reportable) reportInserted = this.#enqueueMonitorReport(tx, monitor, row, entry.note as string);
+								return true;
+							});
+							if (!authoredOk) {
+								// Persistence was rejected: a stored answer this attempt never produced
+								// already holds the row (the owning dispatch failed and the row
+								// regressed before this reclaim). Nothing of this fresh response is
+								// delivered or reported. Under the lease this attempt still holds,
+								// route the row through #author stored-answer recovery: it repairs
+								// the stage, restores the memory intent from the STORED answer, and
+								// re-enqueues it via the deterministic monitor-report:<eventId> id.
+								const storedNote = this.#database.monitors.authoredOutput(entry.eventId);
+								if (storedNote !== undefined) {
+									// Recovery can commit its own delivery turn before a callback throws.
+									// The fresh batch must no longer fail this row under its batch id.
+									recovered.add(entry.eventId);
+									this.#author(entry.eventId, storedNote, isSilentNote(storedNote), row);
+								}
+								continue;
+							}
+							successfullyAuthoredIds.add(entry.eventId);
+							// Wake the closure queue so the atomically admitted intent is
+							// processed in the same run (no restart needed).
+							this.#memory.enqueueExistingId(intentId);
+							if (reportInserted && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+							this.#emit({
+								eventId: entry.eventId,
+								monitorId: monitor.monitorId,
+								eventType: row.event_type,
+								firedAt: row.fired_at,
+								stage: "authored",
+							});
+						}
+					dispatchPhase = "delivery";
+					// Resolve the external publication target based on the monitor's publication mode.
+					// publication: "none" -> no external delivery (but internal reportTo still fires)
+					// publication: "owner" -> deliver to the configured owner target when one exists
+					// publication: "target" -> deliver to the explicitly named channel target
+					// Legacy monitors without publication migrate deterministically:
+					// channelTarget present -> { kind: "target" }, channelTarget null -> { kind: "owner" }
+					const target = resolvePublicationTarget(monitor, this.#ownerTarget);
+					if (!target) {
+						let noDeliveryRecorded = false;
+						for (const row of fenced) {
+							if (!successfullyAuthoredIds.has(row.event_id)) {
+								// Skip rows whose persistence was rejected: they were not authored by this dispatch
+								continue;
+							}
+							if (this.#database.monitors.authoredOutput(row.event_id) === undefined) continue;
+							const updated = this.#database.transaction((tx) =>
+								this.#database.monitors.eventFencedUpdate(tx, row.event_id, leaseId, "authored_no_delivery", batchId),
+							);
+							if (updated) {
+								noDeliveryRecorded = true;
+								this.#emitStage(row, "authored_no_delivery");
+							}
+						}
+						if (noDeliveryRecorded) this.#recordReadinessSuccess(sessionOriginKey);
+						return;
+					}
+					// Fenced delivery admission: the ledger insert is conditional on every
+					// fenced event still holding its lease (same transaction). A stale
+					// attempt therefore cannot emit a second delivery.
+					const deliveryId = crypto.randomUUID();
+					// Evaluate silence PER NOTE BEFORE joining: a silent note in a batch
+					// must not leak, and a real note must not be swallowed by a neighbour's marker.
+					// Only process entries that were successfully authored (persistence accepted).
+					const nonSilentEntries = authored
+						.filter(
+							(entry): entry is { eventId: string; note: string } =>
+								typeof entry.eventId === "string" &&
+								typeof entry.note === "string" &&
+								successfullyAuthoredIds.has(entry.eventId) &&
+								fenced.some((row) => row.event_id === entry.eventId),
+						)
+						.filter((entry) => !isSilentNote(entry.note));
+					const silentEntries = authored
+						.filter(
+							(entry): entry is { eventId: string; note: string } =>
+								typeof entry.eventId === "string" &&
+								typeof entry.note === "string" &&
+								successfullyAuthoredIds.has(entry.eventId) &&
+								fenced.some((row) => row.event_id === entry.eventId),
+						)
+						.filter((entry) => isSilentNote(entry.note));
+					// Mark all silent notes as authored_no_delivery
+					let noDeliveryRecorded = false;
+					for (const entry of silentEntries) {
+						if (this.#database.monitors.authoredOutput(entry.eventId) === undefined) continue;
+						const updated = this.#database.transaction((tx) =>
+							this.#database.monitors.eventFencedUpdate(tx, entry.eventId, leaseId, "authored_no_delivery", batchId),
+						);
+						if (updated) noDeliveryRecorded = true;
+					}
+					const validDeliveryEntries: typeof nonSilentEntries = [];
+					for (const entry of nonSilentEntries) {
+						const eventRow = fenced.find((row) => row.event_id === entry.eventId);
+						const isEcho = eventRow ? this.#isContractEcho(monitor, eventRow, entry.note) : false;
+						if (!isEcho) {
+							validDeliveryEntries.push(entry);
+							continue;
+						}
+						const updated = this.#database.transaction((tx) =>
+							this.#database.monitors.eventFencedContractUnmet(
+								tx,
+								entry.eventId,
+								leaseId,
+								batchId,
+								ECHO_FAILURE_CODE,
+								ECHO_FAILURE_DETAIL,
+								this.#now(),
+							),
+						);
+						if (updated) {
+							readinessFailure ??= {
+								code: ECHO_FAILURE_CODE,
+								detail: "monitor authoring result echoed its contract",
+							};
+							if (eventRow) this.#emitStage(eventRow, "contract_unmet");
+						}
+					}
+					// Deliver only non-silent notes that contain information beyond the contract.
+					if (validDeliveryEntries.length > 0) {
+						const origin = target.origin;
+						const audience = originKey(origin);
+						const suppressed = new Set<string>();
+						const preparedAt = this.#now();
+						const payload = this.#database.transaction((tx) => {
+							for (const { event_id: eventId } of fenced) {
+								this.#database.core.assertNotQuarantined("monitor", eventId);
+								if (this.#database.monitors.eventLiveLeaseOwner(eventId, preparedAt) !== leaseId) return;
+							}
+							const notes: string[] = [];
+							for (const { eventId, note } of validDeliveryEntries) {
+								const fact = facts.get(eventId);
+								if (
+									!fact ||
+									this.#database.outbox.reserveMonitorFact(
+										tx,
+										deliveryId,
+										monitor.monitorId,
+										audience,
+										fact.factKey,
+										fact.revision,
+									)
+								) {
+									notes.push(note);
+								} else if (
+									this.#database.monitors.eventFencedUpdate(tx, eventId, leaseId, "authored_no_delivery", batchId)
+								) {
+									suppressed.add(eventId);
+								}
+							}
+							if (!notes.length) return;
+							const message = monitorDelivery(target, origin, batchId, deliveryId, notes.join("\n"));
+							const admitted = this.#database.outbox.enqueue(
+								tx,
+								{
+									deliveryId,
+									turnId: batchId,
+									originKey: audience,
+									payloadJson: JSON.stringify(message),
+								},
+								preparedAt,
+							);
+							if (!admitted) throw new Error("monitor delivery already exists");
+							return message;
+						});
+						for (const row of fenced) if (suppressed.has(row.event_id)) this.#emitStage(row, "authored_no_delivery");
+						if (!payload) {
+							if (suppressed.size && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
+							return;
+						}
+						this.#delivery.markInflight(deliveryId);
+						// Push to live adapters NOW: without this the note sat in the ledger
+						// until the next adapter reconnect flushed redeliveries (live finding:
+						// owner-DM canonicalize note stuck inflight for minutes).
+						this.#deliver?.(payload);
+					} else if (noDeliveryRecorded && !readinessFailure) this.#recordReadinessSuccess(sessionOriginKey);
+				} catch (error) {
+					// Public-safe structured evidence only: a stable phase code and event ids.
+					// The raw error body can carry secrets and is never persisted or logged.
+					const failureClass =
+						error instanceof LastAssistantUnreadableError ||
+						error instanceof AuthoringResultUnavailableError ||
+						error instanceof TranscriptIncompleteError ||
+						sessionRequestStep(error) === "last_assistant" ||
+						(isRelayTransportFailure(error) && sessionRequestStep(error) === undefined)
+							? "executor"
+							: classifyAuthoringFailure(error);
+					const protocolFailure =
+						protocolValidationActive && failureClass === "protocol" && protocolResponseByteLength !== undefined
+							? {
+									protocolFailure: {
+										reason: classifyProtocolFailure(error),
+										responseByteLength: protocolResponseByteLength,
+										responseEntryCount: protocolResponseEntryCount,
+									},
+								}
+							: undefined;
+					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
+					let transitionedFailure = false;
+					this.#database.transaction((tx) => {
+						for (const row of leased) {
+							if (recovered.has(row.event_id)) continue;
+							const failed = this.#database.monitors.eventFencedFail(
+								tx,
+								row.event_id,
+								leaseId,
+								batchId,
+								code,
+								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({ phase: dispatchPhase, operation: dispatchOperation, operation_args: dispatchOperationArgs, sessionId: boundSessionId ?? null, origin: sessionOriginKey, attempt: row.dispatch_attempts + 1 })}`,
+								now(),
+								false,
+								{
+									...(protocolFailure ?? {}),
+									sessionId: boundSessionId,
+									opRef,
+								},
+							);
+							if (failed) {
+								transitionedFailure = true;
+								this.#emitStage(row, "failed");
+							}
+						}
+					});
+					if (transitionedFailure)
+						readinessFailure = { code, detail: `monitor dispatch failed during ${dispatchPhase}` };
+					flushReadinessFailure();
+					console.error(`monitor dispatch failed (${code}): events ${claimed.map((row) => row.event_id).join(",")}`);
+					await this.#recordAuthoringFailure({
+						sessionOriginKey,
+						failureClass,
+						// Passed for PURE classification only (executor sub-kind). The message
+						// is never logged or persisted from here.
+						error,
+						sessionId: boundSessionId,
+						boundEpoch: boundSessionEpoch,
+						replayed: replayedBatch,
+						monitor,
+					});
+				} finally {
+					clearTimeout(periodAlarm);
+					flushReadinessFailure();
+					stopHeartbeat();
+					for (const row of leased) this.#claims.delete(row.event_id);
+					// Release the leases this attempt holds. Lease-guarded: if this attempt
+					// expired and another process stole the claim, this release is a no-op,
+					// and a stale attempt's completion can never overwrite the newer claim.
+					this.#database.transaction((tx) => {
+						for (const row of leased) this.#database.monitors.eventReleaseLease(tx, row.event_id, leaseId);
+					});
+				}
+			});
+		} finally {
+			// Any error before the session cleanup scope owns the lease (claim-time
+			// recovery callback, setup check) must still release every batch lease.
+			releaseOwnedLeases();
+		}
 	}
+	/**
+	 * Report a rejected fire-and-forget dispatch without allowing the gateway's
+	 * unhandled-rejection handler to exit. Lease cleanup and durable output were
+	 * already handled inside #dispatchBatch.
+	 */
+	#reportBackgroundDispatchFailure(error: unknown): void {
+		console.error(`monitor background dispatch rejected: ${sanitizeDiagnosticDetail(failureDetail(error), 200)}`);
+	}
+	/**
+	 * The fresh authoring turn's own response text. The response is read from the
+	 * operation's own `turn.result` via opRef, binding the selection to this
+	 * specific operation (#809). A late `[SILENT]` from an async-result wake-up
+	 * appended to the session's transcript can never become the monitor's answer,
+	 * and a prior event's response can never be mistaken for this operation's.
+	 * A failed or unreadable operation-scoped read is a durable failure that keeps
+	 * the authoring pointer for retry: the failure is logged with its sanitized
+	 * detail, and the retry re-attempts the same read path rather than falling
+	 * back to a heuristic that cannot prove the row belongs to this operation.
+	 */
+	async #responseFromTurn(
+		requestResult: SessionRequestResult,
+		turn: AuthoringTurnPointer,
+		rows: readonly MonitorEventDbRow[],
+	): Promise<string> {
+		// Only a proven relay result can bypass the same opRef-scoped read used
+		// for saved turns. Never substitute the session's last assistant (#809).
+		if (requestResult.workerOutput?.status === "proven") return requestResult.workerOutput.text;
+		const output = await this.#readAuthoringResult(turn, rows, requestResult.status);
+		if (output.status === "proven") return output.text;
+		console.error(
+			`monitor response unavailable for turn ${turn.opRef} session=${turn.sessionId} (${output.code}); the authoring op's own result is recovered on retry`,
+		);
+		throw new AuthoringResultUnavailableError(output.code);
+	}
+
 	/**
 	 * The result of a saved authoring turn this dispatch reuses (#187, #702). A
 	 * turn still running is awaited under its own clientRef (a duplicate send is
@@ -1701,6 +2518,7 @@ export class MonitorPropagator {
 	 * that operation's own `turn.result`, never from the session's latest assistant
 	 * message, which a later turn may have replaced. A pending or unreachable result
 	 * keeps the pointer for a later attempt; a definitively unreadable one drops it.
+	 * Tagged turns are observed without a duplicate request, including failed ops.
 	 */
 	async #harvestAuthoringTurn(
 		requestInput: Parameters<SessionPort["request"]>[0],
@@ -1708,23 +2526,35 @@ export class MonitorPropagator {
 		rows: readonly MonitorEventDbRow[],
 		pendingTurn: string,
 	): Promise<string> {
+		if (turn.sizeRolled && this.#promptBusyRefused(turn)) {
+			this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, turn.eventIds, pendingTurn));
+			throw new AuthoringResultUnavailableError("output_unavailable");
+		}
 		const readStatus = async () => {
 			try {
-				return await this.#sessionPort.status({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
+				return await this.#authoringStatus({ sessionId: turn.sessionId, repo: this.#repo, opRef: turn.opRef });
 			} catch {
 				// An unreadable status says nothing about the operation: the pointer stays.
 				throw new AuthoringResultUnavailableError("transport_error");
 			}
 		};
 		let report = await readStatus();
+		if (turn.sizeRolled && report.status.status !== "terminal_ok")
+			throw new AuthoringResultUnavailableError("output_pending");
 		if (report.status.status === "accepted" || report.status.status === "in_flight") {
+			// A saved scheduled prompt must not reacquire a full period on every sweep.
+			if (requestInput.maxWaitMs !== undefined) throw new AuthoringResultUnavailableError("output_pending");
 			await this.#sessionPort.request(requestInput);
 			report = await readStatus();
 		}
 		if (report.status.status !== "terminal_ok") throw new SessionTerminalError(report);
+		// The turn ended, but not necessarily successfully: a refusal, max_tokens stop,
+		// cancellation, or a missing/unknown receipt carries no completed authoring
+		// result. Hold the saved operation instead of delivering its partial body.
+		if (!completedAuthoringTurn(report.status)) throw new AuthoringResultUnavailableError("output_pending");
 		const output = await this.#readAuthoringResult(turn, rows, report);
 		if (output.status === "proven") return output.text;
-		if (output.status === "unavailable")
+		if (canForgetUnavailableResult(turn, output))
 			this.#database.transaction((tx) =>
 				this.#forgetAuthoringTurn(
 					tx,
@@ -1737,8 +2567,12 @@ export class MonitorPropagator {
 	/**
 	 * The op-ref of a previous attempt's authoring turn for exactly these events
 	 * on this session, when that turn is still running or finished successfully.
-	 * A failed, unknown or unreadable prior turn is forgotten so the retry sends
-	 * a fresh prompt.
+	 * A resolved failure is forgotten so the retry sends a fresh prompt. An unknown
+	 * or unreadable prior turn is held without resending, and so is an unaccounted
+	 * terminal transition (missing/unknown receipt) without exact no-send evidence:
+	 * that identity may still produce a late completed receipt (#827). An exact
+	 * authority-scoped busy refusal or operation-correlated durable no-send failure
+	 * proves the prompt was never admitted and releases the pointer for one send.
 	 */
 	async #reusableAuthoringTurn(eventIds: readonly string[], sessionId: string): Promise<string | undefined> {
 		const raw = this.#database.core.metaGet(authoringTurnKey(eventIds[0] ?? ""));
@@ -1748,24 +2582,88 @@ export class MonitorPropagator {
 		const forget = () => {
 			this.#database.transaction((tx) => this.#forgetAuthoringTurn(tx, eventIds, raw));
 		};
-		if (
-			prior.sessionId !== sessionId ||
-			prior.eventIds.length !== eventIds.length ||
-			!eventIds.every((id) => prior.eventIds.includes(id))
-		) {
+		if (prior.sizeRolled) {
+			if (this.#promptBusyRefused(prior)) {
+				forget();
+				return undefined;
+			}
+			if (prior.eventIds.length !== eventIds.length || !eventIds.every((id) => prior.eventIds.includes(id)))
+				throw new AuthoringResultUnavailableError("output_pending");
+			let report: StatusReport;
+			try {
+				report = await this.#authoringStatus({ sessionId: prior.sessionId, repo: this.#repo, opRef: prior.opRef });
+			} catch {
+				throw new AuthoringResultUnavailableError("transport_error");
+			}
+			if (report.status.status !== "terminal_ok") throw new AuthoringResultUnavailableError("output_pending");
+			const output = await this.#readAuthoringResult(
+				prior,
+				this.#database.monitors.eventsByIds([...prior.eventIds]),
+				report,
+			);
+			if (output.status === "unavailable" && output.definitiveLoss) {
+				forget();
+				return undefined;
+			}
+			if (output.status !== "proven") throw new AuthoringResultUnavailableError(output.code);
+			if (prior.sessionId !== sessionId) throw new AuthoringResultUnavailableError("output_pending");
+			return prior.opRef;
+		}
+		if (prior.sessionId !== sessionId) {
+			// A rebinding does not prove that the turn in the old session was never
+			// admitted. Leave it for the dispatch path to resolve against that session.
+			return undefined;
+		}
+		if (prior.eventIds.length !== eventIds.length || !eventIds.every((id) => prior.eventIds.includes(id))) {
 			forget();
 			return undefined;
 		}
 		try {
-			const report = await this.#sessionPort.status({ sessionId, repo: this.#repo, opRef: prior.opRef });
+			const report = await this.#authoringStatus({ sessionId, repo: this.#repo, opRef: prior.opRef });
 			const state = report.status.status;
 			if (state === "accepted" || state === "in_flight" || state === "terminal_ok") return prior.opRef;
-		} catch {
-			// Unreadable status is not evidence of a live turn.
+			if (state === "failed") {
+				// A `failed` report without a receipt is not proof execution ended.
+				// Hold the saved operation instead of resending a prompt that
+				// may duplicate work the unaccounted turn already did (#827) — unless an
+				// exact authority-scoped busy refusal, or a durable no-send failure on
+				// every member event of this exact session/op, proves it was never admitted.
+				if (!isResolvedFailure(report.status) && !this.#promptBusyRefused(prior) && !this.#batchNeverSent(prior))
+					throw new AuthoringResultUnavailableError("output_pending");
+				forget();
+				return undefined;
+			}
+			// Unknown status: hold for operator judgement, do not forget or reuse (#742).
+			return undefined;
+		} catch (error) {
+			if (error instanceof AuthoringResultUnavailableError) throw error;
+			// Unreadable status is not evidence of a live turn. Hold on throwing status.
 		}
-		forget();
 		return undefined;
 	}
+	/** A moved binding needs the same complete no-send evidence as an in-place retry. */
+	#batchNeverSent(turn: AuthoringTurnPointer): boolean {
+		return (
+			this.#database.bindings.brokerAuthority() !== null &&
+			turn.eventIds.length > 0 &&
+			turn.eventIds.every((eventId) =>
+				isDurableNoSendFailureForOperation(this.#database.monitors.failure(eventId), turn.sessionId, turn.opRef),
+			)
+		);
+	}
+
+	/** Exact authority-scoped no-send evidence for this session and prompt. */
+	#promptBusyRefused(turn: AuthoringTurnPointer): boolean {
+		const authority = this.#database.bindings.brokerAuthority();
+		if (authority === null) return false;
+		const record = this.#database.bindings.brokerOperation(
+			authority,
+			"turn.prompt",
+			JSON.stringify([turn.sessionId, turn.opRef]),
+		);
+		return record?.operationRef === turn.opRef && isBrokerPromptBusyRefusal(record);
+	}
+
 	/** Abandon only captured pointers; sibling owners and replacement pointers remain authoritative. */
 	#forgetAuthoringTurn(tx: WriteTx, eventIds: readonly string[], raw: string | undefined): void {
 		if (raw === undefined) return;
@@ -1816,6 +2714,7 @@ export class MonitorPropagator {
 			stalledSessionId: undefined,
 			priorRunBusyFailures: 0,
 			nativeCompaction: undefined,
+			lastContextTokens: undefined,
 			pendingRoll: undefined,
 			lastRoll: undefined,
 		};
@@ -1857,6 +2756,7 @@ export class MonitorPropagator {
 		monitor: MonitorRecord;
 	}): Promise<void> {
 		const { sessionOriginKey, failureClass, error, sessionId, boundEpoch, replayed, monitor } = input;
+		if (!this.#registry.get(monitor.monitorId)) return;
 		const state = this.#safetyState(sessionOriginKey);
 		const currentEpoch =
 			boundEpoch !== undefined &&
@@ -1879,7 +2779,11 @@ export class MonitorPropagator {
 			// Replayed events still count: a busy refusal says nothing about the
 			// payload, only about the session that refused it. The epoch check
 			// still applies so a dead session's refusals never roll its successor.
-			if (currentEpoch && !state.pendingRoll && state.busyFailures >= MONITOR_BUSY_FAILURE_ROLL_THRESHOLD) {
+			if (
+				currentEpoch &&
+				(!state.pendingRoll || state.pendingRoll === "context_budget") &&
+				state.busyFailures >= MONITOR_BUSY_FAILURE_ROLL_THRESHOLD
+			) {
 				state.pendingRoll = "session_busy_stalled";
 				state.stalledSessionId = sessionId;
 				console.error(
@@ -1900,7 +2804,10 @@ export class MonitorPropagator {
 			console.error(
 				`monitor prior run still busy for ${sessionOriginKey} (monitor ${monitor.monitorId}): prior_run_busy_failures=${state.priorRunBusyFailures}/${MONITOR_PRIOR_RUN_BUSY_FAILURE_ROLL_THRESHOLD} replayed=${replayed} context_failures=${state.contextFailures} (unchanged)`,
 			);
-			if (!state.pendingRoll && state.priorRunBusyFailures >= MONITOR_PRIOR_RUN_BUSY_FAILURE_ROLL_THRESHOLD) {
+			if (
+				(!state.pendingRoll || state.pendingRoll === "context_budget") &&
+				state.priorRunBusyFailures >= MONITOR_PRIOR_RUN_BUSY_FAILURE_ROLL_THRESHOLD
+			) {
 				state.pendingRoll = "session_prior_run_busy_stalled";
 				state.stalledSessionId = sessionId;
 				console.error(
@@ -1911,7 +2818,7 @@ export class MonitorPropagator {
 		}
 		if (isSessionHostUnavailable(error)) {
 			state.busyFailures = 0;
-			if (currentEpoch && !state.pendingRoll) {
+			if (currentEpoch && (!state.pendingRoll || state.pendingRoll === "context_budget")) {
 				state.pendingRoll = "session_host_unavailable";
 				console.error(
 					`monitor session safety net armed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=session_host_unavailable session=${sessionId ?? "none"} turns=${state.turns}`,
@@ -1930,7 +2837,7 @@ export class MonitorPropagator {
 			// before prompting.` (the persona path already resets this shape: see
 			// `isWedgedSubmission` in orchestrator/persona-session.ts).
 			state.busyFailures = 0;
-			if (currentEpoch && !state.pendingRoll) {
+			if (currentEpoch && (!state.pendingRoll || state.pendingRoll === "context_budget")) {
 				state.pendingRoll = "session_submission_wedged";
 				state.stalledSessionId = sessionId;
 				console.error(
@@ -1994,7 +2901,7 @@ export class MonitorPropagator {
 			threshold: this.#contextFailureRollThreshold,
 			nativeCompaction: status,
 		});
-		if (!reason) return;
+		if (!reason || !this.#registry.get(monitor.monitorId)) return;
 		// Arm, do not roll here: the roll must happen at the dispatch boundary
 		// where no batch is in flight.
 		state.pendingRoll = reason;
@@ -2014,18 +2921,284 @@ export class MonitorPropagator {
 			return "failed";
 		}
 	}
+	/** Resolves when the current background retired-session sweep finishes (for tests and diagnostics). */
+	retiredSessionSweepSettled(): Promise<void> {
+		return this.#retiredSweep ?? Promise.resolve();
+	}
+	#startRetiredSessionSweep(): void {
+		if (this.#closing || this.#retiredSweep) return;
+		this.#retiredSweep = this.#sweepRetiredSessions()
+			.catch(() => console.error("monitor retired session sweep failed"))
+			.finally(() => {
+				this.#retiredSweep = undefined;
+			});
+	}
+	/** Removed monitors have no future dispatch, but their retired hosts still need cleanup. */
+	async #sweepRetiredSessions(): Promise<void> {
+		await this.#retireRolledSessions();
+	}
+	/** Bound both sweep paths to two attempts, with shared fair ordering and counter repair. */
+	async #retireRolledSessions(sessionOriginKey?: string): Promise<void> {
+		try {
+			const prefix = sessionOriginKey ? `monitor_retired_session:${sessionOriginKey}:` : "monitor_retired_session:";
+			const records = this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`).flatMap((key) => {
+				const raw = this.#database.core.metaGet(key);
+				let record = raw === undefined ? undefined : parseRetiredSession(raw);
+				// Repair an invalid logical counter without granting authority to any other invalid fields.
+				if (!record && raw !== undefined) {
+					try {
+						const value = JSON.parse(raw);
+						if (value && typeof value === "object" && "lastAttemptAt" in value) {
+							delete value.lastAttemptAt;
+							record = parseRetiredSession(JSON.stringify(value));
+						}
+					} catch {}
+				}
+				if (!record) return [];
+				const suffix = `:${record.sessionId}`;
+				if (!key.endsWith(suffix)) return [];
+				const recordOriginKey = key.slice("monitor_retired_session:".length, -suffix.length);
+				if (!recordOriginKey || (sessionOriginKey && recordOriginKey !== sessionOriginKey)) return [];
+				try {
+					if (parseOriginKey(recordOriginKey).platform !== "monitor") return [];
+				} catch {
+					return [];
+				}
+				return [{ key, raw: raw!, record, sessionOriginKey: recordOriginKey }];
+			});
+			records.sort(
+				(a, b) =>
+					(a.record.lastAttemptAt ?? 0) - (b.record.lastAttemptAt ?? 0) || a.record.retiredAt - b.record.retiredAt,
+			);
+			// A logical millisecond keeps retries fair even if the clock stalls or moves backwards.
+			let lastAttemptAt = records.reduce((latest, { record }) => Math.max(latest, record.lastAttemptAt ?? 0), 0);
+			// Rebase at saturation so safe but extreme counters cannot starve newer records.
+			if (lastAttemptAt >= Number.MAX_SAFE_INTEGER - 2) {
+				this.#database.transaction(() => {
+					for (const [index, pending] of records.entries()) {
+						if (this.#database.core.metaGet(pending.key) !== pending.raw) continue;
+						pending.record = { ...pending.record, lastAttemptAt: index + 1 };
+						pending.raw = JSON.stringify(pending.record);
+						this.#database.core.metaSet(pending.key, pending.raw);
+					}
+				});
+				lastAttemptAt = records.length;
+			}
+			for (const pending of records.filter(({ key }) => !this.#retiringKeys.has(key)).slice(0, 2)) {
+				if (this.#closing) break;
+				lastAttemptAt = Math.min(Number.MAX_SAFE_INTEGER, Math.max(this.#now(), lastAttemptAt + 1));
+				await this.#attemptRetiredSession(pending, lastAttemptAt);
+			}
+		} catch {
+			// Retirement availability must never prevent authoring or monitor recovery.
+			console.error(`monitor retired session sweep for ${sessionOriginKey ?? "all origins"}: outcome=error`);
+		}
+	}
+	/** Final synchronous authorization protects close without taking a dispatch lock. */
+	async #attemptRetiredSession(pending: PendingRetiredSession, lastAttemptAt: number): Promise<void> {
+		const { key, sessionOriginKey } = pending;
+		if (this.#retiringKeys.has(key)) return;
+		this.#retiringKeys.add(key);
+		let { record, raw } = pending;
+		const { sessionId } = record;
+		let outcome = "held:authorization";
+		try {
+			if (this.#closing || this.#database.core.metaGet(key) !== raw) return;
+			record = { ...record, lastAttemptAt };
+			raw = JSON.stringify(record);
+			this.#database.transaction(() => this.#database.core.metaSet(key, raw));
+			const mayClose = () => {
+				if (
+					this.#closing ||
+					this.#database.core.metaGet(key) !== raw ||
+					this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId === sessionId
+				)
+					return false;
+				for (const pointerKey of this.#database.core.metaKeysInRange(
+					"monitor_authoring_turn:",
+					"monitor_authoring_turn;",
+				)) {
+					const pointer = this.#database.core.metaGet(pointerKey);
+					if (pointer !== undefined && parseAuthoringTurnPointer(pointer)?.sessionId === sessionId) return false;
+				}
+				return true;
+			};
+			if (!mayClose()) return;
+			if (!this.#sessionPort.close) {
+				this.#database.transaction(() => this.#database.core.metaDelete(key));
+				outcome = "unsupported";
+				return;
+			}
+			let held: string | undefined;
+			// Independent observations in turn, queue, jobs order do not reserve an idle host;
+			// they only skip a close that would be refused. gjc's idle-fenced close below is
+			// the authority: it checks idleness and fences prompt admission atomically.
+			for (const probe of ["turnRunning", "queueEmpty", "runningJobs"] as const) {
+				if (probe === "queueEmpty" && !this.#sessionPort.queueEmpty) continue;
+				try {
+					const result = await this.#sweep.run(
+						async () => await this.#sessionPort[probe]?.({ sessionId, repo: this.#repo }),
+					);
+					const busy =
+						probe === "turnRunning"
+							? result === true
+							: probe === "queueEmpty"
+								? result === false
+								: Array.isArray(result) && result.length > 0;
+					const idle =
+						probe === "turnRunning"
+							? result === false
+							: probe === "queueEmpty"
+								? result === true
+								: Array.isArray(result) && result.length === 0;
+					if (!idle) held ??= `${probe}_${busy ? "busy" : "unknown"}`;
+				} catch {
+					held ??= `${probe}_unavailable`;
+				}
+			}
+			if (held) {
+				outcome = `held:${held}`;
+				return;
+			}
+			// No await between final local authorization, durable intent, and issuing close.
+			const authorized = this.#database.transaction(() => {
+				if (!mayClose()) return false;
+				// Diagnostic only: prior close attempts never authorize another close.
+				record = { ...record, phase: "closing", closeStartedAt: this.#now() };
+				raw = JSON.stringify(record);
+				this.#database.core.metaSet(key, raw);
+				return true;
+			});
+			if (!authorized) return;
+			try {
+				// Never forced: work that started after the last probe makes gjc refuse with
+				// `busy` instead of being aborted.
+				await this.#sessionPort.close({ sessionId, repo: this.#repo, ifIdle: true });
+				outcome = "closed";
+			} catch (error) {
+				if (isSessionBusy(error)) {
+					// Not applied and retryable: the host stays live and the record stays for a
+					// later pass, with the diagnostic closing phase cleared. No forced fallback.
+					const { phase: _phase, closeStartedAt: _closeStartedAt, ...idle } = record;
+					const idleRaw = JSON.stringify(idle);
+					this.#database.transaction(() => {
+						if (this.#database.core.metaGet(key) === raw) this.#database.core.metaSet(key, idleRaw);
+					});
+					outcome = "held:busy";
+					return;
+				}
+				const brokerCode =
+					error instanceof GjcCliError && error.exitCode === 0 ? envelopeErrorCode(error.details) : undefined;
+				const code =
+					typeof brokerCode === "string" && /^[a-z][a-z0-9_]{0,63}$/.test(brokerCode) ? brokerCode : undefined;
+				outcome = `error:${code ?? "unknown"}`;
+				return;
+			}
+			this.#database.transaction(() => {
+				if (this.#database.core.metaGet(key) === raw) this.#database.core.metaDelete(key);
+			});
+		} catch {
+			outcome = "error:unknown";
+		} finally {
+			this.#retiringKeys.delete(key);
+			console.info(`monitor retired session close for ${sessionOriginKey}: session=${sessionId} outcome=${outcome}`);
+		}
+	}
 	/**
-	 * THE ONE monitor-session roll choke point (issue #68). LAST RESORT: it fires
-	 * only for a roll armed by `#recordAuthoringFailure`, never on turn count.
+	 * THE ONE monitor-session roll choke point (issue #68). It consumes an armed
+	 * failure-recovery or owner-opted-in context-size roll, never a turn count.
 	 *
-	 * Returns the digest to inject into this turn's prompt, or undefined when no
-	 * roll was armed. The digest is pure text assembly — a roll costs no model
-	 * turn.
+	 * Returns the digest for a new roll or an unanswered durable handoff on the
+	 * live epoch. The handoff survives failures until a non-empty answer. Digest
+	 * assembly costs no model turn.
 	 */
 	#rollSessionIfArmed(sessionOriginKey: string, originRefJson: string, monitor: MonitorRecord): string | undefined {
 		const state = this.#safetyState(sessionOriginKey);
+		const armKey = monitorContextBudgetArmKey(sessionOriginKey);
+		const handoffKey = monitorRollHandoffKey(sessionOriginKey);
+		if (!this.#registry.get(monitor.monitorId)) {
+			state.pendingRoll = undefined;
+			state.stalledSessionId = undefined;
+			state.lastContextTokens = undefined;
+			this.#database.transaction(() => {
+				this.#database.core.metaDelete(armKey);
+				this.#database.core.metaDelete(handoffKey);
+			});
+			return undefined;
+		}
+		if (!state.pendingRoll || state.pendingRoll === "context_budget") {
+			const rawArm = this.#database.core.metaGet(armKey);
+			if (rawArm !== undefined || state.pendingRoll === "context_budget") {
+				const arm = rawArm === undefined ? undefined : parseContextBudgetArm(rawArm);
+				const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+				if (arm && arm.epoch === liveEpoch) {
+					state.pendingRoll = "context_budget";
+					state.lastContextTokens = arm.tokens;
+				} else {
+					this.#database.transaction(() => this.#database.core.metaDelete(armKey));
+					if (state.pendingRoll === "context_budget") {
+						state.pendingRoll = undefined;
+						state.lastContextTokens = undefined;
+						const threshold = this.#registry.get(monitor.monitorId)?.contextRollTokens;
+						console.info(
+							`monitor session size roll disarmed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=context_budget context_tokens=${arm?.tokens ?? "unknown"}/${threshold ?? "unset"}`,
+						);
+					}
+				}
+			}
+		}
 		const reason = state.pendingRoll;
-		if (!reason) return undefined;
+		if (!reason) {
+			const handoff = this.#database.core.metaGet(handoffKey);
+			if (handoff === undefined) return undefined;
+			const epoch = parseRollHandoffEpoch(handoff);
+			const liveEpoch = this.#database.bindings.getSessionRecord(sessionOriginKey)?.epoch ?? 0;
+			if (epoch === undefined || epoch > liveEpoch) {
+				this.#database.transaction(() => this.#database.core.metaDelete(handoffKey));
+				return undefined;
+			}
+			const current = this.#registry.get(monitor.monitorId);
+			if (!current) return undefined;
+			return buildMonitorCompactionDigest({
+				monitorName: current.name,
+				instruction: current.instruction,
+				notes: this.#recentAuthoredNotes(current),
+			});
+		}
+		if (reason === "context_budget") {
+			const contextRollTokens = this.#registry.get(monitor.monitorId)?.contextRollTokens;
+			if (
+				contextRollTokens === undefined ||
+				state.lastContextTokens === undefined ||
+				state.lastContextTokens < contextRollTokens
+			) {
+				this.#database.transaction(() => this.#database.core.metaDelete(armKey));
+				state.pendingRoll = undefined;
+				console.info(
+					`monitor session size roll disarmed for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=context_budget context_tokens=${state.lastContextTokens ?? "unknown"}/${contextRollTokens ?? "unset"}`,
+				);
+				return undefined;
+			}
+			// Only open work can be redispatched through the live binding. Retained
+			// terminal pointers recover by their own session and must not block a roll.
+			const sessionId = this.#database.bindings.getSessionRecord(sessionOriginKey)?.sessionId;
+			const savedTurns = new Set<string>();
+			if (sessionId) {
+				const openEventIds = new Set(this.#database.monitors.eventsOpen().map((row) => row.event_id));
+				for (const key of this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;")) {
+					const raw = this.#database.core.metaGet(key);
+					const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
+					if (turn?.sessionId === sessionId && turn.eventIds.some((eventId) => openEventIds.has(eventId)))
+						savedTurns.add(turn.opRef);
+				}
+			}
+			if (savedTurns.size) {
+				console.info(
+					`monitor session size roll deferred for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=context_budget saved_turns=${savedTurns.size}`,
+				);
+				return undefined;
+			}
+		}
 		// Build the digest BEFORE the roll: it reads durable authored notes, which
 		// the roll does not touch, but reading first keeps the ordering obvious.
 		const digest = buildMonitorCompactionDigest({
@@ -2043,7 +3216,27 @@ export class MonitorPropagator {
 				? state.stalledSessionId
 				: undefined;
 		state.stalledSessionId = undefined;
-		this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, sessionOriginKey, originRefJson));
+		this.#database.transaction((tx) => {
+			if (reason === "context_budget") {
+				const retired = this.#database.bindings.getSessionRecord(sessionOriginKey);
+				if (retired?.sessionId) {
+					const retiredSessionId = retired.sessionId;
+					this.#database.core.metaSet(
+						`monitor_retired_session:${sessionOriginKey}:${retiredSessionId}`,
+						JSON.stringify({ sessionId: retiredSessionId, epoch: retired.epoch, retiredAt: this.#now() }),
+					);
+					for (const key of this.#database.core.metaKeysInRange("monitor_authoring_turn:", "monitor_authoring_turn;")) {
+						const raw = this.#database.core.metaGet(key);
+						const turn = raw === undefined ? undefined : parseAuthoringTurnPointer(raw);
+						if (turn?.sessionId === retiredSessionId)
+							this.#database.core.metaSet(key, JSON.stringify({ ...turn, sizeRolled: true }));
+					}
+				}
+			}
+			const epoch = this.#database.bindings.rotateEpoch(tx, sessionOriginKey, originRefJson);
+			this.#database.core.metaSet(handoffKey, JSON.stringify({ epoch, reason }));
+			this.#database.core.metaDelete(armKey);
+		});
 		// A stalled session is still holding its wedged turn; nothing will prompt
 		// it again now that the origin is bound to a new epoch, so end its host
 		// rather than leave it occupying the runtime forever. Best-effort: the
@@ -2071,6 +3264,7 @@ export class MonitorPropagator {
 		state.busyFailures = 0;
 		state.priorRunBusyFailures = 0;
 		state.turns = 0;
+		state.lastContextTokens = undefined;
 		console.info(
 			`monitor session rolled for ${sessionOriginKey} (monitor ${monitor.monitorId}): reason=${reason} native_compaction=${state.nativeCompaction ?? "not_attempted"} digest=${digest.length}B.`,
 		);
@@ -2088,7 +3282,7 @@ export class MonitorPropagator {
 			monitor.monitorId,
 			MONITOR_DIGEST_MAX_NOTES * DIGEST_NOTE_SCAN_FACTOR,
 		)) {
-			if (isSilentOutput(row.note) || this.#isContractEcho(monitor, row, row.note)) continue;
+			if (isSilentNote(row.note) || this.#isContractEcho(monitor, row, row.note)) continue;
 			notes.push({ eventType: row.event_type, firedAt: row.fired_at, note: row.note });
 		}
 		return notes;
@@ -2122,30 +3316,171 @@ export class MonitorPropagator {
 		const monitor = this.#registry.get(eventRow.monitor_id);
 		const reportable = Boolean(monitor?.reportTo && this.#isReportableResult(monitor, eventRow, note));
 		const intentId = `monitor-event-intent:${eventId}`;
-		const authored = this.#database.transaction((tx) => {
+		let recovered: ChatMessagePayload | undefined;
+		let terminalStage: "contract_unmet" | "failed_no_retry" | "authored_no_delivery" | undefined;
+		let intentInserted = false;
+		let reportInserted = false;
+		const result = this.#database.transaction((tx) => {
 			const updated = this.#database.monitors.authorFenced(tx, eventId, "", note, noDelivery);
-			if (!updated) return false;
-			if (!this.#database.memory.get(intentId))
-				this.#database.memory.createIntent(tx, {
-					id: intentId,
-					kind: "monitor-event",
-					payloadJson: JSON.stringify({
+			if (updated) {
+				// Row was successfully updated: create/update intent with new note and enqueue report.
+				if (!this.#database.memory.get(intentId)) {
+					this.#database.memory.createIntent(tx, {
+						id: intentId,
 						kind: "monitor-event",
-						identity: `monitor-event:${eventId}`,
-						originRefJson: JSON.stringify(eventTypeOrigin(eventRow.event_type)),
-						userText: `Monitor event ${eventId}: ${eventRow.event_type}`,
-						replyText: note,
-					}),
-				});
-			if (reportable && monitor) this.#enqueueMonitorReport(tx, monitor, eventRow, note);
-			return true;
+						payloadJson: JSON.stringify({
+							kind: "monitor-event",
+							identity: `monitor-event:${eventId}`,
+							originRefJson: JSON.stringify(eventTypeOrigin(eventRow.event_type)),
+							userText: `Monitor event ${eventId}: ${eventRow.event_type}`,
+							replyText: note,
+						}),
+					});
+					intentInserted = true;
+				}
+				if (reportable && monitor) reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, note);
+			} else {
+				// Row update failed (authorFenced returned false): persisted output
+				// already exists and is immutable (snowykr on #842). The STORED
+				// answer is authoritative — never the fresh note. Restore a missing
+				// memory intent from the stored answer, re-enqueue the STORED answer
+				// for its reportTo delivery (the report message id is deterministic,
+				// so a duplicate enqueue is a no-op), and repair the stage
+				// regression: a failed/dispatched row that already holds output
+				// settles immediately for silence or report-only delivery.
+				const storedOutput = this.#database.monitors.authoredOutput(eventId);
+				if (storedOutput === undefined) return false;
+				if (!this.#database.memory.coversEvent(eventId)) {
+					this.#database.memory.createIntent(tx, {
+						id: intentId,
+						kind: "monitor-event",
+						payloadJson: JSON.stringify({
+							kind: "monitor-event",
+							identity: `monitor-event:${eventId}`,
+							originRefJson: JSON.stringify(eventTypeOrigin(eventRow.event_type)),
+							userText: `Monitor event ${eventId}: ${eventRow.event_type}`,
+							replyText: storedOutput,
+						}),
+					});
+					intentInserted = true;
+				}
+				const current = this.#database.monitors.eventGet(eventId);
+				if (!current) return false;
+				const regressed = ["admitted", "batched", "dispatched", "failed"].includes(current.stage);
+				if (!regressed && current.stage !== "authored") return false;
+				if (isSilentNote(storedOutput)) {
+					terminalStage = "authored_no_delivery";
+					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
+					return false;
+				}
+				const target = monitor ? resolvePublicationTarget(monitor, this.#ownerTarget) : this.#ownerTarget;
+				let batchId = current.batch_id;
+				const needsDelivery = !batchId || !this.#database.outbox.hasForTurn(batchId);
+				const storedFact = this.#database.monitors.authoredFact(eventId);
+				// An admitted delivery can still settle after its monitor disappears.
+				if (!monitor && needsDelivery) {
+					if (
+						this.#database.monitors.eventTerminalFail(
+							tx,
+							eventId,
+							"monitor_invalid",
+							"dispatch setup failed (monitor_invalid)",
+						)
+					)
+						terminalStage = "failed_no_retry";
+					return false;
+				}
+				// A crash can leave an answer persisted before live echo classification.
+				// Don't reclassify a delivery already admitted under an earlier contract.
+				if (monitor && target && this.#isContractEcho(monitor, eventRow, storedOutput)) {
+					if (needsDelivery) {
+						this.#database.monitors.eventUpdate(tx, eventId, "contract_unmet");
+						this.#database.monitors.failureRecord(tx, eventId, ECHO_FAILURE_CODE, ECHO_FAILURE_DETAIL);
+						terminalStage = "contract_unmet";
+						return false;
+					}
+				} else if (monitor?.reportTo) {
+					reportInserted = this.#enqueueMonitorReport(tx, monitor, eventRow, storedOutput);
+				}
+				// Match live dispatch even without a report. A removed target
+				// must not supersede an already queued delivery.
+				if (monitor && !target && needsDelivery) {
+					terminalStage = "authored_no_delivery";
+					this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
+					return false;
+				}
+				if (monitor && target && needsDelivery) {
+					// Give each repaired event its own turn so an acknowledgement
+					// cannot settle siblings still missing their delivery.
+					batchId = crypto.randomUUID();
+					const deliveryId = crypto.randomUUID();
+					if (
+						storedFact &&
+						!this.#database.outbox.reserveMonitorFact(
+							tx,
+							deliveryId,
+							monitor.monitorId,
+							originKey(target.origin),
+							storedFact.factKey,
+							storedFact.revision,
+						)
+					) {
+						terminalStage = "authored_no_delivery";
+						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
+						return false;
+					}
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
+					this.#database.outbox.enqueue(
+						tx,
+						{
+							deliveryId,
+							turnId: batchId,
+							originKey: originKey(target.origin),
+							payloadJson: JSON.stringify(recovered),
+						},
+						this.#now(),
+					);
+				}
+				if (regressed || recovered) this.#database.monitors.eventUpdate(tx, eventId, "authored", batchId);
+			}
+			return updated;
 		});
-		if (!authored) return;
-		// Wake the closure queue for the intent admitted above.
-		this.#memory.enqueueExistingId(intentId);
-		if (reportable && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
-		this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
+		if (recovered?.deliveryId) {
+			this.#delivery.markInflight(recovered.deliveryId);
+			this.#deliver?.(recovered);
+		}
+		// Pending delivery can span many sweeps. Wake each queue only on admission.
+		if (intentInserted) this.#memory.enqueueExistingId(intentId);
+		if (reportInserted && monitor?.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+		if (terminalStage) this.#emitStage(eventRow, terminalStage);
+		if (result) this.#emitStage(eventRow, noDelivery ? "authored_no_delivery" : "authored");
 	}
+	/**
+	 * True when a row's persisted authored_outputs is gone but its memory intent
+	 * still records a silent reply: the pre-#842 shape of an event authored
+	 * [SILENT] whose output row was swept. Such a row stranded at `authored`
+	 * waits forever for a delivery confirmation that cannot come (#94), so
+	 * reconcile terminalizes it as authored_no_delivery instead.
+	 */
+	#sweptIntentWasSilent(eventId: string): boolean {
+		const intent = this.#database.memory.get(`monitor-event-intent:${eventId}`);
+		if (!intent) return false;
+		try {
+			const parsed: unknown = JSON.parse(intent.payload_json);
+			// A well-formed intent carries the reply in `replyText`. A legacy
+			// intent whose payload is a bare string predates the structured
+			// payload: `coversEvent` matches it by substring, so its content
+			// proves nothing about the note. The only bare payload that counts as
+			// a silent note is the literal silence token itself.
+			const replyText = (parsed as { replyText?: unknown } | null)?.replyText;
+			if (typeof replyText === "string") return isSilentNote(replyText);
+			return typeof parsed === "string" && isSilentOutput(parsed);
+		} catch {
+			// A non-JSON payload says nothing about the note; never invent silence.
+			return false;
+		}
+	}
+
 	#recordReadinessSuccess(originKey: string): void {
 		try {
 			this.#onReadinessSuccess?.({ originKey, at: this.#now() });
@@ -2170,8 +3505,8 @@ export class MonitorPropagator {
 		event: Pick<MonitorEventDbRow, "event_id" | "event_type" | "payload_json" | "fired_at">,
 		note: string,
 	): boolean {
-		if (isSilentOutput(note)) return false;
-		if (!monitor.channelTarget && !this.#ownerTarget) return true;
+		if (isSilentNote(note)) return false;
+		if (!resolvePublicationTarget(monitor, this.#ownerTarget)) return true;
 		return !this.#isContractEcho(monitor, event, note);
 	}
 	#isContractEcho(
@@ -2186,15 +3521,38 @@ export class MonitorPropagator {
 			firedAt: event.fired_at,
 		});
 	}
+	/** Reconcile before escalation; enqueue and claim share one transaction across restart. */
+	reconcileCoverage(): void {
+		for (const monitor of this.#registry.list()) {
+			let notify = false;
+			this.#database.transaction((tx) => {
+				this.#database.monitors.reconcileCoverage(tx, monitor.monitorId);
+				if (!monitor.reportTo) return;
+				for (const gap of this.#database.monitors.coverage(monitor.monitorId).gaps) {
+					if (!gap.remaining.length || gap.escalated) continue;
+					if (!this.#database.monitors.claimCoverageEscalation(tx, monitor.monitorId, gap.eventId)) continue;
+					this.#database.inbox.enqueue(tx, {
+						messageId: `monitor-coverage:${gap.eventId}`,
+						originKey: originKey(monitor.reportTo),
+						originRefJson: JSON.stringify(monitor.reportTo),
+						body: `Unresolved monitor coverage. Metadata only; not authority to replay effects. Monitor: ${monitor.monitorId}. Failure event: ${gap.eventId}. Intervals: ${JSON.stringify(gap.remaining)}. Inspect monitor coverage and reconcile with evidence.`,
+						source: "lane_report",
+					});
+					notify = true;
+				}
+			});
+			if (notify && monitor.reportTo) this.#notifyMonitorReport(monitor.reportTo);
+		}
+	}
 	#enqueueMonitorReport(
 		tx: WriteTx,
 		monitor: MonitorRecord,
 		event: { readonly event_id: string; readonly event_type: string },
 		note: string,
-	): void {
+	): boolean {
 		const target = monitor.reportTo;
-		if (!target) return;
-		this.#database.inbox.enqueue(tx, {
+		if (!target) return false;
+		return this.#database.inbox.enqueue(tx, {
 			messageId: `${MONITOR_REPORT_MESSAGE_ID_PREFIX}${event.event_id}`,
 			originKey: originKey(target),
 			originRefJson: JSON.stringify(target),
@@ -2224,14 +3582,68 @@ export class MonitorPropagator {
 	}
 }
 
+/**
+ * A terminal transition that actually completed the turn. A refusal, max_tokens
+ * stop, cancellation, or missing/unknown receipt is terminal for the operation
+ * but produced no completed authoring result, and must never be delivered as
+ * one. Shared by every recovery path that harvests a saved operation.
+ */
+function completedAuthoringTurn(status: StatusReport["status"]): boolean {
+	return status.status === "terminal_ok" && projectOpState(status) === "completed";
+}
+
+/**
+ * A terminal-but-unaccounted operation (#827): the runtime reported a terminal
+ * transition while its receipt is missing or unknown, so the canonical projection
+ * is `terminal_missing_receipt`/`terminal_uncertain` — an operator hold, never a
+ * proven failure. A saved operation in this state keeps its identity until a
+ * correlated receipt or durable no-send evidence resolves it.
+ */
+function isUnaccountedTerminal(status: StatusReport["status"]): boolean {
+	return requiresOperatorHold(projectOpState(status));
+}
+
+/**
+ * Resolve only accounted failures. An error code describes the failure, not
+ * whether execution ended; missing/unknown receipts retain the operator hold.
+ * Replacing the session cannot supply end proof for the old operation (#918).
+ */
+function isResolvedFailure(status: StatusReport["status"]): boolean {
+	return status.status === "failed" && !isUnaccountedTerminal(status);
+}
+
+/**
+ * Verify that a failure is a durable no-send failure belonging to the specified operation (#742).
+ * Checks both the code AND that the operation reference matches (sessionId + opRef).
+ */
+function isDurableNoSendFailureForOperation(
+	failure: { readonly code: string; readonly session_id?: string | null; readonly op_ref?: string | null } | undefined,
+	sessionId: string,
+	opRef: string,
+): boolean {
+	if (!failure) return false;
+	if (
+		failure.code !== "session_busy" &&
+		failure.code !== "session_submission_wedged" &&
+		failure.code !== "session_host_unavailable"
+	)
+		return false;
+	return failure.session_id === sessionId && failure.op_ref === opRef;
+}
+
 function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase: string): DispatchFailureCode {
 	const step = phase === "request" ? sessionRequestStep(error) : undefined;
 	if (
 		error instanceof LastAssistantUnreadableError ||
 		error instanceof AuthoringResultUnavailableError ||
-		step === "last_assistant"
+		error instanceof TranscriptIncompleteError ||
+		step === "last_assistant" ||
+		(isRelayTransportFailure(error) && step === undefined)
 	)
 		return "authoring_result_unreadable";
+	// Capacity expired before send() could create an intent. Only this step
+	// proves non-admission; later timeouts must preserve the operation.
+	if (step === "attach" && error instanceof SessionRequestTimeoutError) return "session_busy";
 	if (isSessionHostUnavailable(error)) return "session_host_unavailable";
 	if (isWedgedSubmissionError(error) || isPriorRunBusyTerminalFailure(error)) return "session_submission_wedged";
 	if (error instanceof BrokerAuthorityError) return "broker_authority_refused";
@@ -2392,10 +3804,97 @@ export function parseAuthoredArray(response: string): unknown {
 
 /** Failure code of an exhausted event given up on an unresolvable authoring turn (#702). */
 const AUTHORING_TURN_UNRESOLVED = "authoring_turn_unresolved";
+/**
+ * Restart-fair scan position for historical late-result recovery. One saved
+ * operation is probed per sweep, so the scan advances a durable cursor instead
+ * of holding every later candidate behind the first slow status read.
+ */
+const AUTHORING_RECOVERY_CURSOR = "monitor_authoring_recovery_cursor";
 
 /** Durable pointer from an event to the authoring turn its last dispatch started (#187). */
 function authoringTurnKey(eventId: string): string {
 	return `monitor_authoring_turn:${eventId}`;
+}
+
+function monitorRollHandoffKey(sessionOriginKey: string): string {
+	return `monitor_roll_handoff:${sessionOriginKey}`;
+}
+
+function monitorContextBudgetArmKey(sessionOriginKey: string): string {
+	return `monitor_context_budget_arm:${sessionOriginKey}`;
+}
+
+interface RetiredSession {
+	sessionId: string;
+	epoch: number;
+	retiredAt: number;
+	lastAttemptAt?: number;
+	phase?: "closing";
+	closeStartedAt?: number;
+}
+
+interface PendingRetiredSession {
+	key: string;
+	raw: string;
+	record: RetiredSession;
+	sessionOriginKey: string;
+}
+
+function parseRetiredSession(raw: string): RetiredSession | undefined {
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!value || typeof value !== "object") return undefined;
+		const { sessionId, epoch, retiredAt, lastAttemptAt, phase, closeStartedAt } = value as Record<string, unknown>;
+		if (typeof sessionId !== "string" || !sessionId) return undefined;
+		if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return undefined;
+		if (typeof retiredAt !== "number" || !Number.isFinite(retiredAt) || retiredAt < 0) return undefined;
+		if (
+			lastAttemptAt !== undefined &&
+			(typeof lastAttemptAt !== "number" || !Number.isSafeInteger(lastAttemptAt) || lastAttemptAt < 0)
+		)
+			return undefined;
+		if (phase !== undefined && phase !== "closing") return undefined;
+		if (
+			phase === "closing" &&
+			(typeof closeStartedAt !== "number" || !Number.isFinite(closeStartedAt) || closeStartedAt < 0)
+		)
+			return undefined;
+		return {
+			sessionId,
+			epoch,
+			retiredAt,
+			lastAttemptAt,
+			phase,
+			...(phase === "closing" ? { closeStartedAt: closeStartedAt as number } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function parseContextBudgetArm(raw: string): { epoch: number; tokens: number } | undefined {
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!value || typeof value !== "object") return undefined;
+		const { epoch, tokens } = value as Record<string, unknown>;
+		if (typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) return undefined;
+		if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens < 0) return undefined;
+		return { epoch, tokens };
+	} catch {
+		return undefined;
+	}
+}
+
+function parseRollHandoffEpoch(raw: string | undefined): number | undefined {
+	if (raw === undefined) return undefined;
+	try {
+		const value: unknown = JSON.parse(raw);
+		if (!value || typeof value !== "object") return undefined;
+		const epoch = (value as Record<string, unknown>).epoch;
+		return typeof epoch === "number" && Number.isInteger(epoch) && epoch >= 0 ? epoch : undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 function parseAuthoringTurnPointer(raw: string): AuthoringTurnPointer | undefined {
@@ -2419,7 +3918,13 @@ function parseAuthoringTurnPointer(raw: string): AuthoringTurnPointer | undefine
 		new Set(eventIds).size !== eventIds.length
 	)
 		return undefined;
-	return { sessionId: record.sessionId, opRef: record.opRef, eventIds };
+	return {
+		sessionId: record.sessionId,
+		opRef: record.opRef,
+		eventIds,
+		...(typeof record.manualCron === "boolean" ? { manualCron: record.manualCron } : {}),
+		...(record.sizeRolled === true ? { sizeRolled: true } : {}),
+	};
 }
 
 function sameAuthoringTurn(left: AuthoringTurnPointer, right: AuthoringTurnPointer): boolean {
@@ -2429,6 +3934,17 @@ function sameAuthoringTurn(left: AuthoringTurnPointer, right: AuthoringTurnPoint
 		left.eventIds.length === right.eventIds.length &&
 		left.eventIds.every((eventId) => right.eventIds.includes(eventId))
 	);
+}
+
+function monitorDelivery(
+	target: MonitorChannelTarget,
+	origin: OriginRef,
+	turnId: string,
+	deliveryId: string,
+	text: string,
+): ChatMessagePayload {
+	const mentions = (target.mentionUserIds ?? []).map((id) => `<@${id}>`).join(" ");
+	return { turnId, origin, role: "assistant", text: mentions ? `${mentions} ${text}` : text, final: true, deliveryId };
 }
 
 function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): OriginRef {
@@ -2474,6 +3990,7 @@ export function failureDetail(error: unknown): string {
 		"AuthoringResultUnavailableError",
 		"BrokerAuthorityError",
 		"ModelNotSelectedError",
+		"SessionContractError",
 	]);
 	const allowedCodes = new Set([
 		"broker_unavailable",
@@ -2564,7 +4081,7 @@ export function failureDetail(error: unknown): string {
 	// A top-level message is recorded only for classes that build it from fixed
 	// text and numbers. Every other message can carry operation ids or remote
 	// text (SessionTerminalError, RelayRefusedError, plain Error).
-	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError"]);
+	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError", "SessionContractError"]);
 	const message =
 		causes
 			.slice()
@@ -2638,4 +4155,18 @@ export function failureDetail(error: unknown): string {
 		...(causeCode && causeCode !== code ? { causeCode } : {}),
 		...(message ? { message } : {}),
 	});
+}
+
+/** Generates a type-tagged unique identity for a model selection to avoid cache collisions. */
+function selectIdentity(selection: GjcModelSelection | undefined): string {
+	if (selection === undefined) return "undefined";
+	if (typeof selection === "string") return `string:${selection}`;
+	return `object:preset:${selection.preset}`;
+}
+
+/** Converts a model selection to its user-visible selector format. */
+function modelSelector(selection: GjcModelSelection | undefined): string {
+	if (selection === undefined) return "undefined";
+	if (typeof selection === "string") return selection;
+	return `preset:${selection.preset}`;
 }

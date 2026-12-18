@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { Store } from "../src/store";
@@ -36,18 +36,34 @@ async function settled(f: WorkFixture) {
 		"durable settlement",
 	);
 }
-function singleEffect(f: WorkFixture, opRef: string, sessionId: string) {
-	expect(f.calls("send")).toHaveLength(1);
-	expect(f.calls("send")[0]?.input).toMatchObject({ opRef, sessionId });
-	expect(f.calls("bind")).toHaveLength(1);
-	expect(f.calls("resume")).toHaveLength(0);
-	for (const call of [...f.calls("status"), ...f.calls("output")])
-		expect(call.input).toMatchObject({ opRef, sessionId });
-	for (const call of f.calls("attach")) expect(call.input.sessionId).toBe(sessionId);
+function singleEffect(f: WorkFixture, opRef: string, sessionId: string, personaSession?: string) {
+	const calls = (method: string) =>
+		f.calls(method).filter((call) => !personaSession || call.input.sessionId !== personaSession);
+	expect(calls("send")).toHaveLength(1);
+	expect(calls("send")[0]?.input).toMatchObject({ opRef, sessionId });
+	expect(calls("bind")).toHaveLength(1);
+	expect(calls("resume")).toHaveLength(0);
+	for (const call of [...calls("status"), ...calls("output")]) expect(call.input).toMatchObject({ opRef, sessionId });
+	for (const call of calls("attach")) expect(call.input.sessionId).toBe(sessionId);
 }
 async function notice(client: Awaited<ReturnType<WorkFixture["connect"]>>) {
 	return eventually(() => client.frames.find((frame) => frame.event === "chat.message"), Boolean, "start notification");
 }
+
+test("fixture call polling reads only newline-terminated records and rejects committed corruption", async () => {
+	const f = await WorkFixture.create();
+	fixtures.push(f);
+	const path = join(f.home, "calls.jsonl");
+	const first = { method: "send", input: { text: "first" } };
+	const second = { method: "send", input: { text: "second" } };
+	const line = JSON.stringify(second);
+	writeFileSync(path, `${JSON.stringify(first)}\n${line.slice(0, -4)}`);
+	expect(f.calls("send")).toEqual([first]);
+	appendFileSync(path, `${line.slice(-4)}\n`);
+	expect(f.calls("send")).toEqual([first, second]);
+	appendFileSync(path, "{broken\n");
+	expect(() => f.calls("send")).toThrow(SyntaxError);
+});
 
 test("fixture JSON publication preserves the previous document during partial writes and concurrent barrier polling", async () => {
 	// No child is needed: exercise the same barrier polling reader, without SIGKILL or scheduling races.
@@ -140,7 +156,6 @@ test("accepted start survives SIGKILL with same live unknown operation, then set
 
 for (const [live, reason] of [
 	["dead", "session_dead"],
-	["indeterminate", "recovery_indeterminate"],
 	["disowned", "session_disowned"],
 ] as const) {
 	test(`restart ${live} authority holds uncertainty without replacement`, async () => {
@@ -158,16 +173,55 @@ for (const [live, reason] of [
 		const held = await client.request("work.start", { name: "crash", text: "not a retry", cwd: f.home });
 		expect(held.result).toMatchObject({ started: false, held: true, state: "awaiting_operator" });
 		const retired = await client.request("work.retire", { name: "crash" });
-		expect(retired.result.retired).toBe(live !== "indeterminate");
+		expect(retired.result.retired).toBe(true);
 		const status = await client.request("work.status", { name: "crash" });
 		expect(status.result).toMatchObject({
 			state: "awaiting_operator",
-			sessionId: live === "indeterminate" ? receipt.sessionId : "",
+			sessionId: "",
 			attempt: { endState: "terminal_uncertain" },
 		});
 		singleEffect(f, receipt.opRef, receipt.sessionId);
 	}, 30_000);
 }
+
+test("restart indeterminate authority preserves accepted execution until same-operation evidence returns", async () => {
+	const f = await fixture();
+	const { receipt } = await start(f);
+	await f.kill();
+	await f.control(receipt.opRef, { live: "indeterminate", unknown: true });
+	await f.start();
+	const client = await f.connect();
+	const held = await eventually(
+		() => f.snapshot(),
+		(snapshot) => snapshot.jobs[0]?.state === "awaiting_operator",
+		"durable open execution hold",
+	);
+	expect(held.jobs[0].attempts[0].endedAt).toBeUndefined();
+	expect(held.runtimes[0]).toMatchObject({
+		terminal: null,
+		settledAt: null,
+		decision: "undecided",
+		output: { reads: 0 },
+	});
+	expect(held.deliveries).toHaveLength(0);
+	expect((await client.request("work.status", { name: "crash" })).result).toMatchObject({
+		sessionId: receipt.sessionId,
+		recoveryHold: "execution_end_unproven",
+		attempt: { opRef: receipt.opRef },
+	});
+	expect(
+		(await client.request("work.start", { name: "crash", text: "do not replay", resume: true })).error.detail
+			.reasonCode,
+	).toBe("attempt_open");
+	expect((await client.request("work.retire", { name: "crash" })).result.retired).toBe(false);
+	await f.control(receipt.opRef, { live: "live", unknown: false, terminal: true, text: "original evidence recovered" });
+	const completed = await settled(f);
+	expect(completed.jobs[0].attempts[0].endState).toBe("completed");
+	expect(completed.runtimes[0].terminal.reasonCode).toBe("end_turn");
+	expect(completed.deliveries).toHaveLength(1);
+	expect((await notice(client)).payload.text).toContain("original evidence recovered");
+	singleEffect(f, receipt.opRef, receipt.sessionId);
+}, 30_000);
 
 for (const point of ["prepared", "accepted-before-save"] as const) {
 	test(`SIGKILL at ${point} never blindly replays dispatch`, async () => {
@@ -351,11 +405,12 @@ for (const point of ["prepared", "accepted-before-save", "report-consume"] as co
 		const child = await start(f, "child", parent.receipt.sessionId);
 		await f.armBarrier(point);
 		await f.control(child.receipt.opRef, { terminal: true, text: "child report" });
-		await f.barrier(point);
+		const barrier = await f.barrier(point);
 		const before = f.snapshot();
 		const childReport = before.laneReports.find((row) => row.parent_name === "parent");
 		if (!childReport?.claim_ref) throw new Error("child lane report claim was not persisted");
 		const wakeOpRef = childReport.claim_ref;
+		if (point === "accepted-before-save") expect(barrier.opRef).toBe(wakeOpRef);
 		expect(childReport.state).toBe("claimed");
 		const beforeWakeCalls = f.calls("send").filter((call) => call.input.opRef === wakeOpRef).length;
 		expect(beforeWakeCalls).toBe(point === "prepared" ? 0 : 1);
@@ -451,6 +506,7 @@ for (const [scenario, text] of [
 ] as const) {
 	test(`original final silence (${scenario}) survives proof commit crash and unavailable full output on restart`, async () => {
 		const f = await fixture("silence-after");
+		const personaSession = await f.seedPersonaSession();
 		const { client: original, receipt } = await start(f);
 		await f.control(receipt.opRef, { terminal: true, text });
 		await f.barrier("silence-after");
@@ -480,13 +536,18 @@ for (const [scenario, text] of [
 		await f.start();
 		const client = await f.connect();
 		const after = await settled(f);
-		expect(after.runtimes[0].decision).toBe("suppressed");
-		expect(after.runtimes[0].output.knownSilence).toEqual(before.output.knownSilence);
+		expect(after.runtimes[0].decision).toBe("reported");
+		expect(
+			after.inbound.filter((row) => row.source === "lane_report" && row.message_id === before.reportId),
+		).toHaveLength(1);
+		expect(after.runtimes[0].output.knownSilence).toBeNull();
+		expect(after.runtimes[0].output.reportedSilence).toBe(true);
+		expect(after.runtimes[0].output.proof).toEqual(before.output.knownSilence);
 		expect(after.runtimes[0].output.excerpt).toBe(before.output.excerpt);
 		expect(after.deliveries).toHaveLength(0);
 		await client.request("work.status", { name: "crash" });
 		expect(client.frames.filter((frame) => frame.event === "chat.message")).toHaveLength(0);
-		singleEffect(f, receipt.opRef, receipt.sessionId);
+		singleEffect(f, receipt.opRef, receipt.sessionId, personaSession);
 	}, 30_000);
 }
 
