@@ -1475,6 +1475,29 @@ export class WorkGroup {
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 	}
 
+	/**
+	 * Drops source pointers whose inbox lane report no longer needs the pre-send
+	 * disposal fence (terminal, cancelled or pruned). Bounded per sweep batch.
+	 */
+	sweepLaneReportSources(tx: WriteTx, batch: number): { deleted: number; more: boolean } {
+		this.#core.assertActive(tx);
+		const prefix = "lane-report-source:";
+		const keys = this.#db
+			.prepare(
+				`SELECT m.key FROM meta m
+				WHERE m.key >= ? AND m.key < ?
+					AND NOT EXISTS (
+						SELECT 1 FROM inbound_messages i
+						WHERE i.message_id = substr(m.key, ?) AND i.source = 'lane_report' AND i.state = 'pending'
+					)
+				ORDER BY m.key LIMIT ?`,
+			)
+			.allWithWrite(tx, prefix, `${prefix}\uffff`, prefix.length + 1, batch + 1) as Array<{ key: string }>;
+		const more = keys.length > batch;
+		for (const { key } of keys.slice(0, batch)) this.#core.metaDelete(key);
+		return { deleted: Math.min(keys.length, batch), more };
+	}
+
 	#laneReportGetInside(reportId: string): LaneReportRow | undefined {
 		const row = this.#db
 			.prepare("SELECT * FROM lane_reports WHERE report_id = ?")

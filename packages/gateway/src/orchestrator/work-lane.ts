@@ -150,6 +150,15 @@ function isPrivatePersonaDestination(origin: OriginRef): boolean {
 	if (origin.kind === "dm" || origin.kind === "loopback") return true;
 	return origin.platform === "discord" && origin.kind === "thread" && origin.threadVisibility === "private";
 }
+/** Parse a captured persona delivery origin only when it is canonical and proven private. */
+function privatePersonaDeliveryOrigin(originRefJson: string, expectedKey: string): OriginRef | undefined {
+	try {
+		const origin = validateOriginRef(JSON.parse(originRefJson) as OriginRef);
+		return originKey(origin) === expectedKey && isPrivatePersonaDestination(origin) ? origin : undefined;
+	} catch {
+		return undefined;
+	}
+}
 /** Re-steers on red PR checks before the lane settles failed (#481). */
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
 /** How long a lane may wait in awaiting_checks before it settles with a timeout. */
@@ -753,13 +762,15 @@ export class WorkLaneManager {
 				const owner = runtimeAuthorizationOwner(current);
 				// Only enrich an admission proven private in this transaction. The
 				// existing sanitized public attempt fallback must not gain hold evidence.
-				// Reuse the ordinary report id only when settlement will admit that
-				// report. A silent attempt suppresses its report when the owner is
-				// unbound, so an unbound session must take separate hold admission.
+				// Reuse the ordinary report id only when the captured delivery origin is
+				// verified private and settlement will admit that report. A silent attempt
+				// suppresses its report when the owner is unbound, so an unbound session
+				// must take separate hold admission.
 				const reuse =
 					admission?.kind === "persona" &&
 					owner?.kind === "persona" &&
 					owner.originKey === admission.row.originKey &&
+					privatePersonaDeliveryOrigin(admission.row.originRefJson, owner.originKey) !== undefined &&
 					!admission.holdReason &&
 					checks.personaSessionBound &&
 					!checks.personaMessageExists;

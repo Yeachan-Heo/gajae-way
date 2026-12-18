@@ -217,6 +217,9 @@ export class Store {
 			note("deliveries", this.outbox.sweep(tx, cutoffs));
 			note("message_id_aliases", this.inbox.sweepAliases(tx, batch));
 			note("lane_reports", this.work.sweep(tx, cutoffs));
+			const laneReportSources = this.work.sweepLaneReportSources(tx, batch);
+			note("lane_report_sources", laneReportSources.deleted);
+			if (laneReportSources.more) more = true;
 			let journalDeleted = this.journal.sweep(tx, cutoffs);
 			const remainingBudget = batch - journalDeleted;
 			if (remainingBudget > 0) {

@@ -467,6 +467,46 @@ test("#934 silent settlement with an unbound owner admits the hold separately in
 	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
 });
 
+test("#934 settled held attempt in a public channel preserves the ordinary report and keeps the hold no_target", async () => {
+	const publicOrigin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: `handoff:${"b".repeat(32)}`,
+		parentId: "123",
+		threadVisibility: "public",
+	};
+	const ownerKey = originKey(publicOrigin);
+	const f = await fixture({ ownerTarget: () => publicOrigin, pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f, "a", publicOrigin);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "safe attempt summary");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(runtime.decision).toBe("reported");
+	expect(f.job().holdEvents).toHaveLength(1);
+	const event = f.job().holdEvents![0]!;
+	expect(event).toMatchObject({
+		routing: "no_target",
+		routingFailure: "owner_unavailable",
+		owner: { kind: "persona", originKey: ownerKey },
+	});
+	expect(event.id).not.toBe(runtime.reportId);
+	expect(event.body).toContain("Automatic continuation stopped");
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+	const row = f.db.inbox.pendingOldest(ownerKey)!;
+	expect(row.message_id).toBe(runtime.reportId);
+	expect(row.body).toContain("safe attempt summary");
+	expect(row.body).not.toContain("Automatic continuation stopped");
+	expect(f.db.inbox.messageExists(event.id)).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("#934 dispose cancels a pending hold notice before the owner can rebind", async () => {
 	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
 	const ownerKey = originKey(origin);
