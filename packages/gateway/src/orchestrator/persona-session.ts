@@ -2010,6 +2010,51 @@ export class PersonaSessionManager {
 		const actors: OriginActor[] = [];
 		const candidates = [...origins].map((originKey) => this.#actor(originKey));
 		for (const actor of candidates) actor.markObserverDiscoveryPending();
+		// Attach inactive discovery observers before the recovery cohort wait: an
+		// autonomous run that ends while another origin is still recovering must
+		// leave durable lifecycle-end provenance rather than disappear before an
+		// observer exists. Prearming is passive: it only consumes free tail slots,
+		// never evicts an existing observer. If every eligible binding cannot be
+		// prearmed without eviction, fall back to exact per-actor recovery for this
+		// pass instead of delaying probes behind a snapshot.
+		const prearmed = new Map<OriginActor, string>();
+		let snapshotEnabled = true;
+		const bindingKey = (binding: { readonly sessionId: string; readonly epoch: number }): string =>
+			`${binding.sessionId}\0${binding.epoch}`;
+		const prearm = (list: readonly OriginActor[], skipPending: boolean): Promise<void> | undefined => {
+			const pending: Array<{ readonly actor: OriginActor; readonly key: string }> = [];
+			for (const actor of list) {
+				// A pending trigger is about to own a turn; its recovery attach is not
+				// a passive discovery observation.
+				if (skipPending && this.#database.inbox.pendingOldest(actor.originKey)) continue;
+				const binding = actor.observerDiscoveryBinding();
+				if (!binding) continue;
+				const key = bindingKey(binding);
+				if (prearmed.get(actor) === key) continue;
+				pending.push({ actor, key });
+			}
+			if (pending.length === 0) return undefined;
+			const available = this.#port.availableTailSlots?.();
+			if (available !== undefined && pending.length > available) {
+				snapshotEnabled = false;
+				return undefined;
+			}
+			return (async () => {
+				for (const { actor, key } of pending) {
+					if (prearmed.has(actor)) {
+						await actor.enqueue(async () => await actor.closePassiveDiscoveryObserver("binding_changed"));
+					}
+					prearmed.set(actor, key);
+					const outcome = await actor.enqueue(async () => await actor.armObserverDiscovery());
+					if (outcome === "capacity" || outcome === "failed") {
+						snapshotEnabled = false;
+						break;
+					}
+				}
+			})();
+		};
+		const initialPrearm = prearm(candidates, true);
+		if (initialPrearm) await initialPrearm;
 		let recoveryFailure: { readonly error: unknown } | undefined;
 		try {
 			await this.#sweepActors("recover", candidates, async (actor) => {
@@ -2027,30 +2072,13 @@ export class PersonaSessionManager {
 		// unusable. This local snapshot is discarded at the end of this pass.
 		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
 		const eligible = actors.filter((actor) => bindings.get(actor.originKey) !== undefined);
-		// Attach inactive discovery observers before the global snapshot wait: an
-		// autonomous run that ends while the list is in flight must leave durable
-		// lifecycle-end provenance rather than disappear before an observer exists.
-		// Prearming is passive: it only consumes free tail slots, never evicts an
-		// existing observer. If every eligible binding cannot be prearmed without
-		// eviction, fall back to exact per-actor recovery for this pass instead of
-		// delaying probes behind a snapshot.
-		let snapshotEnabled = eligible.length > 0;
+		// An origin that became eligible during recovery (for example a just-settled
+		// turn) is armed before the snapshot wait as well.
 		if (snapshotEnabled) {
-			const available = this.#port.availableTailSlots?.();
-			if (available !== undefined && eligible.length > available) {
-				snapshotEnabled = false;
-			} else {
-				let prearmFailed = false;
-				for (const actor of eligible) {
-					const outcome = await actor.enqueue(async () => await actor.armObserverDiscovery());
-					if (outcome === "capacity" || outcome === "failed") {
-						prearmFailed = true;
-						break;
-					}
-				}
-				snapshotEnabled = !prearmFailed;
-			}
+			const remainingPrearm = prearm(eligible, false);
+			if (remainingPrearm) await remainingPrearm;
 		}
+		snapshotEnabled = snapshotEnabled && eligible.length > 0;
 		if (eligible.length > 0 && !snapshotEnabled) {
 			for (const actor of actors) {
 				await actor.enqueue(async () => await actor.closePassiveDiscoveryObserver("discovery_deferred"));
@@ -5601,6 +5629,11 @@ class OriginActor {
 			this.#manager.cancel(observer.noticeTimer);
 			observer.noticeTimer = undefined;
 		}
+		// Broker liveness=false or a disowned id is not process-exit proof: the
+		// orphaned host may still be running background jobs. Only positive OS
+		// process-exit evidence skips the job guard; otherwise retain the durable
+		// pending completion for guarded replay once the host is proven done.
+		if (!(await this.#hostProcessExited(observer.sessionId))) return false;
 		try {
 			await this.#noticeAgentRun(observer, true);
 		} catch (error) {

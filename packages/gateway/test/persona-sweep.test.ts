@@ -641,6 +641,62 @@ test("observer snapshot: run ending during delayed snapshot discovery keeps the 
 	);
 });
 
+test("observer snapshot: run ending while recovery waits on another origin keeps the autonomous-run notice", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port, 2);
+	const sessionId = port.sends[0]!.sessionId;
+	const blockSessionId = port.sends[1]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setHostIncarnation(sessionId, "host-a");
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	// One recovery unit waits on a control send while another origin's run ends.
+	enqueueAt(origins[1]!, "block-recovery-cohort", "hello");
+	const gate = Promise.withResolvers<void>();
+	let blockingSend = false;
+	const send = port.send.bind(port);
+	port.send = async (input) => {
+		if (input.sessionId === blockSessionId) {
+			blockingSend = true;
+			await gate.promise;
+		}
+		return await send(input);
+	};
+	const recovering = manager.recover();
+	await eventually(() => blockingSend, "recovery cohort did not wait on the blocking origin");
+	const cohortTail = port.tailsOf(sessionId).at(-1);
+	port.setActivity(sessionId, "idle", Date.now());
+	cohortTail?.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	gate.resolve();
+	await recovering;
+	expect(cohortTail, "discovery observer was not attached before waiting on another origin").toBeDefined();
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origins[0]!.key}`) !== undefined,
+		"autonomous-run end during the recovery cohort was not recorded",
+	);
+	await eventually(
+		() => noticeTimers.length === 1,
+		"autonomous-run end during the recovery cohort did not schedule its notice",
+	);
+	noticeTimers.shift()!();
+	await eventually(
+		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
+		"autonomous-run end notice was lost during the recovery cohort",
+	);
+});
+
 test("observer snapshot: closed host after a run ends during delayed discovery keeps the autonomous-run notice", async () => {
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port, 1);
@@ -675,6 +731,7 @@ test("observer snapshot: closed host after a run ends during delayed discovery k
 	port.setActivity(sessionId, "idle", Date.now());
 	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
 	port.setSessionState(sessionId, { live: false });
+	port.setHostExited(sessionId, true);
 	gate.resolve();
 	await recovering;
 	await eventually(
@@ -953,6 +1010,7 @@ test("observer snapshot: confirmed host exit without activity consumes proven sn
 	);
 	completedAt = Date.now();
 	port.setSessionState(send.sessionId, { live: false });
+	port.setHostExited(send.sessionId, true);
 	port.liveness = async () => ({ live: false, disowned: false, hostIncarnation: "host-a" });
 	gate.resolve();
 	await recovering;
@@ -1341,6 +1399,7 @@ test("observer snapshot: an inactive snapshot still consumes completion evidence
 		.at(-1)!
 		.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
 	port.setSessionState(sessionId, { live: false });
+	port.setHostExited(sessionId, true);
 	gate.resolve();
 	await recovering;
 	await eventually(
@@ -1602,6 +1661,61 @@ test("one recovery failure still runs observer discovery and keeps the autonomou
 		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
 		"autonomous run end notice was not enqueued",
 	);
+});
+
+test("observer snapshot: broker absence without process exit retains observed completions while jobs run", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port, 2);
+	const [firstSession, secondSession] = port.sends.map((send) => send.sessionId);
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	await manager!.stop();
+	manager = newManager(port, {
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	for (const sessionId of [firstSession!, secondSession!]) {
+		port.setSessionState(sessionId, { live: true });
+		port.setActivity(sessionId, "working");
+	}
+	port.observerSnapshot = async () => new Map();
+	await manager!.recover();
+	const firstTail = port.tailsOf(firstSession!).at(-1);
+	const secondTail = port.tailsOf(secondSession!).at(-1);
+	expect(firstTail, "first observer was not attached").toBeDefined();
+	expect(secondTail, "second observer was not attached").toBeDefined();
+	firstTail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	secondTail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	for (const origin of origins) {
+		await eventually(
+			() => database!.core.metaGet(`agent_run_pending:${origin.key}`) !== undefined,
+			"observed autonomous end was not recorded durably",
+		);
+	}
+	await eventually(() => noticeTimers.length === 2, "observed run ends did not schedule notices");
+	for (const sessionId of [firstSession!, secondSession!])
+		port.hostJobs.set(sessionId, [{ id: "background-job", type: "task", label: "still running" }]);
+	// One host is missing from the broker, the other disowned; neither has OS exit proof.
+	port.liveness = async ({ sessionId }) =>
+		sessionId === firstSession ? { live: false, disowned: false } : { live: undefined, disowned: true };
+	await manager.sweepIdleHosts();
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+	for (const origin of origins) {
+		expect(database!.core.metaGet(`agent_run_pending:${origin.key}`)).toBeDefined();
+		expect(database!.inbox.hasPendingAgentRunNotice(origin.key)).toBe(false);
+	}
+	// Positive process-exit evidence lets recovery replay both retained completions.
+	port.setHostExited(firstSession!, true);
+	port.setHostExited(secondSession!, true);
+	await manager!.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(2);
+	for (const origin of origins) expect(database!.core.metaGet(`agent_run_pending:${origin.key}`)).toBeUndefined();
 });
 
 test("observer snapshot: repeated same-host starts refresh the idle completion fence", async () => {
