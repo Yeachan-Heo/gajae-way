@@ -61,6 +61,8 @@ import {
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import {
 	type ConfigOverrides,
+	DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+	DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
 	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
 	type GatewayConfig,
 	type ReloadResult,
@@ -103,6 +105,7 @@ import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
+import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
 import {
@@ -563,6 +566,8 @@ interface Runtime {
 	readonly registry: MonitorRegistry;
 	readonly monitors: MonitorPropagator;
 	readonly monitorRuntime: MonitorRuntime;
+	/** Resolves after initial monitor startup and checkpoint recovery on transports that start asynchronously. */
+	monitorStartup: Promise<void>;
 	readonly reconcileTimer: ReturnType<typeof setInterval>;
 	readonly deliverySweepTimer: ReturnType<typeof setInterval>;
 	readonly panelExpirySweepTimer: ReturnType<typeof setInterval>;
@@ -787,6 +792,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			// quiesce every admitted producer before taking the final writer snapshot.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
+			runtime.monitorRuntime.cancel();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
@@ -879,9 +885,20 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitorRuntime
-		.start()
-		.then(() => runtime.monitors.reconcile())
+	let monitorStartupFailed = false;
+	const monitorStartup = runtime.monitorRuntime.start().then(
+		() => {},
+		(error: unknown) => {
+			monitorStartupFailed = true;
+			console.error(`gateway monitor startup failed: ${diagnostic(error)}`);
+		},
+	);
+	runtime.monitorStartup = monitorStartup;
+	void monitorStartup
+		.then(() => {
+			if (monitorStartupFailed || runtime.stopping) return;
+			return runtime.monitors.reconcile();
+		})
 		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
@@ -948,6 +965,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			runtime.stopBrokerGenerationListener?.();
+			runtime.monitorRuntime.cancel();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
@@ -1330,6 +1348,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
 	});
+	const completionCheck = options.config.work?.completionCheck;
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
@@ -1346,6 +1365,18 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
+		...(completionCheck
+			? {
+					completionCheck: {
+						client: commandCompletionCheck(
+							completionCheck.command,
+							completionCheck.timeoutMs ?? DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
+						),
+						maxResteers: completionCheck.maxResteers ?? DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+						trustedWorktrees: completionCheck.trustedWorktrees,
+					},
+				}
+			: {}),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
@@ -1517,6 +1548,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		registry,
 		monitors,
 		monitorRuntime,
+		monitorStartup: Promise.resolve(),
 		reconcileTimer,
 		deliverySweepTimer,
 		panelExpirySweepTimer,
@@ -2301,6 +2333,41 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.queue.add": {
+			const result = await runtime.work.queueAdd(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.list": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const result = await runtime.work.queueList(key);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.remove": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { name?: unknown } | undefined;
+			if (typeof params?.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(params.name))
+				throw new ProtocolError(
+					"invalid_params",
+					"work.queue.remove requires name matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+				);
+			const result = await runtime.work.queueRemove(key, params.name);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.limit": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { limit?: unknown } | undefined;
+			if (
+				params?.limit !== undefined &&
+				(typeof params.limit !== "number" || !Number.isSafeInteger(params.limit) || params.limit < 1)
+			)
+				throw new ProtocolError("invalid_params", "work.queue.limit requires a positive integer limit");
+			const result = await runtime.work.queueSetLimit(key, params?.limit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.dispose": {
 			const result = await runtime.work.dispose(request.params);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
@@ -2693,6 +2760,13 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.add": {
+			await runtime.monitorStartup;
+			const params = request.params as { continuousCoverage?: unknown } | undefined;
+			if (connection.adapterDeclared && params?.continuousCoverage === true)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.add with continuousCoverage is not available to adapter connections",
+				);
 			try {
 				const monitor = runtime.registry.add(request.params as never);
 				connection.write({
@@ -2708,6 +2782,21 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.update": {
+			await runtime.monitorStartup;
+			const params = request.params as
+				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
+				| undefined;
+			if (connection.adapterDeclared) {
+				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
+				const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
+				const mutatesContinuous =
+					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
+				if (params?.continuousCoverage === true || mutatesContinuous)
+					throw new ProtocolError(
+						"unauthorized",
+						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
+					);
+			}
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
@@ -2821,6 +2910,7 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.remove": {
+			await runtime.monitorStartup;
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");

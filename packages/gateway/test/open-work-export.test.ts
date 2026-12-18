@@ -99,7 +99,7 @@ test("open-work export publishes v1 atomically with 0600 mode, backup hash and c
 		expect(receipt.path).toBe(join(f.root, "pre-cutover-2026-10-09.open-work.json"));
 		expect(receipt.counts).toEqual({
 			inbound: 2,
-			work: { laneJobs: 0, attempts: 0, laneReports: 0, invalid: 1 },
+			work: { laneJobs: 0, attempts: 0, laneReports: 0, queued: 0, invalid: 1 },
 			monitors: 0,
 		});
 		expect((await lstat(receipt.path)).mode & 0o777).toBe(0o600);
