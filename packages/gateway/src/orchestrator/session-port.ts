@@ -152,6 +152,10 @@ export interface SessionPort {
 	/** Only the owning journal can prove that dispatch never started. */
 	promptIntentAbsent?(input: { sessionId: string; repo: string; opRef: string }): boolean;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
+	/** Read-only observation of the SessionPort-owned durable create journal. */
+	hasPendingSessionCreate?(input: { readonly originKey: string; readonly epoch: number }): boolean;
+	/** True when the pending create has outlived the session-create readiness budget. */
+	pendingSessionCreateExceededReadiness?(input: { readonly originKey: string; readonly epoch: number }): boolean;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
@@ -513,6 +517,19 @@ export interface SessionRequestResult {
 	readonly contextUsage?: SessionContextUsage;
 }
 
+/** A created session failed to become live within the Router indexing budget. */
+export class SessionReadinessTimeoutError extends Error {
+	readonly sessionId: string;
+	readonly lastCode: string | undefined;
+
+	constructor(sessionId: string, lastCode?: string) {
+		super(`session ${sessionId} was created but never became live (${lastCode})`);
+		this.name = "SessionReadinessTimeoutError";
+		this.sessionId = sessionId;
+		this.lastCode = lastCode;
+	}
+}
+
 export class SessionRequestTimeoutError extends Error {
 	readonly sessionId: string;
 	readonly opRef: string;
@@ -629,6 +646,8 @@ const BROKER_OPERATION_RETENTION_MS = 60 * 60_000;
 const BROKER_INTENT_RETENTION_MS = 24 * 60 * 60_000;
 /** Maximum poisoned-create-key epoch rotations permitted per origin. */
 export const MAX_POISONED_CREATE_ROTATIONS = 3;
+/** A bind only reconciles a bounded batch of pending creates from retired epochs. */
+const RETIRED_SESSION_CREATE_RECONCILIATION_LIMIT = 32;
 
 function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
@@ -720,6 +739,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #bindings = new Map<string, Promise<SessionBinding>>();
+	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
 
@@ -789,6 +809,16 @@ export class BrokerSessionPort implements SessionPort {
 		if (existing) return existing;
 		const pending = this.#bind(input).finally(() => {
 			if (this.#bindings.get(key) === pending) this.#bindings.delete(key);
+			if (input.epoch > 0 && !this.#retiredCreateReconciliations.has(input.originKey)) {
+				const reconciliation = this.#reconcileRetiredSessionCreates(input.originKey, input.epoch)
+					.catch((error) => {
+						console.error(`pending session.create reconciliation failed: ${sanitizeDiagnostic(String(error))}`);
+					})
+					.finally(() => {
+						this.#retiredCreateReconciliations.delete(input.originKey);
+					});
+				this.#retiredCreateReconciliations.set(input.originKey, reconciliation);
+			}
 		});
 		this.#bindings.set(key, pending);
 		return pending;
@@ -800,6 +830,66 @@ export class BrokerSessionPort implements SessionPort {
 
 	#markSessionPrincipalDelivered(originKey: string, epoch: number, sessionId: string): void {
 		this.#database.core.metaSet(sessionPrincipalDeliveredMetaKey(originKey), `${epoch}:${sessionId}`);
+	}
+
+	hasPendingSessionCreate(input: { readonly originKey: string; readonly epoch: number }): boolean {
+		this.#database.bindings.assertAuthority(this.#authority);
+		return this.#database.bindings.hasPendingSessionCreate(JSON.stringify([input.originKey, input.epoch]));
+	}
+
+	pendingSessionCreateExceededReadiness(input: { readonly originKey: string; readonly epoch: number }): boolean {
+		const createdAt = this.#database.bindings.pendingSessionCreateCreatedAt(
+			this.#authority,
+			JSON.stringify([input.originKey, input.epoch]),
+		);
+		return createdAt !== undefined && this.#now() - createdAt > SESSION_CREATE_READINESS_MS;
+	}
+
+	async #reconcileRetiredSessionCreates(originKey: string, epoch: number): Promise<void> {
+		const pendingScopes = this.#database.bindings.pendingSessionCreateScopes(
+			this.#authority,
+			originKey,
+			epoch,
+			RETIRED_SESSION_CREATE_RECONCILIATION_LIMIT,
+		);
+		for (const { scope, epoch: retiredEpoch } of pendingScopes) {
+			try {
+				const pendingCreate = this.#database.bindings.brokerOperation(this.#authority, "session.create", scope);
+				if (pendingCreate?.state !== "pending") continue;
+
+				let created: { readonly sessionId?: unknown };
+				try {
+					created = await this.#createSession(pendingCreate.operationRef, pendingCreate.requestJson);
+				} catch (error) {
+					// This is a resumed intent: a replay's permanent refusal cannot
+					// settle an earlier ambiguous attempt. Only rejected models and
+					// poisoned keys retire it; legacy-history fences remain pending.
+					if (
+						unknownModelCreateError(error) !== undefined ||
+						poisonedCreateKeyCode(error, pendingCreate.operationRef) !== undefined
+					)
+						this.#releaseOperation(pendingCreate);
+					throw error;
+				}
+				if (typeof created.sessionId !== "string" || created.sessionId.length === 0)
+					throw new Error("pending session.create intent did not return a session id");
+
+				const current = this.#database.bindings.getSessionRecord(originKey);
+				if (current?.sessionId !== created.sessionId) {
+					assertControlAllowed("session.close", { operatorApproval: true });
+					try {
+						await this.#closeSessionOperation(created.sessionId);
+					} catch (error) {
+						if (!isSessionGoneCode(sdkErrorCode(error))) throw error;
+					}
+				}
+				this.#releaseOperation(pendingCreate);
+			} catch (error) {
+				console.error(
+					`pending session.create reconciliation failed origin=${originKey} epoch=${retiredEpoch} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+				);
+			}
+		}
 	}
 
 	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
@@ -1224,7 +1314,7 @@ export class BrokerSessionPort implements SessionPort {
 	/** Wait for the broker to index a created session; broker outages must reach the caller's readiness retry. */
 	async #awaitIndexed(sessionId: string, repo: string): Promise<void> {
 		this.#assertOwned({ sessionId, repo });
-		const deadline = Date.now() + SESSION_READY_TIMEOUT_MS;
+		const deadline = this.#now() + SESSION_READY_TIMEOUT_MS;
 		let lastCode: string | undefined;
 		for (;;) {
 			try {
@@ -1239,8 +1329,7 @@ export class BrokerSessionPort implements SessionPort {
 				if (!isSessionGoneCode(code)) return;
 				lastCode = code;
 			}
-			if (Date.now() >= deadline)
-				throw new Error(`session ${sessionId} was created but never became live (${lastCode})`);
+			if (this.#now() >= deadline) throw new SessionReadinessTimeoutError(sessionId, lastCode);
 			await this.#sleep(SESSION_READY_POLL_MS);
 		}
 	}
@@ -3357,8 +3446,7 @@ function sanitizeSdkFailure(error: unknown): Error {
 			stableErrorCode(error.code) ?? "sdk_error",
 			sanitizedDetails(error.details),
 		);
-	// Preserve GjcCommandQueueTimeoutError through sanitization so it can be
-	// properly classified as session_bind_failed during bind/configure phases (#748).
+	// Preserve local pool saturation separately from broker unavailability.
 	if (error instanceof GjcCommandQueueTimeoutError) return error;
 	if (error instanceof GjcCliError) {
 		const code = sdkErrorCode(error) ?? "sdk_error";
