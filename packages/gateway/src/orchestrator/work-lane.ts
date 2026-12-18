@@ -96,7 +96,7 @@ import {
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
 import { SweepLimiter } from "./sweep-limiter";
-import { isRelayTransportFailure, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
+import { isRelayTransportFailure, RelayClosedError, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
@@ -2084,6 +2084,7 @@ export class WorkLaneManager {
 			if (notSubmitted) throw workError("work send rejected", "send_rejected", notSubmitted);
 			throw workError("work send acceptance uncertain", "send_acceptance_uncertain", runtime);
 		}
+		if (this.#wakeReportFenced(runtime)) await this.#fenceWakeWrite(observer, runtime);
 		let accepted = false;
 		let rejected = false;
 		let refusalCode: string | undefined;
@@ -2091,6 +2092,7 @@ export class WorkLaneManager {
 		let transportUnavailableError = false;
 		let writeStarted = false;
 		let sizeRejected = false;
+		let wakeFence = false;
 		const standing = this.#activeDirectives(runtime);
 		this.#writeDelivery(opRef, standing, { state: "pending", provenance: "initial", clientRef: opRef });
 		try {
@@ -2102,6 +2104,10 @@ export class WorkLaneManager {
 				opRef,
 				text: baseText,
 				beforeWrite: () => {
+					if (this.#wakeReportFenced(runtime)) {
+						wakeFence = true;
+						throw new RelayClosedError(runtime.sessionId, "lane report source disposed", false);
+					}
 					writeStarted = true;
 				},
 				onPayloadTooLarge: () => {
@@ -2119,6 +2125,7 @@ export class WorkLaneManager {
 			try {
 				receipt = await this.#port.send(suffix ? { ...request, text: baseText + suffix } : request);
 			} catch (error) {
+				if (wakeFence) await this.#fenceWakeWrite(observer, runtime);
 				if (!suffix || writeStarted || !sizeRejected || !(error instanceof RelayPayloadTooLargeError)) throw error;
 				sizeRejected = false;
 				this.#live();
@@ -4736,6 +4743,40 @@ export class WorkLaneManager {
 		}
 	}
 
+	/** Recheck the linked wake report's source at the pre-write boundary. */
+	#wakeReportFenced(runtime: WorkAttemptRuntime): boolean {
+		if (runtime.wakeReportId === null) return false;
+		const row = this.#db.work.laneReportGet(runtime.wakeReportId);
+		if (!row) return true;
+		return this.#db.work.laneReportChildDisposed(row.child_name);
+	}
+	#resolveFencedWake(runtime: WorkAttemptRuntime): void {
+		const current = this.#db.work.workAttemptGet(runtime.opRef);
+		if (!current || current.settledAt !== null) return;
+		const at = this.#at();
+		const job = closeAttempt({
+			record: this.#job(runtime.sessionKey.slice("work/task/".length), true)!,
+			opRef: runtime.opRef,
+			endState: "failed",
+			errorCode: "send_rejected",
+			endedAt: at,
+		});
+		const output =
+			current.output.disposition === "pending"
+				? { ...current.output, disposition: "unavailable" as const, nextReadAt: null }
+				: current.output;
+		this.#settleAttempt(runtime.opRef, current.version, job, {
+			terminal: { kind: "local", observedAt: at, reasonCode: "send_rejected" },
+			output,
+			decision: "wake_unaccepted",
+			settledAt: at,
+		});
+	}
+	async #fenceWakeWrite(observer: Observer, runtime: WorkAttemptRuntime): Promise<never> {
+		this.#resolveFencedWake(runtime);
+		await this.#releaseSettledObserver(observer);
+		throw workError("work send rejected", "send_rejected", this.#db.work.workAttemptGet(runtime.opRef) ?? runtime);
+	}
 	async #wakeLaneReport(row: LaneReportRow, job: LaneJobRecord): Promise<void> {
 		const blockedReason = this.#laneReportBlockedReason(row);
 		if (blockedReason) {

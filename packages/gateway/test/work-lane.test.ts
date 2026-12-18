@@ -919,6 +919,7 @@ test("#934 dispose during async steer attachment fences the final nested hold wr
 		return steer(input);
 	};
 	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
 	f.port.fail(child.opRef, "child failed", { code: "sdk_failed" });
 	await entered.promise;
 	f.port.liveness = async () => ({ live: false, disowned: false });
@@ -940,6 +941,132 @@ test("#934 dispose during async steer attachment fences the final nested hold wr
 			.filter((row) => row.owner_json !== null)
 			.every((row) => row.state === "undeliverable"),
 	).toBe(true);
+});
+
+test("#934 dispose during prepared wake attachment fences the write and resolves the report", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent first result");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const entered = deferred<void>();
+	const release = deferred<void>();
+	const attachTail = f.port.attachTail.bind(f.port);
+	let holdAttach = true;
+	f.port.attachTail = async (input) => {
+		if (holdAttach && input.sessionId === parent.sessionId) {
+			holdAttach = false;
+			entered.resolve();
+			await release.promise;
+		}
+		return attachTail(input);
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(child.opRef, "child failed", { code: "sdk_failed" });
+	await entered.promise;
+	const report = f.db.work
+		.laneReportsByParent("parent")
+		.find((row) => row.state === "claimed" && row.claim_kind === "wake")!;
+	const wakeOpRef = report.claim_ref!;
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("child"), ""));
+	await f.manager.dispose({
+		name: "child",
+		opRef: child.opRef,
+		reason: "operator closed child",
+		evidence: "reviewed result",
+		key: "dispose-child-wake-attach",
+	});
+	expect(f.job("child").state).toBe("disposed");
+	expect(f.db.work.workAttemptGet(wakeOpRef)?.sendPhase).toBe("prepared");
+	release.resolve();
+	await until(() => f.db.work.laneReportGet(report.report_id)?.state === "undeliverable");
+	const wake = f.db.work.workAttemptGet(wakeOpRef)!;
+	expect(wake).toMatchObject({
+		decision: "wake_unaccepted",
+		terminal: { kind: "local", reasonCode: "send_rejected" },
+	});
+	expect(wake.settledAt).not.toBeNull();
+	expect(f.port.sends.some((entry) => entry.opRef === wakeOpRef)).toBe(false);
+	expect(f.port.sends.some((entry) => entry.text.includes("Report from child work lane child"))).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	const sendAttempts = f.port.sendAttempts.length;
+	await f.restart();
+	await Bun.sleep(20);
+	expect(f.db.work.laneReportGet(report.report_id)?.state).toBe("undeliverable");
+	expect(f.port.sendAttempts).toHaveLength(sendAttempts);
+});
+
+test("#934 dispose during prepared wake send fences at pre-write and preserves no replay", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const parent = await f.manager.start({ name: "parent", text: "parent work", cwd: f.directory });
+	if (!parent.started) throw new Error("parent did not start");
+	f.port.complete(parent.opRef, "parent first result");
+	await until(() => f.db.work.workAttemptGet(parent.opRef)?.settledAt !== null);
+	const child = await f.manager.start({
+		name: "child",
+		text: "child work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const entered = deferred<void>();
+	const release = deferred<void>();
+	const send = f.port.send.bind(f.port);
+	let holdWake = true;
+	f.port.send = async (input) => {
+		if (holdWake && input.opRef.includes("-lr-")) {
+			holdWake = false;
+			entered.resolve();
+			await release.promise;
+		}
+		return send(input);
+	};
+	f.port.fetchWorkerOutput = async () => ({ status: "unavailable", code: "output_unavailable" });
+	f.port.fail(child.opRef, "child failed", { code: "sdk_failed" });
+	await entered.promise;
+	const report = f.db.work
+		.laneReportsByParent("parent")
+		.find((row) => row.state === "claimed" && row.claim_kind === "wake")!;
+	const wakeOpRef = report.claim_ref!;
+	expect(f.port.sends.some((entry) => entry.opRef === wakeOpRef)).toBe(false);
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("child"), ""));
+	await f.manager.dispose({
+		name: "child",
+		opRef: child.opRef,
+		reason: "operator closed child",
+		evidence: "reviewed result",
+		key: "dispose-child-wake-send",
+	});
+	expect(f.job("child").state).toBe("disposed");
+	release.resolve();
+	await until(() => f.db.work.laneReportGet(report.report_id)?.state === "undeliverable");
+	const wake = f.db.work.workAttemptGet(wakeOpRef)!;
+	expect(wake).toMatchObject({
+		decision: "wake_unaccepted",
+		terminal: { kind: "local", reasonCode: "send_rejected" },
+	});
+	expect(wake.settledAt).not.toBeNull();
+	expect(f.port.sends.some((entry) => entry.opRef === wakeOpRef)).toBe(false);
+	expect(f.port.sends.some((entry) => entry.text.includes("Report from child work lane child"))).toBe(false);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.notices).toHaveLength(0);
+	const sendAttempts = f.port.sendAttempts.length;
+	await f.restart();
+	await Bun.sleep(20);
+	expect(f.db.work.laneReportGet(report.report_id)?.state).toBe("undeliverable");
+	expect(f.port.sendAttempts).toHaveLength(sendAttempts);
 });
 
 async function disposableFixture(broker = false) {

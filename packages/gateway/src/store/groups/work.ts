@@ -1181,7 +1181,11 @@ export class WorkGroup {
 		let clearClaim = false;
 		let childFallback: ChatMessagePayload | undefined;
 		let requeuedParent: string | undefined;
-		if (!definitiveRefusal) {
+		if (this.laneReportChildDisposed(row.child_name)) {
+			// A disposed source must never fall back to a public root or requeue.
+			state = "undeliverable";
+			clearClaim = true;
+		} else if (!definitiveRefusal) {
 			state = "held";
 			holdReason = "wake_acceptance_uncertain";
 		} else if (!isHeld) {
