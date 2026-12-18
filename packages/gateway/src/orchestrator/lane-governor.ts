@@ -48,7 +48,11 @@ export function managedLaneRepositoryPath(laneRoot: string, workName: string): s
 }
 
 export function managedLaneWorktreePath(laneRoot: string, workName: string): string {
-	return join(resolve(laneRoot), "lanes", Buffer.from(workName, "utf8").toString("hex"));
+	const lanesDir = join(resolve(laneRoot), "lanes");
+	// Follow a symlinked lanes directory so session bind cwd matches the host's
+	// canonical path and worktree paths stay stable across calls (#975).
+	const canonicalLanesDir = existsSync(lanesDir) ? canonicalPathIncludingMissing(lanesDir) : lanesDir;
+	return join(canonicalLanesDir, Buffer.from(workName, "utf8").toString("hex"));
 }
 
 export function workSessionKey(name: string): string {
@@ -126,6 +130,7 @@ export class LaneGovernor {
 	readonly #now: () => number;
 	readonly #log: (line: string, level?: LogLevel) => void;
 	#recoveryGate?: () => Promise<void>;
+	#capacityReleased?: () => void;
 	#forceRetireSettlement?: ForceRetireSettlement;
 	#stopped = false;
 	readonly #mutations = new Set<Promise<LaneRetireOutcome>>();
@@ -139,6 +144,11 @@ export class LaneGovernor {
 		this.idleRetireMs = positiveInteger(options.idleRetireMs, DEFAULT_WORK_IDLE_RETIRE_MS, "idleRetireMs");
 		this.#now = options.now ?? (() => Date.now());
 		this.#log = options.log ?? ((line, level) => console[level ?? "info"](line));
+	}
+
+	/** Installed by the sole attempt owner; recovery registration precedes retirement. */
+	setCapacityReleased(notify: () => void): void {
+		this.#capacityReleased = notify;
 	}
 
 	/** Installed by the sole attempt owner; recovery registration precedes retirement. */
@@ -358,6 +368,7 @@ export class LaneGovernor {
 			}
 
 			this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, sessionKey));
+			this.#capacityReleased?.();
 			this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${reason} closed=${closed}`, "info");
 			return { retired: true, sessionKey, sessionId: lane.sessionId, closed };
 		});
@@ -623,6 +634,7 @@ export class LaneGovernor {
 			// For dead/disowned sessions confirmed by fresh liveness check, proceed with rotation.
 		}
 		this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, sessionKey));
+		this.#capacityReleased?.();
 		const logReason = canRetireAsAbandonment ? "operator_abandoned" : "operator_force";
 		this.#log(`lane_retired name=${name} session=${lane.sessionId} reason=${logReason} closed=${closed}`);
 		return { retired: true, sessionKey, sessionId: lane.sessionId, closed, forced: true };

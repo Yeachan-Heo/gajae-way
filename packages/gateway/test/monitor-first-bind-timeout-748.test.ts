@@ -4,14 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
-import { FunctionalReadiness } from "../src/functional-readiness";
+import { FUNCTIONAL_READINESS_WINDOW_MS, FunctionalReadiness } from "../src/functional-readiness";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { GjcCliUnavailableError, GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
+import { sanitizeDiagnostic } from "../src/orchestrator/rebind";
 import { BrokerSessionPort, type SessionBindInput, type SessionPort } from "../src/orchestrator/session-port";
 import { TailRunner } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
-import { noRelay } from "./session-port.fake";
+import { initializeTestBrokerAuthority, noRelay } from "./session-port.fake";
 
 function eventIdsFromPrompt(text: string): string[] {
 	const match = text.match(/\[.*\]$/s);
@@ -274,6 +275,7 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-queue-timeout-"));
 	try {
 		const database = await Store.open(join(home, "gateway.db"));
+		const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
 		const registry = new MonitorRegistry(database);
 		const monitor = registry.add({
 			name: "queue-timeout-test",
@@ -286,13 +288,28 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 		let bindAttempts = 0;
 		const readinessFailures: Array<{ code: string; detail: string; originKey: string; at: number }> = [];
 
+		const repo = join(home, "workspace");
+		const broker = new BrokerSessionPort({
+			authority,
+			database,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			cli: async (args) => {
+				if (!args.includes("session.create")) throw new Error(`unexpected command ${args.join(" ")}`);
+				throw new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000, "sdk request");
+			},
+		});
 		const failingPort: Partial<SessionPort> = {
-			bind: async (_input: SessionBindInput) => {
+			bind: async (input: SessionBindInput) => {
 				bindAttempts++;
-				// Local CLI pool queue timeout (preserved through sanitizer)
-				const error = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "session.create", 35000);
-				// The production sanitizer may reconstruct the error as a plain Error.
-				throw bindAttempts === 2 ? new Error(error.message) : error;
+				if (bindAttempts === 2) {
+					return { ...input, sessionId: "configure-timeout", startupModelApplied: false };
+				}
+				return broker.bind(input);
+			},
+			setModel: async () => {
+				// A sanitized configuration timeout must continue the same bind streak.
+				const error = new GjcCommandQueueTimeoutError(30000, 4, 16, 16, "model.profile.set", 35000, "sdk request");
+				throw new Error(sanitizeDiagnostic(error.message));
 			},
 			runExclusive: async (_, fn) => fn(),
 		};
@@ -305,7 +322,7 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 			delivery: new DeliveryService(database),
 			emit: () => {},
 			onReadinessFailure: (failure) => readinessFailures.push(failure),
-			repo: join(home, "workspace"),
+			repo,
 			model: undefined,
 			serviceTier: undefined,
 		});
@@ -333,6 +350,9 @@ test("GjcCommandQueueTimeoutError passes through sanitizer and classifies as ses
 			const failure = database.monitors.failure(eventId);
 			expect(failure?.code).toBe("session_bind_failed");
 			expect(failure?.detail).toContain('"queueWaitMs":35000');
+			expect(failure?.detail).toContain('"cliSubcommand":"sdk request"');
+			const operation = eventId === eventIds[1] ? "model.profile.set" : "session.create";
+			expect(failure?.detail).toContain(`"operation":"${operation}"`);
 		}
 
 		// Verify degraded readiness signal was recorded after 3rd failure
@@ -396,7 +416,8 @@ test("first-bind degradation survives successful retries until a first-attempt s
 					throw new Error("session send failed after bind");
 				}
 				return {
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify(
 							eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "retry recovered" })),
 						),
@@ -525,7 +546,8 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 			},
 			request: async (input) =>
 				({
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
 					},
 				}) as never,
@@ -683,7 +705,14 @@ test("first-attempt bind recovery clears degradation before payload preparation 
 	}
 });
 
-test("monitor_bind readiness clears only when ALL degraded origins succeed on first attempt (#748)", async () => {
+test.each([
+	"recover",
+	"expire",
+	"disable",
+	"remove",
+	"change",
+])("monitor_bind tracks only active degraded origins: %s (#748)", async (scenario) => {
+	let now = Date.now();
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-multi-origin-bind-"));
 	try {
 		const database = await Store.open(join(home, "gateway.db"));
@@ -726,7 +755,8 @@ test("monitor_bind readiness clears only when ALL degraded origins succeed on fi
 			},
 			request: async (input) =>
 				({
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify(eventIdsFromPrompt(input.text).map((eventId) => ({ eventId, note: "[SILENT]" }))),
 					},
 				}) as never,
@@ -740,6 +770,8 @@ test("monitor_bind readiness clears only when ALL degraded origins succeed on fi
 			database,
 			registry,
 			sessionPort: multiOriginPort as SessionPort,
+			// Let separate clock reads diverge so restoring A cannot silently shift its TTL.
+			now: () => ++now,
 			memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
 			delivery: new DeliveryService(database),
 			emit: () => {},
@@ -790,10 +822,23 @@ test("monitor_bind readiness clears only when ALL degraded origins succeed on fi
 		expect(degradedFailure).toBeDefined();
 		const stateA = pipeline.sessionSafetyState(originKeyA);
 		expect(stateA.firstAttemptBindFailures).toBe(3);
-		// Verify the degradation is tracked in the pipeline's internal set
-		// (We can't directly check the set, but we can verify through behavior)
+		const originalA = readiness.snapshot(now).failure;
+		expect(originalA?.origin).toBe(originKeyA);
+		if (scenario === "expire") now += FUNCTIONAL_READINESS_WINDOW_MS;
+		else now++;
+		originBWillFail = true;
+		for (let i = 0; i < 3; i++) {
+			await pipeline.submitAwaitable(monitorB.monitorId, "test.multi_b", {});
+			if (i < 2)
+				expect(readinessFailures.some((f) => f.originKey === originKeyB && f.code === "monitor_bind_degraded")).toBe(
+					false,
+				);
+		}
+		expect(readiness.snapshot(now).failure?.origin).toBe(originKeyB);
+		if (scenario === "disable") registry.update({ monitorId: monitorA.monitorId, enabled: false });
+		if (scenario === "remove") registry.remove(monitorA.monitorId);
+		if (scenario === "change") registry.update({ monitorId: monitorA.monitorId, eventTypes: ["test.other"] });
 
-		// Step 2: Submit event to monitorB with first-attempt success
 		originBWillFail = false;
 		const successBEventId = await pipeline.submitAwaitable(monitorB.monitorId, "test.multi_b", {});
 
@@ -808,6 +853,12 @@ test("monitor_bind readiness clears only when ALL degraded origins succeed on fi
 		expect(database.monitors.eventGet(successBEventId)?.stage).toBe("authored_no_delivery");
 		const stateB = pipeline.sessionSafetyState(originKeyB);
 		expect(stateB.firstAttemptBindFailures).toBe(0);
+		if (scenario !== "recover") {
+			expect(readiness.snapshot(now).ready).toBe(true);
+			database.close();
+			return;
+		}
+		expect(readiness.snapshot(now).failure).toEqual(originalA);
 		// B's success should NOT have triggered readinessSuccesses because A is still degraded
 		const successesAfterB = readinessSuccesses.length;
 		expect(successesAfterB).toBe(0); // No first-attempt bind success yet because A is still degraded

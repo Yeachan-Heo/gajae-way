@@ -486,9 +486,11 @@ export class GjcCommandQueueTimeoutError extends Error {
 		readonly poolSize?: number,
 		operation?: string,
 		readonly queueWaitMs?: number,
+		readonly cliSubcommand?: string,
 	) {
 		const details = [
 			...(operation ? [`operation=${operation}`] : []),
+			...(cliSubcommand ? [`cliSubcommand="${cliSubcommand}"`] : []),
 			...(queueWaitMs !== undefined ? [`queueWaitMs=${queueWaitMs}`] : []),
 			...(queueLength !== undefined && poolOccupancy !== undefined && poolSize !== undefined
 				? [`queue=${queueLength} occupancy=${poolOccupancy}/${poolSize}`]
@@ -1057,6 +1059,7 @@ export class GlobalGjcClient {
 					this.#maxPoolSize,
 					operation,
 					queueWaitMs,
+					args.slice(0, 2).join(" "),
 				);
 		}
 		this.#assertAgentDirIdentity(true);

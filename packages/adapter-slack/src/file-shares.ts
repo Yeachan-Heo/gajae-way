@@ -7,7 +7,13 @@ export const FILE_SHARE_PENDING_TTL_MS = 10 * 60_000;
 
 interface PendingShare {
 	readonly origin: OriginRef;
+	readonly deliveryId?: string;
 	readonly at: number;
+}
+
+export interface FileShareClaim {
+	readonly origin: OriginRef;
+	readonly deliveryId?: string;
 }
 
 /**
@@ -26,13 +32,13 @@ export class SlackFileShares {
 	constructor(readonly now: () => number = Date.now) {}
 
 	/** Records an upload's reserved file id; the returned function withdraws it when the upload fails. */
-	expect(fileId: string, origin: OriginRef): () => void {
+	expect(fileId: string, origin: OriginRef, deliveryId?: string): () => void {
 		this.#prune();
 		if (this.#pending.size >= FILE_SHARE_PENDING_LIMIT) {
 			const oldest = this.#pending.keys().next().value;
 			if (oldest !== undefined) this.#pending.delete(oldest);
 		}
-		const entry: PendingShare = { origin, at: this.now() };
+		const entry: PendingShare = { origin, ...(deliveryId === undefined ? {} : { deliveryId }), at: this.now() };
 		this.#pending.delete(fileId);
 		this.#pending.set(fileId, entry);
 		return () => {
@@ -40,13 +46,31 @@ export class SlackFileShares {
 		};
 	}
 
-	/** The origin of the live upload that reserved this file id, consumed. */
-	claim(fileId: string): OriginRef | undefined {
+	/** The origin and delivery id of the live upload that reserved this file id, without consuming it. */
+	peekShare(fileId: string): FileShareClaim | undefined {
+		this.#prune();
+		const entry = this.#pending.get(fileId);
+		if (!entry) return undefined;
+		return { origin: entry.origin, ...(entry.deliveryId === undefined ? {} : { deliveryId: entry.deliveryId }) };
+	}
+
+	/** Drops a claimed share once its gateway confirmation was acknowledged. */
+	ackShare(fileId: string): void {
+		this.#pending.delete(fileId);
+	}
+
+	/** The origin and delivery id of the live upload that reserved this file id, consumed. */
+	claimShare(fileId: string): FileShareClaim | undefined {
 		this.#prune();
 		const entry = this.#pending.get(fileId);
 		if (!entry) return undefined;
 		this.#pending.delete(fileId);
-		return entry.origin;
+		return { origin: entry.origin, ...(entry.deliveryId === undefined ? {} : { deliveryId: entry.deliveryId }) };
+	}
+
+	/** The origin of the live upload that reserved this file id, consumed. */
+	claim(fileId: string): OriginRef | undefined {
+		return this.claimShare(fileId)?.origin;
 	}
 
 	#prune(): void {

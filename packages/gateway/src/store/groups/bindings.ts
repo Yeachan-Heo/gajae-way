@@ -310,23 +310,13 @@ export class BindingsGroup {
 		);
 	}
 
-	sessionRows(): Array<{
-		origin_ref_json: string | null;
-		created_at: string;
-		last_activity_at: string | null;
-		epoch: number;
-		last_bootstrapped_epoch: number;
-		bootstrap_applied_at: string | null;
-		bootstrap_sections_json: string;
-		bootstrap_byte_count: number;
-		bootstrap_truncated: number;
-		bootstrap_diagnostics_json: string;
-	}> {
-		return this.#db
-			.prepare(
-				"SELECT origin_ref_json, created_at, last_activity_at, epoch, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions ORDER BY created_at",
-			)
-			.all() as Array<{
+	/**
+	 * One page of session rows, oldest first, plus the matching total. Paged in
+	 * SQL: a home holds a row per conversation and lane, without bound (#814).
+	 */
+	sessionPage(page: { limit: number; offset: number; originKey?: string }): {
+		total: number;
+		rows: Array<{
 			origin_ref_json: string | null;
 			created_at: string;
 			last_activity_at: string | null;
@@ -338,6 +328,29 @@ export class BindingsGroup {
 			bootstrap_truncated: number;
 			bootstrap_diagnostics_json: string;
 		}>;
+	} {
+		const where = page.originKey === undefined ? "" : " WHERE origin_key = ?";
+		const filter = page.originKey === undefined ? [] : [page.originKey];
+		const total = (
+			this.#db.prepare(`SELECT COUNT(*) AS total FROM sessions${where}`).get(...filter) as { total: number }
+		).total;
+		const rows = this.#db
+			.prepare(
+				`SELECT origin_ref_json, created_at, last_activity_at, epoch, last_bootstrapped_epoch, bootstrap_applied_at, bootstrap_sections_json, bootstrap_byte_count, bootstrap_truncated, bootstrap_diagnostics_json FROM sessions${where} ORDER BY created_at, origin_key LIMIT ? OFFSET ?`,
+			)
+			.all(...filter, page.limit, page.offset) as Array<{
+			origin_ref_json: string | null;
+			created_at: string;
+			last_activity_at: string | null;
+			epoch: number;
+			last_bootstrapped_epoch: number;
+			bootstrap_applied_at: string | null;
+			bootstrap_sections_json: string;
+			bootstrap_byte_count: number;
+			bootstrap_truncated: number;
+			bootstrap_diagnostics_json: string;
+		}>;
+		return { total, rows };
 	}
 
 	sessionIdentityRows(): Array<{
@@ -637,7 +650,13 @@ export class BindingsGroup {
 		if (input.disposition !== undefined && input.disposition !== "quarantine")
 			throw new Error("invalid cutover disposition");
 
-		let openWork = 0;
+		// Queue identities share the work quarantine but never the lanejob- namespace.
+		const pendingQueue = this.#db
+			.prepare(
+				"SELECT 'queue:' || id AS subject FROM work_queue WHERE state = 'queued' AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'work' AND q.subject_id = 'queue:' || work_queue.id)",
+			)
+			.all() as Array<{ subject: string }>;
+		let openWork = pendingQueue.length;
 		for (const row of this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
 			job_id: string;
 			record_json: string;
@@ -708,6 +727,7 @@ export class BindingsGroup {
 			);
 
 		const quarantines: ReadonlyArray<readonly [BrokerQuarantineKind, string[]]> = [
+			["work", pendingQueue.map((row) => row.subject)],
 			[
 				"inbound",
 				(this.#db.prepare("SELECT message_id AS id FROM inbound_messages").all() as Array<{ id: string }>).map(

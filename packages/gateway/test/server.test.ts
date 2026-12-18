@@ -1,27 +1,35 @@
 import { Database } from "bun:sqlite";
-import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { afterEach, expect, spyOn, test } from "bun:test";
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { preparePromptImages } from "@gajae-gateway/images";
 import {
 	type Frame,
 	type GatewayReadinessResult,
+	MAX_FRAME_BYTES,
+	MAX_REQUEST_ID_BYTES,
 	type MemoryOperationStatusResult,
 	OrderedFrameWriter,
 	originKey,
 	type PromptImage,
+	SESSION_LIST_MAX_BOOTSTRAP_ITEMS,
+	SESSION_LIST_MAX_LIMIT,
+	SESSION_LIST_MAX_RESPONSE_BYTES,
 	WORK_JOBS_DEFAULT_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
 import { createLaneJobRecord, MAX_STALLED_CONTINUATIONS, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import type { GatewayConfig } from "../src/config";
 import { ACK_TIMEOUT_MS, DeliveryService } from "../src/delivery/delivery";
+import { SecretGuard } from "../src/guard/secret-guard";
 import { initializeMemory, memoryGit, memoryRoot } from "../src/memory/doctrine";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
-import { type GatewayServer, startUnixServer } from "../src/server/server";
+import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
 	attachTestBrokerOwnership,
@@ -340,6 +348,202 @@ test("chat.send validates image inputs before acceptance and rejects images atta
 	expect(sessionPort.sends).toHaveLength(0);
 	expect(database.inbox.messageImagesJson("invalid-image-0", originKey(origin))).toBeUndefined();
 	expect(database.bindings.getSessionRecord(originKey(origin))).toBeUndefined();
+	client.close();
+});
+
+test("Discord recovery cannot replay an answered mention after inbound retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer();
+	const origin = { platform: "discord", kind: "dm", conversationId: "962", peerId: "owner" } as const;
+	const key = originKey(origin);
+	const engagement = { mentioned: true, group: false, authorId: "owner" };
+	const image = await makePromptImage();
+	const send = async (id: string, messageId: string, images?: PromptImage[], recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, images, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", "100")).toMatchObject({ result: { engaged: true } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("100", key);
+	expect(original).toMatchObject({ state: "done", images_json: null });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry - 1));
+	expect(database.inbox.messageExists("100")).toBe(true);
+	expect(await send("conflict", "100", [image])).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("backfill", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(await send("recovery", "100", [image], true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(database.inbox.messageExists("100")).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(await send("unseen", "101", [image], true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test("Discord recovery cannot replay a declined message answered through an edit after retention (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const origin = { platform: "discord", kind: "channel", conversationId: "962-edit" } as const;
+	const key = originKey(origin);
+	const messageId = "962-edit-original";
+	const request = async (
+		id: string,
+		verb: "chat.send" | "chat.edit",
+		text: string,
+		mentioned: boolean,
+		recovery = false,
+	) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb,
+			params: {
+				origin,
+				messageId,
+				text,
+				engagement: { mentioned, group: true, authorId: "owner" },
+				...(recovery ? { recovery: true } : {}),
+			},
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("declined", "chat.send", "not addressed to the persona", false)).toMatchObject({
+		result: { engaged: false, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(database.inbox.recentInbound(key, 10, new Date(0).toISOString())).toContainEqual(
+		expect.objectContaining({ id: messageId, body: "not addressed to the persona" }),
+	);
+	expect(sessionPort.sends).toHaveLength(0);
+	expect(await request("mentioned-edit", "chat.edit", "hello @agent", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const edit = database.inbox.turnRow(sessionPort.sends[0]!.opRef);
+	expect(edit).toMatchObject({ state: "done" });
+	expect(edit?.message_id).toStartWith(`edit:${messageId}:`);
+	expect(await request("before-expiry", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	// A base Discord adapter's cursor replay omits `recovery`; the completed
+	// edit identity must still dedupe it before and after retention.
+	expect(await request("before-expiry-no-flag", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	const expiry = Date.parse(edit?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.turnRow(sessionPort.sends[0]!.opRef)).toBeUndefined();
+	expect(await request("recovery", "chat.send", "hello @agent", true, true)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(await request("no-flag-recovery", "chat.send", "hello @agent", true, false)).toMatchObject({
+		result: { engaged: true, turnId: null },
+	});
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	expect(database.inbox.knownMessage(key, messageId)).toBe(true);
+	expect(await request("distinct-edit", "chat.edit", "hello @agent, another question", true)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 1);
+	expect(sessionPort.sends).toHaveLength(2);
+	client.close();
+});
+
+test.each([
+	["public", "962100", true],
+	["private", "962100", false],
+	["public", "962101", false],
+] as const)("Discord parent recovery after retention: %s thread 962100, message %s, eligible %s (#962)", async (visibility, messageId, eligible) => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "962100",
+		parentId: "962200",
+		threadVisibility: visibility,
+	} as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" };
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId, engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("original", thread)).toMatchObject({ result: { engaged: true, turnId: expect.any(String) } });
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow(messageId, key);
+	expect(original).toMatchObject({ state: "done" });
+	const expiry = Date.parse(original?.received_at ?? "") + 30 * 86400000;
+	database.sweep(new Date(expiry + 1));
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(await send("wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("non-recovery", parent)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(await send("recovery", parent, true)).toMatchObject(
+		eligible ? { result: { engaged: true, turnId: null } } : { error: { code: "invalid_params" } },
+	);
+	expect(database.inbox.messageExists(messageId)).toBe(false);
+	expect(sessionPort.sends).toHaveLength(1);
+	client.close();
+});
+
+test("Discord parent recovery after retention preserves legacy thread starter identity without public visibility (#962)", async () => {
+	const { client, database, sessionPort } = await startDeliveryServer({
+		ownerTarget: { origin: { platform: "discord", kind: "dm", conversationId: "owner", peerId: "owner" } },
+	});
+	const thread = { platform: "discord", kind: "thread", conversationId: "962100", parentId: "962200" } as const;
+	const parent = { platform: "discord", kind: "channel", conversationId: thread.parentId } as const;
+	const wrongParent = { ...parent, conversationId: "962300" } as const;
+	const key = originKey(thread);
+	const engagement = { mentioned: true, group: true, authorId: "owner" };
+	const send = async (id: string, origin: typeof thread | typeof parent | typeof wrongParent, recovery = false) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "chat.send",
+			params: { origin, text: "inspect this", messageId: "962100", engagement, recovery },
+		});
+		await waitFrame(client.frames, id);
+		return client.frames.find((frame) => frame.id === id);
+	};
+	expect(await send("legacy-original", thread)).toMatchObject({
+		result: { engaged: true, turnId: expect.any(String) },
+	});
+	await waitForCompletedSend(database, sessionPort, 0);
+	const original = database.inbox.messageRow("962100", key);
+	expect(original).toMatchObject({ state: "done" });
+	database.sweep(new Date(Date.parse(original?.received_at ?? "") + 30 * 86400000 + 1));
+	expect(database.inbox.messageExists("962100")).toBe(false);
+	expect(await send("legacy-wrong-parent", wrongParent, true)).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await send("legacy-non-recovery", parent)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(await send("legacy-recovery", parent, true)).toMatchObject({ result: { engaged: true, turnId: null } });
+	expect(sessionPort.sends).toHaveLength(1);
 	client.close();
 });
 
@@ -2202,6 +2406,7 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 		id: "queued-turn",
 		verb: "chat.send",
 		params: {
+			messageId: "queued-for-restart",
 			origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
 			text: "wait through restart",
 			engagement: { mentioned: false, group: false, authorId: "p2" },
@@ -2212,6 +2417,18 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	expect(responses).toBe(1);
 	expect(client.frames.some((frame) => frame.id === "prepare-restart")).toBe(false);
 
+	const assertNotDrained = async (id: string) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "ops.cancelInbound",
+			params: { restartId: "restart-602", messageIds: ["queued-for-restart"] },
+		});
+		await client.waitForFrame(id);
+		expect(client.frames.find((frame) => frame.id === id)?.error?.message).toContain("not ready for cancellation");
+	};
+	await assertNotDrained("cancel-during-turn");
 	releaseTurn();
 	await waitFrame(client.frames, "active-turn");
 	for (
@@ -2228,6 +2445,7 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	);
 	if (!replyDelivery || replyDelivery.type !== "event" || !replyDelivery.payload.deliveryId)
 		throw new Error("terminal reply delivery was not broadcast");
+	await assertNotDrained("cancel-before-confirm");
 	client.send({
 		v: "0.1",
 		type: "request",
@@ -2271,6 +2489,134 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	for (let attempt = 0; attempt < 400 && responses < 2; attempt++) await Bun.sleep(5);
 	expect(responses).toBe(2);
 	client.close();
+});
+
+test("repeated restart prepare verifies the existing drain without re-entering the active-turn wait", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-recheck-ready-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	const infos: string[] = [];
+	const originalInfo = console.info;
+	console.info = (line: unknown) => void infos.push(String(line));
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-once",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-once");
+		expect(client.frames.find((frame) => frame.id === "prepare-once")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-recheck",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ready-recheck", waitMs: 120_000 },
+		});
+		await client.waitForFrame("prepare-recheck");
+		expect(client.frames.find((frame) => frame.id === "prepare-recheck")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		expect(infos.filter((line) => line.includes("persona_restart_drain_started id=ready-recheck"))).toHaveLength(1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-recheck",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "ready-recheck" },
+		});
+		await client.waitForFrame("cancel-recheck");
+		expect(client.frames.find((frame) => frame.id === "cancel-recheck")?.result).toEqual({ cancelled: true });
+	} finally {
+		console.info = originalInfo;
+		client.close();
+	}
+});
+
+test("restart prepare identifies an ordinary active turn without recommending escalated hold inspection", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-active-timeout-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	let turnEntered!: () => void;
+	let releaseTurn!: () => void;
+	const entered = new Promise<void>((resolve) => (turnEntered = resolve));
+	const turnRelease = new Promise<void>((resolve) => (releaseTurn = resolve));
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			turnEntered();
+			await turnRelease;
+			return "finished";
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "active-turn",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "active", peerId: "p1" },
+				text: "still working",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await entered;
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-timeout",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "ordinary-active-turn", waitMs: 0 },
+		});
+		await client.waitForFrame("prepare-timeout");
+		const error = client.frames.find((frame) => frame.id === "prepare-timeout")?.error;
+		expect(error?.code).toBe("verb_failed");
+		expect(error?.message).toContain("reason=unsettled_turn");
+		expect(error?.message).not.toContain("stale_escalated_retired_hold");
+		expect(error?.message).not.toContain("gajaeway ops holds");
+	} finally {
+		releaseTurn();
+		client.close();
+	}
 });
 
 test("restart prepare fails closed until an unconfirmed terminal reply is delivered", async () => {
@@ -2728,6 +3074,93 @@ test("restart prepare waits for a terminal delivery whose actor settled before t
 	}
 });
 
+test("independent terminal delivery check waits for a recent inflight ACK without a restart drain", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-terminal-check-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "terminal reply for independent check",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "send-independent-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "terminal-check", peerId: "p1" },
+				text: "send a reply for the independent terminal check",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await client.waitForFrame("send-independent-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) =>
+					frame.type === "event" &&
+					frame.event === "chat.message" &&
+					frame.payload.text === "terminal reply for independent check",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = client.frames.find(
+			(frame) =>
+				frame.type === "event" &&
+				frame.event === "chat.message" &&
+				frame.payload.text === "terminal reply for independent check",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not broadcast");
+		await Bun.sleep(30);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "check-terminal-pending",
+			verb: "gateway.restart.terminalDeliveries",
+			params: { waitMs: 40 },
+		});
+		await client.waitForFrame("check-terminal-pending");
+		expect(client.frames.find((frame) => frame.id === "check-terminal-pending")?.error?.code).toBe("verb_failed");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-independent-terminal",
+			verb: "delivery.confirm",
+			params: { deliveryId: terminalReply.payload.deliveryId },
+		});
+		await client.waitForFrame("confirm-independent-terminal");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "check-terminal-confirmed",
+			verb: "gateway.restart.terminalDeliveries",
+			params: { waitMs: 1_000 },
+		});
+		await client.waitForFrame("check-terminal-confirmed");
+		expect(client.frames.find((frame) => frame.id === "check-terminal-confirmed")?.result).toEqual({ ready: true });
+	} finally {
+		client.close();
+	}
+});
+
 test("restart prepare includes unconfirmed terminal deliveries persisted by the prior gateway", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-restart-durable-delivery-"));
 	const config: GatewayConfig = {
@@ -2787,6 +3220,53 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 			throw new Error("terminal reply was not persisted by the first gateway");
 		const deliveryId = terminalReply.payload.deliveryId;
 		expect(firstDatabase.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		// An old reply can have a live retry. Only the latest dispatch starts its ACK clock.
+		const ageReply = firstDatabase.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET created_at = ? WHERE delivery_id = ?");
+		firstDatabase.transaction((tx) => {
+			ageReply.run(tx, new Date(Date.now() - 90_000).toISOString(), deliveryId);
+			firstDatabase.outbox.fail(tx, deliveryId, false);
+		});
+		const prepare = async (id: string) => {
+			firstClient.send({
+				v: "0.1",
+				type: "request",
+				id,
+				verb: "gateway.restart.prepare",
+				params: { restartId: "retry-drain", waitMs: 80 },
+			});
+			await firstClient.waitForFrame(id);
+			return firstClient.frames.find((frame) => frame.id === id);
+		};
+		const pending = firstDatabase.outbox.get(deliveryId);
+		expect((await prepare("pending-retry"))?.result).toEqual({ ready: true, drained: true });
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(pending);
+		firstDatabase.transaction((tx) => {
+			for (let i = 0; i < 2; i++) {
+				firstDatabase.outbox.markInflight(tx, deliveryId);
+				firstDatabase.outbox.fail(tx, deliveryId, true);
+			}
+			firstDatabase.outbox.markInflight(tx, deliveryId);
+		});
+		const live = firstDatabase.outbox.get(deliveryId);
+		const liveResult = await prepare("live-retry");
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(live);
+		expect(liveResult?.error?.code).toBe("verb_failed");
+
+		const ageDispatch = firstDatabase.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = created_at WHERE delivery_id = ?");
+		firstDatabase.transaction((tx) => ageDispatch.run(tx, deliveryId));
+		const overdue = firstDatabase.outbox.get(deliveryId);
+		expect((await prepare("overdue-retry"))?.result).toEqual({ ready: true, drained: true });
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(overdue);
+
+		firstDatabase.transaction((tx) => firstDatabase.outbox.fail(tx, deliveryId, true));
+		const ambiguous = firstDatabase.outbox.get(deliveryId);
+		const deferred = await prepare("ambiguous-retry");
+		expect(firstDatabase.outbox.get(deliveryId)).toEqual(ambiguous);
+		expect(deferred?.result).toEqual({ ready: true, drained: true });
 		const oldTriggerAt = new Date(Date.now() - 8 * 24 * 60 * 60 * 1_000).toISOString();
 		const triggerRows = firstDatabase.core
 			.groupDb("inbox")
@@ -2805,7 +3285,11 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
 		server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
 		client = await connect(config.socketPath);
-		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
 		await waitFor(client.frames, 1);
 		client.send({
 			v: "0.1",
@@ -2815,6 +3299,17 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 			params: { restartId: "durable-terminal", waitMs: 40 },
 		});
 		await client.waitForFrame("prepare-after-gateway-restart");
+		expect(client.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "durable terminal reply",
+					redelivered: true,
+					duplicateWarning: true,
+				}),
+			}),
+		);
 		expect(client.frames.find((frame) => frame.id === "prepare-after-gateway-restart")?.error?.code).toBe(
 			"verb_failed",
 		);
@@ -2854,6 +3349,310 @@ test("restart prepare includes unconfirmed terminal deliveries persisted by the 
 		client?.close();
 		await server?.stop();
 		server = undefined;
+	}
+});
+
+test("hello replay marks a stale terminal delivery in flight before restart readiness", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-hello-replay-restart-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "replayed terminal reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		deliverySweepIntervalMs: 60_000,
+	});
+	const firstClient = await connect(config.socketPath);
+	let client: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		firstClient.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(firstClient.frames, 1);
+		firstClient.send({
+			v: "0.1",
+			type: "request",
+			id: "create-replay-terminal",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "hello-replay", peerId: "p1" },
+				text: "persist a terminal reply for reconnect replay",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await firstClient.waitForFrame("create-replay-terminal");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!firstClient.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "replayed terminal reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = firstClient.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "replayed terminal reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("terminal reply was not persisted by the first gateway");
+		const deliveryId = terminalReply.payload.deliveryId;
+		for (
+			let attempt = 0;
+			attempt < 400 && !database.outbox.unsettledTerminalDeliveryIds().includes(deliveryId);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		firstClient.close();
+		await Bun.sleep(30);
+
+		// Simulate a long adapter outage: the unconfirmed delivery's ACK window elapsed.
+		const staleAt = new Date(Date.now() - ACK_TIMEOUT_MS - 10_000).toISOString();
+		const ageDelivery = database.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?");
+		database.transaction((tx) => ageDelivery.run(tx, staleAt, deliveryId));
+		expect(database.outbox.get(deliveryId)).toMatchObject({ state: "inflight", updatedAt: staleAt });
+
+		client = await connect(config.socketPath);
+		const replayStartedAt = Date.now();
+		client.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(client.frames, 1);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!client.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(client.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "replayed terminal reply",
+					redelivered: true,
+					duplicateWarning: true,
+				}),
+			}),
+		);
+		const replayedRow = database.outbox.get(deliveryId);
+		expect(replayedRow?.state).toBe("inflight");
+		expect(Date.parse(replayedRow?.updatedAt ?? "")).toBeGreaterThanOrEqual(replayStartedAt);
+
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "prepare-hello-replay",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "hello-replay-restart", waitMs: 60 },
+		});
+		await client.waitForFrame("prepare-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "prepare-hello-replay")?.error?.code).toBe("verb_failed");
+		expect(client.frames.some((frame) => frame.id === "prepare-hello-replay" && frame.result !== undefined)).toBe(
+			false,
+		);
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "confirm-hello-replay",
+			verb: "delivery.confirm",
+			params: { deliveryId },
+		});
+		await client.waitForFrame("confirm-hello-replay");
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "recheck-hello-replay",
+			verb: "gateway.restart.prepare",
+			params: { restartId: "hello-replay-restart", waitMs: 1_000 },
+		});
+		await client.waitForFrame("recheck-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "recheck-hello-replay")?.result).toEqual({
+			ready: true,
+			drained: true,
+		});
+		client.send({
+			v: "0.1",
+			type: "request",
+			id: "cancel-hello-replay",
+			verb: "gateway.restart.cancel",
+			params: { restartId: "hello-replay-restart" },
+		});
+		await client.waitForFrame("cancel-hello-replay");
+		expect(client.frames.find((frame) => frame.id === "cancel-hello-replay")?.result).toEqual({
+			cancelled: true,
+		});
+	} finally {
+		firstClient.close();
+		client?.close();
+	}
+});
+
+test("hello replay filters by adapter platform and does not refresh another platform's ACK clock", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-hello-platform-filter-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open" as const,
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => "platform filtered reply",
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	server = await startUnixServer({
+		config,
+		database,
+		sessionPort,
+		onStop: () => database.close(),
+		deliverySweepIntervalMs: 60_000,
+	});
+	const discord = await connect(config.socketPath);
+	let slack: Awaited<ReturnType<typeof connect>> | undefined;
+	let untyped: Awaited<ReturnType<typeof connect>> | undefined;
+	let replayed: Awaited<ReturnType<typeof connect>> | undefined;
+	try {
+		discord.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(discord.frames, 1);
+		discord.send({
+			v: "0.1",
+			type: "request",
+			id: "create-platform-filtered",
+			verb: "chat.send",
+			params: {
+				origin: { platform: "discord", kind: "dm", conversationId: "platform-filter", peerId: "p1" },
+				text: "persist a platform-scoped reply",
+				engagement: { mentioned: false, group: false, authorId: "p1" },
+			},
+		});
+		await discord.waitForFrame("create-platform-filtered");
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!discord.frames.some(
+				(frame) =>
+					frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "platform filtered reply",
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		const terminalReply = discord.frames.find(
+			(frame) =>
+				frame.type === "event" && frame.event === "chat.message" && frame.payload.text === "platform filtered reply",
+		);
+		if (!terminalReply || terminalReply.type !== "event" || !terminalReply.payload.deliveryId)
+			throw new Error("platform-scoped reply was not persisted");
+		const deliveryId = terminalReply.payload.deliveryId;
+		for (
+			let attempt = 0;
+			attempt < 400 && !database.outbox.unsettledTerminalDeliveryIds().includes(deliveryId);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(database.outbox.unsettledTerminalDeliveryIds()).toContain(deliveryId);
+		discord.close();
+		await Bun.sleep(30);
+		const staleAt = new Date(Date.now() - ACK_TIMEOUT_MS - 10_000).toISOString();
+		const ageDelivery = database.core
+			.groupDb("outbox")
+			.prepare("UPDATE deliveries SET updated_at = ? WHERE delivery_id = ?");
+		database.transaction((tx) => ageDelivery.run(tx, staleAt, deliveryId));
+		expect(database.outbox.get(deliveryId)).toMatchObject({ state: "inflight", updatedAt: staleAt });
+
+		slack = await connect(config.socketPath);
+		slack.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "slack" } },
+		});
+		await waitFor(slack.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			slack.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
+		untyped = await connect(config.socketPath);
+		untyped.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(untyped.frames, 1);
+		await Bun.sleep(30);
+		expect(
+			untyped.frames.filter(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			),
+		).toHaveLength(0);
+		expect(database.outbox.get(deliveryId)?.updatedAt).toBe(staleAt);
+
+		replayed = await connect(config.socketPath);
+		replayed.send({
+			v: "0.1",
+			type: "hello",
+			payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		});
+		await waitFor(replayed.frames, 1);
+		for (
+			let attempt = 0;
+			attempt < 400 &&
+			!replayed.frames.some(
+				(frame) => frame.type === "event" && frame.event === "chat.message" && frame.payload.deliveryId === deliveryId,
+			);
+			attempt++
+		)
+			await Bun.sleep(5);
+		expect(replayed.frames).toContainEqual(
+			expect.objectContaining({
+				event: "chat.message",
+				payload: expect.objectContaining({
+					deliveryId,
+					text: "platform filtered reply",
+					redelivered: true,
+				}),
+			}),
+		);
+		expect(Date.parse(database.outbox.get(deliveryId)?.updatedAt ?? "")).toBeGreaterThan(Date.parse(staleAt));
+	} finally {
+		discord.close();
+		slack?.close();
+		untyped?.close();
+		replayed?.close();
 	}
 });
 
@@ -4153,6 +4952,66 @@ test("work.run records a durable lane job and work.jobs projects it (issue #10)"
 	client.close();
 });
 
+test("ops.holds validates paging and forwards bounded pages and continuation", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-holds-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+	};
+	const database = await Store.open(config.dbPath);
+	const sessionPort = sessionPortFromResponder({
+		bind: async () => ({ sessionId: "unused" }),
+		respond: async () => "",
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const page = spyOn(PersonaSessionManager.prototype, "listHoldPage").mockResolvedValue({ holds: [], nextOffset: 37 });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		let sequence = 0;
+		const request = async (params?: unknown) => {
+			const id = `holds-${sequence++}`;
+			client.send({ v: "0.1", type: "request", id, verb: "ops.holds", ...(params === undefined ? {} : { params }) });
+			await waitFrame(client.frames, id);
+			return client.frames.find((frame) => frame.id === id);
+		};
+		expect((await request()).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(0, 20);
+		expect((await request({ offset: 37, limit: 1 })).result).toEqual({ holds: [], nextOffset: 37 });
+		expect(page).toHaveBeenLastCalledWith(37, 1);
+		page.mockResolvedValue({ holds: [] });
+		expect((await request({ offset: 99, limit: 20 })).result).toEqual({ holds: [] });
+		for (const params of [
+			null,
+			[],
+			"bad",
+			1,
+			{ limit: null },
+			{ offset: null },
+			{ limit: 0 },
+			{ limit: 21 },
+			{ limit: 1.5 },
+			{ offset: -1 },
+			{ offset: 0.5 },
+			{ offset: "1" },
+			{ limit: "1" },
+			{ offset: Number.MAX_SAFE_INTEGER + 1 },
+		]) {
+			expect(await request(params)).toMatchObject({ type: "error", error: { code: "invalid_params" } });
+		}
+		expect(page).toHaveBeenCalledTimes(3);
+	} finally {
+		page.mockRestore();
+		client.close();
+	}
+});
+
 test("work.jobs pages newest-first so a home with many jobs stays under the frame cap", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-"));
 	const config: GatewayConfig = {
@@ -4881,7 +5740,7 @@ test("control tokens never leak: a silence token inside a preamble silences, and
 	expect(messages.map((m: any) => m.text)).toEqual(["This is a real bug report. 알겠고 인정"]);
 	expect(messages[0].replyToMessageId).toBe("1544704223634260038");
 });
-async function workSocketFixture() {
+async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-async-socket-"));
 	const target = { platform: "discord" as const, kind: "channel" as const, conversationId: "results" };
 	const config: GatewayConfig = {
@@ -4903,6 +5762,7 @@ async function workSocketFixture() {
 		config,
 		database,
 		sessionPort: port,
+		...(options.secretGuard ? { secretGuard: options.secretGuard } : {}),
 		onStop: () => {
 			openAtShutdown = database.work.workAttemptOpen().length;
 			database.close();
@@ -4921,6 +5781,63 @@ async function workSocketFixture() {
 		},
 	};
 }
+
+test("socket work.queue supports limit reads, retained removals, and duplicate refusal", async () => {
+	const f = await workSocketFixture();
+	let sequence = 0;
+	const request = async (verb: string, params: unknown = {}) => {
+		const id = `queue-${sequence++}`;
+		f.client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("work.queue.limit", { limit: 1 })).toMatchObject({ result: { set: true, limit: 1 } });
+	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
+	for (const limit of [0, -1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1]) {
+		expect(await request("work.queue.limit", { limit })).toMatchObject({ error: { code: "invalid_params" } });
+	}
+	expect(await request("work.queue.remove", { name: "../bad" })).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await request("work.start", { name: "occupied", text: "hold slot", cwd: directory })).toMatchObject({
+		result: { started: true },
+	});
+	expect(await request("work.queue.add", { name: "occupied", text: "duplicate", cwd: directory })).toMatchObject({
+		result: { queued: false },
+	});
+	expect(await request("work.queue.add", { name: "waiting", text: "queued work", cwd: directory })).toMatchObject({
+		result: { queued: true },
+	});
+	expect(await request("work.queue.add", { name: "waiting", text: "duplicate", cwd: directory })).toMatchObject({
+		result: { queued: false },
+	});
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "queued" }] },
+	});
+	const otherSessionId = crypto.randomUUID();
+	f.database.transaction((tx) =>
+		f.database.bindings.recordOwnedBinding(tx, {
+			authority: f.database.bindings.brokerAuthority()!,
+			sessionId: otherSessionId,
+			originKey: "discord/channel/other-conversation",
+			epoch: 0,
+			repo: directory,
+		}),
+	);
+	expect(await request("work.queue.list", { callerSessionId: otherSessionId })).toMatchObject({
+		result: { entries: [] },
+	});
+	expect(await request("work.queue.remove", { name: "waiting", callerSessionId: otherSessionId })).toMatchObject({
+		result: { removed: false },
+	});
+	expect(await request("work.queue.limit", { limit: 3, callerSessionId: otherSessionId })).toMatchObject({
+		result: { set: true, limit: 3 },
+	});
+	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
+	expect(await request("work.queue.remove", { name: "waiting" })).toMatchObject({ result: { removed: true } });
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "removed" }] },
+	});
+	f.client.close();
+});
 
 test("socket work.start accepts before terminal, status/steer stay available, one completion notice", async () => {
 	const f = await workSocketFixture();
@@ -5034,11 +5951,14 @@ test("stdio stop detaches work.run before runtime request drain in an actual chi
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-work-stdio-"));
 	const code = `
 		import { join } from "node:path";
+		import { installStructuredLogging } from "./packages/log/src/index.ts";
 		import { startStdioServer } from "./packages/gateway/src/server/server.ts";
 		import { Store } from "./packages/gateway/src/store/index.ts";
 		import { attachTestBrokerOwnership, ScriptedSessionPort } from "./packages/gateway/test/session-port.fake.ts";
 		const home = process.env.WORK_TEST_HOME;
 		const config = { schemaVersion: 1, home, configPath: join(home, "config.json"), socketPath: join(home, "gateway.sock"), dbPath: join(home, "gateway.db"), logVerbosity: "info", gjc: { agentDir: join(home, "agent") } };
+		// The real stdio daemon installs this in main.ts before boot; info routes to stderr.
+		installStructuredLogging({ path: join(home, "gateway.log"), heartbeatIntervalMs: 0, stdio: true });
 		const database = await Store.open(config.dbPath);
 		const sessionIds = new Map();
 		const port = new ScriptedSessionPort({ onBind: (input) => {
@@ -5157,6 +6077,429 @@ for (const verb of ["work.start", "work.run"] as const) {
 	});
 }
 
+test("session.list returns a frame-safe unpaged list beyond the default count and page byte budget", async () => {
+	const f = await workSocketFixture();
+	f.database.transaction((tx) => {
+		for (let i = 0; i < 101; i++) {
+			const origin = { platform: "discord", kind: "channel", conversationId: `c${i}` };
+			const key = originKey(origin as never);
+			f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin));
+			f.database.bindings.markSessionBootstrapped(tx, key, 0, {
+				includedSections: Array(16).fill("x".repeat(200)),
+				byteCount: 1,
+				truncated: false,
+				diagnostics: Array(16).fill("y".repeat(200)),
+			});
+		}
+	});
+	f.client.send({ v: "0.1", type: "request", id: "all", verb: "session.list" });
+	await waitFrame(f.client.frames, "all");
+	const frame = f.client.frames.find((frame) => frame.id === "all");
+	expect(frame.type).toBe("response");
+	expect(frame.result.sessions).toHaveLength(101);
+	expect(Buffer.byteLength(JSON.stringify(frame))).toBeGreaterThan(SESSION_LIST_MAX_RESPONSE_BYTES);
+	f.client.close();
+});
+
+test("session.list pages, filters and bounds rows on the gateway so a small --limit fits the frame (#814)", async () => {
+	const f = await workSocketFixture();
+	// 400 conversations whose bootstrap recorded many long diagnostics: unpaged,
+	// this list is ~40 MB and no client-side --limit could make it fit a frame.
+	const diagnostics = Array.from({ length: 60 }, (_, i) => `MEMORY link rejected: ${"x".repeat(400)} ${i}`);
+	f.database.transaction((tx) => {
+		for (let i = 0; i < 400; i++) {
+			const origin = { platform: "discord", kind: "channel", conversationId: `c${String(i).padStart(4, "0")}` };
+			const key = originKey(origin as never);
+			f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin));
+			f.database.bindings.markSessionBootstrapped(tx, key, 0, {
+				includedSections: diagnostics,
+				byteCount: 1,
+				truncated: false,
+				diagnostics,
+			});
+		}
+	});
+	const ask = async (id: string, params?: unknown) => {
+		f.client.send({ v: "0.1", type: "request", id, verb: "session.list", ...(params === undefined ? {} : { params }) });
+		await waitFrame(f.client.frames, id);
+		return { frame: f.client.frames.find((frame) => frame.id === id) };
+	};
+	const wireBytes = (id: string) =>
+		Buffer.byteLength(f.client.wireLines.find((line) => JSON.parse(line).id === id) ?? "", "utf8");
+
+	const five = (await ask("five", { limit: 5 })).frame.result;
+	expect(five.total).toBe(400);
+	expect(five.offset).toBe(0);
+	expect(five.sessions.map((session: any) => session.origin.conversationId)).toEqual([
+		"c0000",
+		"c0001",
+		"c0002",
+		"c0003",
+		"c0004",
+	]);
+	expect(five.sessions[0].bootstrap.diagnostics).toHaveLength(SESSION_LIST_MAX_BOOTSTRAP_ITEMS + 1);
+	expect(five.sessions[0].bootstrap.diagnostics.at(-1)).toBe(`(${60 - SESSION_LIST_MAX_BOOTSTRAP_ITEMS} more omitted)`);
+	expect(wireBytes("five")).toBeLessThan(64 * 1024);
+
+	for (const [id, params] of [
+		["legacy", undefined],
+		["empty", {}],
+	] as const) {
+		const { frame } = await ask(id, params);
+		expect(frame.error.code).toBe("invalid_params");
+		expect(frame.error.message).toContain("limit and offset");
+		expect(frame.result).toBeUndefined();
+	}
+	// Every page fits the frame whatever the limit; a full page stops at the byte budget.
+	for (const [id, params] of [
+		["default", { offset: 0 }],
+		["max", { limit: SESSION_LIST_MAX_LIMIT }],
+	] as const) {
+		const page = (await ask(id, params)).frame.result;
+		expect(page.total).toBe(400);
+		expect(page.sessions.length).toBeGreaterThan(0);
+		expect(wireBytes(id)).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+		expect(Buffer.byteLength(JSON.stringify(page.sessions))).toBeLessThanOrEqual(SESSION_LIST_MAX_RESPONSE_BYTES);
+	}
+	const first = (await ask("first", { limit: SESSION_LIST_MAX_LIMIT })).frame.result;
+	const next = (await ask("next", { limit: 1, offset: first.sessions.length })).frame.result;
+	expect(next.sessions[0].origin.conversationId).toBe(`c${String(first.sessions.length).padStart(4, "0")}`);
+
+	const inspected = (await ask("inspect", { limit: 1, originKey: "discord/channel/c0123" })).frame.result;
+	expect(inspected.total).toBe(1);
+	expect(inspected.sessions.map((session: any) => session.origin.conversationId)).toEqual(["c0123"]);
+	expect((await ask("tail", { limit: 5, offset: 399 })).frame.result.sessions).toHaveLength(1);
+
+	for (const [id, params] of [
+		["zero", { limit: 0 }],
+		["over", { limit: SESSION_LIST_MAX_LIMIT + 1 }],
+		["negative", { offset: -1 }],
+		["key", { originKey: 7 }],
+	] as const) {
+		const { frame } = await ask(id, params);
+		expect(frame.type).toBe("error");
+		expect(frame.error.code).toBe("invalid_params");
+	}
+	f.client.close();
+});
+
+test("session.list accepts a protocol-valid canonical origin key longer than 512 characters", async () => {
+	const f = await workSocketFixture();
+	const origin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "c".repeat(256),
+		parentId: "p".repeat(256),
+	} as const;
+	const key = originKey(origin);
+	expect(key.length).toBeGreaterThan(512);
+	f.database.transaction((tx) => f.database.bindings.incrementTurnCount(tx, key, JSON.stringify(origin)));
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "long-key",
+		verb: "session.list",
+		params: { limit: 1, originKey: key },
+	});
+	await waitFrame(f.client.frames, "long-key");
+	const frame = f.client.frames.find((item) => item.id === "long-key");
+	expect(frame.type).toBe("response");
+	expect(frame.result.total).toBe(1);
+	expect(frame.result.sessions[0].origin).toEqual(origin);
+	f.client.close();
+});
+
+test("session.list bounds near-limit and overlong request ids to encodable frames", async () => {
+	const f = await workSocketFixture();
+	const accepted = "r".repeat(MAX_REQUEST_ID_BYTES);
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: accepted,
+		verb: "session.list",
+		params: { limit: 1 },
+	});
+	await f.client.waitForFrame(accepted);
+	expect(f.client.frames.find((frame) => frame.id === accepted)?.type).toBe("response");
+
+	const line = JSON.stringify({
+		v: "0.1",
+		type: "request",
+		id: "r".repeat(MAX_FRAME_BYTES - 200),
+		verb: "session.list",
+		params: { limit: 1 },
+	});
+	expect(Buffer.byteLength(line)).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+	const before = f.client.frames.length;
+	f.client.send(JSON.parse(line));
+	await waitFor(f.client.frames, before + 1);
+	const error = f.client.frames.at(-1);
+	expect(error.type).toBe("error");
+	expect(error.error.code).toBe("invalid_params");
+	expect(error.id).toBeUndefined();
+	expect(Buffer.byteLength(f.client.wireLines.at(-1) ?? "")).toBeLessThanOrEqual(MAX_FRAME_BYTES);
+	f.client.send({ v: "0.1", type: "request", id: "after", verb: "session.list", params: { limit: 1 } });
+	await f.client.waitForFrame("after");
+	expect(f.client.frames.find((frame) => frame.id === "after")?.result.total).toBe(0);
+	f.client.close();
+});
+
+test("work.progress answers from the transcript tail without reaching the lane (#814)", async () => {
+	// The same outbound guard chat uses; a known env value stands in for a host credential.
+	const hostSecret = "Hq4Lm8Np2Rs6Tv0Wx3Yz";
+	const shortSecret = "s7K2p9";
+	const partialSecret = "Z9y8X7w6V5u4T3s2";
+	const f = await workSocketFixture({
+		secretGuard: new SecretGuard(
+			{
+				files: [],
+				envNames: [],
+				env: { DEPLOY_TOKEN: hostSecret, SHORT_TOKEN: shortSecret, PARTIAL_TOKEN: partialSecret },
+			},
+			{ log: () => {} },
+		),
+	});
+	f.client.send({
+		v: "0.1",
+		type: "request",
+		id: "start",
+		verb: "work.start",
+		params: { name: "a", text: "work", cwd: directory },
+	});
+	await waitFrame(f.client.frames, "start");
+	const receipt = f.client.frames.find((frame) => frame.id === "start").result;
+	expect(receipt.started).toBe(true);
+
+	const operatorToken = "ab".repeat(32);
+	const askProgress = async (id: string, params: unknown) => {
+		const began = performance.now();
+		f.client.send({ v: "0.1", type: "request", id, verb: "work.progress", params });
+		await f.client.waitForFrame(id);
+		const elapsed = performance.now() - began;
+		const line = f.client.wireLines.find((candidate) => JSON.parse(candidate).id === id) ?? "";
+		return { frame: JSON.parse(line), bytes: Buffer.byteLength(line), elapsed };
+	};
+	const progress = async (id: string, params: object) => {
+		const previous = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		try {
+			process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+			return await askProgress(id, { operatorToken, ...params });
+		} finally {
+			if (previous === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+			else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previous;
+		}
+	};
+	// No transcript saved yet: say so instead of inventing progress.
+	expect((await progress("none", { name: "a" })).frame.result).toMatchObject({
+		name: "a",
+		sessionId: receipt.sessionId,
+		transcript: { status: "unavailable", reason: "not_found" },
+		toolInFlight: null,
+		assistantTexts: [],
+	});
+
+	// The lane's saved transcript, mid tool call, after ~6 MB of earlier turns.
+	const secret = `sk-ant-${"Q7w8E9r0".repeat(6)}`;
+	const at = (ms: number) => new Date(Date.parse("2026-11-15T10:00:00.000Z") + ms).toISOString();
+	let id = 0;
+	const row = (ms: number, role: string, fields: Record<string, unknown>) =>
+		JSON.stringify({
+			type: "message",
+			id: `e${++id}`,
+			parentId: id === 1 ? null : `e${id - 1}`,
+			timestamp: at(ms),
+			message: { role, timestamp: Date.parse(at(ms)), ...fields },
+		});
+	const rows = [
+		JSON.stringify({ type: "session", version: 5, id: receipt.sessionId, cwd: directory, timestamp: at(0) }),
+	];
+	for (let i = 0; i < 60; i++) {
+		rows.push(row(i * 10, "user", { content: [{ type: "text", text: `old turn ${i}` }] }));
+		rows.push(
+			row(i * 10 + 1, "assistant", {
+				content: [
+					{ type: "text", text: `old step ${i}` },
+					{ type: "toolCall", id: `old-${i}`, name: "read", arguments: { path: "x", _i: "Reading" } },
+				],
+			}),
+		);
+		rows.push(
+			row(i * 10 + 2, "toolResult", {
+				toolCallId: `old-${i}`,
+				toolName: "read",
+				isError: false,
+				content: [{ type: "text", text: "z".repeat(100_000) }],
+			}),
+		);
+	}
+	rows.push(row(10_000, "user", { content: [{ type: "text", text: "ship the fix" }] }));
+	rows.push(
+		row(10_001, "assistant", {
+			content: [
+				{
+					type: "text",
+					text: `Deploying with ${secret} now (token ${hostSecret}, short ${shortSecret}, reversed ${Array.from(shortSecret).reverse().join("")}).`,
+				},
+				{
+					type: "toolCall",
+					id: "live",
+					name: "bash",
+					arguments: { command: "deploy", _i: `Deploying with ${secret}` },
+				},
+			],
+		}),
+	);
+	const bucket = join(directory, "agent", "sessions", "--lane-a--");
+	await mkdir(bucket, { recursive: true });
+	const transcript = join(bucket, `2026-11-15T10-00-00-000Z_${receipt.sessionId}.jsonl`);
+	await writeFile(transcript, `${rows.join("\n")}\n`);
+	const before = { bytes: await readFile(transcript), stat: await stat(transcript) };
+	expect(before.stat.size).toBeGreaterThan(5 * 1024 * 1024);
+	const sends = f.port.sends.length;
+	const steers = f.port.steers.length;
+	const reports = f.database.work.laneReportCounts("a");
+
+	for (const [id, params] of [
+		["missing-token", { operatorToken: undefined }],
+		["forged-session", { operatorToken: undefined, callerSessionId: receipt.sessionId }],
+		["wrong-token", { operatorToken: "cd".repeat(32) }],
+	] as const) {
+		const { frame } = await progress(id, { name: "a", ...params });
+		expect(frame.error.code).toBe("unauthorized");
+		expect(frame.result).toBeUndefined();
+		expect(JSON.stringify(frame)).not.toContain("Deploying");
+	}
+
+	for (let i = 0; i < 5; i++) {
+		const { frame, bytes, elapsed } = await progress(`progress-${i}`, { name: "a", limit: 3 });
+		expect(frame.type).toBe("response");
+		expect(elapsed).toBeLessThan(1000);
+		expect(bytes).toBeLessThan(16 * 1024);
+		expect(JSON.stringify(frame)).not.toContain(secret);
+		expect(JSON.stringify(frame)).not.toContain(hostSecret);
+		expect(JSON.stringify(frame)).not.toContain(shortSecret);
+		expect(JSON.stringify(frame)).not.toContain(Array.from(shortSecret).reverse().join(""));
+		expect(frame.result).toMatchObject({
+			name: "a",
+			state: "running",
+			sessionId: receipt.sessionId,
+			attempt: { opRef: receipt.opRef },
+			transcript: { status: "ok", bytes: before.stat.size, complete: true, skippedRows: 0 },
+			turnStartedAt: at(10_000),
+			toolInFlight: {
+				name: "bash",
+				intent: "Deploying with [REDACTED:anthropic_key]",
+				at: at(10_001),
+				status: "running",
+			},
+		});
+		expect(frame.result.assistantTexts).toEqual([
+			{ at: at(581), text: "old step 58", truncated: false },
+			{ at: at(591), text: "old step 59", truncated: false },
+			{
+				at: at(10_001),
+				text: "Deploying with [REDACTED:anthropic_key] now (token [REDACTED:known_secret], short [REDACTED:known_secret], reversed [REDACTED:known_secret]).",
+				truncated: false,
+			},
+		]);
+		expect(frame.result.transcript.scannedBytes).toBeLessThan(1024 * 1024);
+		expect(frame.result.toolCalls.map((call: any) => call.status)).toEqual(["ok", "ok", "running"]);
+	}
+
+	// Read-only: the lane got no prompt or steer, its report queue and transcript are untouched,
+	// and its attempt is still the same open one.
+	expect(f.port.sends).toHaveLength(sends);
+	expect(f.port.steers).toHaveLength(steers);
+	expect(f.database.work.laneReportCounts("a")).toEqual(reports);
+	const after = await stat(transcript);
+	expect(await readFile(transcript)).toEqual(before.bytes);
+	expect(after.mtimeMs).toBe(before.stat.mtimeMs);
+	expect(after.size).toBe(before.stat.size);
+	expect(f.database.work.workAttemptGet(receipt.opRef)?.settledAt).toBeNull();
+
+	// A format-shaped key split across five punctuated assistant blocks and an
+	// unregistered short secret are redacted from the progress response.
+	const splitKey = `sk-ant-${"M3n4P5q6".repeat(4)}`;
+	const parts = [
+		splitKey.slice(0, 7),
+		splitKey.slice(7, 13),
+		splitKey.slice(13, 19),
+		splitKey.slice(19, 25),
+		splitKey.slice(25),
+	];
+	await appendFile(
+		transcript,
+		`${row(11_000, "assistant", {
+			content: parts.map((part, index) => ({
+				type: "text",
+				text: `${index + 1}) ${part}${[",", ";", ".", ":", "!"][index]}`,
+			})),
+		})}\n`,
+	);
+	const split = await progress("split-key", { name: "a", limit: 10 });
+	expect(split.frame.type).toBe("response");
+	const splitJson = JSON.stringify(split.frame);
+	expect(splitJson).not.toContain(splitKey);
+	for (const part of parts) expect(splitJson).not.toContain(part);
+	expect(splitJson).toContain("REDACTED");
+
+	const partialPrefix = partialSecret.slice(0, 15);
+	await appendFile(
+		transcript,
+		`${row(11_500, "assistant", {
+			content: [
+				{ type: "text", text: `assistant leaked ${partialPrefix} here` },
+				{
+					type: "toolCall",
+					id: "partial-secret",
+					name: "bash",
+					arguments: { _i: `intent leaked ${partialPrefix} here` },
+				},
+			],
+		})}\n`,
+	);
+	const partialProgress = await progress("partial-secret-progress", { name: "a", limit: 10 });
+	expect(partialProgress.frame.type).toBe("response");
+	const partialJson = JSON.stringify(partialProgress.frame);
+	expect(partialJson).not.toContain(partialPrefix);
+	expect(partialJson).toContain("REDACTED");
+	expect(partialProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
+	expect(partialProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
+
+	await appendFile(
+		transcript,
+		`${row(11_750, "assistant", {
+			content: [
+				{ type: "text", text: `marker-shaped [REDACTED:${shortSecret}] text` },
+				{
+					type: "toolCall",
+					id: "marker-secret",
+					name: "bash",
+					arguments: { _i: `intent [REDACTED:${shortSecret}]` },
+				},
+			],
+		})}\n`,
+	);
+	const markerProgress = await progress("marker-secret-progress", { name: "a", limit: 10 });
+	expect(markerProgress.frame.type).toBe("response");
+	const markerJson = JSON.stringify(markerProgress.frame);
+	expect(markerJson).not.toContain(shortSecret);
+	expect(markerProgress.frame.result.assistantTexts.some((item: any) => item.text.includes("REDACTED"))).toBe(true);
+	expect(markerProgress.frame.result.toolInFlight?.intent ?? "").toContain("REDACTED");
+
+	for (const [errorId, params] of [
+		["bad-limit", { name: "a", limit: 21 }],
+		["bad-field", { name: "a", text: "report progress" }],
+		["unknown", { name: "nope" }],
+	] as const) {
+		const { frame } = await progress(errorId, params);
+		expect(frame.type).toBe("error");
+		expect(frame.error.code).toBe("invalid_params");
+	}
+	expect(f.port.steers).toHaveLength(steers);
+	f.client.close();
+});
+
 test("status reports each connected client's generation and flags an adapter older than the gateway", async () => {
 	directory = await mkdtemp(join(tmpdir(), "gajaeway-generation-"));
 	const config: GatewayConfig = {
@@ -5232,8 +6575,12 @@ test("status reports each connected client's generation and flags an adapter old
 	anonymous.close();
 });
 
-for (const state of ["running", "indeterminate"] as const) {
-	test(`#713: an inherited ${state} restart drain stays held and is reported until it is recovered`, async () => {
+for (const fixture of [
+	{ state: "running" as const, label: "running", drainReleasePending: false },
+	{ state: "indeterminate" as const, label: "indeterminate", drainReleasePending: false },
+	{ state: "failed" as const, label: "failed pending release", drainReleasePending: true },
+]) {
+	test(`#713: an inherited ${fixture.label} restart drain stays held and is reported until it is recovered`, async () => {
 		directory = await mkdtemp(join(tmpdir(), "gajaeway-server-inherited-drain-"));
 		const config: GatewayConfig = {
 			schemaVersion: 1,
@@ -5247,9 +6594,16 @@ for (const state of ["running", "indeterminate"] as const) {
 		};
 		const stackPath = join(directory, "restart-stack.json");
 		// The supervisor that wrote this receipt is gone; that alone never releases the fence.
-		await writeFile(stackPath, JSON.stringify({ id: "inherited-drain", state, drainPrepared: true }), {
-			mode: 0o600,
-		});
+		await writeFile(
+			stackPath,
+			JSON.stringify({
+				id: "inherited-drain",
+				state: fixture.state,
+				drainPrepared: true,
+				...(fixture.drainReleasePending ? { drainReleasePending: true } : {}),
+			}),
+			{ mode: 0o600 },
+		);
 		const database = await Store.open(config.dbPath);
 		const sessionPort = sessionPortFromResponder({
 			bind: (key, epoch) => bindWorkFixture(key, epoch),
@@ -5424,4 +6778,21 @@ test("routine retention sweep result is logged at info level, not error", async 
 	} finally {
 		database.close();
 	}
+});
+
+test("restart drain timeout diagnostics bound large blocker lists", () => {
+	const blockers = Array.from({ length: 10_000 }, (_, index) => ({
+		originKey: `loopback/loopback/origin-${index}-${"x".repeat(80)}`,
+		opRef: `op-${index}`,
+		sessionId: index % 2 === 0 ? `session-${index}` : null,
+		escalated: index === 0,
+		heldForMs: index,
+	}));
+	const detail = formatRestartDrainBlockerDetail(blockers);
+	expect(detail.length).toBeLessThan(2_048);
+	expect(detail).toContain("blocking 10000 hold(s)");
+	expect(detail).toContain("+9995 more hold(s)");
+	expect(detail).toContain("gajaeway ops holds for the full list");
+	expect(detail).toContain("origin=loopback/loopback/origin-0-");
+	expect(detail).not.toContain("origin-9999");
 });

@@ -46,8 +46,8 @@ test("session readiness deadlines rotate a persisted cold monitor binding exactl
 			},
 			request: async (input) =>
 				({
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify([
 							{ eventId: input.text.match(/"eventId":"([^"]+)"/)?.[1], note: "Ready after rotation." },
 						]),
@@ -128,8 +128,8 @@ test("repeated bind timeouts on one origin across consecutive events trigger reb
 				requestAttempts++;
 				const eventIdMatch = input.text.match(/"eventId":"([^"]+)"/);
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify([
 							{
 								eventId: eventIdMatch ? eventIdMatch[1] : "unknown",
@@ -237,8 +237,10 @@ test("a stale pending session.create no longer blocks same-process rebind after 
 				requestAttempts++;
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note: "Fresh epoch is authoring again." }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note: "Fresh epoch is authoring again." }]),
+					},
 				} as never;
 			},
 			resume: async (input) => ({
@@ -411,8 +413,10 @@ test("an armed session roll proceeds past a pending create beyond readiness (#78
 				if (requests === 1) throw new RelayHelloError(1, "stream_ended");
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note: "The stale-create roll delivered." }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note: "The stale-create roll delivered." }]),
+					},
 				} as never;
 			},
 			resume: async (input) => ({
@@ -641,8 +645,10 @@ test("a successful dispatch after failures clears the failure streak (issue #780
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				const note = requestCount === 4 ? "A normal report found new evidence." : instruction;
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note }]),
+					},
 				} as never;
 			},
 			runExclusive: async (_, fn) => fn(),
@@ -832,8 +838,10 @@ test("a restart mid-streak does not send a second escalation (issue #780)", asyn
 				request: async (input) => {
 					const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 					return {
-						receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-						assistant: { text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence." }]) },
+						workerOutput: {
+							status: "proven",
+							text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence." }]),
+						},
 					} as never;
 				},
 				runExclusive: async (_, fn) => fn(),
@@ -894,8 +902,10 @@ test("a restart mid-streak does not send a second escalation (issue #780)", asyn
 				request: async (input) => {
 					const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 					return {
-						receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-						assistant: { text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence." }]) },
+						workerOutput: {
+							status: "proven",
+							text: JSON.stringify([{ eventId, note: "Inspect the event and report new evidence." }]),
+						},
 					} as never;
 				},
 				runExclusive: async (_, fn) => fn(),
@@ -1123,8 +1133,10 @@ test("three retryable 'failed' events do not trigger escalation (issue #780, P2 
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				const note = requestAttempts === 4 ? "[SILENT]" : instruction;
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note }]),
+					},
 				} as never;
 			},
 			runExclusive: async (_, fn) => fn(),

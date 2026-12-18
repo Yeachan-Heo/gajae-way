@@ -6,6 +6,123 @@ import { join } from "node:path";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
+test("coverage storage fences schema-45 binaries on fresh databases and upgrades", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-coverage-schema-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		try {
+			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		} finally {
+			fresh.close();
+		}
+
+		const legacy = new Database(path);
+		try {
+			legacy.exec(
+				"ALTER TABLE monitors DROP COLUMN publication_json; DELETE FROM schema_migrations WHERE version > 45;",
+			);
+			legacy.query("INSERT INTO meta (key, value) VALUES (?, ?)").run("monitor_continuous_coverage:existing", "true");
+		} finally {
+			legacy.close();
+		}
+
+		for (let reopen = 0; reopen < 2; reopen++) {
+			const upgraded = await Store.open(path);
+			try {
+				expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+				expect(upgraded.core.metaGet("monitor_continuous_coverage:existing")).toBe("true");
+			} finally {
+				upgraded.close();
+			}
+		}
+
+		const persisted = new Database(path, { readonly: true });
+		try {
+			// Old binaries read this same maximum before allowing any migrations or work.
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(
+				persisted.query("SELECT COUNT(*) AS count FROM schema_migrations WHERE version = ?").get(LATEST_SCHEMA_VERSION),
+			).toEqual({
+				count: 1,
+			});
+		} finally {
+			persisted.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("schema 54 fences operator_cancelled receipts across upgrades, sweep, and adapter replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-cancel-schema-"));
+	const path = join(directory, "gateway.db");
+	const originKey = "discord:dm:owner";
+	const messageId = "cancelled-before-upgrade";
+	try {
+		const fresh = await Store.open(path);
+		try {
+			expect(fresh.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			fresh.transaction((tx) =>
+				fresh.inbox.enqueue(tx, {
+					messageId,
+					originKey,
+					originRefJson: '{"platform":"discord","kind":"dm","conversationId":"owner"}',
+					body: "old pending request",
+					receivedAt: "2000-01-01T00:00:00.000Z",
+				}),
+			);
+			fresh.transaction((tx) => fresh.inbox.cancelPending(tx, "restart-52", [messageId]));
+		} finally {
+			fresh.close();
+		}
+
+		// A schema-51 database (from the base feature line) re-applies the marker.
+		const legacy = new Database(path);
+		try {
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 51");
+			expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 51 });
+		} finally {
+			legacy.close();
+		}
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			// The older received_at would let a base sweeper purge the row; the
+			// cancellation receipt retains it and adapter replay cannot recreate context.
+			upgraded.sweep();
+			expect(upgraded.inbox.messageExists(messageId)).toBe(true);
+			upgraded.transaction((tx) =>
+				upgraded.inbox.contextRecord(tx, {
+					messageId,
+					originKey,
+					body: "old pending request",
+					receivedAt: "2000-01-01T00:00:00.000Z",
+				}),
+			);
+			expect(upgraded.inbox.recentContext(originKey, 10, "1999-01-01T00:00:00.000Z")).toEqual([]);
+		} finally {
+			upgraded.close();
+		}
+
+		const persisted = new Database(path, { readonly: true });
+		try {
+			// Old binaries read this same maximum before allowing any migrations or work.
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({
+				version: LATEST_SCHEMA_VERSION,
+			});
+			expect(LATEST_SCHEMA_VERSION).toBeGreaterThan(51);
+		} finally {
+			persisted.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 /** Remove broker-authority and v22-v24 schema objects before replaying historical DDL; missing objects are fixture errors. */
 function dropBrokerAuthoritySchema(database: Database): void {
 	for (const table of ["inbound_messages", "lane_jobs", "work_attempt_runtime", "monitor_events", "authored_outputs"])
@@ -25,6 +142,39 @@ function dropBrokerAuthoritySchema(database: Database): void {
 	])
 		database.exec(`DROP TABLE ${table}`);
 }
+
+test("migration 50 creates origin-scoped aliases on v49 and preserves them on replay", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-alias-migration-"));
+	const path = join(directory, "gateway.db");
+	try {
+		(await Store.open(path)).close();
+		const legacy = new Database(path);
+		legacy.exec("DROP TABLE message_id_aliases; DELETE FROM schema_migrations WHERE version >= 50");
+		legacy.close();
+		const upgraded = await Store.open(path);
+		try {
+			upgraded.transaction((tx) => {
+				upgraded.inbox.recordMessageIdAlias(tx, "123", "post/a", "channel/a");
+				upgraded.inbox.recordMessageIdAlias(tx, "123", "post/b", "channel/b");
+			});
+		} finally {
+			upgraded.close();
+		}
+		const partial = new Database(path);
+		partial.exec("DELETE FROM schema_migrations WHERE version >= 50");
+		partial.close();
+		const reopened = await Store.open(path);
+		try {
+			expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			expect(reopened.inbox.lookupMessageIdAlias("123", "channel/a")).toBe("post/a");
+			expect(reopened.inbox.lookupMessageIdAlias("123", "channel/b")).toBe("post/b");
+		} finally {
+			reopened.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
 
 test("migrates a migration-001 database to the latest schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-drill-"));
@@ -575,13 +725,13 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("migrations 46 and 47 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 46, 47, and 55 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const initial = await Store.open(path);
 		initial.close();
-		// Start at dev's context-row migration (45), without the monitor additions.
+		// Start below the monitor migrations without the monitor additions.
 		const torn = new Database(path);
 		torn.exec(
 			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 46;",
@@ -636,11 +786,52 @@ test("migrations 46 and 47 are idempotent when a partially upgraded database alr
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }]);
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a publication-only schema-47 database upgrades through the merged change-only schema", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v47-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"DROP TABLE monitor_delivery_facts; DROP TABLE monitor_fact_reservations; DROP TABLE monitor_delivered_facts; ALTER TABLE monitors DROP COLUMN change_only_policy; ALTER TABLE authored_outputs DROP COLUMN fact_key; ALTER TABLE authored_outputs DROP COLUMN revision; DELETE FROM schema_migrations WHERE version > 47;",
+			);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const column of ["publication_json", "change_only_policy"]) {
+				expect(after.query("SELECT 1 FROM pragma_table_info('monitors') WHERE name = ?").get(column)).toBeTruthy();
+			}
+			expect(
+				after
+					.query(
+						"SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('monitor_delivered_facts', 'monitor_delivery_facts', 'monitor_fact_reservations') ORDER BY name",
+					)
+					.all(),
+			).toEqual([
+				{ name: "monitor_delivered_facts" },
+				{ name: "monitor_delivery_facts" },
+				{ name: "monitor_fact_reservations" },
+			]);
+		} finally {
+			after.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm, watch } from "node:fs/promises";
-import { createServer, type Server } from "node:net";
+import { createServer, type Server, Socket } from "node:net";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,21 +9,28 @@ import { encodeFrame, PROFILE_VERSION } from "@gajae-gateway/protocol";
 
 import { DISCORD_USAGE, parseDiscordArgs, USAGE_EXIT_CODE } from "../src/main";
 
-async function startGateway(path: string): Promise<Server> {
-	const server = createServer((socket) => {
-		let negotiated = false;
-		socket.on("data", () => {
-			if (negotiated) return;
-			negotiated = true;
-			socket.write(
-				encodeFrame({
-					v: PROFILE_VERSION,
-					type: "negotiated",
-					payload: { profileVersion: PROFILE_VERSION, capabilities: ["chat.images"] },
-				}),
-			);
-		});
+function handleGatewayPeer(socket: Socket): void {
+	// Login failure or SIGTERM can close the child end before our negotiation reply lands.
+	socket.on("error", (error: NodeJS.ErrnoException) => {
+		if (error.code !== "EPIPE" && error.code !== "ECONNRESET") throw error;
+		socket.destroy();
 	});
+	let negotiated = false;
+	socket.on("data", () => {
+		if (negotiated) return;
+		negotiated = true;
+		socket.write(
+			encodeFrame({
+				v: PROFILE_VERSION,
+				type: "negotiated",
+				payload: { profileVersion: PROFILE_VERSION, capabilities: ["chat.images"] },
+			}),
+		);
+	});
+}
+
+async function startGateway(path: string): Promise<Server> {
+	const server = createServer(handleGatewayPeer);
 	await new Promise<void>((resolve, reject) => {
 		server.once("error", reject);
 		server.listen(path, resolve);
@@ -99,6 +106,22 @@ describe("the binary answers --help without booting an adapter", () => {
 });
 
 describe("startup failures terminate even with live recovery timers", () => {
+	for (const code of ["EPIPE", "ECONNRESET"]) {
+		test(`gateway tolerates ${code} during negotiation`, () => {
+			const peer = new Socket();
+			handleGatewayPeer(peer);
+			peer.emit("error", Object.assign(new Error(code), { code }));
+			expect(peer.destroyed).toBe(true);
+		});
+	}
+
+	test("gateway surfaces unexpected peer errors", () => {
+		const peer = new Socket();
+		handleGatewayPeer(peer);
+		const error = Object.assign(new Error("unexpected"), { code: "EINVAL" });
+		expect(() => peer.emit("error", error)).toThrow(error);
+	});
+
 	async function waitForGateway(logPath: string): Promise<string> {
 		// Login precedes hello. Only the child's connected log confirms it read our reply.
 		const log = Bun.file(logPath);

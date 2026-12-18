@@ -131,6 +131,7 @@ INSERT INTO work_attempt_runtime (op_ref, job_id, lane_key, session_id, version,
 INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error)
 	VALUES ('delivery-j', 'turn', 'loopback/dm/j', '{"text":"j"}', 'failed_ambiguous', 2, '${OLD}', '${OLD}', 'network');
 DROP TABLE work_journal;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version >= 36;
 `);
 		database.close();

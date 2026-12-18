@@ -43,8 +43,8 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 		},
 		request: async (input) =>
 			({
-				receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-				assistant: {
+				workerOutput: {
+					status: "proven",
 					text: JSON.stringify(
 						[...input.text.matchAll(/"eventId":"([^"]+)"/g)].map((match) => ({
 							eventId: match[1],
@@ -551,8 +551,10 @@ test("fix #2: escalation payload includes deliveryId (issue #780, codex finding 
 			request: async (input) => {
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note: instruction }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note: instruction }]),
+					},
 				} as never;
 			},
 			runExclusive: async (_, fn) => fn(),
@@ -624,8 +626,10 @@ test("fix #3: per-origin failure counting across multiple event types (issue #78
 				const eventType = input.text.match(/"eventType":"([^"]+)"/)?.[1];
 				const note = eventType === "test.typeA" ? instruction : "Found new evidence for type B.";
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note }]),
+					},
 				} as never;
 			},
 			runExclusive: async (_, fn) => fn(),
@@ -799,8 +803,10 @@ test("fix #4: escalation persistence ordering is correct (issue #780, codex find
 			request: async (input) => {
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: { text: JSON.stringify([{ eventId, note: instruction }]) },
+					workerOutput: {
+						status: "proven",
+						text: JSON.stringify([{ eventId, note: instruction }]),
+					},
 				} as never;
 			},
 			runExclusive: async (_, fn) => fn(),
@@ -928,8 +934,8 @@ test("failure streaks and delivery confirmation keep the event's admitted origin
 			request: async (input) => {
 				const eventId = input.text.match(/"eventId":"([^"]+)"/)?.[1];
 				return {
-					receipt: { sessionId: input.sessionId, operationRef: input.opRef },
-					assistant: {
+					workerOutput: {
+						status: "proven",
 						text: JSON.stringify([
 							{ eventId, note: response === "failure" ? instruction : "The monitor found new deployment evidence." },
 						]),

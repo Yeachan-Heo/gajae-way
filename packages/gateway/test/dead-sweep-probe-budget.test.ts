@@ -285,15 +285,15 @@ test("a command with its own queue budget gets its whole timeout once it holds a
 		[shared, 10_000],
 		[short, 5_000],
 	] as const) {
-		if (outcome.status !== "rejected") throw new Error("Expected queue timeout");
+		if (outcome.status !== "rejected") throw new Error("expected queue timeout");
 		expect(outcome.reason).toBeInstanceOf(GjcCommandQueueTimeoutError);
 		expect(outcome.reason).toMatchObject({
 			timeoutMs,
 			operation: "session.inspect",
+			queueWaitMs: 11_000,
 			poolOccupancy: POOL_SIZE,
 			poolSize: POOL_SIZE,
 		});
-		expect(outcome.reason.queueWaitMs).toBeGreaterThanOrEqual(timeoutMs);
 	}
 	expect(executionBudgets).toEqual([]);
 
