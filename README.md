@@ -9,7 +9,7 @@
 <p align="center"><sub>Mascot artwork is a derivative of <a href="https://github.com/Yeachan-Heo/gajae-code">gajae-code</a>'s branding — see <a href="assets/NOTICE.md">assets/NOTICE.md</a> for attribution.</sub></p>
 
 <p align="center">
-  <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/build.yml"><img alt="Build" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/build.yml/badge.svg"></a>
+  <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
   <img alt="Bun" src="https://img.shields.io/badge/bun-%3E%3D1.4.0-000000?logo=bun&logoColor=white">
   <img alt="Runtime" src="https://img.shields.io/badge/runtime-TypeScript-3178C6?logo=typescript&logoColor=white">
@@ -34,7 +34,7 @@ Chat frontends are easy. What is hard is everything that happens when a real bot
 - **It acts without being asked.** Cron and event monitors give the persona its own turns, so it can canonicalize memory on a schedule or audit itself each morning while you sleep.
 - **Delivery is ledgered, not hoped for.** Replies get a durable record before they go out. After a crash, a send whose outcome was uncertain is reissued and *visibly labeled a duplicate* instead of quietly pretending nothing happened.
 - **It knows when to shut up.** A `dmPolicy`-accepted DM engages without needing a mention. Group traffic is mention-gated unless you explicitly open a channel — and an opened channel still lets the persona choose silence over noise.
-- **Safety floors gjc always sees.** Every persona turn carries non-configurable ActionGuard system guidance forbidding unrecoverable commands (recursive removal of `/`, filesystem formatting, raw device writes, fork bombs) and recursive deletion of `$HOME` itself or absolute paths outside `$HOME` and `$GAJAEWAY_HOME`; the gateway does not execute or intercept persona commands itself. A configured monitor script is separately checked against the same floors before it runs.
+- **Persona guidance and monitor checks.** Every persona turn carries non-configurable ActionGuard guidance forbidding unrecoverable commands (recursive removal of `/`, filesystem formatting, raw device writes, fork bombs) and recursive deletion of `$HOME` itself or absolute paths outside `$HOME` and `$GAJAEWAY_HOME`. It directs personas to use `work.start` instead of launching gjc sessions directly. The gateway does not intercept persona commands. It enforces these checks only on configured monitor script commands, refusing recognized session launches such as `gjc -p` and `gjc sdk session create` before spawn. It does not inspect script contents.
 - **Standalone binaries, not a stack.** `bun run build` emits compiled executables. Production hosts run those under launchd/systemd; the source checkout stays on your laptop.
 
 ## What it feels like
@@ -78,7 +78,7 @@ For how memory, monitors, and the gateway work end to end, see [the documentatio
 
 **Local installation from source**
 
-Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.22.0, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
+Requirements: Bun ≥1.4.0 and an authenticated GJC source profile at `~/.gjc/agent` (credentials and model configuration). The runtime uses the exact GJC version pinned in [`packages/gateway/package.json`](packages/gateway/package.json), currently 0.23.0, installed privately under `$GAJAEWAY_HOME/gjc`; a `gjc` on your PATH is not sufficient.
 
 ```sh
 # Clone and enter the repository
@@ -204,7 +204,7 @@ That run-scoped key is deliberate: manual dispatches on a branch that request no
 
 ### CI/CD
 
-[`build.yml`](.github/workflows/build.yml) runs on every push and pull request: Biome, `tsc --noEmit`, `bun test packages/`, and the frozen-corpus benchmark gate, each across macOS arm64, Linux x64, and Linux arm64. A separate Linux x64 job validates Compose, builds its setup image, and exercises `setup --status`; it does not test a live broker-backed chat deployment.
+[`ci.yml`](.github/workflows/ci.yml) covers pushes and pull requests to `main`, `v*` tags, and a daily run. [`dev-ci.yml`](.github/workflows/dev-ci.yml) covers pushes and pull requests to `dev`. Both run workflow checks, Biome, `tsc --noEmit`, `bun test packages/`, and the frozen-corpus benchmark gate across macOS arm64, Linux x64, and Linux arm64. A separate Linux x64 job validates Compose, builds its setup image, and exercises `setup --status`; it does not test a live broker-backed chat deployment.
 
 [`release.yml`](.github/workflows/release.yml) runs on a `v*.*.*` tag push (or manually via `workflow_dispatch`, with an optional `npm_tag` input for a non-`latest` dist-tag). Its `verify` matrix runs Biome, `tsc --noEmit`, and package tests on the same three platforms, but omits the build workflow's benchmark and Docker checks. Only on green does it publish the four packages (`@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, and `@gajae-gateway/cli`) in dependency order via `bun run release:publish`, build and archive the six standalone binaries for each platform, and, for a tag ref, create a GitHub release with the archives attached and auto-generated notes (a manual dispatch on a branch publishes but creates no release). The publish job uses npm trusted publishing (OIDC), not a token: it grants `id-token: write` and installs current npm on Node 24. Each package needs a matching GitHub Actions trusted publisher on npmjs.com for repository `Yeachan-Heo/gajae-way` and workflow `release.yml`, with "Allow npm dist-tag" enabled because the release applies dist-tags over the same OIDC connection; that registry-side configuration is not created by repository code. Configure the `@gajae-gateway/images` trusted publisher before its first release. npm >= 11.5.1 can exchange the job's OIDC token for a short-lived publish credential and attach provenance. No `NPM_TOKEN` secret is used. This workflow uses GitHub-hosted runners; renaming the workflow file requires updating the trusted publisher on all four packages.
 

@@ -133,7 +133,7 @@ export class JournalGroup {
 		return new Map(
 			rows.map((row) => {
 				const snapshot = row.row_json === null ? null : JSON.parse(row.row_json);
-				// Pre-v46 delivery snapshots have no provenance; never infer it from the destination.
+				// Pre-v52 delivery snapshots have no provenance; never infer it from the destination.
 				if (entity === "delivery" && snapshot) snapshot.coordinator_origin_key ??= null;
 				return [row.entity_key, snapshot];
 			}),

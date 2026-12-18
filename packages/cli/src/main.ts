@@ -13,12 +13,17 @@ import type {
 	OpsCycleResult,
 	OpsDeliveriesParams,
 	OpsDeliveriesResult,
+	OpsHoldsResult,
 	OpsSloParams,
 	OpsSloResult,
+	SessionListParams,
+	SessionListResult,
 	WorkAnswersResult,
 	WorkDirectiveResult,
 	WorkJobsParams,
 	WorkJobsResult,
+	WorkProgressParams,
+	WorkProgressResult,
 	WorkRetireResult,
 	WorkRunResult,
 	WorkStartParams,
@@ -30,9 +35,12 @@ import {
 	isWorkRefusalCause,
 	LOOPBACK_ORIGIN,
 	OPS_CYCLE_MAX_LIMIT,
+	OPS_HOLDS_MAX_LIMIT,
 	originKey,
 	ProtocolError,
+	SESSION_LIST_MAX_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
+	WORK_PROGRESS_MAX_LIMIT,
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
@@ -149,7 +157,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name>|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID|--owner ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -383,6 +391,8 @@ const OPS_CYCLE_PAGING_UNSUPPORTED =
 	"ops.cycle paging is unsupported by the running gateway; restart the gateway after updating it";
 const OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED =
 	"ops.cycle monitor failure diagnostics are unsupported by the running gateway; restart the gateway after updating it";
+const OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED =
+	"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it";
 
 function hasCyclePagingMetadata(cycle: OpsCycleResult): boolean {
 	return (
@@ -397,9 +407,14 @@ function requireCycleMonitorFailureDiagnostics(cycle: OpsCycleResult): void {
 	if (!Array.isArray(cycle.monitorFailures)) throw new Error(OPS_CYCLE_MONITOR_FAILURES_UNSUPPORTED);
 }
 
+function requireCycleInboxReconciliationDiagnostics(cycle: OpsCycleResult): void {
+	if (!Array.isArray(cycle.inboxReconciliations)) throw new Error(OPS_CYCLE_INBOX_RECONCILIATIONS_UNSUPPORTED);
+}
+
 export function renderCycle(cycle: OpsCycleResult): string[] {
 	if (!hasCyclePagingMetadata(cycle)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 	requireCycleMonitorFailureDiagnostics(cycle);
+	requireCycleInboxReconciliationDiagnostics(cycle);
 	const lines: string[] = [];
 	lines.push(`phase: ${cycle.phase}`);
 	if (cycle.gates.length > 0) lines.push(`gates: ${cycle.gates.join(", ")}`);
@@ -465,6 +480,10 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 		}
 		lines.push(silentLine);
 	}
+	for (const item of cycle.inboxReconciliations)
+		lines.push(
+			`inbox reconciliation: ${item.originKey} message=${item.messageId} epoch=${item.sourceEpoch} op=${item.opRef} outcome=${item.outcome} reason=${item.reason} checked=${item.checkedAt} owner=${item.owner ?? "unconfigured"} semanticCompletion=${item.semanticCompletion}${item.intervention ? ` next=${item.intervention}` : ""}`,
+		);
 	if (cycle.monitorAuthoringLost.length > 0)
 		lines.push(
 			`monitor authoring lost: ${cycle.monitorAuthoringLost.map((m) => `${m.eventType}=${m.consecutive} (last ${m.lastFiredAt})`).join(" ")}`,
@@ -522,7 +541,7 @@ export function sloExitCode(result: OpsSloResult): number {
 }
 
 const OPS_USAGE =
-	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
+	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|holds [--offset N] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
 
 const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json] (1-300 seconds)";
 
@@ -561,6 +580,7 @@ async function readCycle(client: GajaewayClient, params: OpsCycleParams, waitMs:
 		const result = await client.opsCycle(params);
 		if (!hasCyclePagingMetadata(result)) throw new Error(OPS_CYCLE_PAGING_UNSUPPORTED);
 		requireCycleMonitorFailureDiagnostics(result);
+		requireCycleInboxReconciliationDiagnostics(result);
 		return result;
 	}
 	let result = await snapshot();
@@ -659,6 +679,74 @@ function parseWorkJobsArgs(args: readonly string[], usage: string): WorkJobsPara
 		params[key] = number;
 	}
 	return params;
+}
+
+/**
+ * `work status <name> [--progress [--limit N] [--json]]`. Undefined for the
+ * plain durable status; anything else after the name is a usage error.
+ */
+function parseWorkProgressArgs(args: readonly string[], usage: string): { limit?: number; json: boolean } | undefined {
+	if (args.length === 0) return undefined;
+	let progress = false;
+	let json = false;
+	let limit: number | undefined;
+	for (let index = 0; index < args.length; index++) {
+		const flag = args[index];
+		if (flag === "--progress" && !progress) progress = true;
+		else if (flag === "--json" && !json) json = true;
+		else if (flag === "--limit" && limit === undefined) {
+			const value = args[++index];
+			if (value === undefined || !/^\d+$/.test(value)) throw new Error(usage);
+			limit = Number(value);
+			if (!Number.isSafeInteger(limit) || limit < 1 || limit > WORK_PROGRESS_MAX_LIMIT) throw new Error(usage);
+		} else throw new Error(usage);
+	}
+	if (!progress) throw new Error(usage);
+	return { ...(limit === undefined ? {} : { limit }), json };
+}
+
+/** One line per item; the current state comes last so a tail-truncated shell still shows it. */
+export function renderWorkProgress(result: WorkProgressResult): string[] {
+	const oneLine = (text: string) =>
+		text
+			.replace(/\s+/g, " ")
+			.replace(/[\p{Cc}\p{Cf}]/gu, (char) => `\\u{${(char.codePointAt(0) ?? char.charCodeAt(0)).toString(16)}}`)
+			.trim();
+	const call = (tool: WorkProgressResult["toolCalls"][number]) =>
+		`${oneLine(tool.name)}${tool.intent ? ` ${JSON.stringify(oneLine(tool.intent))}` : ""}`;
+	const attempt = result.attempt
+		? ` attempt=${result.attempt.opRef} started=${result.attempt.startedAt}${result.attempt.endedAt ? ` ended=${result.attempt.endedAt} end=${result.attempt.endState ?? "-"}` : ""}`
+		: "";
+	const lines = [`lane ${result.name}: ${result.state} session=${result.sessionId || "-"}${attempt}`];
+	const transcript = result.transcript;
+	if (transcript.status === "unavailable") lines.push(`transcript: unavailable (${transcript.reason})`);
+	else
+		lines.push(
+			`transcript: ${transcript.bytes}B, read last ${transcript.scannedBytes}B${transcript.complete ? "" : " (scan limit reached)"}${transcript.skippedRows > 0 ? `, ${transcript.skippedRows} rows skipped` : ""}`,
+		);
+	if (result.toolCalls.length > 0) {
+		lines.push("tool calls (oldest first):");
+		for (const tool of result.toolCalls) lines.push(`  ${tool.at ?? "-"} ${tool.status} ${call(tool)}`);
+	}
+	if (result.assistantTexts.length > 0) {
+		lines.push("assistant (oldest first):");
+		for (const text of result.assistantTexts) lines.push(`  ${text.at ?? "-"} ${oneLine(text.text)}`);
+	}
+	lines.push(`turn started: ${result.turnStartedAt ?? "-"}`);
+	lines.push(
+		result.toolInFlight
+			? result.toolInFlight.status === "unknown"
+				? `now running: unknown (unproven) ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
+				: `now running: ${call(result.toolInFlight)} since ${result.toolInFlight.at ?? "-"}`
+			: transcript.status !== "ok"
+				? "now running: unknown (transcript unavailable)"
+				: !transcript.complete
+					? "now running: unknown (transcript scan incomplete)"
+					: transcript.skippedRows > 0 || result.toolCalls.some((tool) => tool.status === "unknown")
+						? "now running: unknown (skipped transcript rows)"
+						: "now running: no tool call",
+	);
+	return lines;
 }
 
 export function renderDeliveries(result: OpsDeliveriesResult): string[] {
@@ -829,40 +917,60 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			// Flag validation happens before the socket connect so a bad
 			// `--fields`/`--limit` fails fast without a running gateway.
 			case "sessions": {
-				const listOptions =
-					parsed.rest[0] === "list" ? parseListOptions(parsed.rest.slice(1), SESSION_COLUMNS) : undefined;
+				const [command, selector] = parsed.rest;
+				const sessionsUsage = `usage: gajaeway sessions list [--json] [--fields ${columnNames(SESSION_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <originKey-or-index>`;
+				// The gateway pages and filters (#814): the unpaged list outgrew the
+				// 1 MiB frame, so a client-side --limit could never make it fit.
+				let listOptions: ListOptions | undefined;
+				let params: SessionListParams;
+				if (command === "list") {
+					listOptions = parseListOptions(parsed.rest.slice(1), SESSION_COLUMNS);
+					if (listOptions.limit !== undefined && (listOptions.limit < 1 || listOptions.limit > SESSION_LIST_MAX_LIMIT))
+						throw new Error(`--limit expects 1..${SESSION_LIST_MAX_LIMIT}\n${sessionsUsage}`);
+					// Explicit offset zero opts into paging even for a bare `sessions list`.
+					params = {
+						...(listOptions.limit === undefined ? {} : { limit: listOptions.limit }),
+						...(listOptions.limit !== undefined && listOptions.offset === 0 ? {} : { offset: listOptions.offset }),
+					};
+				} else if (command === "inspect" && selector && parsed.rest.length === 2) {
+					const index = Number(selector);
+					if (Number.isInteger(index) && index < 0) throw new Error(`Unknown session: ${selector}`);
+					params = Number.isInteger(index) ? { limit: 1, offset: index } : { limit: 1, originKey: selector };
+				} else throw new Error(sessionsUsage);
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
-					const result = await client.request<{
-						sessions: Array<{
-							origin: Parameters<typeof originKey>[0];
-							epoch: number;
-							createdAt: string;
-							lastActivityAt: string | null;
-							bootstrap: {
-								epoch: number;
-								pending: boolean;
-								appliedAt: string | null;
-								includedSections: string[];
-								byteCount: number;
-								truncated: boolean;
-								diagnostics: string[];
-							};
-						}>;
-					}>("session.list");
-					const [command, selector] = parsed.rest;
+					const result = await client.request<SessionListResult>("session.list", params);
+					if (
+						!Number.isSafeInteger(result.total) ||
+						!Number.isSafeInteger(result.offset) ||
+						result.offset !== (params.offset ?? 0) ||
+						!Array.isArray(result.sessions)
+					)
+						throw new Error(
+							"Gateway does not support session paging; restart the gateway before listing or inspecting sessions",
+						);
 					if (command === "list") {
-						const options = listOptions as ListOptions;
-						for (const line of renderList(SESSION_COLUMNS, result.sessions satisfies SessionListRow[], options, {
-							key: "sessions",
-							result,
-						}))
+						for (const line of renderList(
+							SESSION_COLUMNS,
+							result.sessions satisfies readonly SessionListRow[],
+							listOptions as ListOptions,
+							{ key: "sessions", result, serverPageOffset: result.offset },
+						))
 							console.log(line);
-					} else if (command === "inspect" && selector) {
-						const index = Number(selector);
-						const session = Number.isInteger(index)
-							? result.sessions[index]
-							: result.sessions.find((candidate) => originKey(candidate.origin) === selector);
+						const shownEnd = result.offset + result.sessions.length;
+						if (result.sessions.length === 0 && result.total > 0)
+							console.error(`sessions: none at offset ${result.offset} of ${result.total}`);
+						else if (result.offset > 0 || shownEnd < result.total)
+							console.error(
+								`sessions ${result.offset + 1}-${shownEnd} of ${result.total}${shownEnd < result.total ? ` (next: --offset ${shownEnd})` : ""}`,
+							);
+					} else {
+						const session = result.sessions[0];
+						if (
+							result.sessions.length > 1 ||
+							(params.originKey && session && originKey(session.origin) !== params.originKey)
+						)
+							throw new Error("Gateway did not honor the session inspection filter; restart the gateway");
 						if (!session) throw new Error(`Unknown session: ${selector}`);
 						console.log(`origin: ${originKey(session.origin)}`);
 						console.log(`epoch: ${session.epoch}`);
@@ -875,10 +983,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						console.log(`bootstrapBytes: ${session.bootstrap.byteCount}`);
 						console.log(`bootstrapTruncated: ${session.bootstrap.truncated}`);
 						console.log(`bootstrapDiagnostics: ${session.bootstrap.diagnostics.join(", ") || "-"}`);
-					} else
-						throw new Error(
-							`usage: gajaeway sessions list [--json] [--fields ${columnNames(SESSION_COLUMNS).join(",")}] [--limit N] [--offset N]|inspect <originKey-or-index>`,
-						);
+					}
 				} finally {
 					await client.close();
 				}
@@ -888,7 +993,9 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, path] = parsed.rest;
 				if (
 					command === undefined ||
-					!["backup", "deliveries", "redeliver", "integrity", "slo", "cycle", "restart-stack"].includes(command)
+					!["backup", "deliveries", "holds", "redeliver", "integrity", "slo", "cycle", "restart-stack"].includes(
+						command,
+					)
 				)
 					throw new Error(`unknown ops command: ${command ?? "(missing)"}\n${OPS_USAGE}`);
 				const deliveries = command === "deliveries" ? parseOpsDeliveriesArgs(parsed.rest.slice(1)) : undefined;
@@ -957,6 +1064,72 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						console.log(`restart-stack ${receipt.id}: queued (supervisor pid ${supervisorPid})`);
 						console.log("read the outcome with: gajaeway ops restart-stack --status");
 					} else throw new Error(usage);
+					break;
+				}
+				if (command === "holds") {
+					const rest = parsed.rest.slice(1);
+					const params: { offset?: number; limit?: number } = {};
+					const seen = new Set<string>();
+					let valid = true;
+					for (let index = 0; index < rest.length; index++) {
+						const flag = rest[index]!;
+						if (seen.has(flag)) {
+							valid = false;
+							break;
+						}
+						seen.add(flag);
+						if (flag === "--json") continue;
+						if (flag !== "--offset" && flag !== "--limit") {
+							valid = false;
+							break;
+						}
+						const value = rest[++index];
+						const number = Number(value);
+						if (
+							!value ||
+							!/^\d+$/.test(value) ||
+							!Number.isSafeInteger(number) ||
+							(flag === "--limit" && (number < 1 || number > OPS_HOLDS_MAX_LIMIT))
+						) {
+							valid = false;
+							break;
+						}
+						if (flag === "--offset") params.offset = number;
+						else params.limit = number;
+					}
+					const json = seen.has("--json");
+					if (!valid) {
+						console.error("usage: gajaeway ops holds [--offset N] [--limit N] [--json] (limit 1-20)");
+						process.exitCode = USAGE_EXIT_CODE;
+						break;
+					}
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const result = await client.request<OpsHoldsResult>("ops.holds", params);
+						if (json) {
+							console.log(JSON.stringify(result));
+							break;
+						}
+						const holds = result.holds;
+						if (holds.length === 0) {
+							console.log(result.nextOffset === undefined ? "holds: none" : "holds: none in this page");
+						}
+						if (holds.length > 0)
+							console.log("ORIGIN                                      OPREF  STATE     HELD      DRAIN");
+						for (const hold of holds) {
+							const held = hold.heldForMs === undefined ? "-" : `${Math.round(hold.heldForMs / 60_000)}m`;
+							const drain = hold.wouldBlockDrain ? "blocks-drain" : "exempt";
+							console.log(
+								`${hold.originKey.padEnd(43)} ${hold.opRef.padEnd(30)} ${String(hold.turnState ?? "-").padEnd(9)} ${held.padEnd(9)} ${drain}${hold.parked ? " parked" : ""}`,
+							);
+						}
+						if (result.nextOffset !== undefined)
+							console.log(
+								`continue: gajaeway ops holds --offset ${result.nextOffset}${params.limit === undefined ? "" : ` --limit ${params.limit}`}`,
+							);
+					} finally {
+						await client.close();
+					}
 					break;
 				}
 				let redeliverParams: { deliveryId: string } | { since: string } | undefined;
@@ -1073,11 +1246,47 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					command === "settle" || command === "retry" ? parseMonitorEventOperatorArgs(args) : undefined;
 				const client = await connectGatewaySocket(parsed.socket);
 				try {
-					if (command === "add" && args[0] === "--json" && args[1])
-						console.log(JSON.stringify(await client.request("monitor.add", JSON.parse(args[1]))));
-					else if (command === "update" && update)
-						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", update.params)));
-					else if (command === "list") {
+					if (command === "add" && args[0] === "--json" && args[1]) {
+						const spec = JSON.parse(args[1]) as {
+							continuousCoverage?: unknown;
+							changeOnlyPolicy?: unknown;
+							publication?: unknown;
+						};
+						if (spec?.continuousCoverage === true && !client.negotiatedCapabilities.includes("monitor.coverage"))
+							throw new Error(
+								"gateway does not support continuousCoverage (missing capability monitor.coverage); restart it on a newer build first",
+							);
+						if (spec?.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
+							throw new Error(
+								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
+							);
+						if (
+							spec !== null &&
+							typeof spec === "object" &&
+							Object.hasOwn(spec, "publication") &&
+							!client.negotiatedCapabilities.includes("monitor.publication")
+						)
+							throw new Error(
+								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
+						console.log(JSON.stringify(await client.request("monitor.add", spec)));
+					} else if (command === "update" && update) {
+						const params = update.params as { changeOnlyPolicy?: unknown; publication?: unknown };
+						if (params.changeOnlyPolicy === true && !client.negotiatedCapabilities.includes("monitor.change-only"))
+							throw new Error(
+								"gateway does not support changeOnlyPolicy (missing capability monitor.change-only); restart it on a newer build first",
+							);
+						if (
+							params !== null &&
+							typeof params === "object" &&
+							Object.hasOwn(params, "publication") &&
+							!client.negotiatedCapabilities.includes("monitor.publication")
+						)
+							throw new Error(
+								"gateway does not support explicit monitor publication (missing capability monitor.publication); restart it on a newer build first",
+							);
+						console.log(JSON.stringify(await client.request<{ monitorId: string }>("monitor.update", params)));
+					} else if (command === "list") {
 						const options = listOptions as ListOptions;
 						const result = await client.request<{
 							monitors: MonitorRecord[];
@@ -1139,7 +1348,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			case "work": {
 				const [command, ...args] = parsed.rest;
 				const usage =
-					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name>|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--request INBOUND_ID (start only)] [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|answers list [--json] [--offset N]|answers resolve (--delivery ID|--text ANSWER) REQUEST_ID... [--json]|directive add "<text>"|directive list|directive remove <id>';
 				if (command === "answers") {
 					const { params, json } = parseWorkAnswersArgs(args, process.env.GJC_SESSION_ID?.trim());
 					const client = await connectGatewaySocket(parsed.socket);
@@ -1239,15 +1448,34 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				if (command === "status" || command === "steer") {
 					const name = args[0];
 					const text = args.slice(1).join(" ").trim();
+					// `status --progress` is the read-only question path (work.progress);
+					// `steer` is the only path that reaches the lane. They never share a verb.
+					const progress = command === "status" ? parseWorkProgressArgs(args.slice(1), usage) : undefined;
 					if (
 						!name ||
 						!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ||
-						(command === "status" ? args.length !== 1 : !text || args.slice(1).some((arg) => arg.startsWith("--")))
+						(command === "steer" && (!text || args.slice(1).some((arg) => arg.startsWith("--"))))
 					)
 						throw new Error(usage);
 					const client = await connectGatewaySocket(parsed.socket);
 					try {
-						if (command === "status") {
+						if (progress) {
+							const result = await client.request<WorkProgressResult>("work.progress", {
+								name,
+								operatorToken: process.env.GAJAEWAY_PROGRESS_TOKEN ?? "",
+								...(progress.limit === undefined ? {} : { limit: progress.limit }),
+							} satisfies WorkProgressParams);
+							if (progress.json) {
+								console.log(
+									JSON.stringify(result).replace(/[\u0080-\u009f\p{Cf}]/gu, (character) =>
+										character
+											.split("")
+											.map((unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`)
+											.join(""),
+									),
+								);
+							} else for (const line of renderWorkProgress(result)) console.log(line);
+						} else if (command === "status") {
 							try {
 								console.log(JSON.stringify(await client.request<WorkStatusResult>("work.status", { name })));
 							} catch (error) {

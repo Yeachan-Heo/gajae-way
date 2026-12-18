@@ -7,7 +7,7 @@ import { type CliResult, type CliRunner, GjcCliError } from "@gajae-gateway/subs
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import { BrokerSessionPort, isSessionBusy } from "../src/orchestrator/session-port";
 import { TailRunner, type TailStreamSpawner } from "../src/orchestrator/tail-runner";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL, type BrokerAuthority } from "../src/store/groups/bindings";
 import { createOwnedSessionFixture, initializeTestBrokerAuthority, noRelay, scriptedRelay } from "./session-port.fake";
 
@@ -1789,6 +1789,7 @@ test("schema 43 migrates existing journal rows and admits the idle-fenced close 
 		ALTER TABLE broker_operations_v42 RENAME TO broker_operations;
 		CREATE INDEX broker_operations_completed ON broker_operations(state, completed_at);
 		DROP TABLE requester_answers;
+		ALTER TABLE monitors DROP COLUMN publication_json;
 		DELETE FROM schema_migrations WHERE version > 42;
 	`);
 	expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 42 });
@@ -1802,7 +1803,7 @@ test("schema 43 migrates existing journal rows and admits the idle-fenced close 
 	legacy.close();
 
 	database = await Store.open(path);
-	expect(database.schemaVersion).toBe(46);
+	expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 	expect(database.bindings.brokerOperation(authority, "session.close", "sdk-legacy")).toMatchObject({
 		state: "pending",
 		operationRef: "gw-close-legacy",
