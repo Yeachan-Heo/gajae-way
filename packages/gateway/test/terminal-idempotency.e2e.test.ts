@@ -821,3 +821,66 @@ test("a stalled turn whose reply ended with stopReason stop delivers that reply,
 		client.close();
 	}
 });
+
+test("a post-start failure under agent_error tells the room the provider's remedy, not a resend", async () => {
+	const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+	const { client } = await startGateway(port);
+	try {
+		sendChannelMessage(client, "expired-sign-in", "summarize the thread");
+		await eventually(() => port.sends.length === 1, "persona turn was not sent");
+		const send = port.sends.at(0);
+		if (!send) throw new Error("persona send disappeared");
+		// The live ChatGPT sign-in expiry, as gajae-code reports it.
+		port.fail(send.opRef, "Agent run failed after execution started.", {
+			code: "agent_error",
+			outcome: {
+				kind: "failed",
+				phase: "post_start",
+				category: "agent_runtime",
+				provenance: "agent_failed",
+				providerCode: "token_expired",
+			},
+		});
+		await eventually(() => messages(client).length === 1, "failure notice was not delivered");
+		const notice = messages(client)[0]!.payload.text as string;
+		expect(notice).toContain("sign in again on the gateway's source profile");
+		expect(notice).toContain(
+			"(diagnosis: agent_error [provider: token_expired]: Agent run failed after execution started.)",
+		);
+		expect(notice).not.toContain("send it again in a moment");
+	} finally {
+		client.close();
+	}
+});
+
+for (const reason of ["provider_quota_exhausted", "provider_rate_limited"] as const) {
+	test(`usage-limit remedy preserves ${reason} evidence in chat`, async () => {
+		const port = new ScriptedSessionPort({ onBind: (input) => `session-${input.originKey}-${input.epoch}` });
+		const { client } = await startGateway(port);
+		try {
+			sendChannelMessage(client, reason, "summarize the thread");
+			await eventually(() => port.sends.length === 1, "persona turn was not sent");
+			const send = port.sends[0]!;
+			port.setFailedTurnEvidence(send.sessionId, reason, reason === "provider_rate_limited" ? 60000 : undefined);
+			port.fail(send.opRef, "Agent run failed.", {
+				code: "agent_error",
+				outcome: {
+					kind: "failed",
+					phase: "post_start",
+					category: "agent_runtime",
+					provenance: "agent_failed",
+					providerCode: "usage_limit_reached",
+				},
+			});
+			await eventually(() => messages(client).length === 1, "failure notice was not delivered");
+			const notice = messages(client)[0]!.payload.text as string;
+			expect(notice).toContain("Wait until the limit resets");
+			expect(notice).toContain("switch the model or account");
+			expect(notice).toContain(`(diagnosis: ${reason} [provider: usage_limit_reached]:`);
+			if (reason === "provider_rate_limited") expect(notice).toMatch(/retry after \d{4}-\d\d-\d\dT/);
+			else expect(notice).toContain("HTTP 402");
+		} finally {
+			client.close();
+		}
+	});
+}
