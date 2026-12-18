@@ -3329,6 +3329,35 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "chat.preflight": {
+			const params = request.params as
+				| { origin?: unknown; engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown } }
+				| undefined;
+			let origin: OriginRef;
+			try {
+				origin = validateOriginRef(params?.origin as typeof LOOPBACK_ORIGIN);
+			} catch {
+				throw new ProtocolError("invalid_params", "chat.preflight requires a valid origin");
+			}
+			if (origin.platform !== "loopback" && !isChatPlatform(origin.platform))
+				throw new ProtocolError("invalid_params", "unsupported origin platform");
+			if (
+				origin.platform !== "loopback" &&
+				(!params?.engagement ||
+					typeof params.engagement.mentioned !== "boolean" ||
+					typeof params.engagement.group !== "boolean" ||
+					typeof params.engagement.authorId !== "string")
+			)
+				throw new ProtocolError("invalid_params", "non-loopback chat.preflight requires engagement");
+			const key = originKey(origin);
+			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
+			const engaged =
+				engagementDecision.engaged &&
+				(!engagementDecision.botAudienceAdmission ||
+					runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config)).admit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged } });
+			return;
+		}
 		case "chat.send":
 			await sendChat(connection, request, options, runtime);
 			return;
@@ -3342,6 +3371,31 @@ async function handleRequest(
 function isInternalReportMessageId(messageId: string): boolean {
 	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
 }
+/** Shared read-only policy evaluation; callers alone own recording and unmuting. */
+function chatEngagement(
+	origin: OriginRef,
+	engagement: unknown,
+	connection: Connection,
+	options: GatewayServerOptions,
+	runtime: Runtime,
+) {
+	const key = originKey(origin);
+	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
+	const muteKey = threadMuteKey(origin, key, engagement as never);
+	const mutedThread = muteKey !== undefined && options.database.inbox.isThreadMuted(muteKey);
+	const muteAddressed = mutedThread && threadMuteAddressed(engagement as never, origin, runtime.config);
+	const threadFollowUpForEngagement = threadFollowUp && (!mutedThread || muteAddressed);
+	const engagementDecision = decideEngagement(
+		origin,
+		engagement as never,
+		runtime.config,
+		threadFollowUpForEngagement,
+		mutedThread,
+		connection,
+	);
+	return { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision };
+}
+
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -3628,17 +3682,12 @@ async function sendChat(
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
 	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
-	const muteKey = threadMuteKey(origin, key, params.engagement as never);
-	const mutedThread = muteKey !== undefined && options.database.inbox.isThreadMuted(muteKey);
-	const muteAddressed = mutedThread && threadMuteAddressed(params.engagement as never, origin, runtime.config);
-	const threadFollowUpForEngagement = threadFollowUp && (!mutedThread || muteAddressed);
-	const engagementDecision = decideEngagement(
+	const { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision } = chatEngagement(
 		origin,
-		params.engagement as never,
-		runtime.config,
-		threadFollowUpForEngagement,
-		mutedThread,
+		params.engagement,
 		connection,
+		options,
+		runtime,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
 	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
