@@ -386,6 +386,64 @@ test("schema 57 is a marker-only fence for operator-retry provenance", async () 
 	}
 });
 
+test("schema 57 backfill preserves pointerless operator-retry provenance", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-pointerless-reset-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const eventId = crypto.randomUUID();
+		const initial = await Store.open(path);
+		try {
+			const monitor = new MonitorRegistry(initial).add({
+				name: "pointerless-reset",
+				trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+				eventTypes: ["hourly.tick"],
+			});
+			initial.transaction((tx) => {
+				initial.monitors.slotClaimWithEvent(tx, {
+					monitorId: monitor.monitorId,
+					slotAt: "2030-12-01T00:35:00.000Z",
+					eventId,
+					eventType: "hourly.tick",
+					payloadJson: "{}",
+				});
+				initial.monitors.eventUpdate(tx, eventId, "failed");
+				initial.monitors.eventIncrementAttempts(tx, eventId);
+				initial.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+				initial.monitors.eventOperatorRetry(tx, eventId, Date.parse("2030-12-01T00:45:00.000Z"));
+			});
+		} finally {
+			initial.close();
+		}
+
+		// Emulate a schema-55 base where the operator reset committed without a
+		// saved-turn pointer and without the new retry-provenance marker.
+		const legacy = new Database(path);
+		legacy.exec(`
+			DELETE FROM schema_migrations WHERE version > 55;
+			DELETE FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1';
+			DELETE FROM meta WHERE key LIKE 'monitor_operator_retry:%';
+		`);
+		legacy.close();
+
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(57);
+			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
+			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe("2030-12-01T00:45:00.000Z");
+			expect(upgraded.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+			const row = upgraded.monitors.eventGet(eventId);
+			expect(row).toBeDefined();
+			expect(row?.stage).toBe("failed");
+			expect(row?.dispatch_attempts).toBe(0);
+			expect(row && upgraded.monitors.scheduledRetrySlot(row)).toBeUndefined();
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("schema 57 commit is atomic with the retry-provenance backfill fence from dev schema 55", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-backfill-fence-"));
 	const path = join(directory, "gateway.db");

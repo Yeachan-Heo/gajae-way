@@ -2670,6 +2670,100 @@ describe("#702: an exhausted event held on an unresolvable authoring turn", () =
 		expect(sessionPort.sendAttempts).toHaveLength(0);
 	});
 
+	test("#910: pointerless operator reset survives schema-57 upgrade and stays retryable at the next slot", async () => {
+		home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-910-pointerless-reset-"));
+		database = await Store.open(join(home, "gateway.db"));
+		let db = database;
+		attachTestBrokerOwnership(
+			db,
+			fakeSessionPort(async () => "[]"),
+			join(home, "agent"),
+		);
+		const { monitorId } = new MonitorRegistry(db).add({
+			name: "hourly",
+			trigger: { kind: "cron", schedule: "35 * * * *", timezone: "UTC" },
+			eventTypes: ["hourly.tick"],
+		});
+		const eventId = crypto.randomUUID();
+		const slot = new Date();
+		slot.setUTCMinutes(35, 0, 0);
+		const slotAt = slot.toISOString();
+		const resetAt = slot.getTime() + 60_000;
+		db.transaction((tx) => {
+			db.monitors.slotClaimWithEvent(tx, {
+				monitorId,
+				eventId,
+				eventType: "hourly.tick",
+				payloadJson: "{}",
+				slotAt,
+			});
+			db.monitors.eventUpdate(tx, eventId, "failed");
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.eventUpdate(tx, eventId, "failed_no_retry");
+			db.monitors.eventOperatorRetry(tx, eventId, resetAt);
+		});
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		// Simulate a schema-55 base where the reset transaction committed before
+		// dispatch persisted a turn pointer, without either upgrade marker.
+		db.core.metaDelete(`monitor_operator_retry:${eventId}`);
+		db.core.metaDelete("monitor_retry_budget_upgrade_v1");
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec("DELETE FROM schema_migrations WHERE version > 55");
+		} finally {
+			legacy.close();
+		}
+		db.close();
+		database = await Store.open(join(home, "gateway.db"));
+		db = database;
+		expect(db.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(new Date(resetAt).toISOString());
+		expect(db.monitors.eventGet(eventId)?.stage).toBe("failed");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(0);
+
+		let clock = slot.getTime() + 2 * 60_000;
+		let failRequest = true;
+		const sessionPort = fakeSessionPort(async () => "[]");
+		attachTestBrokerOwnership(db, sessionPort, join(home, "agent"));
+		const request = sessionPort.request.bind(sessionPort);
+		sessionPort.request = async (input) => {
+			if (failRequest) {
+				failRequest = false;
+				throw new Error("request transport lost before result");
+			}
+			return await request(input);
+		};
+		const propagator = new MonitorPropagator({
+			database: db,
+			registry: new MonitorRegistry(db),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(db),
+			emit: () => {},
+			now: () => clock,
+		});
+		propagators.push(propagator);
+
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(1);
+		const pointer = db.core.metaGet(`monitor_authoring_turn:${eventId}`);
+		expect(pointer).toBeDefined();
+
+		// The next cron slot arrives while the saved turn is unresolved. The
+		// operator reset must keep ordinary retry progression instead of expiry.
+		clock = slot.getTime() + 3_600_000;
+		sessionPort.status = async (input) => ({
+			operationRef: input.opRef,
+			status: { status: "unknown" },
+			summaryCompleted: false,
+		});
+		await propagator.reconcile();
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.eventGet(eventId)?.dispatch_attempts).toBe(2);
+		expect(db.monitors.failure(eventId)?.code).not.toBe("authoring_turn_unresolved");
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBe(pointer);
+	});
+
 	for (const claimant of ["legacy", "ambiguous", "manual"] as const) {
 		const ambiguous = claimant === "ambiguous";
 		test(

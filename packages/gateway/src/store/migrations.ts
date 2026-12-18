@@ -61,9 +61,12 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 function backfillMonitorRetryProvenance(host: MigrationHost): void {
 	// Before scheduled expiry, an operator reset left no durable distinction
 	// from an ordinary retry, even after attempts incremented again. Preserve
-	// those outstanding budgets once, not on every restart. Untouched v11
-	// slots predate operator resets; unlinked legacy slots no longer qualify
-	// for next-slot expiry without an atomic claim.
+	// those outstanding budgets once, not on every restart. An operator reset
+	// committed before dispatch persisted its turn pointer also leaves a
+	// linked scheduled slot with stage failed, attempts reset to zero, and no
+	// saved-turn pointer. Untouched v11 slots predate operator resets; unlinked
+	// legacy slots no longer qualify for next-slot expiry without an atomic
+	// claim.
 	host.database.execute(`
 		INSERT OR IGNORE INTO meta (key, value)
 		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
@@ -73,6 +76,14 @@ function backfillMonitorRetryProvenance(host: MigrationHost): void {
 				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
 				AND (s.event_id = e.event_id OR (s.event_id IS NULL
 					AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e
+		WHERE e.stage = 'failed' AND e.dispatch_attempts = 0
+			AND NOT EXISTS (SELECT 1 FROM meta p WHERE p.key = 'monitor_authoring_turn:' || e.event_id)
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND s.event_id = e.event_id);
 		INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
 	`);
 }
