@@ -70,3 +70,58 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		db.close();
 	}
 });
+
+test("v55 creates a missing recall table and adds dedupe_key to an existing one", () => {
+	const migrate = (db: Database) =>
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 54,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+
+	const missing = new Database(":memory:");
+	try {
+		missing.exec(
+			"CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT); INSERT INTO schema_migrations VALUES (54, 'before');",
+		);
+		migrate(missing);
+		const columns = missing
+			.query("PRAGMA table_info(recall_snippets)")
+			.all()
+			.map((row) => (row as { name: string }).name);
+		expect(columns).toEqual(["id", "origin_key", "origin_ref_json", "text", "at", "dedupe_key"]);
+		expect(
+			missing
+				.query("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'")
+				.get(),
+		).toEqual({ name: "recall_snippets_dedupe_key" });
+		missing
+			.query("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)")
+			.run("origin", "{}", "first", "now", "key");
+		expect(() =>
+			missing
+				.query("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)")
+				.run("origin", "{}", "second", "now", "key"),
+		).toThrow();
+		expect(missing.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[54], [55]]);
+	} finally {
+		missing.close();
+	}
+
+	const existing = new Database(":memory:");
+	try {
+		existing.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL);
+		INSERT INTO schema_migrations VALUES (54, 'before');
+		INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at) VALUES ('origin', '{}', 'kept', 'now');`);
+		migrate(existing);
+		expect(existing.query("SELECT * FROM recall_snippets").all()).toEqual([
+			{ id: 1, origin_key: "origin", origin_ref_json: "{}", text: "kept", at: "now", dedupe_key: null },
+		]);
+		expect(existing.query("SELECT version FROM schema_migrations WHERE version = 55").get()).toEqual({ version: 55 });
+	} finally {
+		existing.close();
+	}
+});

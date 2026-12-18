@@ -1021,6 +1021,29 @@ export class InboxGroup {
 		}>;
 	}
 
+	/** Base settled pending results with a single terminal claim and no watch. */
+	recentTerminalNotices(since: string, through: string) {
+		return this.#db
+			.prepare(`
+			SELECT i.origin_key, i.message_id, i.turn_op_ref, d.delivery_id, d.created_at,
+				CASE WHEN json_valid(d.payload_json) THEN json_extract(d.payload_json, '$.text') END AS text
+			FROM deliveries d JOIN inbound_messages i ON i.origin_key = d.origin_key
+				AND i.terminal_delivery_id = json_object('0', d.delivery_id)
+			WHERE d.created_at > ? AND d.created_at <= ?
+				AND i.turn_role = 'trigger' AND i.turn_state = 'done' AND i.state = 'done'
+				AND i.turn_op_ref IS NOT NULL AND i.bound_session_id IS NOT NULL AND i.turn_epoch IS NOT NULL
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+		`)
+			.all(since, through) as Array<{
+			origin_key: string;
+			message_id: string;
+			turn_op_ref: string;
+			delivery_id: string;
+			created_at: string;
+			text: string | null;
+		}>;
+	}
+
 	nonterminalOrigins(): readonly string[] {
 		return this.#db
 			.prepare(
@@ -1601,7 +1624,7 @@ export class InboxGroup {
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
 		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.request_id = inbound_messages.message_id AND a.state = 'open') AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
 			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
 			message_id: string;
@@ -1630,10 +1653,12 @@ export class InboxGroup {
 		return deleted.length;
 	}
 
-	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string): void {
+	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string, dedupeKey?: string): void {
 		this.#db
-			.prepare("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at) VALUES (?, ?, ?, ?)")
-			.run(tx, originKey, originRefJson, text.slice(0, 1000), new Date().toISOString());
+			.prepare(
+				"INSERT OR IGNORE INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)",
+			)
+			.run(tx, originKey, originRefJson, text.slice(0, 1000), new Date().toISOString(), dedupeKey ?? null);
 		this.#db
 			.prepare(
 				"DELETE FROM recall_snippets WHERE origin_key = ? AND id NOT IN (SELECT id FROM recall_snippets WHERE origin_key = ? ORDER BY id DESC LIMIT 20)",

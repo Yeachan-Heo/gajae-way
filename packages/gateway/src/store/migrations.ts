@@ -1224,10 +1224,12 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 55) {
+		// Late-answer callbacks replay after a crash before watch cleanup; the
+		// dedupe key makes their recall insertion idempotent.
 		host.withTransaction(() => {
 			// Never infer authorship from the destination or backfill old receipts.
 			const columns = host.database.statement<{ name: string }>("PRAGMA table_info(deliveries)").all();
-			if (!columns.some(({ name }) => name === "coordinator_origin_key"))
+			if (columns.length > 0 && !columns.some(({ name }) => name === "coordinator_origin_key"))
 				host.database.execute("ALTER TABLE deliveries ADD COLUMN coordinator_origin_key TEXT");
 			host.database.execute(`
 				CREATE TABLE IF NOT EXISTS requester_answers (
@@ -1243,6 +1245,22 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				CREATE INDEX IF NOT EXISTS requester_answers_origin ON requester_answers(origin_key, created_at, request_id);
 				CREATE INDEX IF NOT EXISTS requester_answers_delivery ON requester_answers(delivery_id);
 			`);
+			// Minimal fixtures can reach v55 without the v3 recall table. Production
+			// databases that already have it keep their rows and gain the column below.
+			host.database.execute(
+				"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+			);
+			const recallColumns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!recallColumns.has("dedupe_key"))
+				host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
+			host.database.execute(
+				"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
+			);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(55, new Date().toISOString());
