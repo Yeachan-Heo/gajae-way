@@ -1,8 +1,17 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { existsSync } from "node:fs";
 import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, homeLayout, LeaseError, LeaseHeldError, leaseHeld, readLeaseOwner } from "../src/index";
+import {
+	acquireLease,
+	acquirePathGuard,
+	homeLayout,
+	LeaseError,
+	LeaseHeldError,
+	leaseHeld,
+	readLeaseOwner,
+} from "../src/index";
 
 let home: string;
 beforeEach(async () => {
@@ -85,6 +94,30 @@ describe("leaseHeld", () => {
 		expect(await acquireLease(home, "gateway").catch((e: unknown) => e)).toBeInstanceOf(LeaseHeldError);
 		await lease.release();
 		expect(await leaseHeld(home, "gateway")).toBe(false);
+	});
+});
+
+describe("acquirePathGuard", () => {
+	test("serializes contenders and unlinks the guarded path on release", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		const guard = await acquirePathGuard(path);
+		expect(guard).toBeDefined();
+		expect(existsSync(path)).toBe(true);
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		await guard?.release();
+		expect(existsSync(path)).toBe(false);
+		await guard?.release();
+		const next = await acquirePathGuard(path);
+		expect(next).toBeDefined();
+		await next?.release();
+	});
+
+	test("refuses an existing path that is not a stale guard and leaves it intact", async () => {
+		const path = join(home, "git", "refs", "heads", "work.lock");
+		await mkdir(join(home, "git", "refs", "heads"), { recursive: true });
+		await writeFile(path, "external writer\n");
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		expect(await readFile(path, "utf8")).toBe("external writer\n");
 	});
 });
 

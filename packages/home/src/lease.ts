@@ -1,6 +1,7 @@
 import { dlopen, FFIType, read } from "bun:ffi";
 import { constants } from "node:fs";
-import { type FileHandle, mkdir, open, readFile } from "node:fs/promises";
+import { type FileHandle, lstat, mkdir, open, readFile, unlink } from "node:fs/promises";
+import { dirname } from "node:path";
 import { homeLayout, type LeaseName } from "./layout";
 
 /**
@@ -16,6 +17,7 @@ const LOCK_NB = 4;
 const F_GETFD = 1;
 const FD_CLOEXEC = 1;
 const MAX_OWNER_BYTES = 4096;
+const PATH_GUARD_MARKER = "gajae-way-path-guard\n";
 
 interface Platform {
 	readonly library: string;
@@ -43,7 +45,7 @@ let libc: Libc | undefined;
 // reachable here until release().
 const heldHandles = new Set<FileHandle>();
 
-function loadLibc(name: LeaseName): Libc {
+function loadLibc(name: string): Libc {
 	if (libc) return libc;
 	const platform = PLATFORMS[process.platform];
 	if (!platform) throw new LeaseError("lease_unsupported", name, "dlopen", process.platform);
@@ -84,7 +86,7 @@ export class LeaseHeldError extends Error {
 export class LeaseError extends Error {
 	constructor(
 		readonly code: "lease_failed" | "lease_unsupported",
-		readonly name: LeaseName,
+		readonly name: string,
 		readonly syscall: string,
 		readonly errno: number | string,
 	) {
@@ -100,7 +102,7 @@ export interface Lease extends AsyncDisposable {
 	release(): Promise<void>;
 }
 
-async function openLeaseFile(path: string, name: LeaseName, lib: Libc, create: boolean): Promise<FileHandle> {
+async function openLeaseFile(path: string, name: string, lib: Libc, create: boolean): Promise<FileHandle> {
 	const flags = constants.O_RDWR | constants.O_NOFOLLOW | lib.platform.oCloexec | (create ? constants.O_CREAT : 0);
 	let handle: FileHandle;
 	try {
@@ -122,7 +124,7 @@ async function openLeaseFile(path: string, name: LeaseName, lib: Libc, create: b
 	}
 }
 
-function tryLock(handle: FileHandle, name: LeaseName, lib: Libc): boolean {
+function tryLock(handle: FileHandle, name: string, lib: Libc): boolean {
 	if (lib.flock(handle.fd, LOCK_EX | LOCK_NB) === 0) return true;
 	const errno = lib.errno();
 	if (errno === lib.platform.ewouldblock) return false;
@@ -208,6 +210,100 @@ export async function acquireLease(home: string, name: LeaseName): Promise<Lease
 		await handle.close();
 		throw error;
 	}
+}
+
+export interface PathGuard extends AsyncDisposable {
+	readonly path: string;
+	/** Unlinks the guarded path when it still names this guard's file, then closes the descriptor. Idempotent. */
+	release(): Promise<void>;
+}
+
+async function readGuardMarker(handle: FileHandle): Promise<boolean> {
+	const buffer = Buffer.alloc(PATH_GUARD_MARKER.length);
+	const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+	return bytesRead === buffer.length && buffer.toString("utf8") === PATH_GUARD_MARKER;
+}
+
+async function writeGuardMarker(handle: FileHandle, path: string): Promise<void> {
+	const bytes = Buffer.from(PATH_GUARD_MARKER);
+	try {
+		await handle.truncate(0);
+		let offset = 0;
+		while (offset < bytes.length) {
+			const { bytesWritten } = await handle.write(bytes, offset, bytes.length - offset, offset);
+			if (bytesWritten === 0) throw new Error("short write");
+			offset += bytesWritten;
+		}
+	} catch (error) {
+		throw new LeaseError("lease_failed", path, "write", (error as NodeJS.ErrnoException).code ?? String(error));
+	}
+}
+
+/**
+ * Transient kernel-flock guard for an arbitrary path (for example a Git
+ * `.lock` path). The path exists while held so a non-cooperating writer that
+ * also relies on exclusive path existence observes contention, and contenders
+ * serialize on the kernel flock. An existing path is only reclaimed when it
+ * carries our marker and no process holds its flock; anything else is locked.
+ * Release unlinks only the inode this guard opened.
+ */
+export async function acquirePathGuard(path: string): Promise<PathGuard | undefined> {
+	const lib = loadLibc(path);
+	try {
+		await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+	} catch (error) {
+		throw new LeaseError("lease_failed", path, "mkdir", (error as NodeJS.ErrnoException).code ?? String(error));
+	}
+	let handle: FileHandle;
+	let existing: boolean;
+	try {
+		handle = await openLeaseFile(path, path, lib, false);
+		existing = true;
+	} catch (error) {
+		if (!(error instanceof LeaseError) || error.syscall !== "open" || error.errno !== "ENOENT") throw error;
+		handle = await openLeaseFile(path, path, lib, true);
+		existing = false;
+	}
+	try {
+		if (!tryLock(handle, path, lib)) {
+			await handle.close();
+			return undefined;
+		}
+		if (existing) {
+			let marked: boolean;
+			try {
+				marked = await readGuardMarker(handle);
+			} catch (error) {
+				throw new LeaseError("lease_failed", path, "read", (error as NodeJS.ErrnoException).code ?? String(error));
+			}
+			if (!marked) {
+				await handle.close();
+				return undefined;
+			}
+		}
+		await writeGuardMarker(handle, path);
+	} catch (error) {
+		await handle.close();
+		throw error;
+	}
+	heldHandles.add(handle);
+	let released = false;
+	const release = async () => {
+		if (released) return;
+		released = true;
+		heldHandles.delete(handle);
+		try {
+			const [opened, current] = await Promise.all([
+				handle.stat().catch(() => undefined),
+				lstat(path).catch(() => undefined),
+			]);
+			if (opened && current && opened.dev === current.dev && opened.ino === current.ino)
+				await unlink(path).catch(() => undefined);
+		} finally {
+			await handle.close();
+		}
+	};
+	return { path, release, [Symbol.asyncDispose]: release };
 }
 
 /** For processes whose only correct response to contention is to exit and let the service manager retry. */

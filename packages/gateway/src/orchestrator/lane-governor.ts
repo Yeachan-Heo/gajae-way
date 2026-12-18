@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, realpathSync, rmSync, statfsSync, statSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { acquirePathGuard, type PathGuard } from "@gajae-gateway/home";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
 import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsession";
@@ -550,12 +551,12 @@ export class LaneGovernor {
 							return skipped;
 						}
 						let gitHome: string | undefined;
-						let releaseBranchLock: (() => Promise<void>) | undefined;
+						let branchGuard: PathGuard | undefined;
 						try {
 							gitHome = await mkdtemp(join(tmpdir(), "lane-reclaim-git-"));
 							const env = isolatedGitEnv(gitHome);
-							releaseBranchLock = await acquireFileLock(branchRefLockPath(repositoryPath, record.lane.branch));
-							if (!releaseBranchLock) {
+							branchGuard = await acquirePathGuard(branchRefLockPath(repositoryPath, record.lane.branch));
+							if (!branchGuard) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=git_locked`, "warn");
 								return skipped;
 							}
@@ -607,7 +608,7 @@ export class LaneGovernor {
 							);
 							return skipped;
 						} finally {
-							await releaseBranchLock?.();
+							await branchGuard?.release();
 							if (gitHome !== undefined) await rm(gitHome, { recursive: true, force: true });
 						}
 					}
@@ -1716,42 +1717,6 @@ function remoteIntegrationUrl(value: string): string | undefined {
 	}
 }
 
-async function isStaleGatewayLock(path: string): Promise<boolean> {
-	try {
-		const content = await readFile(path, "utf8");
-		if (!/^[1-9][0-9]*\n?$/.test(content)) return false;
-		const pid = Number(content.trim());
-		if (!Number.isInteger(pid) || pid === process.pid) return false;
-		try {
-			process.kill(pid, 0);
-			return false;
-		} catch (error) {
-			return typeof error === "object" && error !== null && "code" in error && error.code === "ESRCH";
-		}
-	} catch {
-		return false;
-	}
-}
-
-async function acquireFileLock(path: string): Promise<(() => Promise<void>) | undefined> {
-	await mkdir(dirname(path), { recursive: true });
-	let acquired = false;
-	for (let attempt = 0; attempt < 2 && !acquired; attempt++) {
-		try {
-			await writeFile(path, `${process.pid}\n`, { flag: "wx", mode: 0o600 });
-			acquired = true;
-		} catch (error) {
-			if (typeof error !== "object" || error === null || !("code" in error) || error.code !== "EEXIST") throw error;
-			if (attempt > 0 || !(await isStaleGatewayLock(path))) return undefined;
-			await rm(path, { force: true }).catch(() => undefined);
-		}
-	}
-	if (!acquired) return undefined;
-	return async () => {
-		await rm(path, { force: true }).catch(() => undefined);
-	};
-}
-
 function branchRefLockPath(repositoryPath: string, branch: string): string {
 	const canonicalRepository = realpathSync(repositoryPath);
 	const headsRoot = join(canonicalRepository, "refs", "heads");
@@ -1806,24 +1771,24 @@ async function acquireWorktreeWriterGuard(
 		return { ok: false, reason: "unverifiable" };
 	}
 	locks.push(join(canonicalGitDir, "HEAD.lock"));
-	const releases: (() => Promise<void>)[] = [];
+	const held: PathGuard[] = [];
 	try {
 		for (const lock of locks) {
-			const release = await acquireFileLock(lock);
-			if (!release) {
-				for (const held of releases.reverse()) await held();
+			const guard = await acquirePathGuard(lock);
+			if (!guard) {
+				for (const acquired of held.reverse()) await acquired.release();
 				return { ok: false, reason: "locked" };
 			}
-			releases.push(release);
+			held.push(guard);
 		}
 	} catch (error) {
-		for (const held of releases.reverse()) await held();
+		for (const acquired of held.reverse()) await acquired.release();
 		throw error;
 	}
 	return {
 		ok: true,
 		release: async () => {
-			for (const release of releases.reverse()) await release();
+			for (const acquired of held.reverse()) await acquired.release();
 		},
 	};
 }
