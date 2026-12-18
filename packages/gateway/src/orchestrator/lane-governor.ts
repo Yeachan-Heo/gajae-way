@@ -42,6 +42,8 @@ const UNPROVEN_END_STATES = new Set(["attempt_ended", "terminal_uncertain", "ter
 const RECLAIM_REMOTE_FETCH_TIMEOUT_MS = 10_000;
 /** Strict byte cap for proof Git output; exceeding it fails closed and retains the worktree. */
 const RECLAIM_PROOF_MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
+/** Hard object-storage cap for the proof fetch's disposable repository; exceeding it retains the lane. */
+const RECLAIM_PROOF_MAX_FETCH_BYTES = 64 * 1024 * 1024;
 /** Shared bounds for direct raw worktree reads; exhaustion fails closed and retains the worktree. */
 const RECLAIM_WORKTREE_MAX_BYTES = 16 * 1024 * 1024;
 const RECLAIM_WORKTREE_MAX_ENTRIES = 20_000;
@@ -103,6 +105,7 @@ function reclaimSnapshotKey(record: LaneJobRecord): string {
 		record.reclaimIntentState ?? null,
 		record.reclaimIntentUpdatedAt ?? null,
 		record.reclaimHeadSha ?? null,
+		record.doneHeadSha ?? null,
 		record.lane.branch,
 		record.lane.worktreePath,
 		record.lane.repositoryPath ?? null,
@@ -170,6 +173,7 @@ export interface LaneGovernorOptions {
 	readonly attemptEndedReclaimAfterMs?: number;
 	readonly lowDiskFreeBytes?: number;
 	readonly lowDiskFreeRatio?: number;
+	readonly proofFetchMaxBytes?: number;
 	readonly censusMaxEntries?: number;
 	readonly statfs?: (path: string) => { blocks: number; bavail: number; bsize: number };
 	readonly now?: () => number;
@@ -220,6 +224,7 @@ export class LaneGovernor {
 	readonly #attemptEndedReclaimAfterMs: number;
 	readonly #lowDiskFreeBytes: number;
 	readonly #lowDiskFreeRatio: number;
+	readonly #proofFetchMaxBytes: number;
 	readonly #censusMaxEntries: number;
 	readonly #statfs: NonNullable<LaneGovernorOptions["statfs"]>;
 	#laneDiskSnapshot: LaneDiskSnapshot | null = null;
@@ -258,6 +263,11 @@ export class LaneGovernor {
 		this.#lowDiskFreeRatio = options.lowDiskFreeRatio ?? DEFAULT_WORK_LOW_DISK_FREE_RATIO;
 		if (!Number.isFinite(this.#lowDiskFreeRatio) || this.#lowDiskFreeRatio <= 0 || this.#lowDiskFreeRatio > 1)
 			throw new RangeError("lowDiskFreeRatio must be greater than 0 and at most 1");
+		this.#proofFetchMaxBytes = positiveInteger(
+			options.proofFetchMaxBytes,
+			RECLAIM_PROOF_MAX_FETCH_BYTES,
+			"proofFetchMaxBytes",
+		);
 		this.#now = options.now ?? (() => Date.now());
 		this.#log = options.log ?? ((line, level) => console[level ?? "info"](line));
 	}
@@ -726,14 +736,25 @@ export class LaneGovernor {
 							this.#log(`lane_reclaim_skipped name=${name} reason=reclaim_intent_head_changed`, "warn");
 							return skipped;
 						}
-						if (record.state === "attempt_ended") {
+						const needsLandingProof =
+							record.state === "attempt_ended" || (record.state === "done" && record.doneHeadSha !== headSha);
+						if (needsLandingProof) {
 							// A lane is reclaimable-as-merged only when its work provably landed on
 							// the integration base (issuecomment-6960912321): see #laneMergedIntoBase.
+							// A done lane whose clean HEAD moved past its green-checked SHA (or a
+							// legacy done record with no recorded SHA) gets the same proof before
+							// removal, so a local commit made after completion is never stranded.
 							const merged = await this.#laneMergedIntoBase(name, record, headSha, repositoryPath);
 							if (!merged.ok) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=${merged.reason}`, "warn");
-								if (merged.reason === "work_not_merged_into_base") cacheable = true;
-								return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unprovenLanding: true };
+								cacheable = true;
+								return {
+									reclaimed: false,
+									eligible: false,
+									bytes: 0,
+									dirty: false,
+									unprovenLanding: record.state === "attempt_ended",
+								};
 							}
 						}
 						const filterOverrides = await worktreeFilterOverrides(worktreePath, env);
@@ -1055,12 +1076,18 @@ export class LaneGovernor {
 				maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
 			});
 			if (resolved.exitCode !== 0) return { ok: false, reason: "base_ref_unresolved" };
-			const git = (args: string[], timeoutMs?: number, commandEnv: Record<string, string | undefined> = env) =>
+			const git = (
+				args: string[],
+				timeoutMs?: number,
+				commandEnv: Record<string, string | undefined> = env,
+				limits: { readonly storageLimit?: { readonly directory: string; readonly maxBytes: number } } = {},
+			) =>
 				runGit(["-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", ...args], {
 					cwd,
 					env: commandEnv,
 					maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
 					...(timeoutMs === undefined ? {} : { timeoutMs }),
+					...limits,
 				});
 			const init = await git(["init", "--bare", "--template="]);
 			if (init.exitCode !== 0) return { ok: false, reason: "proof_init_failed" };
@@ -1083,9 +1110,21 @@ export class LaneGovernor {
 						}
 					: env;
 			const fetch = await git(
-				["fetch", "--no-tags", "--no-recurse-submodules", "--", origin, `+${fetchRef}:refs/remotes/origin-fresh/HEAD`],
+				[
+					"-c",
+					"fetch.unpackLimit=0",
+					"-c",
+					"transfer.unpackLimit=0",
+					"fetch",
+					"--no-tags",
+					"--no-recurse-submodules",
+					"--",
+					origin,
+					`+${fetchRef}:refs/remotes/origin-fresh/HEAD`,
+				],
 				RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
 				fetchEnv,
+				{ storageLimit: { directory: cwd, maxBytes: this.#proofFetchMaxBytes } },
 			);
 			if (fetch.exitCode !== 0) return { ok: false, reason: "remote_unreachable" };
 			const base = await git(["rev-parse", "--verify", "--quiet", "refs/remotes/origin-fresh/HEAD^{commit}"]);
@@ -1107,7 +1146,9 @@ export class LaneGovernor {
 				"--no-renames",
 				"--ignore-submodules=none",
 			];
-			const log = ["log", "--format=%x00", "--no-notes", "--diff-merges=off", ...patch];
+			// `git log --patch` omits merge diffs by default on every supported Git
+			// version, leaving merge commits as empty entries without a newer flag.
+			const log = ["log", "--format=%x00", "--no-notes", ...patch];
 			const baseLog = await git([...log, "--no-merges", `${mergeBaseSha}..${baseSha}`]);
 			const laneLog = await git([...log, `${baseSha}..${headSha}`]);
 			if (baseLog.exitCode !== 0 || laneLog.exitCode !== 0) return { ok: false, reason: "git_log_failed" };
@@ -1144,11 +1185,12 @@ export class LaneGovernor {
 			this.#log(`lane_reclaim_merged_check name=${name} lane_commits=${laneCommits.length}`, "info");
 			return { ok: false, reason: "work_not_merged_into_base" };
 		} catch (error) {
-			if (
-				error instanceof ProtocolError &&
-				(error.detail as { readonly reasonCode?: string } | undefined)?.reasonCode === "git_command_output_limit"
-			)
-				return { ok: false, reason: "proof_output_limit" };
+			if (error instanceof ProtocolError) {
+				const reasonCode = (error.detail as { readonly reasonCode?: string } | undefined)?.reasonCode;
+				if (reasonCode === "git_command_output_limit") return { ok: false, reason: "proof_output_limit" };
+				if (reasonCode === "git_command_storage_limit") return { ok: false, reason: "proof_fetch_limit" };
+				if (reasonCode === "git_command_timeout") return { ok: false, reason: "proof_timeout" };
+			}
 			throw error;
 		} finally {
 			await rm(cwd, { recursive: true, force: true });

@@ -531,7 +531,9 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
  * healthy. Extracted so the automation-facing contract is pinned by tests.
  */
 export function cycleExitCode(cycle: OpsCycleResult): number {
-	return cycle.gates.length > 0 ? 1 : 0;
+	// A current gateway emits null until its first lane-disk observation; an
+	// older gateway omits the field (undefined) and is not judged on it.
+	return cycle.gates.length > 0 || cycle.laneDisk === null ? 1 : 0;
 }
 
 export function renderSlo(result: OpsSloResult): string[] {

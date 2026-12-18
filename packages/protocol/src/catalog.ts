@@ -1440,6 +1440,7 @@ export type CycleGateReason =
 	| "monitor_authoring_lost"
 	| "lane_capacity_exhausted"
 	| "lane_disk_headroom"
+	| "lane_disk_unobserved"
 	| "inbound_starved"
 	| "agent_disk_headroom"
 	| "gjc_unverified_version"
@@ -1720,7 +1721,11 @@ export interface OpsCycleResult {
 	readonly contextDiff: ConversationContextDiagnostics;
 	/** Worker-lane census against the configured admission cap. */
 	readonly lanes: { readonly active: number; readonly max: number };
-	/** Worktree disk census from the latest lane-governor maintenance pass; absent from older gateways. */
+	/**
+	 * Worktree disk census from the latest lane-governor maintenance pass.
+	 * `null` means a current gateway has not completed its first observation yet
+	 * (gated as `lane_disk_unobserved`); the field is absent from older gateways.
+	 */
 	readonly laneDisk?: LaneDiskView | null;
 	/** Agent-directory disk headroom; null when no broker agent directory is bound. */
 	readonly agentDisk: AgentDiskView | null;

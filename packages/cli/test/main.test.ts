@@ -1275,7 +1275,16 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 			floorAt: null,
 		},
 		lanes: { active: 0, max: 8 },
-		laneDisk: null,
+		laneDisk: {
+			path: "/var/gajaeway/lanes",
+			totalBytes: 0,
+			reclaimableBytes: 0,
+			filesystemFreeBytes: 1,
+			filesystemTotalBytes: 2,
+			dirtyAttemptEnded: 0,
+			unprovenLandingAttemptEnded: 0,
+			lowFreeDisk: false,
+		},
 		agentDisk: null,
 		brokerAgent: null,
 		slo: { days: [], windows: [], ok: false },
@@ -1547,11 +1556,13 @@ describe("cycle rendering", () => {
 		expect(observed).toContain(`lane_disk: path=${path}`);
 		expect(observed).toContain("dirty_attempt_ended=2");
 		expect(observed).toContain("unproven_landing_attempt_ended=3");
-		// Not observed: gateway could not snapshot
+		// Not observed yet: current gateway snapshot pending; non-healthy, distinct from an older gateway.
 		expect(renderCycle(cycleResult({ laneDisk: null }))).toContain("lane_disk: not observed");
+		expect(cycleExitCode(cycleResult({ laneDisk: null }))).toBe(1);
 		// Unsupported: older gateway during staged update (Finding 1 regression)
 		const olderGateway: OpsCycleResult = { ...cycleResult(), laneDisk: undefined };
 		expect(renderCycle(olderGateway)).toContain("lane_disk: unsupported (restart gateway to upgrade)");
+		expect(cycleExitCode(olderGateway)).toBe(0);
 	});
 
 	test("exit-code contract: gates force exit 1, healthy is exit 0", () => {

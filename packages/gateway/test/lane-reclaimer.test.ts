@@ -217,7 +217,11 @@ function persistJob(
 	paths: Awaited<ReturnType<typeof managedWorktree>>,
 	state: "done" | "attempt_ended" | "awaiting_operator" | "running",
 	updatedAt: number,
-	options: { readonly baselineSha?: string; readonly integrationRef?: string | false } = {},
+	options: {
+		readonly baselineSha?: string;
+		readonly integrationRef?: string | false;
+		readonly doneHeadSha?: string | false;
+	} = {},
 ): LaneJobRecord {
 	const identity = laneJobIdentity(name);
 	const updatedAtIso = new Date(updatedAt).toISOString();
@@ -252,6 +256,10 @@ function persistJob(
 			});
 	}
 	record = { ...record, state, updatedAt: updatedAtIso };
+	if (state === "done" && options.doneHeadSha !== false) {
+		const doneHeadSha = options.doneHeadSha ?? git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		record = { ...record, doneHeadSha };
+	}
 	database.transaction((tx) =>
 		database.work.putLaneJob(tx, {
 			jobId: record.jobId,
@@ -363,6 +371,76 @@ for (const state of ["done", "attempt_ended"] as const) {
 		}
 	});
 }
+
+test("a clean commit made after a done lane completed and unbound is retained unless landing is proven", async () => {
+	const f = await fixture();
+	try {
+		const name = "done-post-completion-commit";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		await addCommit(paths.worktreePath, "commit after completion");
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=work_not_merged_into_base`);
+		// The new HEAD is independently proven landed on the integration base.
+		await pushHead(paths);
+		await squashMergeLaneToBase(paths);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 5 * 60_000 + 1)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("a legacy done lane without a recorded green-checked SHA fails closed for an unpushed commit", async () => {
+	const f = await fixture();
+	try {
+		const name = "done-legacy-unpushed";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY, { doneHeadSha: false });
+		await addCommit(paths.worktreePath, "legacy unpushed commit");
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=work_not_merged_into_base`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("proof fetch storage limit retains the lane and memoizes the failed fetch", async () => {
+	const f = await fixture({ proofFetchMaxBytes: 4096 });
+	try {
+		const name = "proof-fetch-limit";
+		const paths = await managedWorktree(f, name);
+		const tempDir = await mkdtemp(join(tmpdir(), "temp-large-base-"));
+		try {
+			git(["clone", "--quiet", "--shared", paths.upstream, tempDir]);
+			git(["config", "user.name", "Lane Reclaimer Test"], tempDir);
+			git(["config", "user.email", "lane-reclaimer@example.test"], tempDir);
+			await writeFile(join(tempDir, "large.bin"), randomBytes(64 * 1024));
+			git(["add", "large.bin"], tempDir);
+			git(["commit", "-m", "large base commit"], tempDir);
+			git(["push", "--quiet", "origin", "HEAD:refs/heads/main"], tempDir);
+		} finally {
+			await rm(tempDir, { recursive: true, force: true });
+		}
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		const skipLogs = () =>
+			f.logs.filter((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=proof_fetch_limit`)).length;
+		expect(skipLogs()).toBe(1);
+		// Backoff memoization prevents repeating the expensive fetch on the next tick.
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 1_000)).toBe(0);
+		expect(skipLogs()).toBe(1);
+	} finally {
+		await f.close();
+	}
+});
 
 test("a done lane inside its grace period is kept", async () => {
 	const f = await fixture();
@@ -560,9 +638,21 @@ test("a fresh gateway measures headroom before the first lane without a spurious
 	const f = await fixture({ lowDiskFreeBytes: 1, lowDiskFreeRatio: Number.EPSILON });
 	try {
 		await rm(join(f.laneRoot, "lanes"), { recursive: true });
+		const projector = new RuntimeCycleProjector(
+			f.database,
+			{ queueDepth: 0 },
+			{ laneDisk: () => f.governor.laneDiskSnapshot },
+		);
+		const before = projector.project(new Date(NOW));
+		expect(before.gates).toContain("lane_disk_unobserved");
+		expect(before.phase).toBe("degraded");
+		expect(before.laneDisk).toBeNull();
 		await f.governor.reclaimTerminalWorktrees(NOW);
 		expect(f.governor.laneDiskSnapshot?.filesystemFreeBytes).toBeGreaterThan(0);
 		expect(f.governor.laneDiskSnapshot?.lowFreeDisk).toBe(false);
+		const after = projector.project(new Date(NOW));
+		expect(after.gates).not.toContain("lane_disk_unobserved");
+		expect(after.laneDisk).not.toBeNull();
 	} finally {
 		await f.close();
 	}
@@ -782,7 +872,9 @@ test("HTTPS proof fetch reads gateway global config but not worker transport set
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
 		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=remote_unreachable`);
 		git(["config", "--file", config, `url.${paths.upstream}.insteadOf`, upstream], f.directory);
-		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		// The failed proof is memoized with backoff; retry after the backoff expires.
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 1_000)).toBe(0);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 5 * 60_000 + 1)).toBe(1);
 	} finally {
 		if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
 		else process.env.GIT_CONFIG_GLOBAL = previous;

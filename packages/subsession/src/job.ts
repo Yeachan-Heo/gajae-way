@@ -211,6 +211,8 @@ export type LaneJobRecord = {
 	 * and kept through a re-steered attempt so its retries carry over.
 	 */
 	readonly awaitingChecks?: AwaitingChecks;
+	/** Exact HEAD whose green PR checks settled the job into `done`; reclamation requires proof before removing a different HEAD. */
+	readonly doneHeadSha?: string;
 	/** Present only between a failed completion check and the settlement that ends its cycle. */
 	readonly completionCheck?: CompletionCheckState;
 };
@@ -405,6 +407,9 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 	const stalledContinuations = parseCounter(record.stalledContinuations, "stalledContinuations");
 	const escalations = parseEscalations(record.escalations);
 	const awaitingChecks = record.awaitingChecks === undefined ? undefined : parseAwaitingChecks(record.awaitingChecks);
+	const doneHeadSha =
+		record.doneHeadSha === undefined ? undefined : assertFullSha(asString(record.doneHeadSha), "doneHeadSha");
+	if (doneHeadSha !== undefined && record.state !== "done") throw new LaneJobError("doneHeadSha requires a done job");
 	const reclaimedAt =
 		record.reclaimedAt === undefined ? undefined : assertRequiredTimestamp(record.reclaimedAt, "reclaimedAt");
 	const reclaimIntentAt =
@@ -472,6 +477,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		...(integrationRef === undefined ? {} : { integrationRef }),
 		...(integrationUrl === undefined ? {} : { integrationUrl }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
+		...(doneHeadSha === undefined ? {} : { doneHeadSha }),
 		...(completionCheck === undefined ? {} : { completionCheck }),
 	});
 }
@@ -1038,8 +1044,15 @@ export function settleAwaitingChecks(record: LaneJobRecord, at: string, outcome:
 	if (record.state !== "awaiting_checks") {
 		throw new LaneJobError(`${record.jobId} is not awaiting checks`);
 	}
+	const doneHeadSha = record.awaitingChecks?.headSha;
 	const rest = clearAwaitingChecks(record);
-	if (outcome.kind === "passed") return Object.freeze({ ...rest, state: "done", updatedAt: at });
+	if (outcome.kind === "passed")
+		return Object.freeze({
+			...rest,
+			state: "done",
+			...(doneHeadSha === undefined ? {} : { doneHeadSha }),
+			updatedAt: at,
+		});
 	return Object.freeze({
 		...rest,
 		state: outcome.kind === "failed" ? "awaiting_operator" : "attempt_ended",

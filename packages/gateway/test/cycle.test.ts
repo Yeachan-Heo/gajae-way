@@ -55,7 +55,16 @@ function sources(overrides: Partial<RuntimeCycleSources> = {}): RuntimeCycleSour
 		latestCutoverAt: null,
 		addressedSinceCutover: new Set(),
 		agentDisk: null,
-		laneDisk: null,
+		laneDisk: {
+			path: "/var/gajaeway/lanes",
+			totalBytes: 0,
+			reclaimableBytes: 0,
+			filesystemFreeBytes: 1,
+			filesystemTotalBytes: 2,
+			dirtyAttemptEnded: 0,
+			unprovenLandingAttemptEnded: 0,
+			lowFreeDisk: false,
+		},
 		gjcVersion: undefined,
 		monitorTerminalStreak: 0,
 		brokerRespawnChurn: false,
@@ -256,6 +265,35 @@ describe("runtime cycle projection", () => {
 		expect(unobservable.gates).toEqual(["agent_disk_headroom"]);
 		// No broker-bound agent directory (isolated tests): nothing to observe, no gate.
 		expect(projectRuntimeCycle(sources(), generatedAt).agentDisk).toBeNull();
+	});
+
+	test("an unobserved current-gateway lane disk snapshot gates; an older gateway omits the field", () => {
+		const unobserved = projectRuntimeCycle(sources({ laneDisk: null }), generatedAt);
+		expect(unobserved.gates).toEqual(["lane_disk_unobserved"]);
+		expect(unobserved.phase).toBe("degraded");
+		expect(unobserved.laneDisk).toBeNull();
+		const older = projectRuntimeCycle(sources({ laneDisk: undefined }), generatedAt);
+		expect(older.gates).toEqual([]);
+		expect("laneDisk" in older).toBe(false);
+		const healthy = projectRuntimeCycle(sources(), generatedAt);
+		expect(healthy.gates).toEqual([]);
+		expect(healthy.laneDisk?.lowFreeDisk).toBe(false);
+		const low = projectRuntimeCycle(
+			sources({
+				laneDisk: {
+					path: "/var/gajaeway/lanes",
+					totalBytes: 1,
+					reclaimableBytes: 0,
+					filesystemFreeBytes: 1,
+					filesystemTotalBytes: 10,
+					dirtyAttemptEnded: 0,
+					unprovenLandingAttemptEnded: 0,
+					lowFreeDisk: true,
+				},
+			}),
+			generatedAt,
+		);
+		expect(low.gates).toEqual(["lane_disk_headroom"]);
 	});
 
 	test("observeAgentDisk reads filesystem headroom without touching the directory", () => {
