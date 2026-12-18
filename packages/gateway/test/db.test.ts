@@ -359,6 +359,30 @@ test("schema 51 fences native continuous checkpoint state and preserves open eve
 	}
 });
 
+test("schema 55 is a marker-only fence for operator-retry provenance", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const store = await Store.open(path);
+		expect(store.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		store.core.metaSet("monitor_operator_retry:event-1", "2030-01-01T00:00:00.000Z");
+		store.close();
+		const raw = new Database(path);
+		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
+		raw.exec("DELETE FROM schema_migrations WHERE version = 55");
+		raw.close();
+		const upgraded = await Store.open(path);
+		try {
+			expect(upgraded.schemaVersion).toBe(55);
+			expect(upgraded.core.metaGet("monitor_operator_retry:event-1")).toBe("2030-01-01T00:00:00.000Z");
+		} finally {
+			upgraded.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("refuses a database from a newer schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-db-"));
 	const path = join(directory, "gateway.db");
