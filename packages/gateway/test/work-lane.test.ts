@@ -11607,7 +11607,8 @@ exec ${realGit} "$@"
 		expect(retired.retired).toBe(false);
 		if (!retired.retired) {
 			expect(retired.reason).toContain("cannot verify that lane commits exist in a surviving repository");
-			expect(retired.reason).toContain("timed out");
+			// A slow runner can spend the whole budget before the fetch starts; either way the hang is bounded.
+			expect(retired.reason).toMatch(/timed out|proof time budget exhausted/);
 		}
 		expect(elapsed).toBeLessThan(3_000);
 		expectRetireRefusedIntact(f, name, before);
