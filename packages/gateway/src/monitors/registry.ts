@@ -267,7 +267,7 @@ export class MonitorRegistry {
 		const procedureFiles = spec.procedureFiles?.length ? spec.procedureFiles.map((file) => file.trim()) : undefined;
 		const reportTo = spec.reportTo !== undefined ? spec.reportTo : defaultReportTo(spec.channelTarget);
 		const publication = spec.publication ?? legacyPublication(spec.channelTarget);
-		const record: MonitorRecord = {
+		const record: Omit<MonitorRecord, "createdAt"> = {
 			...spec,
 			trigger,
 			monitorId: crypto.randomUUID(),
@@ -279,14 +279,14 @@ export class MonitorRegistry {
 			procedureFiles,
 			reportTo,
 			publication,
-			createdAt,
 		};
 		const publicationJson = spec.publication ? JSON.stringify(spec.publication) : null;
-		this.#database.transaction((tx) => {
+		// Slot admission clamps to the persisted timestamp, including the first millisecond.
+		const persistedCreatedAt = this.#database.transaction((tx) => {
 			const reportToKey = monitorReportToMetaKey(record.monitorId);
 			const provenanceKey = monitorReportToProvenanceMetaKey(record.monitorId);
 			if (record.continuousCoverage) this.#database.core.metaSet(coverageEnabledKey(record.monitorId), "true");
-			this.#database.monitors.create(tx, {
+			const insertedAt = this.#database.monitors.create(tx, {
 				id: record.monitorId,
 				name: record.name,
 				triggerJson: JSON.stringify(record.trigger),
@@ -302,7 +302,6 @@ export class MonitorRegistry {
 				procedureFilesJson: procedureFiles ? JSON.stringify(procedureFiles) : null,
 				publicationJson,
 				changeOnlyPolicy: record.changeOnlyPolicy,
-				createdAt: record.createdAt,
 			});
 			if (spec.reportTo !== undefined) {
 				this.#database.core.metaSet(reportToKey, JSON.stringify(spec.reportTo));
@@ -328,8 +327,9 @@ export class MonitorRegistry {
 				);
 				this.#database.core.metaSet(monitorWatcherMetaKey(record.monitorId), JSON.stringify(states));
 			}
+			return insertedAt;
 		});
-		return record;
+		return { ...record, createdAt: persistedCreatedAt };
 	}
 	list(): MonitorRecord[] {
 		return this.#scan().records;
