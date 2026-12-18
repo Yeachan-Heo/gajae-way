@@ -11,6 +11,7 @@ import {
 	sweepControl,
 	sweepHandOn,
 } from "../src/orchestrator/sweep-limiter";
+import { TailCapacityError, type TailHandle } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort } from "./session-port.fake";
 
@@ -1601,6 +1602,149 @@ test("one recovery failure still runs observer discovery and keeps the autonomou
 		() => logs.some((line) => line.startsWith("agent_run_notice_enqueued ")),
 		"autonomous run end notice was not enqueued",
 	);
+});
+
+test("observer snapshot: repeated same-host starts refresh the idle completion fence", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	const logs: string[] = [];
+	const noticeTimers: Array<() => void> = [];
+	let clock = 1_000_000;
+	await manager!.stop();
+	manager = newManager(port, {
+		now: () => clock,
+		log: (line) => logs.push(line),
+		setTimeout: (work, delayMs) => {
+			if (delayMs === 3_000) {
+				noticeTimers.push(work);
+				return work;
+			}
+			return setTimeout(work, delayMs);
+		},
+	});
+	port.setSessionState(sessionId, { live: true });
+	port.setHostIncarnation(sessionId, "host-a");
+	port.setActivity(sessionId, "working");
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer was not attached before the snapshot wait").toBeDefined();
+	// Run A starts, then its end is missed. Run B starts on the same host before
+	// A's idle checkpoint is visible; B's active heartbeat is still pending.
+	clock = 1_000_100;
+	tail!.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false });
+	await eventually(
+		() => logs.filter((line) => line.startsWith("agent_run_autonomous_start ")).length === 1,
+		"first start was not observed",
+	);
+	clock = 1_000_300;
+	tail!.emit({ kind: "agent_start", rawKind: "agent_start", payload: {}, idle: false, steerEcho: false });
+	await eventually(
+		() => logs.filter((line) => line.startsWith("agent_run_autonomous_start ")).length === 2,
+		"second start was not observed",
+	);
+	port.setActivity(sessionId, "idle", 1_000_200);
+	gate.resolve();
+	await recovering;
+	// A's idle checkpoint predates B's start, so it cannot synthesize B's end.
+	expect(noticeTimers).toHaveLength(0);
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(false);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeUndefined();
+	// The actual end still completes normally through the live observer.
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(() => noticeTimers.length === 1, "actual run end was not observed");
+	expect(logs.some((line) => line.startsWith("agent_run_autonomous_end "))).toBe(true);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+});
+
+test("observer snapshot: prearming does not evict an active session beyond tail capacity", async () => {
+	const port = new CountingReadPort();
+	const origins = await restartIdlePopulation(port, 2);
+	const [activeSession, idleSession] = port.sends.map((send) => send.sessionId);
+	port.setSessionState(activeSession!, { live: true });
+	port.setHostIncarnation(activeSession!, "host-a");
+	port.setActivity(activeSession!, "working");
+	port.setSessionState(idleSession!, { live: true });
+	port.setActivity(idleSession!, "idle");
+	const open: TailHandle[] = [];
+	port.availableTailSlots = () => Math.max(0, 1 - open.length);
+	const attachTail = port.attachTail.bind(port);
+	port.attachTail = async (input) => {
+		if (open.length >= 1) {
+			if (input.priority === "passive") throw new TailCapacityError();
+			const evicted = open.shift();
+			await evicted?.close();
+		}
+		const handle = await attachTail(input);
+		open.push(handle);
+		const close = handle.close.bind(handle);
+		handle.close = async () => {
+			const index = open.indexOf(handle);
+			if (index !== -1) open.splice(index, 1);
+			await close();
+		};
+		return handle;
+	};
+	let lists = 0;
+	port.observerSnapshot = async () => {
+		lists++;
+		// If a delayed snapshot had run, the already-active run would end during it.
+		port.setActivity(activeSession!, "idle", Date.now());
+		return new Map();
+	};
+	await manager!.recover();
+	// Prearming cannot fit every eligible binding, so recovery uses exact probes
+	// without opening a snapshot wait or evicting an observer for another origin.
+	expect(lists).toBe(0);
+	expect(readsFor(port, activeSession!)).toContain(`liveness:${activeSession}`);
+	const tail = port.tailsOf(activeSession!).at(-1);
+	expect(tail, "exact recovery did not retain the active observer").toBeDefined();
+	port.setActivity(activeSession!, "idle", Date.now());
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origins[0]!.key}`) !== undefined,
+		"active run end was lost after capacity-constrained recovery",
+	);
+});
+
+test("observer snapshot: a lost discovery tail retains pending discovery on stale idle", async () => {
+	const port = new CountingReadPort();
+	await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	const logs: string[] = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	port.setSessionState(sessionId, { live: true });
+	port.setHostIncarnation(sessionId, "host-a");
+	port.setActivity(sessionId, "working");
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer was not attached before the snapshot wait").toBeDefined();
+	await tail!.close();
+	port.setActivity(sessionId, "idle", Date.now());
+	gate.resolve();
+	await recovering;
+	// The tail was lost before exact discovery saw a stale idle host; no
+	// completion evidence exists, so discovery stays pending instead of settling.
+	expect(
+		logs.some((line) => line.includes("agent_run_observer_closed") && line.includes("reason=discovery_settled")),
+	).toBe(false);
 });
 
 test("automatic reset retains sweep scope only for retired-host reads", async () => {

@@ -2026,17 +2026,40 @@ export class PersonaSessionManager {
 		// Capture bindings before the read; an epoch or broker change makes the hint
 		// unusable. This local snapshot is discarded at the end of this pass.
 		const bindings = new Map(actors.map((actor) => [actor.originKey, actor.observerDiscoveryBinding()]));
+		const eligible = actors.filter((actor) => bindings.get(actor.originKey) !== undefined);
 		// Attach inactive discovery observers before the global snapshot wait: an
 		// autonomous run that ends while the list is in flight must leave durable
 		// lifecycle-end provenance rather than disappear before an observer exists.
-		for (const actor of actors) {
-			if (!bindings.get(actor.originKey)) continue;
-			await actor.enqueue(async () => await actor.armObserverDiscovery());
+		// Prearming is passive: it only consumes free tail slots, never evicts an
+		// existing observer. If every eligible binding cannot be prearmed without
+		// eviction, fall back to exact per-actor recovery for this pass instead of
+		// delaying probes behind a snapshot.
+		let snapshotEnabled = eligible.length > 0;
+		if (snapshotEnabled) {
+			const available = this.#port.availableTailSlots?.();
+			if (available !== undefined && eligible.length > available) {
+				snapshotEnabled = false;
+			} else {
+				let prearmFailed = false;
+				for (const actor of eligible) {
+					const outcome = await actor.enqueue(async () => await actor.armObserverDiscovery());
+					if (outcome === "capacity" || outcome === "failed") {
+						prearmFailed = true;
+						break;
+					}
+				}
+				snapshotEnabled = !prearmFailed;
+			}
+		}
+		if (eligible.length > 0 && !snapshotEnabled) {
+			for (const actor of actors) {
+				await actor.enqueue(async () => await actor.closePassiveDiscoveryObserver("discovery_deferred"));
+			}
 		}
 		const generation = this.brokerGeneration;
 		let discoveryFailure: { readonly error: unknown } | undefined;
 		try {
-			const inactive = [...bindings.values()].some(Boolean)
+			const inactive = snapshotEnabled
 				? await this.#sweep.run(async () => await this.#port.observerSnapshot?.(), {
 						slotAcquireTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
 					})
@@ -5449,26 +5472,34 @@ class OriginActor {
 	}
 
 	/** Attach an inactive discovery observer before the global snapshot waits, so a run ending during it is observed. */
-	async armObserverDiscovery(): Promise<void> {
-		if (this.#current || this.#stopped || this.#observer) return;
+	async armObserverDiscovery(): Promise<"attached" | "capacity" | "failed" | "skipped"> {
+		if (this.#current || this.#stopped || this.#observer) return "skipped";
 		const binding = this.observerDiscoveryBinding();
-		if (!binding) return;
+		if (!binding) return "skipped";
 		this.#armObserver(binding.sessionId, binding.epoch, undefined, "discovery", false);
 		const observer = this.#observer as AgentRunObserver | undefined;
-		if (!observer || observer.sessionId !== binding.sessionId || observer.epoch !== binding.epoch) return;
+		if (!observer || observer.sessionId !== binding.sessionId || observer.epoch !== binding.epoch) return "skipped";
 		observer.discovery = true;
 		try {
-			const tail = await this.#attachTail(binding.sessionId, binding.epoch, false, true);
+			const tail = await this.#attachTail(binding.sessionId, binding.epoch, false, true, true);
 			if ((this.#observer as AgentRunObserver | undefined) === observer && !observer.tail) {
 				observer.tail = tail;
 				tail.setObserving(true);
-			} else await tail.close();
+				return "attached";
+			}
+			await tail.close();
+			return "skipped";
 		} catch (error) {
 			this.#manager.log(
 				`agent_run_observer_lost origin=${this.originKey} session=${binding.sessionId} reason=discovery_attach detail=${safeDiagnostic(error)}`,
 				"warn",
 			);
+			return error instanceof TailCapacityError ? "capacity" : "failed";
 		}
+	}
+
+	async closePassiveDiscoveryObserver(reason: string): Promise<void> {
+		await this.#closeDiscoveryObserver(reason);
 	}
 
 	async #closeDiscoveryObserver(reason: string): Promise<void> {
@@ -5497,12 +5528,21 @@ class OriginActor {
 
 	#recordObserverDiscoveryActive(sessionId: string, epoch: number, activeAt: number, hostIncarnation?: string): void {
 		if (!this.#observerDiscoveryPending || this.#observerDiscoveryTurnSerial !== this.#turnSerial) return;
-		if (this.#observerDiscoveryActive?.sessionId === sessionId && this.#observerDiscoveryActive.epoch === epoch) {
+		const existing = this.#observerDiscoveryActive;
+		if (existing?.sessionId === sessionId && existing.epoch === epoch) {
 			if (
-				this.#observerDiscoveryActive.generation === this.#manager.brokerGeneration &&
-				this.#observerDiscoveryActive.hostIncarnation === hostIncarnation
-			)
+				existing.generation === this.#manager.brokerGeneration &&
+				existing.turnSerial === this.#turnSerial &&
+				existing.hostIncarnation === hostIncarnation
+			) {
+				// A distinct observed start refreshes the completion fence even on the
+				// same host; active observation samples only move it forward.
+				this.#observerDiscoveryActive = {
+					...existing,
+					activeAt: Math.max(existing.activeAt, activeAt),
+				};
 				return;
+			}
 		}
 		this.#observerDiscoveryActive = {
 			sessionId,
@@ -5548,7 +5588,9 @@ class OriginActor {
 			discoverySince !== undefined &&
 			discoveryTurnSerial === this.#turnSerial &&
 			activity.at >= discoverySince &&
-			activity.at >= (this.#observerDiscoveryActive?.activeAt ?? activity.at) &&
+			// Completion must be strictly newer than the latest observed start or
+			// active checkpoint; an equal stamp cannot distinguish two runs.
+			activity.at > (this.#observerDiscoveryActive?.activeAt ?? activity.at) &&
 			this.#hasObserverDiscoveryActiveEvidence(binding, live)
 		);
 	}
@@ -5706,6 +5748,22 @@ class OriginActor {
 				}
 			}
 			if (!jobs && !active && !completedWhileDiscovering && !owedHere) {
+				const discoveryObserver = this.#observer;
+				if (
+					discoveryObserver?.discovery === true &&
+					(discoveryObserver.active === true ||
+						discoveryObserver.lost === true ||
+						discoveryObserver.tail === undefined ||
+						discoveryObserver.tail.connectionEpoch === undefined)
+				) {
+					// A newer observed run may still be active behind a stale idle
+					// checkpoint, or a lost/disconnected discovery tail may have missed
+					// its end. Neither is completion evidence: retain pending discovery
+					// until an actual end is observed (closing a stale passive handle so
+					// a later pass can rearm it).
+					await this.#closeDiscoveryObserver("discovery_pending");
+					return false;
+				}
 				await this.#closeDiscoveryObserver("discovery_settled");
 				return true;
 			}
@@ -6281,7 +6339,13 @@ class OriginActor {
 		);
 	}
 
-	async #attachTail(sessionId: string, epoch: number, retired: boolean, observing = false): Promise<TailHandle> {
+	async #attachTail(
+		sessionId: string,
+		epoch: number,
+		retired: boolean,
+		observing = false,
+		passive = false,
+	): Promise<TailHandle> {
 		if (this.#observer && (this.#observer.sessionId !== sessionId || this.#observer.epoch !== epoch))
 			await this.#closeObserver("binding_changed");
 		if (!retired && !observing) this.#fenceObserverDiscovery();
@@ -6300,7 +6364,7 @@ class OriginActor {
 			brokerGeneration: generation,
 			repo: this.#manager.repo,
 			originKey: this.originKey,
-			priority: retired || observing ? "retired" : "current",
+			priority: passive ? "passive" : retired || observing ? "retired" : "current",
 			onObserverLifecycle: retired
 				? undefined
 				: async (kind, correlated) => {

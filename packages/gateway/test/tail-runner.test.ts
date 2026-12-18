@@ -4,6 +4,7 @@ import {
 	MAX_RELAY_REQUEST_FRAME_BYTES,
 	RelayClosedError,
 	RelayPayloadTooLargeError,
+	TailCapacityError,
 	TailRunner,
 } from "../src/orchestrator/tail-runner";
 import { scriptedRelay } from "./session-port.fake";
@@ -90,4 +91,21 @@ test("request frames enforce the UTF-8 byte limit before writing and keep the re
 	});
 	expect(relay.requests.map((request) => request.operation)).toEqual(["boundary", "small"]);
 	await handle.close();
+});
+
+test("passive observer attach uses only free capacity and never evicts an existing handle", async () => {
+	const relay = scriptedRelay(async () => ({ ok: true }));
+	const runner = new TailRunner({ stream: relay.spawn, repo: "/tmp", maxTailProcesses: 1 });
+	const existing = await runner.attach({ sessionId: "existing", brokerGeneration: 0, repo: "/tmp" });
+	existing.setObserving(true);
+	expect(runner.availableSlots).toBe(0);
+	await expect(
+		runner.attach({ sessionId: "passive", brokerGeneration: 0, repo: "/tmp", priority: "passive" }),
+	).rejects.toBeInstanceOf(TailCapacityError);
+	expect(runner.activeCount).toBe(1);
+	expect(existing.connectionEpoch).toBeDefined();
+	// Current work can still capacity-evict the observer, preserving the old bound.
+	const current = await runner.attach({ sessionId: "current", brokerGeneration: 0, repo: "/tmp" });
+	expect(runner.activeCount).toBe(1);
+	await current.close();
 });

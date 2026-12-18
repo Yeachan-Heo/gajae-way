@@ -160,6 +160,8 @@ export interface SessionPort {
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
 	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
 	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
+	/** Free tail slots available without evicting or waiting; undefined means unknown/unbounded. */
+	availableTailSlots?(): number;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
@@ -1328,6 +1330,10 @@ export class BrokerSessionPort implements SessionPort {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return undefined;
 		}
+	}
+
+	availableTailSlots(): number {
+		return this.#tailRunner.availableSlots;
 	}
 
 	async inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined> {
