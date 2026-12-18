@@ -1814,7 +1814,9 @@ export class PersonaSessionManager {
 		}
 		if (this.#hostReplacementAdmissionOwner !== undefined && this.#hostReplacementAdmissionOwner !== requester)
 			return { admitted: false, live: live.length };
-		const idle = live.filter((actor) => actor.hostIdle).sort((a, b) => a.hostLastActiveAt - b.hostLastActiveAt);
+		const idle = live
+			.filter((actor) => actor.hostIdleCandidate)
+			.sort((a, b) => a.hostLastActiveAt - b.hostLastActiveAt);
 		if (reservation === undefined && idle.length > 0) {
 			this.#hostAdmissionReservations.set(requester, "replacement");
 			this.#hostReplacementAdmissionOwner = requester;
@@ -1870,7 +1872,7 @@ export class PersonaSessionManager {
 		if (this.#stopped) return 0;
 		await this.#sweepActors("observer", [...this.#actors.values()], async (actor) => await actor.sweepObserver(now));
 		const stale = [...this.#actors.values()].filter(
-			(actor) => actor.hostIdle && now - actor.hostLastActiveAt >= this.#hostIdleRetireMs,
+			(actor) => actor.hostIdleCandidate && now - actor.hostLastActiveAt >= this.#hostIdleRetireMs,
 		);
 		// Idle retirement reads the host's running jobs before ending it: sweep reads too.
 		let retired = 0;
@@ -2530,6 +2532,8 @@ class OriginActor {
 	#recoveryScanned = false;
 	/** Set during recovery until observer discovery runs, so dispatch cannot outrun it. */
 	#observerDiscoveryPending = false;
+	/** Snapshot membership deferred exact observer discovery; retirement may demand that read. */
+	#observerDiscoverySnapshotSkipped = false;
 	/**
 	 * Observation start for an origin that was idle when recovery began. A host
 	 * that becomes idle at or after this stamp completed an autonomous run while
@@ -2582,12 +2586,10 @@ class OriginActor {
 	}
 
 	/**
-	 * An available idle host with no turn in flight, nothing retired, no pending
-	 * observer discovery, and nothing about to dispatch. Pending discovery can
-	 * still hide an autonomous run on an otherwise idle host, so that host is not
-	 * eligible for capacity replacement or idle retirement.
+	 * An available idle host with no turn in flight, nothing retired, and nothing
+	 * about to dispatch, before the pending-discovery gate is applied.
 	 */
-	get hostIdle(): boolean {
+	#hostIdleBase(): boolean {
 		return (
 			this.#manager.brokerAvailable &&
 			this.#hostSessionId !== undefined &&
@@ -2595,12 +2597,30 @@ class OriginActor {
 			this.#state === "idle" &&
 			this.#current === undefined &&
 			this.#retired.size === 0 &&
-			!this.#observerDiscoveryPending &&
 			!this.#observer?.active &&
 			this.#observer?.firstEndAt === undefined &&
 			!this.#stopped &&
 			!this.#hostOwesReport()
 		);
+	}
+
+	/**
+	 * An available idle host with no turn in flight, nothing retired, no pending
+	 * observer discovery, and nothing about to dispatch. Pending discovery can
+	 * still hide an autonomous run on an otherwise idle host, so that host is not
+	 * eligible for capacity replacement or idle retirement.
+	 */
+	get hostIdle(): boolean {
+		return this.#hostIdleBase() && !this.#observerDiscoveryPending;
+	}
+
+	/**
+	 * Otherwise idle, with exact verification deferred only by a completed
+	 * snapshot pass. Retirement calls exact discovery before treating it as idle
+	 * or signaling its host, so a same-session resume is observed first.
+	 */
+	get hostIdleCandidate(): boolean {
+		return this.#hostIdleBase() && (!this.#observerDiscoveryPending || this.#observerDiscoverySnapshotSkipped);
 	}
 
 	/**
@@ -2641,7 +2661,17 @@ class OriginActor {
 	 * background jobs is left alone; ending it would lose them.
 	 */
 	async retireIdleHost(reason: HostRetireReason, wakeWaiter = true): Promise<boolean> {
-		if (!this.hostIdle || this.#manager.stopped) return false;
+		if (!this.hostIdleCandidate || this.#manager.stopped) return false;
+		if (this.#observerDiscoveryPending) {
+			if (!this.#observerDiscoverySnapshotSkipped) return false;
+			// Snapshot membership is only a discovery hint: a separate client can
+			// resume this same session after the list was captured. Verify exact
+			// liveness/activity before treating the host as idle or signaling it.
+			const verified = await this.recoverObserver();
+			if (!verified) return false;
+			this.clearObserverDiscoveryPending();
+		}
+		if (!this.hostIdle) return false;
 		const sessionId = this.#hostSessionId;
 		if (sessionId === undefined) return false;
 		if (this.#manager.database.inbox.pendingOldest(this.originKey)) return false;
@@ -5291,6 +5321,9 @@ class OriginActor {
 
 	markObserverDiscoveryPending(): void {
 		const binding = this.observerDiscoveryBinding();
+		// A new discovery pass takes over; retirement waits for its snapshot again
+		// instead of demanding exact verification while the list is in flight.
+		this.#observerDiscoverySnapshotSkipped = false;
 		// A discovery unit that was deferred leaves the original observation start
 		// in place: a run may have completed against that earlier window.
 		if (
@@ -5310,6 +5343,7 @@ class OriginActor {
 
 	clearObserverDiscoveryPending(): void {
 		this.#observerDiscoveryPending = false;
+		this.#observerDiscoverySnapshotSkipped = false;
 		this.#observerDiscoverySince = undefined;
 		this.#observerDiscoveryCompleted = undefined;
 	}
@@ -5411,8 +5445,13 @@ class OriginActor {
 		// Snapshot completion is only a reason not to skip exact discovery: current
 		// liveness, activity and running jobs are revalidated below before any
 		// completion is synthesized or persisted. A session that resumed into new
-		// work after the list was captured must be observed, not closed.
-		if (skipDiscovery && !snapshotCompletion && !owedHere && this.observerDiscoveryBinding()) return true;
+		// work after the list was captured must be observed, not closed. Skipping
+		// from snapshot membership alone is not verification, so it keeps the
+		// pending fence until an exact read settles it.
+		if (skipDiscovery && !snapshotCompletion && !owedHere && this.observerDiscoveryBinding()) {
+			this.#observerDiscoverySnapshotSkipped = true;
+			return false;
+		}
 		const discoverySince = this.#observerDiscoverySince;
 		const discoveryTurnSerial = this.#observerDiscoveryTurnSerial;
 		try {

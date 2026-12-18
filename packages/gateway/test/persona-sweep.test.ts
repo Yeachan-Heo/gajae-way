@@ -461,6 +461,73 @@ test("observer snapshot: pending discovery clears so capacity replacement can re
 	expect(port.closes.map((close) => close.sessionId)).toContain(first.sessionId);
 });
 
+test("observer snapshot: stale inactive snapshot does not retire a same-session resume before exact verification", async () => {
+	const port = new CountingReadPort();
+	const { first, advanceClock } = await liveIdleOrigin(port, { maxLiveHosts: 1, hostIdleRetireMs: 150_000 });
+	advanceClock(30_000);
+	port.resetCounts();
+	const staleSnapshot = inactiveSnapshot([first.sessionId], 1);
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return staleSnapshot;
+	};
+	const recovering = manager!.recover();
+	await eventually(() => listing, "snapshot did not start");
+	// A separate GJC client resumes the same session on a new host incarnation
+	// while recovery is still consuming the snapshot, keeping session ID, epoch
+	// and broker generation unchanged.
+	port.setSessionState(first.sessionId, { live: true });
+	port.setHostIncarnation(first.sessionId, "resumed-host");
+	port.setActivity(first.sessionId, "working");
+	gate.resolve();
+	await recovering;
+	// Snapshot membership skipped discovery but kept the pending fence.
+	expect(readsFor(port, first.sessionId)).not.toContain(`liveness:${first.sessionId}`);
+	const tailsBefore = port.tailsOf(first.sessionId).length;
+	expect(await manager!.sweepIdleHosts()).toBe(0);
+	// Retirement demand performs exact verification, observing the active host.
+	expect(readsFor(port, first.sessionId)).toContain(`liveness:${first.sessionId}`);
+	expect(port.tailsOf(first.sessionId).length).toBeGreaterThan(tailsBefore);
+	expect(port.closes.map((close) => close.sessionId)).not.toContain(first.sessionId);
+	advanceClock(150_000);
+	expect(await manager!.sweepIdleHosts()).toBe(0);
+	expect(port.closes.map((close) => close.sessionId)).not.toContain(first.sessionId);
+});
+
+test("observer snapshot: stale inactive snapshot does not let capacity replacement terminate a same-session resume", async () => {
+	const port = new CountingReadPort();
+	const { first } = await liveIdleOrigin(port, { maxLiveHosts: 1 });
+	port.resetCounts();
+	const staleSnapshot = inactiveSnapshot([first.sessionId], 1);
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return staleSnapshot;
+	};
+	const recovering = manager!.recover();
+	await eventually(() => listing, "snapshot did not start");
+	port.setSessionState(first.sessionId, { live: true });
+	port.setHostIncarnation(first.sessionId, "resumed-host");
+	port.setActivity(first.sessionId, "working");
+	gate.resolve();
+	await recovering;
+	expect(readsFor(port, first.sessionId)).not.toContain(`liveness:${first.sessionId}`);
+	const tailsBefore = port.tailsOf(first.sessionId).length;
+	const b = sweepOrigin(1);
+	enqueueAt(b, "b1", "from b");
+	await manager!.notifyInbound(b.key);
+	expect(manager!.admissionHold(b.key)).toBe("host_capacity");
+	expect(readsFor(port, first.sessionId)).toContain(`liveness:${first.sessionId}`);
+	expect(port.tailsOf(first.sessionId).length).toBeGreaterThan(tailsBefore);
+	expect(port.sends).toHaveLength(1);
+	expect(port.closes.map((close) => close.sessionId)).not.toContain(first.sessionId);
+});
+
 test("observer snapshot: run ending during delayed snapshot discovery keeps the autonomous-run notice", async () => {
 	const port = new CountingReadPort();
 	await restartIdlePopulation(port, 1);
