@@ -371,7 +371,10 @@ test("a dirty stale attempt_ended lane is kept, logged, and exposed in health", 
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
 		expect(existsSync(paths.worktreePath)).toBe(true);
 		expect(f.logs).toContain("lane_reclaim_skipped name=ended-dirty reason=dirty");
-		expect(f.governor.laneDiskSnapshot).toMatchObject({ dirtyAttemptEnded: 1 });
+		expect(f.governor.laneDiskSnapshot).toMatchObject({
+			dirtyAttemptEnded: 1,
+			unprovenLandingAttemptEnded: 0,
+		});
 		const health = new RuntimeCycleProjector(
 			f.database,
 			{ queueDepth: 0 },
@@ -384,8 +387,70 @@ test("a dirty stale attempt_ended lane is kept, logged, and exposed in health", 
 			totalBytes: expect.any(Number),
 			reclaimableBytes: 0,
 			dirtyAttemptEnded: 1,
+			unprovenLandingAttemptEnded: 0,
 		});
 	} finally {
+		await f.close();
+	}
+});
+
+test("a stale lane with an index-only staged change is retained as dirty", async () => {
+	const f = await fixture();
+	try {
+		const paths = await managedWorktree(f, "staged-only");
+		const readme = join(paths.worktreePath, "README.md");
+		await writeFile(readme, "staged change\n");
+		git(["add", "README.md"], paths.worktreePath);
+		// Restore worktree bytes to HEAD while the index keeps the staged blob.
+		await writeFile(readme, "seed\n");
+		expect(git(["status", "--porcelain"], paths.worktreePath)).toBe("MM README.md\n");
+		persistJob(f.database, "staged-only", paths, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(f.logs).toContain("lane_reclaim_skipped name=staged-only reason=dirty");
+		expect(f.governor.laneDiskSnapshot).toMatchObject({
+			dirtyAttemptEnded: 1,
+			unprovenLandingAttemptEnded: 0,
+		});
+		expect(await readFile(readme, "utf8")).toBe("seed\n");
+		expect(git(["show", ":README.md"], paths.worktreePath)).toBe("staged change\n");
+		expect(savedJob(f.database, "staged-only").reclaimedAt).toBeUndefined();
+	} finally {
+		await f.close();
+	}
+});
+
+test("a write after the final cleanliness check is refused by non-forced removal", async () => {
+	const f = await fixture();
+	const originalPath = process.env.PATH;
+	try {
+		const paths = await managedWorktree(f, "late-writer");
+		persistJob(f.database, "late-writer", paths, "done", NOW - DAY - 1);
+		const realGit = Bun.which("git");
+		expect(realGit).toBeString();
+		const wrapperDirectory = join(f.directory, "git-wrapper");
+		await mkdir(wrapperDirectory);
+		const quotedGit = realGit!.replaceAll("'", "'\\''");
+		const quotedTarget = paths.worktreePath.replaceAll("'", "'\\''");
+		const wrapper = join(wrapperDirectory, "git");
+		await writeFile(
+			wrapper,
+			`#!/bin/sh\nis_remove=0\ntarget=""\nprevious=""\nfor argument in "$@"; do\n  if [ "$previous" = "worktree" ] && [ "$argument" = "remove" ]; then is_remove=1; fi\n  if [ "$previous" = "--" ]; then target="$argument"; fi\n  previous="$argument"\ndone\nif [ "$is_remove" = "1" ] && [ "$target" = '${quotedTarget}' ]; then\n  printf 'late write\\n' > "$target/late-writer.txt"\nfi\nexec '${quotedGit}' "$@"\n`,
+		);
+		await chmod(wrapper, 0o755);
+		process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(await readFile(join(paths.worktreePath, "late-writer.txt"), "utf8")).toBe("late write\n");
+		expect(savedJob(f.database, "late-writer").reclaimedAt).toBeUndefined();
+		expect(
+			f.logs.some((line) => line.startsWith("lane_reclaim_failed name=late-writer reason=git_worktree_remove_failed")),
+		).toBe(true);
+	} finally {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
 		await f.close();
 	}
 });
@@ -402,6 +467,19 @@ test("a clean stale attempt_ended lane with an unpushed HEAD is kept and reporte
 		// Fail closed: a commit that exists only in the worktree is not on the
 		// integration base, so the merged signal refuses regardless of push state.
 		expect(f.logs).toContain("lane_reclaim_skipped name=ended-unpushed reason=work_not_merged_into_base");
+		expect(f.governor.laneDiskSnapshot).toMatchObject({
+			dirtyAttemptEnded: 0,
+			unprovenLandingAttemptEnded: 1,
+		});
+		const health = new RuntimeCycleProjector(
+			f.database,
+			{ queueDepth: 0 },
+			{ laneDisk: () => f.governor.laneDiskSnapshot },
+		).project(new Date(NOW));
+		expect(health.laneDisk).toMatchObject({ unprovenLandingAttemptEnded: 1 });
+		expect(renderCycle(health).find((line) => line.startsWith("lane_disk:"))).toContain(
+			"unproven_landing_attempt_ended=1",
+		);
 	} finally {
 		await f.close();
 	}

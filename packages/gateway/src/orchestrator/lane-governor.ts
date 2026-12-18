@@ -143,6 +143,8 @@ export interface LaneDiskSnapshot {
 	readonly filesystemFreeBytes: number | null;
 	readonly filesystemTotalBytes: number | null;
 	readonly dirtyAttemptEnded: number;
+	/** Clean stale `attempt_ended` lanes retained because integration-base landing is not proven; not a push-state claim. */
+	readonly unprovenLandingAttemptEnded: number;
 	readonly lowFreeDisk: boolean;
 }
 
@@ -494,8 +496,15 @@ export class LaneGovernor {
 		const lanesPath = join(laneRoot, "lanes");
 		const eligiblePaths: string[] = [];
 		let dirtyAttemptEnded = 0;
+		let unprovenLandingAttemptEnded = 0;
 		let reclaimed = 0;
-		const skipped = { reclaimed: false, eligible: false, bytes: 0, dirty: false } as const;
+		const skipped = {
+			reclaimed: false,
+			eligible: false,
+			bytes: 0,
+			dirty: false,
+			unprovenLanding: false,
+		} as const;
 		for (const row of this.#database.work.laneJobRows()) {
 			if (!row.lane_key.startsWith("work-")) continue;
 			const name = row.lane_key.slice("work-".length);
@@ -600,7 +609,7 @@ export class LaneGovernor {
 								`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${new Date(now).toISOString()}`,
 								"info",
 							);
-							return { reclaimed: true, eligible: true, bytes: 0, dirty: false };
+							return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unprovenLanding: false };
 						} catch (error) {
 							this.#log(
 								`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
@@ -637,7 +646,7 @@ export class LaneGovernor {
 						}
 						if (cleanliness.status === "dirty") {
 							this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-							return { reclaimed: false, eligible: false, bytes: 0, dirty: true };
+							return { reclaimed: false, eligible: false, bytes: 0, dirty: true, unprovenLanding: false };
 						}
 						const headSha = cleanliness.headSha;
 						if (record.state === "attempt_ended") {
@@ -646,11 +655,17 @@ export class LaneGovernor {
 							const merged = await this.#laneMergedIntoBase(name, record, headSha, repositoryPath);
 							if (!merged.ok) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=${merged.reason}`, "warn");
-								return skipped;
+								return { reclaimed: false, eligible: false, bytes: 0, dirty: false, unprovenLanding: true };
 							}
 						}
+						const filterOverrides = await worktreeFilterOverrides(worktreePath, env);
+						if (filterOverrides === undefined) {
+							this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
+							return skipped;
+						}
 						// Re-check immediately before deletion and require the proven HEAD to
-						// still be the worktree HEAD.
+						// still be the worktree HEAD. Removal is never forced: Git's own
+						// dirty/untracked refusal detects writes that land after this check.
 						const finalCleanliness = await independentWorktreeCleanliness(worktreePath, repositoryPath);
 						if (finalCleanliness.status === "error") {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
@@ -658,7 +673,7 @@ export class LaneGovernor {
 						}
 						if (finalCleanliness.status === "dirty") {
 							this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-							return { reclaimed: false, eligible: false, bytes: 0, dirty: true };
+							return { reclaimed: false, eligible: false, bytes: 0, dirty: true, unprovenLanding: false };
 						}
 						if (finalCleanliness.headSha !== headSha) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_head_changed`, "warn");
@@ -669,12 +684,16 @@ export class LaneGovernor {
 							return skipped;
 						}
 						if (existsSync(worktreePath)) {
-							const removed = await isolatedRunGit(
-								["-c", "core.fsmonitor=false", "worktree", "remove", "--force", "--", worktreePath],
-								{ cwd: repositoryPath, env },
-							);
+							const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
+								cwd: repositoryPath,
+								env,
+							});
 							if (removed.exitCode !== 0) {
-								this.#log(`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed`, "error");
+								const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
+								this.#log(
+									`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
+									"error",
+								);
 								return skipped;
 							}
 						}
@@ -696,7 +715,7 @@ export class LaneGovernor {
 						}
 						const at = new Date(now).toISOString();
 						this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
-						return { reclaimed: true, eligible: true, bytes: 0, dirty: false };
+						return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unprovenLanding: false };
 					} finally {
 						if (guard?.ok) await guard.release();
 						if (gitHome !== undefined) await rm(gitHome, { recursive: true, force: true });
@@ -705,6 +724,7 @@ export class LaneGovernor {
 				if (outcome.eligible) eligiblePaths.push(managedLaneWorktreePath(laneRoot, name));
 				if (outcome.reclaimed) reclaimed++;
 				if (outcome.dirty) dirtyAttemptEnded++;
+				if (outcome.unprovenLanding) unprovenLandingAttemptEnded++;
 			} catch (error) {
 				this.#log(`lane_reclaim_failed name=${name} reason=${sanitizeDiagnostic(diagnostic(error))}`, "error");
 			}
@@ -747,6 +767,7 @@ export class LaneGovernor {
 			filesystemFreeBytes,
 			filesystemTotalBytes,
 			dirtyAttemptEnded,
+			unprovenLandingAttemptEnded,
 			lowFreeDisk,
 		};
 		return reclaimed;
@@ -1703,6 +1724,36 @@ function isolatedRunGit(
 	});
 }
 
+/**
+ * Config overrides that neutralize worker-configured clean/process filters for
+ * the one Git command (`worktree remove`) whose own dirty-worktree guard runs
+ * status. Returns undefined when the repository config cannot be inspected.
+ */
+async function worktreeFilterOverrides(
+	worktreePath: string,
+	env: Record<string, string | undefined>,
+): Promise<string[] | undefined> {
+	const configured = await isolatedRunGit(
+		["config", "--includes", "--null", "--get-regexp", "^filter\\..*\\.(clean|process)$"],
+		{ cwd: worktreePath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+	);
+	if (configured.exitCode === 1) return [];
+	if (configured.exitCode !== 0) return undefined;
+	const drivers = new Set<string>();
+	for (const record of configured.stdout.split("\0")) {
+		if (record.length === 0) continue;
+		const newline = record.indexOf("\n");
+		const key = newline === -1 ? record : record.slice(0, newline);
+		const suffix = key.endsWith(".clean") ? ".clean" : key.endsWith(".process") ? ".process" : undefined;
+		if (suffix !== undefined) drivers.add(key.slice(0, -suffix.length));
+	}
+	const overrides: string[] = [];
+	for (const driver of drivers) {
+		overrides.push("-c", `${driver}.clean=`, "-c", `${driver}.process=`, "-c", `${driver}.required=false`);
+	}
+	return overrides;
+}
+
 /** Only a persisted remote URL (never a local checkout path) is merge-proof provenance. */
 function remoteIntegrationUrl(value: string): string | undefined {
 	if (isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")) return undefined;
@@ -1941,6 +1992,68 @@ async function worktreeMatchesCommit(
 	}
 }
 
+function parseIndexEntries(stdout: string): Map<string, TreeEntry> | undefined {
+	const entries = new Map<string, TreeEntry>();
+	for (const record of stdout.split("\0")) {
+		if (record.length === 0) continue;
+		const tab = record.indexOf("\t");
+		if (tab <= 0) throw new Error("malformed ls-files record");
+		const [mode, oid, stage] = record.slice(0, tab).split(" ");
+		const path = record.slice(tab + 1);
+		if (!mode || !oid || !stage || (oid.length !== 40 && oid.length !== 64) || !/^[0-9a-f]+$/.test(oid))
+			throw new Error("malformed ls-files entry");
+		if (stage !== "0" || entries.has(path)) return undefined;
+		if (mode === "160000") {
+			entries.set(path, { kind: "gitlink", executable: false, oid });
+			continue;
+		}
+		if (mode === "120000") {
+			entries.set(path, { kind: "symlink", executable: false, oid });
+			continue;
+		}
+		if (mode === "100644" || mode === "100755") {
+			entries.set(path, { kind: "file", executable: mode === "100755", oid });
+			continue;
+		}
+		throw new Error(`unsupported index entry mode ${mode}`);
+	}
+	return entries;
+}
+
+/**
+ * Verifies the per-worktree index equals HEAD's tree. Index flags are not
+ * consulted: any staged blob, mode, addition, deletion, or conflict stage is
+ * a staged change even when the worktree bytes were restored to HEAD.
+ */
+async function indexMatchesCommit(
+	worktreePath: string,
+	commitSha: string,
+	objectDir: string,
+	env: Record<string, string | undefined>,
+): Promise<boolean> {
+	const tree = await isolatedRunGit(["ls-tree", "-r", "-z", "--full-tree", commitSha], {
+		cwd: worktreePath,
+		env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
+		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+	});
+	if (tree.exitCode !== 0) throw new Error(tree.stderr.trim() || "ls-tree failed");
+	const expected = parseTreeEntries(tree.stdout);
+	const index = await isolatedRunGit(["ls-files", "--stage", "-z"], {
+		cwd: worktreePath,
+		env,
+		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+	});
+	if (index.exitCode !== 0) throw new Error(index.stderr.trim() || "ls-files failed");
+	const actual = parseIndexEntries(index.stdout);
+	if (actual === undefined || actual.size !== expected.size) return false;
+	for (const [path, entry] of expected) {
+		const indexed = actual.get(path);
+		if (indexed === undefined || indexed.kind !== entry.kind || indexed.executable !== entry.executable) return false;
+		if (indexed.oid !== entry.oid) return false;
+	}
+	return true;
+}
+
 /**
  * Independent cleanliness check against HEAD using raw worktree content and
  * trusted Git plumbing only. Worker-controlled index flags, filters, and
@@ -1961,8 +2074,10 @@ async function independentWorktreeCleanliness(
 		});
 		const headSha = head.stdout.trim();
 		if (head.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha)) return { status: "error" };
-		const clean = await worktreeMatchesCommit(worktreePath, headSha, join(resolve(repositoryPath), "objects"), env, 0);
-		return clean ? { status: "clean", headSha } : { status: "dirty" };
+		const objectDir = join(resolve(repositoryPath), "objects");
+		if (!(await worktreeMatchesCommit(worktreePath, headSha, objectDir, env, 0))) return { status: "dirty" };
+		if (!(await indexMatchesCommit(worktreePath, headSha, objectDir, env))) return { status: "dirty" };
+		return { status: "clean", headSha };
 	} catch {
 		return { status: "error" };
 	} finally {

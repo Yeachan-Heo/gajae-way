@@ -1501,6 +1501,11 @@ export interface LaneDiskView {
 	readonly filesystemFreeBytes: number | null;
 	readonly filesystemTotalBytes: number | null;
 	readonly dirtyAttemptEnded: number;
+	/**
+	 * Clean stale `attempt_ended` lanes retained because integration-base landing
+	 * is not proven. This is not a push-state claim.
+	 */
+	readonly unprovenLandingAttemptEnded: number;
 	readonly lowFreeDisk: boolean;
 }
 

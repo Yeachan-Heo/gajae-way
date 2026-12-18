@@ -459,7 +459,7 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 	} else {
 		const disk = cycle.laneDisk;
 		lines.push(
-			`lane_disk: path=${disk.path} used_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} dirty_attempt_ended=${disk.dirtyAttemptEnded} low_free=${disk.lowFreeDisk}`,
+			`lane_disk: path=${disk.path} used_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} dirty_attempt_ended=${disk.dirtyAttemptEnded} unproven_landing_attempt_ended=${disk.unprovenLandingAttemptEnded} low_free=${disk.lowFreeDisk}`,
 		);
 	}
 	if (cycle.brokerAgent !== null) {

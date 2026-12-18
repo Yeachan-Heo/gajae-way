@@ -1539,12 +1539,14 @@ describe("cycle rendering", () => {
 					filesystemFreeBytes: 400 * 1024 ** 3,
 					filesystemTotalBytes: 1000 * 1024 ** 3,
 					dirtyAttemptEnded: 2,
+					unprovenLandingAttemptEnded: 3,
 					lowFreeDisk: false,
 				},
 			}),
 		).join("\n");
 		expect(observed).toContain(`lane_disk: path=${path}`);
 		expect(observed).toContain("dirty_attempt_ended=2");
+		expect(observed).toContain("unproven_landing_attempt_ended=3");
 		// Not observed: gateway could not snapshot
 		expect(renderCycle(cycleResult({ laneDisk: null }))).toContain("lane_disk: not observed");
 		// Unsupported: older gateway during staged update (Finding 1 regression)

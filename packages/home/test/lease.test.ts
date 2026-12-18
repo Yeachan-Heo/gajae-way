@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync } from "node:fs";
-import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -103,6 +103,8 @@ describe("acquirePathGuard", () => {
 		const guard = await acquirePathGuard(path);
 		expect(guard).toBeDefined();
 		expect(existsSync(path)).toBe(true);
+		expect(await readFile(path, "utf8")).toBe("gajae-way-path-guard\n");
+		expect(await readdir(join(home, "git"))).toEqual(["HEAD.lock"]);
 		expect(await acquirePathGuard(path)).toBeUndefined();
 		await guard?.release();
 		expect(existsSync(path)).toBe(false);
@@ -118,6 +120,14 @@ describe("acquirePathGuard", () => {
 		await writeFile(path, "external writer\n");
 		expect(await acquirePathGuard(path)).toBeUndefined();
 		expect(await readFile(path, "utf8")).toBe("external writer\n");
+	});
+
+	test("refuses a partial guard marker without modifying it", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		await mkdir(join(home, "git"), { recursive: true });
+		await writeFile(path, "gajae-way-path");
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		expect(await readFile(path, "utf8")).toBe("gajae-way-path");
 	});
 });
 
