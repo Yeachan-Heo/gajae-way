@@ -81,6 +81,22 @@ test("required image capability refuses a text-only gateway before any request",
 	);
 });
 
+test("adapterPlatform declares the chat platform on hello without an owner set", async () => {
+	let adapter: HelloPayload["adapter"];
+	await withSocket(
+		(socket, frame) => {
+			if (frame.type !== "hello") return;
+			adapter = (frame as unknown as { payload: HelloPayload }).payload.adapter;
+			socket.write(negotiated());
+		},
+		async (path) => {
+			const client = await GajaewayClient.connectSocket(path, { adapterPlatform: "slack", requestTimeoutMs: 500 });
+			expect(adapter).toEqual({ platform: "slack" });
+			await client.close();
+		},
+	);
+});
+
 test("invalid request params do not leak pending work or disconnect the client", async () => {
 	let held: { socket: Peer; id: string } | undefined;
 	let requests = 0;

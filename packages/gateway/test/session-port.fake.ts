@@ -112,6 +112,7 @@ export async function createOwnedSessionFixture(
 		throw new Error(`unexpected creation fixture command ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: authority.canonicalAgentDir,
 		database,
 		authority,
 		cli: run,
@@ -472,7 +473,7 @@ export class ScriptedSessionPort implements SessionPort {
 							turnId: operation.turnId,
 							clientRef: input.opRef,
 							terminalAt: operation.terminalAt,
-							receiptState: "present",
+							receiptState: operation.receiptState ?? "present",
 							outcome: operation.terminalOutcome ?? { reason: "end_turn" },
 						}
 					: operation.state === "failed"
@@ -696,11 +697,17 @@ export class ScriptedSessionPort implements SessionPort {
 	}
 
 	/** Marks the operation terminal_ok with `text` as its durable answer, then emits only the lifecycle end frame. */
-	completeWithoutAnswerFrame(opRef: string, text: string): void {
+	completeWithoutAnswerFrame(
+		opRef: string,
+		text: string,
+		terminal: { readonly outcome?: Record<string, string>; readonly receiptState?: "missing" } = {},
+	): void {
 		const operation = this.#operations.get(opRef);
 		if (!operation) throw new Error(`unknown scripted operation ${opRef}`);
 		operation.state = "terminal_ok";
 		operation.text = text;
+		if (terminal.outcome) operation.terminalOutcome = terminal.outcome;
+		if (terminal.receiptState) operation.receiptState = terminal.receiptState;
 		operation.terminalAt = Date.now();
 		this.#emit(operation.sessionId, opRef, {
 			kind: "agent_end",
@@ -1048,7 +1055,9 @@ type Operation = {
 	readonly startedAt: number;
 	terminalAt?: number;
 	/** Terminal stop facts for a `terminal_ok` turn that did not complete. */
-	readonly terminalOutcome?: Record<string, string>;
+	terminalOutcome?: Record<string, string>;
+	/** A run that ended without writing its receipt (e.g. it yielded to awaited jobs). */
+	receiptState?: "missing";
 	readonly commandId?: string;
 	readonly turnId?: string;
 	omitStartedAtForOp?: boolean;
@@ -1069,6 +1078,7 @@ export class ScriptedTailHandle implements TailHandle {
 	readonly #previousTurnIds = new Set<string>();
 	#running = false;
 	#closed = false;
+	#connectionLost = false;
 	#connectionEpoch = 1;
 
 	constructor(input: TailAttachInput, remove: () => void) {
@@ -1087,7 +1097,7 @@ export class ScriptedTailHandle implements TailHandle {
 	}
 
 	get connectionEpoch(): number | undefined {
-		return this.#closed ? undefined : this.#connectionEpoch;
+		return this.#closed || this.#connectionLost ? undefined : this.#connectionEpoch;
 	}
 
 	async control(
@@ -1174,6 +1184,18 @@ export class ScriptedTailHandle implements TailHandle {
 			leaseId: "lease-scripted",
 			payload: { method: "permission.request", payload: {} },
 		});
+	}
+
+	/** Simulates the relay reconnecting on its own under a new connection epoch. */
+	reconnect(): void {
+		if (this.#closed) return;
+		this.#connectionEpoch++;
+		this.#connectionLost = false;
+	}
+
+	/** Simulates the stream disappearing between polls: no connection epoch, no lost/dead notice. */
+	disconnect(): void {
+		if (!this.#closed) this.#connectionLost = true;
 	}
 
 	/** Simulates the relay process dying under a running turn. */

@@ -158,6 +158,80 @@ describe("exact values", () => {
 		expect(g.redact(`last four ${fake.opaque.slice(-4)}`).counts).toEqual({});
 	});
 
+	test("progress redaction matches configured short secrets by full value and across fields", () => {
+		const shortSecret = "s7K2p9";
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } });
+		const variants = [
+			shortSecret,
+			Array.from(shortSecret).reverse().join(""),
+			Buffer.from(shortSecret).toString("hex"),
+			Buffer.from(shortSecret).toString("hex").toUpperCase(),
+			Buffer.from(shortSecret).toString("base64"),
+			Buffer.from(shortSecret).toString("base64url"),
+		];
+		for (const variant of variants)
+			expect(g.redactProgress(`value ${variant} done`).text).toBe("value [REDACTED:known_secret] done");
+		expect(g.redactProgress("partial s7K2 done").counts).toEqual({});
+		const split = g.redactFields(["prefix s7K", "ordinary filler", "2p9 suffix"]);
+		expect(JSON.stringify(split.fields)).not.toContain("s7K");
+		expect(JSON.stringify(split.fields)).not.toContain("2p9");
+		const reversed = Array.from(shortSecret).reverse().join("");
+		const reversedSplit = g.redactFields(["start 9p2", "ordinary filler", "K7s end"]);
+		expect(JSON.stringify(reversedSplit.fields)).not.toContain(reversed);
+		const encodedSplit = g.redactFields(["start czdL", "ordinary filler", "MnA5 end"]);
+		expect(JSON.stringify(encodedSplit.fields)).not.toContain("czdL");
+		expect(JSON.stringify(encodedSplit.fields)).not.toContain("MnA5");
+	});
+
+	test("progress redaction does not trust marker-shaped transcript text", () => {
+		const shortSecret = "s7K2p9";
+		const g = guard({ env: { SHORT_TOKEN: shortSecret } });
+		const result = g.redactProgress(`deploy [REDACTED:${shortSecret}] complete`);
+		expect(result.text).not.toContain(shortSecret);
+		expect(result.counts).toEqual({ known_secret: 1 });
+		const fields = g.redactFields([`deploy [REDACTED:${shortSecret}]`, "complete"]);
+		expect(JSON.stringify(fields.fields)).not.toContain(shortSecret);
+	});
+
+	test("cross-field redaction fails closed over its input budget", () => {
+		const secret = "Zq9vW3xY7tP2mK5nR8sL";
+		const g = guard({ env: { DEPLOY_TOKEN: secret } });
+		const huge = `${`x`.repeat(70_000)} ${secret}`;
+		const result = g.redactFields([`prefix ${huge}`, "tail ordinary"]);
+		expect(result.fields).toEqual(["[REDACTED:known_secret]", "[REDACTED:known_secret]"]);
+		expect(result.counts).toEqual({ known_secret: 2 });
+	});
+
+	test("progress redaction matches long-secret prefixes and suffixes", () => {
+		const secret = "Z9y8X7w6V5u4T3s2";
+		const g = guard({ env: { PARTIAL_TOKEN: secret } });
+		const prefix = secret.slice(0, 15);
+		const suffix = secret.slice(1);
+		expect(g.redactProgress(`prefix ${prefix} done`).text).toBe("prefix [REDACTED:known_secret] done");
+		expect(g.redactProgress(`suffix ${suffix} done`).text).toBe("suffix [REDACTED:known_secret] done");
+	});
+
+	test("cross-field redaction handles fragments emitted out of order", () => {
+		const secret = "Zq9vW3xY7tP2mK5nR8sL";
+		const g = guard({ env: { DEPLOY_TOKEN: secret } });
+		const outOfOrder = g.redactFields([
+			`suffix ${secret.slice(10)}`,
+			"ordinary filler",
+			`prefix ${secret.slice(0, 10)}`,
+		]);
+		const joined = JSON.stringify(outOfOrder.fields);
+		expect(joined).not.toContain(secret);
+		expect(joined).not.toContain(secret.slice(0, 10));
+		expect(joined).not.toContain(secret.slice(10));
+		expect(joined).toContain("REDACTED");
+		const shortSecret = "s7K2p9";
+		const short = guard({ env: { SHORT_TOKEN: shortSecret } });
+		const shortOrder = short.redactFields(["start K7s", "ordinary filler", "9p2 end"]);
+		const shortJoined = JSON.stringify(shortOrder.fields);
+		expect(shortJoined).not.toContain("K7s");
+		expect(shortJoined).not.toContain("9p2");
+	});
+
 	test("env names: secret-named values and explicit names count, pointer names do not", () => {
 		const g = guard({
 			env: {

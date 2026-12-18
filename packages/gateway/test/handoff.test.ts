@@ -97,7 +97,7 @@ async function gateway(replies: Replies) {
 	const client = await connect(config.socketPath);
 	client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
 	for (let attempt = 0; attempt < 60 && client.frames.length < 1; attempt++) await Bun.sleep(5);
-	return { client, database, turns };
+	return { client, database, turns, config };
 }
 
 function say(client: Client, origin: typeof A | typeof B | typeof C, messageId: string, text: string): void {
@@ -150,9 +150,36 @@ test("a handoff from A to B runs exactly one turn in B, answered in B, and A get
 	expect(delivered(client, "chan-b")).toEqual(["Triaging the relay stall here."]);
 	const pointer = delivered(client, "chan-a");
 	expect(pointer).toHaveLength(1);
-	expect(pointer[0]).toStartWith("Moved to gajae-way-dev");
+	expect(pointer[0]).toContain("이동됨");
+	expect(pointer[0]).toContain("gajae-way-dev");
 	expect(pointer[0]).not.toContain("[HANDOFF:");
 	expect(pointer[0]).not.toContain("please triage the relay");
+});
+
+test("live locale reload changes handoff fallback without overriding English requests", async () => {
+	const { client, config } = await gateway({ [KEY_A]: () => "[HANDOFF:nowhere]\nplease take this" });
+	async function reload(id: string, locale?: "ko") {
+		const { schemaVersion, channels, handoffTargets, gjc } = config;
+		await Bun.write(config.configPath, JSON.stringify({ schemaVersion, channels, handoffTargets, gjc, locale }));
+		client.send({ v: "0.1", type: "request", id, verb: "gateway.reloadConfig" });
+		const response = () => client.frames.find((frame) => frame.id === id);
+		for (let i = 0; i < 200 && !response(); i++) await Bun.sleep(5);
+		expect(response()?.result?.ok).toBe(true);
+		expect(response()?.result?.changed).toContain("locale");
+	}
+
+	await reload("set-ko", "ko");
+	say(client, A, "neutral", "12345");
+	await settle();
+	expect(delivered(client, "chan-a")[0]).toContain("핸드오프 실패");
+	say(client, A, "english", "Please help me with this task.");
+	await settle();
+	expect(delivered(client, "chan-a")[1]).toContain("Handoff to nowhere failed");
+
+	await reload("remove-locale");
+	say(client, A, "neutral-again", "12345");
+	await settle();
+	expect(delivered(client, "chan-a")[2]).toContain("Handoff to nowhere failed");
 });
 
 test("an unresolvable target surfaces an error in A and runs nothing anywhere else", async () => {

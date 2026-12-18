@@ -23,6 +23,7 @@ import {
 } from "../src/monitors/compaction";
 import { MONITOR_AUTHORING_HEADER, MONITOR_AUTHORING_REPORT_RULE, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { GjcCommandQueueTimeoutError } from "../src/orchestrator/broker";
 import {
 	BrokerSessionPort,
 	LastAssistantUnreadableError,
@@ -100,6 +101,10 @@ async function realBrokerMonitorHarness(directory: string) {
 	const repo = join(directory, "workspace");
 	const control = { tokens: undefined as number | undefined, goneSession: "" };
 	let creates = 0;
+	// The host transcript, in arrival order. `transcript.list` serves it; the
+	// propagator's turn-scoped response read rides the CLI after request() has
+	// closed its own relay.
+	const transcript: Array<{ ts: string; body: string }> = [];
 	const cli: CliRunner = async (args) => {
 		if (args.includes("turn.result")) {
 			const opRef = JSON.parse(args[args.indexOf("--json-input") + 1]!).clientRef as string;
@@ -172,6 +177,17 @@ async function realBrokerMonitorHarness(directory: string) {
 				),
 				stderr: "",
 			};
+		if (args.includes("transcript.list"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					page: {
+						items: transcript.map((row) => ({ role: "assistant", ts: row.ts, body: row.body })),
+						complete: true,
+					},
+				}),
+				stderr: "",
+			};
 		throw new Error(`unexpected CLI command ${args.join(" ")}`);
 	};
 	const prompts: string[] = [];
@@ -182,6 +198,7 @@ async function realBrokerMonitorHarness(directory: string) {
 		if (request.operation === "turn.prompt") {
 			prompts.push(String(request.input.text));
 			lastResponse = echoNotes(String(request.input.text));
+			transcript.push({ ts: new Date().toISOString(), body: lastResponse });
 			output.set(String(request.input.clientRef), lastResponse);
 			started.set(String(request.input.clientRef), Date.now());
 			return { ok: true, result: { accepted: true, clientRef: request.input.clientRef } };
@@ -263,6 +280,8 @@ async function harness(
 		respond?: (prompt: string, index: number) => string | Promise<string>;
 		contextUsage?: (sessionId: string) => SessionContextUsage | undefined;
 		sessionIdForBind?: (originKey: string, epoch: number) => string;
+		onFirstAttemptBindSuccess?: () => void;
+		onReadinessFailure?: (input: { code: string }) => void;
 		/**
 		 * When true for a session, the runtime refuses the prompt with the exact
 		 * `busy` envelope the real port surfaces after its bounded busy wait: the
@@ -331,6 +350,8 @@ async function harness(
 		database,
 		registry,
 		sessionPort,
+		...(options.onFirstAttemptBindSuccess && { onFirstAttemptBindSuccess: options.onFirstAttemptBindSuccess }),
+		...(options.onReadinessFailure && { onReadinessFailure: options.onReadinessFailure }),
 		memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
 		delivery: new DeliveryService(database),
 		emit: () => {},
@@ -2263,11 +2284,13 @@ for (const evidence of [
 	"missing turnId",
 	"malformed evidence",
 	"incomplete body",
+	"incomplete body without roll",
 	"unsupported query",
 	"foreign session",
 ] as const) {
 	for (const restart of [false, true]) {
-		test(`size-tagged ${evidence} holds through ordinary retry, exhaustion and #702 recovery${restart ? " across restart" : " in memory"}`, async () => {
+		const rolled = evidence !== "incomplete body without roll";
+		test(`${rolled ? "size-tagged" : "ordinary"} ${evidence} holds through ordinary retry, exhaustion and #702 recovery${restart ? " across restart" : " in memory"}`, async () => {
 			const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-tagged-output-evidence-"));
 			let active: MonitorPropagator | undefined;
 			let database: Store | undefined;
@@ -2299,12 +2322,14 @@ for (const evidence of [
 				const key = `monitor_authoring_turn:${event}`;
 				const saved = JSON.parse(database.core.metaGet(key)!) as { sessionId: string; opRef: string };
 				expect(pipeline.settle(event).done).toBe(true);
-				tokens = 12_000;
-				await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
-				tokens = undefined;
-				await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
+				if (rolled) {
+					tokens = 12_000;
+					await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
+					tokens = undefined;
+					await pipeline.submitAwaitable(monitor.monitorId, "budget.tick", {});
+				}
 				const tagged = database.core.metaGet(key);
-				expect(JSON.parse(tagged!)).toMatchObject({ sizeRolled: true });
+				expect(Boolean(JSON.parse(tagged!).sizeRolled)).toBe(rolled);
 				const result: Record<string, unknown> = {
 					kind: "prompt",
 					clientRef: saved.opRef,
@@ -2319,7 +2344,7 @@ for (const evidence of [
 					if (evidence === `missing ${field}`) delete result[field];
 				}
 				if (evidence === "malformed evidence") result.terminalAt = "not-a-timestamp";
-				if (evidence === "incomplete body") result.content = { truncated: true };
+				if (evidence.startsWith("incomplete body")) result.content = { truncated: true };
 				sessionPort.setWorkerOutputFixture(saved.opRef, {
 					exitCode: 0,
 					stdout: JSON.stringify(
@@ -2339,7 +2364,7 @@ for (const evidence of [
 						? "identity_mismatch"
 						: evidence === "malformed evidence"
 							? "invalid_evidence"
-							: evidence === "incomplete body"
+							: evidence.startsWith("incomplete body")
 								? "incomplete_body"
 								: "output_unavailable";
 				expect(
@@ -2392,7 +2417,7 @@ for (const evidence of [
 					expect(requests).not.toHaveBeenCalled();
 					expect(sessionPort.sendAttempts).toHaveLength(sends);
 					expect(sessionPort.sendAttempts.filter((input) => input.opRef === saved.opRef)).toHaveLength(1);
-					expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(1);
+					expect(database.bindings.getSessionRecord(sessionKey)?.epoch).toBe(rolled ? 1 : 0);
 				} finally {
 					requests.mockRestore();
 				}
@@ -3894,8 +3919,47 @@ test("a roll digest survives real BrokerSessionPort poisoned-create epoch recove
 					}),
 					stderr: "",
 				};
+			if (args.includes("turn.result")) {
+				// `fetchWorkerOutput` rides the CLI after `request()` closed its relay
+				// (regression guard for #809's op-ref-bound read): the same
+				// invocation-owned body the relay above answers with.
+				const atIdx = args.indexOf("--json-input");
+				const parsed = JSON.parse(args[atIdx + 1]!) as { clientRef: string };
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: true,
+						result: {
+							kind: "prompt",
+							clientRef: parsed.clientRef,
+							status: "terminal_ok",
+							receiptState: "present",
+							startedAt: Date.now() - 2,
+							terminalAt: Date.now(),
+							outcome: { reason: "end_turn", provenance: "agent" },
+							content: {
+								version: 1,
+								type: "text",
+								text: response,
+								truncated: false,
+								byteLength: Buffer.byteLength(response),
+							},
+						},
+					}),
+					stderr: "",
+				};
+			}
+			if (args.includes("transcript.list"))
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						page: { items: [{ role: "assistant", ts: new Date(clock).toISOString(), body: response }], complete: true },
+					}),
+					stderr: "",
+				};
 			throw new Error(`unexpected command ${args.join(" ")}`);
 		};
+		const startedAtByRef = new Map<string, number>();
 		const prompts: string[] = [];
 		let response = "";
 		const relay = scriptedRelay((request) => {
@@ -3903,6 +3967,7 @@ test("a roll digest survives real BrokerSessionPort poisoned-create epoch recove
 				const text = String(request.input.text);
 				prompts.push(text);
 				response = echoNotes(text);
+				startedAtByRef.set(String(request.input.clientRef), Date.now());
 				return { ok: true, result: { accepted: true, clientRef: request.input.clientRef } };
 			}
 			if (request.operation === "turn.result")
@@ -3913,7 +3978,16 @@ test("a roll digest survives real BrokerSessionPort poisoned-create epoch recove
 						clientRef: request.input.clientRef,
 						status: "terminal_ok",
 						receiptState: "present",
+						startedAt: startedAtByRef.get(String(request.input.clientRef)),
+						terminalAt: Date.now(),
 						outcome: { reason: "end_turn", provenance: "agent" },
+						content: {
+							version: 1,
+							type: "text",
+							text: response,
+							truncated: false,
+							byteLength: Buffer.byteLength(response),
+						},
 					},
 				};
 			if (request.operation === "session.last_assistant")
@@ -4610,6 +4684,48 @@ test("a healthy answer resets the streak, so isolated context failures never rol
 	}
 });
 
+test("recovery of admitted events counts first dispatch context and bind failures", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-admission-"));
+	try {
+		let saturated = false;
+		const { database, registry, pipeline } = await harness(directory, {
+			sessionIdForBind: () => {
+				if (saturated) throw new GjcCommandQueueTimeoutError(5);
+				return "event-session-e0";
+			},
+			respond: () => {
+				throw new Error("session send failed: context_too_large");
+			},
+		});
+		const monitor = registry.add({
+			name: "admission",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["admission.tick"],
+			burstPolicy: "serialize",
+		});
+		const key = originKey(monitorSessionOrigin(monitor.monitorId, "admission.tick"));
+		for (const eventId of ["context", "bind"]) {
+			saturated = eventId === "bind";
+			database.transaction((tx) =>
+				database.monitors.eventCreate(tx, {
+					eventId,
+					monitorId: monitor.monitorId,
+					eventType: "admission.tick",
+					payloadJson: "{}",
+					firedAt: new Date().toISOString(),
+				}),
+			);
+			await pipeline.reconcile();
+			expect(database.monitors.eventGet(eventId)?.dispatch_attempts).toBe(1);
+			if (!saturated) expect(pipeline.sessionSafetyState(key).contextFailures).toBe(1);
+		}
+		expect(pipeline.sessionSafetyState(key).firstAttemptBindFailures).toBe(1);
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a context failure on a replayed stale event does not feed the current session's streak", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-stale-"));
 	try {
@@ -4796,6 +4912,52 @@ test("interleaved orphaned-executor and context failures advance only the contex
 		// Still not rolled: that happens at the next dispatch boundary.
 		expect(database.bindings.getSessionRecord(sessionKey)?.epoch ?? 0).toBe(0);
 		expect(new Set(turns.map((turn) => turn.sessionId))).toEqual(new Set(["event-session-e0"]));
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("busy replay keeps bind degradation through a failed replacement until fresh bind succeeds", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-busy-bind-"));
+	try {
+		let saturated = false;
+		let replay = false;
+		const signals: string[] = [];
+		const { database, registry, pipeline } = await harness(directory, {
+			busy: (sessionId) => sessionId === "event-session-e0",
+			sessionIdForBind: (_, epoch) => {
+				if (saturated && (!replay || epoch > 0)) throw new GjcCommandQueueTimeoutError(5);
+				return `event-session-e${epoch}`;
+			},
+			onFirstAttemptBindSuccess: () => signals.push("healthy"),
+			onReadinessFailure: ({ code }) => {
+				if (code === "monitor_bind_degraded") signals.push("degraded");
+			},
+		});
+		const monitor = registry.add({
+			name: "busy-bind",
+			trigger: { kind: "cron", schedule: "0 * * * *" },
+			eventTypes: ["busy.tick"],
+			burstPolicy: "serialize",
+		});
+		const submit = (tick: number) => pipeline.submitAwaitable(monitor.monitorId, "busy.tick", { tick });
+		await submit(0);
+		signals.length = 0;
+		saturated = true;
+		await submit(1);
+		await submit(2);
+		expect(signals).toEqual([]);
+		await submit(3);
+		expect(signals).toEqual(["degraded"]);
+		replay = true;
+		await pipeline.reconcile();
+		const key = originKey(monitorSessionOrigin(monitor.monitorId, "busy.tick"));
+		expect(database.bindings.getSessionRecord(key)?.epoch).toBe(1);
+		expect(signals).toEqual(["degraded"]);
+		saturated = false;
+		await submit(4);
+		expect(signals).toEqual(["degraded", "healthy"]);
 		database.close();
 	} finally {
 		await rm(directory, { recursive: true, force: true });

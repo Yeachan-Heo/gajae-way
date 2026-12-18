@@ -13,6 +13,15 @@ import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-p
 
 stopLiveGatewaysAfterEach();
 
+/** Poll briefly so a loaded CI machine does not turn a successful turn into a flake. */
+async function waitFor(condition: () => boolean, description: string, timeoutMs = 5_000): Promise<void> {
+	const deadline = Date.now() + timeoutMs;
+	while (!condition()) {
+		if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${description}`);
+		await Bun.sleep(10);
+	}
+}
+
 let directory = "";
 let server: GatewayServer | undefined;
 afterEach(async () => {
@@ -159,7 +168,7 @@ test("a regular member in channel is unaffected by guest policy", async () => {
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await Bun.sleep(100);
+	await waitFor(() => turns.length === 1 && slack.posts.length === 1, "member turn and reply");
 	expect(turns).toHaveLength(1);
 	expect(slack.posts).toHaveLength(1);
 	expect(slack.posts[0]?.text).toContain("member response");
@@ -188,7 +197,7 @@ test("a guest on allowUsers list bypasses guest policy restrictions", async () =
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await Bun.sleep(100);
+	await waitFor(() => turns.length === 1 && slack.posts.length === 1, "allowlisted guest turn and reply");
 	expect(turns).toHaveLength(1);
 	expect(slack.posts).toHaveLength(1);
 	expect(slack.posts[0]?.text).toContain("allowed guest response");
@@ -334,7 +343,7 @@ test("a member's DM is answered under the default fail-closed policy", async () 
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await Bun.sleep(100);
+	await waitFor(() => turns.length === 1, "member DM turn");
 	expect(turns).toHaveLength(1);
 });
 
