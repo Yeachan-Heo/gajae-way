@@ -287,7 +287,7 @@ test("Slack complete settlements serialize one origin while unrelated origins co
 	expect(order.filter((entry) => entry.startsWith("C1:"))).toEqual(["C1:A", "C1:A", "C1:A", "C1:f", "C1:B"]);
 	expect(
 		client.requests.filter((request) => request.verb === "delivery.confirm").map((request) => request.params),
-	).toContainEqual({ deliveryId: "B" });
+	).toContainEqual({ deliveryId: "B", platformMessageId: "C1:2.000" });
 	off();
 });
 
@@ -409,7 +409,7 @@ test("Slack file, reaction and panel deliveries share the complete settlement qu
 		expect(client.requests.map((request) => request.params)).toEqual([
 			{ deliveryId: "file" },
 			{ deliveryId: "reaction" },
-			{ deliveryId: "panel" },
+			{ deliveryId: "panel", platformMessageId: "C1:2.000" },
 		]);
 	} finally {
 		release();
@@ -1237,7 +1237,9 @@ test("Slack delivery converts markdown, warns of duplicates, ignores voice and c
 		delivery({ text: "**bold** & [link](https://x)", duplicateWarning: true, voiceText: "spoken" }),
 	);
 	expect(api.posts).toEqual([["C1", "[recovered - may be a duplicate] *bold* &amp; <https://x|link>", undefined]]);
-	expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+	expect(gateway.requests).toEqual([
+		{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: "C1:2.000" } },
+	]);
 });
 
 test("Slack delivery repairs leaked mentions through the directory before mrkdwn conversion", async () => {
@@ -1313,7 +1315,9 @@ test("Slack bare-ts reply targets thread in the origin channel; malformed target
 		const gateway = new Gateway();
 		await settleSlackDelivery(gateway, api, delivery(extra));
 		expect(api.posts).toEqual([[channel, "hello", ts]]);
-		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: `${channel}:2.000` } },
+		]);
 	}
 	// A target that is not a message id at all carries no routing intent: the
 	// answer lands at the top level of its own conversation instead of vanishing.
@@ -1322,7 +1326,9 @@ test("Slack bare-ts reply targets thread in the origin channel; malformed target
 		const gateway = new Gateway();
 		await settleSlackDelivery(gateway, api, delivery({ replyToMessageId }));
 		expect(api.posts).toEqual([["C1", "hello", undefined]]);
-		expect(gateway.requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery" } }]);
+		expect(gateway.requests).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "delivery", platformMessageId: "C1:2.000" } },
+		]);
 		expect(replyThreadTs(delivery({ replyToMessageId }))).toBeUndefined();
 	}
 	// A thread origin ignores the reply target: the bare ts cannot move it.
@@ -1539,8 +1545,102 @@ test("Slack reactions to the bot's own file share follow the delivery that uploa
 			originOf(first),
 			origin,
 		]);
+		const deliveryOf = (fileId: string) => (fileId === "F1" ? "thread-file" : "channel-file");
+		const confirms = f.client.requests
+			.filter((request) => request.verb === "delivery.confirm")
+			.map((request) => request.params);
+		expect(confirms).toEqual(
+			expect.arrayContaining([
+				{ deliveryId: deliveryOf(second), platformMessageId: "C1:1700000004.000001" },
+				{ deliveryId: deliveryOf(first), platformMessageId: "C1:1700000004.000002" },
+			]),
+		);
 	} finally {
 		f.socket.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a file share event arriving after upload confirmation still attaches the delivery platform id", async () => {
+	const { mkdir, mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
+	const home = await mkdtemp(join(tmpdir(), "slack-file-share-late-"));
+	const f = await fixture();
+	try {
+		await mkdir(join(home, "late"));
+		const path = join(home, "late", "reply.txt");
+		await writeFile(path, "late");
+		const file = { path: await realpath(path), name: "reply.txt", size: 4 };
+		f.api.uploadFile = async (_channel, _upload, _threadTs, _comment, onReserved?: (fileId: string) => void) => {
+			onReserved?.("F3");
+		};
+		for (const handler of f.client.handlers) handler(delivery({ deliveryId: "late-file", file }));
+		for (let i = 0; i < 100 && !f.client.requests.some((request) => request.verb === "delivery.confirm"); i++)
+			await Bun.sleep(5);
+		expect(f.client.requests.filter((request) => request.verb === "delivery.confirm")).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "late-file" } },
+		]);
+		await f.event({
+			...inbound({ ts: "1700000005.000001", text: "", user: "UBOT" }),
+			subtype: "file_share",
+			files: [{ id: "F3", name: "reply.txt" }],
+		});
+		expect(f.client.requests.filter((request) => request.verb === "delivery.confirm")).toEqual([
+			{ verb: "delivery.confirm", params: { deliveryId: "late-file" } },
+			{ verb: "delivery.confirm", params: { deliveryId: "late-file", platformMessageId: "C1:1700000005.000001" } },
+		]);
+	} finally {
+		f.socket.stop();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("a failed late file-share confirmation is retained and replayed after an adapter restart", async () => {
+	const { mkdir, mkdtemp, writeFile, realpath, rm } = await import("node:fs/promises");
+	const home = await mkdtemp(join(tmpdir(), "slack-file-share-retry-"));
+	const f = await fixture();
+	let restartedAdapter: Awaited<ReturnType<typeof fixture>> | undefined;
+	try {
+		await mkdir(join(home, "retry"));
+		const path = join(home, "retry", "reply.txt");
+		await writeFile(path, "retry");
+		const file = { path: await realpath(path), name: "reply.txt", size: 5 };
+		f.api.uploadFile = async (_channel, _upload, _threadTs, _comment, onReserved?: (fileId: string) => void) => {
+			onReserved?.("F4");
+		};
+		for (const handler of f.client.handlers) handler(delivery({ deliveryId: "retry-file", file }));
+		for (let i = 0; i < 100 && !f.client.requests.some((request) => request.verb === "delivery.confirm"); i++)
+			await Bun.sleep(5);
+		f.client.failure = new Error("gateway unavailable");
+		await f.event({
+			...inbound({ ts: "1700000006.000001", text: "", user: "UBOT" }),
+			subtype: "file_share",
+			files: [{ id: "F4", name: "reply.txt" }],
+		});
+		const persisted = await loadRecoveryCursors(f.recoveryCursorPath);
+		expect(persisted.pendingDeliveryConfirms["retry-file"]).toBe("C1:1700000006.000001");
+		f.socket.stop();
+		f.client.failure = undefined;
+
+		restartedAdapter = await fixture(undefined, { autoRecover: false, recoveryCursorPath: f.recoveryCursorPath });
+		for (
+			let i = 0;
+			i < 200 &&
+			!restartedAdapter.client.requests.some(
+				(request) =>
+					request.verb === "delivery.confirm" &&
+					(request.params as { platformMessageId?: string }).platformMessageId === "C1:1700000006.000001",
+			);
+			i++
+		)
+			await Bun.sleep(5);
+		expect(restartedAdapter.client.requests.filter((request) => request.verb === "delivery.confirm")).toContainEqual({
+			verb: "delivery.confirm",
+			params: { deliveryId: "retry-file", platformMessageId: "C1:1700000006.000001" },
+		});
+		expect((await loadRecoveryCursors(f.recoveryCursorPath)).pendingDeliveryConfirms["retry-file"]).toBeUndefined();
+	} finally {
+		f.socket.stop();
+		restartedAdapter?.socket.stop();
 		await rm(home, { recursive: true, force: true });
 	}
 });

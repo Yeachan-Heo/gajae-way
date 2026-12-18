@@ -251,6 +251,13 @@ export class StoreCore {
 		this.#database.query("DELETE FROM meta WHERE key >= ? AND key < ?").run(start, end);
 	}
 
+	metaInsert(key: string, value: string): boolean {
+		return (
+			this.#database.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO NOTHING").run(key, value)
+				.changes > 0
+		);
+	}
+
 	metaSet(key: string, value: string): void {
 		this.#database
 			.query("INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
