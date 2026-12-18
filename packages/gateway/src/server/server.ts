@@ -2772,7 +2772,7 @@ const BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@[A-Z
  * while leaving ordinary messages and unknown commands untouched.
  */
 function normalizeBotAddressedControlCommand(text: string): string {
-	const match = BOT_ADDRESSED_CONTROL_COMMAND.exec(text);
+	const match = text.match(BOT_ADDRESSED_CONTROL_COMMAND);
 	return match ? `/${match[1]}${text.slice(match[0].length)}` : text;
 }
 async function sendChat(
