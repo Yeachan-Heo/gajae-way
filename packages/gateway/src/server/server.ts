@@ -2763,6 +2763,18 @@ async function handleRequest(
 function isInternalReportMessageId(messageId: string): boolean {
 	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
 }
+
+const BOT_ADDRESSED_CONTROL_COMMAND = /^\/(new|reset|restart|model|monitor)@[A-Za-z0-9_]+(?=$|[ \t])/;
+
+/**
+ * Telegram group commands are addressed as `/command@bot_username`. Strip that
+ * suffix from recognised control commands so they dispatch like `/command`,
+ * while leaving ordinary messages and unknown commands untouched.
+ */
+function normalizeBotAddressedControlCommand(text: string): string {
+	const match = BOT_ADDRESSED_CONTROL_COMMAND.exec(text);
+	return match ? `/${match[1]}${text.slice(match[0].length)}` : text;
+}
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -2797,9 +2809,10 @@ async function sendChat(
 		throw new ProtocolError("invalid_params", "chat.send requires non-empty text");
 	if (typeof params.messageId === "string" && isInternalReportMessageId(params.messageId))
 		throw new ProtocolError("invalid_params", "internal report identifiers cannot be sent to chat");
-	const userText: string =
+	const rawUserText: string =
 		params.text ||
 		`The user sent ${promptImages.length} image${promptImages.length === 1 ? "" : "s"} without accompanying text.`;
+	const userText = normalizeBotAddressedControlCommand(rawUserText);
 	if (
 		promptImages.length > 0 &&
 		(userText === "/new" ||
@@ -3028,7 +3041,7 @@ async function sendChat(
 		}
 		return;
 	}
-	if (params.text === "/restart") {
+	if (userText === "/restart") {
 		// Owner-only: restarts the gateway process. The supervisor (launchd
 		// KeepAlive / systemd Restart=always) brings it back; sessions are durable
 		// and resume through recovery, so the persona keeps its transcript.
@@ -3144,7 +3157,7 @@ async function sendChat(
 			});
 		return;
 	}
-	if (params.text === "/new" || params.text === "/reset") {
+	if (userText === "/new" || userText === "/reset") {
 		// Session resets are privileged control paths: an unauthorized DM must not
 		// erase the caller's session merely because commands bypass normal dispatch.
 		if (!commandAuthorised(origin, runtime.config, params.engagement, threadFollowUp, connection)) {

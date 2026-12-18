@@ -1165,6 +1165,40 @@ test("a replayed /monitor command reuses its persisted outcome and delivery iden
 	});
 });
 
+test("a Telegram bot-addressed /monitor command updates the monitor for the owner and stays owner-gated", async () => {
+	const TELEGRAM_GROUP = { platform: "telegram", kind: "channel", conversationId: "-20" } as const;
+	await withMonitorGateway(
+		async ({ request, replyText, database, monitors }) => {
+			const target = monitors[0];
+			if (!target) throw new Error("missing fixture monitor");
+			const response = await request("telegram-addressed", "chat.send", {
+				origin: TELEGRAM_GROUP,
+				messageId: "-20:101",
+				text: `/monitor@gajae_way_bot model ${target.name} cheap-fast`,
+				engagement: as(OWNER_ID),
+			});
+			expect(response).toMatchObject({ type: "response", result: { engaged: true } });
+			expect(await replyText("telegram-addressed")).toContain("default model → preset cheap-fast");
+			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+
+			const denied = await request("telegram-addressed-denied", "chat.send", {
+				origin: TELEGRAM_GROUP,
+				messageId: "-20:102",
+				text: `/monitor@gajae_way_bot model ${target.name} default`,
+				engagement: as("U-MEMBER"),
+			});
+			expect(denied).toMatchObject({ type: "response", result: { turnId: null, engaged: false } });
+			expect(new MonitorRegistry(database).get(target.monitorId)?.model).toEqual({ preset: "cheap-fast" });
+		},
+		{
+			ownerTarget: {
+				origin: { platform: "telegram", kind: "dm", conversationId: "tg-owner", peerId: OWNER_ID },
+			},
+			channels: { "telegram:-20": { engagement: "mention-open" } },
+		},
+	);
+});
+
 test("/monitor from an unauthorized user is refused and changes nothing", async () => {
 	await withMonitorGateway(async ({ request, database, monitors }) => {
 		const target = monitors[0];
