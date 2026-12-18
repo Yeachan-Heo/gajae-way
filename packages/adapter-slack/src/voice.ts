@@ -370,6 +370,8 @@ export interface VoiceUploadApi {
 		channel: string,
 		file: { readonly name: string; readonly bytes: Uint8Array },
 		threadTs?: string,
+		initialComment?: string,
+		onReserved?: (fileId: string) => void,
 	): Promise<void>;
 }
 
@@ -405,6 +407,8 @@ export class SlackVoiceReplies {
 		message: Pick<ChatMessagePayload, "turnId" | "voiceText">,
 		channel: string,
 		threadTs: string | undefined,
+		/** Registers each upload's reserved file id for its share's origin; returns a withdrawal. */
+		expectShare?: (fileId: string) => (() => void) | undefined,
 	): Promise<void> {
 		if (!message.voiceText) return;
 		try {
@@ -422,7 +426,16 @@ export class SlackVoiceReplies {
 				if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
 				const wav = await synthesizeSpeechSegment(spoken.slice(start, end), voice, this.config, this.ports);
 				if (!wav) return;
-				await api.uploadFile(channel, { name: "voice-reply.wav", bytes: wav }, threadTs);
+				let withdraw: (() => void) | undefined;
+				try {
+					await api.uploadFile(channel, { name: "voice-reply.wav", bytes: wav }, threadTs, undefined, (fileId) => {
+						withdraw = expectShare?.(fileId);
+					});
+					withdraw = undefined;
+				} catch (error) {
+					withdraw?.();
+					throw error;
+				}
 				start = end;
 			}
 		} catch (error) {

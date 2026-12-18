@@ -374,7 +374,7 @@ export interface SlackPostedMessages {
 	 * message ts): the share's own message event is matched to this origin and delivery by that id later.
 	 * The returned function withdraws it if the upload fails.
 	 */
-	expectFileShare?(fileId: string, origin: OriginRef, deliveryId: string): () => void;
+	expectFileShare?(fileId: string, origin: OriginRef, deliveryId?: string): () => void;
 	/** The share event's platform message id if it landed before the upload returned, consumed. */
 	fileShareMessage?(deliveryId: string): string | undefined;
 	/** Marks the upload settled so a later share event can attach its platform message id. */
@@ -397,6 +397,11 @@ export async function settleSlackDelivery(
 	voiceReplies?: SlackVoiceReplies,
 ): Promise<void> {
 	if (message.origin.platform !== "slack" || !message.deliveryId) return;
+	const replyWithVoice = (channel: string, threadTs: string | undefined): void => {
+		void voiceReplies?.reply(api, message, channel, threadTs, (fileId) =>
+			posted?.expectFileShare?.(fileId, message.origin),
+		);
+	};
 	if (message.reaction) {
 		try {
 			await settleSlackReaction(gateway, api, message);
@@ -488,7 +493,7 @@ export async function settleSlackDelivery(
 						? { contextText: outcome.message.text }
 						: {}),
 				});
-				void voiceReplies?.reply(api, message, channel, threadTs);
+				replyWithVoice(channel, threadTs);
 				return;
 			}
 		}
@@ -520,7 +525,7 @@ export async function settleSlackDelivery(
 		// delivery is confirmed: the readable half is the guaranteed one, and a
 		// slow synthesis must not delay ACKs for later queued deliveries. `reply`
 		// never throws, and without a configured speech section it is absent.
-		void voiceReplies?.reply(api, message, channel, threadTs);
+		replyWithVoice(channel, threadTs);
 	} catch (error) {
 		await gateway.request("delivery.fail", {
 			deliveryId,
@@ -1256,6 +1261,24 @@ export async function startSlackAdapter(
 		(files ?? []).some(isSlackNativeImage)
 			? imageBudget.run(() => prepareSlackImages(files, config.botToken, ports.imageFetch))
 			: prepareSlackImages(files, config.botToken, ports.imageFetch);
+	const prepareVoiceInbound = async (
+		message: SlackInboundMessage,
+		rendered: string,
+		command: string | undefined,
+		origin: OriginRef,
+		engagement: EngagementContext,
+	): Promise<{ readonly text: string; readonly voice: boolean }> => {
+		const clip = command === undefined && config.voice ? firstSlackVoiceClip(message.files) : undefined;
+		if (!clip || !config.voice || !(await gateway.canTranscribe(origin, engagement)))
+			return { text: rendered, voice: false };
+		return {
+			text: withTranscript(
+				rendered,
+				await transcribeSlackVoiceClip(clip, config.voice.transcription, config.botToken, voicePorts),
+			),
+			voice: true,
+		};
+	};
 	const now = ports.now ?? Date.now;
 	const cursorPath = ports.recoveryCursorPath ?? recoveryCursorPath();
 	let cursors: RecoveryCursorState | undefined;
@@ -1493,7 +1516,6 @@ export async function startSlackAdapter(
 				// shows a url and nothing about what was said. It runs inside this
 				// conversation's ingress chain, so a text sent right after a long clip
 				// still reaches the gateway second.
-				const clip = command === undefined && config.voice ? firstSlackVoiceClip(message.files) : undefined;
 				let engagement = withRootExcerpt(
 					engagementForMessage(message, admitted.origin, identity, directory, config.channels),
 				);
@@ -1507,18 +1529,12 @@ export async function startSlackAdapter(
 						messageId,
 						async () => {
 							prepared = await prepareImages(message.files);
-							let text = rendered;
-							if (clip && config.voice && (await gateway.canTranscribe(origin, engagement))) {
-								voice = true;
-								text = withTranscript(
-									rendered,
-									await transcribeSlackVoiceClip(clip, config.voice.transcription, config.botToken, voicePorts),
-								);
-							}
+							const spoken = await prepareVoiceInbound(message, rendered, command, origin, engagement);
+							voice = spoken.voice;
 							return gateway.requestRecovered(
 								messageId,
 								origin,
-								text,
+								spoken.text,
 								engagement,
 								timestamp(message.ts),
 								prepared.images,
@@ -1635,8 +1651,13 @@ export async function startSlackAdapter(
 			const admitted = decideInbound(message, identity, directory, config.channels);
 			if (!admitted) return "skip";
 			await prime(message);
-			const text = extractBotCommand(message, identity.botUserId) ?? renderInboundText(message, directory, bodyOptions);
+			const command = extractBotCommand(message, identity.botUserId);
+			const text = command ?? renderInboundText(message, directory, bodyOptions);
 			if (text === "") return "skip";
+			// A clip this recent can still arrive live; prepare it identically so whichever
+			// path claims the id first carries the transcript and voice flag. Older history
+			// stays raw-only (the voice-message line without transcription).
+			const mayStillArriveLive = !stale && nowMs - Number(message.ts) * 1000 < LIVE_DELIVERY_GRACE_MS;
 			const messageId = slackMessageId(message.channel, message.ts);
 			const origin = rememberOrigin(messageId, admitted.origin);
 			const engagement = await withAuthorTrust(
@@ -1669,6 +1690,7 @@ export async function startSlackAdapter(
 			};
 			let prepared: Awaited<ReturnType<typeof prepareSlackImages>> | undefined;
 			let sent: RecoveredSend;
+			let voice = false;
 			// A stale backfill (old, and the bot already posted after it in that
 			// conversation) is recorded so the persona's context is complete, but it
 			// never opens a turn: answering it now would re-answer something the room
@@ -1676,13 +1698,20 @@ export async function startSlackAdapter(
 			try {
 				sent = await gateway.requestPrepared(messageId, async () => {
 					prepared = await prepareImages(message.files);
+					let outbound = text;
+					if (mayStillArriveLive) {
+						const spoken = await prepareVoiceInbound(message, outbound, command, origin, engagement);
+						outbound = spoken.text;
+						voice = spoken.voice;
+					}
 					return gateway.requestRecovered(
 						messageId,
 						origin,
-						text,
+						outbound,
 						stale ? { ...engagement, contextOnly: true } : engagement,
 						timestamp(message.ts),
 						prepared.images,
+						voice,
 					);
 				});
 			} catch (error) {
@@ -1709,6 +1738,8 @@ export async function startSlackAdapter(
 				// after the grace period expires. Only clear once the grace period has passed.
 				if (!isWithinGrace) await mutate((state) => clearAttempt(state, messageId));
 				if (sent.verdict === "acked" && sent.result?.engaged) {
+					if (voice && message.user && sent.result.turnId)
+						voiceReplies?.rememberSpeaker(sent.result.turnId, message.user);
 					warmRoot(engagement);
 					await rememberThread(origin, message);
 				}

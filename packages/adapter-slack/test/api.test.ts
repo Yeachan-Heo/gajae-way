@@ -295,6 +295,90 @@ test("Slack body-level ratelimited goes through the same bounded retry as a 429"
 	expect(((await capped.call("x").catch((c: unknown) => c)) as SlackRateLimitedError).retryAfterMs).toBe(30_000);
 });
 
+test("Slack outbound limiter cancellation removes a queued waiter without consuming a slot", async () => {
+	let clock = 0;
+	const sleepers: Array<{ ms: number; resolve: () => void }> = [];
+	const limiter = new OutboundLimiter(
+		100,
+		() => clock,
+		(ms) =>
+			new Promise<void>((resolve) => {
+				sleepers.push({
+					ms,
+					resolve: () => {
+						clock += ms;
+						resolve();
+					},
+				});
+			}),
+	);
+	const flush = async () => {
+		for (let i = 0; i < 5; i++) await Promise.resolve();
+	};
+	await limiter.acquire("C1", "delivery"); // t=0, reserves t=100
+	const controller = new AbortController();
+	const queued = limiter.acquire("C1", "delivery", controller.signal);
+	expect(sleepers[1]?.ms).toBe(100);
+	expect(limiter.pendingMs("C1")).toBe(200); // reserved slot + queued waiter
+	controller.abort(new Error("upload deadline"));
+	await expect(queued).rejects.toThrow("upload deadline");
+	expect(limiter.pendingMs("C1")).toBe(100);
+	// Waking the drain with the waiter gone must not hand it a slot.
+	sleepers[1]?.resolve();
+	await flush();
+	expect(limiter.pendingMs("C1")).toBe(0);
+	// The next delivery therefore waits only for its own interval, not an orphan's.
+	let acquired = false;
+	const next = limiter.acquire("C1", "delivery").then(() => {
+		acquired = true;
+	});
+	for (let i = 0; i < 20 && !acquired; i++) await Bun.sleep(0);
+	expect(acquired).toBe(true);
+	await next;
+	expect(limiter.pendingMs("C1")).toBe(100);
+});
+
+test("a timed-out upload queued on the channel limiter leaves later delivery timing untouched", async () => {
+	let clock = 0;
+	const sleepers: Array<{ ms: number; resolve: () => void }> = [];
+	const limiter = new OutboundLimiter(
+		1000,
+		() => clock,
+		(ms) =>
+			new Promise<void>((resolve) => {
+				sleepers.push({ ms, resolve });
+			}),
+	);
+	await limiter.acquire("C1", "delivery"); // t=0, reserves t=1000
+	const calls: string[] = [];
+	const api = new SlackWebApi("token", {
+		limiter,
+		uploadTimeoutMs: 20,
+		fetcher: async (input) => {
+			calls.push(String(input));
+			return Response.json({ ok: true, ts: "1.0", channel: "C1" });
+		},
+	});
+	const error = await api
+		.uploadFile("C1", { name: "a.wav", bytes: new Uint8Array([1]) })
+		.catch((caught: unknown) => caught);
+	expect(error).toBeInstanceOf(SlackApiError);
+	expect(calls).toEqual([]);
+	expect(limiter.pendingMs("C1")).toBe(1000); // the queued upload waiter is gone
+	clock = 1000;
+	sleepers[1]?.resolve();
+	for (let i = 0; i < 5; i++) await Promise.resolve();
+	expect(limiter.pendingMs("C1")).toBe(0); // the abandoned waiter never advanced nextAt
+	let sent = false;
+	const delivery = api.postMessage("C1", "reply").then(() => {
+		sent = true;
+	});
+	for (let i = 0; i < 20 && !sent; i++) await Bun.sleep(0);
+	expect(sent).toBe(true);
+	await delivery;
+	expect(calls).toEqual(["https://slack.com/api/chat.postMessage"]);
+});
+
 test("Slack outbound limiter dispatches waiting deliveries before cosmetics and drains to idle", async () => {
 	let clock = 0;
 	const sleeping: Array<() => void> = [];

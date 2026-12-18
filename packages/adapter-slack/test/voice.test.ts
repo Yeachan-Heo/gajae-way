@@ -349,7 +349,8 @@ class Gateway implements GatewayClientLike {
 
 class Api extends SlackWebApi {
 	readonly events: string[] = [];
-	readonly uploads: { channel: string; name: string; bytes: Uint8Array; threadTs?: string }[] = [];
+	readonly uploads: { channel: string; name: string; bytes: Uint8Array; threadTs?: string; fileId?: string }[] = [];
+	readonly history: Record<string, Record<string, unknown>[]> = {};
 	uploadFailure?: Error;
 	constructor() {
 		super("unused", async () => {
@@ -362,10 +363,24 @@ class Api extends SlackWebApi {
 	}
 	override async addReaction() {}
 	override async removeReaction() {}
-	override async uploadFile(channel: string, file: { name: string; bytes: Uint8Array }, threadTs?: string) {
+	override async uploadFile(
+		channel: string,
+		file: { name: string; bytes: Uint8Array },
+		threadTs?: string,
+		_initialComment?: string,
+		onReserved?: (fileId: string) => void,
+	) {
 		this.events.push(`upload ${channel} ${threadTs} ${file.name}`);
 		if (this.uploadFailure) throw this.uploadFailure;
-		this.uploads.push({ channel, name: file.name, bytes: file.bytes, ...(threadTs ? { threadTs } : {}) });
+		const fileId = `FVOICE${this.uploads.length + 1}`;
+		onReserved?.(fileId);
+		this.uploads.push({
+			channel,
+			name: file.name,
+			bytes: file.bytes,
+			...(threadTs ? { threadTs } : {}),
+			fileId,
+		});
 	}
 	override async authTest() {
 		return { user_id: "UBOT", bot_id: "B1", user: "bot", team_id: "T1", team: "Workspace" };
@@ -379,8 +394,8 @@ class Api extends SlackWebApi {
 	override async connectionsOpen() {
 		return { url: "wss://slack.test" };
 	}
-	override async conversationsHistory() {
-		return { messages: [], has_more: false };
+	override async conversationsHistory(channel: string) {
+		return { messages: this.history[channel] ?? [], has_more: false };
 	}
 	override async conversationsReplies() {
 		return { messages: [], has_more: false };
@@ -610,7 +625,11 @@ class Socket implements WebSocketLike {
 	close() {}
 }
 
-async function adapter(voice: LoadedSlackVoiceConfig | undefined, voiceFetch: typeof fetch) {
+async function adapter(
+	voice: LoadedSlackVoiceConfig | undefined,
+	voiceFetch: typeof fetch,
+	options: { now?: () => number; channels?: LoadedSlackAdapterConfig["channels"] } = {},
+) {
 	const api = new Api();
 	const gateway = new Gateway();
 	const config: LoadedSlackAdapterConfig = {
@@ -620,6 +639,7 @@ async function adapter(voice: LoadedSlackVoiceConfig | undefined, voiceFetch: ty
 		appTokenFile: "app",
 		configPath: "test",
 		gatewaySocket: `/tmp/slack-missing-${crypto.randomUUID()}.sock`,
+		...(options.channels ? { channels: options.channels } : {}),
 		...(voice ? { voice } : {}),
 	};
 	const started = await startSlackAdapter(config, {
@@ -628,6 +648,7 @@ async function adapter(voice: LoadedSlackVoiceConfig | undefined, voiceFetch: ty
 		recoveryCursorPath: join(tmpdir(), `slack-voice-recovery-${crypto.randomUUID()}.json`),
 		log: { log() {}, error() {} },
 		voiceFetch,
+		...(options.now ? { now: options.now } : {}),
 		socketFactory: () => {
 			const socket = new Socket();
 			queueMicrotask(() => socket.onopen?.({}));
@@ -765,6 +786,192 @@ test("without a voice section a clip is forwarded exactly as before: audio line,
 		]);
 		expect(f.sends()[0]?.voice).toBeUndefined();
 		expect(calls).toEqual([]);
+	} finally {
+		f.stop();
+	}
+});
+
+test.each([
+	"recovery-first",
+	"live-first",
+] as const)("a %s voice event race still delivers the transcript and voice flag exactly once", async (order) => {
+	const nowMs = 1_700_000_300_000;
+	const message = { ...clipMessage, ts: "1700000280.000001" };
+	let startedStt!: () => void;
+	const sttStarted = new Promise<void>((resolve) => {
+		startedStt = resolve;
+	});
+	let releaseStt!: () => void;
+	const sttGate = new Promise<void>((resolve) => {
+		releaseStt = resolve;
+	});
+	const { calls, fetcher } = recorder(async (url) => {
+		const slack = slackOk(url);
+		if (slack) return slack;
+		if (url === STT) {
+			startedStt();
+			await sttGate;
+			return Response.json({ text: "세 시 회의 확인해 줘" });
+		}
+		return new Response(WAV);
+	});
+	const f = await adapter({ transcription: TRANSCRIPTION }, fetcher, {
+		now: () => nowMs,
+		channels: { C1: { engagement: "open" } },
+	});
+	try {
+		f.api.history.C1 = [{ ...message }];
+		let recovery: Promise<boolean> | undefined;
+		if (order === "recovery-first") {
+			recovery = f.started.recoverMissedMessages();
+			await sttStarted;
+			await f.started.handleEvent({ ...message });
+			await Bun.sleep(5);
+		} else {
+			await f.started.handleEvent({ ...message });
+			await sttStarted;
+			recovery = f.started.recoverMissedMessages();
+			await Bun.sleep(5);
+		}
+		releaseStt();
+		expect(await recovery).toBe(true);
+		await f.started.ingress.drain();
+		const sends = f.sends();
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.text).toContain("세 시 회의 확인해 줘");
+		expect(sends[0]?.voice).toBe(true);
+		expect(calls.filter((call) => call.url === STT)).toHaveLength(1);
+	} finally {
+		releaseStt();
+		await f.started.ingress.drain();
+		f.stop();
+	}
+});
+
+test("an older history-only voice backfill stays raw without transcription or a voice flag", async () => {
+	const { calls, fetcher } = recorder(() => Response.json({ text: "never" }));
+	const f = await adapter({ transcription: TRANSCRIPTION }, fetcher, {
+		now: () => 1_700_000_300_000,
+		channels: { C1: { engagement: "open" } },
+	});
+	try {
+		f.api.history.C1 = [{ ...clipMessage, ts: "1699999900.000001" }];
+		expect(await f.started.recoverMissedMessages()).toBe(true);
+		const sends = f.sends();
+		expect(sends).toHaveLength(1);
+		expect(sends[0]?.text).toBe(`[voice message · 4.3s · id F0CLIP0001 · 70.1 KB · ${CLIP.url_private}]`);
+		expect(sends[0]?.voice).toBeUndefined();
+		expect(calls).toEqual([]);
+	} finally {
+		f.stop();
+	}
+});
+
+test("a spoken WAV uploaded in a thread registers its file id so reactions keep the thread origin", async () => {
+	const root = "1700000000.000100";
+	const threadOrigin = {
+		platform: "slack",
+		kind: "thread",
+		conversationId: `C1:${root}`,
+		parentId: "C1",
+	} as const;
+	const { fetcher } = recorder((url) => {
+		const slack = slackOk(url);
+		if (slack) return slack;
+		if (url === STT) return Response.json({ text: "안녕" });
+		return new Response(WAV);
+	});
+	const f = await adapter({ transcription: TRANSCRIPTION, speech: SPEECH }, fetcher);
+	try {
+		await f.started.handleEvent({ ...clipMessage, ts: "1700000001.000001", thread_ts: root });
+		await f.started.ingress.drain();
+		for (const handler of f.gateway.handlers)
+			handler(delivery({ turnId: "accepted-turn", origin: threadOrigin, voiceText: "안녕하세요" }));
+		for (let i = 0; i < 100 && f.api.uploads.length === 0; i++) await Bun.sleep(5);
+		const fileId = f.api.uploads[0]?.fileId;
+		expect(fileId).toBeDefined();
+		const shareTs = "1700000002.000001";
+		await f.started.handleEvent({
+			type: "message",
+			subtype: "file_share",
+			channel: "C1",
+			user: "UBOT",
+			bot_id: "B1",
+			ts: shareTs,
+			thread_ts: root,
+			text: "",
+			files: [{ id: fileId, name: "voice-reply.wav" }],
+		});
+		await f.started.handleEvent({
+			type: "reaction_added",
+			user: "U1",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: shareTs },
+			event_ts: "1700000003.000000",
+		});
+		for (let i = 0; i < 100 && !f.gateway.requests.some((r) => r.verb === "engagement.reaction"); i++)
+			await Bun.sleep(5);
+		const reactions = f.gateway.requests.filter((request) => request.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({ origin: threadOrigin });
+	} finally {
+		f.stop();
+	}
+});
+
+test("a failed spoken WAV upload withdraws its reserved file-share claim", async () => {
+	const root = "1700000000.000100";
+	const threadOrigin = {
+		platform: "slack",
+		kind: "thread",
+		conversationId: `C1:${root}`,
+		parentId: "C1",
+	} as const;
+	const uploaded = Promise.withResolvers<void>();
+	const { fetcher } = recorder(() => new Response(WAV));
+	const f = await adapter({ transcription: TRANSCRIPTION, speech: SPEECH }, fetcher);
+	try {
+		f.api.uploadFile = async (
+			_channel: string,
+			_file: { name: string; bytes: Uint8Array },
+			_threadTs?: string,
+			_comment?: string,
+			onReserved?: (fileId: string) => void,
+		) => {
+			onReserved?.("FVOICEFAIL");
+			uploaded.resolve();
+			throw new Error("upload failed");
+		};
+		for (const handler of f.gateway.handlers)
+			handler(delivery({ turnId: "accepted-turn", origin: threadOrigin, voiceText: "안녕하세요" }));
+		await uploaded.promise;
+		await Bun.sleep(0);
+		const shareTs = "1700000002.000001";
+		await f.started.handleEvent({
+			type: "message",
+			subtype: "file_share",
+			channel: "C1",
+			user: "UBOT",
+			bot_id: "B1",
+			ts: shareTs,
+			thread_ts: root,
+			text: "",
+			files: [{ id: "FVOICEFAIL", name: "voice-reply.wav" }],
+		});
+		await f.started.handleEvent({
+			type: "reaction_added",
+			user: "U1",
+			reaction: "+1",
+			item: { type: "message", channel: "C1", ts: shareTs },
+			event_ts: "1700000003.000000",
+		});
+		for (let i = 0; i < 100 && !f.gateway.requests.some((r) => r.verb === "engagement.reaction"); i++)
+			await Bun.sleep(5);
+		const reactions = f.gateway.requests.filter((request) => request.verb === "engagement.reaction");
+		expect(reactions).toHaveLength(1);
+		expect(reactions[0]?.params).toMatchObject({
+			origin: { platform: "slack", kind: "channel", conversationId: "C1" },
+		});
 	} finally {
 		f.stop();
 	}

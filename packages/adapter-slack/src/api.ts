@@ -94,10 +94,24 @@ export class OutboundLimiter {
 	 * cosmetic - priority is decided at dispatch, not by arrival order, so a
 	 * burst of status traffic can never delay a reply that arrived after it.
 	 */
-	async acquire(channel: string, priority: "delivery" | "cosmetic" = "delivery"): Promise<void> {
+	async acquire(channel: string, priority: "delivery" | "cosmetic" = "delivery", signal?: AbortSignal): Promise<void> {
+		signal?.throwIfAborted();
 		const lane = this.#lane(channel);
-		await new Promise<void>((resolve) => {
-			(priority === "delivery" ? lane.deliveries : lane.cosmetics).push(resolve);
+		await new Promise<void>((resolve, reject) => {
+			const queue = priority === "delivery" ? lane.deliveries : lane.cosmetics;
+			const waiter: LimiterWaiter = {
+				resolve: () => {
+					signal?.removeEventListener("abort", onAbort);
+					resolve();
+				},
+			};
+			const onAbort = () => {
+				const index = queue.indexOf(waiter);
+				if (index >= 0) queue.splice(index, 1);
+				reject(signal?.reason);
+			};
+			queue.push(waiter);
+			signal?.addEventListener("abort", onAbort, { once: true });
 			void this.#drain(channel, lane);
 		});
 	}
@@ -129,7 +143,7 @@ export class OutboundLimiter {
 				const next = lane.deliveries.shift() ?? lane.cosmetics.shift();
 				if (!next) break;
 				lane.nextAt = Math.max(this.now(), lane.nextAt) + this.minIntervalMs;
-				next();
+				next.resolve();
 			}
 		} finally {
 			lane.draining = false;
@@ -154,10 +168,14 @@ export class OutboundLimiter {
 	}
 }
 
+interface LimiterWaiter {
+	resolve(): void;
+}
+
 interface ChannelLane {
 	nextAt: number;
-	readonly deliveries: Array<() => void>;
-	readonly cosmetics: Array<() => void>;
+	readonly deliveries: LimiterWaiter[];
+	readonly cosmetics: LimiterWaiter[];
 	draining: boolean;
 }
 
@@ -379,7 +397,8 @@ export class SlackWebApi {
 	): Promise<void> {
 		let fileId: string;
 		try {
-			await abortable(signal, async () => this.limiter?.acquire(channel, "delivery"));
+			await this.limiter?.acquire(channel, "delivery", signal);
+			signal.throwIfAborted();
 			const reserved = await this.call<{ readonly upload_url?: unknown; readonly file_id?: unknown }>(
 				"files.getUploadURLExternal",
 				{ filename: file.name, length: file.bytes.byteLength },

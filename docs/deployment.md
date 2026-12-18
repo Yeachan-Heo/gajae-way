@@ -549,7 +549,7 @@ An optional `voice` section in `adapter-slack.json` turns on voice in and out. W
 - Before downloading audio, the adapter checks `chat.preflight` against gateway engagement policy. A denial or unavailable check skips transcription and the voice flag; `chat.send` still applies final policy. Only matching supported audio MIME types are forwarded (WebM, MP4/M4A, MPEG, Ogg, WAV, FLAC). Clips are limited to 25 MiB and, when Slack reports a duration, five minutes.
 - Any other malformed configuration field is a startup error. At runtime a failed download or a timeout forwards the clip line alone, a provider rejection appends `[transcription unavailable · <code>]`, and a synthesis or upload failure is logged while the text reply stays delivered. Response limits are 1 MiB for transcription JSON and 25 MiB for speech WAV. Slack file uploads have a 60-second deadline including retries.
 - Scopes: `files:read` downloads clips and `files:write` uploads the spoken reply; both are already in the scope list above.
-- Only live messages are transcribed. A clip backfilled by recovery arrives as its voice-message line without a transcript, and a reply redelivered after a gateway restart is text only.
+- A voice clip backfilled by recovery is transcribed while it is still recent enough to race a live event (within the live-delivery grace window); an older history backfill arrives as its voice-message line without a transcript, and a reply redelivered after a gateway restart is text only.
 
 ## Reloading configuration without a restart
 
