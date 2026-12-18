@@ -430,7 +430,10 @@ test("observer snapshot: an uncorrelated end after gateway dispatch fences disco
 	expect(logs.some((line) => line.startsWith("agent_run_notice_"))).toBe(false);
 });
 
-async function liveIdleOrigin(port: CountingReadPort, options: { maxLiveHosts: number; hostIdleRetireMs?: number }) {
+async function liveIdleOrigin(
+	port: CountingReadPort,
+	options: { maxLiveHosts: number; hostIdleRetireMs?: number; log?: (line: string) => void },
+) {
 	let clock = 1_000_000;
 	home = await mkdtemp(join(tmpdir(), "gajaeway-persona-sweep-"));
 	database = await Store.open(join(home, "gateway.db"));
@@ -954,6 +957,80 @@ test("observer snapshot: confirmed host exit without activity consumes proven sn
 	await recovering;
 	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(true);
 	expect(database!.inbox.hasPendingAgentRunNotice(origin!.key)).toBe(true);
+});
+
+test("observer snapshot: confirmed host exit without activity releases capacity ownership without a false notice", async () => {
+	const port = new CountingReadPort();
+	const logs: string[] = [];
+	const { a, first } = await liveIdleOrigin(port, { maxLiveHosts: 1, log: (line) => logs.push(line) });
+	expect(manager!.liveHostCount()).toBe(1);
+	port.setSessionState(first.sessionId, { live: false });
+	port.liveness = async () => ({ live: false, disowned: false });
+	port.observerSnapshot = async () => inactiveSnapshot([first.sessionId], Date.now());
+	await manager!.recover();
+	// The confirmed-exit host no longer occupies the single live-host slot,
+	// while its unresolved snapshot proof stays withheld from the notice.
+	expect(manager!.liveHostCount()).toBe(0);
+	expect(logs.some((line) => line.startsWith("agent_run_notice_enqueued "))).toBe(false);
+	expect(database!.inbox.hasPendingAgentRunNotice(a.key)).toBe(false);
+	const b = sweepOrigin(1);
+	enqueueAt(b, "b1", "from b");
+	await manager!.notifyInbound(b.key);
+	expect(port.sends.some((send) => send.text === "from b")).toBe(true);
+});
+
+test("observer snapshot: pending completion replay retains the marker when job evidence is unknown", async () => {
+	const port = new CountingReadPort();
+	const [origin] = await restartIdlePopulation(port, 1);
+	const sessionId = port.sends[0]!.sessionId;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "working");
+	const logs: string[] = [];
+	await manager!.stop();
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	const gate = Promise.withResolvers<void>();
+	let listing = false;
+	port.observerSnapshot = async () => {
+		listing = true;
+		await gate.promise;
+		return new Map();
+	};
+	const recovering = manager.recover();
+	await eventually(() => listing, "snapshot did not start");
+	const tail = port.tailsOf(sessionId).at(-1);
+	expect(tail, "observer was not attached before the snapshot wait").toBeDefined();
+	tail!.emit({ kind: "agent_end", rawKind: "agent_end", payload: {}, idle: true, steerEcho: false });
+	await eventually(
+		() => database!.core.metaGet(`agent_run_pending:${origin!.key}`) !== undefined,
+		"observed autonomous end was not recorded durably",
+	);
+	await manager.stop();
+	gate.resolve();
+	await recovering;
+	port.setSessionState(sessionId, { live: true });
+	port.setActivity(sessionId, "idle");
+	manager = newManager(port, { log: (line) => logs.push(line) });
+	port.observerSnapshot = async () => new Map();
+	// A failed running-job query is unknown, not an empty job list.
+	port.hostJobs.set(sessionId, new Error("jobs unavailable"));
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(
+		logs.some((line) => line.startsWith("agent_run_notice_deferred ") && line.includes("reason=jobs_unknown")),
+	).toBe(true);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	// A malformed job report is also unknown; the marker must survive it.
+	port.hostJobs.delete(sessionId);
+	const runningJobs = port.runningJobs.bind(port);
+	port.runningJobs = async () => undefined as never;
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(0);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeDefined();
+	// Once a valid empty job list arrives, replay proceeds and consumes the marker.
+	port.runningJobs = runningJobs;
+	await manager.recover();
+	expect(logs.filter((line) => line.startsWith("agent_run_notice_enqueued "))).toHaveLength(1);
+	expect(database!.core.metaGet(`agent_run_pending:${origin!.key}`)).toBeUndefined();
 });
 
 test("observer snapshot: confirmed host exit without activity preserves unproven snapshot proof for retry", async () => {

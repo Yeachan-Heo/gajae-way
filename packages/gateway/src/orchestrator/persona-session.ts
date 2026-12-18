@@ -5624,7 +5624,10 @@ class OriginActor {
 			const completedWhileDiscovering =
 				(confirmedLive || confirmedHostExit) &&
 				this.#completedWhileDiscovering(binding, live.activity, discoverySince, discoveryTurnSerial, live);
-			if (confirmedHostExit) this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
+			if (confirmedHostExit) {
+				this.#releaseConfirmedHostExit(binding.sessionId);
+				this.#reportOwedOnHostExit(binding.sessionId, "host_gone");
+			}
 			const observedDiscoveryEnd = existing?.discovery === true && existing.firstEndAt !== undefined;
 			if (!confirmedLive) {
 				if (observedDiscoveryEnd) {
@@ -5858,6 +5861,14 @@ class OriginActor {
 		}, AGENT_RUN_NOTICE_DELAY_MS);
 	}
 
+	/** A confirmed dead host no longer owns a live-host slot, whatever notice uncertainty remains. */
+	#releaseConfirmedHostExit(sessionId: string): void {
+		if (this.#hostSessionId !== sessionId) return;
+		const wasLive = this.hostLive;
+		this.#hostSessionId = undefined;
+		if (wasLive && !this.hostLive) this.#manager.hostFreed();
+	}
+
 	/**
 	 * The bound host exited while a settled yield still owed its continuation's
 	 * report: on its own (`host_gone`) or ended by the gateway (`gateway_exit`).
@@ -5913,11 +5924,11 @@ class OriginActor {
 	}
 
 	/** Affirmative foreground-idle evidence: the host is gone or reports its own activity idle. */
-	async #foregroundActivity(sessionId: string): Promise<"idle" | "active" | "unknown"> {
+	async #foregroundActivity(sessionId: string): Promise<"idle" | "host_gone" | "active" | "unknown"> {
 		if (!this.#manager.port.liveness) return "unknown";
 		try {
 			const live = await this.#manager.port.liveness({ sessionId, repo: this.#manager.repo });
-			if (live.live === false || live.disowned) return "idle";
+			if (live.live === false || live.disowned) return "host_gone";
 			if (live.activity?.state === "idle") return "idle";
 			return live.activity?.state === undefined ? "unknown" : "active";
 		} catch {
@@ -6030,26 +6041,38 @@ class OriginActor {
 		// A newer foreground run may be active across the restart; only replay on
 		// affirmative foreground-idle evidence, retaining the marker otherwise.
 		const foreground = this.#current ? "active" : await this.#foregroundActivity(pending.sessionId);
-		if (foreground !== "idle") {
+		if (foreground !== "idle" && foreground !== "host_gone") {
 			this.#manager.log(
 				`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=foreground_${foreground}`,
 			);
 			return;
 		}
-		if (this.#manager.port.runningJobs) {
-			try {
-				const jobs = await this.#manager.port.runningJobs({
-					sessionId: pending.sessionId,
-					repo: this.#manager.repo,
-				});
-				if (jobs?.length) {
+		// A dead host took its background jobs with it; a live idle host still needs
+		// an affirmative empty job list. Failed or malformed evidence is unknown, not
+		// empty: keep the completion marker for a later recovery.
+		if (foreground === "idle") {
+			let jobs: unknown;
+			if (this.#manager.port.runningJobs) {
+				try {
+					jobs = await this.#manager.port.runningJobs({ sessionId: pending.sessionId, repo: this.#manager.repo });
+				} catch (error) {
 					this.#manager.log(
-						`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} jobs=${jobs.length}`,
+						`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=jobs_unknown detail=${safeDiagnostic(error)}`,
 					);
 					return;
 				}
-			} catch {
-				/* An unavailable job report must not indefinitely suppress the notice. */
+			}
+			if (!Array.isArray(jobs)) {
+				this.#manager.log(
+					`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} reason=jobs_unknown`,
+				);
+				return;
+			}
+			if (jobs.length > 0) {
+				this.#manager.log(
+					`agent_run_notice_deferred origin=${this.originKey} session=${pending.sessionId} jobs=${jobs.length}`,
+				);
+				return;
 			}
 		}
 		try {
