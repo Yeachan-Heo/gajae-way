@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readGatewayStoppingMarker } from "@gajae-gateway/home";
 import { preparePromptImages } from "@gajae-gateway/images";
 import {
 	type Frame,
@@ -5974,6 +5975,15 @@ test("one socket disconnect leaves its work observable while another run waits i
 	expect(f.database.work.workAttemptOpen()).toHaveLength(0);
 	expect(second.frames.filter((frame) => frame.event === "chat.message")).toHaveLength(0);
 	second.close();
+});
+
+test("Unix stop writes a stopping marker before teardown releases the lease", async () => {
+	await workSocketFixture();
+	await server?.stop();
+	server = undefined;
+	const marker = await readGatewayStoppingMarker(directory);
+	expect(marker).toMatchObject({ pid: process.pid });
+	expect(typeof marker?.sinceMs).toBe("number");
 });
 
 test("Unix stop detaches a long run before request drain and leaves the attempt durable", async () => {

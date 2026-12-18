@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
 import {
 	type AdapterOwnersParams,
@@ -375,6 +376,8 @@ export interface GatewayServerOptions {
 	readonly reconcileIntervalMs?: number;
 	/** Mid-work speech gating configuration (issue #71). */
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
+	/** Gateway lease token owned by the booted process, for the cross-process stopping marker. */
+	readonly leaseToken?: string;
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
 }
@@ -752,6 +755,18 @@ function notifyOwnerRestartCancelled(
 	broadcastDelivery(runtime, delivery);
 }
 
+async function markGatewayStopping(options: GatewayServerOptions): Promise<void> {
+	try {
+		await writeGatewayStoppingMarker(options.config.home, {
+			pid: process.pid,
+			sinceMs: Date.now(),
+			...(options.leaseToken === undefined ? {} : { token: options.leaseToken }),
+		});
+	} catch (error) {
+		console.warn(`gateway stopping marker could not be written: ${diagnostic(error)}`);
+	}
+}
+
 export async function startUnixServer(options: GatewayServerOptions): Promise<GatewayServer> {
 	try {
 		await unlink(options.config.socketPath);
@@ -790,6 +805,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
+			await markGatewayStopping(options);
 			// Stop accepting new sockets first, but keep existing sockets alive. Then
 			// quiesce every admitted producer before taking the final writer snapshot.
 			listener.stop(false);
@@ -967,6 +983,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
+			await markGatewayStopping(options);
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			runtime.stopBrokerGenerationListener?.();

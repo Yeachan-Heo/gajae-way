@@ -93,7 +93,7 @@ export interface GatewayStatusResult {
 	readonly startedAt: string;
 	readonly schemaVersion: number;
 	/** Present on a CLI fallback while the gateway lease is held but the socket is not accepting. */
-	readonly lifecycle?: "starting";
+	readonly lifecycle?: "starting" | "stopping";
 	/** Most recent gateway process generations, newest last. */
 	readonly restartHistory?: readonly GatewayRestartRecord[];
 	/** Functional health when reported; older gateways may omit this additive field. */

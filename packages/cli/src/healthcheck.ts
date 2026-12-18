@@ -1,6 +1,7 @@
 import { chmod, mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { type FileLock, tryLockFile } from "@gajae-gateway/home";
 
 export const HEALTHCHECK_PROBE_TIMEOUT_MS = 20_000;
 export const HEALTHCHECK_FAILURE_THRESHOLD = 2;
@@ -8,6 +9,7 @@ export const HEALTHCHECK_RESTART_WINDOW_MS = 60 * 60_000;
 export const HEALTHCHECK_MAX_RESTARTS_PER_WINDOW = 3;
 /** Delay after the first restart; after the second, and before the third. */
 export const HEALTHCHECK_RESTART_BACKOFF_MS = [5 * 60_000, 20 * 60_000] as const;
+const HEALTHCHECK_LOCK_RETRY_MS = 25;
 
 export interface HealthcheckState {
 	readonly consecutiveFailures: number;
@@ -159,6 +161,8 @@ export interface RunHealthcheckOptions {
 	readonly timeoutMs?: number;
 	readonly now?: () => number;
 	readonly dryRun?: boolean;
+	/** How long overlapping invocations wait for the state lock before failing. */
+	readonly lockTimeoutMs?: number;
 	readonly log?: (line: string) => void;
 }
 
@@ -169,6 +173,30 @@ export interface RunHealthcheckResult {
 }
 
 export async function runHealthcheck(options: RunHealthcheckOptions): Promise<RunHealthcheckResult> {
+	if (options.dryRun) return runHealthcheckUnlocked(options);
+	const timeoutMs = options.timeoutMs ?? HEALTHCHECK_PROBE_TIMEOUT_MS;
+	const lock = await acquireHealthcheckLock(options.statePath, options.lockTimeoutMs ?? timeoutMs + 60_000);
+	try {
+		return await runHealthcheckUnlocked(options);
+	} finally {
+		await lock.release();
+	}
+}
+
+async function acquireHealthcheckLock(statePath: string, timeoutMs: number): Promise<FileLock> {
+	await mkdir(dirname(statePath), { recursive: true, mode: 0o700 });
+	const lockPath = `${statePath}.lock`;
+	const deadline = Date.now() + Math.max(0, timeoutMs);
+	for (;;) {
+		const lock = await tryLockFile(lockPath);
+		if (lock) return lock;
+		const remainingMs = deadline - Date.now();
+		if (remainingMs <= 0) throw new Error(`healthcheck lock timed out after ${timeoutMs}ms: ${lockPath}`);
+		await new Promise((resolve) => setTimeout(resolve, Math.min(HEALTHCHECK_LOCK_RETRY_MS, remainingMs)));
+	}
+}
+
+async function runHealthcheckUnlocked(options: RunHealthcheckOptions): Promise<RunHealthcheckResult> {
 	const now = options.now ?? Date.now;
 	const timeoutMs = options.timeoutMs ?? HEALTHCHECK_PROBE_TIMEOUT_MS;
 	const log = options.log ?? ((line: string) => console.log(line));

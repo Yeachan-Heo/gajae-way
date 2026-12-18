@@ -2,10 +2,18 @@ export { type HomeLayout, homeLayout, LEASE_NAMES, type LeaseName } from "./layo
 export {
 	acquireLease,
 	exitOnLeaseHeld,
+	type FileLock,
 	type Lease,
 	LeaseError,
 	LeaseHeldError,
 	type LeaseOwner,
 	leaseHeld,
 	readLeaseOwner,
+	tryLockFile,
 } from "./lease";
+export {
+	clearGatewayStoppingMarker,
+	type GatewayStoppingMarker,
+	readGatewayStoppingMarker,
+	writeGatewayStoppingMarker,
+} from "./stopping";

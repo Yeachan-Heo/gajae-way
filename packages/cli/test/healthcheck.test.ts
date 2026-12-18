@@ -2,8 +2,8 @@ import { afterEach, expect, test } from "bun:test";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease } from "@gajae-gateway/home";
-import { probeGatewayStatus, readGatewayStatus } from "../src/gateway-status";
+import { acquireLease, writeGatewayStoppingMarker } from "@gajae-gateway/home";
+import { GATEWAY_STOPPING_GRACE_MS, probeGatewayStatus, readGatewayStatus } from "../src/gateway-status";
 import {
 	decideHealthcheck,
 	HEALTHCHECK_FAILURE_THRESHOLD,
@@ -91,6 +91,59 @@ test("status probe still fails fast when no live lease owns the socket", async (
 	expect(probe.error).toBeDefined();
 });
 
+test("status fallback ignores a held home lease for a different unavailable socket", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-other-"));
+	lease = await acquireLease(directory, "gateway");
+	const otherSocket = join(directory, "other.sock");
+	const probe = await probeGatewayStatus(otherSocket, directory, 100);
+	expect(probe.ok).toBe(false);
+	await expect(
+		readGatewayStatus(otherSocket, directory, {
+			negotiationTimeoutMs: 50,
+			requestTimeoutMs: 50,
+			connectDeadlineMs: 50,
+		}),
+	).rejects.toThrow();
+});
+
+test("status fallback honors a configured socket path only when it matches the requested socket", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-configured-"));
+	lease = await acquireLease(directory, "gateway");
+	const configuredSocket = join(directory, "custom.sock");
+	await writeFile(join(directory, "config.json"), JSON.stringify({ socketPath: configuredSocket }));
+	const status = await readGatewayStatus(configuredSocket, directory);
+	expect(status.lifecycle).toBe("starting");
+	const probe = await probeGatewayStatus(join(directory, "gateway.sock"), directory, 100);
+	expect(probe.ok).toBe(false);
+});
+
+test("status fallback distinguishes stopping from booting and bounds a wedged stop", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-status-stopping-"));
+	lease = await acquireLease(directory, "gateway");
+	const socketPath = join(directory, "gateway.sock");
+	await writeGatewayStoppingMarker(directory, { pid: process.pid, token: lease.token, sinceMs: Date.now() });
+
+	const stopping = await readGatewayStatus(socketPath, directory);
+	expect(stopping).toMatchObject({
+		pid: process.pid,
+		lifecycle: "stopping",
+		readiness: { ready: false, state: "degraded" },
+	});
+	expect(stopping.readiness?.reason).toContain("gateway_stopping");
+	const fresh = await probeGatewayStatus(socketPath, directory, 1_000);
+	expect(fresh.ok).toBe(true);
+	expect(fresh.status?.lifecycle).toBe("stopping");
+
+	await writeGatewayStoppingMarker(directory, {
+		pid: process.pid,
+		token: lease.token,
+		sinceMs: Date.now() - GATEWAY_STOPPING_GRACE_MS - 1_000,
+	});
+	const expired = await probeGatewayStatus(socketPath, directory, 1_000);
+	expect(expired.ok).toBe(false);
+	expect(expired.error).toContain("gateway stopping probe timed out");
+});
+
 test("healthcheck restarts on the second consecutive failure, then applies cooldown and circuit breaker", () => {
 	const [firstBackoff, secondBackoff] = HEALTHCHECK_RESTART_BACKOFF_MS;
 	let state = emptyState;
@@ -144,6 +197,59 @@ test("healthcheck restarts on the second consecutive failure, then applies coold
 	if (circuit.action !== "suppress_circuit") throw new Error("unreachable");
 	const oldest = state.restartTimes[0] ?? 0;
 	expect(circuit.retryAtMs).toBe(oldest + HEALTHCHECK_RESTART_WINDOW_MS);
+});
+
+test("overlapping healthchecks serialize so concurrent invocations cannot exceed the restart cap", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-overlap-"));
+	const statePath = join(directory, "healthcheck.json");
+	await writeFile(
+		statePath,
+		JSON.stringify({ consecutiveFailures: HEALTHCHECK_FAILURE_THRESHOLD - 1, restartTimes: [], lastSuccessAt: null }),
+	);
+	const now = Date.parse("2026-12-17T00:00:00.000Z");
+	let restarts = 0;
+	const runOnce = () =>
+		runHealthcheck({
+			statePath,
+			probe: async () => false,
+			restart: async () => {
+				restarts++;
+				await Bun.sleep(50);
+			},
+			timeoutMs: 1_000,
+			now: () => now,
+			log: () => {},
+		});
+
+	const results = await Promise.all([runOnce(), runOnce()]);
+	expect(restarts).toBe(1);
+	expect(results.filter((result) => result.decision.action === "restart")).toHaveLength(1);
+	expect(results.filter((result) => result.decision.action === "wait")).toHaveLength(1);
+	expect((await loadHealthcheckState(statePath)).restartTimes).toHaveLength(1);
+});
+
+test("overlapping healthcheck processes serialize through the state lock", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-cli-healthcheck-proc-"));
+	const statePath = join(directory, "healthcheck.json");
+	const restartLog = join(directory, "restarts.log");
+	await writeFile(
+		statePath,
+		JSON.stringify({ consecutiveFailures: HEALTHCHECK_FAILURE_THRESHOLD - 1, restartTimes: [], lastSuccessAt: null }),
+	);
+	const fixture = join(import.meta.dir, "fixtures", "healthcheck-race.ts");
+	const spawn = () =>
+		Bun.spawn([process.execPath, fixture, statePath, restartLog], {
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+	const children = [spawn(), spawn()];
+	const results = await Promise.all(
+		children.map(async (child) => ({ code: await child.exited, stderr: await new Response(child.stderr).text() })),
+	);
+	for (const result of results) expect(result.code, result.stderr).toBe(0);
+	const restarts = (await readFile(restartLog, "utf8")).trim().split("\n").filter(Boolean);
+	expect(restarts).toHaveLength(1);
+	expect((await loadHealthcheckState(statePath)).restartTimes).toHaveLength(1);
 });
 
 test("runHealthcheck persists failures and bounds restarts even when the restart command fails", async () => {

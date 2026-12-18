@@ -1,6 +1,6 @@
 import { chmod, mkdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
-import { acquireLease, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
+import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, LeaseHeldError } from "@gajae-gateway/home";
 
 import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
@@ -97,6 +97,13 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 			await gatewayLease.release();
 		}
 	};
+	try {
+		// A previous process that died mid-stop may have left a stopping marker; this
+		// boot owns the gateway lease now, so it must not be read as the new stop.
+		await clearGatewayStoppingMarker(config.home);
+	} catch (error) {
+		console.warn(`gateway stopping marker cleanup failed: ${diagnostic(error)}`);
+	}
 	let restartRecorded = false;
 	try {
 		await assertNoRestoreJournal(config.home);
@@ -213,7 +220,15 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 					try {
 						database.close();
 					} finally {
-						await releaseLeases();
+						try {
+							await releaseLeases();
+						} finally {
+							try {
+								await clearGatewayStoppingMarker(config.home);
+							} catch (error) {
+								console.warn(`gateway stopping marker cleanup failed: ${diagnostic(error)}`);
+							}
+						}
 					}
 				}
 			};
@@ -228,6 +243,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						slo,
 						startedAt,
 						onStop: close,
+						leaseToken: gatewayLease.token,
 						overrides: options.overrides,
 						interimSpeech: config.interimSpeech,
 						workspace: personaWorkspace,
@@ -241,6 +257,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						slo,
 						startedAt,
 						onStop: close,
+						leaseToken: gatewayLease.token,
 						overrides: options.overrides,
 						interimSpeech: config.interimSpeech,
 						workspace: personaWorkspace,
