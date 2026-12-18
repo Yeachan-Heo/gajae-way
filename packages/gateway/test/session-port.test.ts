@@ -1009,6 +1009,7 @@ function assertLaneLaunch(args: string[]) {
 	const input = JSON.parse(args[args.indexOf("--json-input") + 1]!);
 	expect(input.unsetEnv).toEqual(expect.arrayContaining(["GH_TOKEN", "GITHUB_TOKEN"]));
 	expect(input.env.GH_CONFIG_DIR.startsWith(join(home, "lane-gh") + "/")).toBe(true);
+	expect(typeof input.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
 	const result = Bun.spawnSync(["/bin/sh", "-c", "gh pr merge --help"], { env: input.env });
 	expect(result.exitCode).not.toBe(0);
 	expect(result.stderr.toString()).toMatch(/merge/i);
@@ -1026,9 +1027,12 @@ test("work and persona launches on the same SDK port use distinct host environme
 	const creates = calls.filter((args) => args.includes("session.create"));
 	expect(creates).toHaveLength(2);
 	assertLaneLaunch(creates[0]!);
+	const lane = JSON.parse(creates[0]![creates[0]!.indexOf("--json-input") + 1]!);
 	const persona = JSON.parse(creates[1]![creates[1]!.indexOf("--json-input") + 1]!);
-	expect(persona.env).toBeUndefined();
-	expect(persona.unsetEnv).toBeUndefined();
+	expect(persona.env.GH_CONFIG_DIR).toBeUndefined();
+	expect(typeof persona.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	expect(persona.env.GAJAEWAY_SESSION_TOKEN).not.toBe(lane.env.GAJAEWAY_SESSION_TOKEN);
+	expect(persona.unsetEnv).toEqual([]);
 });
 
 test("resuming a saved work host reapplies its lane environment", async () => {
@@ -1075,12 +1079,18 @@ test("가8: resume is the global lifecycle op with the saved transcript, the bin
 		"gw-resume-saved-1-3-darwin:1790891855:142007",
 	]);
 	expect(args[8]).toBe("--json-input");
-	expect(JSON.parse(args[9]!)).toEqual({
+	const resumeInput = JSON.parse(args[9]!) as Record<string, unknown> & {
+		env: Record<string, string>;
+		unsetEnv: string[];
+	};
+	expect(resumeInput).toMatchObject({
 		sessionId: "saved-1",
 		sessionPath: h.transcript,
 		cwd: h.repo,
 		readinessTimeoutMs: 60_000,
 	});
+	expect(typeof resumeInput.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	expect(resumeInput.unsetEnv).toEqual([]);
 	expect(args).not.toContain("control");
 
 	// That host closes too: the next resume is a new attempt under a new key.

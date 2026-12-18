@@ -87,6 +87,7 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
+import type { SessionPrincipal } from "./session-principal";
 import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, type TailHandle } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
@@ -1044,16 +1045,16 @@ export class WorkLaneManager {
 		}
 		return { text, hash };
 	}
-	async start(params: unknown): Promise<WorkStartResult> {
-		return this.#start(parseInput(params), "start");
+	async start(params: unknown, principal?: SessionPrincipal): Promise<WorkStartResult> {
+		return this.#start(parseInput(params), "start", undefined, principal);
 	}
-	async run(params: unknown, owner: object, signal?: AbortSignal) {
+	async run(params: unknown, owner: object, signal?: AbortSignal, principal?: SessionPrincipal) {
 		const call: RunCall = { owner, active: true };
 		const abort = () => this.#releaseRunCall(call);
 		signal?.addEventListener("abort", abort, { once: true });
 		if (signal?.aborted) abort();
 		try {
-			const started = await this.#start(parseInput(params), "run", call);
+			const started = await this.#start(parseInput(params), "run", call, principal);
 			if (!started.started) {
 				const { started: _, ...held } = started;
 				return held;
@@ -1075,11 +1076,16 @@ export class WorkLaneManager {
 		call.text = undefined;
 		if (call.opRef !== undefined && this.#runCalls.get(call.opRef) === call) this.#runCalls.delete(call.opRef);
 	}
-	async #start(input: WorkInput, mode: "start" | "run", runCall?: RunCall): Promise<WorkStartResult> {
+	async #start(
+		input: WorkInput,
+		mode: "start" | "run",
+		runCall?: RunCall,
+		principal?: SessionPrincipal,
+	): Promise<WorkStartResult> {
 		this.#live();
 		if (input.requestId) {
 			if (mode !== "start") invalid("requestId");
-			const owner = this.#answerOwner(input.callerSessionId);
+			const owner = this.#answerOwner(input.callerSessionId, principal);
 			this.#db.answers.validateRequest(input.requestId, owner);
 		}
 		if (input.successorOf && mode !== "start") invalid("successorOf");
@@ -3696,21 +3702,39 @@ export class WorkLaneManager {
 		}
 	}
 
-	#answerOwner(callerSessionId: unknown): string {
-		const owner =
-			typeof callerSessionId === "string" ? this.#db.bindings.originForSessionId(callerSessionId) : undefined;
-		if (!owner || !PERSONA_PARENT_PLATFORMS.includes(parseOriginKey(owner).platform))
+	#answerOwner(callerSessionId: unknown, principal: SessionPrincipal | undefined): string {
+		if (!principal)
+			throw new ProtocolError("unauthorized", "requester answers require an authenticated session connection");
+		const current = this.#db.bindings.getSessionRecord(principal.originKey);
+		if (
+			!current ||
+			!current.sessionId ||
+			current.sessionId !== principal.sessionId ||
+			current.epoch !== principal.epoch
+		)
+			throw new ProtocolError("unauthorized", "authenticated session principal is no longer bound");
+		let platform: string;
+		try {
+			platform = parseOriginKey(principal.originKey).platform;
+		} catch {
+			throw new ProtocolError("unauthorized", "requester answers require a valid conversation session principal");
+		}
+		if (!PERSONA_PARENT_PLATFORMS.includes(platform))
 			throw new ProtocolError("unauthorized", "requester answers require a bound conversation caller");
-		return owner;
+		if (callerSessionId !== undefined) {
+			if (typeof callerSessionId !== "string" || callerSessionId !== principal.sessionId)
+				throw new ProtocolError("unauthorized", "caller session does not match authenticated conversation");
+		}
+		return principal.originKey;
 	}
 
-	answers(params: unknown): WorkAnswersResult {
+	answers(params: unknown, principal?: SessionPrincipal): WorkAnswersResult {
 		this.#live();
 		if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
 		const input = params as Record<string, unknown>;
 		for (const field of Object.keys(input))
 			if (!["action", "callerSessionId", "requestIds", "deliveryId", "text", "offset"].includes(field)) invalid(field);
-		const owner = this.#answerOwner(input.callerSessionId);
+		const owner = this.#answerOwner(input.callerSessionId, principal);
 		const offset = input.offset ?? 0;
 		if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) invalid("offset");
 		if (input.action !== "list" && input.action !== "resolve") invalid("action");

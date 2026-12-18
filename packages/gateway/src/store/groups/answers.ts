@@ -15,6 +15,19 @@ import { resolveLaneReportOrigin } from "./work";
 
 export const ANSWER_CHECK_MS = 15 * 60_000;
 const MAX_RECOVERY_ROWS = 50;
+/** Bound accumulated work attempts in one persisted answer and every RPC projection. */
+export const MAX_ANSWER_WORK_LINKS = 20;
+/** Serialized byte budget for one `work.answers` result (envelope + request id fit well within 1 MiB). */
+export const ANSWER_LIST_MAX_RESPONSE_BYTES = 512 * 1024;
+
+function boundedAnswer(answer: RequesterAnswer): RequesterAnswer {
+	if (answer.work.length <= MAX_ANSWER_WORK_LINKS) return answer;
+	return { ...answer, work: answer.work.slice(-MAX_ANSWER_WORK_LINKS) };
+}
+
+function decodeAnswer(recordJson: string): RequesterAnswer {
+	return boundedAnswer(JSON.parse(recordJson) as RequesterAnswer);
+}
 
 function expiredAnswerError(deliveryId: string): ProtocolError {
 	return new ProtocolError(
@@ -52,7 +65,7 @@ export class AnswersGroup {
 		const row = this.#db.prepare("SELECT record_json FROM requester_answers WHERE request_id = ?").get(requestId) as {
 			record_json: string;
 		} | null;
-		return row ? (JSON.parse(row.record_json) as RequesterAnswer) : undefined;
+		return row ? decodeAnswer(row.record_json) : undefined;
 	}
 
 	quarantined(requestId: string): boolean {
@@ -71,13 +84,21 @@ export class AnswersGroup {
 	}
 
 	list(origin: string, offset = 0): RequesterAnswer[] {
-		return (
-			this.#db
-				.prepare(
-					"SELECT record_json FROM requester_answers WHERE origin_key = ? ORDER BY created_at, request_id LIMIT 100 OFFSET ?",
-				)
-				.all(origin, offset) as Array<{ record_json: string }>
-		).map((row) => JSON.parse(row.record_json) as RequesterAnswer);
+		const rows = this.#db
+			.prepare(
+				"SELECT record_json FROM requester_answers WHERE origin_key = ? ORDER BY created_at, request_id LIMIT 100 OFFSET ?",
+			)
+			.all(origin, offset) as Array<{ record_json: string }>;
+		const answers: RequesterAnswer[] = [];
+		let bytes = Buffer.byteLength('{"answers":[]}');
+		for (const row of rows) {
+			const answer = decodeAnswer(row.record_json);
+			const size = Buffer.byteLength(JSON.stringify(answer)) + (answers.length > 0 ? 1 : 0);
+			if (answers.length > 0 && bytes + size > ANSWER_LIST_MAX_RESPONSE_BYTES) break;
+			answers.push(answer);
+			bytes += size;
+		}
+		return answers;
 	}
 
 	validateRequest(requestId: string, owner: string): { originRefJson: string; answerOriginKey: string } {
@@ -125,7 +146,11 @@ export class AnswersGroup {
 		const existing = this.get(requestId);
 		if (existing) {
 			if (!existing.work.some((link) => link.opRef === opRef))
-				this.put(tx, { ...existing, work: [...existing.work, { jobId, opRef }], lastProgressAt: at });
+				this.put(tx, {
+					...existing,
+					work: boundedAnswer({ ...existing, work: [...existing.work, { jobId, opRef }] }).work,
+					lastProgressAt: at,
+				});
 			return;
 		}
 		this.put(tx, {
@@ -148,19 +173,20 @@ export class AnswersGroup {
 	}
 
 	put(tx: WriteTx, row: RequesterAnswer): void {
+		const bounded = boundedAnswer(row);
 		this.#db
 			.prepare(
 				"INSERT INTO requester_answers (request_id, origin_key, state, created_at, next_check_at, delivery_id, record_json) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(request_id) DO UPDATE SET state=excluded.state, next_check_at=excluded.next_check_at, delivery_id=excluded.delivery_id, record_json=excluded.record_json",
 			)
 			.run(
 				tx,
-				row.requestId,
-				row.originKey,
-				row.state,
-				row.createdAt,
-				row.nextCheckAt,
-				row.deliveryId,
-				JSON.stringify(row),
+				bounded.requestId,
+				bounded.originKey,
+				bounded.state,
+				bounded.createdAt,
+				bounded.nextCheckAt,
+				bounded.deliveryId,
+				JSON.stringify(bounded),
 			);
 	}
 
@@ -238,7 +264,7 @@ export class AnswersGroup {
 			)
 			.all() as Array<{ record_json: string; updated_at: string }>;
 		for (const row of rows) {
-			const answer = JSON.parse(row.record_json) as RequesterAnswer;
+			const answer = decodeAnswer(row.record_json);
 			this.put(tx, { ...answer, state: "delivered", deliveredAt: row.updated_at, blocker: null, nextAction: "none" });
 		}
 	}
@@ -250,7 +276,7 @@ export class AnswersGroup {
 					"SELECT record_json FROM requester_answers WHERE state = 'open' AND next_check_at <= ? ORDER BY next_check_at, request_id LIMIT ?",
 				)
 				.all(at, MAX_RECOVERY_ROWS) as Array<{ record_json: string }>
-		).map((row) => JSON.parse(row.record_json) as RequesterAnswer);
+		).map((row) => decodeAnswer(row.record_json));
 	}
 
 	nudgeId(row: RequesterAnswer): string {

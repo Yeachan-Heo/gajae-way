@@ -99,7 +99,12 @@ async function connectGatewaySocket(
 	path: string,
 	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
 ): Promise<GajaewayClient> {
-	return GajaewayClient.connectSocketWithBackoff(path, { ...options, deadlineMs: 30_000 });
+	const sessionToken = process.env.GAJAEWAY_SESSION_TOKEN?.trim();
+	return GajaewayClient.connectSocketWithBackoff(path, {
+		...options,
+		...(sessionToken ? { sessionToken } : {}),
+		deadlineMs: 30_000,
+	});
 }
 
 function successorRefusalMessage(error: unknown): string | undefined {

@@ -923,6 +923,7 @@ export interface RequesterAnswer {
 	readonly originKey: string;
 	readonly originRefJson: string;
 	readonly answerOriginKey: string;
+	/** Most recent work attempts linked to this request, bounded per record. */
 	readonly work: readonly { readonly jobId: string; readonly opRef: string }[];
 	readonly state: "open" | "delivered";
 	readonly createdAt: string;
@@ -940,7 +941,8 @@ export interface RequesterAnswer {
 
 export interface WorkAnswersParams {
 	readonly action: "list" | "resolve";
-	readonly callerSessionId: string;
+	/** Untrusted routing hint; authorization comes from the connection's authenticated session principal. */
+	readonly callerSessionId?: string;
 	readonly requestIds?: readonly string[];
 	readonly deliveryId?: string;
 	/** Concise coordinator-authored answer, atomically linked before delivery. Mutually exclusive with deliveryId. */

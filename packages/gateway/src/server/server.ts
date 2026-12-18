@@ -128,6 +128,7 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import { type SessionPrincipal, verifySessionPrincipalToken } from "../orchestrator/session-principal";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
@@ -253,6 +254,8 @@ interface Connection {
 	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
+	/** Authenticated conversation session identity from the hello session token, when valid. */
+	sessionPrincipal?: SessionPrincipal;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application
 	 * (issue #862), recorded at negotiation together with the platform they
@@ -1811,6 +1814,8 @@ async function handleFrame(
 				!hello.supportedVersions.every((version) => typeof version === "string")
 			)
 				throw new ProtocolError("malformed_frame", "hello requires supportedVersions string array");
+			if (hello.sessionToken !== undefined && typeof hello.sessionToken !== "string")
+				throw new ProtocolError("malformed_frame", "hello sessionToken must be a string");
 			const result = negotiate(hello);
 			if (!result.ok)
 				throw new ProtocolError(result.code, result.detail, {
@@ -1818,6 +1823,8 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
+			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
 			// An authenticated adapter may report the platform user ids it resolved
 			// as its own application's owners (issue #862). Kept per connection:
@@ -2294,7 +2301,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.answers": {
-			const result = runtime.work.answers(request.params);
+			const result = runtime.work.answers(request.params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2304,9 +2311,9 @@ async function handleRequest(
 		case "work.steer": {
 			const result =
 				request.verb === "work.start"
-					? await runtime.work.start(request.params)
+					? await runtime.work.start(request.params, connection.sessionPrincipal)
 					: request.verb === "work.run"
-						? await runtime.work.run(request.params, connection)
+						? await runtime.work.run(request.params, connection, undefined, connection.sessionPrincipal)
 						: request.verb === "work.status"
 							? await runtime.work.status(request.params)
 							: await runtime.work.steer(request.params);

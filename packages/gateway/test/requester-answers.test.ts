@@ -5,8 +5,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type ChatMessagePayload, type OriginRef, originKey } from "@gajae-gateway/protocol";
 import { LaneGovernor } from "../src/orchestrator/lane-governor";
+import {
+	type SessionPrincipal,
+	sessionPrincipalToken,
+	verifySessionPrincipalToken,
+} from "../src/orchestrator/session-principal";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
 import { Store } from "../src/store";
+import { ANSWER_LIST_MAX_RESPONSE_BYTES, MAX_ANSWER_WORK_LINKS } from "../src/store/groups/answers";
 import { ScriptedSessionPort } from "./session-port.fake";
 
 const origin: OriginRef = { platform: "discord", kind: "channel", conversationId: "requester" };
@@ -50,6 +56,7 @@ async function fixture(targetOrigin = origin) {
 	let manager = new WorkLaneManager(options());
 	const callerSessionId = crypto.randomUUID();
 	db.transaction((tx) => db.bindings.bind(tx, key, callerSessionId));
+	const principal: SessionPrincipal = { originKey: key, epoch: 0, sessionId: callerSessionId };
 	const accept = (id: string, target = targetOrigin, replyToMessageId?: string) =>
 		db.transaction((tx) => {
 			const k = originKey(target);
@@ -66,9 +73,12 @@ async function fixture(targetOrigin = origin) {
 		});
 	accept("request-1");
 	const start = (requestId: string | undefined = "request-1", name = "review") =>
-		manager.start({ name, text: "Review", cwd, callerSessionId, ...(requestId === undefined ? {} : { requestId }) });
-	const answers = (params: Record<string, unknown> = {}) =>
-		manager.answers({ action: "list", callerSessionId, ...params });
+		manager.start(
+			{ name, text: "Review", cwd, callerSessionId, ...(requestId === undefined ? {} : { requestId }) },
+			principal,
+		);
+	const answers = (params: Record<string, unknown> = {}, p: SessionPrincipal | undefined = principal) =>
+		manager.answers({ action: "list", callerSessionId, ...params }, p);
 	const delivery = (id: string, target = targetOrigin, replyToMessageId?: string, coordinator = true) =>
 		db.transaction((tx) =>
 			db.outbox.enqueue(tx, {
@@ -100,6 +110,7 @@ async function fixture(targetOrigin = origin) {
 		delivery,
 		accept,
 		callerSessionId,
+		principal,
 		sent,
 		cwd,
 		get manager() {
@@ -419,13 +430,17 @@ test("mixed-owner text resolution and unknown IDs roll back the entire send", as
 	const otherCaller = crypto.randomUUID();
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(other), otherCaller));
 	f.accept("foreign", other);
-	await f.manager.start({
-		name: "foreign-work",
-		text: "private",
-		cwd: f.cwd,
-		callerSessionId: otherCaller,
-		requestId: "foreign",
-	});
+	const otherPrincipal: SessionPrincipal = { originKey: originKey(other), epoch: 0, sessionId: otherCaller };
+	await f.manager.start(
+		{
+			name: "foreign-work",
+			text: "private",
+			cwd: f.cwd,
+			callerSessionId: otherCaller,
+			requestId: "foreign",
+		},
+		otherPrincipal,
+	);
 	for (const requestIds of [
 		["request-1", "foreign"],
 		["request-1", "missing"],
@@ -564,4 +579,112 @@ test("retention preserves unresolved request evidence and late confirmations wit
 	f.answers(params);
 	expect(f.sent).toHaveLength(1);
 	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("requester answer authorization requires an authenticated session principal", async () => {
+	const f = await fixture();
+	await f.start();
+	expect(() => f.manager.answers({ action: "list", callerSessionId: f.callerSessionId })).toThrow(
+		"authenticated session connection",
+	);
+	expect(() => f.answers({ action: "list", callerSessionId: "spoofed-session" })).toThrow("authenticated conversation");
+	expect(() => f.answers({ action: "list" }, { ...f.principal, epoch: f.principal.epoch + 1 })).toThrow(
+		"no longer bound",
+	);
+	const other: OriginRef = { ...origin, conversationId: "other" };
+	const otherKey = originKey(other);
+	const otherCaller = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, otherKey, otherCaller));
+	const otherPrincipal: SessionPrincipal = { originKey: otherKey, epoch: 0, sessionId: otherCaller };
+	expect(() =>
+		f.answers(
+			{ action: "resolve", callerSessionId: undefined, requestIds: ["request-1"], text: "spoofed answer" },
+			otherPrincipal,
+		),
+	).toThrow("request is not owned by caller");
+	expect(f.sent).toHaveLength(0);
+	expect(f.db.answers.get("request-1")?.deliveryId).toBeNull();
+	expect(f.answers({ action: "list", callerSessionId: undefined }).answers[0].requestId).toBe("request-1");
+	await expect(
+		f.manager.start({
+			name: "forged",
+			text: "Review",
+			cwd: f.cwd,
+			requestId: "request-1",
+			callerSessionId: f.callerSessionId,
+		}),
+	).rejects.toThrow("authenticated session connection");
+});
+
+test("session principal tokens bind to the current durable epoch", async () => {
+	const f = await fixture();
+	const token = sessionPrincipalToken(f.db, key, 0);
+	expect(verifySessionPrincipalToken(f.db, token)).toEqual(f.principal);
+	expect(verifySessionPrincipalToken(f.db, `${token}tampered`)).toBeUndefined();
+	f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, key));
+	expect(verifySessionPrincipalToken(f.db, token)).toBeUndefined();
+});
+
+test("accumulated work links and answer pages stay within the protocol frame budget", async () => {
+	const f = await fixture();
+	const start = await f.start();
+	if (!start.started) throw new Error("not started");
+	const attempt = required(f.db.work.workAttemptGet(start.opRef));
+	for (let i = 0; i < MAX_ANSWER_WORK_LINKS + 5; i++) {
+		f.db.transaction((tx) =>
+			f.db.answers.admit(
+				tx,
+				"request-1",
+				key,
+				start.jobId,
+				`extra-op-${String(i).padStart(3, "0")}`,
+				attempt.startedAt,
+			),
+		);
+	}
+	const bounded = required(f.db.answers.get("request-1"));
+	expect(bounded.work).toHaveLength(MAX_ANSWER_WORK_LINKS);
+	expect(bounded.work.at(-1)?.opRef).toBe(`extra-op-${String(MAX_ANSWER_WORK_LINKS + 4).padStart(3, "0")}`);
+	const raw = new Database(join(f.cwd, "..", "gateway.db"));
+	try {
+		const row = raw.query("SELECT record_json FROM requester_answers WHERE request_id = ?").get("request-1") as {
+			record_json: string;
+		};
+		expect((JSON.parse(row.record_json) as { work: unknown[] }).work).toHaveLength(MAX_ANSWER_WORK_LINKS);
+	} finally {
+		raw.close();
+	}
+	const template = bounded;
+	const baseTime = Date.parse(template.createdAt) + 1_000;
+	const longOpRef = `op-${"x".repeat(240)}`;
+	const total = 100;
+	f.db.transaction((tx) => {
+		for (let i = 0; i < total; i++) {
+			const requestId = `bulk-${String(i).padStart(3, "0")}`;
+			f.db.answers.put(tx, {
+				...template,
+				requestId,
+				createdAt: new Date(baseTime + i).toISOString(),
+				work: Array.from({ length: MAX_ANSWER_WORK_LINKS }, (_, j) => ({
+					jobId: `job-${String(j).padStart(3, "0")}`,
+					opRef: `${longOpRef}-${String(i)}-${String(j)}`,
+				})),
+			});
+		}
+	});
+	const seen = new Set<string>();
+	let offset = 0;
+	for (let pages = 0; pages < 10; pages++) {
+		const page = f.answers({ action: "list", offset }).answers;
+		if (page.length === 0) break;
+		expect(Buffer.byteLength(JSON.stringify({ answers: page }))).toBeLessThanOrEqual(ANSWER_LIST_MAX_RESPONSE_BYTES);
+		for (const answer of page) seen.add(answer.requestId);
+		offset += page.length;
+	}
+	expect(seen.size).toBe(total + 1);
+	expect(seen.has("request-1")).toBe(true);
+	const mutation = f.answers({ action: "resolve", requestIds: ["request-1"], text: "Bounded answer" });
+	expect(Buffer.byteLength(JSON.stringify(mutation))).toBeLessThanOrEqual(ANSWER_LIST_MAX_RESPONSE_BYTES);
+	expect(mutation.answers.length).toBeGreaterThan(0);
+	expect(f.sent).toHaveLength(1);
 });

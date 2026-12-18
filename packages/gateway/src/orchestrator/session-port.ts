@@ -47,6 +47,7 @@ import {
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
+import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
 	isRelayTransportFailure,
@@ -783,11 +784,20 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
-	#launchEnvironment(originKey: string) {
+	#launchEnvironment(originKey: string, epoch: number) {
 		const prefix = "work/task/";
-		if (!originKey.startsWith(prefix)) return undefined;
-		if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
-		return installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		let lane: ReturnType<typeof installLaneGuard> | undefined;
+		if (originKey.startsWith(prefix)) {
+			if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
+			lane = installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		}
+		return {
+			env: {
+				...(lane?.env ?? {}),
+				[SESSION_PRINCIPAL_ENV]: sessionPrincipalToken(this.#database, originKey, epoch),
+			},
+			unsetEnv: lane?.unsetEnv ?? [],
+		};
 	}
 
 	async #bind(input: SessionBindInput): Promise<SessionBinding> {
@@ -814,7 +824,7 @@ export class BrokerSessionPort implements SessionPort {
 				this.#assertOwned({ sessionId: existing.sessionId, repo: createdRepo });
 				if (
 					pendingCreate.requestJson !==
-					sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey))
+					sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey, input.epoch))
 				) {
 					assertControlAllowed("session.close", { operatorApproval: true });
 					try {
@@ -923,7 +933,11 @@ export class BrokerSessionPort implements SessionPort {
 		// completes leaves the intent pending; retries replay an ambiguous create
 		// or wait on its durably recorded binding. Release it only after the
 		// binding is ready, so a later bind never inherits an unfinished create.
-		const requestJson = sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey));
+		const requestJson = sessionCreateInput(
+			input.repo,
+			input.model,
+			this.#launchEnvironment(input.originKey, input.epoch),
+		);
 		let intent = this.#beginOperation(
 			"session.create",
 			createScope(input),
@@ -1591,7 +1605,7 @@ export class BrokerSessionPort implements SessionPort {
 							sessionId: input.sessionId,
 							sessionPath,
 							cwd: input.repo,
-							...this.#launchEnvironment(input.originKey),
+							...this.#launchEnvironment(input.originKey, input.epoch),
 							readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
 						}),
 					]),
