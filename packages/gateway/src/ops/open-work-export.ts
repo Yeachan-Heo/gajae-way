@@ -27,6 +27,7 @@ export interface OpenWorkExportCounts {
 		readonly laneJobs: number;
 		readonly attempts: number;
 		readonly laneReports: number;
+		readonly queued: number;
 		readonly invalid: number;
 	};
 	readonly monitors: number;
@@ -85,6 +86,7 @@ function cutoverIds(report: OpenWorkReport): string[] {
 	for (const row of report.work.laneJobs) remember(row);
 	for (const row of report.work.attempts) remember(row);
 	for (const row of report.work.laneReports) remember(row);
+	for (const row of report.work.queued) remember(row);
 	for (const row of report.work.invalid) remember(row);
 	for (const row of report.monitors) remember(row);
 	return [...ids].sort();
@@ -103,6 +105,7 @@ export function writeOpenWorkExport(backupPath: string, report: OpenWorkExportIn
 			laneJobs: report.work.laneJobs.length,
 			attempts: report.work.attempts.length,
 			laneReports: report.work.laneReports.length,
+			queued: report.work.queued.length,
 			invalid: report.work.invalid.length,
 		},
 		monitors: report.monitors.length,

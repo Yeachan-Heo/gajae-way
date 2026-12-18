@@ -88,6 +88,8 @@ test("a capture closes and shutdown drains while every git helper holds its outp
 		// Other adapters can still log from background retries; only this fixture's intent belongs to this queue.
 		const intentErrors = errors.mock.calls.filter(([line]) => String(line).startsWith(`memory intent ${id} `));
 		expect(intentErrors).toEqual([]);
+		// Discord recovery timers can log during drain; only this intent belongs to the test.
+		expect(errors).not.toHaveBeenCalledWith(expect.stringContaining(`memory intent ${id} failed`));
 		expect(database.memory.get(id)).toMatchObject({ state: "receipted", attempts: 1 });
 		const commits = await memoryGit(memoryRoot(home), ["log", "--format=%H", "--grep", `Gajaeway-Mutation-Id: ${id}`]);
 		expect(commits.split("\n").filter(Boolean)).toHaveLength(1);

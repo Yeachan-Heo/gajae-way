@@ -64,9 +64,9 @@ On macOS, `bun run build` finishes with `scripts/sign-dist.sh`, which re-signs e
 
 Each adapter binary runs in the foreground. Discord and Slack `--help` and `--version` return without connecting. Every adapter acquires its own non-blocking home lease (`adapter-discord`, `adapter-slack`, or `adapter-telegram`) and refuses a second owner for the same `$GAJAEWAY_HOME`; no PID file decides ownership.
 
-The release gateway does not use an arbitrary executable found on `PATH`. It reads the exact GJC version from the package manifest beside the installed binaries; only a source run under Bun falls back to the build-time checkout's manifest, and a compiled release whose adjacent manifest is missing, unreadable, malformed, or pin-less refuses to boot instead of enforcing another manifest's pin. The current pin is `0.22.0`. When installing a release or running `gajaeway update --force`, the updater installs that version under `$GAJAEWAY_HOME/gjc/<version>/bin/gjc`, verifies its reported version, and atomically flips `$GAJAEWAY_HOME/gjc/current` to it. The previous version is retained for rollback. The binaries need no source checkout or Bun to run; installing/updating the pinned GJC package uses Bun on the update host.
+The release gateway does not use an arbitrary executable found on `PATH`. It reads the exact GJC version from the package manifest beside the installed binaries; only a source run under Bun falls back to the build-time checkout's manifest, and a compiled release whose adjacent manifest is missing, unreadable, malformed, or pin-less refuses to boot instead of enforcing another manifest's pin. The current pin is `0.23.0`. When installing a release or running `gajaeway update --force`, the updater installs that version under `$GAJAEWAY_HOME/gjc/<version>/bin/gjc`, verifies its reported version, and atomically flips `$GAJAEWAY_HOME/gjc/current` to it. The previous version is retained for rollback. The binaries need no source checkout or Bun to run; installing/updating the pinned GJC package uses Bun on the update host.
 
-The gateway's error contract is verified through GJC 0.22.x. Client preflight admits the package pin or newer, but this is not production runtime selection: the broker host requires exact equality with the package pin before spawning. A newer unverified minor raises `gjc_unverified_version`. Updating a host-global `gjc` does not upgrade the private runtime or an already-running broker. GJC 0.22.0 keeps a supervised foreground broker alive when idle; only detached autostart brokers reap themselves when abandoned. The gateway continues to use the public foreground command and owns shutdown through its service manager.
+The gateway's error contract is verified through GJC 0.23.x. Client preflight admits the package pin or newer, but this is not production runtime selection: the broker host requires exact equality with the package pin before spawning. A newer unverified minor raises `gjc_unverified_version`. Updating a host-global `gjc` does not upgrade the private runtime or an already-running broker. GJC 0.22.0 keeps a supervised foreground broker alive when idle; only detached autostart brokers reap themselves when abandoned. The gateway continues to use the public foreground command and owns shutdown through its service manager. The 0.23.0 pin includes upstream session/broker performance and idle-host release changes; isolated contract checks establish compatibility, not a measured improvement to production broker latency.
 
 GJC lifecycle hosts can detach into their own process groups (also in 0.18.12). Terminating the broker's group is not proof that every session host exited; Linux systemd adds a cgroup fence, while other supervisors need independent host-liveness evidence. Preserve the lifecycle ledger. In 0.19.0 and later, `lifecycle_legacy_history_ambiguous` is an explicit admission fence: retain the original operation, key, target and pending intent for operator reconciliation; never rotate the key or infer no effect from a stopped host or empty transcript.
 
@@ -109,7 +109,9 @@ gajaeway ops restart-stack --status
 
 Before census, stop the gateway service and disable managed startup for the entire cutover window; follow [Explicit broker-authority cutover](runbooks/gajaeway-v1.md#explicit-broker-authority-cutover) and retain its census and cutover evidence. The final restart loads a missing macOS LaunchAgent from its plist, including `dev.gajaeway.broker` once its provision manifest exists.
 
-Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 45; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
+Check `schemaVersion` in the census report before cutover. This procedure requires the current schema 54; cutover refuses older databases. Gateway startup migrates older schemas only after confirming that configured `gjc.agentDir` matches the authority recorded in the database. If census reports an older version, stop here, migrate under the recorded authority, stop the gateway again, and repeat census. Do not start it against the new private directory or manually alter the recorded authority.
+
+Cutover exports pending queue tasks in `work.queued` and quarantines them by entry ID. Restart and limit changes cannot dispatch them. Review the task, workspace, model, and notification destination under the new authority. Remove the held entry with `work queue remove` and explicitly submit approved work with `work queue add` under a fresh lane name. Removing a FIFO head wakes eligible successors in that conversation.
 
 ## Home and configuration
 
@@ -224,6 +226,8 @@ A template is 1–1000 characters, may use `{name}` any number of times, and is 
 
 `monitorCatchUp` bounds cron replay after downtime: `maxSlots` is the newest due slots to admit (1–1000, default 24), and `maxAgeMs` excludes slots older than the lookback (60000–604800000 ms, default 86400000 / 24 hours). Refused slots advance the durable monitor cursor, are counted and logged, and appear in `gajaeway monitors inspect <id>` as `catchUp`; the setting is restart-required.
 
+Continuous coverage is configured on each persisted monitor, not inferred from `monitorCatchUp` or process uptime. With `continuousCoverage: true`, native cron/script/watcher triggers require `trigger.coverageCheckpoints`: 1–256 `{source, from, to}` string-valued entries predeclared by a trusted local operator, with canonical UTC half-open bounds. Exact sources are the cron slot's UTC ISO timestamp, an exit-0 script's entire trimmed stdout token, or the watcher's emitted absolute path resolved from its real root (a direct child of that root; nested checkpoint paths are rejected because watching is non-recursive). Only matching notifications are admitted; their configured bounds become `payload.coverage`, and sources are deduplicated per monitor. Keep source identities and intervals immutable and never reuse a source, including across restarts or updates. Use read-only scripts and immutable, uniquely named watcher receipts; a successful check is not itself proof of a covered interval. Webhook and manual admissions still require explicit `payload.coverage`. See the [shared contract and read-only script example](monitors.md#continuous-coverage-accounting) before enabling intake.
+
 `memory.seedDefaultMonitors` is an optional boolean (default `true`). Set it to `false` in `config.json` before the first boot to skip creation of the three built-in memory-maintenance monitors and their seed markers. It does not disable or remove existing monitors. Changing it requires restart; switching back to `true` or omitting it uses the normal seed-once behavior, preserving removals and disabled records. See [default memory monitors](monitors.md#default-memory-monitors).
 
 ### Private broker runtime
@@ -235,6 +239,25 @@ Provision the private directory with `gajaeway setup --broker-agent` while the b
 Provisioning uses the `broker` lease and journaled generations under `broker/provision/`. A staged `gen-*` generation is swapped into the private agent directory while the old files are held in `prev-*`; a manifest records the generation and entry fingerprints. If provisioning is interrupted, the broker host or next provisioning command recovers the journal under the same lease by finishing the manifest-committed generation or rolling back to the previous files.
 
 Inspect the provision result with `gajaeway-gateway broker-agent status` (or `--json`). Entry states distinguish source changes, private-copy changes, divergence, and missing inputs. `gajaeway ops cycle` projects that drift under `brokerAgent`; it raises `broker_agent_unprovisioned` for an unprovisioned/interrupted state or a missing required `agent.db` copy. Review other drift before forcing a new snapshot, since a changed private copy may contain broker-refreshed state.
+
+### GitHub access for work lanes
+
+With the pinned GJC 0.22.0 broker, new and resumed work hosts receive a private
+`GH_CONFIG_DIR` under `$GAJAEWAY_HOME/lane-gh/` keyed by the SHA-256 of the lane
+name. They do not inherit `GH_TOKEN` or `GITHUB_TOKEN`. Provision a separate bot
+identity there for authenticated PR operations. The owning conversation keeps
+its normal environment. Drain pre-upgrade live lanes first: an already running
+host cannot acquire a new environment by reconnecting to the gateway.
+
+The gateway puts `gh` and `git` wrappers first on the lane's `PATH` to reject
+PR merges, auto-merge requests and pushes to `main` or `dev`. Use explicit
+feature destinations such as `git push origin HEAD:refs/heads/my-feature`.
+Opaque API inputs and ambiguous pushes can be refused even for benign operations.
+These checks prevent mistakes, not hostile execution: a same-user process can
+change `PATH`, run other clients or use accessible credentials over the network.
+Git credential helpers and SSH are not isolated. For enforcement use a separate
+OS identity and bot credentials without merge rights, with server-side branch
+rules that the bot cannot bypass.
 
 ## Docker Compose
 
@@ -556,7 +579,7 @@ If a service command times out with an indeterminate outcome, the restart receip
 
 An update-triggered restart stops the broker, runs journaled `broker-agent provision --mode update` under the broker lease, then starts the broker. If provisioning is unrecoverable, the restart receipt says to run `gajaeway setup --broker-agent`; inspect the provision status before restarting. On Linux, the service manager names the broker unit `gajaeway-broker.service`; on macOS the supervisor uses `dev.gajaeway.broker`.
 
-`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 45; `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
+`ops cycle` includes the private broker agent's status and source/copy drift. It also reports `broker_respawn_churn`, `broker_index_lock_blocked`, and `gjc_unverified_version` when those gates apply, and `origin_silent` when a user message has gone unanswered for 15 minutes (see the runbook). The current schema is 54: schema 51 fences older binaries before native continuous-coverage checkpoint admission and adds monitor coverage accounting, explicit publication choice for monitor external delivery, opt-in monitor change-only publication policy with persisted authored facts, outbox fact reservations/confirmations/associations, and origin-scoped platform message aliases for thread roots; schema 52 adds the per-conversation `work_queue`/`work_queue_limit` tables; schema 53 limits queue name uniqueness to queued entries; and schema 54 is a marker-only fence so schema-53 binaries refuse startup before sweeping or replaying `operator_cancelled` receipts they do not understand. `broker_quarantine` and `broker_cutovers` remain part of the broker-authority evidence.
 
 ## Speech gate
 

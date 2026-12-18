@@ -6,7 +6,7 @@ export async function startScript(
 	command: readonly string[],
 	intervalMs: number,
 	scriptRoot: string,
-	fire: (output: string) => void,
+	fire: (output: string, complete: boolean) => void,
 	overlap: "skip" | "queue" = "skip",
 ): Promise<() => void> {
 	if (!command.length) throw new Error("script command is required");
@@ -15,9 +15,11 @@ export async function startScript(
 	if (!(executable === root || executable.startsWith(`${root}${sep}`)))
 		throw new Error("script executable is outside allowlist");
 	const guard = new ActionGuard();
-	const verdict = guard.checkCommand(command.join(" "));
+	const cmd = [executable, ...command.slice(1)];
+	const verdict = guard.checkCommand(cmd);
 	if ("refused" in verdict) throw new Error(verdict.reason);
 	let running = false;
+	let stopped = false;
 	let queued = false;
 	const run = async () => {
 		if (running) {
@@ -27,18 +29,26 @@ export async function startScript(
 		running = true;
 		try {
 			const child = Bun.spawn({
-				cmd: [executable, ...command.slice(1)],
+				cmd,
 				stdout: "pipe",
 				stderr: "ignore",
 				env: { PATH: process.env.PATH ?? "", HOME: process.env.HOME ?? "" },
 			});
-			const timer = setTimeout(() => child.kill(), 30_000);
-			const output = await new Response(child.stdout).text();
-			clearTimeout(timer);
-			fire(output.slice(0, 64 * 1024));
+			let expired = false;
+			const timer = setTimeout(() => {
+				expired = true;
+				child.kill();
+			}, 30_000);
+			try {
+				const [output, code] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+				const limit = 64 * 1024;
+				if (!stopped) fire(output.slice(0, limit), !expired && code === 0 && output.length <= limit);
+			} finally {
+				clearTimeout(timer);
+			}
 		} finally {
 			running = false;
-			if (queued) {
+			if (queued && !stopped) {
 				queued = false;
 				void run();
 			}
@@ -46,5 +56,8 @@ export async function startScript(
 	};
 	void run();
 	const timer = setInterval(() => void run(), intervalMs);
-	return () => clearInterval(timer);
+	return () => {
+		stopped = true;
+		clearInterval(timer);
+	};
 }

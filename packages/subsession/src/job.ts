@@ -131,6 +131,24 @@ export type AwaitingChecks = {
 	readonly retries: number;
 };
 
+/** A lane's completion-check cycle; persisted so the re-steer budget and an owed re-steer survive restarts. */
+export type CompletionCheckState = {
+	/** Re-steers already spent on failed completion checks in this cycle. */
+	readonly retries: number;
+	/**
+	 * Written by the settlement that decided to re-steer and consumed on
+	 * acceptance. A marker with no open attempt means that start never
+	 * happened, so the lane still owes its parent a report.
+	 */
+	readonly pendingResteer?: {
+		/** The attempt whose completion check failed. */
+		readonly opRef: string;
+		/** Bounded, sanitized re-steer prompt, retained only through dispatch. */
+		readonly prompt?: string;
+		readonly at: string;
+	};
+};
+
 export type LaneJobRecord = {
 	readonly disposition?: {
 		readonly key: string;
@@ -174,15 +192,21 @@ export type LaneJobRecord = {
 	readonly baselineSha?: string;
 	/** Set only after the lane worktree has been removed; prevents resume from recreating it. */
 	readonly reclaimedAt?: string;
+	/** Durable intent persisted immediately before worktree removal so a crash can finalize reclamation. */
+	readonly reclaimIntentAt?: string;
 	/** The integration branch this lane's work lands on (recorded by work.start). */
 	readonly integrationRef?: string;
 	/** Trusted original fetch URL for the integration repository, without credentials. */
 	readonly integrationUrl?: string;
+	/** Queue operation that created this checkout before the first session bind. */
+	readonly creationOpRef?: string;
 	/**
 	 * Present while the job is in a PR-checks cycle: always in `awaiting_checks`,
 	 * and kept through a re-steered attempt so its retries carry over.
 	 */
 	readonly awaitingChecks?: AwaitingChecks;
+	/** Present only between a failed completion check and the settlement that ends its cycle. */
+	readonly completionCheck?: CompletionCheckState;
 };
 
 export type CreateLaneJobInput = {
@@ -196,6 +220,7 @@ export type CreateLaneJobInput = {
 	readonly integrationRef?: string;
 	/** Trusted original fetch URL for the integration repository, without credentials. */
 	readonly integrationUrl?: string;
+	readonly creationOpRef?: string;
 	/** Repository identity (absolute local path or Git URL) used for worktree creation and push target (issue #480). */
 	readonly repository?: string;
 	/** Gateway-owned bare clone path associated with this lane's repository identity. */
@@ -249,6 +274,7 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 		...(input.baselineSha !== undefined ? { baselineSha: input.baselineSha } : {}),
 		...(input.integrationRef !== undefined ? { integrationRef: input.integrationRef } : {}),
 		...(input.integrationUrl !== undefined ? { integrationUrl: input.integrationUrl } : {}),
+		...(input.creationOpRef !== undefined ? { creationOpRef: input.creationOpRef } : {}),
 		escalations: Object.freeze([]),
 	});
 }
@@ -375,6 +401,10 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 	const awaitingChecks = record.awaitingChecks === undefined ? undefined : parseAwaitingChecks(record.awaitingChecks);
 	const reclaimedAt =
 		record.reclaimedAt === undefined ? undefined : assertRequiredTimestamp(record.reclaimedAt, "reclaimedAt");
+	const reclaimIntentAt =
+		record.reclaimIntentAt === undefined
+			? undefined
+			: assertRequiredTimestamp(record.reclaimIntentAt, "reclaimIntentAt");
 	const integrationRef =
 		record.integrationRef === undefined ? undefined : assertIntegrationRef(asString(record.integrationRef));
 	const integrationUrl = record.integrationUrl === undefined ? undefined : asString(record.integrationUrl);
@@ -387,6 +417,8 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 			attempts.some((attempt) => attempt.endedAt === undefined))
 	)
 		throw new LaneJobError("reclaimed lane must be a settled done or attempt_ended job");
+	const completionCheck =
+		record.completionCheck === undefined ? undefined : parseCompletionCheck(record.completionCheck);
 
 	return Object.freeze({
 		schemaVersion: LANE_JOB_SCHEMA_VERSION,
@@ -407,14 +439,39 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		stalledContinuations,
 		...(record.reportSource === undefined ? {} : { reportSource: asReportSource(record.reportSource) }),
 		...(record.report === undefined ? {} : { report: asString(record.report) }),
+		...(record.creationOpRef === undefined ? {} : { creationOpRef: asString(record.creationOpRef) }),
 		...(record.baselineSha === undefined
 			? {}
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
 		...(reclaimedAt === undefined ? {} : { reclaimedAt }),
+		...(reclaimIntentAt === undefined ? {} : { reclaimIntentAt }),
 		escalations,
 		...(integrationRef === undefined ? {} : { integrationRef }),
 		...(integrationUrl === undefined ? {} : { integrationUrl }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
+		...(completionCheck === undefined ? {} : { completionCheck }),
+	});
+}
+
+function parseCompletionCheck(value: unknown): CompletionCheckState {
+	if (typeof value !== "object" || value === null) {
+		throw new LaneJobError("completionCheck must be an object");
+	}
+	const block = value as Record<string, unknown>;
+	const retries = parseCounter(block.retries, "completionCheck.retries");
+	if (block.pendingResteer === undefined) return Object.freeze({ retries });
+	if (typeof block.pendingResteer !== "object" || block.pendingResteer === null) {
+		throw new LaneJobError("completionCheck.pendingResteer must be an object");
+	}
+	const pending = block.pendingResteer as Record<string, unknown>;
+	assertValidOpRef(asString(pending.opRef));
+	return Object.freeze({
+		retries,
+		pendingResteer: Object.freeze({
+			opRef: pending.opRef as string,
+			...(pending.prompt === undefined ? {} : { prompt: asString(pending.prompt) }),
+			at: assertRequiredTimestamp(pending.at, "completionCheck.pendingResteer.at"),
+		}),
 	});
 }
 
@@ -734,7 +791,8 @@ export function applyReconciliation(input: TransitionInput): LaneJobRecord {
  * Appends one attempt as the job's single open attempt.
  *
  * At most ONE attempt may lack `endedAt`: a second open op-ref against the
- * same lane is exactly how a restart mints duplicate work.
+ * same lane is exactly how a restart mints duplicate work. Any attempt that
+ * opens is the one a pending completion-check re-steer was waiting for.
  */
 export function appendAttempt(record: LaneJobRecord, attempt: JobAttempt): LaneJobRecord {
 	if (record.attempts.some((existing) => existing.opRef === attempt.opRef)) {
@@ -896,6 +954,44 @@ export function clearAwaitingChecks(record: LaneJobRecord): LaneJobRecord {
 	if (record.awaitingChecks === undefined) return record;
 	const { awaitingChecks: _, ...rest } = record;
 	return Object.freeze(rest);
+}
+
+/** Counts one completion-check re-steer and records that the next attempt is still owed. */
+export function recordCompletionResteer(record: LaneJobRecord, at: string, opRef: string): LaneJobRecord {
+	return Object.freeze({
+		...record,
+		completionCheck: Object.freeze({
+			retries: (record.completionCheck?.retries ?? 0) + 1,
+			pendingResteer: Object.freeze({ opRef, at }),
+		}),
+		updatedAt: at,
+	});
+}
+
+/** Ends the completion-check cycle without touching the job state. */
+export function clearCompletionCheck(record: LaneJobRecord): LaneJobRecord {
+	if (record.completionCheck === undefined) return record;
+	const { completionCheck: _, ...rest } = record;
+	return Object.freeze(rest);
+}
+
+/**
+ * Gives up on a re-steer that never opened: its cycle and any checks cycle end,
+ * and the job stays continuable with the reason on the escalation trail.
+ */
+export function abandonCompletionResteer(record: LaneJobRecord, at: string): LaneJobRecord {
+	const pending = record.completionCheck?.pendingResteer;
+	if (!pending) {
+		throw new LaneJobError(`${record.jobId} has no pending completion-check re-steer`);
+	}
+	return Object.freeze({
+		...clearAwaitingChecks(clearCompletionCheck(record)),
+		escalations: Object.freeze([
+			...record.escalations,
+			`${at} completion check re-steer failed: no attempt followed ${pending.opRef}`,
+		]),
+		updatedAt: at,
+	});
 }
 
 /**

@@ -42,6 +42,24 @@ const WORK_IDLE_RETIRE_MIN_MS = 60_000;
 const WORK_IDLE_RETIRE_MAX_MS = 7 * 24 * 60 * 60_000;
 const WORK_RECLAIM_MIN_MS = 60_000;
 const WORK_RECLAIM_MAX_MS = 365 * 24 * 60 * 60_000;
+/** Wall-clock bound for one completion-check command. */
+export const DEFAULT_COMPLETION_CHECK_TIMEOUT_MS = 30_000;
+const COMPLETION_CHECK_TIMEOUT_MIN_MS = 1_000;
+const COMPLETION_CHECK_TIMEOUT_MAX_MS = 120_000;
+/** Re-steers a lane may spend on failed completion checks before it settles anyway. */
+export const DEFAULT_COMPLETION_CHECK_MAX_RESTEERS = 2;
+const COMPLETION_CHECK_MAX_RESTEERS_MAX = 10;
+const COMPLETION_CHECK_ARGV_MAX = 32;
+
+/** Operator-owned command the gateway runs before it settles a completed `work.start` attempt. */
+export interface WorkCompletionCheckConfig {
+	/** argv; the first entry is an absolute executable path. Never run through a shell. */
+	readonly command: readonly string[];
+	/** Absolute local worktree paths trusted to run the completion check. */
+	readonly trustedWorktrees: readonly string[];
+	readonly timeoutMs?: number;
+	readonly maxResteers?: number;
+}
 
 export interface WorkLaneConfig {
 	readonly maxLanes?: number;
@@ -51,6 +69,7 @@ export interface WorkLaneConfig {
 	readonly attemptEndedReclaimAfterMs?: number;
 	readonly lowDiskFreeBytes?: number;
 	readonly lowDiskFreeRatio?: number;
+	readonly completionCheck?: WorkCompletionCheckConfig;
 }
 
 /**
@@ -187,6 +206,8 @@ export interface GatewayConfigFile {
 	readonly sqlite?: { readonly journalMode?: SqliteJournalMode };
 	/** Chat notices around a stack restart; on unless `enabled` is false. */
 	readonly restartNotice?: RestartNoticeConfig;
+	/** Default locale for gateway system notices; unset means `en`. Detected per-conversation from recent human message language. */
+	readonly locale?: "en" | "ko";
 	/** Platform-specific policies. */
 	readonly slack?: SlackGatewayPolicy;
 }
@@ -656,6 +677,71 @@ function parseMonitorCatchUp(value: unknown): MonitorCatchUpConfig {
 	};
 }
 
+function parseCompletionCheck(value: unknown): WorkCompletionCheckConfig {
+	// Composed so the last segment is checked against the config type, and so the
+	// SDK coverage inventory does not read a quoted dotted name as a gateway verb.
+	const field = `work.${"completionCheck" satisfies keyof WorkLaneConfig}`;
+	const input = requireObject(value, field);
+	if (
+		Object.keys(input).some(
+			(key) => key !== "command" && key !== "trustedWorktrees" && key !== "timeoutMs" && key !== "maxResteers",
+		)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field} may only contain command, trustedWorktrees, timeoutMs, and maxResteers`,
+		);
+	const command = parseStringArray(input.command, `${field}.command`);
+	if (command.length === 0)
+		throw new ConfigError("config_invalid", `${field}.command must be a non-empty string array`);
+	if (command.length > COMPLETION_CHECK_ARGV_MAX)
+		throw new ConfigError(
+			"config_invalid",
+			`${field}.command must contain at most ${COMPLETION_CHECK_ARGV_MAX} entries`,
+		);
+	if (command.some((entry) => entry.includes("\0")))
+		throw new ConfigError("config_invalid", `${field}.command entries must not contain NUL`);
+	if (!isAbsolute(command[0] as string))
+		throw new ConfigError("config_invalid", `${field}.command[0] must be an absolute path`);
+	if (
+		input.timeoutMs !== undefined &&
+		(!Number.isInteger(input.timeoutMs) ||
+			(input.timeoutMs as number) < COMPLETION_CHECK_TIMEOUT_MIN_MS ||
+			(input.timeoutMs as number) > COMPLETION_CHECK_TIMEOUT_MAX_MS)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field}.timeoutMs must be an integer between ${COMPLETION_CHECK_TIMEOUT_MIN_MS} and ${COMPLETION_CHECK_TIMEOUT_MAX_MS}`,
+		);
+	if (
+		input.maxResteers !== undefined &&
+		(!Number.isInteger(input.maxResteers) ||
+			(input.maxResteers as number) < 1 ||
+			(input.maxResteers as number) > COMPLETION_CHECK_MAX_RESTEERS_MAX)
+	)
+		throw new ConfigError(
+			"config_invalid",
+			`${field}.maxResteers must be an integer between 1 and ${COMPLETION_CHECK_MAX_RESTEERS_MAX}`,
+		);
+	const trustedWorktrees = parseStringArray(input.trustedWorktrees, `${field}.trustedWorktrees`);
+	if (trustedWorktrees.length === 0)
+		throw new ConfigError("config_invalid", `${field}.trustedWorktrees must be a non-empty string array`);
+	for (const path of trustedWorktrees) {
+		if (path.includes("\0"))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must not contain NUL`);
+		if (!isAbsolute(path) || path.startsWith("//"))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must be absolute local paths`);
+		if (resolve(path) === dirname(resolve(path)))
+			throw new ConfigError("config_invalid", `${field}.trustedWorktrees entries must not be filesystem roots`);
+	}
+	return {
+		command,
+		trustedWorktrees,
+		...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs as number }),
+		...(input.maxResteers === undefined ? {} : { maxResteers: input.maxResteers as number }),
+	};
+}
+
 function parseWork(value: unknown): WorkLaneConfig {
 	const input = requireObject(value, "work");
 	const keys = [
@@ -666,6 +752,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 		"attemptEndedReclaimAfterMs",
 		"lowDiskFreeBytes",
 		"lowDiskFreeRatio",
+		"completionCheck",
 	] as const;
 	if (Object.keys(input).some((key) => !keys.includes(key as (typeof keys)[number])))
 		throw new ConfigError("config_invalid", `work may only contain ${keys.join(", ")}`);
@@ -720,6 +807,7 @@ function parseWork(value: unknown): WorkLaneConfig {
 			: { attemptEndedReclaimAfterMs: input.attemptEndedReclaimAfterMs as number }),
 		...(input.lowDiskFreeBytes === undefined ? {} : { lowDiskFreeBytes: input.lowDiskFreeBytes as number }),
 		...(input.lowDiskFreeRatio === undefined ? {} : { lowDiskFreeRatio: input.lowDiskFreeRatio as number }),
+		...(input.completionCheck === undefined ? {} : { completionCheck: parseCompletionCheck(input.completionCheck) }),
 	};
 }
 
@@ -840,6 +928,11 @@ function parseDmPolicy(value: unknown): DmPolicy {
 	if (typeof value !== "string" || !DM_POLICIES.includes(value as DmPolicy))
 		throw new ConfigError("config_invalid", `dmPolicy must be one of ${DM_POLICIES.join(", ")}`);
 	return value as DmPolicy;
+}
+
+function parseLocale(value: unknown): "en" | "ko" {
+	if (value !== "en" && value !== "ko") throw new ConfigError("config_invalid", 'locale must be "en" or "ko"');
+	return value;
 }
 
 function parseSlackConfig(value: unknown): SlackGatewayPolicy {
@@ -969,6 +1062,7 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 		...(parseInterimSpeech(input.interimSpeech) ? { interimSpeech: parseInterimSpeech(input.interimSpeech) } : {}),
 		...(input.memory === undefined ? {} : { memory: parseMemory(input.memory) }),
 		...(parseGjcConfig(input.gjc) ? { gjc: parseGjcConfig(input.gjc) } : {}),
+		...(input.locale === undefined ? {} : { locale: parseLocale(input.locale) }),
 		...(input.slack === undefined ? {} : { slack: parseSlackConfig(input.slack) }),
 	};
 }
@@ -1093,6 +1187,7 @@ export const RELOADABLE_FIELDS = [
 	"handoffTargets",
 	"sessions",
 	"restartNotice",
+	"locale",
 	"slack",
 ] as const;
 

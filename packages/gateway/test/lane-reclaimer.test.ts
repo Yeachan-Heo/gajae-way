@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -270,6 +271,32 @@ function savedJob(database: Store, name: string): LaneJobRecord {
 	return parseLaneJobRecord(json);
 }
 
+function rewriteSavedJobJson(
+	database: Store,
+	name: string,
+	rewrite: (raw: Record<string, unknown>) => void,
+): LaneJobRecord {
+	const identity = laneJobIdentity(name);
+	const json = database.work.laneJobJson(identity.jobId);
+	if (json === undefined) throw new Error(`missing lane job ${name}`);
+	const raw = JSON.parse(json) as Record<string, unknown>;
+	rewrite(raw);
+	const updatedJson = JSON.stringify(raw);
+	const record = parseLaneJobRecord(updatedJson);
+	database.transaction((tx) =>
+		database.work.putLaneJob(tx, {
+			jobId: record.jobId,
+			laneKey: identity.laneKey,
+			state: record.state,
+			createdAt: record.createdAt,
+			updatedAt: record.updatedAt,
+			lane: record.lane,
+			json: updatedJson,
+		}),
+	);
+	return record;
+}
+
 async function addCommit(worktreePath: string, message: string): Promise<void> {
 	await writeFile(join(worktreePath, `${message.replaceAll(" ", "-")}.txt`), `${message}\n`);
 	git(["add", "-A"], worktreePath);
@@ -343,7 +370,7 @@ test("a dirty stale attempt_ended lane is kept, logged, and exposed in health", 
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
 		expect(existsSync(paths.worktreePath)).toBe(true);
 		expect(f.logs).toContain("lane_reclaim_skipped name=ended-dirty reason=dirty");
-		expect(f.governor.laneDiskSnapshot).toMatchObject({ dirtyAttemptEnded: 1, unpushedAttemptEnded: 0 });
+		expect(f.governor.laneDiskSnapshot).toMatchObject({ dirtyAttemptEnded: 1 });
 		const health = new RuntimeCycleProjector(
 			f.database,
 			{ queueDepth: 0 },
@@ -374,7 +401,6 @@ test("a clean stale attempt_ended lane with an unpushed HEAD is kept and reporte
 		// Fail closed: a commit that exists only in the worktree is not on the
 		// integration base, so the merged signal refuses regardless of push state.
 		expect(f.logs).toContain("lane_reclaim_skipped name=ended-unpushed reason=work_not_merged_into_base");
-		expect(f.governor.laneDiskSnapshot?.unpushedAttemptEnded).toBe(0);
 	} finally {
 		await f.close();
 	}
@@ -1195,6 +1221,135 @@ test("capacity is probed on the lanes path, not its parent (issue #834 review, f
 		expect(snapshot?.filesystemTotalBytes).toBe(100 * 4096);
 		expect(snapshot?.filesystemFreeBytes).toBe(7 * 4096);
 	} finally {
+		await f.close();
+	}
+});
+
+test("worker index flags cannot hide tracked edits from reclamation (issue #834 review, finding 1)", async () => {
+	for (const [name, flag] of [
+		["assume-unchanged", "--assume-unchanged"],
+		["skip-worktree", "--skip-worktree"],
+	] as const) {
+		const f = await fixture();
+		try {
+			const paths = await managedWorktree(f, name);
+			await writeFile(join(paths.worktreePath, "README.md"), "hidden edit\n");
+			git(["update-index", flag, "README.md"], paths.worktreePath);
+			expect(git(["status", "--porcelain"], paths.worktreePath)).toBe("");
+			persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(existsSync(paths.worktreePath)).toBe(true);
+			expect(await readFile(join(paths.worktreePath, "README.md"), "utf8")).toBe("hidden edit\n");
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+		} finally {
+			await f.close();
+		}
+	}
+});
+
+test("oversized proof patch output retains the lane without reclaiming (issue #834 review, finding 2)", async () => {
+	const f = await fixture();
+	try {
+		const name = "proof-output-limit";
+		const paths = await managedWorktree(f, name);
+		await writeFile(join(paths.worktreePath, "large.bin"), randomBytes(5 * 1024 * 1024));
+		git(["add", "large.bin"], paths.worktreePath);
+		git(["commit", "-m", "large change"], paths.worktreePath);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=proof_output_limit`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("persisted reclaim intent finalizes a crash between removal and marker persistence (issue #834 review, finding 3)", async () => {
+	const f = await fixture();
+	try {
+		const name = "intent-crash";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		const intentAt = new Date(NOW - DAY).toISOString();
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.reclaimIntentAt = intentAt;
+		});
+		const removed = gitAllow(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
+		expect(removed.exitCode).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		const saved = savedJob(f.database, name);
+		expect(saved.reclaimedAt).toBe(new Date(NOW).toISOString());
+		expect(saved.reclaimIntentAt).toBeUndefined();
+		expect(f.logs.some((line) => line.startsWith(`lane_worktree_reclaimed name=${name} state=attempt_ended `))).toBe(
+			true,
+		);
+	} finally {
+		await f.close();
+	}
+});
+
+test("legacy v3 remote lane derives proof provenance from its credential-free repository (issue #834 review, finding 5)", async () => {
+	const f = await fixture();
+	try {
+		const name = "legacy-v3";
+		const paths = await managedWorktree(f, name);
+		await addCommit(paths.worktreePath, "legacy change");
+		await pushHead(paths);
+		await squashMergeLaneToBase(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY, { integrationRef: false });
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.schemaVersion = 3;
+			delete raw.integrationUrl;
+			delete raw.integrationRef;
+		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+	} finally {
+		await f.close();
+	}
+});
+
+test("SSH proof fetch preserves the gateway agent socket and reclaims (issue #834 review, finding 6)", async () => {
+	const f = await fixture();
+	const previousPath = process.env.PATH;
+	const previousSock = process.env.SSH_AUTH_SOCK;
+	try {
+		const bin = join(f.directory, "fake-ssh-bin");
+		await mkdir(bin);
+		const sshLog = join(f.directory, "ssh-auth.log");
+		const sshPath = join(bin, "ssh");
+		await writeFile(
+			sshPath,
+			[
+				"#!/bin/sh",
+				`printf '%s\\n' "\${SSH_AUTH_SOCK:-}" >> '${sshLog}'`,
+				'last=""',
+				'for arg in "$@"; do last="$arg"; done',
+				'case "$last" in git-upload-pack*) ;; *) echo "unexpected ssh command: $last" >&2; exit 1;; esac',
+				"payload=${last#git-upload-pack }",
+				"payload=${payload#\\'}",
+				"payload=${payload%\\'}",
+				'exec git upload-pack "$payload"',
+			].join("\n"),
+			{ mode: 0o755 },
+		);
+		await chmod(sshPath, 0o755);
+		process.env.PATH = `${bin}:${previousPath ?? ""}`;
+		process.env.SSH_AUTH_SOCK = "gateway-agent-socket";
+		const name = "ssh-reclaim";
+		const paths = await managedWorktree(f, name);
+		await addCommit(paths.worktreePath, "ssh change");
+		await pushHead(paths);
+		git(["push", "origin", `${paths.branch}:refs/heads/main`], paths.worktreePath);
+		const sshUrl = `ssh://gateway@test-host${paths.upstream}`;
+		persistJob(f.database, name, { ...paths, upstream: sshUrl }, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(await readFile(sshLog, "utf8")).toContain("gateway-agent-socket");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		if (previousSock === undefined) delete process.env.SSH_AUTH_SOCK;
+		else process.env.SSH_AUTH_SOCK = previousSock;
 		await f.close();
 	}
 });
