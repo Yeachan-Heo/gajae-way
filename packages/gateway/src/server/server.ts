@@ -40,6 +40,7 @@ import {
 	type PromptImage,
 	ProtocolError,
 	parseFileReply,
+	parseOpsCancelInboundParams,
 	parseOriginKey,
 	parseReactionReply,
 	platformSupportsFiles,
@@ -61,6 +62,8 @@ import {
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import {
 	type ConfigOverrides,
+	DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+	DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
 	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
 	type GatewayConfig,
 	type ReloadResult,
@@ -103,6 +106,7 @@ import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
+import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
 import {
@@ -1308,13 +1312,14 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		onReadinessFailure: ({ code, detail, originKey, at }) =>
 			readiness.recordFailure({
-				category: "monitor_delivery",
+				category: code === "monitor_bind_degraded" ? "monitor_bind" : "monitor_delivery",
 				code,
 				detail,
 				origin: originKey,
 				at,
 			}),
 		onReadinessSuccess: () => readiness.recordSuccess("monitor_delivery"),
+		onFirstAttemptBindSuccess: () => readiness.recordSuccess("monitor_bind"),
 		// AC7: the ONE production compaction seam. Native compaction runs through the
 		// broker-bound SessionPort, whose authenticated control receipt is the only
 		// affirmative compaction observation (logged by the TailRunner); the monitor
@@ -1345,6 +1350,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
 	});
+	const completionCheck = options.config.work?.completionCheck;
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
@@ -1361,6 +1367,18 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
+		...(completionCheck
+			? {
+					completionCheck: {
+						client: commandCompletionCheck(
+							completionCheck.command,
+							completionCheck.timeoutMs ?? DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
+						),
+						maxResteers: completionCheck.maxResteers ?? DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+						trustedWorktrees: completionCheck.trustedWorktrees,
+					},
+				}
+			: {}),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
@@ -1961,6 +1979,7 @@ async function handleRequest(
 								},
 							};
 						}
+						runtime.monitors.refreshBindReadiness();
 						return runtime.readiness.snapshot();
 					})(),
 					sessions: { active: options.database.bindings.activeSessionCount },
@@ -2099,6 +2118,42 @@ async function handleRequest(
 					runtime.restartDrainOwners.delete(restartId);
 				throw error;
 			}
+			return;
+		}
+		case "ops.cancelInbound": {
+			const { restartId, messageIds } = parseOpsCancelInboundParams(request.params);
+			const assertHeld = () => {
+				const owner = runtime.restartDrainOwners.get(restartId);
+				if (owner !== undefined && owner !== connection)
+					throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+				if (
+					runtime.stopping ||
+					runtime.pendingOwnerRestartId !== undefined ||
+					runtime.personaSessions.restartDrainId !== restartId
+				)
+					throw new ProtocolError("verb_failed", "matching restart drain is not held");
+			};
+			assertHeld();
+			// The ID fences new admissions before actors finish rendering existing
+			// prompts. Probe both prepare barriers, including for inherited drains.
+			if (
+				(await runtime.personaSessions.drainForRestart(restartId, 0)) !== "drained" ||
+				!(await waitForRestartTerminalDeliveries(runtime, options.database, 0))
+			)
+				throw new ProtocolError("verb_failed", "restart drain is not ready for cancellation");
+			assertHeld();
+			// No await between checking the drain and committing the batch: admission
+			// cannot release the fence or bind a selected row during this transaction.
+			const cancelledMessageIds = options.database.transaction((tx) =>
+				options.database.inbox.cancelPending(tx, restartId, messageIds),
+			);
+			await runtime.personaSessions.discardInbound(cancelledMessageIds);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { restartId, cancelledMessageIds },
+			});
 			return;
 		}
 		case "gateway.restart.cancel": {
@@ -2314,6 +2369,41 @@ async function handleRequest(
 				},
 			);
 			if (Object.keys(counts).length > 0) console.warn(redactionLine("work.progress", counts));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.add": {
+			const result = await runtime.work.queueAdd(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.list": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const result = await runtime.work.queueList(key);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.remove": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { name?: unknown } | undefined;
+			if (typeof params?.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(params.name))
+				throw new ProtocolError(
+					"invalid_params",
+					"work.queue.remove requires name matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+				);
+			const result = await runtime.work.queueRemove(key, params.name);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.limit": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { limit?: unknown } | undefined;
+			if (
+				params?.limit !== undefined &&
+				(typeof params.limit !== "number" || !Number.isSafeInteger(params.limit) || params.limit < 1)
+			)
+				throw new ProtocolError("invalid_params", "work.queue.limit requires a positive integer limit");
+			const result = await runtime.work.queueSetLimit(key, params?.limit);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2749,6 +2839,7 @@ async function handleRequest(
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
+				runtime.monitors.refreshBindReadiness();
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -2863,6 +2954,7 @@ async function handleRequest(
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");
+			runtime.monitors.refreshBindReadiness();
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { removed: true } });
 			void runtime.monitorRuntime.refresh();
 			return;

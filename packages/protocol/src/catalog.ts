@@ -1,3 +1,4 @@
+import { ProtocolError } from "./errors";
 import type { FileRef } from "./files";
 import type { OriginRef } from "./origin";
 import type { ReactionAction, ReactionRef } from "./reactions";
@@ -24,7 +25,7 @@ export type DeliveryErrorCode =
 	| "invalid_request"
 	| "other";
 
-export type FunctionalReadinessCategory = "session_create" | "turn" | "delivery" | "monitor_delivery";
+export type FunctionalReadinessCategory = "session_create" | "turn" | "delivery" | "monitor_delivery" | "monitor_bind";
 
 export interface FunctionalReadinessFailure {
 	readonly category: FunctionalReadinessCategory;
@@ -933,6 +934,55 @@ export type WorkStartResult =
 			readonly reason: string;
 	  };
 
+export interface WorkQueueAddParams {
+	readonly name: string;
+	readonly text: string;
+	readonly cwd?: string;
+	readonly repo?: string;
+	readonly base?: string;
+	readonly model?: WorkRunParams["model"];
+	readonly notifyOriginKey?: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueAddResult =
+	| { readonly queued: true; readonly id: string }
+	| { readonly queued: false; readonly reason: string };
+
+export interface WorkQueueListParams {
+	readonly callerSessionId?: string;
+}
+
+export interface WorkQueueListItem {
+	readonly id: string;
+	readonly name: string;
+	readonly state: "queued" | "started" | "removed";
+	readonly createdAt: string;
+	readonly laneAttemptName?: string;
+	readonly lastError?: string;
+}
+
+export interface WorkQueueListResult {
+	readonly entries: readonly WorkQueueListItem[];
+}
+
+export interface WorkQueueRemoveParams {
+	readonly name: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueRemoveResult = { readonly removed: true } | { readonly removed: false; readonly reason: string };
+
+export interface WorkQueueLimitParams {
+	readonly limit?: number;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueLimitResult =
+	| { readonly current: number }
+	| { readonly set: true; readonly limit: number }
+	| { readonly set: false; readonly reason: string };
+
 /** Public structural projection; protocol must not depend on subsession. */
 export interface PromptStatusBody {
 	readonly status: "accepted" | "in_flight" | "terminal_ok" | "failed" | "unknown";
@@ -1697,6 +1747,42 @@ export interface OpsDeliveriesResult {
 	readonly rows: readonly OpsDeliveryRow[];
 }
 
+/** Operator cancellation is exact-ID and never releases the matching restart drain. */
+export interface OpsCancelInboundParams {
+	readonly restartId: string;
+	readonly messageIds: readonly string[];
+}
+
+export interface OpsCancelInboundResult {
+	readonly restartId: string;
+	/** Includes same-operation replays whose durable cancellation is already recorded. */
+	readonly cancelledMessageIds: readonly string[];
+}
+
+export const OPS_CANCEL_INBOUND_MAX_IDS = 100;
+
+export function parseOpsCancelInboundParams(value: unknown): OpsCancelInboundParams {
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		throw new ProtocolError("invalid_params", "cancel-inbound requires restartId and messageIds");
+	const params = value as Record<string, unknown>;
+	if (Object.keys(params).some((key) => key !== "restartId" && key !== "messageIds"))
+		throw new ProtocolError("invalid_params", "cancel-inbound received an unknown parameter");
+	if (typeof params.restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(params.restartId))
+		throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+	if (
+		!Array.isArray(params.messageIds) ||
+		params.messageIds.length === 0 ||
+		params.messageIds.length > OPS_CANCEL_INBOUND_MAX_IDS ||
+		params.messageIds.some((id) => typeof id !== "string" || !/^[^\s\p{C}]{1,256}$/u.test(id)) ||
+		new Set(params.messageIds).size !== params.messageIds.length
+	)
+		throw new ProtocolError(
+			"invalid_params",
+			`messageIds must contain 1..${OPS_CANCEL_INBOUND_MAX_IDS} distinct, non-empty platform IDs`,
+		);
+	return { restartId: params.restartId, messageIds: params.messageIds };
+}
+
 /** Verb catalog: verb name -> { params, result } (documentation-level typing). */
 export interface VerbCatalogV01 {
 	"gateway.status": { params: undefined; result: GatewayStatusResult };
@@ -1783,9 +1869,14 @@ export interface VerbCatalogV01 {
 	"ops.redeliver": { params: OpsRedeliverParams; result: { readonly requeued: readonly string[] } };
 	"ops.integrity": { params: undefined; result: { readonly ok: boolean; readonly detail: string } };
 	"ops.deliveries": { params: OpsDeliveriesParams; result: OpsDeliveriesResult };
+	"ops.cancelInbound": { params: OpsCancelInboundParams; result: OpsCancelInboundResult };
 	"work.run": { params: WorkRunParams; result: WorkRunResult };
 
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
+	"work.queue.add": { params: WorkQueueAddParams; result: WorkQueueAddResult };
+	"work.queue.list": { params: WorkQueueListParams; result: WorkQueueListResult };
+	"work.queue.remove": { params: WorkQueueRemoveParams; result: WorkQueueRemoveResult };
+	"work.queue.limit": { params: WorkQueueLimitParams; result: WorkQueueLimitResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
 	"work.progress": { params: WorkProgressParams; result: WorkProgressResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
@@ -1843,8 +1934,13 @@ export const VERBS_V01 = [
 	"ops.redeliver",
 	"ops.integrity",
 	"ops.deliveries",
+	"ops.cancelInbound",
 	"work.run",
 	"work.start",
+	"work.queue.add",
+	"work.queue.list",
+	"work.queue.remove",
+	"work.queue.limit",
 	"work.status",
 	"work.progress",
 	"work.steer",

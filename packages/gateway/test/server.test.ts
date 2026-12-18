@@ -2351,6 +2351,7 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 		id: "queued-turn",
 		verb: "chat.send",
 		params: {
+			messageId: "queued-for-restart",
 			origin: { platform: "discord", kind: "dm", conversationId: "queued", peerId: "p2" },
 			text: "wait through restart",
 			engagement: { mentioned: false, group: false, authorId: "p2" },
@@ -2361,6 +2362,18 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	expect(responses).toBe(1);
 	expect(client.frames.some((frame) => frame.id === "prepare-restart")).toBe(false);
 
+	const assertNotDrained = async (id: string) => {
+		client.send({
+			v: "0.1",
+			type: "request",
+			id,
+			verb: "ops.cancelInbound",
+			params: { restartId: "restart-602", messageIds: ["queued-for-restart"] },
+		});
+		await client.waitForFrame(id);
+		expect(client.frames.find((frame) => frame.id === id)?.error?.message).toContain("not ready for cancellation");
+	};
+	await assertNotDrained("cancel-during-turn");
 	releaseTurn();
 	await waitFrame(client.frames, "active-turn");
 	for (
@@ -2377,6 +2390,7 @@ test("restart prepare waits for delivered turns and holds new persona dispatches
 	);
 	if (!replyDelivery || replyDelivery.type !== "event" || !replyDelivery.payload.deliveryId)
 		throw new Error("terminal reply delivery was not broadcast");
+	await assertNotDrained("cancel-before-confirm");
 	client.send({
 		v: "0.1",
 		type: "request",
@@ -5712,6 +5726,63 @@ async function workSocketFixture(options: { secretGuard?: SecretGuard } = {}) {
 		},
 	};
 }
+
+test("socket work.queue supports limit reads, retained removals, and duplicate refusal", async () => {
+	const f = await workSocketFixture();
+	let sequence = 0;
+	const request = async (verb: string, params: unknown = {}) => {
+		const id = `queue-${sequence++}`;
+		f.client.send({ v: "0.1", type: "request", id, verb, params });
+		await waitFrame(f.client.frames, id);
+		return f.client.frames.find((frame) => frame.id === id);
+	};
+	expect(await request("work.queue.limit", { limit: 1 })).toMatchObject({ result: { set: true, limit: 1 } });
+	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
+	for (const limit of [0, -1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1]) {
+		expect(await request("work.queue.limit", { limit })).toMatchObject({ error: { code: "invalid_params" } });
+	}
+	expect(await request("work.queue.remove", { name: "../bad" })).toMatchObject({ error: { code: "invalid_params" } });
+	expect(await request("work.start", { name: "occupied", text: "hold slot", cwd: directory })).toMatchObject({
+		result: { started: true },
+	});
+	expect(await request("work.queue.add", { name: "occupied", text: "duplicate", cwd: directory })).toMatchObject({
+		result: { queued: false },
+	});
+	expect(await request("work.queue.add", { name: "waiting", text: "queued work", cwd: directory })).toMatchObject({
+		result: { queued: true },
+	});
+	expect(await request("work.queue.add", { name: "waiting", text: "duplicate", cwd: directory })).toMatchObject({
+		result: { queued: false },
+	});
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "queued" }] },
+	});
+	const otherSessionId = crypto.randomUUID();
+	f.database.transaction((tx) =>
+		f.database.bindings.recordOwnedBinding(tx, {
+			authority: f.database.bindings.brokerAuthority()!,
+			sessionId: otherSessionId,
+			originKey: "discord/channel/other-conversation",
+			epoch: 0,
+			repo: directory,
+		}),
+	);
+	expect(await request("work.queue.list", { callerSessionId: otherSessionId })).toMatchObject({
+		result: { entries: [] },
+	});
+	expect(await request("work.queue.remove", { name: "waiting", callerSessionId: otherSessionId })).toMatchObject({
+		result: { removed: false },
+	});
+	expect(await request("work.queue.limit", { limit: 3, callerSessionId: otherSessionId })).toMatchObject({
+		result: { set: true, limit: 3 },
+	});
+	expect(await request("work.queue.limit")).toMatchObject({ result: { current: 1 } });
+	expect(await request("work.queue.remove", { name: "waiting" })).toMatchObject({ result: { removed: true } });
+	expect(await request("work.queue.list")).toMatchObject({
+		result: { entries: [{ name: "waiting", state: "removed" }] },
+	});
+	f.client.close();
+});
 
 test("socket work.start accepts before terminal, status/steer stay available, one completion notice", async () => {
 	const f = await workSocketFixture();

@@ -24,8 +24,10 @@ import {
 } from "@gajae-gateway/subsession";
 import type { GjcModelSelection, GjcServiceTier } from "../config";
 import type { DeliveryService } from "../delivery/delivery";
+import { FUNCTIONAL_READINESS_FAILURE_THRESHOLD, FUNCTIONAL_READINESS_WINDOW_MS } from "../functional-readiness";
 import type { MemoryClosureQueue } from "../memory/closure";
 import { oversizedMemoryFiles } from "../memory/debloat";
+import { isBrokerUnavailable, isCliQueueTimeout } from "../orchestrator/broker";
 import { sanitizeDiagnostic, sanitizeDiagnosticDetail } from "../orchestrator/rebind";
 import {
 	isSessionBusy,
@@ -352,6 +354,8 @@ export interface MonitorSessionSafetyState {
 	stalledSessionId: string | undefined;
 	/** Consecutive exact `sdk_prompt_terminal_failed` prior-run-busy failures in this epoch. */
 	priorRunBusyFailures: number;
+	/** Consecutive first-attempt bind failures for this origin, across session rolls. */
+	firstAttemptBindFailures: number;
 	/** Result of the last native-compaction attempt, or undefined if never attempted. */
 	nativeCompaction: NativeCompactionStatus | undefined;
 	/** Last observed context token count in the current session epoch. */
@@ -404,6 +408,9 @@ export class MonitorPropagator {
 		  }) => void)
 		| undefined;
 	readonly #onReadinessSuccess: ((input: { readonly originKey: string; readonly at: number }) => void) | undefined;
+	readonly #onFirstAttemptBindSuccess:
+		| ((input: { readonly originKey: string; readonly at: number }) => void)
+		| undefined;
 	readonly #now: () => number;
 	readonly #acquireLease: (eventId: string, owner: string, leaseId: string, ttlMs: number, now: number) => boolean;
 	readonly #fencedUpdate: (tx: WriteTx, eventId: string, leaseId: string, batchId: string, now: number) => boolean;
@@ -433,6 +440,11 @@ export class MonitorPropagator {
 	 * bind anyway, so persisting it would only carry a stale verdict forward.
 	 */
 	readonly #safety = new Map<string, MonitorSessionSafetyState>();
+	/** Track origins with monitor_bind_degradation so we only clear when ALL are resolved (#748). */
+	readonly #degradedBindOrigins = new Map<
+		string,
+		{ monitorId: string; eventType: string; at: number; detail: string }
+	>();
 	/** THE ONE seam that asks for native compaction. */
 	readonly #compaction: CompactionPort;
 	/** Consecutive context-class authoring failures required before a roll. */
@@ -461,6 +473,8 @@ export class MonitorPropagator {
 		}) => void;
 		/** Reports successful monitor dispatches that require no adapter delivery. */
 		onReadinessSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
+		/** Clears bind readiness after first-attempt recovery or retirement of the last degraded origin. */
+		onFirstAttemptBindSuccess?: (input: { readonly originKey: string; readonly at: number }) => void;
 		/** Workspace used for broker-session creation and all SDK queries. */
 		repo?: string;
 		/** Memory corpus scanned for `memory.debloat` events, and the byte size a file must exceed. */
@@ -510,6 +524,7 @@ export class MonitorPropagator {
 		this.#notifyInbound = options.notifyInbound;
 		this.#onReadinessFailure = options.onReadinessFailure;
 		this.#onReadinessSuccess = options.onReadinessSuccess;
+		this.#onFirstAttemptBindSuccess = options.onFirstAttemptBindSuccess;
 		this.#now = options.now ?? (() => Date.now());
 		this.#acquireLease =
 			options.acquireLease ??
@@ -820,6 +835,7 @@ export class MonitorPropagator {
 	 * than five consecutive sweeps (#179); BACKOFF_EXEMPT_FAILURES retry at once.
 	 */
 	async reconcile(): Promise<void> {
+		this.refreshBindReadiness();
 		this.reconcileCoverage();
 		this.reapStale();
 		this.#startRetiredSessionSweep();
@@ -1613,25 +1629,21 @@ export class MonitorPropagator {
 			// One generic port owns all same-origin authoring serialization; monitor
 			// leases remain active while a prior call is awaiting a terminal receipt.
 			await this.#sessionPort.runExclusive(sessionOriginKey, async () => {
-				// A replayed batch: reconcile bumps dispatch_attempts before re-dispatching
-				// a stranded or failed event, so a non-zero count means these events are
-				// not this session's own fresh work. Their context failure says nothing
-				// about the CURRENT session and must not feed its streak — the payload is
-				// old, and the failure may well have been produced against a session that
-				// no longer exists.
-				const replayedBatch = claimed.some((row) => row.dispatch_attempts > 0);
+				// The pre-claim stage records prior dispatch. Reconcile spends retry
+				// budget even for admitted rows that have never reached a session.
+				const replayedBatch = claimed.some((row) => row.stage !== "admitted");
 				let periodAlarm: ReturnType<typeof setTimeout> | undefined;
 				let protocolResponseByteLength: number | undefined;
 				let protocolResponseEntryCount: number | null = null;
 				let protocolValidationActive = false;
-				let readinessFailure: { readonly code: string; readonly detail: string } | undefined;
+				let readinessFailure: { readonly code: string; readonly detail: string; readonly at?: number } | undefined;
 				let opRef: string | undefined;
 				const flushReadinessFailure = () => {
 					if (!readinessFailure) return;
 					this.#recordReadinessFailure({
 						...readinessFailure,
 						originKey: sessionOriginKey,
-						at: this.#now(),
+						at: readinessFailure.at ?? this.#now(),
 					});
 					readinessFailure = undefined;
 				};
@@ -1810,6 +1822,11 @@ export class MonitorPropagator {
 							};
 							await this.#sessionPort.setServiceTier({ sessionId, repo: this.#repo, tier: effectiveServiceTier });
 							this.#appliedServiceTiers.set(sessionId, effectiveServiceTier);
+						}
+						// Binding and configuration have recovered even if procedure or payload preparation fails.
+						if (!replayedBatch) {
+							this.#safetyState(sessionOriginKey).firstAttemptBindFailures = 0;
+							this.refreshBindReadiness(sessionOriginKey);
 						}
 					}
 					boundSessionId = sessionId;
@@ -2453,6 +2470,7 @@ export class MonitorPropagator {
 								}
 							: undefined;
 					const code: DispatchFailureCode = failureCode(error, failureClass, dispatchPhase);
+					const cliDiagnostic = cliFailureDiagnostic(error);
 					let transitionedFailure = false;
 					this.#database.transaction((tx) => {
 						for (const row of leased) {
@@ -2463,7 +2481,18 @@ export class MonitorPropagator {
 								leaseId,
 								batchId,
 								code,
-								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({ phase: dispatchPhase, operation: dispatchOperation, operation_args: dispatchOperationArgs, sessionId: boundSessionId ?? null, origin: sessionOriginKey, attempt: row.dispatch_attempts + 1 })}`,
+								`dispatch phase failed (${code}): ${failureDetail(error)} ${JSON.stringify({
+									phase: dispatchPhase,
+									...cliDiagnostic,
+									operation: cliDiagnostic.operation ?? dispatchOperation,
+									...(cliDiagnostic.operation && cliDiagnostic.operation !== dispatchOperation
+										? { dispatch_operation: dispatchOperation }
+										: {}),
+									...(Object.keys(cliDiagnostic).length === 0 ? { operation_args: dispatchOperationArgs } : {}),
+									sessionId: boundSessionId ?? null,
+									origin: sessionOriginKey,
+									attempt: row.dispatch_attempts + 1,
+								})}`,
 								now(),
 								false,
 								{
@@ -2478,7 +2507,30 @@ export class MonitorPropagator {
 							}
 						}
 					});
-					if (transitionedFailure)
+					// Track consecutive first-attempt bind failures per monitor origin (#748)
+					if (
+						transitionedFailure &&
+						code === "session_bind_failed" &&
+						claimed.some((row) => row.stage === "admitted")
+					) {
+						const state = this.#safetyState(sessionOriginKey);
+						state.firstAttemptBindFailures += 1;
+						if (state.firstAttemptBindFailures >= FUNCTIONAL_READINESS_FAILURE_THRESHOLD) {
+							const at = this.#now();
+							readinessFailure = {
+								at,
+								code: "monitor_bind_degraded",
+								detail: `monitor first-attempt bind failed ${state.firstAttemptBindFailures} times consecutively; binding may be slow or queue-saturated (#748)`,
+							};
+							this.#degradedBindOrigins.set(sessionOriginKey, {
+								monitorId: monitor.monitorId,
+								eventType: claimedEventType,
+								at,
+								detail: readinessFailure.detail,
+							});
+						}
+					}
+					if (transitionedFailure && !readinessFailure)
 						readinessFailure = { code, detail: `monitor dispatch failed during ${dispatchPhase}` };
 					flushReadinessFailure();
 					console.error(`monitor dispatch failed (${code}): events ${claimed.map((row) => row.event_id).join(",")}`);
@@ -2741,6 +2793,7 @@ export class MonitorPropagator {
 			turns: 0,
 			contextFailures: 0,
 			staleContextFailures: 0,
+			firstAttemptBindFailures: 0,
 			orphanedExecutorFailures: 0,
 			lastExecutorReason: undefined,
 			executorFailures: 0,
@@ -3299,6 +3352,7 @@ export class MonitorPropagator {
 		state.protocolFailures = 0;
 		state.busyFailures = 0;
 		state.priorRunBusyFailures = 0;
+		// Rotation alone is not evidence that the next bind will succeed.
 		state.turns = 0;
 		state.lastContextTokens = undefined;
 		console.info(
@@ -3524,6 +3578,38 @@ export class MonitorPropagator {
 			console.error("monitor readiness observer failed");
 		}
 	}
+	/** Keep the category's latest observation tied to a live monitor session, without renewing its TTL. */
+	refreshBindReadiness(recoveredOrigin?: string): void {
+		const now = this.#now();
+		let removed: string | undefined;
+		let latest: { originKey: string; at: number; detail: string } | undefined;
+		for (const [key, evidence] of this.#degradedBindOrigins) {
+			const monitor = this.#registry.get(evidence.monitorId);
+			if (
+				key === recoveredOrigin ||
+				now < evidence.at ||
+				now - evidence.at >= FUNCTIONAL_READINESS_WINDOW_MS ||
+				!monitor?.enabled ||
+				originKey(monitorOriginForEvent(monitor, evidence.eventType)) !== key
+			) {
+				this.#degradedBindOrigins.delete(key);
+				removed = key;
+			} else if (!latest || evidence.at >= latest.at) {
+				latest = { originKey: key, at: evidence.at, detail: evidence.detail };
+			}
+		}
+		if (latest) {
+			if (removed) this.#recordReadinessFailure({ ...latest, code: "monitor_bind_degraded" });
+			return;
+		}
+		const cleared = recoveredOrigin ?? removed;
+		if (!cleared) return;
+		try {
+			this.#onFirstAttemptBindSuccess?.({ originKey: cleared, at: now });
+		} catch {
+			console.error("monitor readiness observer failed");
+		}
+	}
 	#recordReadinessFailure(input: {
 		readonly code: string;
 		readonly detail: string;
@@ -3711,6 +3797,17 @@ function failureCode(error: unknown, failureClass: AuthoringFailureClass, phase:
 	// hid every configure/request refusal (live: 169 rows in one day, all
 	// GjcCliError exitCode 0 at #dispatchBatch, none actionable).
 	if (error instanceof GjcCliError) {
+		if (phase === "bind" || phase === "configure") return "session_bind_failed";
+		if (phase === "request") return "authoring_turn_failed";
+	}
+	// Local CLI pool queue timeout: classify as session_bind_failed during bind/configure,
+	// not as a broker outage or executor timeout (#748).
+	if (isCliQueueTimeout(error)) {
+		if (phase === "bind" || phase === "configure") return "session_bind_failed";
+		if (phase === "request") return "authoring_turn_failed";
+	}
+	// GjcCliUnavailableError from broker timeout/queue saturation (#748)
+	if (isBrokerUnavailable(error)) {
 		if (phase === "bind" || phase === "configure") return "session_bind_failed";
 		if (phase === "request") return "authoring_turn_failed";
 	}
@@ -3992,6 +4089,41 @@ function monitorOriginForEvent(monitor: MonitorRecord, eventType: string): Origi
 
 function monitorReadinessOriginKey(monitorId: string): string {
 	return originKey(monitorSessionOrigin(monitorId, CATCH_ALL_EVENT_ORIGIN.conversationId));
+}
+
+function cliFailureDiagnostic(error: unknown): {
+	operation?: string;
+	cliSubcommand?: string;
+	queueWaitMs?: number;
+	queueLength?: number;
+	poolOccupancy?: number;
+	poolSize?: number;
+} {
+	const fields = error !== null && typeof error === "object" ? (error as Record<string, unknown>) : {};
+	const message = error instanceof Error ? error.message : "";
+	const numberValue = (value: unknown): number | undefined => {
+		const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
+		return Number.isSafeInteger(number) && number >= 0 ? number : undefined;
+	};
+	const numberFromMessage = (pattern: RegExp): number | undefined => numberValue(message.match(pattern)?.[1]);
+	const operation =
+		typeof fields.operation === "string"
+			? fields.operation
+			: message.match(/\boperation=([a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*)\b/)?.[1];
+	const cliSubcommand = message.match(/\bcliSubcommand="([a-z][a-z0-9_]*(?: [a-z][a-z0-9_]*)?)"/)?.[1];
+	const occupancy = message.match(/\boccupancy=(\d+)(?:\/(\d+))?/);
+	const queueWaitMs = numberValue(fields.queueWaitMs) ?? numberFromMessage(/\bqueueWaitMs=(\d+)\b/);
+	const queueLength = numberValue(fields.queueLength) ?? numberFromMessage(/\bqueue=(\d+)\b/);
+	const poolOccupancy = numberValue(fields.poolOccupancy) ?? numberValue(occupancy?.[1]);
+	const poolSize = numberValue(fields.poolSize) ?? numberValue(occupancy?.[2]);
+	return {
+		...(operation && /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*$/.test(operation) ? { operation } : {}),
+		...(cliSubcommand ? { cliSubcommand } : {}),
+		...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+		...(queueLength !== undefined ? { queueLength } : {}),
+		...(poolOccupancy !== undefined ? { poolOccupancy } : {}),
+		...(poolSize !== undefined ? { poolSize } : {}),
+	};
 }
 
 /** Extract a bounded, sanitized lower-level diagnosis without persisting raw error payloads. */
