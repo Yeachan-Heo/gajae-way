@@ -9,6 +9,8 @@ import { ProtocolError, type ProtocolErrorPayload } from "./errors";
 
 /** Hard cap on a single encoded frame (bytes). Oversized frames are rejected typed. */
 export const MAX_FRAME_BYTES = 1_048_576;
+/** Request ids are echoed in responses/errors, so keep them small enough for the frame budget. */
+export const MAX_REQUEST_ID_BYTES = 4_096;
 
 export type FrameType = "hello" | "negotiated" | "request" | "response" | "event" | "error";
 
@@ -96,6 +98,9 @@ export function decodeFrame(line: string): Frame {
 		case "request":
 			if (typeof obj.id !== "string" || typeof obj.verb !== "string") {
 				throw new ProtocolError("malformed_frame", "request frame requires string id and verb");
+			}
+			if (Buffer.byteLength(obj.id, "utf8") > MAX_REQUEST_ID_BYTES) {
+				throw new ProtocolError("invalid_params", `request id exceeds ${MAX_REQUEST_ID_BYTES} bytes`);
 			}
 			break;
 		case "response":

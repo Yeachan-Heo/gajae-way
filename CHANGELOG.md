@@ -5,6 +5,9 @@
 ### Features
 - **gateway**: Run an optional `work.completionCheck` command for explicitly trusted local worktrees. Exit 1 re-steers within `maxResteers`, exit 3 reports waiting, and execution errors fail open with a status (#803).
 
+### Fixes
+- **gateway**: Start a new `awaiting_checks` cycle only after the lane's HEAD moves past its admission head, and bind a discovered PR only when its head is that commit, so a lane on a shared checkout no longer adopts the branch's existing PR (#727)
+
 ## [0.5.4] - 2026-12-13
 
 ### Features

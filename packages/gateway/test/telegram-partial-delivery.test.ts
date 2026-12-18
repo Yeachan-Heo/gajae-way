@@ -64,6 +64,7 @@ async function drive(reject: (text: string, sends: number) => boolean, restartEa
 						sends++;
 						if (reject(text, sends)) throw new TelegramApiError(429, "Too Many Requests: retry after 600");
 						posted.push(telegramHtmlToPlainText(text));
+						return { message_id: sends };
 					},
 					setMessageReaction: async () => undefined,
 				},

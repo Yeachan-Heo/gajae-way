@@ -9,7 +9,7 @@
 <p align="center"><sub>마스코트 아트워크는 <a href="https://github.com/Yeachan-Heo/gajae-code">gajae-code</a>의 브랜딩에서 파생되었습니다 — 저작권 표시는 <a href="assets/NOTICE.md">assets/NOTICE.md</a>를 참고하세요.</sub></p>
 
 <p align="center">
-  <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/build.yml"><img alt="Build" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/build.yml/badge.svg"></a>
+  <a href="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Yeachan-Heo/gajae-way/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: AGPL-3.0" src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg"></a>
   <img alt="Bun" src="https://img.shields.io/badge/bun-%3E%3D1.4.0-000000?logo=bun&logoColor=white">
   <img alt="Runtime" src="https://img.shields.io/badge/runtime-TypeScript-3178C6?logo=typescript&logoColor=white">
@@ -155,7 +155,7 @@ bun run release:publish   # 각 패키지를 빌드하고 패킹한 다음 해�
 
 ### CI/CD
 
-[`build.yml`](.github/workflows/build.yml)은 모든 푸시 및 풀 요청에서 실행됩니다: Biome, `tsc --noEmit`, `bun test packages/`, 및 냉동 코퍼스 벤치마크 게이트, 각각 macOS arm64, Linux x64, 및 Linux arm64에 걸쳐.
+[`ci.yml`](.github/workflows/ci.yml)은 `main`으로의 푸시 및 풀 요청, `v*` 태그, 그리고 일일 실행을 다룹니다. [`dev-ci.yml`](.github/workflows/dev-ci.yml)은 `dev`로의 푸시 및 풀 요청을 다룹니다. 두 워크플로우 모두 워크플로우 검사, Biome, `tsc --noEmit`, `bun test packages/`, 및 냉동 코퍼스 벤치마크 게이트를 macOS arm64, Linux x64, 및 Linux arm64에 걸쳐 실행합니다. 별도의 Linux x64 작업은 Compose를 검증하고 설정 이미지를 빌드하며 `setup --status`를 실행합니다. 라이브 브로커 기반 채팅 배포는 테스트하지 않습니다.
 
 [`release.yml`](.github/workflows/release.yml)은 `v*.*.*` 태그 푸시 (또는 비-`latest` dist-tag를 위한 선택적 `npm_tag` 입력으로 수동 실행) 때 실행됩니다. `verify` 매트릭스가 통과하면 `bun run release:publish`로 네 패키지 `@gajae-gateway/protocol`, `@gajae-gateway/images`, `@gajae-gateway/sdk`, `@gajae-gateway/cli`를 의존성 순서대로 게시하고, 각 플랫폼의 여섯 독립형 바이너리를 빌드·보관한 뒤 GitHub 릴리스를 생성합니다. npm 신뢰 게시(OIDC)를 사용하며 토큰은 사용하지 않습니다. 게시 전에 네 패키지마다 저장소 `Yeachan-Heo/gajae-way`와 워크플로우 `release.yml`에 맞는 GitHub Actions 신뢰 게시자가 npmjs.com에 설정되어야 합니다. 특히 images 게시자는 코드가 설정해 주지 않으므로 첫 게시 전에 npm에서 직접 설정해야 합니다. 게시는 GitHub 호스팅 러너에서만 동작하며, 워크플로우 파일 이름을 바꾸면 네 패키지 모두의 신뢰 게시자 설정도 갱신해야 합니다.
 

@@ -1,11 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
-import { createHmac } from "node:crypto";
+import { createHash, createHmac } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
+import { submitCheckpoint } from "../src/monitors/runtime";
 import { startWebhook } from "../src/monitors/triggers/webhook";
 import { Store } from "../src/store";
 import { sessionPortFromScript } from "./session-port.fake";
@@ -15,7 +16,7 @@ afterEach(async () => {
 	for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
 });
 
-async function fixture(auth: "bearer" | "hmac" | "none" = "bearer") {
+async function fixture(auth: "bearer" | "hmac" | "none" = "bearer", continuousCoverage = false) {
 	const directory = await mkdtemp(join(tmpdir(), "webhook-idempotency-"));
 	const path = join(directory, "gateway.db");
 	let database = await Store.open(path);
@@ -24,6 +25,7 @@ async function fixture(auth: "bearer" | "hmac" | "none" = "bearer") {
 		name: "hook",
 		trigger: { kind: "webhook", route: "ignored" },
 		eventTypes: ["changed"],
+		continuousCoverage,
 	});
 	const other = registry.add({
 		name: "other",
@@ -204,6 +206,48 @@ test("invalid keys fail closed without admission", async () => {
 	expect(f.database.monitors.eventRows()).toHaveLength(0);
 });
 
+test("invalid coverage bounds return 400 without an event or receipt and allow corrected admission", async () => {
+	const f = await fixture("bearer", true);
+	const from = "2026-12-01T01:00:00.000Z";
+	const to = "2026-12-01T02:00:00.000Z";
+	for (const coverage of [
+		undefined,
+		null,
+		{ from },
+		{ from: 1, to },
+		{ from: "2026-12-01T01:00:00Z", to },
+		{ from: "2026-02-30T01:00:00.000Z", to },
+		{ from, to: from },
+		{ from: to, to: from },
+	]) {
+		const body = JSON.stringify({ coverage });
+		for (const key of ["coverage-retry", undefined]) {
+			const response = await f.request(key, body);
+			expect(response.status).toBe(400);
+			expect(await response.text()).toContain("coverage");
+		}
+		expect((await f.request("coverage-retry", "", "GET")).status).toBe(404);
+		expect(f.database.monitors.webhookReceipt(f.monitorId, "coverage-retry")).toBeUndefined();
+		expect(f.database.monitors.eventRows()).toHaveLength(0);
+		expect(f.database.monitors.coverage(f.monitorId).pending).toHaveLength(0);
+		expect(f.admitted).toBe(0);
+	}
+	const corrected = JSON.stringify({ coverage: { from, to } });
+	const response = await f.request("coverage-retry", corrected);
+	expect(response.status).toBe(202);
+	const receipt = await response.json();
+	expect(await (await f.request("coverage-retry", "", "GET")).json()).toEqual(receipt);
+	const ledger = f.database.monitors.coverage(f.monitorId);
+	expect(ledger.pending).toHaveLength(1);
+	expect(ledger.pending[0]?.interval).toEqual({ from, to });
+	const duplicate = await f.request("coverage-retry", corrected);
+	expect(duplicate.status).toBe(202);
+	expect(await duplicate.json()).toEqual(receipt);
+	expect(f.database.monitors.coverage(f.monitorId)).toEqual(ledger);
+	expect(f.database.monitors.eventRows()).toHaveLength(1);
+	expect(f.admitted).toBe(1);
+});
+
 test("transaction failure rolls back both receipt and event and permits a safe retry", async () => {
 	const f = await fixture();
 	const row = {
@@ -318,5 +362,157 @@ test("HMAC cannot substitute the method, route or key, or reuse a nonce", async 
 		expect(admissions).toBe(1);
 	} finally {
 		server.stop(true);
+	}
+});
+
+test("native checkpoint receipts are isolated from webhook idempotency receipts", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "native-receipt-scope-"));
+	cleanups.push(() => rm(directory, { recursive: true, force: true }));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "webhook-to-native",
+			trigger: { kind: "webhook", route: "ignored" },
+			eventTypes: ["changed"],
+		});
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "event-session" }),
+				respond: async () => "[SILENT]",
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const source = "batch";
+		const key = createHash("sha256")
+			.update(JSON.stringify(["script", source]))
+			.digest("hex");
+		propagator.submit(monitor.monitorId, "changed", { revision: 1 }, `native:${key}`);
+		const webhookReceipt = database.monitors.webhookReceipt(monitor.monitorId, `native:${key}`);
+		expect(webhookReceipt).toBeDefined();
+		const updated = registry.update({
+			monitorId: monitor.monitorId,
+			continuousCoverage: true,
+			trigger: {
+				kind: "script",
+				command: ["poll"],
+				intervalMs: 60_000,
+				coverageCheckpoints: [{ source, from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" }],
+			},
+		});
+		if (!updated) throw new Error("expected updated monitor");
+		const eventId = submitCheckpoint(registry, propagator, updated, source);
+		expect(eventId).toBeTruthy();
+		expect(eventId).not.toBe(webhookReceipt?.eventId);
+		expect(database.monitors.eventRows()).toHaveLength(2);
+		expect(database.monitors.coverage(monitor.monitorId).pending).toHaveLength(1);
+		expect(database.monitors.webhookReceipt(monitor.monitorId, `native:${key}`)).toEqual(webhookReceipt);
+	} finally {
+		propagator?.dispose();
+		database.close();
+	}
+});
+
+test("native checkpoint receipt conflicts surface instead of returning unmatched", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "native-receipt-conflict-"));
+	cleanups.push(() => rm(directory, { recursive: true, force: true }));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "native-conflict",
+			trigger: {
+				kind: "script",
+				command: ["poll"],
+				intervalMs: 60_000,
+				coverageCheckpoints: [{ source: "batch", from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" }],
+			},
+			eventTypes: ["changed"],
+			continuousCoverage: true,
+			enabled: false,
+		});
+		registry.update({ monitorId: monitor.monitorId, enabled: true });
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "event-session" }),
+				respond: async () => "[SILENT]",
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const key = createHash("sha256")
+			.update(JSON.stringify(["script", "batch"]))
+			.digest("hex");
+		propagator.submit(
+			monitor.monitorId,
+			"changed",
+			{
+				stdout: "different",
+				coverage: { from: "2030-12-01T01:00:00.000Z", to: "2030-12-01T02:00:00.000Z" },
+			},
+			`native:${key}`,
+			"native",
+		);
+		const current = registry.get(monitor.monitorId);
+		if (!current) throw new Error("expected monitor");
+		expect(() => submitCheckpoint(registry, propagator as MonitorPropagator, current, "batch")).toThrow(
+			"idempotency key already admitted",
+		);
+	} finally {
+		propagator?.dispose();
+		database.close();
+	}
+});
+
+test("native checkpoint receipts keep source identity stable across eventTypes updates", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "native-receipt-eventtype-"));
+	cleanups.push(() => rm(directory, { recursive: true, force: true }));
+	const database = await Store.open(join(directory, "gateway.db"));
+	let propagator: MonitorPropagator | undefined;
+	try {
+		const registry = new MonitorRegistry(database);
+		const monitor = registry.add({
+			name: "native-event-type-update",
+			trigger: {
+				kind: "script",
+				command: ["poll"],
+				intervalMs: 60_000,
+				coverageCheckpoints: [{ source: "batch", from: "2030-12-01T00:00:00.000Z", to: "2030-12-01T01:00:00.000Z" }],
+			},
+			eventTypes: ["first"],
+			continuousCoverage: true,
+		});
+		propagator = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort: sessionPortFromScript({
+				bind: async () => ({ sessionId: "event-session" }),
+				respond: async () => "[SILENT]",
+			}),
+			memory: { enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		const firstId = submitCheckpoint(registry, propagator, monitor, "batch");
+		expect(firstId).toBeTruthy();
+		const updated = registry.update({ monitorId: monitor.monitorId, eventTypes: ["second"] });
+		if (!updated) throw new Error("expected updated monitor");
+		const secondId = submitCheckpoint(registry, propagator, updated, "batch");
+		expect(secondId).toBe(firstId);
+		expect(submitCheckpoint(registry, propagator, updated, "batch")).toBe(firstId);
+		expect(database.monitors.eventRows()).toHaveLength(1);
+		expect(database.monitors.coverage(monitor.monitorId).pending).toHaveLength(1);
+	} finally {
+		propagator?.dispose();
+		database.close();
 	}
 });
