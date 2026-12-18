@@ -774,13 +774,16 @@ export class MonitorPropagator {
 				const hasMemory = this.#database.memory.coversEvent(row.event_id);
 				// A silent note is never delivered, so `authored` would wait forever for a
 				// confirmation that cannot come (#94): settle it as authored_no_delivery.
-				if (output && !hasMemory)
-					this.#author(row.event_id, output, row.stage === "authored_no_delivery" || isSilentOutput(output), row);
-				else if (output && row.stage === "authored" && isSilentOutput(output))
+				if (output && !hasMemory) {
+					const silent = row.stage === "authored_no_delivery" || isSilentOutput(output);
+					this.#author(row.event_id, output, silent, row);
+					if (silent) this.deliveryExpired([row.event_id]);
+				} else if (output && row.stage === "authored" && isSilentOutput(output)) {
 					this.#database.transaction((tx) =>
 						this.#database.monitors.eventUpdate(tx, row.event_id, "authored_no_delivery"),
 					);
-				else if (!output && this.#recoverable(row)) {
+					this.deliveryExpired([row.event_id]);
+				} else if (!output && this.#recoverable(row)) {
 					// Red-team blocker 1: a live dispatch lease owned by ANOTHER attempt
 					// means the authoring turn may still complete elsewhere; a new
 					// process must not re-author concurrently. Only unclaimed events
@@ -2074,6 +2077,7 @@ export class MonitorPropagator {
 				const target = monitor.channelTarget ?? this.#ownerTarget;
 				if (!target) {
 					let noDeliveryRecorded = false;
+					const settledNoDelivery: string[] = [];
 					for (const row of fenced) {
 						if (this.#database.monitors.authoredOutput(row.event_id) === undefined) continue;
 						const updated = this.#database.transaction((tx) =>
@@ -2081,6 +2085,7 @@ export class MonitorPropagator {
 						);
 						if (updated) {
 							noDeliveryRecorded = true;
+							settledNoDelivery.push(row.event_id);
 							this.#emitStage(row, "authored_no_delivery");
 						}
 					}
@@ -2088,6 +2093,7 @@ export class MonitorPropagator {
 						this.#recordReadinessSuccess(sessionOriginKey);
 						// Issue #4: clear escalation state on successful targetless dispatch
 						this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
+						this.deliveryExpired(settledNoDelivery);
 					}
 					return;
 				}
@@ -2115,12 +2121,16 @@ export class MonitorPropagator {
 					.filter((entry) => isSilentOutput(entry.note));
 				// Mark all silent notes as authored_no_delivery
 				let noDeliveryRecorded = false;
+				const settledSilent: string[] = [];
 				for (const entry of silentEntries) {
 					if (this.#database.monitors.authoredOutput(entry.eventId) === undefined) continue;
 					const updated = this.#database.transaction((tx) =>
 						this.#database.monitors.eventFencedUpdate(tx, entry.eventId, leaseId, "authored_no_delivery", batchId),
 					);
-					if (updated) noDeliveryRecorded = true;
+					if (updated) {
+						noDeliveryRecorded = true;
+						settledSilent.push(entry.eventId);
+					}
 				}
 				const validDeliveryEntries: typeof nonSilentEntries = [];
 				const contractFailures = new Map<number | null, [MonitorEventDbRow, ...MonitorEventDbRow[]]>();
@@ -2211,6 +2221,7 @@ export class MonitorPropagator {
 					// Dispatch succeeded with no failures and no contract_unmet: clear the failed event streak (issue #780)
 					this.#clearConsecutiveFailedEventCount(sessionOriginKey, monitor.monitorId);
 				}
+				if (settledSilent.length > 0) this.deliveryExpired(settledSilent);
 			} catch (error) {
 				// Public-safe structured evidence only: a stable phase code and event ids.
 				// The raw error body can carry secrets and is never persisted or logged.
@@ -2504,8 +2515,13 @@ export class MonitorPropagator {
 		for (const eventId of eventIds) {
 			try {
 				const row = this.#database.monitors.eventGet(eventId);
+				if (row?.stage === "authored_no_delivery" && row.session_origin_key && row.escalation_epoch !== null)
+					this.#clearConsecutiveFailedEventCount(row.session_origin_key, row.monitor_id, row.escalation_epoch);
 				if (
-					(row?.stage === "failed_no_retry" || row?.stage === "contract_unmet" || row?.stage === "delivered") &&
+					(row?.stage === "failed_no_retry" ||
+						row?.stage === "contract_unmet" ||
+						row?.stage === "delivered" ||
+						row?.stage === "authored_no_delivery") &&
 					!this.#trackTerminalFailure(row)
 				)
 					continue;

@@ -25,7 +25,7 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 		overlap,
 	});
 	const delivered: ChatMessagePayload[] = [];
-	const control = { response: "failure", failBind: false };
+	const control = { response: "failure", failBind: false, silent: new Set<string>() };
 	const boundOrigins: string[] = [];
 	const sessionPort: Partial<SessionPort> = {
 		bind: async (input) => {
@@ -48,7 +48,11 @@ async function reviewFixture(burstPolicy: "serialize" | "coalesce" = "serialize"
 					text: JSON.stringify(
 						[...input.text.matchAll(/"eventId":"([^"]+)"/g)].map((match) => ({
 							eventId: match[1],
-							note: control.response === "failure" ? instruction : "The monitor found new deployment evidence.",
+							note: control.silent.has(match[1] ?? "")
+								? "[SILENT]"
+								: control.response === "failure"
+									? instruction
+									: "The monitor found new deployment evidence.",
 						})),
 					),
 				},
@@ -313,6 +317,48 @@ test("confirmation splitting a streak before outbox claim prevents a stale alert
 		expect(f.alerts()).toHaveLength(1);
 	} finally {
 		read.mockRestore();
+		await f.close();
+	}
+});
+
+test("a silent retry that establishes recovery reevaluates an older escalated marker", async () => {
+	const f = await reviewFixture();
+	const enqueue = spyOn(f.database.outbox, "enqueue");
+	try {
+		const submit = () => f.pipeline.submitAwaitable(f.monitor.monitorId, "test.review", {});
+		for (let i = 0; i < 3; i++) await submit();
+		expect(f.alerts()).toHaveLength(1);
+		const origin = f.database.monitors.eventGet(
+			f.database.monitors.eventRows(f.monitor.monitorId, "newest", false, 1)[0]!.event_id,
+		)?.session_origin_key;
+		if (!origin) throw new Error("missing event origin");
+		const key = `monitor_escalation:${origin}:${f.monitor.monitorId}:epoch=0`;
+		expect(f.database.core.metaGet(key)).toBeDefined();
+
+		f.control.failBind = true;
+		const retried = await submit();
+		expect(f.database.monitors.eventGet(retried)?.stage).toBe("failed");
+		f.control.failBind = false;
+		for (let i = 0; i < 3; i++) await submit();
+		expect(f.alerts()).toHaveLength(1);
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+
+		f.control.silent.add(retried);
+		enqueue.mockImplementationOnce(() => {
+			throw new Error("outbox unavailable during silent recovery");
+		});
+		f.pipeline.retry(retried);
+		await f.waitFor(retried, "authored_no_delivery");
+		expect(f.alerts()).toHaveLength(1);
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([retried]);
+		await f.pipeline.reconcile();
+		expect(f.alerts()).toHaveLength(2);
+		expect(f.database.monitors.pendingExpiredEscalations()).toEqual([]);
+		expect(f.database.core.metaGet(key)).toBeDefined();
+		await f.pipeline.reconcile();
+		expect(f.alerts()).toHaveLength(2);
+	} finally {
+		enqueue.mockRestore();
 		await f.close();
 	}
 });

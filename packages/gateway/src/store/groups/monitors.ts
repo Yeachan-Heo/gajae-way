@@ -565,7 +565,7 @@ WHERE excluded.acquired_at IS NOT NULL AND (SELECT expires_at FROM dispatch_leas
 		now = Date.now(),
 	): boolean {
 		if (!MONITOR_EVENT_STAGES.includes(stage)) throw new Error(`unknown monitor event stage: ${stage}`);
-		return (
+		const changed =
 			this.#db
 				.prepare(
 					`UPDATE monitor_events SET stage = ?, batch_id = COALESCE(?, batch_id), updated_at = ?
@@ -573,8 +573,12 @@ WHERE event_id = ? AND stage NOT IN ('delivered','authored_no_delivery','failed_
 SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?
 )`,
 				)
-				.run(tx, stage, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes > 0
-		);
+				.run(tx, stage, batchId, new Date(now).toISOString(), eventId, leaseId, new Date(now).toISOString()).changes >
+			0;
+		// A silent/no-target success is a recovery boundary: retain its escalation reevaluation
+		// durably with the transition so a later persistence failure or restart cannot lose it.
+		if (changed && stage === "authored_no_delivery") this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
+		return changed;
 	}
 
 	/** Fenced authored-output upsert; callers compose memory-intent writes in the same transaction. */
@@ -603,6 +607,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				...leaseParams,
 			).changes;
 		if (changes === 0) return false;
+		if (noDelivery) this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 		this.authoredOutputCreate(tx, eventId, note);
 		return true;
 	}
@@ -692,11 +697,13 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	eventUpdate(tx: WriteTx, eventId: string, stage: MonitorEventStage, batchId: string | null = null): void {
 		if (!MONITOR_EVENT_STAGES.includes(stage)) throw new Error(`unknown monitor event stage: ${stage}`);
 		this.#core.assertNotQuarantined("monitor", eventId);
-		this.#db
+		const changed = this.#db
 			.prepare(
 				"UPDATE monitor_events SET stage = ?, batch_id = COALESCE(?, batch_id), updated_at = ? WHERE event_id = ? AND stage <> 'contract_unmet'",
 			)
-			.run(tx, stage, batchId, new Date().toISOString(), eventId);
+			.run(tx, stage, batchId, new Date().toISOString(), eventId).changes;
+		if (changed > 0 && stage === "authored_no_delivery")
+			this.#core.metaSet(`monitor_escalation_pending:${eventId}`, "1");
 	}
 
 	settleForTurn(tx: WriteTx, turnId: string, stage: "delivered" | "authored"): void {
