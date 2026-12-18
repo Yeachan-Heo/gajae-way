@@ -171,6 +171,8 @@ export type LaneJobRecord = {
 	 * checkpoints only ever record moves BEYOND this SHA.
 	 */
 	readonly baselineSha?: string;
+	/** Queue operation that created this checkout before the first session bind. */
+	readonly creationOpRef?: string;
 	/**
 	 * Present while the job is in a PR-checks cycle: always in `awaiting_checks`,
 	 * and kept through a re-steered attempt so its retries carry over.
@@ -185,6 +187,7 @@ export type CreateLaneJobInput = {
 	readonly sessionId?: string;
 	/** The worktree HEAD at creation; the baseline progress is measured against. */
 	readonly baselineSha?: string;
+	readonly creationOpRef?: string;
 	/** Repository identity (absolute local path or Git URL) used for worktree creation and push target (issue #480). */
 	readonly repository?: string;
 	/** Gateway-owned bare clone path associated with this lane's repository identity. */
@@ -234,6 +237,7 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 		checkpoints: Object.freeze([]),
 		stalledContinuations: 0,
 		...(input.baselineSha !== undefined ? { baselineSha: input.baselineSha } : {}),
+		...(input.creationOpRef !== undefined ? { creationOpRef: input.creationOpRef } : {}),
 		escalations: Object.freeze([]),
 	});
 }
@@ -358,6 +362,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		stalledContinuations,
 		...(record.reportSource === undefined ? {} : { reportSource: asReportSource(record.reportSource) }),
 		...(record.report === undefined ? {} : { report: asString(record.report) }),
+		...(record.creationOpRef === undefined ? {} : { creationOpRef: asString(record.creationOpRef) }),
 		...(record.baselineSha === undefined
 			? {}
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
