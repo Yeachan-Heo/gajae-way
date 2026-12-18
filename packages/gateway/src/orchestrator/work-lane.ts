@@ -593,12 +593,15 @@ export class WorkLaneManager {
 				const owner = runtimeAuthorizationOwner(current);
 				// Only enrich an admission proven private in this transaction. The
 				// existing sanitized public attempt fallback must not gain hold evidence.
+				// Reuse the ordinary report id only when settlement will admit that
+				// report. A silent attempt suppresses its report when the owner is
+				// unbound, so an unbound session must take separate hold admission.
 				const reuse =
 					admission?.kind === "persona" &&
 					owner?.kind === "persona" &&
 					owner.originKey === admission.row.originKey &&
 					!admission.holdReason &&
-					checks.personaSessionExists &&
+					checks.personaSessionBound &&
 					!checks.personaMessageExists;
 				record = this.#recordHold(tx, current.sessionKey.slice("work/task/".length), record, {
 					runtime: { ...current, ...patch, decision: current.decision },
@@ -2072,8 +2075,20 @@ export class WorkLaneManager {
 					at: this.#at(),
 					priorState: "awaiting_operator" as const,
 				};
-				if (!job.disposition && input.dryRun !== true)
-					this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+				if (input.dryRun !== true) {
+					if (!job.disposition)
+						this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+					// Pending hold notices and attempt reports linked to this lane must
+					// not dispatch later around a disposed lane after its owner rebinds.
+					const reportIds = [
+						...(job.holdEvents ?? []).map((event) => event.id),
+						...job.attempts.map((attempt) => workAttemptReportId(this.#db.instanceId, job.jobId, attempt.opRef)),
+					];
+					if (reportIds.length > 0) {
+						this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
+						for (const id of reportIds) this.#db.work.laneReportUndeliverable(tx, id);
+					}
+				}
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
 		});

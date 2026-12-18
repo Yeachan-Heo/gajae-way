@@ -411,6 +411,81 @@ test("#934 changed report destination cannot redirect the private hold owner", a
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
+test("#934 silent settlement with an unbound owner admits the hold separately instead of reusing the report id", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, ownerKey, crypto.randomUUID());
+		f.db.bindings.rotateEpoch(tx, ownerKey);
+	});
+	expect(f.db.bindings.getSessionRecord(ownerKey)).toMatchObject({ sessionId: "" });
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	const runtime = f.db.work.workAttemptGet(attempt.opRef)!;
+	expect(f.job().state).toBe("awaiting_operator");
+	expect(runtime.decision).toBe("suppressed");
+	expect(f.job().holdEvents).toHaveLength(1);
+	const event = f.job().holdEvents![0]!;
+	expect(event).toMatchObject({ routing: "admitted", opRef: attempt.opRef });
+	expect(event.id).not.toBe(runtime.reportId);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+	const row = f.db.inbox.pendingOldest(ownerKey)!;
+	expect(row.message_id).toBe(event.id);
+	expect(row.body).toContain("Automatic continuation stopped");
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	await f.restart();
+	expect(f.job().holdEvents).toEqual([event]);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+});
+
+test("#934 dispose cancels a pending hold notice before the owner can rebind", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const attempt = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(attempt.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(attempt.opRef)?.settledAt != null);
+	expect(f.job().state).toBe("awaiting_operator");
+	const event = f.job().holdEvents![0]!;
+	expect(event.routing).toBe("admitted");
+	expect(f.db.inbox.pendingOldest(ownerKey)?.message_id).toBe(event.id);
+	// Delay delivery while the owner is unbound, then dispose the held lane.
+	f.db.transaction((tx) => {
+		f.db.bindings.rotateEpoch(tx, ownerKey);
+		f.db.bindings.bind(tx, workSessionKey("a"), "");
+	});
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: attempt.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-hold",
+	});
+	expect(f.job().state).toBe("disposed");
+	expect(f.db.inbox.messageRow(event.id, ownerKey)?.state).toBe("done");
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOldest(ownerKey)).toBeUndefined();
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await f.restart();
+	expect(f.job().state).toBe("disposed");
+	expect(f.job().holdEvents).toEqual([event]);
+	expect(f.db.inbox.pendingCount(ownerKey)).toBe(0);
+	expect(f.db.inbox.pendingOrigins()).not.toContain(ownerKey);
+});
+
 test("#934 nested private hold has its own report identity and never gains a public root", async () => {
 	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
 	await laneRepo(f.directory, "fix/nested-hold", false);

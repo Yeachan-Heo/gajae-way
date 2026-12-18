@@ -1051,6 +1051,22 @@ export class InboxGroup {
 		);
 	}
 
+	/**
+	 * Persistently cancels pending, unbound lane-report rows for a disposed
+	 * lane's hold events. Marking them done removes them from pending-origin
+	 * recovery and inbox dispatch and makes bindTurn reject them.
+	 */
+	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
+		const ids = [...new Set(messageIds)];
+		if (ids.length === 0) return 0;
+		const placeholders = ids.map(() => "?").join(", ");
+		return this.#db
+			.prepare(
+				`UPDATE inbound_messages SET state = 'done' WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND turn_state IS NULL`,
+			)
+			.run(tx, ...ids).changes;
+	}
+
 	discardBefore(tx: WriteTx, originKey: string, floorAt: string): string[] {
 		const ids = this.#db
 			.prepare(
