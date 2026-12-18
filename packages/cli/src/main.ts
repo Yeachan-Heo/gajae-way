@@ -89,6 +89,14 @@ import { parseUpdateArgs, readPinnedGjcVersion, renderUpdate, runUpdate, type Up
  * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
  * Use this to sanitize untrusted error messages before logging to prevent control-character smuggling.
  */
+/** Replaces control characters so untrusted text prints without driving the terminal. */
+function escapeControlCharacters(value: string): string {
+	return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => {
+		const code = character.codePointAt(0) ?? 0;
+		return code <= 0xffff ? `\\u${code.toString(16).padStart(4, "0")}` : `\\u{${code.toString(16)}}`;
+	});
+}
+
 function stripControlCharacters(value: string): string {
 	let stripped = "";
 	for (const character of value) {
@@ -1673,8 +1681,8 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								const forced = result.retired && result.forced ? " (forced)" : "";
 								console.log(
 									result.retired
-										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}${result.worktreeKept ? ` worktree_kept=${result.worktreeKept}` : ""}`
-										: `not retired: ${result.reason}`,
+										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}${result.worktreeKept ? ` worktree_kept=${escapeControlCharacters(result.worktreeKept)}` : ""}`
+										: `not retired: ${escapeControlCharacters(result.reason)}`,
 								);
 								if (!result.retired) process.exitCode = 1;
 							}

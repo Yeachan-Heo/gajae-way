@@ -2306,6 +2306,25 @@ describe("work operator commands", () => {
 		});
 	}
 
+	test("work retire escapes control characters in worktree_kept and refusal lines", async () => {
+		const kept = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+			worktreeKept: "ignored files present: \u001b[31mspoof\u001b[0m",
+		});
+		expect(kept.lines).toEqual([
+			"retired: work/task/fix session=session-1 closed=true worktree_kept=ignored files present: \\u001b[31mspoof\\u001b[0m",
+		]);
+		const refused = await run(["retire", "fix"], {
+			retired: false,
+			sessionKey: "work/task/fix",
+			reason: "retire keeps worktree: \u001b[2Jspoof",
+		});
+		expect(refused.lines).toEqual(["not retired: retire keeps worktree: \\u001b[2Jspoof"]);
+	});
+
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {
 			jobs: [

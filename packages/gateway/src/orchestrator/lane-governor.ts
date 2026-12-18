@@ -1,5 +1,6 @@
 import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
 import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsession";
@@ -347,7 +348,7 @@ export class LaneGovernor {
 			}
 			if (cleanup) {
 				const removable = cleanup;
-				let survivors: readonly string[] = [];
+				let survivors: readonly ProofSource[] = [];
 				if (removable.removeRepository) {
 					try {
 						assertManagedRepositoryPath(this.#laneRoot, name, removable.repository);
@@ -356,7 +357,7 @@ export class LaneGovernor {
 						this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 						return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
 					}
-					survivors = await originSurvivorUrls(removable.repository);
+					survivors = await survivorSources(removable.repository, record?.lane.repository);
 				}
 				cleanup = { ...removable, survivors };
 				// Every check that can refuse runs before the session closes, so a refusal keeps
@@ -994,8 +995,8 @@ type LaneWorktreeCleanup = {
 	readonly repository: string;
 	readonly removeRepository: boolean;
 	readonly branches: readonly string[];
-	/** Origin URLs of a managed clone that survive its removal, resolved before the session closes. */
-	readonly survivors: readonly string[];
+	/** Repositories that survive a managed clone's removal, resolved before the session closes. */
+	readonly survivors: readonly ProofSource[];
 	/** Epoch millis after which proof fetches stop; shared by every proof round of one retirement. */
 	readonly proofDeadlineAt: number;
 };
@@ -1048,10 +1049,22 @@ async function unkeptLaneWork(cleanup: LaneWorktreeCleanup): Promise<string | un
 	return `retire keeps ${keptAt}: ${reasons.join("; ")}`;
 }
 
-/** Origin fetch and push URLs of a managed clone, the repositories that outlive its removal. */
-async function originSurvivorUrls(repository: string): Promise<string[]> {
+/**
+ * A repository that outlives a managed clone's removal. `url` is what the proof fetches;
+ * `label` is the sanitized identifier that refusal reasons carry instead of the raw URL.
+ */
+type ProofSource = { readonly url: string; readonly label: string };
+
+/**
+ * The managed clone's origin fetch and push URLs plus the local source repository the lane
+ * was created from: the repositories that outlive the clone's removal.
+ */
+async function survivorSources(repository: string, sourceRepository: string | undefined): Promise<ProofSource[]> {
 	if (!existsSync(repository)) return [];
-	const urls: string[] = [];
+	const sources: ProofSource[] = [];
+	const add = (url: string, label: string) => {
+		if (!sources.some((source) => source.url === url)) sources.push({ url, label });
+	};
 	for (const args of [
 		["remote", "get-url", "--all", "origin"],
 		["remote", "get-url", "--push", "--all", "origin"],
@@ -1062,10 +1075,98 @@ async function originSurvivorUrls(repository: string): Promise<string[]> {
 			const value = raw.trim();
 			if (!value) continue;
 			const url = isRemoteGitUrl(value) ? value : resolve(repository, value);
-			if (!urls.includes(url)) urls.push(url);
+			add(url, `origin ${originLabel(url)}`);
 		}
 	}
-	return urls;
+	if (sourceRepository && !isRemoteGitUrl(sourceRepository)) {
+		// A checkout subdirectory is not fetchable; fetch from its top level like lane creation does.
+		const path = resolve(sourceRepository);
+		const top = await runGit(["-C", path, "rev-parse", "--show-toplevel"]).catch(() => undefined);
+		const root = top?.exitCode === 0 && top.stdout.trim() ? resolve(top.stdout.trim()) : path;
+		add(root, `source repository ${originLabel(root)}`);
+	}
+	return sources;
+}
+
+/** An origin identifier safe to return: no userinfo, query or fragment, and no control characters. */
+function originLabel(url: string): string {
+	if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(url)) {
+		try {
+			const parsed = new URL(url);
+			if (parsed.protocol === "file:") return sanitizeDiagnostic(fileURLToPath(parsed));
+			return sanitizeDiagnostic(`${parsed.protocol}//${parsed.host}${parsed.pathname}`);
+		} catch {
+			return "[unparseable origin url]";
+		}
+	}
+	if (/^[^/]+@[^/]+:/.test(url)) {
+		// scp-like user@host:path; drop the userinfo.
+		return sanitizeDiagnostic(url.slice(url.indexOf("@") + 1));
+	}
+	return sanitizeDiagnostic(url);
+}
+
+/** The filesystem path a fetch URL names, or undefined for a network URL. */
+function localFetchPath(url: string, repository: string): string | undefined {
+	if (/^file:\/\//i.test(url)) {
+		try {
+			return fileURLToPath(url);
+		} catch {
+			return undefined;
+		}
+	}
+	return isRemoteGitUrl(url) ? undefined : resolve(repository, url);
+}
+
+function canonicalPath(path: string): string {
+	try {
+		return realpathSync(path);
+	} catch {
+		return resolve(path);
+	}
+}
+
+function pathWithin(path: string, root: string): boolean {
+	return path === root || path.startsWith(root.endsWith(sep) ? root : `${root}${sep}`);
+}
+
+/**
+ * A refusal when a survivor is the managed repository or lane worktree that cleanup deletes,
+ * or lives inside either. A lane can rewrite the shared origin to `.`, the worktree path or an
+ * `insteadOf` alias of them; fetching such a source would "prove" commits saved in the very
+ * repository about to be removed. Compares canonical paths and git common directories of both
+ * the configured URL and the URL after `insteadOf` rewriting.
+ */
+async function selfReferentialSurvivor(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	const deleted = [
+		{ root: canonicalPath(cleanup.repository), what: "managed repository" },
+		{ root: canonicalPath(cleanup.worktreePath), what: "lane worktree" },
+	];
+	for (const source of cleanup.survivors) {
+		const urls = [source.url];
+		if (!source.url.startsWith("-")) {
+			const rewritten = await runGit(["ls-remote", "--get-url", source.url], { cwd: cleanup.repository }).catch(
+				() => undefined,
+			);
+			const effective = rewritten?.exitCode === 0 ? rewritten.stdout.trim() : "";
+			if (effective && effective !== source.url) urls.push(effective);
+		}
+		for (const url of urls) {
+			const path = localFetchPath(url, cleanup.repository);
+			if (path === undefined) continue;
+			const candidates = [canonicalPath(path)];
+			if (existsSync(path)) {
+				const common = await runGit(["-C", path, "rev-parse", "--git-common-dir"]).catch(() => undefined);
+				const dir = common?.exitCode === 0 ? common.stdout.trim() : "";
+				if (dir) candidates.push(canonicalPath(resolve(path, dir)));
+			}
+			for (const { root, what } of deleted) {
+				if (candidates.some((candidate) => pathWithin(candidate, root)))
+					return `${source.label} resolves to the ${what} that retire deletes`;
+			}
+		}
+	}
+	return undefined;
 }
 
 function isRemoteGitUrl(value: string): boolean {
@@ -1080,7 +1181,7 @@ function isRemoteGitUrl(value: string): boolean {
  */
 async function fetchProofShas(
 	repository: string,
-	survivors: readonly string[],
+	survivors: readonly ProofSource[],
 	deadlineAt: number,
 ): Promise<{ readonly shas: string[]; readonly errors: string[]; readonly survived: number }> {
 	if (survivors.length === 0) return { shas: [], errors: ["no origin remote to verify against"], survived: 0 };
@@ -1089,10 +1190,10 @@ async function fetchProofShas(
 	const errors: string[] = [];
 	let survived = 0;
 	try {
-		for (const [index, url] of survivors.entries()) {
+		for (const [index, { url, label }] of survivors.entries()) {
 			const remaining = deadlineAt - Date.now();
 			if (remaining <= 0) {
-				errors.push(`${url}: proof time budget exhausted before this origin could be checked`);
+				errors.push(`${label}: proof time budget exhausted before this origin could be checked`);
 				continue;
 			}
 			const base = `${namespace}${index}/`;
@@ -1102,9 +1203,16 @@ async function fetchProofShas(
 			const fetched = await runGit(["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs], {
 				cwd: repository,
 				timeoutMs: remaining,
-			}).catch((error: unknown) => ({ exitCode: -1, stdout: "", stderr: diagnostic(error) }));
+			}).catch((error: unknown) => ({ exitCode: -1, failure: error }));
+			// Fetch stderr can echo the raw URL and its credentials; reasons carry only the label.
 			if (fetched.exitCode !== 0) {
-				errors.push(`${url}: ${fetched.stderr.trim() || `git fetch exited ${fetched.exitCode}`}`);
+				const timedOut =
+					"failure" in fetched &&
+					fetched.failure instanceof ProtocolError &&
+					(fetched.failure.detail as { reasonCode?: string } | undefined)?.reasonCode === "git_command_timeout";
+				errors.push(
+					`${label}: ${timedOut ? `git fetch timed out after ${remaining}ms` : `git fetch exited ${fetched.exitCode}`}`,
+				);
 				continue;
 			}
 			survived++;
@@ -1150,6 +1258,8 @@ async function unlandedLaneCommits(cleanup: LaneWorktreeCleanup): Promise<string
 			if (head) tips.add(head);
 			for (const sha of (await nonRemoteRefs(repository)).values()) tips.add(sha);
 			if (tips.size === 0) return undefined;
+			const selfReference = await selfReferentialSurvivor(cleanup);
+			if (selfReference) return `cannot verify that lane commits exist in a surviving repository: ${selfReference}`;
 			const proof = await fetchProofShas(repository, cleanup.survivors, cleanup.proofDeadlineAt);
 			if (proof.survived === 0)
 				return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
@@ -1256,8 +1366,17 @@ async function ignoredCheckoutFiles(worktreePath: string): Promise<string[] | un
 	return ignored.length === 0 ? undefined : ignored;
 }
 
+/** Quotes and escapes a worktree path so terminal control characters render inert. */
+function escapedPath(path: string): string {
+	return JSON.stringify(path).replace(/[\p{C}]/gu, (character) => {
+		const code = character.codePointAt(0) ?? 0;
+		return `\\u${code.toString(16).padStart(4, "0")}`;
+	});
+}
+
 function ignoredKeptReason(cleanup: LaneWorktreeCleanup, ignored: readonly string[]): string {
-	const examples = ignored.slice(0, 5);
+	// Ignored names are worktree content; quote and escape them so they cannot drive a terminal.
+	const examples = ignored.slice(0, 5).map(escapedPath);
 	const more = ignored.length > examples.length ? `, and ${ignored.length - examples.length} more` : "";
 	return `ignored files present: ${ignored.length} ignored path(s) in worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${cleanup.branches.join(", ")}); kept worktree, branch and repository: ${examples.join(", ")}${more}`;
 }
