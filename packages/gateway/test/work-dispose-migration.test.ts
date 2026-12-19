@@ -80,7 +80,12 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		expect(db.query("SELECT * FROM lane_jobs ORDER BY job_id").all()).toEqual(lanes);
 		expect(db.query("SELECT * FROM work_journal ORDER BY seq").all()).toEqual(events);
 		expect(db.query("SELECT * FROM monitor_events ORDER BY event_id").all()).toEqual(
-			monitorEvents.map((event) => ({ ...event, session_origin_key: null, escalation_epoch: null })),
+			monitorEvents.map((event) => ({
+				...event,
+				session_origin_key: null,
+				escalation_epoch: null,
+				retry_budget_generation: 0,
+			})),
 		);
 		expect(db.query("SELECT * FROM broker_operations ORDER BY operation, scope").all()).toEqual(brokerOperations);
 
@@ -157,7 +162,9 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[57],
 			[59],
 			[60],
+			[61],
 			[62],
+			[63],
 		]);
 	} finally {
 		missing.close();
@@ -176,13 +183,13 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [62]]);
+		).toEqual([[55], [56], [57], [59], [60], [61], [62], [63]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to schema 62 with lane report owner persistence without synthetic 58 or 61 rows", () => {
+test("a dev-56 database upgrades to schema 63 with lane report owner persistence without synthetic 58 or 61 rows", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -211,7 +218,9 @@ test("a dev-56 database upgrades to schema 62 with lane report owner persistence
 			[57],
 			[59],
 			[60],
+			[61],
 			[62],
+			[63],
 		]);
 	} finally {
 		db.close();
@@ -278,13 +287,19 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine").all()).toEqual([
 			{ kind: "inbound", subject_id: syntheticId, cutover_id: "lane-report-source-reconcile" },
 		]);
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[59], [60], [62]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[59],
+			[60],
+			[61],
+			[62],
+			[63],
+		]);
 	} finally {
 		db.close();
 	}
 });
 
-test("a dev-60 database upgrades to schema 62 with requester answers and delivery coordinator provenance", () => {
+test("a dev-60 database upgrades to schema 63 with requester answers and delivery coordinator provenance", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -303,7 +318,9 @@ test("a dev-60 database upgrades to schema 62 with requester answers and deliver
 			[57],
 			[59],
 			[60],
+			[61],
 			[62],
+			[63],
 		]);
 		expect(
 			db

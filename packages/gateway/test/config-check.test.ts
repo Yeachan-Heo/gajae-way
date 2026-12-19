@@ -181,6 +181,28 @@ test("runtime PATH settings are validated and classified as restart-required", (
 	expect(RESTART_REQUIRED_FIELDS).toContain("runtime");
 });
 
+test("socketPath must be absolute so gateway and healthcheck share one stable path", async () => {
+	expect(() => parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" })).toThrow(
+		/socketPath must be an absolute path/,
+	);
+	expect(parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "/tmp/gateway.sock" }).socketPath).toBe(
+		"/tmp/gateway.sock",
+	);
+	const path = await configFile(
+		JSON.stringify({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }),
+	);
+	const result = await checkConfigFile(path);
+	expect(result.ok).toBe(false);
+	if (result.ok) return;
+	expect(result.code).toBe("config_invalid");
+	expect(result.message).toBe("socketPath must be an absolute path");
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-config-socket-override-"));
+	await expect(loadConfig({ home: dir, overrides: { socketPath: "relative/gateway.sock" } })).rejects.toMatchObject({
+		code: "config_invalid",
+		message: "socketPath must be an absolute path",
+	});
+});
+
 test("outboundFileRoots takes absolute directories and is restart-required", () => {
 	const config = parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, outboundFileRoots: ["/srv/outbox"] });
 	expect(config.outboundFileRoots).toEqual(["/srv/outbox"]);

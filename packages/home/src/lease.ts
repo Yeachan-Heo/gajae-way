@@ -43,7 +43,7 @@ let libc: Libc | undefined;
 // reachable here until release().
 const heldHandles = new Set<FileHandle>();
 
-function loadLibc(name: LeaseName): Libc {
+function loadLibc(name: string): Libc {
 	if (libc) return libc;
 	const platform = PLATFORMS[process.platform];
 	if (!platform) throw new LeaseError("lease_unsupported", name, "dlopen", process.platform);
@@ -84,7 +84,7 @@ export class LeaseHeldError extends Error {
 export class LeaseError extends Error {
 	constructor(
 		readonly code: "lease_failed" | "lease_unsupported",
-		readonly name: LeaseName,
+		readonly name: string,
 		readonly syscall: string,
 		readonly errno: number | string,
 	) {
@@ -100,7 +100,12 @@ export interface Lease extends AsyncDisposable {
 	release(): Promise<void>;
 }
 
-async function openLeaseFile(path: string, name: LeaseName, lib: Libc, create: boolean): Promise<FileHandle> {
+export interface FileLock extends AsyncDisposable {
+	/** Closes the descriptor; the kernel drops the lock. Idempotent. Never unlinks. */
+	release(): Promise<void>;
+}
+
+async function openLeaseFile(path: string, name: string, lib: Libc, create: boolean): Promise<FileHandle> {
 	const flags = constants.O_RDWR | constants.O_NOFOLLOW | lib.platform.oCloexec | (create ? constants.O_CREAT : 0);
 	let handle: FileHandle;
 	try {
@@ -122,7 +127,7 @@ async function openLeaseFile(path: string, name: LeaseName, lib: Libc, create: b
 	}
 }
 
-function tryLock(handle: FileHandle, name: LeaseName, lib: Libc): boolean {
+function tryLock(handle: FileHandle, name: string, lib: Libc): boolean {
 	if (lib.flock(handle.fd, LOCK_EX | LOCK_NB) === 0) return true;
 	const errno = lib.errno();
 	if (errno === lib.platform.ewouldblock) return false;
@@ -206,6 +211,38 @@ export async function acquireLease(home: string, name: LeaseName): Promise<Lease
 		return { name, token: owner.token, path, release, [Symbol.asyncDispose]: release };
 	} catch (error) {
 		await handle.close();
+		throw error;
+	}
+}
+
+/**
+ * Non-blocking exclusive kernel flock on an arbitrary file, creating it 0600
+ * when absent. Used for cross-process serialization that is not one of the
+ * home ownership leases (for example, the healthcheck state sequence).
+ */
+export async function tryLockFile(path: string): Promise<FileLock | undefined> {
+	const name = "file-lock";
+	const lib = loadLibc(name);
+	const handle = await openLeaseFile(path, name, lib, true);
+	let locked = false;
+	try {
+		locked = tryLock(handle, name, lib);
+		if (!locked) {
+			await handle.close();
+			return undefined;
+		}
+		heldHandles.add(handle);
+		let released = false;
+		const release = async () => {
+			if (released) return;
+			released = true;
+			heldHandles.delete(handle);
+			await handle.close();
+		};
+		return { release, [Symbol.asyncDispose]: release };
+	} catch (error) {
+		if (locked) heldHandles.delete(handle);
+		await handle.close().catch(() => {});
 		throw error;
 	}
 }

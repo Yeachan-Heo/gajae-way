@@ -33,6 +33,8 @@ export interface HomeLayout {
 	gjcExecutable(version?: string): string;
 	readonly socket: string;
 	readonly db: string;
+	readonly stoppingMarker: string;
+	readonly servingMarker: string;
 }
 
 /** The single source of truth for paths under $GAJAEWAY_HOME. */
@@ -55,5 +57,7 @@ export function homeLayout(home: string): HomeLayout {
 		gjcExecutable: (version) => join(version === undefined ? gjcCurrent : join(gjcPrefix, version), "bin", "gjc"),
 		socket: join(home, "gateway.sock"),
 		db: join(home, "gateway.db"),
+		stoppingMarker: join(home, "gateway.stopping.json"),
+		servingMarker: join(home, "gateway.serving.json"),
 	};
 }

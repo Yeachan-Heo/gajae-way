@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { readGatewayStoppingMarker } from "@gajae-gateway/home";
 import { preparePromptImages } from "@gajae-gateway/images";
 import {
 	type Frame,
@@ -29,6 +30,7 @@ import { MonitorRegistry } from "../src/monitors/registry";
 import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import { ModelNotSelectedError } from "../src/orchestrator/session-port";
 import { deterministicTerminalDeliveryId } from "../src/orchestrator/tail-runner";
+import { recordGatewayStart, recordGatewayStop } from "../src/restart-history";
 import { formatRestartDrainBlockerDetail, type GatewayServer, startUnixServer } from "../src/server/server";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import {
@@ -245,6 +247,24 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 		respond: async () => "mock reply",
 	});
 	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	recordGatewayStart(directory, {
+		bootId: "boot-prev",
+		pid: 123,
+		startedAt: "2025-12-31T23:00:00.000Z",
+		now: Date.parse("2025-12-31T23:00:00.000Z"),
+	});
+	recordGatewayStop(directory, {
+		pid: 123,
+		exitCause: "signal",
+		stopReason: "SIGTERM",
+		now: Date.parse("2025-12-31T23:30:00.000Z"),
+	});
+	recordGatewayStart(directory, {
+		bootId: "boot-current",
+		pid: process.pid,
+		startedAt: "2026-01-01T00:00:00.000Z",
+		now: Date.parse("2026-01-01T00:00:00.000Z"),
+	});
 	server = await startUnixServer({
 		config,
 		database,
@@ -263,6 +283,24 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 	await waitFor(client.frames, 3);
 	expect(client.frames[2].result.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 	expect(client.frames[2].result.startedAt).toBe("2026-01-01T00:00:00.000Z");
+	expect(client.frames[2].result.restartHistory).toEqual([
+		{
+			bootId: "boot-prev",
+			pid: 123,
+			startedAt: "2025-12-31T23:00:00.000Z",
+			stoppedAt: "2025-12-31T23:30:00.000Z",
+			exitCause: "signal",
+			stopReason: "SIGTERM",
+		},
+		{
+			bootId: "boot-current",
+			pid: process.pid,
+			startedAt: "2026-01-01T00:00:00.000Z",
+			stoppedAt: null,
+			exitCause: "running",
+			stopReason: null,
+		},
+	]);
 	expect(client.frames[2].result.readiness).toMatchObject({ ready: true, state: "ready", reason: null, failure: null });
 	expect(client.frames[2].result.contextDiff).toEqual({
 		unread: 0,
@@ -292,9 +330,17 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 	expect(client.frames[4].result.turnId).toBeString();
 	expect(client.frames[5].payload).toMatchObject({ text: "mock reply", final: true });
 	// The turn also emits its final chat.progress; frames after the reply are
-	// matched by identity, not position.
+	// matched by identity, not position, since the shutdown frames arrive
+	// asynchronously after the reply.
 	client.send({ v: "0.1", type: "request", id: "shutdown", verb: "gateway.shutdown" });
-	await waitFor(client.frames, 8);
+	await waitFrame(client.frames, "shutdown");
+	for (let attempt = 0; attempt < 400; attempt++) {
+		const ready =
+			client.frames.some((frame) => frame.event === "chat.progress" && frame.payload?.final === true) &&
+			client.frames.some((frame) => frame.event === "gateway.stopping");
+		if (ready) break;
+		await Bun.sleep(5);
+	}
 	expect(client.frames.some((frame) => frame.event === "chat.progress" && frame.payload?.final === true)).toBe(true);
 	expect(client.frames.find((frame) => frame.id === "shutdown")).toMatchObject({
 		type: "response",
@@ -302,6 +348,112 @@ test("requires negotiation then serves status, shutdown, and validates chat para
 	});
 	expect(client.frames.some((frame) => frame.event === "gateway.stopping")).toBe(true);
 	client.close();
+});
+
+test("gateway.status stays responsive while monitor authoring is in flight (#998)", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-status-fault-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	let eventId = "";
+	let entered: (() => void) | undefined;
+	const authoringStarted = new Promise<void>((resolve) => {
+		entered = resolve;
+	});
+	let release: (() => void) | undefined;
+	const parked = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	const sessionPort = sessionPortFromResponder({
+		bind: (key, epoch) => bindWorkFixture(key, epoch),
+		respond: async () => {
+			entered?.();
+			await parked;
+			return JSON.stringify([{ eventId, note: "authored after status probe" }]);
+		},
+	});
+	attachTestBrokerOwnership(database, sessionPort, join(directory, "agent"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: "status-fault-probe",
+		trigger: { kind: "cron", schedule: "30 */6 * * *" },
+		eventTypes: ["memory.canonicalize"],
+		burstPolicy: "dedupe",
+		enabled: true,
+	});
+	eventId = crypto.randomUUID();
+	database.transaction((tx) => {
+		database.monitors.eventCreate(tx, {
+			eventId,
+			monitorId: monitor.monitorId,
+			eventType: "memory.canonicalize",
+			payloadJson: JSON.stringify({ at: new Date().toISOString() }),
+			firedAt: new Date().toISOString(),
+		});
+	});
+	server = await startUnixServer({ config, database, sessionPort, onStop: () => database.close() });
+	const client = await connect(config.socketPath);
+	try {
+		client.send({ v: "0.1", type: "hello", payload: { supportedVersions: ["0.1"] } });
+		await waitFor(client.frames, 1);
+		const authoring = await Promise.race([authoringStarted.then(() => true), Bun.sleep(3_000).then(() => false)]);
+		expect(authoring).toBe(true);
+		const started = performance.now();
+		client.send({ v: "0.1", type: "request", id: "status-during-monitor-authoring", verb: "gateway.status" });
+		const answered = await Promise.race([
+			client.waitForFrame("status-during-monitor-authoring").then(() => true),
+			Bun.sleep(1_000).then(() => false),
+		]);
+		expect(answered).toBe(true);
+		expect(performance.now() - started).toBeLessThan(1_000);
+		expect(
+			client.frames.find((frame) => frame.id === "status-during-monitor-authoring")?.result?.readiness,
+		).toBeDefined();
+	} finally {
+		release?.();
+		client.close();
+	}
+});
+
+test("pre-listener monitor startup rejects a never-settling boot at the startup deadline (#998)", async () => {
+	directory = await mkdtemp(join(tmpdir(), "gajaeway-server-startup-deadline-"));
+	const config: GatewayConfig = {
+		schemaVersion: 1,
+		home: directory,
+		gjc: { agentDir: join(directory, "agent") },
+		configPath: join(directory, "config.json"),
+		socketPath: join(directory, "gateway.sock"),
+		dbPath: join(directory, "gateway.db"),
+		logVerbosity: "info",
+		dmPolicy: "open",
+	};
+	const database = await Store.open(config.dbPath);
+	try {
+		const sessionPort = sessionPortFromResponder({ respond: async () => "mock reply" });
+		const started = performance.now();
+		await expect(
+			startUnixServer({
+				config,
+				database,
+				sessionPort,
+				onStop: () => database.close(),
+				monitorStartup: () => new Promise<void>(() => {}),
+				monitorStartupDeadlineMs: 25,
+			}),
+		).rejects.toThrow("gateway monitor startup deadline exceeded");
+		expect(performance.now() - started).toBeLessThan(1_000);
+		await expect(stat(config.socketPath)).rejects.toThrow();
+	} finally {
+		database.close();
+	}
 });
 
 test("chat.send validates image inputs before acceptance and rejects images attached to control commands", async () => {
@@ -5983,6 +6135,15 @@ test("one socket disconnect leaves its work observable while another run waits i
 	expect(f.database.work.workAttemptOpen()).toHaveLength(0);
 	expect(second.frames.filter((frame) => frame.event === "chat.message")).toHaveLength(0);
 	second.close();
+});
+
+test("Unix stop writes a stopping marker before teardown releases the lease", async () => {
+	await workSocketFixture();
+	await server?.stop();
+	server = undefined;
+	const marker = await readGatewayStoppingMarker(directory);
+	expect(marker).toMatchObject({ pid: process.pid });
+	expect(typeof marker?.sinceMs).toBe("number");
 });
 
 test("Unix stop detaches a long run before request drain and leaves the attempt durable", async () => {

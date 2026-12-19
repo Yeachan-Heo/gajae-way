@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 62;
+export const LATEST_SCHEMA_VERSION = 63;
 
 export interface MigrationHost {
 	readonly database: {
@@ -96,6 +96,80 @@ function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
 		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
 		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
 	);
+}
+
+/**
+ * Retry-budget provenance schema; idempotent so schema-62 databases upgrading
+ * through v63 (and partially applied schemas) get the same columns and legacy
+ * failure attribution as databases that ran v61.
+ */
+function ensureMonitorRetryBudgetSchema(host: MigrationHost): void {
+	const tables = new Set(
+		host.database
+			.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+			.all()
+			.map((row) => row.name),
+	);
+	if (
+		tables.has("meta") &&
+		tables.has("monitor_slots") &&
+		tables.has("monitor_events") &&
+		monitorRetryProvenanceBackfillNeeded(host)
+	)
+		backfillMonitorRetryProvenance(host);
+	const columns = tables.has("monitor_events")
+		? new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+					.all()
+					.map((row) => row.name),
+			)
+		: new Set<string>();
+	// Operator retry starts a fresh dispatch budget. Track its generation on the
+	// event and stamp each failure row with the generation it consumed, so
+	// upgrade compensation never attributes a pre-retry shutdown row to the
+	// current budget. Legacy failure rows keep NULL (unknown provenance) unless
+	// the initial budget is established by the absence of operator-retry
+	// provenance, or a timestamped operator-retry marker provably precedes the
+	// shutdown row (strictly later `failed_at`). Ties and invalid timestamps
+	// stay ambiguous and uncredited.
+	if (tables.has("monitor_events") && !columns.has("retry_budget_generation"))
+		host.database.execute("ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0");
+	const failureColumns = tables.has("monitor_failures")
+		? new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+					.all()
+					.map((row) => row.name),
+			)
+		: new Set<string>();
+	if (tables.has("monitor_failures") && !failureColumns.has("retry_budget_generation"))
+		host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
+	if (failureColumns.has("code") && tables.has("monitor_events") && tables.has("meta")) {
+		host.database.execute(`
+			UPDATE monitor_failures
+			SET retry_budget_generation = 0
+			WHERE retry_budget_generation IS NULL
+				AND code = 'gateway_shutdown'
+				AND EXISTS (
+					SELECT 1 FROM monitor_events e
+					WHERE e.event_id = monitor_failures.event_id
+						AND e.retry_budget_generation = 0
+						AND (
+							NOT EXISTS (
+								SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+							)
+							OR EXISTS (
+								SELECT 1 FROM meta m
+								WHERE m.key = 'monitor_operator_retry:' || e.event_id
+									AND unixepoch(m.value, 'subsec') IS NOT NULL
+									AND unixepoch(monitor_failures.failed_at, 'subsec') IS NOT NULL
+									AND unixepoch(monitor_failures.failed_at, 'subsec') > unixepoch(m.value, 'subsec')
+							)
+						)
+				)
+		`);
+	}
 }
 
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
@@ -1484,7 +1558,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(60, new Date().toISOString());
 		});
 	}
-	// 58 and 61 are reserved by other schema changes; no synthetic marker rows.
+	if (current < 61) {
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(61, new Date().toISOString());
+		});
+	}
+	// 58 is reserved by another schema change; no synthetic marker rows.
 	if (current < 62) {
 		// Requester-answer obligations and authored delivery provenance. Never infer
 		// authorship from the destination or backfill old receipts. Databases at dev
@@ -1517,6 +1599,17 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(62, new Date().toISOString());
+		});
+	}
+	if (current < 63) {
+		// Databases already at schema 62 never entered the v61 block, so the
+		// retry-budget columns and legacy failure attribution must be applied here.
+		// The migration is idempotent for databases that already ran v61.
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(63, new Date().toISOString());
 		});
 	}
 }

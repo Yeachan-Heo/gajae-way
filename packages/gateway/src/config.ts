@@ -1006,12 +1006,13 @@ export function parseConfigFile(value: unknown): GatewayConfigFile {
 	const serviceTier = parseServiceTier(input.serviceTier);
 	const runtime = parseRuntimeConfig(input.runtime);
 	const sqlite = parseSqliteConfig(input.sqlite);
+	const socketPath = optionalString(input.socketPath, "socketPath");
+	if (socketPath !== undefined && !isAbsolute(socketPath))
+		throw new ConfigError("config_invalid", "socketPath must be an absolute path");
 	return {
 		schemaVersion: CONFIG_SCHEMA_VERSION,
 		...(logVerbosity ? { logVerbosity: logVerbosity as GatewayConfigFile["logVerbosity"] } : {}),
-		...(optionalString(input.socketPath, "socketPath")
-			? { socketPath: optionalString(input.socketPath, "socketPath") }
-			: {}),
+		...(socketPath ? { socketPath } : {}),
 		...(optionalString(input.dbPath, "dbPath") ? { dbPath: optionalString(input.dbPath, "dbPath") } : {}),
 		...(parseCredentials(input.credentials) ? { credentials: parseCredentials(input.credentials) } : {}),
 		...(parseChannels(input.channels) ? { channels: parseChannels(input.channels) } : {}),
@@ -1104,12 +1105,14 @@ export async function loadConfig(
 		}
 	}
 	const overrides = options.overrides ?? {};
+	const socketPath = overrides.socketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock");
+	if (!isAbsolute(socketPath)) throw new ConfigError("config_invalid", "socketPath must be an absolute path");
 	return {
 		...fileConfig,
 		gjc: { ...fileConfig.gjc, agentDir: fileConfig.gjc?.agentDir ?? homeLayout(home).brokerAgentDir },
 		home,
 		configPath,
-		socketPath: overrides.socketPath ?? fileConfig.socketPath ?? join(home, "gateway.sock"),
+		socketPath,
 		dbPath: overrides.dbPath ?? fileConfig.dbPath ?? join(home, "gateway.db"),
 		logVerbosity: overrides.logVerbosity ?? fileConfig.logVerbosity ?? "info",
 		stallTimeoutMs: fileConfig.stallTimeoutMs ?? 120_000,

@@ -51,7 +51,9 @@ import {
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
+import { effectiveGatewaySocketPath, probeGatewayStatus, readGatewayStatus } from "./gateway-status";
 import type { GjcInstallRunner } from "./gjc-install";
+import { defaultHealthcheckStatePath, HEALTHCHECK_PROBE_TIMEOUT_MS, runHealthcheck } from "./healthcheck";
 import {
 	columnNames,
 	type ListOptions,
@@ -155,6 +157,7 @@ export function socketPath(home = process.env.GAJAEWAY_HOME): string {
  */
 export const COMMANDS = [
 	"status",
+	"healthcheck",
 	"shutdown",
 	"chat",
 	"daemon",
@@ -170,7 +173,7 @@ export const COMMANDS = [
 ] as const;
 
 export const CLI_USAGE =
-	"usage: gajaeway [--version] [--socket PATH] status|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
+	"usage: gajaeway [--version] [--socket PATH] status [--ready]|healthcheck [--dry-run] [--json] [--timeout-ms N]|shutdown|chat|daemon run|sessions list [--json] [--fields a,b,c] [--limit N] [--offset N]|sessions inspect <originKey-or-index>|memory audit|memory search <query>|monitors ... (settle <eventId>|retry <eventId>|test <id> [--type T] [--payload J] [--wait[=SECONDS]])|work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--notify originKey (start only)] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] <text>|work status <name> [--progress [--limit N] [--json]]|work steer <name> <text>|work retire [--force] <name>|work retire --all-dead|work jobs [--limit N] [--offset N]|ops backup <path>|ops deliveries [--since ISO] [--state S] [--limit N] [--json]|ops redeliver <deliveryId>|ops redeliver --since <iso>|ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|ops integrity|ops restart-stack [--status|--recover --confirm-service-manager-settled]|services install|repair --bin-dir DIR [--launch-agents-dir DIR] [--unit-dir DIR] [--platform darwin|linux]|migrate [--source PATH] [--target PATH] [--dry-run]|update [--check] [--force] [--bin-dir DIR] [--no-restart]|setup [--from-env] [--adapters discord,slack,telegram] [--owner ID] [--discord-app-id ID]|setup --status|setup --broker-agent [--from DIR] (work run waits for a response; caller timeout does not end the attempt); cron timezone is an IANA zone and defaults to the gateway host's local timezone";
 
 /** Usage errors exit 2, as `gajaeway-gateway` does; 1 stays a runtime failure. */
 export const USAGE_EXIT_CODE = 2;
@@ -192,6 +195,60 @@ export function parseArgs(args: string[]): { command?: string; rest: string[]; s
 
 function gatewayHome(): string {
 	return process.env.GAJAEWAY_HOME ?? `${process.env.HOME ?? "~"}/.gajaeway`;
+}
+
+const STATUS_USAGE = "usage: gajaeway status [--ready]";
+
+function parseStatusArgs(args: readonly string[]): { readonly requireReady: boolean } {
+	let requireReady = false;
+	for (const arg of args) {
+		if (arg === "--ready") {
+			if (requireReady) throw new Error(STATUS_USAGE);
+			requireReady = true;
+		} else throw new Error(STATUS_USAGE);
+	}
+	return { requireReady };
+}
+
+const HEALTHCHECK_USAGE = "usage: gajaeway healthcheck [--dry-run] [--json] [--timeout-ms N]";
+
+interface ParsedHealthcheckArgs {
+	readonly dryRun: boolean;
+	readonly json: boolean;
+	readonly timeoutMs: number;
+}
+
+function parseHealthcheckArgs(args: readonly string[]): ParsedHealthcheckArgs {
+	let dryRun = false;
+	let json = false;
+	let timeoutMs = HEALTHCHECK_PROBE_TIMEOUT_MS;
+	for (let index = 0; index < args.length; index++) {
+		const flag = args[index];
+		if (flag === "--dry-run") {
+			if (dryRun) throw new Error(HEALTHCHECK_USAGE);
+			dryRun = true;
+		} else if (flag === "--json") {
+			if (json) throw new Error(HEALTHCHECK_USAGE);
+			json = true;
+		} else if (flag === "--timeout-ms") {
+			const value = args[++index];
+			if (!value || !/^\d+$/.test(value)) throw new Error(HEALTHCHECK_USAGE);
+			const parsed = Number(value);
+			if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 300_000) throw new Error(HEALTHCHECK_USAGE);
+			timeoutMs = parsed;
+		} else throw new Error(HEALTHCHECK_USAGE);
+	}
+	return { dryRun, json, timeoutMs };
+}
+
+async function restartGatewayService(): Promise<void> {
+	const command =
+		process.platform === "darwin"
+			? ["launchctl", "kickstart", "-k", `gui/${process.getuid?.() ?? 0}/dev.gajaeway.gateway`]
+			: ["systemctl", "--user", "restart", "gajaeway-gateway.service"];
+	const child = Bun.spawn(command, { stdout: "inherit", stderr: "inherit" });
+	const code = await child.exited;
+	if (code !== 0) throw new Error(`${command.join(" ")} exited with status ${code}`);
 }
 
 export interface MainOptions {
@@ -914,14 +971,53 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 	try {
 		switch (parsed.command) {
 			case "status": {
-				// A socket accepted during restart can go silent before hello completes.
-				// Leave room to reconnect without retrying or shortening gateway.status.
-				const client = await connectGatewaySocket(parsed.socket, { negotiationTimeoutMs: 10_000 });
-				try {
-					console.log(JSON.stringify(await client.status()));
-				} finally {
-					await client.close();
+				const statusArgs = parseStatusArgs(parsed.rest);
+				// A live gateway lease without a listening socket is booting/stopping, not wedged.
+				// The fallback returns a degraded `starting` status with exit 0 instead of
+				// hanging until an external liveness timeout restarts the gateway (#998).
+				const status = await readGatewayStatus(parsed.socket, gatewayHome());
+				console.log(JSON.stringify(status));
+				// `--ready` is the readiness gate for service managers/Compose: the
+				// starting/stopping fallback stays available to status callers, but only a
+				// running gateway reporting readiness.ready=true is healthy.
+				if (statusArgs.requireReady && (status.lifecycle !== undefined || status.readiness?.ready !== true))
+					process.exitCode = 1;
+				break;
+			}
+			case "healthcheck": {
+				const healthcheck = parseHealthcheckArgs(parsed.rest);
+				const home = gatewayHome();
+				const managedSocket = await effectiveGatewaySocketPath(home);
+				const explicitSocketOverride = process.env.GAJAEWAY_SOCKET_PATH !== undefined || args.includes("--socket");
+				let targetSocket: string;
+				if (healthcheck.dryRun) {
+					targetSocket = explicitSocketOverride ? parsed.socket : (managedSocket ?? parsed.socket);
+				} else {
+					if (managedSocket === undefined)
+						throw new Error(
+							`healthcheck cannot verify the managed gateway socket from ${join(home, "config.json")}; refusing automatic restart`,
+						);
+					if (explicitSocketOverride && resolve(parsed.socket) !== managedSocket)
+						throw new Error(
+							`healthcheck socket override ${parsed.socket} does not match managed gateway socket ${managedSocket}; refusing automatic restart`,
+						);
+					targetSocket = managedSocket;
 				}
+				const statePath = process.env.GAJAEWAY_HEALTHCHECK_STATE || defaultHealthcheckStatePath(process.env);
+				const result = await runHealthcheck({
+					statePath,
+					timeoutMs: healthcheck.timeoutMs,
+					dryRun: healthcheck.dryRun,
+					probe: async () =>
+						(
+							await probeGatewayStatus(targetSocket, home, healthcheck.timeoutMs, {
+								observeServing: !healthcheck.dryRun,
+							})
+						).ok,
+					restart: restartGatewayService,
+					...(healthcheck.json ? { log: () => {} } : {}),
+				});
+				if (healthcheck.json) console.log(JSON.stringify(result));
 				break;
 			}
 			case "shutdown": {
