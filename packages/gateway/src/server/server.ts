@@ -603,7 +603,7 @@ interface Runtime {
 	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
-	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
+	/** Runtime-cycle projection (ops.cycle); persists only bounded gate first-seen timestamps. */
 	readonly cycle: RuntimeCycleProjector;
 	/** Admission cap and retirement for `work.run` lanes. */
 	readonly lanes: LaneGovernor;

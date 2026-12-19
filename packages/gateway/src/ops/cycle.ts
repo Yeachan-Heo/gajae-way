@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
 	type AgentDiskView,
 	CATCH_ALL_EVENT_ORIGIN,
+	type CycleGateDuration,
 	type CycleGateReason,
 	type CyclePhase,
 	type CycleSessionView,
@@ -34,10 +35,12 @@ import { DEFAULT_SLO_DAYS, evaluateSlo } from "./slo";
 /**
  * Operator runtime-cycle projection (ops.cycle).
  *
- * A pure, read-only derivation over the gateway's durable single-writer state:
+ * A pure derivation over the gateway's durable single-writer state:
  * sessions/epochs, the durable inbound queue, the delivery ledger, memory
- * intents, and monitor events. It performs no writes and mutates no runtime
- * object; the SQLite rows and the ledger remain the only authority.
+ * intents, and monitor events. The pure projection mutates no runtime object;
+ * the projector adds only bounded per-gate first-observed timestamps so
+ * `gateDurations` can survive restarts. The SQLite rows and ledger remain the
+ * only authority.
  *
  * Fail-closed rules:
  * - A session row whose bound gjc session id is empty (mid-rebind after /new,
@@ -91,6 +94,41 @@ export const MONITOR_FAILURE_DIAGNOSTIC_LIMIT = 5;
  */
 export const AGENT_DISK_MIN_FREE_RATIO = 0.1;
 export const AGENT_DISK_MIN_FREE_BYTES = 5 * 1024 ** 3;
+
+/**
+ * Durable first-observed timestamp per currently-active gate. Bounded by the
+ * finite CycleGateReason set: entries are overwritten when corrupt or missing
+ * and deleted as soon as the gate clears (or the key is otherwise unrecognized).
+ */
+export const CYCLE_GATE_SINCE_META_PREFIX = "cycle_gate_since:";
+const CYCLE_GATE_SINCE_META_END = `${CYCLE_GATE_SINCE_META_PREFIX}\uffff`;
+
+function gateSinceMetaKey(gate: CycleGateReason): string {
+	return `${CYCLE_GATE_SINCE_META_PREFIX}${gate}`;
+}
+
+/** Parse a stored first-seen timestamp; missing, malformed or future values reset to now. */
+function parseStoredGateSinceMs(raw: string, nowMs: number): number | null {
+	const trimmed = raw.trim();
+	if (trimmed === "") return null;
+	const ms = Date.parse(trimmed);
+	if (!Number.isFinite(ms) || ms < 0 || !Number.isFinite(nowMs) || ms > nowMs) return null;
+	return ms;
+}
+
+function buildGateDurations(
+	gates: readonly CycleGateReason[],
+	gateSince: ReadonlyMap<string, string> | undefined,
+	generatedAt: string,
+): CycleGateDuration[] {
+	const nowMs = Date.parse(generatedAt);
+	return gates.map((gate) => {
+		const raw = gateSince?.get(gate);
+		const sinceMs = raw === undefined ? null : parseStoredGateSinceMs(raw, nowMs);
+		if (sinceMs === null || !Number.isFinite(nowMs)) return { gate, since: generatedAt, durationMs: 0 };
+		return { gate, since: new Date(sinceMs).toISOString(), durationMs: Math.max(0, nowMs - sinceMs) };
+	});
+}
 
 /** Filesystem headroom for the agent directory; a failed probe reports null bytes, never a guess. */
 export function observeAgentDisk(path: string): AgentDiskView {
@@ -199,6 +237,8 @@ export interface RuntimeCycleSources {
 	readonly brokerExitRecord: unknown;
 	readonly brokerAgent: BrokerAgentDrift | null;
 	readonly slo: OpsSloResult;
+	/** Valid persisted first-observed timestamps keyed by gate reason. */
+	readonly gateSince?: ReadonlyMap<string, string>;
 }
 
 /** Budget the actual envelope, including the client's escaped correlation id. */
@@ -252,13 +292,49 @@ export class RuntimeCycleProjector {
 		this.#brokerRespawnChurn = options.brokerRespawnChurn ?? (() => false);
 	}
 
-	/** Snapshots durable state and projects the runtime cycle. Read-only; no writes. */
+	/**
+	 * Snapshots durable state and projects the runtime cycle. The projection is
+	 * derived, but it persists only the bounded per-gate first-observed
+	 * timestamps used for `gateDurations`; it never changes gate or phase logic.
+	 */
 	project(now = new Date(), pagination: OpsCycleParams = {}): OpsCycleResult {
-		const sources = this.#sources(now.getTime());
-		return projectRuntimeCycle(sources, now.toISOString(), pagination);
+		const nowMs = now.getTime();
+		const generatedAt = now.toISOString();
+		const stored = this.#storedGateSince(nowMs);
+		const sources = this.#sources(nowMs, stored.valid);
+		const result = projectRuntimeCycle(sources, generatedAt, pagination);
+		this.#recordGateSince(result.gates, stored, generatedAt);
+		return result;
 	}
 
-	#sources(nowMs: number): RuntimeCycleSources {
+	#storedGateSince(nowMs: number): { readonly keys: readonly string[]; readonly valid: ReadonlyMap<string, string> } {
+		const keys = this.#database.core.metaKeysInRange(CYCLE_GATE_SINCE_META_PREFIX, CYCLE_GATE_SINCE_META_END);
+		const valid = new Map<string, string>();
+		for (const key of keys) {
+			const raw = this.#database.core.metaGet(key);
+			if (raw === undefined) continue;
+			const sinceMs = parseStoredGateSinceMs(raw, nowMs);
+			if (sinceMs === null) continue;
+			valid.set(key.slice(CYCLE_GATE_SINCE_META_PREFIX.length), new Date(sinceMs).toISOString());
+		}
+		return { keys, valid };
+	}
+
+	#recordGateSince(
+		gates: readonly CycleGateReason[],
+		stored: { readonly keys: readonly string[]; readonly valid: ReadonlyMap<string, string> },
+		generatedAt: string,
+	): void {
+		const active = new Set<string>(gates);
+		for (const gate of gates) {
+			if (!stored.valid.has(gate)) this.#database.core.metaSet(gateSinceMetaKey(gate), generatedAt);
+		}
+		for (const key of stored.keys) {
+			if (!active.has(key.slice(CYCLE_GATE_SINCE_META_PREFIX.length))) this.#database.core.metaDelete(key);
+		}
+	}
+
+	#sources(nowMs: number, gateSince: ReadonlyMap<string, string>): RuntimeCycleSources {
 		const sessions = this.#database.bindings.sessionIdentityRows();
 		const inbound = this.#database.inbox.stateCounts();
 		const pendingRows = this.#database.inbox.pendingByOrigin();
@@ -336,6 +412,7 @@ export class RuntimeCycleProjector {
 					? null
 					: readBrokerAgentDrift({ home: this.#home, agentDir: this.#agentDir }),
 			slo: evaluateSlo(this.#database.core, DEFAULT_SLO_DAYS, new Date(nowMs)),
+			gateSince,
 		};
 	}
 
@@ -501,9 +578,11 @@ export function projectRuntimeCycle(
 		memoryClosing,
 	});
 
+	const gateList = [...gates];
 	return {
 		phase,
-		gates: [...gates],
+		gates: gateList,
+		gateDurations: buildGateDurations(gateList, sources.gateSince, generatedAt),
 		generatedAt,
 		instanceId: sources.instanceId,
 		memoryClosing,

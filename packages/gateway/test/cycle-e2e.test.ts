@@ -555,6 +555,7 @@ test("ops.cycle serves a fresh fail-closed snapshot and broker provisioning stat
 			result?: {
 				phase?: string;
 				gates?: string[];
+				gateDurations?: Array<{ gate: string; since: string; durationMs: number }>;
 				sessions?: Array<Record<string, unknown>>;
 				deliveries?: Record<string, number>;
 				brokerAgent?: { status: string } | null;
@@ -568,6 +569,9 @@ test("ops.cycle serves a fresh fail-closed snapshot and broker provisioning stat
 		expect(cycle?.phase).toBe("degraded");
 		expect(cycle?.gates).toContain("stale_session_identity");
 		expect(cycle?.gates).toContain("broker_agent_unprovisioned");
+		const staleSessionDuration = cycle?.gateDurations?.find((entry) => entry.gate === "stale_session_identity");
+		expect(staleSessionDuration?.since).toBeString();
+		expect(staleSessionDuration?.durationMs).toBeGreaterThanOrEqual(0);
 		expect(cycle?.deliveries).toMatchObject({ pending: 1 });
 		expect(cycle?.sessions?.[0]).toMatchObject({ originKey: key, epoch: 1 });
 		expect(cycle?.brokerAgent?.status).toBe("unprovisioned");

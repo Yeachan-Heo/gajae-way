@@ -444,6 +444,14 @@ export function renderCycle(cycle: OpsCycleResult): string[] {
 	lines.push(`phase: ${cycle.phase}`);
 	if (cycle.gates.length > 0) lines.push(`gates: ${cycle.gates.join(", ")}`);
 	else lines.push("gates: none");
+	const gateDurations = (cycle as Partial<OpsCycleResult>).gateDurations;
+	if (cycle.gates.length > 0 && Array.isArray(gateDurations)) {
+		const byGate = new Map(gateDurations.map((entry) => [entry.gate, entry]));
+		for (const gate of cycle.gates) {
+			const duration = byGate.get(gate);
+			if (duration) lines.push(`gate ${gate}: since ${duration.since} durationMs=${duration.durationMs}`);
+		}
+	}
 	lines.push(`generatedAt: ${cycle.generatedAt}`);
 	lines.push(`instance: ${cycle.instanceId}`);
 	lines.push(`inbound: pending=${cycle.pendingInbound} inflight=${cycle.inFlightInbound}`);

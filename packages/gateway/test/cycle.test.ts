@@ -6,6 +6,7 @@ import { encodeFrame, MAX_FRAME_BYTES } from "@gajae-gateway/protocol";
 import {
 	AGENT_DISK_MIN_FREE_BYTES,
 	AGENT_DISK_MIN_FREE_RATIO,
+	CYCLE_GATE_SINCE_META_PREFIX,
 	cycleResponse,
 	INBOUND_STARVATION_MS,
 	MONITOR_TERMINAL_STREAK_THRESHOLD,
@@ -761,6 +762,130 @@ describe("runtime cycle projection", () => {
 			});
 			expect(result.monitorFailures[0]?.detail).not.toContain("api.example");
 			expect(result.monitorFailures[0]?.detail).not.toContain("/opt/app");
+		} finally {
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+	test("gateDurations calculate elapsed time from injected gateSince and ignore corrupt values", () => {
+		const result = projectRuntimeCycle(
+			sources({
+				memoryIntents: new Map([["quarantined", 1]]),
+				gateSince: new Map([["memory_closure_blocked", "2026-08-25T23:59:30.000Z"]]),
+			}),
+			generatedAt,
+		);
+		expect(result.gates).toEqual(["memory_closure_blocked"]);
+		expect(result.gateDurations).toEqual([
+			{
+				gate: "memory_closure_blocked",
+				since: "2026-08-25T23:59:30.000Z",
+				durationMs: 30_000,
+			},
+		]);
+		const corrupt = projectRuntimeCycle(
+			sources({
+				memoryIntents: new Map([["quarantined", 1]]),
+				gateSince: new Map([["memory_closure_blocked", "not-a-timestamp"]]),
+			}),
+			generatedAt,
+		);
+		expect(corrupt.gateDurations).toEqual([{ gate: "memory_closure_blocked", since: generatedAt, durationMs: 0 }]);
+	});
+
+	test("gateDurations persist first-seen time and accumulate across projector restarts", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-duration-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		try {
+			const t0 = new Date("2026-12-19T10:00:00.000Z");
+			const first = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => true });
+			const initial = first.project(t0);
+			expect(initial.phase).toBe("degraded");
+			expect(initial.gates).toEqual(["broker_respawn_churn"]);
+			expect(initial.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 0 }]);
+			expect(database.core.metaGet(`${CYCLE_GATE_SINCE_META_PREFIX}broker_respawn_churn`)).toBe(t0.toISOString());
+
+			const t1 = new Date(t0.getTime() + 90_000);
+			expect(first.project(t1).gateDurations).toEqual([
+				{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 90_000 },
+			]);
+
+			// A restarted gateway reads the durable first-seen timestamp instead of resetting it.
+			const restarted = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => true });
+			const t2 = new Date(t0.getTime() + 3_600_000);
+			const afterRestart = restarted.project(t2);
+			expect(afterRestart.phase).toBe("degraded");
+			expect(afterRestart.gates).toEqual(["broker_respawn_churn"]);
+			expect(afterRestart.gateDurations).toEqual([
+				{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 3_600_000 },
+			]);
+		} finally {
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("gateDurations clear stored entries when the gate clears and reset on re-degrade", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-clear-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		try {
+			let churn = true;
+			const projector = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => churn });
+			const t0 = new Date("2026-12-19T10:00:00.000Z");
+			expect(projector.project(t0).gates).toEqual(["broker_respawn_churn"]);
+			const t1 = new Date(t0.getTime() + 60_000);
+			expect(projector.project(t1).gateDurations[0]?.durationMs).toBe(60_000);
+
+			churn = false;
+			const cleared = projector.project(new Date(t0.getTime() + 120_000));
+			expect(cleared.phase).toBe("idle");
+			expect(cleared.gates).toEqual([]);
+			expect(cleared.gateDurations).toEqual([]);
+			expect(database.core.metaGet(`${CYCLE_GATE_SINCE_META_PREFIX}broker_respawn_churn`)).toBeUndefined();
+			expect(
+				database.core.metaKeysInRange(CYCLE_GATE_SINCE_META_PREFIX, `${CYCLE_GATE_SINCE_META_PREFIX}\uffff`),
+			).toEqual([]);
+
+			churn = true;
+			const t2 = new Date(t0.getTime() + 180_000);
+			expect(projector.project(t2).gateDurations).toEqual([
+				{ gate: "broker_respawn_churn", since: t2.toISOString(), durationMs: 0 },
+			]);
+		} finally {
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	});
+
+	test("gateDurations reset corrupt or future stored timestamps and prune orphan entries", async () => {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-cycle-gate-corrupt-"));
+		const database = await Store.open(join(directory, "gateway.db"));
+		try {
+			const projector = new RuntimeCycleProjector(database, { queueDepth: 0 }, { brokerRespawnChurn: () => true });
+			const t0 = new Date("2026-12-19T10:00:00.000Z");
+			const key = `${CYCLE_GATE_SINCE_META_PREFIX}broker_respawn_churn`;
+			database.core.metaSet(key, "not-a-timestamp");
+			database.core.metaSet(`${CYCLE_GATE_SINCE_META_PREFIX}origin_silent`, "2020-01-01T00:00:00.000Z");
+			database.core.metaSet(`${CYCLE_GATE_SINCE_META_PREFIX}unrecognized_gate`, "garbage");
+
+			const corrupt = projector.project(t0);
+			expect(corrupt.gates).toEqual(["broker_respawn_churn"]);
+			expect(corrupt.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t0.toISOString(), durationMs: 0 }]);
+			expect(database.core.metaGet(key)).toBe(t0.toISOString());
+			expect(database.core.metaGet(`${CYCLE_GATE_SINCE_META_PREFIX}origin_silent`)).toBeUndefined();
+			expect(database.core.metaGet(`${CYCLE_GATE_SINCE_META_PREFIX}unrecognized_gate`)).toBeUndefined();
+
+			const t1 = new Date(t0.getTime() + 60_000);
+			database.core.metaSet(key, new Date(t0.getTime() + 3_600_000).toISOString());
+			const future = projector.project(t1);
+			expect(future.gateDurations).toEqual([{ gate: "broker_respawn_churn", since: t1.toISOString(), durationMs: 0 }]);
+			expect(database.core.metaGet(key)).toBe(t1.toISOString());
+
+			database.core.metaDelete(key);
+			const t2 = new Date(t0.getTime() + 120_000);
+			expect(projector.project(t2).gateDurations).toEqual([
+				{ gate: "broker_respawn_churn", since: t2.toISOString(), durationMs: 0 },
+			]);
 		} finally {
 			database.close();
 			await rm(directory, { recursive: true, force: true });

@@ -1666,6 +1666,15 @@ export interface OpsHoldsResult {
 	readonly nextOffset?: number;
 }
 
+/** How long one currently-active fail-closed gate has stayed degraded. */
+export interface CycleGateDuration {
+	readonly gate: CycleGateReason;
+	/** ISO-8601 timestamp when the gate was first observed degraded (persisted across restarts). */
+	readonly since: string;
+	/** Elapsed milliseconds from `since` to `generatedAt`; 0 when first observed in this snapshot. */
+	readonly durationMs: number;
+}
+
 export interface OpsCycleResult {
 	/** Aggregate runtime phase; "degraded" is emitted whenever gates is non-empty. */
 	readonly phase: CyclePhase;
@@ -1674,6 +1683,13 @@ export interface OpsCycleResult {
 	 * settlement states surface as gates, never as healthy silence.
 	 */
 	readonly gates: readonly CycleGateReason[];
+	/**
+	 * First-observed timestamp and elapsed duration for each active gate, in
+	 * the same order as `gates`. Persisted across restarts and cleared when the
+	 * gate clears, so an operator can distinguish a fresh blip from a gate that
+	 * stayed degraded.
+	 */
+	readonly gateDurations: readonly CycleGateDuration[];
 	readonly generatedAt: string;
 	/** Gateway instance id that produced this snapshot (provenance). */
 	readonly instanceId: string;

@@ -1250,6 +1250,7 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",
 		gates: [],
+		gateDurations: [],
 		generatedAt: "2026-08-26T00:00:00.000Z",
 		instanceId: "inst-1",
 		memoryClosing: false,
@@ -1316,6 +1317,22 @@ describe("cycle rendering", () => {
 			cycleResult({ phase: "degraded", gates: ["stale_session_identity", "memory_closure_blocked"] }),
 		).join("\n");
 		expect(lines).toContain("gates: stale_session_identity, memory_closure_blocked");
+	});
+	test("active gates render first-seen timestamp and elapsed duration", () => {
+		const lines = renderCycle(
+			cycleResult({
+				phase: "degraded",
+				gates: ["memory_closure_blocked"],
+				gateDurations: [
+					{
+						gate: "memory_closure_blocked",
+						since: "2026-08-25T23:00:00.000Z",
+						durationMs: 3_600_000,
+					},
+				],
+			}),
+		);
+		expect(lines).toContain("gate memory_closure_blocked: since 2026-08-25T23:00:00.000Z durationMs=3600000");
 	});
 	test("memory git index lock renders its path and age", () => {
 		const path = "/memory/.git/index.lock";
