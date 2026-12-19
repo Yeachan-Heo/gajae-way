@@ -87,7 +87,8 @@ afterEach(async () => {
 	home = "";
 });
 
-async function brokerPortFixture(cli: CliRunner, instanceId = "session-port-rebind") {
+async function brokerPortFixture(rawCli: CliRunner, instanceId = "session-port-rebind") {
+	const cli: CliRunner = async (args) => answerCloseAuthorityLookup(args) ?? (await rawCli(args));
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-rebind-"));
 	database = await Store.open(join(home, "gateway.db"));
 	const agentDir = join(home, "agent");
@@ -3627,4 +3628,58 @@ test("a permanent refusal while replaying an ambiguous create keeps its original
 		sessionId: "replayed-session",
 	});
 	expect(new Set(createKeys)).toEqual(new Set([original]));
+});
+
+test("brokerPortFixture resolves close authority for bind cleanup requests", async () => {
+	const originKey = "discord/dm/fixture-close-authority";
+	const oldSessionId = "fixture-old-session";
+	const nextSessionId = "fixture-next-session";
+	const closeInputs: Array<Record<string, unknown>> = [];
+	let creates = 0;
+	const run: CliRunner = async (args) => {
+		if (args.includes("session.create")) {
+			creates++;
+			return createSuccess(creates === 1 ? oldSessionId : nextSessionId);
+		}
+		if (args.includes("session.close")) {
+			closeInputs.push(JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as Record<string, unknown>);
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+		}
+		if (args.includes("inspect"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						session: { sessionId: args.at(-1), live: true, deleted: false, locator: { cwd: "/tmp/workspace" } },
+					},
+				}),
+				stderr: "",
+			};
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const { port, repo, database } = await brokerPortFixture(run);
+	const input = { originKey, epoch: 0, repo };
+	await expect(port.bind(input)).resolves.toMatchObject({ sessionId: oldSessionId, epoch: 0 });
+
+	const authority = database.inspectBrokerAuthority().authority;
+	if (!authority) throw new Error("broker authority was not initialized");
+	const scope = JSON.stringify([originKey, 0]);
+	const prior = database.bindings.brokerOperation(authority, "session.create", scope);
+	if (prior) {
+		database.transaction((tx) =>
+			database.bindings.releaseBrokerOperation(tx, authority, "session.create", scope, prior.operationRef),
+		);
+	}
+	database.transaction((tx) => {
+		database.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-fixture-close-authority",
+			requestJson: JSON.stringify({ cwd: repo, readinessTimeoutMs: 60_000, modelId: "replacement-model" }),
+		});
+	});
+
+	await expect(port.bind(input)).resolves.toMatchObject({ sessionId: nextSessionId, epoch: 1 });
+	expect(closeInputs).toContainEqual({ sessionId: oldSessionId, ...fakeCloseAuthority(oldSessionId) });
 });
