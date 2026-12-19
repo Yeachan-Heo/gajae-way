@@ -621,6 +621,38 @@ describe("ImageOutbox", () => {
 			request: { image: "prepared" },
 		});
 	});
+
+	test("restoring a completed row keeps its resolved destination origin and replay evidence", async () => {
+		const outbox = new ImageOutbox(path);
+		const origin = {
+			platform: "discord" as const,
+			kind: "thread" as const,
+			conversationId: "thread-image",
+			parentId: "channel-1",
+			threadVisibility: "private" as const,
+		};
+		const id = "123456789012345684";
+		await outbox.put({
+			messageId: id,
+			channelId: "channel-1",
+			completed: true,
+			completedAt: 1,
+			origin,
+			sourceIdentity: "attachment-1",
+			sourceText: "describe this",
+		});
+		await outbox.invalidateCompleted(() => true);
+		expect(await new ImageOutbox(path).load()).toEqual([
+			{
+				messageId: id,
+				channelId: "channel-1",
+				origin,
+				sourceIdentity: "attachment-1",
+				sourceText: "describe this",
+				restored: true,
+			},
+		]);
+	});
 });
 
 test("a directory fsync EIO fails admission while an unsupported sync degrades", async () => {

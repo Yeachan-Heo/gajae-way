@@ -3026,6 +3026,8 @@ export class ReconnectingGateway {
 		// redownload the bytes) but marks it reclaimable: it must never count
 		// against the global completion quota.
 		this.forgetAttempts(entry.messageId);
+		const replayEntry = entry.origin !== undefined ? entry : { ...entry, origin: request.origin as OriginRef };
+		const evidenceEntry = verdict === "declined" ? { ...entry, origin: undefined } : replayEntry;
 		await this.#imageOutbox.put({
 			messageId: entry.messageId,
 			channelId: entry.channelId,
@@ -3033,7 +3035,7 @@ export class ReconnectingGateway {
 			completedAt: Date.now(),
 			...(verdict === "declined" ? { declined: true } : {}),
 			// Restored sources are fetched again. Keep admission evidence, not request bytes.
-			...(entry.dm || verdict !== "declined" ? imageReplayEvidence(entry) : {}),
+			...(entry.dm || verdict !== "declined" ? imageReplayEvidence(evidenceEntry) : {}),
 			...(entry.dm ? { dm: true } : {}),
 		});
 		return "acked";
@@ -3947,8 +3949,10 @@ export class ReconnectingGateway {
 		// Legacy live guild sends never advanced cursors, even before the first history pass.
 		const configured = new Set(Object.keys(this.config.channels ?? {}));
 		if (!legacy || (await this.hasRecoveryEvidence(next))) {
-			const retainGuild = (entry: PendingImage) =>
-				!entry.declined && !configured.has(entry.channelId) && !isImageReplayBeyondDedupe(entry);
+			// Completed guild images keep their resolved destination across the rewind:
+			// history rediscovery alone would default a thread-bound image back to
+			// its source channel for recovered non-live replay.
+			const retainGuild = (entry: PendingImage) => !entry.declined && !isImageReplayBeyondDedupe(entry);
 			const replayChannels = new Set<string>();
 			let completedDms: Array<{ channelId: string; at: number }> = [];
 			try {

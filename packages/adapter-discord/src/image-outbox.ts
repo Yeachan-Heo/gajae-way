@@ -32,8 +32,9 @@ export type PendingImage = {
 	readonly deferred?: boolean;
 };
 
-export function imageReplayEvidence({ sourceIdentity, sourceText }: PendingImage) {
+export function imageReplayEvidence({ sourceIdentity, sourceText, origin }: PendingImage) {
 	return {
+		...(origin !== undefined ? { origin } : {}),
 		...(sourceIdentity !== undefined ? { sourceIdentity } : {}),
 		...(sourceText !== undefined ? { sourceText } : {}),
 	};

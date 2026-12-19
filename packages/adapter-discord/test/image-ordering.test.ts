@@ -2644,6 +2644,88 @@ test("a retried image adopts its persisted thread destination", async () => {
 	}
 }, 12_000);
 
+test("restoring a completed thread-bound image replays to its persisted thread", async () => {
+	const home = await mkdtemp(join(tmpdir(), "discord-image-restore-thread-destination-"));
+	const cleanupTimers = trackTimers();
+	const cursorPath = join(home, "recovery-cursor.json");
+	const outboxPath = join(home, "image-outbox.json");
+	const parentId = snowflakeFromTimestamp(Date.now() - 86_400_000);
+	const imageId = snowflakeFromTimestamp(Date.now() - 60_000);
+	const watermark = snowflakeFromTimestamp(Date.now() - 30_000);
+	const threadOrigin = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-image",
+		parentId,
+		threadVisibility: "private",
+	};
+	const source = {
+		id: imageId,
+		content: "<@bot> describe this",
+		author: { id: "human", username: "human", bot: false },
+		channel: { id: parentId, isDMBased: () => false },
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo.png" }],
+	};
+	const requests: Array<{ verb: string; params: any }> = [];
+	try {
+		await saveRecoveryCursors(cursorPath, {
+			...emptyCursors(),
+			gatewayDbIdentity: "old-db",
+			recoveredThrough: { [parentId]: watermark },
+		});
+		await writeFile(
+			outboxPath,
+			JSON.stringify([
+				{
+					messageId: imageId,
+					channelId: parentId,
+					completed: true,
+					completedAt: Date.now(),
+					origin: threadOrigin,
+				},
+			]),
+		);
+		const adapter = gateway(
+			cursorPath,
+			async (id) => {
+				if (id === parentId)
+					return {
+						messages: {
+							fetch: async (query: unknown) => {
+								const single = singleFetchId(query);
+								if (single !== undefined) return single === imageId ? source : undefined;
+								const after = historyAfter(query);
+								return after && BigInt(after) < BigInt(imageId) ? [source] : [];
+							},
+						},
+						threads: {
+							fetchActive: async () => ({ threads: new Map(), hasMore: false }),
+							fetchArchived: async () => ({ threads: new Map(), hasMore: false }),
+						},
+					};
+				return { messages: { fetch: async () => [] } };
+			},
+			requests,
+			{ [parentId]: { engagement: "open", threadOnMention: true } },
+			async (verb) =>
+				verb === "gateway.status" ? { database: { identity: "new-db" } } : { engaged: true, turnId: "turn-1" },
+		);
+		await bounded(adapter.recoverMissedMessages());
+		await adapter.cursorsFlushed;
+		const sends = requests.filter((entry) => entry.verb === "chat.send");
+		expect(sends.map((entry) => entry.params.messageId)).toEqual([imageId]);
+		expect(sends[0]?.params.origin).toEqual(threadOrigin);
+		const persisted = JSON.parse(await readFile(outboxPath, "utf8")) as Array<{
+			origin?: unknown;
+			completed?: boolean;
+		}>;
+		expect(persisted.find((entry) => entry.completed === true)?.origin).toEqual(threadOrigin);
+	} finally {
+		cleanupTimers();
+		await rm(home, { recursive: true, force: true });
+	}
+}, 12_000);
+
 test("completed DM tombstones are rebound into recovery targets before invalidation", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-restore-dm-"));
 	const cleanupTimers = trackTimers();
