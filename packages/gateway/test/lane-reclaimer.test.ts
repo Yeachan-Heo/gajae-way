@@ -3,7 +3,8 @@ import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import {
 	appendAttempt,
@@ -1551,6 +1552,108 @@ test("late tracked writes at removal are fenced even with assume-unchanged set (
 		else process.env.PATH = originalPath;
 		expect(await readFile(marker, "utf8")).toBe("blocked\n");
 		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		await f.close();
+	}
+});
+
+test("a fence journal from a crash before reclaim intent restores modes before an early proof failure (issue #834 review, finding 1)", async () => {
+	const f = await fixture();
+	const originalPath = process.env.PATH;
+	try {
+		const name = "fence-crash";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		await addCommit(paths.worktreePath, "fenced crash work");
+		await pushHead(paths);
+		await squashMergeLaneToBase(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		const readme = join(paths.worktreePath, "README.md");
+		const originalMode = (await lstat(readme)).mode & 0o777;
+		expect(originalMode & 0o200).toBe(0o200);
+		const realGit = Bun.which("git");
+		if (realGit === null) throw new Error("git is unavailable");
+		const wrapperDirectory = join(f.directory, "git-fence-crash-wrapper");
+		await mkdir(wrapperDirectory);
+		const statePath = join(f.directory, "fence-crash-count").replaceAll("'", "'\\''");
+		const quotedGit = realGit.replaceAll("'", "'\\''");
+		const wrapper = join(wrapperDirectory, "git");
+		// Kill the child process during the final cleanliness scan, after the
+		// fence journal/chmod and before reclaim intent persists.
+		await writeFile(
+			wrapper,
+			`#!/bin/sh\ncount=0\nif [ -f '${statePath}' ]; then count=$(cat '${statePath}'); fi\nfor argument in "$@"; do\n  if [ "$argument" = 'HEAD^{commit}' ]; then\n    count=$((count + 1))\n    printf '%s' "$count" > '${statePath}'\n    if [ "$count" = "2" ]; then\n      kill -9 "$PPID"\n      exit 137\n    fi\n  fi\ndone\nexec '${quotedGit}' "$@"\n`,
+		);
+		await chmod(wrapper, 0o755);
+		const childScript = join(f.directory, "fence-crash-child.ts");
+		const storeModule = pathToFileURL(join(import.meta.dir, "../src/store/index.ts")).href;
+		const governorModule = pathToFileURL(join(import.meta.dir, "../src/orchestrator/lane-governor.ts")).href;
+		const portModule = pathToFileURL(join(import.meta.dir, "session-port.fake.ts")).href;
+		await writeFile(
+			childScript,
+			[
+				`const { Store } = await import(${JSON.stringify(storeModule)});`,
+				`const { LaneGovernor } = await import(${JSON.stringify(governorModule)});`,
+				`const { ScriptedSessionPort } = await import(${JSON.stringify(portModule)});`,
+				`const database = await Store.open(process.env.GJC_TEST_DB);`,
+				`const governor = new LaneGovernor({ database, sessionPort: new ScriptedSessionPort(), laneRoot: process.env.GJC_TEST_LANE_ROOT, serviceDirectory: process.env.GJC_TEST_SERVICE_DIR, now: () => Number(process.env.GJC_TEST_NOW), log: () => undefined });`,
+				`try { await governor.reclaimTerminalWorktrees(Number(process.env.GJC_TEST_NOW)); } finally { await governor.stop(); database.close(); }`,
+			].join("\n"),
+		);
+		process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
+		const child = Bun.spawn([process.execPath, childScript], {
+			cwd: f.directory,
+			env: {
+				...process.env,
+				GJC_TEST_DB: join(f.directory, "gateway.sqlite"),
+				GJC_TEST_LANE_ROOT: f.laneRoot,
+				GJC_TEST_SERVICE_DIR: f.serviceDirectory,
+				GJC_TEST_NOW: String(NOW),
+			},
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		await child.exited;
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		const journalPath = join(f.laneRoot, "reclaim-fences", `${basename(paths.worktreePath)}.json`);
+		expect(existsSync(journalPath)).toBe(true);
+		expect((await lstat(readme)).mode & 0o222).toBe(0);
+		expect(savedJob(f.database, name).reclaimIntentAt).toBeUndefined();
+		const journal = JSON.parse(await readFile(journalPath, "utf8")) as {
+			readonly worktreePath: string;
+			readonly entries: readonly { readonly path: string; readonly mode: number }[];
+		};
+		expect(journal.worktreePath).toBe(paths.worktreePath);
+		expect(journal.entries.find((entry) => entry.path === "README.md")?.mode).toBe(originalMode);
+		// A later reclaim attempt fails the landing proof before fencing again;
+		// startup recovery must restore the journaled modes before that return.
+		const notBare = join(f.directory, "not-bare-origin");
+		await mkdir(notBare);
+		git(["init", "--quiet", notBare]);
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			raw.integrationUrl = notBare;
+		});
+		const restarted = new LaneGovernor({
+			database: f.database,
+			sessionPort: f.sessionPort,
+			laneRoot: f.laneRoot,
+			serviceDirectory: f.serviceDirectory,
+			now: () => NOW,
+			log: (line) => f.logs.push(line),
+		});
+		try {
+			expect(await restarted.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(existsSync(journalPath)).toBe(false);
+			expect((await lstat(readme)).mode & 0o777).toBe(originalMode);
+			expect(f.logs).toContain(`lane_reclaim_fence_restored name=${name}`);
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=integration_url_untrusted`);
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		} finally {
+			await restarted.stop();
+		}
 	} finally {
 		if (originalPath === undefined) delete process.env.PATH;
 		else process.env.PATH = originalPath;

@@ -131,3 +131,50 @@ test("a low-disk incident observed without an owner stays pending and alerts aft
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("non-chat owner targets stay pending and do not suppress a later chat owner alert", async () => {
+	for (const nonChat of [
+		{ platform: "monitor", kind: "eventtype", conversationId: "monitor-low-disk" },
+		{ platform: "work", kind: "task", conversationId: "work-low-disk" },
+		{ platform: "loopback", kind: "loopback", conversationId: "loopback" },
+	] as const) {
+		const directory = await mkdtemp(join(tmpdir(), "gajaeway-lane-disk-alert-nonchat-"));
+		const databasePath = join(directory, "gateway.sqlite");
+		const logs: string[] = [];
+		let database: Store | undefined;
+		try {
+			database = await Store.open(databasePath);
+			for (const owner of [nonChat, nonChat]) {
+				expect(
+					reconcileLaneDiskAlert({
+						database,
+						disk: snapshot(true),
+						owner,
+						log: (line) => logs.push(line),
+					}),
+				).toBeUndefined();
+			}
+			expect(database.outbox.rows()).toHaveLength(0);
+			const delivered = reconcileLaneDiskAlert({
+				database,
+				disk: snapshot(true),
+				owner: OWNER,
+				log: (line) => logs.push(line),
+			});
+			expect(delivered).toBeDefined();
+			expect(database.outbox.get(delivered?.deliveryId ?? "")).toBeDefined();
+			expect(logs).toHaveLength(1);
+			expect(
+				reconcileLaneDiskAlert({
+					database,
+					disk: snapshot(true),
+					owner: OWNER,
+					log: (line) => logs.push(line),
+				}),
+			).toBeUndefined();
+		} finally {
+			database?.close();
+			await rm(directory, { recursive: true, force: true });
+		}
+	}
+});

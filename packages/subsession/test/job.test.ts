@@ -189,9 +189,11 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			now: () => NOW,
 		});
 		const parsed = parseLaneJobRecord(JSON.stringify(created));
-		expect(parsed.schemaVersion).toBe(4);
+		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 		expect(parseLaneJobRecord(JSON.stringify(parsed))).toEqual(created);
-		expect(parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 })).schemaVersion).toBe(4);
+		expect(parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 })).schemaVersion).toBe(
+			LANE_JOB_SCHEMA_VERSION,
+		);
 		expect(parsed.lane.repository).toBe("https://example.test/project.git");
 		expect(parsed.lane.repositoryPath).toBe("/home/user/.gajaeway/repositories/lane-jobs");
 	});
@@ -199,6 +201,24 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 	test("refuses an unknown schemaVersion (migration boundary, fail closed)", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 999 });
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
+		// The next version is also unreadable by this build, so a writer that
+		// predates v5 cannot normalize and overwrite a v5 provenance record.
+		expect(() =>
+			parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: LANE_JOB_SCHEMA_VERSION + 1 })),
+		).toThrow(/schemaVersion/);
+	});
+
+	test("reads a version-4 record and preserves lane landing provenance in version 5", () => {
+		const raw = JSON.stringify({
+			...record(),
+			schemaVersion: 4,
+			integrationRef: "dev",
+			integrationUrl: "https://example.test/project.git",
+		});
+		const parsed = parseLaneJobRecord(raw);
+		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(parsed.integrationRef).toBe("dev");
+		expect(parsed.integrationUrl).toBe("https://example.test/project.git");
 	});
 
 	test("reads a version-1 record as version 4 without repository metadata", () => {

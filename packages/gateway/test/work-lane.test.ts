@@ -284,9 +284,9 @@ test("#934 absent owner records a discoverable routing failure without public fa
 	expect(f.job().holdEvents![0]).toMatchObject({ routing: "no_target", owner: null, routingFailure: "owner_missing" });
 	// Check the actual storage boundary, not the parser's normalized version.
 	const stored = JSON.parse(f.db.work.laneJobJson(f.job().jobId)!);
-	expect(stored.schemaVersion).toBe(4);
+	expect(stored.schemaVersion).toBe(5);
 	const upgraded = parseLaneJobRecord(JSON.stringify({ ...stored, schemaVersion: 3 }));
-	expect(upgraded.schemaVersion).toBe(4);
+	expect(upgraded.schemaVersion).toBe(5);
 	expect(upgraded.holdEvents).toEqual(stored.holdEvents);
 	expect(f.db.core.collectOpenWork("all").work.laneJobs[0]!.holdEvents).toEqual(f.job().holdEvents);
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);

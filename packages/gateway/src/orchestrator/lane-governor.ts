@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { constants, existsSync, lstatSync, realpathSync, rmSync, type Stats, statfsSync, statSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readFile, readlink, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { acquirePathGuard, type PathGuard } from "@gajae-gateway/home";
 import type { LogLevel } from "@gajae-gateway/log";
 import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol";
@@ -229,6 +229,7 @@ export class LaneGovernor {
 	readonly #statfs: NonNullable<LaneGovernorOptions["statfs"]>;
 	#laneDiskSnapshot: LaneDiskSnapshot | null = null;
 	#reclaimPass: Promise<number> | undefined;
+	#fenceRecoveryPass: Promise<number> | undefined;
 	readonly #reclaimMemo = new Map<
 		string,
 		{ readonly snapshotKey: string; readonly retryAt: number; readonly outcome: ReclaimOutcome }
@@ -548,9 +549,74 @@ export class LaneGovernor {
 		return task;
 	}
 
+	/** Restores modes journaled by an interrupted fence before any resume or reclaim step. */
+	recoverFenceJournals(): Promise<number> {
+		if (this.#stopped || this.#laneRoot === undefined) return Promise.resolve(0);
+		if (this.#fenceRecoveryPass) return this.#fenceRecoveryPass;
+		const task = this.#recoverFenceJournals();
+		this.#fenceRecoveryPass = task;
+		this.#mutations.add(task);
+		void task.then(
+			() => {
+				this.#mutations.delete(task);
+				if (this.#fenceRecoveryPass === task) this.#fenceRecoveryPass = undefined;
+			},
+			() => {
+				this.#mutations.delete(task);
+				if (this.#fenceRecoveryPass === task) this.#fenceRecoveryPass = undefined;
+			},
+		);
+		return task;
+	}
+
+	async #recoverFenceJournals(): Promise<number> {
+		const laneRoot = this.#laneRoot;
+		if (!laneRoot) return 0;
+		const directory = reclaimFenceJournalDirectory(laneRoot);
+		let entries: string[];
+		try {
+			entries = await readdir(directory);
+		} catch (error) {
+			if (isMissingPath(error)) return 0;
+			throw error;
+		}
+		let restored = 0;
+		let failure: string | undefined;
+		for (const entry of entries) {
+			if (!entry.endsWith(RECLAIM_FENCE_JOURNAL_SUFFIX)) continue;
+			const stem = entry.slice(0, -RECLAIM_FENCE_JOURNAL_SUFFIX.length);
+			const name = managedLaneNameFromDirectory(stem);
+			if (name === undefined) continue;
+			const worktreePath = managedLaneWorktreePath(laneRoot, name);
+			const journalPath = join(directory, entry);
+			const outcome = await this.#port.runExclusive(workSessionKey(name), async () => {
+				if (this.#stopped) return "stopped" as const;
+				return restoreFenceJournal(journalPath, worktreePath);
+			});
+			if (outcome === "stopped") break;
+			if (outcome === "missing") continue;
+			if (outcome === "invalid") {
+				this.#log(`lane_reclaim_fence_journal_invalid name=${name}`, "error");
+				failure ??= `lane ${name} has an invalid worktree fence journal`;
+				continue;
+			}
+			if (outcome === "failed") {
+				this.#log(`lane_reclaim_fence_restore_failed name=${name}`, "warn");
+				failure ??= `lane ${name} worktree fence restore failed`;
+				continue;
+			}
+			this.#log(`lane_reclaim_fence_restored name=${name}`, "info");
+			restored++;
+		}
+		if (failure !== undefined) throw new Error(failure);
+		return restored;
+	}
+
 	async #reclaimTerminalWorktrees(now: number): Promise<number> {
 		const laneRoot = this.#laneRoot;
 		if (!laneRoot || this.#stopped) return 0;
+		await this.recoverFenceJournals();
+		if (this.#stopped) return 0;
 		const lanesPath = join(laneRoot, "lanes");
 		const eligiblePaths: string[] = [];
 		const seenNames = new Set<string>();
@@ -806,7 +872,8 @@ export class LaneGovernor {
 						// tracked file while assume-unchanged/skip-worktree hides it from Git
 						// status; the atomic path cutover makes path-based writes fail, and the
 						// post-move raw scan re-checks the bytes underneath the quarantined path.
-						const fenced = await fenceWorktreeWrites(worktreePath);
+						const fenceJournalPath = reclaimFenceJournalPath(laneRoot, worktreePath);
+						const fenced = await fenceWorktreeWrites(worktreePath, fenceJournalPath);
 						if (fenced === undefined) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=worktree_fence_failed`, "warn");
 							return skipped;
@@ -984,7 +1051,9 @@ export class LaneGovernor {
 									);
 								}
 							}
-							await restoreWorktreeWrites(fenced);
+							const restored = await restoreWorktreeWrites(fenced);
+							if (restored) await removeFenceJournal(fenceJournalPath);
+							else this.#log(`lane_reclaim_failed name=${name} reason=worktree_fence_restore_failed`, "error");
 						}
 					} finally {
 						if (guard?.ok) await guard.release();
@@ -2104,23 +2173,197 @@ function reclaimQuarantinePath(worktreePath: string): string {
 	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim`);
 }
 
+const RECLAIM_FENCE_DIRECTORY = "reclaim-fences";
+const RECLAIM_FENCE_JOURNAL_SUFFIX = ".json";
+const RECLAIM_FENCE_JOURNAL_VERSION = 1;
+
+function reclaimFenceJournalDirectory(laneRoot: string): string {
+	return join(resolve(laneRoot), RECLAIM_FENCE_DIRECTORY);
+}
+
+function reclaimFenceJournalPath(laneRoot: string, worktreePath: string): string {
+	return join(reclaimFenceJournalDirectory(laneRoot), `${basename(worktreePath)}${RECLAIM_FENCE_JOURNAL_SUFFIX}`);
+}
+
+function managedLaneNameFromDirectory(directoryName: string): string | undefined {
+	if (directoryName.length === 0 || directoryName.length % 2 !== 0 || !/^[0-9a-f]+$/.test(directoryName))
+		return undefined;
+	const name = Buffer.from(directoryName, "hex").toString("utf8");
+	if (Buffer.from(name, "utf8").toString("hex") !== directoryName) return undefined;
+	return /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ? name : undefined;
+}
+
 type FencedWorktreeFile = {
+	readonly path: string;
+	readonly relativePath: string;
+	readonly mode: number;
+	readonly dev: number;
+	readonly ino: number;
+};
+
+type FenceJournalEntry = {
 	readonly path: string;
 	readonly mode: number;
 	readonly dev: number;
 	readonly ino: number;
 };
 
+type FenceJournal = {
+	readonly worktreePath: string;
+	readonly entries: readonly FenceJournalEntry[];
+};
+
+function parseFenceJournal(raw: string): FenceJournal | undefined {
+	let value: unknown;
+	try {
+		value = JSON.parse(raw);
+	} catch {
+		return undefined;
+	}
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return undefined;
+	const record = value as Record<string, unknown>;
+	if (record.version !== RECLAIM_FENCE_JOURNAL_VERSION) return undefined;
+	if (typeof record.worktreePath !== "string" || !isAbsolute(record.worktreePath)) return undefined;
+	if (!Array.isArray(record.entries)) return undefined;
+	const entries: FenceJournalEntry[] = [];
+	for (const item of record.entries) {
+		if (typeof item !== "object" || item === null || Array.isArray(item)) return undefined;
+		const entry = item as Record<string, unknown>;
+		if (typeof entry.path !== "string" || entry.path.length === 0 || isAbsolute(entry.path)) return undefined;
+		if (
+			typeof entry.mode !== "number" ||
+			!Number.isInteger(entry.mode) ||
+			entry.mode < 0 ||
+			entry.mode > 0o777 ||
+			typeof entry.dev !== "number" ||
+			!Number.isFinite(entry.dev) ||
+			entry.dev < 0 ||
+			typeof entry.ino !== "number" ||
+			!Number.isFinite(entry.ino) ||
+			entry.ino < 0
+		)
+			return undefined;
+		entries.push({ path: entry.path, mode: entry.mode, dev: entry.dev, ino: entry.ino });
+	}
+	return { worktreePath: record.worktreePath, entries };
+}
+
+async function syncDirectory(path: string): Promise<void> {
+	try {
+		const handle = await open(path, "r");
+		try {
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+	} catch (error) {
+		const code = (error as NodeJS.ErrnoException).code;
+		if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EISDIR" && code !== "EPERM") throw error;
+	}
+}
+
+async function writeFenceJournal(
+	journalPath: string,
+	worktreePath: string,
+	files: readonly FencedWorktreeFile[],
+): Promise<void> {
+	const directory = dirname(journalPath);
+	const tempPath = `${journalPath}.tmp`;
+	await mkdir(directory, { recursive: true, mode: 0o700 });
+	try {
+		const handle = await open(tempPath, "w", 0o600);
+		try {
+			await handle.writeFile(
+				JSON.stringify({
+					version: RECLAIM_FENCE_JOURNAL_VERSION,
+					worktreePath,
+					entries: files.map((file) => ({
+						path: file.relativePath,
+						mode: file.mode,
+						dev: file.dev,
+						ino: file.ino,
+					})),
+				}),
+				"utf8",
+			);
+			await handle.sync();
+		} finally {
+			await handle.close();
+		}
+		await rename(tempPath, journalPath);
+		try {
+			await syncDirectory(directory);
+		} catch (error) {
+			await rm(journalPath, { force: true }).catch(() => undefined);
+			throw error;
+		}
+	} catch (error) {
+		await rm(tempPath, { force: true }).catch(() => undefined);
+		throw error;
+	}
+}
+
+async function removeFenceJournal(journalPath: string): Promise<void> {
+	try {
+		await rm(journalPath, { force: true });
+	} catch {
+		/* Best-effort cleanup after the original modes were restored. */
+	}
+}
+
+function resolveFenceJournalEntryPath(root: string, relativePath: string): string | undefined {
+	if (relativePath.length === 0 || isAbsolute(relativePath)) return undefined;
+	const resolvedRoot = resolve(root);
+	const target = resolve(resolvedRoot, relativePath);
+	const prefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`;
+	return target.startsWith(prefix) ? target : undefined;
+}
+
+async function restoreFenceJournal(
+	journalPath: string,
+	worktreePath: string,
+): Promise<"missing" | "restored" | "failed" | "invalid"> {
+	let raw: string;
+	try {
+		raw = await readFile(journalPath, "utf8");
+	} catch (error) {
+		return isMissingPath(error) ? "missing" : "failed";
+	}
+	const journal = parseFenceJournal(raw);
+	if (journal === undefined) return "invalid";
+	if (resolve(journal.worktreePath) !== resolve(worktreePath)) return "invalid";
+	const quarantinePath = reclaimQuarantinePath(worktreePath);
+	const root = existsSync(worktreePath) ? worktreePath : existsSync(quarantinePath) ? quarantinePath : undefined;
+	if (root === undefined) {
+		await removeFenceJournal(journalPath);
+		return "restored";
+	}
+	const targets: FencedWorktreeFile[] = [];
+	for (const entry of journal.entries) {
+		const path = resolveFenceJournalEntryPath(root, entry.path);
+		if (path === undefined) return "invalid";
+		targets.push({ path, relativePath: entry.path, mode: entry.mode, dev: entry.dev, ino: entry.ino });
+	}
+	if (!(await restoreWorktreeWrites(targets))) return "failed";
+	await removeFenceJournal(journalPath);
+	return "restored";
+}
+
 /**
  * Removes write permission from every regular file under the worktree as a
  * best-effort pre-filter before the atomic path cutover and post-move raw scan.
- * A same-UID writer can still chmod, so this is not the exclusion boundary.
- * Returns undefined when any entry cannot be fenced or changes underneath us;
- * callers retain the worktree instead of trusting Git status.
+ * A durable journal of affected identities and original modes is persisted
+ * before the first chmod, so process death during the mutation cannot leave a
+ * resumable lane read-only. A same-UID writer can still chmod, so this is not
+ * the exclusion boundary. Returns undefined when any entry cannot be fenced or
+ * changes underneath us; callers retain the worktree instead of trusting Git
+ * status.
  */
-async function fenceWorktreeWrites(root: string): Promise<FencedWorktreeFile[] | undefined> {
+async function fenceWorktreeWrites(root: string, journalPath: string): Promise<FencedWorktreeFile[] | undefined> {
 	const budget = new ReclaimWorktreeBudget();
 	const fenced: FencedWorktreeFile[] = [];
+	const touched: FencedWorktreeFile[] = [];
+	let journalWritten = false;
 	let completed = false;
 	budget.begin();
 	try {
@@ -2157,11 +2400,16 @@ async function fenceWorktreeWrites(root: string): Promise<FencedWorktreeFile[] |
 					const opened = await budget.race(handle.stat());
 					if (!opened.isFile() || !statIdentityMatches(opened, stat)) return undefined;
 					const originalMode = opened.mode & 0o777;
-					const fencedMode = originalMode & ~0o222;
-					fenced.push({ path: abs, mode: originalMode, dev: opened.dev, ino: opened.ino });
-					if (fencedMode !== originalMode) await budget.race(handle.chmod(fencedMode));
-					const after = await budget.race(handle.stat());
-					if (!after.isFile() || !statIdentityMatches(opened, after) || (after.mode & 0o222) !== 0) return undefined;
+					if ((originalMode & 0o222) === 0) continue;
+					const relativePath = relative(resolvedRoot, abs);
+					if (
+						relativePath.length === 0 ||
+						isAbsolute(relativePath) ||
+						relativePath === ".." ||
+						relativePath.startsWith(`..${sep}`)
+					)
+						return undefined;
+					fenced.push({ path: abs, relativePath, mode: originalMode, dev: opened.dev, ino: opened.ino });
 				} catch (error) {
 					if (error instanceof ReclaimWorktreeBudgetExhausted) {
 						timedOut = true;
@@ -2176,18 +2424,54 @@ async function fenceWorktreeWrites(root: string): Promise<FencedWorktreeFile[] |
 				}
 			}
 		}
+		if (fenced.length === 0) {
+			completed = true;
+			return fenced;
+		}
+		if (existsSync(journalPath)) return undefined;
+		await writeFenceJournal(journalPath, resolvedRoot, fenced);
+		journalWritten = true;
+		for (const file of fenced) {
+			let handle: Awaited<ReturnType<typeof open>> | undefined;
+			let timedOut = false;
+			touched.push(file);
+			try {
+				handle = await budget.race(open(file.path, WORKTREE_READ_FLAGS), (late) => late.close().catch(() => undefined));
+				const opened = await budget.race(handle.stat());
+				if (!opened.isFile() || !statIdentityMatches(opened, file) || (opened.mode & 0o777) !== file.mode)
+					return undefined;
+				await budget.race(handle.chmod(file.mode & ~0o222));
+				const after = await budget.race(handle.stat());
+				if (!after.isFile() || !statIdentityMatches(opened, after) || (after.mode & 0o222) !== 0) return undefined;
+			} catch (error) {
+				if (error instanceof ReclaimWorktreeBudgetExhausted) {
+					timedOut = true;
+					throw error;
+				}
+				return undefined;
+			} finally {
+				if (handle !== undefined) {
+					if (timedOut) void handle.close().catch(() => undefined);
+					else await handle.close().catch(() => undefined);
+				}
+			}
+		}
 		completed = true;
 		return fenced;
 	} catch {
 		return undefined;
 	} finally {
 		budget.end();
-		if (!completed) await restoreWorktreeWrites(fenced);
+		if (!completed) {
+			const restored = await restoreWorktreeWrites(touched);
+			if (journalWritten && restored) await removeFenceJournal(journalPath);
+		}
 	}
 }
 
 /** Best-effort restoration of original file modes when a fenced worktree is retained. */
-async function restoreWorktreeWrites(fenced: readonly FencedWorktreeFile[]): Promise<void> {
+async function restoreWorktreeWrites(fenced: readonly FencedWorktreeFile[]): Promise<boolean> {
+	let complete = true;
 	for (const file of fenced) {
 		let handle: Awaited<ReturnType<typeof open>> | undefined;
 		try {
@@ -2195,12 +2479,15 @@ async function restoreWorktreeWrites(fenced: readonly FencedWorktreeFile[]): Pro
 			const stat = await handle.stat();
 			if (!stat.isFile() || !statIdentityMatches(stat, file)) continue;
 			if ((stat.mode & 0o777) !== file.mode) await handle.chmod(file.mode);
-		} catch {
-			/* Missing or replaced entries are not touched; removal may have completed. */
+		} catch (error) {
+			const code = (error as NodeJS.ErrnoException | undefined)?.code;
+			/* Missing or replaced entries are resolved without touching them. */
+			if (code !== "ENOENT" && code !== "ENOTDIR" && code !== "ELOOP" && code !== "EISDIR") complete = false;
 		} finally {
 			if (handle !== undefined) await handle.close().catch(() => undefined);
 		}
 	}
+	return complete;
 }
 
 /**

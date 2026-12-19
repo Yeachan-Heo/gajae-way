@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { type ChatMessagePayload, type OriginRef, originKey as originKeyOf } from "@gajae-gateway/protocol";
+import {
+	type ChatMessagePayload,
+	isChatPlatform,
+	type OriginRef,
+	originKey as originKeyOf,
+} from "@gajae-gateway/protocol";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import type { LaneDiskSnapshot } from "../orchestrator/lane-governor";
 import type { Store } from "../store";
@@ -24,7 +29,11 @@ export function reconcileLaneDiskAlert(options: {
 	readonly log?: (line: string) => void;
 	readonly now?: () => Date;
 }): ChatMessagePayload | undefined {
-	const { database, disk, owner } = options;
+	const { database, disk } = options;
+	// Chat adapters reject origins for non-chat platforms (loopback, monitor,
+	// work); latching one as alerted would suppress delivery after the owner
+	// target is corrected during the same incident.
+	const owner = options.owner !== undefined && isChatPlatform(options.owner.platform) ? options.owner : undefined;
 	if (!disk) return undefined;
 	const core = database.core;
 	if (!disk.lowFreeDisk) {

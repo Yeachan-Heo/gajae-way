@@ -56,11 +56,13 @@ export class LaneJobError extends Error {
  * Wire/storage version of the persisted LaneJobRecord. Version 2 added the
  * optional repository identity; version 3 adds the managed repository path;
  * version 4 records terminal-worktree reclamation and prevents older writers
- * from silently dropping private hold receipts. Earlier records remain
- * readable without newer fields.
+ * from silently dropping private hold receipts; version 5 records the lane's
+ * integration provenance (`integrationRef`/`integrationUrl`) so a pre-v5
+ * writer refuses the record instead of normalizing it and dropping the
+ * landing-proof fields. Earlier records remain readable without newer fields.
  */
-export const LANE_JOB_SCHEMA_VERSION = 4 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 5 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";

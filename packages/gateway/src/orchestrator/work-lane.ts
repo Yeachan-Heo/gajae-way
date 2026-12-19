@@ -4946,6 +4946,8 @@ export class WorkLaneManager {
 		});
 	}
 	async #recover(): Promise<void> {
+		await this.#options.lanes.recoverFenceJournals();
+		if (this.#stopped) return;
 		this.#db.reconcileLaneReportSources();
 		for (const row of this.#db.work.laneJobRows()) {
 			if (this.#stopped) return;
