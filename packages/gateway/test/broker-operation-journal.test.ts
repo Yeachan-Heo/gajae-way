@@ -1824,6 +1824,69 @@ test("a new close names the endpoint authority the broker lists for exactly that
 	]);
 });
 
+test("a new close follows the lookup's continuation cursors to exhaustion before closing", async () => {
+	const { authority, repo } = await setup();
+	const store = required(database, "database");
+	await createOwnedSessionFixture(store, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	const closeAuthority = fakeCloseAuthority("sdk-1");
+	const calls: Array<{ op: unknown; input: unknown }> = [];
+	const port = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async (args) => {
+			const op = args[args.indexOf("--op") + 1];
+			const input = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as Record<string, unknown>;
+			calls.push({ op, input });
+			if (op === "session.list") {
+				if ("resolveSessionId" in input)
+					return ok({
+						sessions: [{ sessionId: "sdk-1", ...closeAuthority }],
+						continuationCursor: "cursor-1",
+					});
+				if (input.cursor === "cursor-1")
+					return ok({ sessions: [{ sessionId: "sdk-other" }], continuationCursor: "cursor-2" });
+				if (input.cursor === "cursor-2") return ok({ sessions: [] });
+				throw new Error(`unexpected session.list input ${JSON.stringify(input)}`);
+			}
+			if (op === "session.close") return ok({ closed: true });
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+
+	await port.close({ sessionId: "sdk-1", repo });
+
+	expect(calls).toEqual([
+		{ op: "session.list", input: { resolveSessionId: "sdk-1" } },
+		{ op: "session.list", input: { cursor: "cursor-1" } },
+		{ op: "session.list", input: { cursor: "cursor-2" } },
+		{ op: "session.close", input: { sessionId: "sdk-1", ...closeAuthority } },
+	]);
+});
+
+test("a close fails before journaling when the lookup's continuation cursor repeats", async () => {
+	const { authority, repo } = await setup();
+	const store = required(database, "database");
+	await createOwnedSessionFixture(store, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	let lookups = 0;
+	const port = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async (args) => {
+			if (!args.includes("session.list")) throw new Error(`unexpected command ${args.join(" ")}`);
+			lookups++;
+			return ok({ sessions: [], continuationCursor: "cursor-repeated" });
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+
+	await expect(port.close({ sessionId: "sdk-1", repo })).rejects.toBeInstanceOf(GjcCliError);
+	expect(lookups).toBe(2);
+	expect(store.bindings.brokerOperation(authority, "session.close", "sdk-1")).toBeUndefined();
+});
+
 test("a close is sent unbound when the broker lists no usable endpoint authority for the session", async () => {
 	const { authority, repo } = await setup();
 	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });

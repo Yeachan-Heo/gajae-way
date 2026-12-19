@@ -2285,24 +2285,33 @@ export class BrokerSessionPort implements SessionPort {
 	 * sent unbound and the broker answers for the session as it finds it.
 	 */
 	async #closeTarget(sessionId: string): Promise<{ readonly gone: boolean; readonly authority?: CloseAuthority }> {
-		const listed = parseEnvelope<{ sessions?: unknown }>(
-			await this.#cli(
-				[
-					"sdk",
-					"session",
-					"raw",
-					"global",
-					"--op",
-					"session.list",
-					"--json-input",
-					JSON.stringify({ resolveSessionId: sessionId }),
-				],
-				{ timeoutMs: 10_000 },
-			),
-			"session.list",
-		);
-		const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
-		const row = sessions.map(recordOf).find((session) => session?.sessionId === sessionId);
+		// A cursor returned by session.list pins one of gjc's bounded pagination
+		// cursors (32, 15-minute TTL) until a later page consumes it. Follow every
+		// continuation to exhaustion before closing so repeated lookups cannot
+		// exhaust the broker's cursor capacity.
+		let row: Record<string, unknown> | undefined;
+		let input: Record<string, unknown> = { resolveSessionId: sessionId };
+		const seenCursors = new Set<string>();
+		for (let pages = 1; ; pages++) {
+			const listed = parseEnvelope<{ sessions?: unknown; continuationCursor?: unknown }>(
+				await this.#cli(
+					["sdk", "session", "raw", "global", "--op", "session.list", "--json-input", JSON.stringify(input)],
+					{ timeoutMs: 10_000 },
+				),
+				"session.list",
+			);
+			const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+			for (const candidate of sessions.map(recordOf)) {
+				if (row === undefined && candidate?.sessionId === sessionId) row = candidate;
+			}
+			const next = typeof listed?.continuationCursor === "string" ? listed.continuationCursor : undefined;
+			if (!next) break;
+			if (seenCursors.has(next))
+				throw new GjcCliError("gjc sdk session.list returned a repeated continuation cursor", 0, "");
+			if (pages >= 1_000) throw new GjcCliError("gjc sdk session.list exceeded 1000 pages during close lookup", 0, "");
+			seenCursors.add(next);
+			input = { cursor: next };
+		}
 		if (row?.terminal === true && row.live === false && row.terminalUncertain !== true && row.ambiguous !== true)
 			return { gone: true };
 		const endpointGeneration = row?.endpointGeneration;
