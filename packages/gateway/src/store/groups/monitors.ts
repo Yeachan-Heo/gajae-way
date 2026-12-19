@@ -100,6 +100,40 @@ export interface RecentMonitorFailureRow {
 	readonly failed_at: string;
 }
 
+/** 24-hour first-attempt monitor bind failure summary for census/ops reporting. */
+export interface MonitorFirstAttemptBindSummary {
+	readonly totalEvents: number;
+	readonly firstAttemptFailures: number;
+	readonly byOperation: Readonly<Record<string, number>>;
+	readonly byCliSubcommand: Readonly<Record<string, number>>;
+}
+
+const MONITOR_FIRST_ATTEMPT_BIND_SCAN_LIMIT = 5000;
+
+function monitorFailureMetadata(detail: string): Record<string, unknown> | undefined {
+	const end = detail.lastIndexOf("}");
+	if (end < 2) return undefined;
+	let start = detail.lastIndexOf("{", end);
+	while (start >= 0) {
+		try {
+			const parsed = JSON.parse(detail.slice(start, end + 1));
+			if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+				const record = parsed as Record<string, unknown>;
+				if (typeof record.phase === "string" && typeof record.attempt === "number") return record;
+			}
+		} catch {
+			// Truncated or non-JSON detail: keep scanning for the trailing metadata object.
+		}
+		if (start === 0) break;
+		start = detail.lastIndexOf("{", start - 1);
+	}
+	return undefined;
+}
+
+function sortedCounts(counts: Record<string, number>): Record<string, number> {
+	return Object.fromEntries(Object.entries(counts).sort(([left], [right]) => left.localeCompare(right)));
+}
+
 export interface MonitorFailureOptions {
 	readonly protocolFailure?: Pick<MonitorProtocolFailureRecord, "reason" | "responseByteLength" | "responseEntryCount">;
 }
@@ -1452,6 +1486,45 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				)
 				.get(eventId) as MonitorFailureRow | null) ?? undefined
 		);
+	}
+
+	firstAttemptBindSummary(windowStart: string, windowEnd: string): MonitorFirstAttemptBindSummary {
+		const totalEvents =
+			(
+				this.#db
+					.prepare(
+						"SELECT COUNT(*) AS count FROM monitor_events WHERE fired_at >= ? AND fired_at <= ? AND stage <> 'skipped'",
+					)
+					.get(windowStart, windowEnd) as { count: number } | null
+			)?.count ?? 0;
+		const rows = this.#db
+			.prepare(
+				"SELECT event_id, detail FROM monitor_failures WHERE failed_at >= ? AND failed_at <= ? AND code = 'session_bind_failed' ORDER BY failed_at DESC, rowid DESC, event_id DESC LIMIT ?",
+			)
+			.all(windowStart, windowEnd, MONITOR_FIRST_ATTEMPT_BIND_SCAN_LIMIT) as Array<{
+			event_id: string;
+			detail: string;
+		}>;
+		const failedEvents = new Set<string>();
+		const byOperation: Record<string, number> = {};
+		const byCliSubcommand: Record<string, number> = {};
+		for (const row of rows) {
+			if (failedEvents.has(row.event_id)) continue;
+			const metadata = monitorFailureMetadata(row.detail);
+			if (metadata?.phase !== "bind" || metadata.attempt !== 1) continue;
+			failedEvents.add(row.event_id);
+			const operation = typeof metadata.operation === "string" && metadata.operation ? metadata.operation : "unknown";
+			const cliSubcommand =
+				typeof metadata.cliSubcommand === "string" && metadata.cliSubcommand ? metadata.cliSubcommand : "unknown";
+			byOperation[operation] = (byOperation[operation] ?? 0) + 1;
+			byCliSubcommand[cliSubcommand] = (byCliSubcommand[cliSubcommand] ?? 0) + 1;
+		}
+		return {
+			totalEvents,
+			firstAttemptFailures: failedEvents.size,
+			byOperation: sortedCounts(byOperation),
+			byCliSubcommand: sortedCounts(byCliSubcommand),
+		};
 	}
 
 	recentFailures(limit: number): RecentMonitorFailureRow[] {
