@@ -98,9 +98,13 @@ export interface RecoveryCursorState {
 	readonly deadLetterDigest: Readonly<Record<string, RecoveryDeadLetterDigest>>;
 	/** Monotonic allocator for the `seq` fields above. */
 	readonly sequence: number;
+	/** Inode of the gateway database seen at the last cursor write; detects operator restore. */
+	readonly gatewayDbIdentity?: string;
+	/** Parents whose as-yet undiscovered threads need the full replay lookback. */
+	readonly restoredThreadParents?: readonly string[];
 }
 
-export type RecoveryGateResult = "acked" | "duplicate" | "unavailable";
+export type RecoveryGateResult = "acked" | "declined" | "duplicate" | "unavailable";
 
 const EMPTY_STATE: RecoveryCursorState = {
 	recoveredThrough: {},
@@ -119,7 +123,10 @@ export function recoveryCursorPath(home: string = adapterHome()): string {
 /** Snowflake-keyed in-flight/acked gate shared by the live and recovery send paths. */
 export class RecoveryGate {
 	readonly #pending = new Map<string, Promise<RecoveryGateResult>>();
-	readonly #acked = new Set<string>();
+	// An outbox completion write may fail after acknowledgement. Retain the
+	// disposition so retrying the write cannot charge a decline to the quota.
+	readonly #acked = new Map<string, "acked" | "declined">();
+	#generation = 0;
 
 	constructor(readonly limit = 10_000) {
 		if (!Number.isSafeInteger(limit) || limit < 1) throw new Error("recovery gate limit must be a positive integer");
@@ -134,14 +141,17 @@ export class RecoveryGate {
 	join(messageId: string, attempt: () => Promise<RecoveryGateResult>): Promise<RecoveryGateResult> {
 		const pending = this.#pending.get(messageId);
 		if (pending) return pending;
-		if (this.#acked.has(messageId)) return Promise.resolve("duplicate");
+		const cached = this.#acked.get(messageId);
+		if (cached) return Promise.resolve(cached === "declined" ? cached : "duplicate");
+		const generation = this.#generation;
 		const attemptPromise = Promise.resolve()
 			.then(attempt)
 			.then(
 				(verdict) => {
 					this.#pending.delete(messageId);
-					if (verdict === "acked") {
-						this.#acked.add(messageId);
+					if (verdict === "acked" || verdict === "declined") {
+						if (generation !== this.#generation) return "unavailable";
+						this.#acked.set(messageId, verdict);
 						this.forgetBeyond(this.limit);
 					}
 					return verdict;
@@ -160,9 +170,15 @@ export class RecoveryGate {
 		return this.#acked.has(messageId);
 	}
 
+	/** Forget process-local acknowledgements after the gateway database is replaced. */
+	resetAcknowledged(): void {
+		this.#acked.clear();
+		this.#generation++;
+	}
+
 	/** Bounded memory: forget acked ids beyond the limit (least-recently added first). */
 	forgetBeyond(limit: number): void {
-		while (this.#acked.size > limit) this.#acked.delete(this.#acked.values().next().value as string);
+		while (this.#acked.size > limit) this.#acked.delete(this.#acked.keys().next().value as string);
 	}
 }
 
@@ -199,6 +215,10 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		// Never hand back a sequence below anything already stored, or fresh entries would
 		// collide with old ones and the retention order would be wrong after a restart.
 		sequence: Math.max(stored, ...seqs, 0),
+		...(typeof record.gatewayDbIdentity === "string" ? { gatewayDbIdentity: record.gatewayDbIdentity } : {}),
+		...(Array.isArray(record.restoredThreadParents)
+			? { restoredThreadParents: record.restoredThreadParents.filter((id): id is string => typeof id === "string") }
+			: {}),
 	};
 }
 
@@ -697,6 +717,21 @@ export function isPermanentDiscordUnreadable(error: unknown): boolean {
 		candidate?.status === 403 ||
 		candidate?.status === 404 ||
 		candidate?.httpStatus === 403 ||
+		candidate?.httpStatus === 404
+	);
+}
+
+/**
+ * A Discord response that proves the target no longer exists, as opposed to a
+ * permission problem the operator can repair. Replay verification terminalizes
+ * only these; access failures keep the intent retryable.
+ */
+export function isDefinitiveDiscordNotFound(error: unknown): boolean {
+	const candidate = error as { readonly code?: unknown; readonly status?: unknown; readonly httpStatus?: unknown };
+	return (
+		candidate?.code === 10_003 ||
+		candidate?.code === 10_008 ||
+		candidate?.status === 404 ||
 		candidate?.httpStatus === 404
 	);
 }

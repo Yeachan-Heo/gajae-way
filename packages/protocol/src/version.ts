@@ -22,6 +22,8 @@ export const CAPABILITIES = [
 	"chat.reactions",
 	/** Durable native image inputs on chat.send. */
 	"chat.images",
+	/** gateway.status reports the database generation identity for restore reconciliation. */
+	"gateway.status.databaseIdentity",
 	/** Continuous coverage tracking and inspection on monitors (continuousCoverage). */
 	"monitor.coverage",
 	/** Change-only fact suppression on monitor delivery (changeOnlyPolicy). */
