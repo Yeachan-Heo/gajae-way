@@ -371,11 +371,10 @@ test("schema 57 is a marker-only fence for operator-retry provenance", async () 
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 57").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toEqual({ present: 1 });
-		raw.exec("DELETE FROM schema_migrations WHERE version = 57");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 57");
 		raw.close();
 		const upgraded = await Store.open(path);
 		try {
-			expect(upgraded.schemaVersion).toBe(57);
 			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(upgraded.core.metaGet("monitor_operator_retry:event-1")).toBe("2030-01-01T00:00:00.000Z");
 		} finally {
@@ -427,7 +426,7 @@ test("schema 57 backfill preserves pointerless operator-retry provenance", async
 
 		const upgraded = await Store.open(path);
 		try {
-			expect(upgraded.schemaVersion).toBe(57);
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
 			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe("2030-12-01T00:45:00.000Z");
 			expect(upgraded.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
@@ -488,7 +487,7 @@ test("schema 57 backfill preserves interrupted pointerless retry after attempt i
 
 		const upgraded = await Store.open(path);
 		try {
-			expect(upgraded.schemaVersion).toBe(57);
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
 			const row = upgraded.monitors.eventGet(eventId);
 			expect(row).toBeDefined();
@@ -590,7 +589,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 
 		const upgraded = await Store.open(path);
 		try {
-			expect(upgraded.schemaVersion).toBe(57);
+			expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(upgraded.core.metaGet("monitor_retry_budget_upgrade_v1")).toBe("1");
 			expect(upgraded.core.metaGet(`monitor_operator_retry:${eventId}`)).toBe(baseRetryAt);
 			const row = upgraded.monitors.eventGet(eventId);
@@ -603,7 +602,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		try {
 			expect(
 				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-			).toEqual([[55], [56], [57]]);
+			).toEqual([[55], [56], [57], [59], [60]]);
 		} finally {
 			migrated.close();
 		}

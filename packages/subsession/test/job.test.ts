@@ -37,6 +37,40 @@ function record() {
 	});
 }
 
+test("#934 private hold receipts round-trip without granting continuation authority", () => {
+	const event = {
+		id: `lane-report-${"a".repeat(64)}`,
+		sequence: 1,
+		opRef: null,
+		at: NOW.toISOString(),
+		state: "awaiting_operator",
+		reason: "execution end unproven",
+		body: "Owner must reconcile execution before taking action.",
+		owner: null,
+		execution: "unproven",
+		observationActive: true,
+		nextAction: "Do not replay.",
+		routing: "no_target",
+		routingFailure: "owner_missing",
+	} as const;
+	const trackedId = `lane-report-${"b".repeat(64)}`;
+	const saved = { ...record(), state: "awaiting_operator", holdEvents: [event], holdReportIds: [trackedId] };
+	const parsed = parseLaneJobRecord(JSON.stringify(saved));
+	expect(parsed.holdEvents).toEqual([event]);
+	expect(parsed.holdReportIds).toEqual([trackedId]);
+	expect(planContinuation({ ...planInput(), record: parsed }).action).toBe("hold_for_operator");
+	for (const invalid of [
+		{ ...event, routing: "admitted", routingFailure: undefined },
+		{ ...event, body: "가".repeat(700) },
+		{ ...event, sequence: 0 },
+		{ ...event, id: "not-a-report" },
+	])
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdEvents: [invalid] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdEvents: [event, event] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdReportIds: [trackedId, trackedId] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdReportIds: ["not-a-report"] }))).toThrow();
+});
+
 function repo(overrides: Partial<RepositoryFacts> = {}): RepositoryFacts {
 	return {
 		headSha: undefined,
@@ -154,8 +188,9 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			repositoryPath: "/home/user/.gajaeway/repositories/lane-jobs",
 			now: () => NOW,
 		});
-		const parsed = parseLaneJobRecord(JSON.stringify(created));
-		expect(parsed.schemaVersion).toBe(3);
+		const parsed = parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 }));
+		expect(parsed.schemaVersion).toBe(4);
+		expect(parseLaneJobRecord(JSON.stringify(parsed))).toEqual(created);
 		expect(parsed.lane.repository).toBe("https://example.test/project.git");
 		expect(parsed.lane.repositoryPath).toBe("/home/user/.gajaeway/repositories/lane-jobs");
 	});
@@ -165,7 +200,7 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
 	});
 
-	test("reads a version-1 record as version 3 without repository metadata", () => {
+	test("reads a version-1 record without repository metadata", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 1 });
 		const parsed = parseLaneJobRecord(raw);
 		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
