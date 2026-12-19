@@ -17,13 +17,15 @@ export async function runBrokerAgentCommand(
 	if (verb === "status") return runStatus(options, config);
 	if (verb !== "provision") {
 		console.error(
-			"usage: broker-agent provision --mode force|update [--from DIR] [--lease-wait-ms N] | broker-agent status [--json]",
+			"usage: broker-agent provision --mode force|update [--from DIR] [--data-source DIR] [--lease-wait-ms N] | broker-agent status [--json]",
 		);
 		return 2;
 	}
 	const parsed = parseProvisionArgs(options);
 	if (!parsed) {
-		console.error("usage: broker-agent provision --mode force|update [--from DIR] [--lease-wait-ms N]");
+		console.error(
+			"usage: broker-agent provision --mode force|update [--from DIR] [--data-source DIR] [--lease-wait-ms N]",
+		);
 		return 2;
 	}
 	let lease: Lease;
@@ -44,6 +46,7 @@ export async function runBrokerAgentCommand(
 			home: config.home,
 			agentDir: config.gjc.agentDir,
 			source: resolveBrokerAgentSource(parsed.from),
+			...(parsed.dataSource === undefined ? {} : { dataSource: parsed.dataSource }),
 			mode: parsed.mode,
 			lease,
 			fault: dependencies.fault,
@@ -87,11 +90,17 @@ async function runStatus(args: readonly string[], config: GatewayConfig): Promis
 	return 0;
 }
 
-function parseProvisionArgs(
-	args: readonly string[],
-): { readonly mode: "force" | "update"; readonly from?: string; readonly leaseWaitMs: number } | undefined {
+function parseProvisionArgs(args: readonly string[]):
+	| {
+			readonly mode: "force" | "update";
+			readonly from?: string;
+			readonly dataSource?: string;
+			readonly leaseWaitMs: number;
+	  }
+	| undefined {
 	let mode: "force" | "update" | undefined;
 	let from: string | undefined;
+	let dataSource: string | undefined;
 	let leaseWaitMs = 0;
 	for (let index = 0; index < args.length; index++) {
 		const arg = args[index];
@@ -104,6 +113,10 @@ function parseProvisionArgs(
 			const value = args[++index];
 			if (!value || from !== undefined) return undefined;
 			from = value;
+		} else if (arg === "--data-source") {
+			const value = args[++index];
+			if (!value || dataSource !== undefined) return undefined;
+			dataSource = value;
 		} else if (arg === "--lease-wait-ms") {
 			const value = args[++index];
 			if (!value || !/^\d+$/.test(value)) return undefined;
@@ -111,7 +124,14 @@ function parseProvisionArgs(
 			if (!Number.isSafeInteger(leaseWaitMs)) return undefined;
 		} else return undefined;
 	}
-	return mode === undefined ? undefined : { mode, ...(from === undefined ? {} : { from }), leaseWaitMs };
+	return mode === undefined
+		? undefined
+		: {
+				mode,
+				...(from === undefined ? {} : { from }),
+				...(dataSource === undefined ? {} : { dataSource }),
+				leaseWaitMs,
+			};
 }
 
 async function acquireBrokerLease(home: string, waitMs: number): Promise<Lease> {

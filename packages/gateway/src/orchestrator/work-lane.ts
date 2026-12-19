@@ -2042,7 +2042,8 @@ export class WorkLaneManager {
 				throw isBrokerUnavailable(error) ? bindFailed(error) : error;
 			});
 		} catch (error) {
-			if (bindAttemptStarted) this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error));
+			if (bindAttemptStarted)
+				this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error), context.authorizationOwner);
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -4492,7 +4493,11 @@ export class WorkLaneManager {
 		name: string,
 		job: LaneJobRecord,
 		tx?: WriteTx,
-		hold: { holdReason?: string; runtime?: WorkAttemptRuntime } = {},
+		hold: {
+			holdReason?: string;
+			runtime?: WorkAttemptRuntime;
+			capturedOwner?: WorkAuthorizationOwner | null;
+		} = {},
 	): void {
 		const write = (inner: WriteTx) => {
 			const record = this.#recordHold(inner, name, job, hold);
@@ -4515,11 +4520,13 @@ export class WorkLaneManager {
 			report,
 			privateReportId,
 			holdReason,
+			capturedOwner,
 		}: {
 			runtime?: WorkAttemptRuntime;
 			report?: string;
 			privateReportId?: string;
 			holdReason?: string;
+			capturedOwner?: WorkAuthorizationOwner | null;
 		},
 	): LaneJobRecord {
 		const json = this.#db.work.laneJobJson(job.jobId);
@@ -4567,7 +4574,7 @@ export class WorkLaneManager {
 			}
 		}
 		runtime ??= last ? this.#attemptByOpRef(last.opRef) : undefined;
-		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : null;
+		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : (capturedOwner ?? null);
 		const sequence = existing?.sequence ?? (history.at(-1)?.sequence ?? 0) + 1;
 		const reportRef = `hold-${createHash("sha256")
 			.update(JSON.stringify([last?.opRef ?? null, job.state, sequence]))
@@ -4608,7 +4615,17 @@ export class WorkLaneManager {
 			};
 		}
 		let routing: "admitted" | "no_target" = privateReportId ? "admitted" : "no_target";
-		const laneOwnerMatches = owner?.kind === "lane" && this.#laneOwnerMatchesCurrent(owner.name, owner);
+		let laneOwnerMatches = false;
+		let laneParentState: LaneJobRecord["state"] | undefined;
+		if (owner?.kind === "lane" && this.#db.work.laneParentAvailable(owner.name)) {
+			try {
+				laneParentState = this.#job(owner.name)?.state;
+				if (laneParentState !== undefined) laneOwnerMatches = this.#laneOwnerMatchesCurrent(owner.name, owner);
+			} catch {
+				laneOwnerMatches = false;
+				laneParentState = undefined;
+			}
+		}
 		if (
 			!privateReportId &&
 			owner?.kind === "persona" &&
@@ -4651,8 +4668,8 @@ export class WorkLaneManager {
 			!privateReportId &&
 			owner?.kind === "lane" &&
 			laneOwnerMatches &&
-			this.#db.work.laneParentAvailable(owner.name) &&
-			!["awaiting_operator", "stalled"].includes(this.#job(owner.name)!.state)
+			laneParentState !== undefined &&
+			!["awaiting_operator", "stalled"].includes(laneParentState)
 		) {
 			// Private control evidence never falls back to the root's public chat.
 			this.#db.work.laneReportInsert(
@@ -4749,21 +4766,26 @@ export class WorkLaneManager {
 		};
 	}
 	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
-	#holdFailedBind(name: string, cause: string): void {
+	#holdFailedBind(name: string, cause: string, capturedOwner?: WorkAuthorizationOwner | null): void {
 		try {
 			const current = this.#job(name);
 			if (!current || current.attempts.length > 0) return;
 			if (current.state === "done" || current.state === "aborted" || current.state === "disposed") return;
 			const at = this.#at();
-			this.#putJob(name, {
-				...current,
-				state: "awaiting_operator",
-				updatedAt: at,
-				escalations: [
-					...current.escalations,
-					`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
-				].slice(-32),
-			});
+			this.#putJob(
+				name,
+				{
+					...current,
+					state: "awaiting_operator",
+					updatedAt: at,
+					escalations: [
+						...current.escalations,
+						`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
+					].slice(-32),
+				},
+				undefined,
+				{ capturedOwner },
+			);
 		} catch (error) {
 			console.error(
 				`work_bind_hold_write_failed name=${name} reason=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,

@@ -199,6 +199,48 @@ export class Store {
 	}
 
 	/**
+	 * Pre-write boundary for a bound steer: verify the row and source lane are
+	 * still eligible, then persist send intent disposal respects. Replays of a
+	 * row that already crossed this boundary are not fenced by later disposal.
+	 */
+	markSteerSendAttempted(
+		tx: WriteTx,
+		input: { readonly messageId: string; readonly originKey: string; readonly opRef: string },
+	): boolean {
+		const row = this.inbox.messageRow(input.messageId, input.originKey);
+		if (
+			row?.state !== "pending" ||
+			row.turn_role !== "steer" ||
+			row.turn_state !== "bound" ||
+			row.turn_op_ref !== input.opRef ||
+			this.bindings.isQuarantined("inbound", row.message_id)
+		)
+			return false;
+		const attempted = this.inbox.sendAttemptedForMessage(row.message_id, input.originKey) !== undefined;
+		if (!attempted && row.source === "lane_report" && this.work.isWorkLaneReportId(row.message_id)) {
+			let jobId = this.work.laneReportSourceJobId(row.message_id);
+			if (jobId === undefined) {
+				jobId = this.work.knownLaneReportSources().get(row.message_id);
+				if (jobId === undefined) {
+					this.bindings.quarantineUnprovenLaneReport(tx, row.message_id);
+					return false;
+				}
+				this.work.recordLaneReportSource(tx, row.message_id, jobId);
+			}
+			const sourceState = this.work.laneJobSourceState(jobId);
+			if (sourceState === "disposed") {
+				this.inbox.cancelPendingLaneReports(tx, [row.message_id]);
+				return false;
+			}
+			if (sourceState === "missing") {
+				this.bindings.quarantineUnprovenLaneReport(tx, row.message_id);
+				return false;
+			}
+		}
+		return this.inbox.markSteerSendAttempted(tx, input);
+	}
+
+	/**
 	 * Rebuild the work-attempt, lane-job and outbox projections from the journal alone. Rows that
 	 * already equal their latest journaled snapshot are left untouched; the counts are rows rewritten.
 	 */

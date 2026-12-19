@@ -598,6 +598,35 @@ export class InboxGroup {
 		);
 	}
 
+	/** Durable steer send intent: stamped at the pre-write fence so disposal cannot cancel a write that may have landed. */
+	markSteerSendAttempted(
+		tx: WriteTx,
+		input: {
+			readonly messageId: string;
+			readonly originKey: string;
+			readonly opRef: string;
+			readonly at?: string;
+		},
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					"UPDATE inbound_messages SET send_attempted_at = COALESCE(send_attempted_at, ?) WHERE message_id = ? AND origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND turn_op_ref = ?",
+				)
+				.run(tx, input.at ?? new Date().toISOString(), input.messageId, input.originKey, input.opRef).changes === 1
+		);
+	}
+
+	sendAttemptedForMessage(messageId: string, originKey: string): string | undefined {
+		return (
+			(
+				this.#db
+					.prepare("SELECT send_attempted_at FROM inbound_messages WHERE message_id = ? AND origin_key = ?")
+					.get(messageId, originKey) as { send_attempted_at: string | null } | null
+			)?.send_attempted_at ?? undefined
+		);
+	}
+
 	/**
 	 * Conversation-context ids a sent op owns: those its prompt claimed, its
 	 * trigger, and every steer attributed to it (with the original id of an edit).
@@ -817,7 +846,7 @@ export class InboxGroup {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE inbound_messages SET turn_role = NULL, turn_epoch = NULL, turn_state = NULL, turn_op_ref = NULL WHERE message_id = ? AND state = 'pending' AND turn_role = 'steer' AND turn_state = 'bound' AND turn_op_ref = ?",
+					"UPDATE inbound_messages SET turn_role = NULL, turn_epoch = NULL, turn_state = NULL, turn_op_ref = NULL, send_attempted_at = NULL, send_context_json = NULL WHERE message_id = ? AND state = 'pending' AND turn_role = 'steer' AND turn_state = 'bound' AND turn_op_ref = ?",
 				)
 				.run(tx, messageId, opRef).changes === 1
 		);
@@ -1074,7 +1103,7 @@ export class InboxGroup {
 		);
 	}
 
-	/** Pending lane-report rows whose trigger has not been sent and is not quarantined. */
+	/** Pending lane-report rows whose trigger or steer has not been sent and is not quarantined. */
 	pendingUnsubmittedLaneReportIds(): readonly string[] {
 		return (
 			this.#db
@@ -1091,7 +1120,7 @@ export class InboxGroup {
 
 	/**
 	 * Lane-report rows still eligible for disposal cancellation: unbound rows and
-	 * bound triggers whose send intent was never stamped.
+	 * bound triggers or steers whose send intent was never stamped.
 	 */
 	cancelableLaneReportIds(messageIds: readonly string[]): readonly string[] {
 		const ids = [...new Set(messageIds)];
@@ -1108,10 +1137,10 @@ export class InboxGroup {
 
 	/**
 	 * Persistently cancels pending lane-report rows for a disposed lane's hold
-	 * reports and attempt reports, including triggers already bound by a persona
-	 * consumer that has not yet stamped send intent. Marking them done and
-	 * finishing any unsubmitted bound trigger removes them from pending-origin
-	 * recovery and inbox dispatch and makes bindTurn/markSendAttempted reject them.
+	 * reports and attempt reports, including triggers or steers already bound by a
+	 * persona consumer that has not yet stamped send intent. Marking them done and
+	 * finishing any unsubmitted bound row removes them from pending-origin
+	 * recovery and inbox dispatch and makes bindTurn/markSendAttempted/steer fences reject them.
 	 */
 	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
 		const ids = [...new Set(messageIds)];

@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard, type SecretSources, secretSourcesFromEnv } from "../src/guard/secret-guard";
@@ -311,6 +312,73 @@ describe("exact values", () => {
 		now = 30_000;
 		expect(g.redact(rotated).counts).toEqual({ known_secret: 1 });
 		db.close();
+	});
+
+	test("configured operator dataSource credentials stay indexed when filtered from the broker database", () => {
+		const directory = tempDir("secret-guard-operator-");
+		const home = join(directory, "home");
+		const agentDir = join(directory, "broker-agent");
+		const operatorDataSource = join(directory, "operator-data-source");
+		mkdirSync(agentDir, { recursive: true });
+		mkdirSync(operatorDataSource, { recursive: true });
+		mkdirSync(homeLayout(home).brokerProvisionDir, { recursive: true });
+		writeFileSync(
+			homeLayout(home).brokerProvisionManifest,
+			JSON.stringify({
+				version: 3,
+				genId: "gen123",
+				source: join(directory, "operator-agent"),
+				dataSource: operatorDataSource,
+				agentDir,
+				entries: {},
+			}),
+		);
+		const brokerDb = new Database(join(agentDir, "agent.db"));
+		brokerDb.run(
+			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT)",
+		);
+		brokerDb
+			.query("INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, ?, ?)")
+			.run("github", "api_key", JSON.stringify({ token: "github-safe-token" }));
+		brokerDb.close();
+		const operatorToken = "Qm4Zp7Xc2Vn9Lk5Rt8Hb3Yw6Jf1Sd0Ga";
+		const operatorDb = new Database(join(operatorDataSource, "agent.db"));
+		operatorDb.run(
+			"CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT, credential_type TEXT, data TEXT)",
+		);
+		operatorDb
+			.query("INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, ?, ?)")
+			.run("anthropic", "oauth", JSON.stringify({ access: fake.opaque, refresh: operatorToken }));
+		operatorDb.close();
+		const sources = secretSourcesFromEnv({}, agentDir, home);
+		expect(sources.gjcDatabase).toBe(join(agentDir, "agent.db"));
+		expect(sources.operatorDatabase).toBe(join(operatorDataSource, "agent.db"));
+		let now = 0;
+		const g = new SecretGuard(sources, { now: () => now, log: () => {} });
+		const frame = {
+			v: "0.1",
+			type: "event",
+			event: "chat.message",
+			payload: {
+				turnId: "t",
+				origin: { platform: "slack", kind: "channel", conversationId: "C1" },
+				role: "assistant",
+				text: `source credential ${operatorToken}`,
+				final: true,
+			},
+		} as Frame;
+		const guarded = g.guardFrame(frame) as Extract<Frame, { type: "event" }>;
+		expect((guarded.payload as ChatMessagePayload).text).toBe("source credential [REDACTED:known_secret]");
+		expect(JSON.stringify(guarded)).not.toContain(operatorToken);
+		const rotated = "Bn7Kx2Qm9Wp4Zs6Vc1Lt8Hd3Rf5Gy0Ja";
+		const rotatedDb = new Database(join(operatorDataSource, "agent.db"));
+		rotatedDb
+			.query("UPDATE auth_credentials SET data = ? WHERE provider = 'anthropic'")
+			.run(JSON.stringify({ access: fake.opaque, refresh: rotated }));
+		rotatedDb.close();
+		expect(g.redact(rotated).counts).toEqual({});
+		now = 30_000;
+		expect(g.redact(rotated).counts).toEqual({ known_secret: 1 });
 	});
 
 	test("a missing agent.db or an unrelated database is not an error", () => {

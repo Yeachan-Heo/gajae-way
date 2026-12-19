@@ -9,7 +9,13 @@ import {
 import { DatabaseStartupError } from "./errors";
 import { JOURNAL_PROJECTIONS, type JournalEntity, journalSnapshotSql } from "./groups/journal";
 import type { WorkAttemptRuntime, WorkParent } from "./groups/work";
-import { collectKnownLaneReportSources, laneJobDatabaseId, validateWorkRuntime, workAssert, workAttemptReportId } from "./groups/work";
+import {
+	collectKnownLaneReportSources,
+	laneJobDatabaseId,
+	validateWorkRuntime,
+	workAssert,
+	workAttemptReportId,
+} from "./groups/work";
 
 export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | "get"> & {
 	all(...params: SQLQueryBindings[]): T[];
