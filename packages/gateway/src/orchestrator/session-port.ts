@@ -1535,7 +1535,13 @@ export class BrokerSessionPort implements SessionPort {
 			const host = await this.#inspectHost(input);
 			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
 			if ((await processCommand(host.pid)).outcome !== "gone") return false;
-			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])]);
+			const bindingStartedAt = binding.createdAt === undefined ? undefined : Date.parse(binding.createdAt);
+			return await hostWritersContained(
+				host.pid,
+				scope,
+				[binding.repo, ...(input.paths ?? [])],
+				Number.isFinite(bindingStartedAt) ? bindingStartedAt : undefined,
+			);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
@@ -3478,6 +3484,7 @@ async function hostWritersContained(
 	rootPid: number,
 	scopeToken: string,
 	protectedPaths: readonly string[],
+	bindingStartedAtMs?: number,
 ): Promise<boolean> {
 	try {
 		const args =
@@ -3520,15 +3527,22 @@ async function hostWritersContained(
 			// same-UID hosted writer is the writer this fence guards against.
 			if (ownUid !== undefined && row.uid !== ownUid) continue;
 			const environment = await processScopeState(row.pid, scopeToken);
-			if (environment === "match") return false;
 			if (environment === "gone") continue;
-			if (environment === "unreadable") return false;
+			if (environment === "inaccessible") {
+				// A same-UID process that predates this session binding cannot be a
+				// descendant of the session host; a newer inaccessible process leaves
+				// writer absence unproven.
+				if (await processPredatesBinding(row.pid, bindingStartedAtMs)) continue;
+				return false;
+			}
+			if (environment !== "clear") return false;
 			if (row.pid === process.pid) continue;
-			// A process that did not expose its environment (for example a
-			// non-dumpable user service) is still checked for retained cwd/open
-			// descriptors; EACCES on both hides an unrelated service.
+			// Inaccessible procfs inspection (for example EACCES from a same-UID
+			// non-dumpable process) is unknown, not proof that no writer remains.
 			const references = await processPathState(row.pid, pathPrefixes);
-			if (references === "match" || references === "unreadable") return false;
+			if (references === "gone" || references === "clear") continue;
+			if (references === "inaccessible" && (await processPredatesBinding(row.pid, bindingStartedAtMs))) continue;
+			return false;
 		}
 		return true;
 	} catch {
@@ -3537,6 +3551,34 @@ async function hostWritersContained(
 }
 
 type ProcessCheckState = "clear" | "match" | "gone" | "unreadable" | "inaccessible";
+
+export interface ProcessPathProbe {
+	readlink(path: string): Promise<string>;
+	readdir(path: string): Promise<string[]>;
+}
+
+/** Linux user-space clock ticks used by /proc/<pid>/stat starttime. */
+const LINUX_USER_HZ = 100;
+/** Tolerance when comparing kernel starttime-derived epochs with a stored binding timestamp. */
+const PROCESS_START_MARGIN_MS = 5_000;
+
+async function processPredatesBinding(pid: number, bindingStartedAtMs: number | undefined): Promise<boolean> {
+	if (process.platform !== "linux" || bindingStartedAtMs === undefined || !Number.isFinite(bindingStartedAtMs))
+		return false;
+	try {
+		const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+		const close = stat.lastIndexOf(")");
+		if (close < 0) return false;
+		const fields = stat.slice(close + 2).split(" ");
+		const startTicks = Number(fields[19]);
+		const bootMatch = /^btime\s+(\d+)/m.exec(await readFile("/proc/stat", "utf8"));
+		if (!Number.isFinite(startTicks) || !bootMatch) return false;
+		const startedAtMs = Number(bootMatch[1]) * 1000 + (startTicks * 1000) / LINUX_USER_HZ;
+		return startedAtMs + PROCESS_START_MARGIN_MS < bindingStartedAtMs;
+	} catch {
+		return false;
+	}
+}
 
 async function processScopeState(pid: number, scopeToken: string): Promise<ProcessCheckState> {
 	const expected = `${WORK_LANE_SCOPE_ENV}=${scopeToken}`;
@@ -3607,8 +3649,16 @@ async function processPathState(pid: number, pathPrefixes: readonly string[]): P
 	if (pathPrefixes.length === 0) return "clear";
 	if (process.platform === "darwin") return darwinProcessPathState(pid, pathPrefixes);
 	if (process.platform !== "linux") return "clear";
+	return await linuxProcessPathState(pid, pathPrefixes);
+}
+
+export async function linuxProcessPathState(
+	pid: number,
+	pathPrefixes: readonly string[],
+	probe: ProcessPathProbe = { readlink, readdir },
+): Promise<ProcessCheckState> {
 	try {
-		const cwd = await readlink(`/proc/${pid}/cwd`);
+		const cwd = await probe.readlink(`/proc/${pid}/cwd`);
 		if (pathMatchesPrefixes(cwd, pathPrefixes)) return "match";
 	} catch (error) {
 		if (isMissingProcessError(error)) return "gone";
@@ -3617,7 +3667,7 @@ async function processPathState(pid: number, pathPrefixes: readonly string[]): P
 	}
 	let descriptors: string[];
 	try {
-		descriptors = await readdir(`/proc/${pid}/fd`);
+		descriptors = await probe.readdir(`/proc/${pid}/fd`);
 	} catch (error) {
 		if (isMissingProcessError(error)) return "gone";
 		if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
@@ -3625,11 +3675,11 @@ async function processPathState(pid: number, pathPrefixes: readonly string[]): P
 	}
 	for (const descriptor of descriptors) {
 		try {
-			const target = await readlink(`/proc/${pid}/fd/${descriptor}`);
+			const target = await probe.readlink(`/proc/${pid}/fd/${descriptor}`);
 			if (pathMatchesPrefixes(target, pathPrefixes)) return "match";
 		} catch (error) {
 			if (isMissingProcessError(error)) continue;
-			if ((error as NodeJS.ErrnoException).code === "EACCES") continue;
+			if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
 			return "unreadable";
 		}
 	}

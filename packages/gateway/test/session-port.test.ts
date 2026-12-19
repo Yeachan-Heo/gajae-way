@@ -16,6 +16,7 @@ import {
 	CREATE_HOLD_BASE_MS,
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	linuxProcessPathState,
 	lsofReferencesProtectedPath,
 	MAX_POISONED_CREATE_ROTATIONS,
 	ModelNotSelectedError,
@@ -1502,6 +1503,48 @@ test("lsof path references detect retained cwd and descriptors under protected p
 	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/worktree-abc (deleted)"].join("\n"), [worktree])).toBe(
 		true,
 	);
+});
+
+test("linux procfs path inspection treats EACCES as inaccessible rather than writer-free", async () => {
+	const prefixes = ["/tmp/worktree-abc"];
+	const errno = (code: string) => Object.assign(new Error(code), { code });
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async () => {
+				throw errno("EACCES");
+			},
+			readdir: async () => [],
+		}),
+	).toBe("inaccessible");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async () => "/",
+			readdir: async () => {
+				throw errno("EACCES");
+			},
+		}),
+	).toBe("inaccessible");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async (path) => {
+				if (path === "/proc/42/fd/3") throw errno("EACCES");
+				return "/";
+			},
+			readdir: async () => ["3", "4"],
+		}),
+	).toBe("inaccessible");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async (path) => (path === "/proc/42/fd/4" ? "/tmp/worktree-abc/src/file.ts" : "/"),
+			readdir: async () => ["3", "4"],
+		}),
+	).toBe("match");
+	expect(
+		await linuxProcessPathState(42, prefixes, {
+			readlink: async () => "/tmp/home",
+			readdir: async () => ["3"],
+		}),
+	).toBe("clear");
 });
 
 test("reusing a pre-feature live host refreshes its principal credential via idle close and resume", async () => {

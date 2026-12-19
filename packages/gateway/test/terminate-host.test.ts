@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
@@ -591,6 +591,70 @@ test("hostWritersExcluded sees detached reparented descendants by scope and work
 		} finally {
 			await h.close();
 		}
+	}
+});
+
+test("hostWritersExcluded refuses inaccessible procfs rather than assuming no writer remains", async () => {
+	if (process.platform !== "linux") return;
+	const sessionId = "s-9";
+	const originKey = "work/task/non-dumpable-writer";
+	const dead = Bun.spawn(["/bin/sh", "-c", "exit 0"]);
+	await dead.exited;
+	const h = await harness(
+		() => dead.pid,
+		false,
+		undefined,
+		false,
+		{},
+		0,
+		(id) => (id === sessionId ? originKey : undefined),
+	);
+	let childPid = 0;
+	try {
+		await mkdir(h.repo, { recursive: true });
+		const target = join(h.repo, "uncommitted.txt");
+		await writeFile(target, "work\n");
+		const pidFile = join(h.home, "non-dumpable.pid");
+		const script = join(h.home, "non-dumpable.ts");
+		await writeFile(
+			script,
+			[
+				'import { dlopen, FFIType } from "bun:ffi";',
+				'import { openSync, writeFileSync } from "node:fs";',
+				'const libc = dlopen("libc.so.6", { prctl: { args: [FFIType.i32, FFIType.u64, FFIType.u64, FFIType.u64, FFIType.u64], returns: FFIType.i32 } });',
+				"if (libc.symbols.prctl(4, 0, 0, 0, 0) !== 0) process.exit(2);",
+				'globalThis.retained = openSync(process.env.GW_TARGET, "r+");',
+				"writeFileSync(process.env.GW_PIDFILE, String(process.pid));",
+				"setInterval(() => {}, 1000);",
+			].join("\n"),
+		);
+		const child = Bun.spawn([process.execPath, script], {
+			cwd: h.repo,
+			env: {
+				PATH: process.env.PATH ?? "",
+				GW_TARGET: target,
+				GW_PIDFILE: pidFile,
+			},
+			stdout: "ignore",
+			stderr: "ignore",
+		});
+		childPid = await waitPidFile(pidFile);
+		expect(childPid).toBeGreaterThan(1);
+		expect(await h.port.hostWritersExcluded({ sessionId, repo: h.repo, paths: [h.repo] })).toBe(false);
+		process.kill(childPid, "SIGKILL");
+		expect(await waitPidGone(childPid)).toBe(true);
+		childPid = 0;
+		await child.exited;
+		expect(await h.port.hostWritersExcluded({ sessionId, repo: h.repo, paths: [h.repo] })).toBe(true);
+	} finally {
+		if (childPid > 1) {
+			try {
+				process.kill(childPid, "SIGKILL");
+			} catch {
+				/* Already gone. */
+			}
+		}
+		await h.close();
 	}
 });
 

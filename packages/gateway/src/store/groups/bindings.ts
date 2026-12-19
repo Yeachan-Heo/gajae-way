@@ -16,6 +16,7 @@ export interface OwnedBrokerBinding {
 	readonly epoch: number;
 	readonly repo: string;
 	readonly authority: BrokerAuthority;
+	readonly createdAt?: string;
 }
 
 export type BrokerQuarantineKind = "inbound" | "work" | "monitor";
@@ -596,10 +597,24 @@ export class BindingsGroup {
 	assertOwnedSession(sessionId: string, repo: string, authority: BrokerAuthority): OwnedBrokerBinding {
 		this.assertAuthority(authority);
 		const row = this.#db
-			.prepare("SELECT origin_key, epoch, repo FROM broker_owned_bindings WHERE authority_key = ? AND session_id = ?")
-			.get(brokerAuthorityKey(authority), sessionId) as { origin_key: string; epoch: number; repo: string } | null;
+			.prepare(
+				"SELECT origin_key, epoch, repo, created_at FROM broker_owned_bindings WHERE authority_key = ? AND session_id = ?",
+			)
+			.get(brokerAuthorityKey(authority), sessionId) as {
+			origin_key: string;
+			epoch: number;
+			repo: string;
+			created_at: string;
+		} | null;
 		if (!row || !sameRepo(row.repo, repo)) throw new BrokerAuthorityError("unowned_session");
-		return { sessionId, originKey: row.origin_key, epoch: row.epoch, repo: row.repo, authority };
+		return {
+			sessionId,
+			originKey: row.origin_key,
+			epoch: row.epoch,
+			repo: row.repo,
+			authority,
+			createdAt: row.created_at,
+		};
 	}
 
 	isQuarantined(kind: BrokerQuarantineKind, id: string): boolean {
