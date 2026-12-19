@@ -247,16 +247,20 @@ export function assertNoSharedRotatingOAuthCredentials(brokerDbPath: string, sou
 	}
 }
 
+function validateAgentDbContents(database: Database, suffix = ""): void {
+	const integrity = database.query("PRAGMA integrity_check").get() as Record<string, unknown> | null;
+	if (!integrity || Object.values(integrity)[0] !== "ok")
+		throw new AgentDatabaseError(`agent.db failed integrity_check${suffix}`);
+	const credentials = database
+		.query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'")
+		.get() as Record<string, unknown> | null;
+	if (!credentials) throw new AgentDatabaseError(`agent.db is missing auth_credentials${suffix}`);
+}
+
 export function assertAgentDb(path: string): void {
 	const database = new Database(path, { readonly: true });
 	try {
-		const integrity = database.query("PRAGMA integrity_check").get() as Record<string, unknown> | null;
-		if (!integrity || Object.values(integrity)[0] !== "ok")
-			throw new AgentDatabaseError("agent.db failed integrity_check");
-		const credentials = database
-			.query("SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = 'auth_credentials'")
-			.get() as Record<string, unknown> | null;
-		if (!credentials) throw new AgentDatabaseError("agent.db is missing auth_credentials");
+		validateAgentDbContents(database);
 	} catch (error) {
 		if (error instanceof AgentDatabaseError) throw error;
 		throw new AgentDatabaseError(
@@ -264,6 +268,26 @@ export function assertAgentDb(path: string): void {
 		);
 	} finally {
 		database.close();
+	}
+}
+
+/**
+ * Open a restored database read-write so SQLite can roll back or remove a hot rollback journal
+ * left beside it, then validate the recovered database. A read-only opener fails with
+ * SQLITE_READONLY_ROLLBACK and leaves the journal in place.
+ */
+export function recoverAgentDbJournal(path: string): void {
+	let database: Database | undefined;
+	try {
+		database = new Database(path);
+		validateAgentDbContents(database, " after journal recovery");
+	} catch (error) {
+		if (error instanceof AgentDatabaseError) throw error;
+		throw new AgentDatabaseError(
+			`agent.db journal recovery failed: ${error instanceof Error ? error.message : String(error)}`,
+		);
+	} finally {
+		database?.close();
 	}
 }
 

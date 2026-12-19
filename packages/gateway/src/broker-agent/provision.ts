@@ -24,6 +24,7 @@ import {
 	assertNoSharedRotatingOAuthCredentials,
 	credentialFingerprintFiltered,
 	mergeRotatingOAuthCredentials,
+	recoverAgentDbJournal,
 	snapshotAgentDbWithoutRotatingCredentials,
 } from "./agent-db";
 import {
@@ -195,7 +196,8 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 	await ensureProvisionDirectory(home);
 	const live = await judgeBrokerLiveness(join(agentDir, "sdk", "broker.json"), defaultPidAlive);
 	if (live.state === "live") throw new BrokerAgentError("broker_still_running", `pid=${live.pid}`);
-	await recoverProvision(home, agentDir, options.lease);
+	const recovery = await recoverProvisionInternal(home, agentDir, options.lease);
+	const recoveredPendingProviders = pendingFilteredProviders(recovery.manifest);
 	const previousManifest = await readManifest(layout.brokerProvisionManifest);
 	// Only a valid version 3 manifest for this exact canonical target proves the existing broker
 	// database was provisioned with rotating OAuth rows filtered. A version 2 manifest, an absent
@@ -227,6 +229,10 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			: (drift.entries.find((item) => item.name === entry.name)?.state ?? "absent"),
 	}));
 	if (selected.length === 0) {
+		if (recoveredPendingProviders.length > 0) {
+			emitFilteredCredentials(recoveredPendingProviders, resolve(agentDir));
+			await acknowledgeFilteredProviders(layout.brokerProvisionManifest, recovery.manifest);
+		}
 		console.info(`broker_agent_sync copied=0 kept=${resultEntries.length} exit=0`);
 		return { status: "nothing_to_do", entries: resultEntries };
 	}
@@ -318,7 +324,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			if (!metadata) throw new BrokerAgentError("broker_agent_unrecoverable", `staged metadata missing: ${entry.name}`);
 			entries[entry.name] = { ...metadata, copiedAt: new Date().toISOString() };
 		}
-		const filteredProviders = uniqueCredentialProviders(filteredCredentials);
+		const filteredProviders = uniqueCredentialProviders([...recoveredPendingProviders, ...filteredCredentials]);
 		const manifest: BrokerAgentManifest = {
 			version: 3,
 			genId,
@@ -333,7 +339,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 		await writeJsonAtomic(layout.brokerProvisionDir, layout.brokerProvisionManifest, manifest);
 		await options.fault?.("after_manifest");
 		await finishCommit(layout.brokerProvisionDir, journal);
-		warnFilteredCredentials(filteredCredentials, options);
+		warnFilteredCredentials(filteredProviders, options);
 		await acknowledgeFilteredProviders(layout.brokerProvisionManifest, manifest);
 		logProvisioned(
 			genId,
@@ -352,10 +358,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			const recovery = await recoverProvisionInternal(home, agentDir, options.lease);
 			const manifest = recovery.manifest;
 			if (manifest?.genId === genId || recovery.outcome === "finished") {
-				const providers =
-					manifest?.genId === genId && manifest.filteredProviders?.length
-						? manifest.filteredProviders
-						: filteredCredentials;
+				const providers = uniqueCredentialProviders([...pendingFilteredProviders(manifest), ...filteredCredentials]);
 				warnFilteredCredentials(providers, options);
 				await acknowledgeFilteredProviders(layout.brokerProvisionManifest, manifest);
 				logProvisioned(
@@ -365,6 +368,11 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 					BROKER_AGENT_ALLOWLIST.length - selected.length,
 				);
 				return { status: "ok", genId, entries: resultEntries };
+			}
+			const pending = pendingFilteredProviders(manifest);
+			if (pending.length > 0) {
+				emitFilteredCredentials(pending, resolve(agentDir));
+				await acknowledgeFilteredProviders(layout.brokerProvisionManifest, manifest);
 			}
 			throw new BrokerAgentError("broker_agent_failed_restored", errorMessage(error));
 		} catch (recoveryError) {
@@ -716,10 +724,12 @@ function rollbackComponents(entry: BrokerAgentAllowlistEntry, record: JournalEnt
 
 async function rollbackJournal(agentDir: string, provisionDir: string, journal: ProvisionJournal): Promise<void> {
 	await validateRollbackJournal(agentDir, journal);
+	let legacyAgentDb = false;
 	for (const name of journal.selected) {
 		const entry = entryByName(name);
 		const record = journal.entries[name];
 		if (!entry || !record) throw new BrokerAgentError("broker_agent_unrecoverable", `unknown journal entry=${name}`);
+		if (isLegacyAgentDbRecord(entry, record)) legacyAgentDb = true;
 		for (const component of rollbackComponents(entry, record)) {
 			const targetPath = join(agentDir, component);
 			const previousPath = join(journal.prevDir, component);
@@ -730,14 +740,10 @@ async function rollbackJournal(agentDir: string, provisionDir: string, journal: 
 				await rm(targetPath, { recursive: true, force: true });
 			if (oldIdentity && (await identityOrNull(previousPath))) await rename(previousPath, targetPath);
 		}
-		if (isLegacyAgentDbRecord(entry, record)) {
-			// Base journals did not record the sidecar identity; never leave an unattributed hot
-			// journal beside the restored database.
-			await rm(join(agentDir, "agent.db-journal"), { force: true });
-		}
 		const stagePath = brokerAgentEntryPath(entry, journal.stagedDir);
 		if (await identityOrNull(stagePath)) await rm(stagePath, { recursive: true, force: true });
 	}
+	if (legacyAgentDb) await recoverLegacyAgentDbSidecar(agentDir);
 	await syncDirectory(agentDir);
 	await syncDirectoryIfExists(journal.prevDir);
 	await syncDirectoryIfExists(journal.stagedDir);
@@ -745,6 +751,40 @@ async function rollbackJournal(agentDir: string, provisionDir: string, journal: 
 	await rm(journal.prevDir, { recursive: true, force: true });
 	await rm(join(provisionDir, "journal.json"), { force: true });
 	await syncDirectory(provisionDir);
+}
+
+async function recoverLegacyAgentDbSidecar(agentDir: string): Promise<void> {
+	const sidecarPath = join(agentDir, "agent.db-journal");
+	let sidecarInfo: Stats;
+	try {
+		sidecarInfo = await lstat(sidecarPath);
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+		throw new BrokerAgentError("broker_agent_unrecoverable", `agent.db-journal stat failed: ${errorMessage(error)}`);
+	}
+	if (sidecarInfo.isSymbolicLink() || !sidecarInfo.isFile() || sidecarInfo.nlink !== 1)
+		throw new BrokerAgentError(
+			"broker_agent_unrecoverable",
+			"legacy agent.db-journal must be a regular file with one link",
+		);
+	const dbPath = join(agentDir, "agent.db");
+	const dbInfo = await lstat(dbPath).catch((error) => {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+		throw error;
+	});
+	if (!dbInfo || dbInfo.isSymbolicLink() || !dbInfo.isFile() || dbInfo.nlink !== 1)
+		throw new BrokerAgentError(
+			"broker_agent_unrecoverable",
+			"legacy agent.db-journal cannot recover a missing or invalid agent.db",
+		);
+	try {
+		recoverAgentDbJournal(dbPath);
+	} catch (error) {
+		throw new BrokerAgentError(
+			"broker_agent_unrecoverable",
+			`legacy agent.db-journal recovery failed: ${errorMessage(error)}`,
+		);
+	}
 }
 
 async function validateRollbackJournal(agentDir: string, journal: ProvisionJournal): Promise<void> {

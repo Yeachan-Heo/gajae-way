@@ -735,12 +735,39 @@ describe("broker agent allowlist provisioning", () => {
 			}
 		}
 	});
-	test("head recovery rolls back an authentic base-format journal interrupted before manifest publication", async () => {
+	test("head recovery rolls back an authentic base-format journal after recovering a hot SQLite rollback journal", async () => {
 		const f = await fixture();
 		await provision(f);
 		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
 		const oldManifest = JSON.parse(await readFile(manifestPath, "utf8")) as { genId: string };
 		const oldFingerprint = await credentialFingerprint(join(f.agentDir, "agent.db"));
+		const marker = join(f.root, "hot-journal.ready");
+		const hotWriter = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`
+				import { writeFileSync } from "node:fs";
+				import { Database } from "bun:sqlite";
+				const db = new Database(${JSON.stringify(join(f.agentDir, "agent.db"))});
+				db.exec("PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; PRAGMA synchronous=FULL;");
+				db.exec("BEGIN IMMEDIATE");
+				db.exec("UPDATE auth_credentials SET token = 'uncommitted-token'");
+				for (let i = 0; i < 2000; i++) db.query("INSERT INTO model_usage VALUES (?, ?)").run("x".repeat(100), i);
+				writeFileSync(${JSON.stringify(marker)}, "ready");
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+			`,
+			],
+			{ stdout: "pipe", stderr: "pipe", stdin: "ignore" },
+		);
+		processes.push(hotWriter);
+		await waitForFile(marker);
+		hotWriter.kill("SIGKILL");
+		await hotWriter.exited;
+		const sidecar = join(f.agentDir, "agent.db-journal");
+		expect(await Bun.file(sidecar).exists()).toBe(true);
+		expect((await readFile(join(f.agentDir, "agent.db"))).includes(Buffer.from("uncommitted-token"))).toBe(true);
+
 		await putCredential(join(f.source, "agent.db"), "base-journal-new-token");
 		const layout = homeLayout(f.home);
 		const genId = "base01";
@@ -761,7 +788,8 @@ describe("broker agent allowlist provisioning", () => {
 			}
 		}
 		// Emulate a base-version swap interrupted after installing the new database but before
-		// manifest publication. Its journal shape has no agent.db-journal component identity.
+		// manifest publication. Its journal shape has no agent.db-journal component identity,
+		// and the hot journal left beside the old database stays unrecorded in the target.
 		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm"] as const) {
 			if (original[name] !== null) await rename(join(f.agentDir, name), join(prevDir, name));
 		}
@@ -785,12 +813,10 @@ describe("broker agent allowlist provisioning", () => {
 				},
 				null,
 				2,
-			)}\n`,
+			)}`,
 			{ mode: 0o600 },
 		);
-		expect(await credentialFingerprint(join(f.agentDir, "agent.db"))).not.toBe(oldFingerprint);
-		const sidecar = join(f.agentDir, "agent.db-journal");
-		await writeFile(sidecar, "legacy-unrecorded-sidecar");
+		expect((await lstat(join(f.agentDir, "agent.db"))).ino).toBe(stagedInfo.ino);
 		const lease = await acquireLease(f.home, "broker");
 		try {
 			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("rolled_back");
@@ -798,6 +824,15 @@ describe("broker agent allowlist provisioning", () => {
 			await lease.release();
 		}
 		expect(await credentialFingerprint(join(f.agentDir, "agent.db"))).toBe(oldFingerprint);
+		const restored = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(restored.query("SELECT token FROM auth_credentials WHERE provider = 'provider-a'").get()).toEqual({
+				token: "source-token",
+			});
+			expect(restored.query("SELECT count(*) AS count FROM model_usage").get()).toEqual({ count: 1 });
+		} finally {
+			restored.close();
+		}
 		expect(await Bun.file(sidecar).exists()).toBe(false);
 		expect(JSON.parse(await readFile(manifestPath, "utf8")).genId).toBe(oldManifest.genId);
 		expect(await Bun.file(join(layout.brokerProvisionDir, "journal.json")).exists()).toBe(false);
@@ -1356,6 +1391,52 @@ describe("broker agent allowlist provisioning", () => {
 		};
 		expect(manifest.filteredProviders).toEqual(["anthropic"]);
 		expect(manifest.filteredProvidersNotified).toBe(true);
+	});
+
+	test("update replacing the manifest preserves a recovered pending credential notice", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "anthropic-token");
+		sourceDb.close();
+		await provision(f, "force");
+		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+		const first = JSON.parse(await readFile(manifestPath, "utf8")) as {
+			genId: string;
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(first.filteredProviders).toEqual(["anthropic"]);
+		expect(first.filteredProvidersNotified).toBe(true);
+		// Simulate an unacknowledged notice that recovery observes before this update replaces
+		// the manifest after a non-database allowlisted file changes.
+		await writeFile(manifestPath, `${JSON.stringify({ ...first, filteredProvidersNotified: false }, null, 2)}\n`, {
+			mode: 0o600,
+		});
+		await writeFile(join(f.source, "models.yml"), "model: replacement\n");
+
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const result = await provision(f, "update");
+			expect(result.status).toBe("ok");
+			expect(result.genId).not.toBe(first.genId);
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			const replacement = JSON.parse(await readFile(manifestPath, "utf8")) as {
+				genId: string;
+				filteredProviders?: string[];
+				filteredProvidersNotified?: boolean;
+			};
+			expect(replacement.genId).not.toBe(first.genId);
+			expect(replacement.filteredProviders).toEqual(["anthropic"]);
+			expect(replacement.filteredProvidersNotified).toBe(true);
+			const next = await provision(f, "update");
+			expect(next.status).toBe("nothing_to_do");
+		} finally {
+			warn.mockRestore();
+		}
 	});
 
 	test("update migrates an unchanged legacy source/copy pair", async () => {
