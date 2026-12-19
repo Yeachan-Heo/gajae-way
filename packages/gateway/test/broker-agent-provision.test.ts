@@ -747,13 +747,28 @@ describe("broker agent allowlist provisioning", () => {
 				process.execPath,
 				"--eval",
 				`
-				import { writeFileSync } from "node:fs";
+				import { readFileSync, writeFileSync } from "node:fs";
 				import { Database } from "bun:sqlite";
-				const db = new Database(${JSON.stringify(join(f.agentDir, "agent.db"))});
-				db.exec("PRAGMA journal_mode=DELETE; PRAGMA cache_size=1; PRAGMA synchronous=FULL;");
+				const dbPath = ${JSON.stringify(join(f.agentDir, "agent.db"))};
+				const db = new Database(dbPath);
+				db.exec("PRAGMA journal_mode=DELETE");
+				db.exec("PRAGMA cache_size=1");
+				db.exec("PRAGMA cache_spill=ON");
+				db.exec("PRAGMA synchronous=FULL");
 				db.exec("BEGIN IMMEDIATE");
 				db.exec("UPDATE auth_credentials SET token = 'uncommitted-token'");
-				for (let i = 0; i < 2000; i++) db.query("INSERT INTO model_usage VALUES (?, ?)").run("x".repeat(100), i);
+				// Wait for SQLite to spill the modified credential page into the main file so the
+				// hot rollback journal has an observable uncommitted page to roll back on every OS.
+				let spilled = false;
+				for (let i = 0; i < 50000 && !spilled; i++) {
+					db.query("INSERT INTO model_usage VALUES (?, ?)").run("x".repeat(100), i);
+					if ((i + 1) % 1000 === 0) {
+						try {
+							spilled = readFileSync(dbPath).includes("uncommitted-token");
+						} catch {}
+					}
+				}
+				if (!spilled) throw new Error("hot journal setup did not spill the uncommitted credential page");
 				writeFileSync(${JSON.stringify(marker)}, "ready");
 				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
 			`,
