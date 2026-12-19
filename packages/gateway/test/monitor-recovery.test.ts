@@ -970,6 +970,21 @@ describe("monitor crash-boundary state machine", () => {
 			expect(stage(db, eventId)).toBe("failed");
 		});
 	}
+	test("token-shaped string cause is not persisted in monitor failure diagnostics", async () => {
+		const token = "abcdefghijklmnopqrstuvwxyz012345";
+		const { propagator, monitor, database: db, sessionPort } = await harness(async () => "unused");
+		sessionPort.request = async () => {
+			throw new Error("dispatch failed", { cause: token });
+		};
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		await propagator.reconcile();
+		const failure = db.monitors.failure(eventId);
+		expect(failure?.detail).toContain('"class":"Error"');
+		expect(failure?.detail).toContain('"message":"dispatch failed"');
+		expect(failure?.detail).not.toContain(token);
+		expect(JSON.stringify(failure)).not.toContain(token);
+		expect(stage(db, eventId)).toBe("failed");
+	});
 	test("protocol failure evidence persists only its allowlisted reason and response shape", async () => {
 		const { monitor, database: db } = await harness(async () => "unused");
 		const eventId = seedEvent(db, monitor.monitorId, "failed");
@@ -3387,6 +3402,22 @@ test("#657: failureDetail captures a generic Error cause chain and handles a mis
 		class: "Error",
 		message: "host hello did not arrive",
 	});
+	const shapedToken = "abcdefghijklmnopqrstuvwxyz012345";
+	expect(JSON.parse(failureDetail(new Error("dispatch failed", { cause: shapedToken })))).toEqual({
+		class: "Error",
+		message: "dispatch failed",
+	});
+	class SessionRequestStepError extends Error {
+		constructor(cause: unknown) {
+			super("session request failed during send", { cause });
+			this.name = "SessionRequestStepError";
+		}
+	}
+	const wrapped = JSON.parse(failureDetail(new SessionRequestStepError(shapedToken)));
+	expect(wrapped).toMatchObject({ class: "Error", foreignClass: "SessionRequestStepError" });
+	expect(wrapped.message).toBeUndefined();
+	expect(wrapped.causeCode).toBeUndefined();
+	expect(JSON.stringify(wrapped)).not.toContain(shapedToken);
 	const missingCause = new Error("turn exploded");
 	expect(JSON.parse(failureDetail(missingCause))).toEqual({ class: "Error" });
 	expect(JSON.parse(failureDetail(new Error("SECRET_RAW")))).toEqual({ class: "Error" });

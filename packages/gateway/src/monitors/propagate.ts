@@ -4808,9 +4808,15 @@ export function failureDetail(error: unknown): string {
 		return found;
 	};
 	const causes = nestedCauses(error);
+	// Untrusted cause/detail codes and messages must not leak credential or
+	// env-shaped tokens (#657), whether at the top level or inside a cause chain.
+	const unsafeGenericMessage =
+		/(?:^|[^A-Za-z0-9])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[A-Z]{6,}|[A-Za-z0-9_-]{32,})(?=$|[^A-Za-z0-9])/;
 	const safeCode = (value: unknown): string | undefined => {
 		const token = sdkToken(value);
-		return token !== undefined && sanitizeDiagnostic(token) === token ? token : undefined;
+		return token !== undefined && sanitizeDiagnostic(token) === token && !unsafeGenericMessage.test(token)
+			? token
+			: undefined;
 	};
 	const causeCode = causes
 		.slice()
@@ -4824,11 +4830,8 @@ export function failureDetail(error: unknown): string {
 		return cleaned;
 	};
 	// A plain Error's top-level message is only a fallback when a cause chain
-	// exists without a message, and it must not leak credential/env-shaped
-	// tokens (#657). Fixed-text classes keep their messages unconditionally;
-	// a cause-less plain Error stays body-free (public-safe).
-	const unsafeGenericMessage =
-		/(?:^|[^A-Za-z0-9])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[A-Z]{6,}|[A-Za-z0-9_-]{32,})(?=$|[^A-Za-z0-9])/;
+	// exists without a message. Fixed-text classes keep their messages
+	// unconditionally; a cause-less plain Error stays body-free (public-safe).
 	const genericMessage = (value: unknown): string | undefined => {
 		const cleaned = safeMessage(value);
 		if (!cleaned || unsafeGenericMessage.test(cleaned)) return undefined;
@@ -4848,7 +4851,7 @@ export function failureDetail(error: unknown): string {
 			.slice()
 			.reverse()
 			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason, fields.detail])
-			.map(safeMessage)
+			.map(genericMessage)
 			.find((candidate) => candidate !== undefined) ?? topLevelMessage();
 	const outcomeBody = object(terminal.outcome);
 	// #178: a GjcCliError carries the SDK envelope code in `details`, and a
