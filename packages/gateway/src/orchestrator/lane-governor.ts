@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants, existsSync, lstatSync, realpathSync, rmSync, type Stats, statfsSync, statSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, open, readdir, readlink, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, open, readdir, readlink, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { acquirePathGuard, type PathGuard } from "@gajae-gateway/home";
@@ -16,7 +16,7 @@ import {
 	DEFAULT_WORK_MAX_LANES,
 } from "../config";
 import type { Store } from "../store";
-import { credentialFreeIntegrationUrl, runGit } from "./git-command";
+import { credentialFreeIntegrationUrl, integrationProofUrl, runGit } from "./git-command";
 import { sanitizeDiagnostic } from "./rebind";
 import type { SessionPort } from "./session-port";
 import { currentSweep, inSweep, SweepLimiter, sweepControl } from "./sweep-limiter";
@@ -644,6 +644,32 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_identity_changed`, "warn");
 								return skipped;
 							}
+							const quarantinePath = reclaimQuarantinePath(worktreePath);
+							let quarantineInfo: Awaited<ReturnType<typeof lstat>> | undefined;
+							try {
+								quarantineInfo = await lstat(quarantinePath);
+							} catch (error) {
+								if (!isMissingPath(error)) throw error;
+							}
+							if (quarantineInfo !== undefined) {
+								if (!quarantineInfo.isDirectory() || quarantineInfo.isSymbolicLink()) {
+									this.#log(`lane_reclaim_failed name=${name} reason=worktree_quarantine_invalid`, "error");
+									return skipped;
+								}
+								try {
+									await rm(quarantinePath, { recursive: true, force: true });
+								} catch (error) {
+									this.#log(
+										`lane_reclaim_failed name=${name} reason=worktree_quarantine_remove_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+										"error",
+									);
+									return skipped;
+								}
+								if (existsSync(quarantinePath)) {
+									this.#log(`lane_reclaim_failed name=${name} reason=worktree_quarantine_remains`, "error");
+									return skipped;
+								}
+							}
 							let stillRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath, env));
 							// If stale registration remains after external deletion (interrupted git worktree remove),
 							// prune it and verify it was unregistered.
@@ -774,20 +800,22 @@ export class LaneGovernor {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
 							return skipped;
 						}
-						// Fence tracked files read-only across the final raw comparison and
-						// removal. Git's non-forced status ignores assume-unchanged/skip-worktree
-						// writes, and an owner-write DAC fence blocks a same-user writer even
-						// when those index flags remain set. If the fence cannot be applied,
-						// retain the worktree instead of trusting Git status.
+						// Make tracked files read-only as a best-effort pre-filter, then move the
+						// whole worktree off its path before the final verification. Clearing write
+						// bits alone cannot exclude a same-UID writer that chmods and rewrites a
+						// tracked file while assume-unchanged/skip-worktree hides it from Git
+						// status; the atomic path cutover makes path-based writes fail, and the
+						// post-move raw scan re-checks the bytes underneath the quarantined path.
 						const fenced = await fenceWorktreeWrites(worktreePath);
 						if (fenced === undefined) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=worktree_fence_failed`, "warn");
 							return skipped;
 						}
+						let quarantinePath: string | undefined;
+						let restoreOnExit = true;
 						try {
 							// Re-check immediately before deletion and require the proven HEAD to
-							// still be the worktree HEAD. Removal is never forced: Git's own
-							// dirty/untracked refusal detects writes that land after this check.
+							// still be the worktree HEAD.
 							const finalCleanliness = await independentWorktreeCleanliness(
 								worktreePath,
 								repositoryPath,
@@ -825,25 +853,86 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_skipped name=${name} reason=lane_branch_head_changed`, "warn");
 								return skipped;
 							}
+							const candidateQuarantine = reclaimQuarantinePath(worktreePath);
+							if (existsSync(candidateQuarantine)) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=worktree_quarantine_exists`, "warn");
+								return skipped;
+							}
+							try {
+								await rename(worktreePath, candidateQuarantine);
+							} catch (error) {
+								this.#log(
+									`lane_reclaim_skipped name=${name} reason=worktree_move_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+									"warn",
+								);
+								return skipped;
+							}
+							quarantinePath = candidateQuarantine;
+							// The original worktree path no longer exists; re-verify the raw bytes
+							// underneath the quarantined path. Any write that raced the first scan,
+							// including chmod plus hidden-index-flag edits, is detected here and
+							// the worktree is moved back and retained.
+							const movedCleanliness = await independentWorktreeCleanliness(
+								quarantinePath,
+								repositoryPath,
+								worktreeBudget,
+							);
+							if (movedCleanliness.status === "error") {
+								this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+								return skipped;
+							}
+							if (movedCleanliness.status === "exhausted") {
+								this.#log(
+									`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${movedCleanliness.detail}`,
+									"warn",
+								);
+								cacheable = true;
+								return skipped;
+							}
+							if (movedCleanliness.status === "dirty") {
+								this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+								cacheable = true;
+								return {
+									reclaimed: false,
+									eligible: false,
+									bytes: 0,
+									dirty: record.state === "attempt_ended",
+									unprovenLanding: false,
+								};
+							}
+							if (movedCleanliness.headSha !== headSha) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=git_head_changed`, "warn");
+								return skipped;
+							}
+							const movedBranchTip = await resolveLaneBranchTip(record.lane.branch, repositoryPath, env);
+							if (movedBranchTip !== branchTip) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=lane_branch_head_changed`, "warn");
+								return skipped;
+							}
 							if (!this.#markReclaimIntent(name, record, now, branchTip)) {
 								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
 								return skipped;
 							}
 							if (existsSync(worktreePath)) {
-								const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
-									cwd: repositoryPath,
-									env,
-								});
-								if (removed.exitCode !== 0) {
-									const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
-									this.#log(
-										`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
-										"error",
-									);
-									cacheable = true;
-									return skipped;
-								}
+								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+								return skipped;
 							}
+							const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
+								cwd: repositoryPath,
+								env,
+							});
+							if (removed.exitCode !== 0) {
+								const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
+								this.#log(
+									`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
+									"error",
+								);
+								cacheable = true;
+								return skipped;
+							}
+							// Git removed only the registration (the original path is absent);
+							// the quarantined bytes now own the destructive delete.
+							restoreOnExit = false;
 							try {
 								if (existsSync(worktreePath) || !(await worktreeIsUnregistered(repositoryPath, worktreePath, env))) {
 									this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
@@ -856,6 +945,24 @@ export class LaneGovernor {
 								);
 								return skipped;
 							}
+							try {
+								await rm(quarantinePath, { recursive: true, force: true });
+							} catch (error) {
+								this.#log(
+									`lane_reclaim_failed name=${name} reason=worktree_remove_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+									"error",
+								);
+								return skipped;
+							}
+							if (existsSync(quarantinePath)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+								return skipped;
+							}
+							quarantinePath = undefined;
+							if (existsSync(worktreePath)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+								return skipped;
+							}
 							if (!this.#markReclaimed(name, record, now)) {
 								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
 								return skipped;
@@ -864,6 +971,17 @@ export class LaneGovernor {
 							this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
 							return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unprovenLanding: false };
 						} finally {
+							if (restoreOnExit && quarantinePath !== undefined) {
+								try {
+									await rename(quarantinePath, worktreePath);
+									quarantinePath = undefined;
+								} catch (error) {
+									this.#log(
+										`lane_reclaim_failed name=${name} reason=worktree_restore_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+										"error",
+									);
+								}
+							}
 							await restoreWorktreeWrites(fenced);
 						}
 					} finally {
@@ -1013,45 +1131,16 @@ export class LaneGovernor {
 	}
 
 	/**
-	 * Recovers the branch this lane's worktree was created from, when known.
-	 *
-	 * The lane record stores the base tip the worktree started at
-	 * (`baselineSha`), and `work.start` materializes that base branch locally in
-	 * the managed repository. Branches are immutable pointers here, so at most
-	 * one branch still points at that sha; none or an ambiguous match means the
-	 * recorded base is unknown and the caller fails closed.
-	 */
-	async #recordedBaseBranch(
-		record: LaneJobRecord,
-		repositoryPath: string,
-		env: Record<string, string | undefined>,
-	): Promise<string | undefined> {
-		const { baselineSha } = record;
-		if (baselineSha === undefined) return undefined;
-		const branches = await isolatedRunGit(["for-each-ref", "refs/heads/", "--format=%(objectname) %(refname)"], {
-			cwd: repositoryPath,
-			env,
-			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-		});
-		if (branches.exitCode !== 0) return undefined;
-		const matches = branches.stdout
-			.split("\n")
-			.map((line) => line.trim())
-			.filter((line) => line.startsWith(`${baselineSha} refs/heads/`));
-		return matches.length === 1 ? matches[0].slice(`${baselineSha} refs/heads/`.length) : undefined;
-	}
-
-	/**
 	 * Merged signal for reclaiming an expired `attempt_ended` lane (issue #833,
 	 * issuecomment-6960912321/6966669378/6967618377).
 	 *
 	 * The integration base is the lane's OWN recorded integration ref
 	 * (`integrationRef`, persisted by `work.start` from the exact ref the base
-	 * resolved through); for records written before that field existed, the
-	 * branch still pointing at the recorded `baselineSha` is accepted as that
-	 * recorded ref (#recordedBaseBranch — branches are immutable pointers, so
-	 * at most one matches). Its remote tip is fetched from exactly that
-	 * branch ref into a scratch namespace
+	 * resolved through). Legacy records that predate `integrationRef` fail
+	 * closed: current branch pointers are mutable and a different branch that
+	 * happens to remain at `baselineSha` is not durable proof of the original
+	 * integration branch. Its remote tip is fetched from exactly that branch
+	 * ref into a scratch namespace
 	 * (`+refs/heads/<base>:refs/remotes/origin-fresh/HEAD`), never from a
 	 * guessed `origin/HEAD` or first tracking ref, and the lane counts as
 	 * merged only when one of these holds, checked in order:
@@ -1074,22 +1163,28 @@ export class LaneGovernor {
 		headSha: string,
 		repositoryPath: string,
 	): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
-		// Legacy records predate integrationUrl; recover only a persisted remote
-		// URL. A local checkout path is mutable and can contain a merge that was
-		// never pushed to the selected upstream, so it is never proof provenance.
-		const origin =
-			record.integrationUrl ??
-			(record.lane.repository === undefined ? undefined : remoteIntegrationUrl(record.lane.repository));
-		if (!origin) return { ok: false, reason: "remote_url_missing" };
+		// New records persist the configured source origin after credential
+		// cleanup; validate it here too, because a local path is safe provenance
+		// only when it is a bare repository. Legacy records without
+		// integrationUrl recover only a persisted remote URL, never a local path.
+		let origin: string | undefined;
+		if (record.integrationUrl !== undefined) {
+			origin = await integrationProofUrl(record.integrationUrl, {
+				timeoutMs: RECLAIM_REMOTE_FETCH_TIMEOUT_MS,
+				allowMissingLocal: true,
+			});
+			if (!origin) return { ok: false, reason: "integration_url_untrusted" };
+		} else {
+			origin = record.lane.repository === undefined ? undefined : remoteIntegrationUrl(record.lane.repository);
+			if (!origin) return { ok: false, reason: "remote_url_missing" };
+		}
 		// The integration ref is the lane's OWN record: what `work.start`
-		// selected (persisted as `integrationRef`), or for legacy records the
-		// unique branch still pointing at the recorded baseline sha. The remote's
-		// default branch is not a substitute: lanes land on `dev` while `main`
-		// stays behind, so only the lane's own ref can prove landing. There is
-		// NO remote-ref fallback: guessing from `origin/HEAD` or the first
-		// tracking ref either stalls eligible lanes forever or "proves" a lane
-		// merged onto an unrelated branch. No recorded ref (SHA/tag base, legacy
-		// record) fails closed with a distinct reason.
+		// selected (persisted as `integrationRef`). The remote's default branch is
+		// not a substitute: lanes land on `dev` while `main` stays behind, so only
+		// the lane's own ref can prove landing. There is NO remote-ref fallback:
+		// guessing from `origin/HEAD` or the first tracking ref either stalls
+		// eligible lanes forever or "proves" a lane merged onto an unrelated
+		// branch. No recorded ref (SHA/tag base, legacy record) fails closed.
 		// Read lane objects, never the worker's configuration, hooks, or ref overrides.
 		const cwd = await mkdtemp(join(tmpdir(), "lane-proof-"));
 		try {
@@ -1102,7 +1197,7 @@ export class LaneGovernor {
 				GIT_SSH_COMMAND: "ssh -F /dev/null -o BatchMode=yes",
 				GIT_ALTERNATE_OBJECT_DIRECTORIES: join(repositoryPath, "objects"),
 			};
-			const recordedBase = record.integrationRef ?? (await this.#recordedBaseBranch(record, repositoryPath, env));
+			const recordedBase = record.integrationRef;
 			if (recordedBase === undefined) return { ok: false, reason: "integration_ref_unrecorded" };
 			const fetchRef = `refs/heads/${recordedBase}`;
 			const resolved = await isolatedRunGit(["rev-parse", "--verify", "--quiet", `${fetchRef}^{commit}`], {
@@ -2003,6 +2098,10 @@ function isolatedRunGit(
 	});
 }
 
+function reclaimQuarantinePath(worktreePath: string): string {
+	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim`);
+}
+
 type FencedWorktreeFile = {
 	readonly path: string;
 	readonly mode: number;
@@ -2011,9 +2110,9 @@ type FencedWorktreeFile = {
 };
 
 /**
- * Removes write permission from every regular file under the worktree so a
- * same-user writer cannot modify tracked content across the final raw scan and
- * non-forced removal, even while index flags hide edits from `git status`.
+ * Removes write permission from every regular file under the worktree as a
+ * best-effort pre-filter before the atomic path cutover and post-move raw scan.
+ * A same-UID writer can still chmod, so this is not the exclusion boundary.
  * Returns undefined when any entry cannot be fenced or changes underneath us;
  * callers retain the worktree instead of trusting Git status.
  */

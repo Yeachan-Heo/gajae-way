@@ -103,6 +103,7 @@ import { MonitorRuntime } from "../monitors/runtime";
 import { DEFAULT_CRON_CATCH_UP, nextCronFire } from "../monitors/triggers/cron";
 import { backupDatabase, integrityDatabase } from "../ops/backup";
 import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
+import { reconcileLaneDiskAlert } from "../ops/lane-disk-alert";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
@@ -1389,28 +1390,13 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
 	});
-	let laneDiskWarningActive = false;
 	const alertLowLaneDisk = (): void => {
-		const disk = lanes.laneDiskSnapshot;
-		if (!disk) return;
-		if (!disk.lowFreeDisk) {
-			laneDiskWarningActive = false;
-			return;
-		}
-		if (laneDiskWarningActive) return;
-		laneDiskWarningActive = true;
-		const detail = `path=${disk.path} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} lane_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"}`;
-		console.error(`lane_disk_low ${detail}`);
-		const ownerOrigin = runtime.config.ownerTarget?.origin;
-		if (!ownerOrigin) return;
-		const deliveryId = `lane-disk-low:${crypto.randomUUID()}`;
-		const ownerPayload = runtime.delivery.prepare(
-			crypto.randomUUID(),
-			ownerOrigin,
-			`[operator alert] low or unavailable free disk for work lanes: ${detail}`,
-			undefined,
-			deliveryId,
-		);
+		const ownerPayload = reconcileLaneDiskAlert({
+			database: options.database,
+			disk: lanes.laneDiskSnapshot,
+			owner: runtime.config.ownerTarget?.origin,
+			log: (line) => console.error(line),
+		});
 		if (ownerPayload) broadcastDelivery(runtime, ownerPayload);
 	};
 	// Each chain runs at most once at a time: a sweep still in flight when the

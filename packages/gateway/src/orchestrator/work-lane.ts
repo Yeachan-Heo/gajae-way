@@ -83,7 +83,7 @@ import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./br
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
-import { credentialFreeIntegrationUrl, GIT_COMMAND_TIMEOUT_MS, runGit } from "./git-command";
+import { credentialFreeIntegrationUrl, GIT_COMMAND_TIMEOUT_MS, integrationProofUrl, runGit } from "./git-command";
 import {
 	type LaneForceRetireReason,
 	type LaneGovernor,
@@ -6060,6 +6060,13 @@ async function createWorktreeFromRepo(
 				repo,
 			});
 		}
+		// Only persist landing provenance that reclaim proof will accept: a local
+		// origin is kept only when it is a bare repository, never a mutable
+		// non-bare checkout whose local merge was never pushed upstream.
+		const proofIntegrationUrl =
+			integrationUrl === undefined
+				? undefined
+				: await integrationProofUrl(integrationUrl, { timeoutMs: timeouts.local });
 		return {
 			worktreePath,
 			repositoryPath,
@@ -6069,7 +6076,7 @@ async function createWorktreeFromRepo(
 			// SHA or tag base resolves through a raw sha, not a branch, and stays
 			// unrecorded: the reclaimer then fails closed (issue #834 review).
 			...(baseBranchRef !== undefined ? { baseBranchRef } : {}),
-			...(integrationUrl !== undefined ? { integrationUrl } : {}),
+			...(proofIntegrationUrl !== undefined ? { integrationUrl: proofIntegrationUrl } : {}),
 		};
 	} catch (error) {
 		let partialWorktreeCleanupFailed = false;

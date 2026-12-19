@@ -516,7 +516,7 @@ test("a stale lane with an index-only staged change is retained as dirty", async
 	}
 });
 
-test("a write after the final cleanliness check is refused by non-forced removal", async () => {
+test("a write after the final cleanliness check is detected before removal", async () => {
 	const f = await fixture();
 	const originalPath = process.env.PATH;
 	try {
@@ -524,26 +524,29 @@ test("a write after the final cleanliness check is refused by non-forced removal
 		persistJob(f.database, "late-writer", paths, "done", NOW - DAY - 1);
 		const realGit = Bun.which("git");
 		expect(realGit).toBeString();
+		if (realGit === null) throw new Error("git is unavailable");
 		const wrapperDirectory = join(f.directory, "git-wrapper");
 		await mkdir(wrapperDirectory);
-		const quotedGit = realGit!.replaceAll("'", "'\\''");
+		const quotedGit = realGit.replaceAll("'", "'\\''");
 		const quotedTarget = paths.worktreePath.replaceAll("'", "'\\''");
+		const quotedRef = `refs/heads/${paths.branch}^{commit}`.replaceAll("'", "'\\''");
+		const statePath = join(f.directory, "branch-tip-count").replaceAll("'", "'\\''");
+		const marker = join(f.directory, "late-write-marker").replaceAll("'", "'\\''");
 		const wrapper = join(wrapperDirectory, "git");
 		await writeFile(
 			wrapper,
-			`#!/bin/sh\nis_remove=0\ntarget=""\nprevious=""\nfor argument in "$@"; do\n  if [ "$previous" = "worktree" ] && [ "$argument" = "remove" ]; then is_remove=1; fi\n  if [ "$previous" = "--" ]; then target="$argument"; fi\n  previous="$argument"\ndone\nif [ "$is_remove" = "1" ] && [ "$target" = '${quotedTarget}' ]; then\n  printf 'late write\\n' > "$target/late-writer.txt"\nfi\nexec '${quotedGit}' "$@"\n`,
+			`#!/bin/sh\nmatch=0\nfor argument in "$@"; do\n  if [ "$argument" = '${quotedRef}' ]; then match=1; fi\ndone\nif [ "$match" = "1" ]; then\n  count=0\n  if [ -f '${statePath}' ]; then count=$(cat '${statePath}'); fi\n  count=$((count + 1))\n  printf '%s' "$count" > '${statePath}'\n  if [ "$count" = "2" ]; then\n    printf 'late write\\n' > '${quotedTarget}/late-writer.txt' && printf 'written\\n' > '${marker}' || printf 'blocked\\n' > '${marker}'\n  fi\nfi\nexec '${quotedGit}' "$@"\n`,
 		);
 		await chmod(wrapper, 0o755);
 		process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
 		if (originalPath === undefined) delete process.env.PATH;
 		else process.env.PATH = originalPath;
+		expect(await readFile(marker, "utf8")).toBe("written\n");
 		expect(existsSync(paths.worktreePath)).toBe(true);
 		expect(await readFile(join(paths.worktreePath, "late-writer.txt"), "utf8")).toBe("late write\n");
 		expect(savedJob(f.database, "late-writer").reclaimedAt).toBeUndefined();
-		expect(
-			f.logs.some((line) => line.startsWith("lane_reclaim_failed name=late-writer reason=git_worktree_remove_failed")),
-		).toBe(true);
+		expect(f.logs).toContain("lane_reclaim_skipped name=late-writer reason=dirty");
 	} finally {
 		if (originalPath === undefined) delete process.env.PATH;
 		else process.env.PATH = originalPath;
@@ -866,7 +869,7 @@ test("HTTPS proof fetch reads gateway global config but not worker transport set
 		const paths = await managedWorktree(f, name);
 		// An invalid port precludes network access. Only the gateway config
 		// maps this URL to the disposable upstream, standing in for auth.
-		const upstream = "https://example.invalid:bad/repo";
+		const upstream = "https://127.0.0.1:1/repo";
 		persistJob(f.database, name, { ...paths, upstream }, "attempt_ended", NOW - DAY * 8);
 		git(["config", "url./nonexistent.insteadOf", upstream], paths.worktreePath);
 		const config = join(f.directory, "gateway.gitconfig");
@@ -1555,6 +1558,52 @@ test("late tracked writes at removal are fenced even with assume-unchanged set (
 	}
 });
 
+test("post-scan chmod and write with hidden index flags is detected and retained", async () => {
+	for (const [flagName, flag] of [
+		["assume-unchanged", "--assume-unchanged"],
+		["skip-worktree", "--skip-worktree"],
+	] as const) {
+		const f = await fixture();
+		const originalPath = process.env.PATH;
+		try {
+			const name = `post-scan-${flagName}`;
+			const paths = await managedWorktree(f, name);
+			setUpstreamDefaultBranch(paths);
+			git(["update-index", flag, "README.md"], paths.worktreePath);
+			persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+			const realGit = Bun.which("git");
+			if (realGit === null) throw new Error("git is unavailable");
+			const wrapperDirectory = join(f.directory, `git-post-scan-${flagName}`);
+			await mkdir(wrapperDirectory);
+			const quotedGit = realGit.replaceAll("'", "'\\''");
+			const quotedRef = `refs/heads/${paths.branch}^{commit}`.replaceAll("'", "'\\''");
+			const quotedReadme = join(paths.worktreePath, "README.md").replaceAll("'", "'\\''");
+			const statePath = join(f.directory, `post-scan-count-${flagName}`).replaceAll("'", "'\\''");
+			const marker = join(f.directory, `post-scan-marker-${flagName}`).replaceAll("'", "'\\''");
+			const wrapper = join(wrapperDirectory, "git");
+			await writeFile(
+				wrapper,
+				`#!/bin/sh\nmatch=0\nfor argument in "$@"; do\n  if [ "$argument" = '${quotedRef}' ]; then match=1; fi\ndone\nif [ "$match" = "1" ]; then\n  count=0\n  if [ -f '${statePath}' ]; then count=$(cat '${statePath}'); fi\n  count=$((count + 1))\n  printf '%s' "$count" > '${statePath}'\n  if [ "$count" = "2" ]; then\n    if chmod u+w '${quotedReadme}' 2>/dev/null && printf 'late hidden edit\\n' > '${quotedReadme}'; then\n      printf 'written\\n' > '${marker}'\n    else\n      printf 'blocked\\n' > '${marker}'\n    fi\n  fi\nfi\nexec '${quotedGit}' "$@"\n`,
+			);
+			await chmod(wrapper, 0o755);
+			process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+			expect(await readFile(marker, "utf8")).toBe("written\n");
+			expect(existsSync(paths.worktreePath)).toBe(true);
+			expect(await readFile(join(paths.worktreePath, "README.md"), "utf8")).toBe("late hidden edit\n");
+			expect((await lstat(join(paths.worktreePath, "README.md"))).mode & 0o200).toBe(0o200);
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+		} finally {
+			if (originalPath === undefined) delete process.env.PATH;
+			else process.env.PATH = originalPath;
+			await f.close();
+		}
+	}
+});
+
 test("oversized proof patch output retains the lane without reclaiming (issue #834 review, finding 2)", async () => {
 	const f = await fixture();
 	try {
@@ -1658,7 +1707,7 @@ test("legacy v3 lane with a local checkout repository fails closed for proof pro
 	}
 });
 
-test("legacy v3 lane derives proof provenance from a persisted remote URL, not a local path", async () => {
+test("legacy v3 lane without recorded integration ref is retained even unique baseline branch merged", async () => {
 	const f = await fixture();
 	const previous = process.env.GIT_CONFIG_GLOBAL;
 	try {
@@ -1678,10 +1727,92 @@ test("legacy v3 lane derives proof provenance from a persisted remote URL, not a
 			delete raw.integrationRef;
 			(raw.lane as Record<string, unknown>).repository = remoteUrl;
 		});
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=integration_ref_unrecorded`);
+	} finally {
+		if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = previous;
+		await f.close();
+	}
+});
+
+test("legacy lane whose original branch moved is retained when another unique baseline branch contains its changes", async () => {
+	const f = await fixture();
+	try {
+		const name = "legacy-moved-original";
+		const paths = await managedWorktree(f, name);
+		const upstream = upstreamOf(paths);
+		await addCommit(paths.worktreePath, "moved-original lane work");
+		await pushHead(paths);
+		const laneHead = git(["rev-parse", "HEAD"], paths.worktreePath).trim();
+		// The original branch moves locally; only `backup` remains at baselineSha.
+		git(["branch", "backup", paths.baselineSha], paths.repositoryPath);
+		git(["update-ref", "refs/heads/main", laneHead], paths.repositoryPath);
+		// The lane's changes land on the other unique baseline branch, not the original.
+		git(["branch", "backup", paths.baselineSha], upstream);
+		await squashMergeLaneToBase(paths, "backup");
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY, { integrationRef: false });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=integration_ref_unrecorded`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("lane without integrationUrl derives proof provenance from a persisted remote URL, not a local path", async () => {
+	const f = await fixture();
+	const previous = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		const name = "remote-proof-url";
+		const paths = await managedWorktree(f, name);
+		await addCommit(paths.worktreePath, "remote proof change");
+		await pushHead(paths);
+		await squashMergeLaneToBase(paths);
+		persistJob(f.database, name, paths, "attempt_ended", NOW - 8 * DAY);
+		const remoteUrl = "https://example.invalid/repo";
+		const config = join(f.directory, "gateway.gitconfig");
+		process.env.GIT_CONFIG_GLOBAL = config;
+		git(["config", "--file", config, `url.${paths.upstream}.insteadOf`, remoteUrl], f.directory);
+		rewriteSavedJobJson(f.database, name, (raw) => {
+			delete raw.integrationUrl;
+			(raw.lane as Record<string, unknown>).repository = remoteUrl;
+		});
 		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
 	} finally {
 		if (previous === undefined) delete process.env.GIT_CONFIG_GLOBAL;
 		else process.env.GIT_CONFIG_GLOBAL = previous;
+		await f.close();
+	}
+});
+
+test("non-bare local origin cannot prove landing even when it contains the lane merge", async () => {
+	const f = await fixture();
+	try {
+		const name = "non-bare-origin";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		await addCommit(paths.worktreePath, "non-bare lane work");
+		await pushHead(paths);
+		const checkout = join(f.directory, `non-bare-${name}`);
+		git(["clone", "--quiet", paths.upstream, checkout]);
+		git(["config", "user.name", "Lane Reclaimer Test"], checkout);
+		git(["config", "user.email", "lane-reclaimer@example.test"], checkout);
+		git(["fetch", "origin", "+refs/heads/*:refs/remotes/origin/*"], checkout);
+		git(["checkout", "-q", "main"], checkout);
+		git(["merge", "--squash", "--quiet", `origin/${paths.branch}`], checkout);
+		git(["commit", "-m", "local-only merge"], checkout);
+		// The real upstream still does not contain the lane change; only this
+		// non-bare checkout does.
+		persistJob(f.database, name, { ...paths, upstream: checkout }, "attempt_ended", NOW - 8 * DAY);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=integration_url_untrusted`);
+	} finally {
 		await f.close();
 	}
 });

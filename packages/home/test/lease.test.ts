@@ -12,7 +12,7 @@ import {
 	leaseHeld,
 	readLeaseOwner,
 } from "../src/index";
-import { setRenameNoReplaceUnavailableForTests } from "../src/lease";
+import { setRenameNoReplaceUnavailableForTests, setSyscallRenameUnavailableForTests } from "../src/lease";
 
 let home: string;
 beforeEach(async () => {
@@ -85,7 +85,7 @@ describe("acquireLease", () => {
 		expect((error as LeaseError).errno).toBe("EACCES");
 	});
 
-	test("lease acquisition works without the optional renameat2 symbol and path guards fail closed", async () => {
+	test("lease acquisition works without the libc renameat2 wrapper and Linux guards use the raw syscall", async () => {
 		setRenameNoReplaceUnavailableForTests(true);
 		try {
 			const lease = await acquireLease(home, "gateway");
@@ -94,12 +94,36 @@ describe("acquireLease", () => {
 			expect(await leaseHeld(home, "gateway")).toBe(false);
 
 			const path = join(home, "git", "HEAD.lock");
+			if (process.platform === "linux") {
+				const guard = await acquirePathGuard(path);
+				expect(guard).toBeDefined();
+				expect(existsSync(path)).toBe(true);
+				expect(await acquirePathGuard(path)).toBeUndefined();
+				await guard?.release();
+				expect(existsSync(path)).toBe(false);
+			} else {
+				const error = await acquirePathGuard(path).catch((e: unknown) => e);
+				expect(error).toBeInstanceOf(LeaseError);
+				expect((error as LeaseError).code).toBe("lease_unsupported");
+				expect(existsSync(path)).toBe(false);
+			}
+		} finally {
+			setRenameNoReplaceUnavailableForTests(false);
+		}
+	});
+
+	test("path guards fail closed when neither the wrapper nor the raw renameat2 syscall is available", async () => {
+		setRenameNoReplaceUnavailableForTests(true);
+		setSyscallRenameUnavailableForTests(true);
+		try {
+			const path = join(home, "git", "HEAD.lock");
 			const error = await acquirePathGuard(path).catch((e: unknown) => e);
 			expect(error).toBeInstanceOf(LeaseError);
 			expect((error as LeaseError).code).toBe("lease_unsupported");
 			expect(existsSync(path)).toBe(false);
 		} finally {
 			setRenameNoReplaceUnavailableForTests(false);
+			setSyscallRenameUnavailableForTests(false);
 		}
 	});
 });

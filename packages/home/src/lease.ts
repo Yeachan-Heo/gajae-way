@@ -34,6 +34,7 @@ const AT_FDCWD = -100;
 const RENAME_NOREPLACE = 1;
 const RENAME_EXCL = 0x00000004;
 const EEXIST = 17;
+const ENOSYS = 38;
 
 interface Platform {
 	readonly library: string;
@@ -75,6 +76,16 @@ interface Libc {
 let libc: Libc | undefined;
 let renameSupport: { readonly platform: Platform; readonly rename: RenameNoReplace | undefined } | undefined;
 let forceRenameUnavailableForTests = false;
+let forceRenameSyscallUnavailableForTests = false;
+const LINUX_RENAMEAT2_SYSCALLS: Readonly<Record<string, number>> = {
+	x64: 316,
+	arm64: 276,
+	riscv64: 276,
+	arm: 382,
+	ia32: 353,
+	ppc64: 357,
+	s390x: 347,
+};
 
 // A held lease must never be closed by garbage collection: that would drop the
 // kernel lock while the owner still believes it holds it. Held handles stay
@@ -106,10 +117,12 @@ function loadLibc(name: string): Libc {
 /**
  * The no-replace directory rename is only needed to publish path guards. Resolve
  * it lazily and keep it out of the shared lease loader: Bun resolves FFI symbols
- * eagerly during dlopen, and Linux glibc only gained `renameat2` in 2.28, while
- * the documented runtime baseline still includes older glibc hosts.
+ * eagerly during dlopen, and Linux glibc only gained the `renameat2` wrapper in
+ * 2.28, while the documented runtime baseline still includes older glibc hosts.
+ * On those hosts the same kernel operation is reached through libc's variadic
+ * `syscall()` entry point when the libc wrapper symbol is absent.
  */
-function resolveRenameNoReplace(platform: Platform): RenameNoReplace | undefined {
+function resolveSymbolRenameNoReplace(platform: Platform): RenameNoReplace | undefined {
 	try {
 		if (platform.renameAt2) {
 			const renameLibrary = dlopen(platform.library, {
@@ -140,16 +153,50 @@ function resolveRenameNoReplace(platform: Platform): RenameNoReplace | undefined
 	}
 }
 
+function resolveSyscallRenameNoReplace(platform: Platform): RenameNoReplace | undefined {
+	if (!platform.renameAt2) return undefined;
+	const syscallNumber = LINUX_RENAMEAT2_SYSCALLS[process.arch];
+	if (syscallNumber === undefined) return undefined;
+	try {
+		const syscallLibrary = dlopen(platform.library, {
+			syscall: {
+				args: [FFIType.i64, FFIType.i32, FFIType.cstring, FFIType.i32, FFIType.cstring, FFIType.u32],
+				returns: FFIType.i64,
+			},
+		} as const);
+		const syscall = syscallLibrary.symbols.syscall as unknown as (
+			number: number,
+			oldDir: number,
+			from: string,
+			newDir: number,
+			to: string,
+			flags: number,
+		) => number | bigint;
+		return (from: string, to: string) =>
+			Number(syscall(syscallNumber, AT_FDCWD, from, AT_FDCWD, to, platform.renameNoReplaceFlags));
+	} catch {
+		return undefined;
+	}
+}
+
 function loadRenameNoReplace(platform: Platform): RenameNoReplace | undefined {
 	if (renameSupport?.platform === platform) return renameSupport.rename;
-	const rename = forceRenameUnavailableForTests ? undefined : resolveRenameNoReplace(platform);
+	const symbolRename = forceRenameUnavailableForTests ? undefined : resolveSymbolRenameNoReplace(platform);
+	const rename =
+		symbolRename ?? (forceRenameSyscallUnavailableForTests ? undefined : resolveSyscallRenameNoReplace(platform));
 	renameSupport = { platform, rename };
 	return rename;
 }
 
-/** Internal test seam for hosts whose libc lacks the optional no-replace rename symbol. */
+/** Internal test seam for hosts whose libc lacks the optional no-replace rename wrapper symbol. */
 export function setRenameNoReplaceUnavailableForTests(unavailable: boolean): void {
 	forceRenameUnavailableForTests = unavailable;
+	renameSupport = undefined;
+}
+
+/** Internal test seam for hosts whose libc and kernel cannot reach renameat2 at all. */
+export function setSyscallRenameUnavailableForTests(unavailable: boolean): void {
+	forceRenameSyscallUnavailableForTests = unavailable;
 	renameSupport = undefined;
 }
 
@@ -389,6 +436,7 @@ function renameNoReplace(
 	if (rename(from, to) === 0) return "renamed";
 	const errno = lib.errno();
 	if (errno === EEXIST) return "exists";
+	if (errno === ENOSYS) throw new LeaseError("lease_unsupported", path, "rename", "symbol_unavailable");
 	throw new LeaseError("lease_failed", path, "rename", errno);
 }
 

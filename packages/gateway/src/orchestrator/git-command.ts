@@ -1,6 +1,7 @@
 import type { Dirent } from "node:fs";
-import { lstat, readdir } from "node:fs/promises";
-import { isAbsolute, join } from "node:path";
+import { lstat, readdir, realpath } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { ProtocolError } from "@gajae-gateway/protocol";
 
 /** Deadline for one local git command on the work-lane path (rev-parse, status, clone/fetch from a local path, worktree add). */
@@ -35,6 +36,88 @@ export function credentialFreeIntegrationUrl(value: string): string | undefined 
 		return value;
 	} catch {
 		return /^[^/@:\s]+@[^/:\s]+:.+/.test(value) ? value : undefined;
+	}
+}
+
+function localIntegrationPath(value: string): string | undefined {
+	if (isAbsolute(value)) return value;
+	if (/^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")) return value;
+	if (!/^file:/i.test(value)) return undefined;
+	try {
+		const url = new URL(value);
+		if (url.protocol !== "file:") return undefined;
+		if (url.hostname && url.hostname !== "localhost") return undefined;
+		return fileURLToPath(url);
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * A local path is only safe landing provenance when it names a bare repository:
+ * a non-bare local checkout can contain a local merge that was never pushed to
+ * the intended upstream. Both work.start persistence and reclaim proof use
+ * this same contract.
+ */
+async function isBareLocalRepository(path: string, timeoutMs: number): Promise<"bare" | "unsafe" | "missing"> {
+	let canonical: string;
+	try {
+		const info = await lstat(path);
+		if (!info.isDirectory() || info.isSymbolicLink()) return "unsafe";
+		canonical = await realpath(path);
+		const names = new Set((await readdir(canonical, { withFileTypes: true })).map((entry) => entry.name));
+		if (names.has(".git")) return "unsafe";
+		const [head, objects, refs] = await Promise.all([
+			lstat(join(canonical, "HEAD")),
+			lstat(join(canonical, "objects")),
+			lstat(join(canonical, "refs")),
+		]);
+		if (!head.isFile() || !objects.isDirectory() || !refs.isDirectory()) return "unsafe";
+	} catch (error) {
+		return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : "unsafe";
+	}
+	const env = {
+		PATH: process.env.PATH,
+		HOME: process.env.HOME,
+		GIT_CONFIG_NOSYSTEM: "1",
+		GIT_CONFIG_GLOBAL: "/dev/null",
+	};
+	try {
+		const bare = await runGit(["-C", canonical, "rev-parse", "--is-bare-repository"], { timeoutMs, env });
+		if (bare.exitCode !== 0 || bare.stdout.trim() !== "true") return "unsafe";
+		const gitDir = await runGit(["-C", canonical, "rev-parse", "--absolute-git-dir"], { timeoutMs, env });
+		if (gitDir.exitCode !== 0) return "unsafe";
+		return resolve(await realpath(gitDir.stdout.trim())) === canonical ? "bare" : "unsafe";
+	} catch {
+		return "unsafe";
+	}
+}
+
+/**
+ * Validates a persisted integration URL for landing proof. Remote URLs must be
+ * credential-free with a host; local paths (including file: URLs) are accepted
+ * only when they name a bare repository.
+ */
+export async function integrationProofUrl(
+	value: string,
+	options: { readonly timeoutMs?: number; readonly allowMissingLocal?: boolean } = {},
+): Promise<string | undefined> {
+	const cleaned = credentialFreeIntegrationUrl(value);
+	if (cleaned === undefined) return undefined;
+	const local = localIntegrationPath(cleaned);
+	if (local !== undefined) {
+		const state = await isBareLocalRepository(local, options.timeoutMs ?? GIT_COMMAND_TIMEOUT_MS);
+		if (state === "bare") return cleaned;
+		// Persistence requires an existing bare repository. Proof may let a
+		// missing path reach the isolated fetch so it reports remote_unreachable;
+		// anything present must still be a bare repository.
+		return state === "missing" && options.allowMissingLocal === true ? cleaned : undefined;
+	}
+	try {
+		if (!new URL(cleaned).hostname) return undefined;
+		return cleaned;
+	} catch {
+		return /^[^/@:\s]+@[^/:\s]+:.+/.test(cleaned) ? cleaned : undefined;
 	}
 }
 
