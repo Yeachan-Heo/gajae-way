@@ -2406,7 +2406,7 @@ async function handleRequest(
 			return;
 		}
 		case "work.reports": {
-			const result = await runtime.work.reports(request.params);
+			const result = await runtime.work.reports(request.params, connection.sessionPrincipal);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}

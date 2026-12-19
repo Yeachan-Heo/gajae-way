@@ -2321,7 +2321,7 @@ export class WorkLaneManager {
 		return { started: true, jobId, opRef, sessionKey, sessionId: runtime.sessionId };
 	}
 	/** Metadata only. Recovery never accepts a destination and never uses public fallback. */
-	async reports(params: unknown) {
+	async reports(params: unknown, principal?: SessionPrincipal) {
 		const name = parseName(params);
 		const input = params as Record<string, unknown>;
 		for (const field of Object.keys(input))
@@ -2329,7 +2329,12 @@ export class WorkLaneManager {
 		const action = input.action ?? "list";
 		if (!["list", "recover", "resolve"].includes(action as string)) invalid("action");
 		let caller: string | undefined;
-		if (input.callerSessionId !== undefined) {
+		if (principal) {
+			this.#requireCurrentSessionPrincipal(principal);
+			if (typeof input.callerSessionId !== "string" || input.callerSessionId !== principal.sessionId)
+				throw new ProtocolError("unauthorized", "caller session does not match authenticated conversation");
+			caller = principal.originKey;
+		} else if (input.callerSessionId !== undefined) {
 			if (typeof input.callerSessionId !== "string" || !input.callerSessionId)
 				throw new ProtocolError("unauthorized", "verified report owner required");
 			caller = this.#db.bindings.originForSessionId(input.callerSessionId);
@@ -2388,13 +2393,6 @@ export class WorkLaneManager {
 			} catch {
 				return undefined;
 			}
-		};
-		const isPrivateRecoveryDestination = (
-			report: RetainedLaneReportRecord,
-			owner: Extract<WorkAuthorizationOwner, { kind: "persona" }>,
-		): boolean => {
-			const destination = recoveryDestination(report, owner);
-			return destination !== undefined && isPrivatePersonaDestination(destination.origin);
 		};
 		let effects: ChecksReportEffects = {};
 		const result = this.#db.transaction((tx) => {
@@ -2460,6 +2458,38 @@ export class WorkLaneManager {
 				const originRefJson = retainedReportOriginRefJson(runtime.parent, report.owner);
 				if (originRefJson !== undefined) reports[index] = { ...report, originRefJson };
 			}
+			const recoveryAvailability = (report: RetainedLaneReportRecord) => {
+				if (job.state === "disposed") return { ok: false as const, reason: "source disposed" };
+				const owner = report.owner;
+				if (owner?.kind === "persona") {
+					let target: OriginRef;
+					try {
+						target = parseOriginKey(owner.originKey);
+					} catch {
+						return { ok: false as const, reason: "original owner unavailable" };
+					}
+					if (
+						!PERSONA_PARENT_PLATFORMS.includes(target.platform) ||
+						this.#options.personaHold?.(owner.originKey) ||
+						!this.#db.bindings.getSessionRecord(owner.originKey)
+					)
+						return { ok: false as const, reason: "original owner unavailable" };
+					const destination = recoveryDestination(report, owner);
+					if (!destination) return { ok: false as const, reason: "report destination mismatch" };
+					if (!isPrivatePersonaDestination(destination.origin))
+						return { ok: false as const, reason: "report destination not private" };
+					return { ok: true as const, kind: "persona" as const, owner, destination };
+				}
+				if (owner?.kind === "lane") {
+					const parent = this.#latestRuntime(owner.name);
+					const parentOwner = parent ? runtimeAuthorizationOwner(parent) : null;
+					const root = parentOwner?.kind === "persona" ? parentOwner.originKey : parentOwner?.rootOriginKey;
+					if (!owner.rootOriginKey || root !== owner.rootOriginKey || !this.#db.work.laneParentAvailable(owner.name))
+						return { ok: false as const, reason: "original owner unavailable" };
+					return { ok: true as const, kind: "lane" as const, owner };
+				}
+				return { ok: false as const, reason: "original owner unverified" };
+			};
 			if (caller && !reports.some((report) => authorized(report.owner)))
 				throw new ProtocolError("unauthorized", "verified report owner required");
 			if (action !== "list") {
@@ -2499,42 +2529,25 @@ export class WorkLaneManager {
 				} else {
 					if (report.state === "resolved") invalid("report already resolved");
 					if (report.state === "retained") {
-						const owner = report.owner;
 						// Terminal lane disposition (when present) forbids report re-admission too.
-						if (job.state === "disposed") invalid("source disposed");
-						if (owner?.kind === "persona") {
-							const target = parseOriginKey(owner.originKey);
-							if (
-								!target ||
-								!PERSONA_PARENT_PLATFORMS.includes(target.platform) ||
-								this.#options.personaHold?.(owner.originKey) ||
-								!this.#db.bindings.getSessionRecord(owner.originKey)
-							)
-								invalid("original owner unavailable");
-							const destination = recoveryDestination(report, owner);
-							if (!destination) invalid("report destination mismatch");
-							if (!isPrivatePersonaDestination(destination.origin)) invalid("report destination not private");
+						const recovery = recoveryAvailability(report);
+						if (!recovery.ok) invalid(recovery.reason);
+						if (recovery.kind === "persona") {
+							const owner = recovery.owner;
 							workAssert(
 								this.#db.inbox.enqueue(tx, {
 									messageId: report.id,
 									originKey: owner.originKey,
-									originRefJson: destination.originRefJson,
+									originRefJson: recovery.destination.originRefJson,
 									body: report.body,
 									receivedAt: this.#at(),
 									source: "lane_report",
 								}),
 							);
 							this.#db.work.recordLaneReportSource(tx, report.id, job.jobId);
-						} else if (owner?.kind === "lane") {
-							const parent = this.#latestRuntime(owner.name);
-							const parentOwner = parent ? runtimeAuthorizationOwner(parent) : null;
-							const root = parentOwner?.kind === "persona" ? parentOwner.originKey : parentOwner?.rootOriginKey;
-							if (
-								!owner.rootOriginKey ||
-								root !== owner.rootOriginKey ||
-								!this.#db.work.laneParentAvailable(owner.name)
-							)
-								invalid("original owner unavailable");
+							effects = { persona: owner.originKey };
+						} else {
+							const owner = recovery.owner;
 							// Use a separate private admission ID; an undeliverable source remains immutable evidence.
 							const recoveredId = `lane-report-${createHash("sha256").update(`recovered:${report.id}`).digest("hex")}`;
 							this.#db.work.laneReportInsert(
@@ -2550,8 +2563,8 @@ export class WorkLaneManager {
 								},
 								this.#at(),
 							);
-						} else invalid("original owner unverified");
-						effects = owner.kind === "persona" ? { persona: owner.originKey } : { laneParent: owner.name };
+							effects = { laneParent: owner.name };
+						}
 						reports[index] = {
 							...report,
 							state: "admitted",
@@ -2587,14 +2600,7 @@ export class WorkLaneManager {
 						reason: report.reason,
 						state: report.state,
 						actions:
-							report.state !== "retained"
-								? []
-								: job.state !== "disposed" &&
-										(report.owner?.kind === "persona"
-											? isPrivateRecoveryDestination(report, report.owner)
-											: Boolean(report.owner?.rootOriginKey))
-									? ["recover", "resolve"]
-									: ["resolve"],
+							report.state !== "retained" ? [] : recoveryAvailability(report).ok ? ["recover", "resolve"] : ["resolve"],
 					})),
 			};
 		});
@@ -5254,9 +5260,7 @@ export class WorkLaneManager {
 		}
 	}
 
-	#answerOwner(callerSessionId: unknown, principal: SessionPrincipal | undefined): string {
-		if (!principal)
-			throw new ProtocolError("unauthorized", "requester answers require an authenticated session connection");
+	#requireCurrentSessionPrincipal(principal: SessionPrincipal): void {
 		const current = this.#db.bindings.getSessionRecord(principal.originKey);
 		if (
 			!current ||
@@ -5265,6 +5269,12 @@ export class WorkLaneManager {
 			current.epoch !== principal.epoch
 		)
 			throw new ProtocolError("unauthorized", "authenticated session principal is no longer bound");
+	}
+
+	#answerOwner(callerSessionId: unknown, principal: SessionPrincipal | undefined): string {
+		if (!principal)
+			throw new ProtocolError("unauthorized", "requester answers require an authenticated session connection");
+		this.#requireCurrentSessionPrincipal(principal);
 		let platform: string;
 		try {
 			platform = parseOriginKey(principal.originKey).platform;

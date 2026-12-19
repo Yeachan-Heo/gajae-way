@@ -166,6 +166,69 @@ test("#937 unknown and changed callers cannot inspect or recover; resolution is 
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
 
+test("work.reports authenticates hosted session principal and rejects omitted, conflicting, or stale callers", async () => {
+	const f = await fixture({ pollMs: 1, ownerTarget: () => origin });
+	await started(f);
+	f.port.status = async () => {
+		throw new Error("offline");
+	};
+	f.port.liveness = async () => {
+		throw new Error("offline");
+	};
+	await until(() => f.job().state === "awaiting_operator");
+	const id = (await f.manager.reports({ name: "a" })).reports[0]!.id;
+	const ownerKey = originKey(origin);
+	const otherOrigin = { platform: "discord" as const, kind: "dm" as const, conversationId: "other", peerId: "owner" };
+	const otherKey = originKey(otherOrigin);
+	const session = crypto.randomUUID();
+	const otherSession = crypto.randomUUID();
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, ownerKey, session);
+		f.db.bindings.bind(tx, otherKey, otherSession);
+	});
+	const ownerRecord = f.db.bindings.getSessionRecord(ownerKey)!;
+	const otherRecord = f.db.bindings.getSessionRecord(otherKey)!;
+	const principal = { originKey: ownerKey, epoch: ownerRecord.epoch, sessionId: ownerRecord.sessionId };
+	const otherPrincipal = { originKey: otherKey, epoch: otherRecord.epoch, sessionId: otherRecord.sessionId };
+	await expect(f.manager.reports({ name: "a" }, principal)).rejects.toMatchObject({ code: "unauthorized" });
+	await expect(f.manager.reports({ name: "a", callerSessionId: otherSession }, principal)).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+	const listed = await f.manager.reports({ name: "a", callerSessionId: session }, principal);
+	expect(listed.reports.map((report) => report.id)).toEqual([id]);
+	await expect(
+		f.manager.reports(
+			{
+				name: "a",
+				action: "resolve",
+				id,
+				key: "other",
+				reason: "other owner",
+				evidence: "receipt",
+				callerSessionId: otherSession,
+			},
+			otherPrincipal,
+		),
+	).rejects.toMatchObject({ code: "unauthorized" });
+	await f.manager.reports(
+		{
+			name: "a",
+			action: "resolve",
+			id,
+			key: "verified",
+			reason: "handled",
+			evidence: "receipt",
+			callerSessionId: session,
+		},
+		principal,
+	);
+	expect(f.job().retainedReports![0]!.disposition).toMatchObject({ actor: ownerKey, key: "verified" });
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await expect(f.manager.reports({ name: "a", callerSessionId: session }, principal)).rejects.toMatchObject({
+		code: "unauthorized",
+	});
+});
+
 test("#937 intentionally recipient-free completed work is not a routing incident", async () => {
 	const f = await fixture();
 	const result = await started(f);
@@ -683,6 +746,63 @@ test("#945 recovered nested reports persist the captured lane owner fence", asyn
 	expect(recovered[0]).toMatchObject({ child_name: name, child_op_ref: report.opRef, body: report.body });
 	await f.restart();
 	expect(JSON.parse(f.db.work.laneReportGet(recovered[0]!.report_id)!.owner_json!)).toEqual(owner);
+});
+
+test("work.reports lists recover only when captured owner and availability pass recovery checks", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	await laneRepo(f.directory, "fix/nested-recovery-actions", false);
+	await started(f, "parent");
+	const name = "nested-actions";
+	const ownerKey = originKey(origin);
+	const driftedKey = originKey({ platform: "discord", kind: "dm", conversationId: "drifted", peerId: "owner" });
+	const unboundKey = originKey({ platform: "discord", kind: "dm", conversationId: "unbound", peerId: "owner" });
+	const makeReport = (suffix: string, owner: unknown) => ({
+		id: `lane-report-${suffix.repeat(64)}`,
+		opRef: `hold-${suffix.repeat(64)}`,
+		at: new Date().toISOString(),
+		body: `nested report ${suffix}`,
+		owner,
+		reason: "unavailable_root" as const,
+		state: "retained" as const,
+	});
+	const reports = [
+		makeReport("a", { kind: "lane" as const, name: "parent", rootOriginKey: ownerKey }),
+		makeReport("b", { kind: "lane" as const, name: "parent", rootOriginKey: driftedKey }),
+		makeReport("c", { kind: "lane" as const, name: "missing-parent", rootOriginKey: ownerKey }),
+		makeReport("d", { kind: "persona" as const, originKey: unboundKey }),
+	];
+	const record = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: "work/nested-actions",
+		worktreePath: f.directory,
+	});
+	const job = { ...record, state: "awaiting_operator" as const, retainedReports: reports };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...job,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(job),
+		}),
+	);
+	const view = await f.manager.reports({ name });
+	expect(view.reports.map((report) => ({ id: report.id, actions: report.actions }))).toEqual([
+		{ id: reports[0]!.id, actions: ["recover", "resolve"] },
+		{ id: reports[1]!.id, actions: ["resolve"] },
+		{ id: reports[2]!.id, actions: ["resolve"] },
+		{ id: reports[3]!.id, actions: ["resolve"] },
+	]);
+	const ownerSession = crypto.randomUUID();
+	const driftedSession = crypto.randomUUID();
+	f.db.transaction((tx) => {
+		f.db.bindings.bind(tx, ownerKey, ownerSession);
+		f.db.bindings.bind(tx, driftedKey, driftedSession);
+	});
+	await expect(
+		f.manager.reports({ name, action: "recover", id: reports[1]!.id, callerSessionId: driftedSession }),
+	).rejects.toMatchObject({ code: "invalid_params" });
+	await expect(
+		f.manager.reports({ name, action: "recover", id: reports[2]!.id, callerSessionId: ownerSession }),
+	).rejects.toMatchObject({ code: "invalid_params" });
 });
 
 test("#945 same-attempt hold refresh updates retained no-target receipt before recovery", async () => {
