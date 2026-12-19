@@ -284,6 +284,10 @@ export interface SessionPort {
 	 * gjc checks idleness and fences prompt admission atomically; a busy host refuses
 	 * with `busy` (not applied, retryable) and stays live. Each kind has its own
 	 * journal operation, so a replay never changes the kind.
+	 *
+	 * A new close is bound to the endpoint authority the broker indexes for the
+	 * session, and resolves without a broker mutation when the broker already
+	 * records that host as ended.
 	 */
 	close(input: { sessionId: string; repo: string; ifIdle?: boolean }): Promise<void>;
 }
@@ -1207,6 +1211,14 @@ export class BrokerSessionPort implements SessionPort {
 		};
 	}
 
+	#operationCutoff() {
+		const now = this.#now();
+		return {
+			completedBefore: new Date(now - BROKER_OPERATION_RETENTION_MS).toISOString(),
+			pendingBefore: new Date(now - BROKER_INTENT_RETENTION_MS).toISOString(),
+		};
+	}
+
 	/** Records the intent of a broker mutation (its own committed transaction) or returns the row an earlier attempt left. */
 	#beginOperation(
 		operation: BrokerOperationKind,
@@ -1214,13 +1226,8 @@ export class BrokerSessionPort implements SessionPort {
 		operationRef: string,
 		request: () => string,
 	): BrokerOperationRecord {
-		const now = this.#now();
-		const cutoff = {
-			completedBefore: new Date(now - BROKER_OPERATION_RETENTION_MS).toISOString(),
-			pendingBefore: new Date(now - BROKER_INTENT_RETENTION_MS).toISOString(),
-		};
 		return this.#database.transaction((tx) => {
-			this.#database.bindings.pruneBrokerOperations(tx, cutoff);
+			this.#database.bindings.pruneBrokerOperations(tx, this.#operationCutoff());
 			return this.#database.bindings.beginBrokerOperation(tx, this.#authority, {
 				operation,
 				scope,
@@ -2446,12 +2453,35 @@ export class BrokerSessionPort implements SessionPort {
 		// original idempotency key, including cleanup of a mismatched pending create.
 		// A completed close is not issued again. Forced and idle-fenced closes are
 		// separate journal operations with distinct keys and request bodies.
-		const intent = this.#beginOperation(
-			ifIdle ? "session.close_if_idle" : "session.close",
-			sessionId,
-			`${ifIdle ? "gw-close-idle" : "gw-close"}-${randomUUID()}`,
-			() => JSON.stringify(ifIdle ? { sessionId, ifIdle: true } : { sessionId }),
-		);
+		//
+		// A new close names the endpoint generation and incarnation the broker
+		// indexes for the session. gjc evicts a finished close from its bounded
+		// lifecycle ledger only when the request carried that authority; closes sent
+		// as a bare `{ sessionId }` are retained forever, and once they fill the
+		// ledger the broker answers every `session.create` with `unavailable`. A
+		// journaled intent replays the request it recorded, so it is not looked up again.
+		const operation = ifIdle ? "session.close_if_idle" : "session.close";
+		const { bindings } = this.#database;
+		let intent = bindings.brokerOperation(this.#authority, operation, sessionId);
+		if (intent) {
+			// Pruning may remove the replay candidate. Never commit a placeholder
+			// replacement: a restart would replay it without an authority lookup.
+			intent = this.#database.transaction((tx) => {
+				bindings.assertAuthority(this.#authority);
+				bindings.pruneBrokerOperations(tx, this.#operationCutoff());
+				return bindings.brokerOperation(this.#authority, operation, sessionId);
+			});
+		}
+		if (!intent) {
+			const target = await this.#closeTarget(sessionId);
+			if (target.gone) return;
+			intent = this.#beginOperation(
+				operation,
+				sessionId,
+				`${ifIdle ? "gw-close-idle" : "gw-close"}-${randomUUID()}`,
+				() => JSON.stringify({ sessionId, ...target.authority, ...(ifIdle ? { ifIdle: true } : {}) }),
+			);
+		}
 		if (intent.state === "complete") return;
 		// Lifecycle op: the per-session `control` route prohibits it for the
 		// daemon CLI (adapter_operation_prohibited on gjc 0.16.x); only the
@@ -2483,6 +2513,59 @@ export class BrokerSessionPort implements SessionPort {
 			throw error;
 		}
 		this.#completeOperation(intent, result ?? null);
+	}
+
+	/**
+	 * What a new close of `sessionId` addresses, from the broker's own index row.
+	 *
+	 * `gone` when the row's latest event ended that host (unregistered, closed or
+	 * deleted) and nothing about it is uncertain: the same evidence `liveness`
+	 * reports as not live, and there is no host left for a close to reach.
+	 * Otherwise the row's endpoint authority, which is absent for an id the broker
+	 * does not index or a row without an endpoint file identity; such a close is
+	 * sent unbound and the broker answers for the session as it finds it.
+	 */
+	async #closeTarget(sessionId: string): Promise<{ readonly gone: boolean; readonly authority?: CloseAuthority }> {
+		// A cursor returned by session.list pins one of gjc's bounded pagination
+		// cursors (32, 15-minute TTL) until a later page consumes it. Follow every
+		// continuation to exhaustion before closing so repeated lookups cannot
+		// exhaust the broker's cursor capacity.
+		let row: Record<string, unknown> | undefined;
+		let input: Record<string, unknown> = { resolveSessionId: sessionId };
+		const seenCursors = new Set<string>();
+		for (let pages = 1; ; pages++) {
+			const listed = parseEnvelope<{ sessions?: unknown; continuationCursor?: unknown }>(
+				await this.#cli(
+					["sdk", "session", "raw", "global", "--op", "session.list", "--json-input", JSON.stringify(input)],
+					{ timeoutMs: 10_000 },
+				),
+				"session.list",
+			);
+			const sessions = Array.isArray(listed?.sessions) ? listed.sessions : [];
+			for (const candidate of sessions.map(recordOf)) {
+				if (row === undefined && candidate?.sessionId === sessionId) row = candidate;
+			}
+			const next = typeof listed?.continuationCursor === "string" ? listed.continuationCursor : undefined;
+			if (!next) break;
+			if (seenCursors.has(next))
+				throw new GjcCliError("gjc sdk session.list returned a repeated continuation cursor", 0, "");
+			if (pages >= 1_000) throw new GjcCliError("gjc sdk session.list exceeded 1000 pages during close lookup", 0, "");
+			seenCursors.add(next);
+			input = { cursor: next };
+		}
+		if (row?.terminal === true && row.live === false && row.terminalUncertain !== true && row.ambiguous !== true)
+			return { gone: true };
+		const endpointGeneration = row?.endpointGeneration;
+		const endpointIncarnation = row?.endpointIncarnation;
+		if (
+			typeof endpointGeneration !== "number" ||
+			!Number.isSafeInteger(endpointGeneration) ||
+			endpointGeneration <= 0 ||
+			typeof endpointIncarnation !== "string" ||
+			!/^[a-f0-9]{64}$/.test(endpointIncarnation)
+		)
+			return { gone: false };
+		return { gone: false, authority: { endpointGeneration, endpointIncarnation } };
 	}
 
 	async fetchAssistantSince(input: {
@@ -3524,6 +3607,9 @@ function recordOf(value: unknown): Record<string, unknown> | undefined {
 		? (value as Record<string, unknown>)
 		: undefined;
 }
+
+/** gjc's endpoint authority for one host of a session: the pair a bound `session.close` must match. */
+type CloseAuthority = { readonly endpointGeneration: number; readonly endpointIncarnation: string };
 
 /** An authenticated broker answer that the operation was not applied, or that its session is gone. */
 function isRefusedOutcome(error: unknown): boolean {
