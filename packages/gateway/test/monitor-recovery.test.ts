@@ -931,6 +931,13 @@ describe("monitor crash-boundary state machine", () => {
 			'"class":"RelayRefusedError"',
 		],
 		[
+			"generic cause chain",
+			new Error("dispatch failed", {
+				cause: Object.assign(new Error("host hello did not arrive"), { code: "relay_hello_missing" }),
+			}),
+			'"class":"Error","causeCode":"relay_hello_missing","message":"host hello did not arrive"',
+		],
+		[
 			"untrusted fields",
 			Object.assign(new Error("SECRET_RAW"), {
 				code: "SECRET_CODE",
@@ -3357,6 +3364,32 @@ test("#702: failureDetail names an unlisted Error subclass and keeps only a toke
 		foreignClass: "RuntimePolicyError",
 	});
 	expect(JSON.parse(failureDetail(new Error("plain")))).toEqual({ class: "Error" });
+});
+
+test("#657: failureDetail captures a generic Error cause chain and handles a missing cause safely", () => {
+	const root = Object.assign(new Error("host refused the prompt at /home/someone/secret/run"), {
+		code: "model_not_selected",
+	});
+	const middle = new Error("relay send failed", { cause: root });
+	const outer = new Error("dispatch failed", { cause: middle });
+	expect(JSON.parse(failureDetail(outer))).toEqual({
+		class: "Error",
+		causeCode: "model_not_selected",
+		message: "host refused the prompt at [path]",
+	});
+	const codeOnlyCause = Object.assign(new Error(""), { code: "relay_closed" });
+	expect(JSON.parse(failureDetail(new Error("dispatch failed", { cause: codeOnlyCause })))).toEqual({
+		class: "Error",
+		causeCode: "relay_closed",
+		message: "dispatch failed",
+	});
+	expect(JSON.parse(failureDetail(new Error("dispatch failed", { cause: "host hello did not arrive" })))).toEqual({
+		class: "Error",
+		message: "host hello did not arrive",
+	});
+	const missingCause = new Error("turn exploded");
+	expect(JSON.parse(failureDetail(missingCause))).toEqual({ class: "Error" });
+	expect(JSON.parse(failureDetail(new Error("SECRET_RAW")))).toEqual({ class: "Error" });
 });
 
 describe("#742: accepted authoring turns held when status is unknown or throws", () => {
