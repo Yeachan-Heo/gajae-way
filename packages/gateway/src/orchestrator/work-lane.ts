@@ -6458,6 +6458,19 @@ async function createWorktreeFromRepo(
 				repo,
 			});
 		}
+		// A full origin remote-tracking ref is the same integration branch as
+		// `origin/<branch>`; normalize before worktree creation so provenance is
+		// persisted for the exact branch rather than lost as an unknown ref.
+		if (baseRef.startsWith("refs/remotes/origin/")) {
+			const branch = baseRef.slice("refs/remotes/origin/".length);
+			if (!isValidIntegrationRef(branch)) {
+				throw new ProtocolError("invalid_params", "base must be a branch, tag, or commit ref", {
+					reasonCode: "repo_base_invalid",
+					repo,
+				});
+			}
+			baseRef = `origin/${branch}`;
+		}
 		if (baseRef.startsWith("origin/")) {
 			const localBranch = `refs/heads/${baseRef.slice("origin/".length)}`;
 			let fetchedRemoteTrackingBase = false;
@@ -6533,11 +6546,18 @@ async function createWorktreeFromRepo(
 		}
 		// Only persist landing provenance that reclaim proof will accept: a local
 		// origin is kept only when it is a bare repository, never a mutable
-		// non-bare checkout whose local merge was never pushed upstream.
-		const proofIntegrationUrl =
+		// non-bare checkout whose local merge was never pushed upstream. A local
+		// input without a safe configured origin falls back to its own actual
+		// bare-repository target; non-bare paths still stay unrecorded.
+		const configuredProofIntegrationUrl =
 			integrationUrl === undefined
 				? undefined
 				: await integrationProofUrl(integrationUrl, { timeoutMs: timeouts.local });
+		const localTargetProofIntegrationUrl =
+			!isRemote && configuredProofIntegrationUrl === undefined
+				? await integrationProofUrl(sourceRepository, { timeoutMs: timeouts.local })
+				: undefined;
+		const proofIntegrationUrl = configuredProofIntegrationUrl ?? localTargetProofIntegrationUrl;
 		return {
 			worktreePath,
 			repositoryPath,

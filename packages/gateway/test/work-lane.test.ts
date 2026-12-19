@@ -10463,6 +10463,23 @@ test("work.start normalizes a nested local repository path to its checkout root"
 	}
 });
 
+test("work.start persists a local bare repository target when its configured origin is not safe provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("bare-provenance");
+	try {
+		// bareRepo is a bare clone of a non-bare checkout, so its configured origin
+		// points at that non-bare checkout and cannot be used as landing proof.
+		const f = await fixture();
+		const name = "bare-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(bareRepo);
+		expect(job.integrationUrl).toBe(bareRepo);
+	} finally {
+		await cleanup();
+	}
+});
+
 test("work.start with invalid repo throws invalid_params with git stderr", async () => {
 	const f = await fixture();
 	const invalidRepo = "/nonexistent/repo";
@@ -11117,7 +11134,11 @@ test("#439 relay non-transport failure is not caught as transport failure", asyn
 	expect(f.port.statusReads.filter((read) => read.opRef === result.opRef).every((read) => read.relayUsed)).toBe(true);
 });
 
-test.each(["origin/dev", "refs/heads/dev"])("work.start persists dev as the integration ref for %s", async (base) => {
+test.each([
+	"origin/dev",
+	"refs/heads/dev",
+	"refs/remotes/origin/dev",
+])("work.start persists dev as the integration ref for %s", async (base) => {
 	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("remote-tracking-base");
 	const env = {
 		...process.env,
@@ -11140,7 +11161,7 @@ test.each(["origin/dev", "refs/heads/dev"])("work.start persists dev as the inte
 		git("push", "-q", "-u", "origin", "dev");
 		const remoteDevSha = git("rev-parse", "refs/remotes/origin/dev");
 		git("checkout", "-q", defaultBranch);
-		if (base === "origin/dev") git("branch", "-D", "dev");
+		if (base === "origin/dev" || base === "refs/remotes/origin/dev") git("branch", "-D", "dev");
 		const localDevBranch = Bun.spawnSync(["git", "-C", repoDir, "show-ref", "--verify", "refs/heads/dev"], {
 			stdout: "pipe",
 			stderr: "pipe",

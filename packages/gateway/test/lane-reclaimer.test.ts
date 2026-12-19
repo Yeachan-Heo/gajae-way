@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import {
@@ -146,6 +146,9 @@ async function fixture(options: Partial<ConstructorParameters<typeof LaneGoverno
 	const database = await Store.open(join(directory, "gateway.sqlite"));
 	const logs: string[] = [];
 	const sessionPort = new ScriptedSessionPort();
+	// Default fixture lanes have a proven-exited session host; authoring tests
+	// override this to model a still-live host or lingering writers.
+	sessionPort.setHostExited(SESSION_ID, true);
 	const governor = new LaneGovernor({
 		database,
 		sessionPort,
@@ -234,6 +237,7 @@ function persistJob(
 		options.integrationRef === false ? undefined : (options.integrationRef ?? paths.integrationRef);
 	let record = createLaneJobRecord({
 		jobId: identity.jobId,
+		sessionId: SESSION_ID,
 		branch: paths.branch,
 		worktreePath: paths.worktreePath,
 		repository: paths.upstream,
@@ -2297,5 +2301,143 @@ test("automatic reclamation never runs worker-configured clean filters (issue #8
 		expect(existsSync(marker)).toBe(false);
 	} finally {
 		await f.close();
+	}
+});
+
+function quarantinePathFor(worktreePath: string): string {
+	return join(dirname(worktreePath), `.${basename(worktreePath)}.reclaim`);
+}
+
+function markSavedReclaimIntent(database: Store, name: string, head: string): void {
+	rewriteSavedJobJson(database, name, (raw) => {
+		raw.reclaimIntentAt = new Date(NOW - DAY).toISOString();
+		raw.reclaimIntentState = raw.state;
+		raw.reclaimIntentUpdatedAt = raw.updatedAt;
+		raw.reclaimHeadSha = head;
+	});
+}
+
+test("reclamation retains a worktree while its session host cannot be positively excluded", async () => {
+	const f = await fixture();
+	try {
+		const name = "host-not-excluded";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		f.sessionPort.setHostExited(SESSION_ID, false);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(existsSync(quarantinePathFor(paths.worktreePath))).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("reclamation retains a worktree when writer jobs or descendants remain after host exit", async () => {
+	const f = await fixture();
+	try {
+		const name = "writer-jobs-live";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		f.sessionPort.hostJobs.set(SESSION_ID, [{ id: "job-1", type: "bash", label: "writer" }]);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		f.sessionPort.hostJobs.delete(SESSION_ID);
+		f.sessionPort.setHostDescendants(SESSION_ID, 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		f.sessionPort.setHostDescendants(SESSION_ID, 0);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		await f.close();
+	}
+});
+
+test("normal finalization revalidates the quarantined worktree and index after writer exclusion", async () => {
+	for (const kind of ["worktree", "index"] as const) {
+		const f = await fixture();
+		try {
+			const name = `quarantine-${kind}`;
+			const paths = await managedWorktree(f, name);
+			persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+			const quarantinePath = quarantinePathFor(paths.worktreePath);
+			const base = f.sessionPort.hostWritersExcluded.bind(f.sessionPort);
+			f.sessionPort.hostWritersExcluded = async (input) => {
+				if (kind === "worktree") {
+					await writeFile(join(quarantinePath, "late-writer.txt"), "late write\n");
+				} else {
+					await writeFile(join(quarantinePath, "staged.txt"), "staged\n");
+					git(["add", "staged.txt"], quarantinePath);
+					await rm(join(quarantinePath, "staged.txt"));
+				}
+				return await base(input);
+			};
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(existsSync(paths.worktreePath)).toBe(true);
+			expect(existsSync(quarantinePath)).toBe(false);
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+			if (kind === "worktree") {
+				expect(await readFile(join(paths.worktreePath, "late-writer.txt"), "utf8")).toBe("late write\n");
+			}
+		} finally {
+			await f.close();
+		}
+	}
+});
+
+test("restart finalization retains a quarantined worktree until its host is positively excluded", async () => {
+	const f = await fixture();
+	try {
+		const name = "restart-host-live";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		markSavedReclaimIntent(f.database, name, head);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await rename(paths.worktreePath, quarantinePath);
+		f.sessionPort.setHostExited(SESSION_ID, false);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("restart finalization revalidates quarantined worktree and index after writer exclusion", async () => {
+	for (const kind of ["worktree", "index"] as const) {
+		const f = await fixture();
+		try {
+			const name = `restart-quarantine-${kind}`;
+			const paths = await managedWorktree(f, name);
+			persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+			const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+			markSavedReclaimIntent(f.database, name, head);
+			const quarantinePath = quarantinePathFor(paths.worktreePath);
+			await rename(paths.worktreePath, quarantinePath);
+			if (kind === "worktree") {
+				await writeFile(join(quarantinePath, "late-writer.txt"), "late write\n");
+			} else {
+				await writeFile(join(quarantinePath, "staged.txt"), "staged\n");
+				git(["add", "staged.txt"], quarantinePath);
+				await rm(join(quarantinePath, "staged.txt"));
+			}
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(existsSync(paths.worktreePath)).toBe(true);
+			expect(existsSync(quarantinePath)).toBe(false);
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+			expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+			if (kind === "worktree") {
+				expect(await readFile(join(paths.worktreePath, "late-writer.txt"), "utf8")).toBe("late write\n");
+			}
+		} finally {
+			await f.close();
+		}
 	}
 });

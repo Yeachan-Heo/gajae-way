@@ -465,6 +465,16 @@ export class LaneGovernor {
 					"error",
 				);
 			}
+			// Clearing the binding or deleting the worktree requires positive proof
+			// that the exact session host and its writer jobs/descendants are gone;
+			// broker liveness=false/disowned alone can leave a live host process.
+			if (!(await probe(() => this.#sessionWritersExcluded(this.#laneSessionIds(record, lane.sessionId), repo)))) {
+				this.#log(
+					`lane_retire_refused name=${name} session=${lane.sessionId} reason=session_writers_not_excluded`,
+					"warn",
+				);
+				return { retired: false, sessionKey, reason: "session host or writers are not proven exited" };
+			}
 			// A settled attempt can still own an open checks cycle. Left open, the checks
 			// poller keeps re-steering red checks into a fresh session after retirement.
 			// Settle it only once the session is closed or proven gone: a retained lane
@@ -722,6 +732,55 @@ export class LaneGovernor {
 									this.#log(`lane_reclaim_failed name=${name} reason=worktree_quarantine_invalid`, "error");
 									return skipped;
 								}
+							}
+							const restoreQuarantine = async (): Promise<void> => {
+								if (quarantineInfo === undefined || existsSync(worktreePath)) return;
+								try {
+									await rename(quarantinePath, worktreePath);
+								} catch (error) {
+									this.#log(
+										`lane_reclaim_failed name=${name} reason=worktree_restore_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+										"error",
+									);
+								}
+							};
+							// Positive writer exclusion and a fresh content/index revalidation
+							// are required before crash-finalization deletes quarantined bytes.
+							if (!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath))) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
+								await restoreQuarantine();
+								return skipped;
+							}
+							if (quarantineInfo !== undefined) {
+								const quarantineBudget = new ReclaimWorktreeBudget();
+								const quarantineCleanliness = await independentWorktreeCleanliness(
+									quarantinePath,
+									repositoryPath,
+									quarantineBudget,
+								);
+								if (quarantineCleanliness.status === "error") {
+									this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+									await restoreQuarantine();
+									return skipped;
+								}
+								if (quarantineCleanliness.status === "exhausted") {
+									this.#log(
+										`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${quarantineCleanliness.detail}`,
+										"warn",
+									);
+									await restoreQuarantine();
+									return skipped;
+								}
+								if (quarantineCleanliness.status === "dirty") {
+									this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+									await restoreQuarantine();
+									return skipped;
+								}
+								if (quarantineCleanliness.headSha !== reclaimIntent.headSha) {
+									this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_identity_changed`, "warn");
+									await restoreQuarantine();
+									return skipped;
+								}
 								try {
 									await rm(quarantinePath, { recursive: true, force: true });
 								} catch (error) {
@@ -941,10 +1000,16 @@ export class LaneGovernor {
 								return skipped;
 							}
 							quarantinePath = candidateQuarantine;
+							// Positively exclude the exact session host and its writer
+							// jobs/descendants; broker liveness alone is not process-exit proof.
+							if (!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath))) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
+								return skipped;
+							}
 							// The original worktree path no longer exists; re-verify the raw bytes
-							// underneath the quarantined path. Any write that raced the first scan,
-							// including chmod plus hidden-index-flag edits, is detected here and
-							// the worktree is moved back and retained.
+							// underneath the quarantined path AFTER writer exclusion. Any write
+							// that raced earlier scans, including chmod plus hidden-index-flag
+							// edits, is detected here and the worktree is moved back and retained.
 							const movedCleanliness = await independentWorktreeCleanliness(
 								quarantinePath,
 								repositoryPath,
@@ -1119,6 +1184,39 @@ export class LaneGovernor {
 			lowFreeDisk,
 		};
 		return reclaimed;
+	}
+
+	#laneSessionIds(record: LaneJobRecord | undefined, ...extra: readonly string[]): string[] {
+		const ids = new Set<string>(extra);
+		if (record !== undefined) {
+			for (const sessionId of record.sessions) ids.add(sessionId);
+			for (const attempt of record.attempts) ids.add(attempt.sessionId);
+		}
+		return [...ids].filter((sessionId) => sessionId.length > 0);
+	}
+
+	/**
+	 * Positive writer exclusion before a binding is cleared, a worktree is removed,
+	 * or quarantined bytes are deleted. Broker liveness alone never proves the host
+	 * process exited: the port must prove the exact session host (and its writer
+	 * jobs/descendants) can no longer write.
+	 */
+	async #sessionWritersExcluded(sessionIds: readonly string[], repo: string): Promise<boolean> {
+		if (sessionIds.length === 0) return false;
+		for (const sessionId of sessionIds) {
+			try {
+				if (this.#port.hostWritersExcluded) {
+					if ((await this.#port.hostWritersExcluded({ sessionId, repo })) !== true) return false;
+				} else if (this.#port.hostExited) {
+					if ((await this.#port.hostExited({ sessionId, repo })) !== true) return false;
+				} else {
+					return false;
+				}
+			} catch {
+				return false;
+			}
+		}
+		return true;
 	}
 
 	#managedLanePaths(name: string, record: LaneJobRecord): boolean {
@@ -1632,6 +1730,13 @@ export class LaneGovernor {
 				return { retired: false, sessionKey, reason: `session close failed: ${detail}` };
 			}
 			// For dead/disowned sessions confirmed by fresh liveness check, proceed with rotation.
+		}
+		if (!(await this.#sessionWritersExcluded(this.#laneSessionIds(record, lane.sessionId), repo))) {
+			this.#log(
+				`lane_force_retire_refused name=${name} session=${lane.sessionId} reason=session_writers_not_excluded`,
+				"warn",
+			);
+			return { retired: false, sessionKey, reason: "session host or writers are not proven exited" };
 		}
 		this.#database.transaction((tx) => this.#database.bindings.rotateEpoch(tx, sessionKey));
 		this.#capacityReleased?.();
