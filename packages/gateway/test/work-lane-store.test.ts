@@ -178,10 +178,13 @@ function settleAttempt(
 	patch: WorkAttemptSettlement,
 	admission?: WorkAttemptAdmission,
 ) {
+	const personaSession =
+		admission?.kind === "persona" ? database.bindings.getSessionRecord(admission.row.originKey) : undefined;
 	const checks = {
 		...(admission?.kind === "persona"
 			? {
-					personaSessionExists: database.bindings.getSessionRecord(admission.row.originKey) !== undefined,
+					personaSessionExists: personaSession !== undefined,
+					personaSessionBound: personaSession !== undefined && personaSession.sessionId !== "",
 					personaMessageExists: database.inbox.messageExists(admission.row.messageId),
 				}
 			: {}),
@@ -1112,6 +1115,170 @@ describe("work attempt durable transactions", () => {
 		expect(reopened.outbox.rows()).toHaveLength(0);
 	});
 
+	test("silent persona report without a bound session settles suppressed from its base version", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row },
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("suppressed");
+		expect(result.runtime.version).toBe(staged.version + 1);
+		expect(result.runtime.settledAt).toBe(END);
+		expect(f.database.work.laneJobJson(f.runtime.jobId)).toContain(END);
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(false);
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
+	test("silent persona report with durable quarantined_turn hold settles suppressed without chat fallback", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		f.database.transaction((tx) =>
+			f.database.bindings.recordOwnedBinding(tx, {
+				authority: f.authority,
+				sessionId: PARENT_SESSION,
+				originKey: originKey(LOOPBACK_ORIGIN),
+				epoch: 0,
+				repo: f.runtime.cwd,
+			}),
+		);
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row, body: "[lane a] lane ended with no text" },
+			holdReason: "quarantined_turn",
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("suppressed");
+		expect(result.runtime.output.knownSilence).toEqual(proof);
+		expect(result.runtime.settledAt).toBe(END);
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(false);
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
+	test("settled silent report persists a base-readable schema-43 record", async () => {
+		const f = await fixture();
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
+		f.database.transaction((tx) =>
+			f.database.bindings.recordOwnedBinding(tx, {
+				authority: f.authority,
+				sessionId: PARENT_SESSION,
+				originKey: originKey(LOOPBACK_ORIGIN),
+				epoch: 0,
+				repo: f.runtime.cwd,
+			}),
+		);
+		const proof = {
+			opRef: f.runtime.opRef,
+			sessionId: SESSION,
+			epoch: 0,
+			observedAtMs: Date.parse(END),
+			source: "turn.result" as const,
+			attribution: "operation_ref" as const,
+			fullness: "original" as const,
+			clientRef: f.runtime.opRef,
+			repo: f.runtime.cwd,
+			terminalAt: Date.parse(END),
+			contentVersion: 1 as const,
+			byteLength: 8,
+		};
+		const output = { ...f.runtime.output, disposition: "silent" as const, knownSilence: proof, proof, excerpt: null };
+		const staged = f.database.transaction((tx) =>
+			updateAttempt(f.database, tx, f.runtime.opRef, 0, { terminal: f.settlement.terminal, output }),
+		)!;
+		const admission: WorkAttemptAdmission = {
+			kind: "persona",
+			row: { ...f.admission.row, body: "[lane a] lane ended with no text" },
+		};
+		const result = f.database.transaction((tx) =>
+			settleAttempt(
+				f.database,
+				tx,
+				f.runtime.opRef,
+				staged.version,
+				f.closed,
+				{ ...f.settlement, output, decision: "report" },
+				admission,
+			),
+		)!;
+		expect(result.runtime.decision).toBe("reported");
+		expect(result.runtime.output).toMatchObject({
+			disposition: "unavailable",
+			knownSilence: null,
+			reportedSilence: true,
+			proof,
+		});
+		expect(f.database.inbox.messageExists(f.runtime.reportId)).toBe(true);
+		const row = f.raw.query("SELECT record_json FROM work_attempt_runtime WHERE op_ref = ?").get(f.runtime.opRef) as {
+			record_json: string;
+		};
+		const persisted = JSON.parse(row.record_json) as WorkAttemptRuntime;
+		// Base schema-43 validation rules that must remain satisfied on the same DB.
+		expect(persisted.parent).not.toBeNull();
+		expect(!["reported", "fallback"].includes(persisted.decision) || persisted.output.knownSilence === null).toBe(true);
+		expect(persisted.output.disposition !== "silent" || persisted.output.knownSilence !== null).toBe(true);
+		expect(persisted.decision !== "suppressed" || persisted.output.knownSilence !== null).toBe(true);
+		const reopened = await Store.open(f.path);
+		handles.push(reopened);
+		expect(reopened.work.workAttemptGet(f.runtime.opRef)).toEqual(result.runtime);
+	});
+
 	test("output claims persist three-read budget; stale/wrong proof and oversized excerpt fail closed", async () => {
 		const f = await fixture();
 		f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));
@@ -1445,6 +1612,56 @@ describe("work attempt durable transactions", () => {
 			}
 			if (expectedState === "held") expect(child.hold_reason).toBe("wake_acceptance_uncertain");
 		}
+	});
+
+	test("disposed wake source settles undeliverable without public fallback", async () => {
+		const f = await fixture();
+		const linkedId = seedLinkedWakeReport(f, {
+			originKey: originKey(LOOPBACK_ORIGIN),
+			origin: LOOPBACK_ORIGIN,
+		});
+		const childJobId = `lanejob-${Buffer.from("child", "utf8").toString("hex")}`;
+		const childRecord = {
+			...createLaneJobRecord({
+				jobId: childJobId,
+				branch: "main",
+				worktreePath: "/child",
+				now: () => new Date(START),
+			}),
+			state: "disposed" as const,
+		};
+		f.database.transaction((tx) =>
+			f.database.work.putLaneJob(tx, {
+				...childRecord,
+				laneKey: "work-child",
+				json: JSON.stringify(childRecord),
+			}),
+		);
+		const runtime = { ...f.runtime, wakeReportId: linkedId };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+		const closed = closeAttempt({
+			record: f.record,
+			opRef: runtime.opRef,
+			endState: "failed",
+			errorCode: "send_rejected",
+			endedAt: END,
+		});
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, runtime.opRef, 0, closed, {
+				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
+				output: { ...runtime.output, disposition: "unavailable" },
+				decision: "wake_unaccepted",
+				settledAt: END,
+			}),
+		);
+		expect(result?.runtime.decision).toBe("wake_unaccepted");
+		expect(result?.childFallback).toBeUndefined();
+		expect(f.database.work.laneReportGet(linkedId)).toMatchObject({
+			state: "undeliverable",
+			claim_kind: null,
+			claim_ref: null,
+		});
+		expect(f.database.outbox.rows()).toHaveLength(0);
 	});
 
 	test("accepted wake consumes its child and reports normally to its inherited persona", async () => {

@@ -1101,6 +1101,63 @@ test("a reply reference Discord rejects as Invalid Form Body resends the text on
 	expect(requests).toEqual([{ verb: "delivery.confirm", params: { deliveryId: "delivery-1" } }]);
 });
 
+for (const rejectionCode of [undefined, 50035, "50035"]) {
+	for (const caption of ["", "x".repeat(2_001)]) {
+		test(`preserves MEDIA files and returned message ID on ${rejectionCode === undefined ? "plain" : `${typeof rejectionCode} rejection fallback`} sends with ${caption ? "chunked" : "empty"} content`, async () => {
+			const home = await mkdtemp(join(tmpdir(), "gajaeway-discord-media-id-"));
+			try {
+				const filePath = join(home, "report.txt");
+				const bytes = Buffer.from("report contents");
+				await writeFile(filePath, bytes);
+				const requests: Array<{ verb: string; params: unknown }> = [];
+				const attempts: unknown[] = [];
+				let accepted = 0;
+				const discord: DiscordClientLike = {
+					channels: {
+						fetch: async () => ({
+							send: async (payload: unknown) => {
+								attempts.push(payload);
+								if (typeof payload === "object" && payload !== null && "reply" in payload)
+									throw Object.assign(new Error("Invalid Form Body"), { code: rejectionCode });
+								return { id: `accepted-${++accepted}` };
+							},
+						}),
+					},
+				};
+				await settleDiscordDelivery(
+					mockGateway(requests),
+					discord,
+					{
+						...delivery(`${caption}\nMEDIA:${filePath}`),
+						...(rejectionCode === undefined ? {} : { replyToMessageId: "invalid-reference" }),
+					},
+					undefined,
+					undefined,
+					undefined,
+					undefined,
+					[home],
+				);
+				const upload = {
+					content: caption.slice(0, 2_000),
+					files: [expect.objectContaining({ name: "report.txt", attachment: bytes })],
+				};
+				expect(attempts).toEqual([
+					...(rejectionCode === undefined
+						? []
+						: [{ ...upload, reply: { messageReference: "invalid-reference", failIfNotExists: false } }]),
+					upload,
+					...(caption ? ["x"] : []),
+				]);
+				expect(requests).toEqual([
+					{ verb: "delivery.confirm", params: { deliveryId: "delivery-1", platformMessageId: "accepted-1" } },
+				]);
+			} finally {
+				await rm(home, { recursive: true, force: true });
+			}
+		});
+	}
+}
+
 test("a reply-threaded send failing for any other reason is not resent", async () => {
 	const requests: Array<{ verb: string; params: unknown }> = [];
 	const attempts: unknown[] = [];

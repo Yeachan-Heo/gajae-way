@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import { chmod, mkdir, mkdtemp, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -2185,6 +2185,15 @@ test("restart status reads the persisted lease diagnostics without a gateway con
 test("update-triggered broker restart provisions and verifies while manual restarts never provision", async () => {
 	for (const provisionStatus of [0, 1, 3, 4]) {
 		const { home, cleanup } = await tempHome();
+		const source = join(home, "custom-gjc-agent");
+		const dataSource = join(home, "custom-gjc-data");
+		await mkdir(source);
+		await mkdir(dataSource);
+		await writeFile(
+			join(home, "broker", "provision", "manifest.json"),
+			`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+			{ mode: 0o600 },
+		);
 		let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 		let brokerRunning = true;
 		let gatewayRunning = true;
@@ -2236,6 +2245,10 @@ test("update-triggered broker restart provisions and verifies while manual resta
 				"provision",
 				"--mode",
 				"update",
+				"--from",
+				source,
+				"--data-source",
+				dataSource,
 				"--lease-wait-ms",
 				"35000",
 			]);
@@ -2271,6 +2284,15 @@ test.each([
 	1, 3,
 ] as const)("update with recoverable broker provision status %s still replaces the full stack but never reports ok", async (provisionStatus) => {
 	const { home, cleanup } = await tempHome();
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
 	const host = await fakeHost({ home });
 	const commands: string[][] = [];
 	let brokerRunning = true;
@@ -2348,6 +2370,333 @@ test("manual broker restarts do not run provisioning", async () => {
 		expect(receipt.steps[0]?.agentSync).toBeUndefined();
 	} finally {
 		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("manual restart migrates a legacy v2 broker manifest before starting the broker", async () => {
+	const { home, cleanup } = await tempHome();
+	const manifestPath = join(home, "broker", "provision", "manifest.json");
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		manifestPath,
+		`${JSON.stringify({ version: 2, genId: "legacy", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	let running = true;
+	const commands: string[][] = [];
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "manual-legacy-v2-broker",
+			trigger: "manual",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					await brokerLease?.release();
+					brokerLease = undefined;
+					running = false;
+					return 0;
+				}
+				if (command.includes("provision")) {
+					await writeFile(manifestPath, `${JSON.stringify({ version: 3 })}\n`, { mode: 0o600 });
+					return 0;
+				}
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					running = true;
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		const brokerStep = receipt.steps[0];
+		expect(brokerStep?.agentSync?.exitStatus).toBe(0);
+		const provision = commands.find((command) => command.includes("provision"));
+		expect(provision).toEqual([
+			join(BIN_DIR, "gajaeway-gateway"),
+			"broker-agent",
+			"provision",
+			"--mode",
+			"update",
+			"--from",
+			source,
+			"--data-source",
+			dataSource,
+			"--lease-wait-ms",
+			"35000",
+		]);
+		expect(
+			commands.map((command) => (command.includes("provision") ? "provision" : (command[1] ?? command[0]))),
+		).toEqual(["bootout", "provision", "bootstrap", "bootout", "bootout"]);
+		expect(JSON.parse(await readFile(manifestPath, "utf8"))).toEqual({ version: 3 });
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("broker migration replay persists the operator credential reauthentication notice in the receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const manifestPath = join(home, "broker", "provision", "manifest.json");
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	const agentDir = join(home, "broker", "agent");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await mkdir(agentDir);
+	await writeFile(
+		manifestPath,
+		`${JSON.stringify({ version: 2, genId: "legacy", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	let running = true;
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-legacy-credential-notice",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				if (command[1] === "bootout") {
+					await brokerLease?.release();
+					brokerLease = undefined;
+					running = false;
+					return 0;
+				}
+				if (command.includes("provision")) {
+					await writeFile(
+						manifestPath,
+						`${JSON.stringify({
+							version: 3,
+							genId: "gen123",
+							source,
+							dataSource,
+							agentDir,
+							entries: {},
+							filteredProviders: ["anthropic"],
+							filteredProvidersNotified: true,
+						})}\n`,
+						{ mode: 0o600 },
+					);
+					return 0;
+				}
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					running = true;
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		const brokerStep = receipt.steps[0];
+		expect(brokerStep?.agentSync?.credentialNotice).toContain("providers=anthropic");
+		expect(brokerStep?.agentSync?.credentialNotice).toContain("gjc auth-broker login <provider>");
+		expect(brokerStep?.agentSync?.credentialNotice).toContain(`GJC_CODING_AGENT_DIR='${agentDir}'`);
+		const rendered = renderRestartReceipt(receipt).join("\n");
+		expect(rendered).toContain("agentSync.credentialNotice:");
+		expect(rendered).toContain("providers=anthropic");
+		expect(warn.mock.calls.some((call) => String(call[0]).includes("providers=anthropic"))).toBe(true);
+	} finally {
+		warn.mockRestore();
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("broker update restart surfaces a pending credential notice even after provision acknowledges it", async () => {
+	const { home, cleanup } = await tempHome();
+	const manifestPath = join(home, "broker", "provision", "manifest.json");
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	const agentDir = join(home, "broker", "agent");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await mkdir(agentDir);
+	const baseManifest = {
+		version: 3,
+		genId: "gen123",
+		source,
+		dataSource,
+		agentDir,
+		entries: {},
+		filteredProviders: ["openai-codex"],
+		filteredProvidersNotified: false,
+	};
+	await writeFile(manifestPath, `${JSON.stringify(baseManifest)}\n`, { mode: 0o600 });
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	let running = true;
+	const warn = spyOn(console, "warn").mockImplementation(() => {});
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-pending-credential-notice",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				if (command[1] === "bootout") {
+					await brokerLease?.release();
+					brokerLease = undefined;
+					running = false;
+					return 0;
+				}
+				if (command.includes("provision")) {
+					await writeFile(manifestPath, `${JSON.stringify({ ...baseManifest, filteredProvidersNotified: true })}\n`, {
+						mode: 0o600,
+					});
+					return 0;
+				}
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					running = true;
+					return 0;
+				}
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.steps[0]?.agentSync?.credentialNotice).toContain("providers=openai-codex");
+		expect(warn.mock.calls.some((call) => String(call[0]).includes("providers=openai-codex"))).toBe(true);
+	} finally {
+		warn.mockRestore();
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	1, 3,
+] as const)("manual restart leaves a legacy v2 broker stopped after recoverable provisioning status %s", async (provisionStatus) => {
+	const { home, cleanup } = await tempHome();
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 2, genId: "legacy", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	let running = true;
+	const commands: string[][] = [];
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: `manual-legacy-v2-provision-${provisionStatus}`,
+			trigger: "manual",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					await brokerLease?.release();
+					brokerLease = undefined;
+					running = false;
+					return 0;
+				}
+				if (command.includes("provision")) return provisionStatus;
+				if (command[1] === "bootstrap") return 0;
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(commands.some((command) => command[1] === "bootstrap")).toBe(false);
+		const brokerStep = receipt.steps[0];
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.agentSync?.exitStatus).toBe(provisionStatus);
+	} finally {
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	"missing fields",
+	"missing directories",
+] as const)("manual restart refuses legacy v2 migration with an explicit recovery requirement when paths are %s", async (kind) => {
+	const { home, cleanup } = await tempHome();
+	const manifestPath = join(home, "broker", "provision", "manifest.json");
+	const source = join(home, "absent-gjc-agent");
+	const dataSource = join(home, "absent-gjc-data");
+	const manifest =
+		kind === "missing fields" ? { version: 2 } : { version: 2, genId: "legacy", source, dataSource, entries: {} };
+	await writeFile(manifestPath, `${JSON.stringify(manifest)}\n`, { mode: 0o600 });
+	const brokerLease = await acquireLease(home, "broker");
+	const commands: string[][] = [];
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: `manual-legacy-v2-invalid-${kind}`,
+			trigger: "manual",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : undefined),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			binaryModifiedAt: async () => Date.now() - 1000,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+		});
+		expect(receipt.state).toBe("failed");
+		expect(commands).toEqual([]);
+		const brokerStep = receipt.steps[0];
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("missing a valid source and dataSource");
+		expect(brokerStep?.detail).toContain("gajaeway setup --broker-agent --from <dir>");
+		expect(brokerStep?.agentSync).toBeUndefined();
+	} finally {
+		await brokerLease.release();
 		await cleanup();
 	}
 });
@@ -5327,6 +5676,15 @@ test.each([
 	[1, "failed"],
 ] as const)("verified gateway broker sync warning status %s cancellation=%s persists its drain outcome", async (provisionStatus, cancelOutcome) => {
 	const { home, cleanup } = await tempHome();
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
 	const host = await fakeHost({ home });
 	let reattachAttempts = 0;
 	let replacementCancelled = false;

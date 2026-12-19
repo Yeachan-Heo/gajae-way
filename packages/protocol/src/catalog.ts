@@ -1,3 +1,4 @@
+import { ProtocolError } from "./errors";
 import type { FileRef } from "./files";
 import type { OriginRef } from "./origin";
 import type { ReactionAction, ReactionRef } from "./reactions";
@@ -24,7 +25,7 @@ export type DeliveryErrorCode =
 	| "invalid_request"
 	| "other";
 
-export type FunctionalReadinessCategory = "session_create" | "turn" | "delivery" | "monitor_delivery";
+export type FunctionalReadinessCategory = "session_create" | "turn" | "delivery" | "monitor_delivery" | "monitor_bind";
 
 export interface FunctionalReadinessFailure {
 	readonly category: FunctionalReadinessCategory;
@@ -214,6 +215,16 @@ export interface EngagementContext {
 export interface PromptImage {
 	readonly data: string;
 	readonly mimeType: "image/jpeg";
+}
+
+/** Read-only engagement check before preparing inbound media; does not reserve admission. */
+export interface ChatPreflightParams {
+	readonly origin: OriginRef;
+	readonly engagement?: EngagementContext;
+}
+
+export interface ChatPreflightResult {
+	readonly engaged: boolean;
 }
 
 export interface ChatSendParams {
@@ -408,6 +419,22 @@ export interface ChatMessagePayload {
 
 export interface DeliveryConfirmParams {
 	readonly deliveryId: string;
+	/**
+	 * Platform message ID of the delivered message, in the same format as inbound message IDs.
+	 * Slack: `<channel>:<timestamp>`, Discord: message id, Telegram: `<chat_id>:<message_id>`.
+	 * Optional for backward compatibility with older adapters.
+	 */
+	readonly platformMessageId?: string;
+	/**
+	 * Additional top-level platform message IDs that carry this delivery's visible content
+	 * (for example Slack long-message chunks). Each can become a thread root.
+	 */
+	readonly platformMessageIds?: readonly string[];
+	/**
+	 * The rendered text of the delivery's editable platform message when it differs from the
+	 * delivery payload (for example a Slack live reply edited to fold later parts).
+	 */
+	readonly contextText?: string;
 }
 
 export interface DeliveryFailParams {
@@ -576,14 +603,37 @@ export interface MemorySearchResult {
  * at creation, never inferred; unknown types route to the catch-all session.
  */
 export type TriggerSpec =
-	| { readonly kind: "cron"; readonly schedule: string; readonly timezone?: string }
+	| {
+			readonly kind: "cron";
+			readonly schedule: string;
+			readonly timezone?: string;
+			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+	  }
 	| {
 			readonly kind: "webhook";
 			readonly route: string;
 			readonly auth?: { readonly kind: "hmac" | "bearer"; readonly credentialFile: string };
 	  }
-	| { readonly kind: "watcher"; readonly root: string; readonly debounceMs?: number }
-	| { readonly kind: "script"; readonly command: readonly string[]; readonly intervalMs: number };
+	| {
+			readonly kind: "watcher";
+			readonly root: string;
+			readonly debounceMs?: number;
+			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+	  }
+	| {
+			readonly kind: "script";
+			readonly command: readonly string[];
+			readonly intervalMs: number;
+			readonly coverageCheckpoints?: readonly MonitorCoverageCheckpoint[];
+	  };
+
+/** Trusted operator-declared interval for an exact native notification source. */
+export interface MonitorCoverageCheckpoint {
+	/** Canonical UTC cron slot, trimmed successful script stdout, or emitted watcher path. */
+	readonly source: string;
+	readonly from: string;
+	readonly to: string;
+}
 
 export type BurstPolicyKind = "coalesce" | "dedupe" | "serialize" | "drop";
 export type MonitorOverlapPolicy = "queue" | "skip";
@@ -605,6 +655,8 @@ export type MonitorServiceTier =
  */
 export interface MonitorChannelTarget {
 	readonly origin: OriginRef;
+	/** Explicit inbound Telegram callback binding, in chatId:messageId form. */
+	readonly callbackMessageId?: string;
 	/**
 	 * Platform user ids pinged at the start of every delivered note, as `<@id>`.
 	 * Discord and Slack targets only.
@@ -697,7 +749,7 @@ export interface MonitorSpec {
 	 * seeded with the monitor digest. Unset means never roll on context size.
 	 */
 	readonly contextRollTokens?: number;
-	/** Inject each reportable authored result as an internal report into this conversation session. */
+	/** Inject reportable results into this conversation. Omit on creation to follow a chat or loopback channelTarget.origin as it changes. Set an origin to pin it, or null to suppress internal reports. */
 	readonly reportTo?: OriginRef | null;
 	/**
 	 * When true, suppress delivery of authored notes with duplicate fact key and revision.
@@ -891,6 +943,55 @@ export type WorkStartResult =
 			readonly state: string;
 			readonly reason: string;
 	  };
+
+export interface WorkQueueAddParams {
+	readonly name: string;
+	readonly text: string;
+	readonly cwd?: string;
+	readonly repo?: string;
+	readonly base?: string;
+	readonly model?: WorkRunParams["model"];
+	readonly notifyOriginKey?: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueAddResult =
+	| { readonly queued: true; readonly id: string }
+	| { readonly queued: false; readonly reason: string };
+
+export interface WorkQueueListParams {
+	readonly callerSessionId?: string;
+}
+
+export interface WorkQueueListItem {
+	readonly id: string;
+	readonly name: string;
+	readonly state: "queued" | "started" | "removed";
+	readonly createdAt: string;
+	readonly laneAttemptName?: string;
+	readonly lastError?: string;
+}
+
+export interface WorkQueueListResult {
+	readonly entries: readonly WorkQueueListItem[];
+}
+
+export interface WorkQueueRemoveParams {
+	readonly name: string;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueRemoveResult = { readonly removed: true } | { readonly removed: false; readonly reason: string };
+
+export interface WorkQueueLimitParams {
+	readonly limit?: number;
+	readonly callerSessionId?: string;
+}
+
+export type WorkQueueLimitResult =
+	| { readonly current: number }
+	| { readonly set: true; readonly limit: number }
+	| { readonly set: false; readonly reason: string };
 
 /** Public structural projection; protocol must not depend on subsession. */
 export interface PromptStatusBody {
@@ -1303,6 +1404,29 @@ export interface EngagementPanelResponseResult {
 }
 
 /**
+ * Inbound callback (engagement.callback): user pressed an inline button on a message,
+ * usually with a data payload. This is engagement metadata and NEVER a turn: it is
+ * recorded as conversation context for the next engaged turn to read, and it does
+ * not wake the persona. `engaged` is therefore always false.
+ */
+export interface EngagementCallbackParams {
+	readonly origin: OriginRef;
+	/** Platform id of the message that carried the button. */
+	readonly targetMessageId: string;
+	/** Button data as the platform reports it; callback_query.data for Telegram. */
+	readonly data: string;
+	/** Stable platform id of this callback event for idempotent admission. */
+	readonly sourceEventId?: string;
+	readonly engagement: EngagementContext;
+}
+
+export interface EngagementCallbackResult {
+	readonly recorded: boolean;
+	/** Always false: a callback is metadata, never a turn. */
+	readonly engaged: false;
+}
+
+/**
  * Operator runtime-cycle projection (ops.cycle): a read-only, snapshot view of
  * where every runtime cycle currently stands — durable inbound dispatch,
  * delivery settlement, memory closure, monitor settlement — plus per-session
@@ -1633,6 +1757,42 @@ export interface OpsDeliveriesResult {
 	readonly rows: readonly OpsDeliveryRow[];
 }
 
+/** Operator cancellation is exact-ID and never releases the matching restart drain. */
+export interface OpsCancelInboundParams {
+	readonly restartId: string;
+	readonly messageIds: readonly string[];
+}
+
+export interface OpsCancelInboundResult {
+	readonly restartId: string;
+	/** Includes same-operation replays whose durable cancellation is already recorded. */
+	readonly cancelledMessageIds: readonly string[];
+}
+
+export const OPS_CANCEL_INBOUND_MAX_IDS = 100;
+
+export function parseOpsCancelInboundParams(value: unknown): OpsCancelInboundParams {
+	if (typeof value !== "object" || value === null || Array.isArray(value))
+		throw new ProtocolError("invalid_params", "cancel-inbound requires restartId and messageIds");
+	const params = value as Record<string, unknown>;
+	if (Object.keys(params).some((key) => key !== "restartId" && key !== "messageIds"))
+		throw new ProtocolError("invalid_params", "cancel-inbound received an unknown parameter");
+	if (typeof params.restartId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(params.restartId))
+		throw new ProtocolError("invalid_params", "restartId must be a non-empty safe identifier");
+	if (
+		!Array.isArray(params.messageIds) ||
+		params.messageIds.length === 0 ||
+		params.messageIds.length > OPS_CANCEL_INBOUND_MAX_IDS ||
+		params.messageIds.some((id) => typeof id !== "string" || !/^[^\s\p{C}]{1,256}$/u.test(id)) ||
+		new Set(params.messageIds).size !== params.messageIds.length
+	)
+		throw new ProtocolError(
+			"invalid_params",
+			`messageIds must contain 1..${OPS_CANCEL_INBOUND_MAX_IDS} distinct, non-empty platform IDs`,
+		);
+	return { restartId: params.restartId, messageIds: params.messageIds };
+}
+
 /** Verb catalog: verb name -> { params, result } (documentation-level typing). */
 export interface VerbCatalogV01 {
 	"gateway.status": { params: undefined; result: GatewayStatusResult };
@@ -1663,6 +1823,7 @@ export interface VerbCatalogV01 {
 	"gateway.adapterOwners": { params: AdapterOwnersParams; result: AdapterOwnersResult };
 	"gateway.reloadConfig": { params: undefined; result: ConfigReloadResult };
 	"chat.send": { params: ChatSendParams; result: ChatSendResult };
+	"chat.preflight": { params: ChatPreflightParams; result: ChatPreflightResult };
 	"chat.edit": { params: ChatEditParams; result: ChatEditResult };
 	"delivery.confirm": { params: DeliveryConfirmParams; result: { readonly settled: true } };
 	"delivery.fail": { params: DeliveryFailParams; result: { readonly recorded: true } };
@@ -1673,7 +1834,7 @@ export interface VerbCatalogV01 {
 	"memory.autolink": { params: undefined; result: MemoryOperationAccepted };
 	"memory.status": { params: { readonly opRef: string }; result: MemoryOperationStatusResult };
 	"memory.search": { params: MemorySearchParams; result: MemorySearchResult };
-	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string } };
+	"monitor.add": { params: MonitorSpec; result: { readonly monitorId: string; readonly reportTo?: OriginRef | null } };
 	"monitor.update": { params: MonitorUpdateParams; result: { readonly monitorId: string } };
 	"monitor.list": {
 		params: undefined;
@@ -1723,9 +1884,14 @@ export interface VerbCatalogV01 {
 	"ops.redeliver": { params: OpsRedeliverParams; result: { readonly requeued: readonly string[] } };
 	"ops.integrity": { params: undefined; result: { readonly ok: boolean; readonly detail: string } };
 	"ops.deliveries": { params: OpsDeliveriesParams; result: OpsDeliveriesResult };
+	"ops.cancelInbound": { params: OpsCancelInboundParams; result: OpsCancelInboundResult };
 	"work.run": { params: WorkRunParams; result: WorkRunResult };
 
 	"work.start": { params: WorkStartParams; result: WorkStartResult };
+	"work.queue.add": { params: WorkQueueAddParams; result: WorkQueueAddResult };
+	"work.queue.list": { params: WorkQueueListParams; result: WorkQueueListResult };
+	"work.queue.remove": { params: WorkQueueRemoveParams; result: WorkQueueRemoveResult };
+	"work.queue.limit": { params: WorkQueueLimitParams; result: WorkQueueLimitResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
 	"work.progress": { params: WorkProgressParams; result: WorkProgressResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
@@ -1735,6 +1901,7 @@ export interface VerbCatalogV01 {
 	"work.directive": { params: WorkDirectiveParams; result: WorkDirectiveResult };
 	"chat.react": { params: ChatReactParams; result: ChatReactResult };
 	"engagement.reaction": { params: EngagementReactionParams; result: EngagementReactionResult };
+	"engagement.callback": { params: EngagementCallbackParams; result: EngagementCallbackResult };
 	"engagement.panel_response": { params: EngagementPanelResponseParams; result: EngagementPanelResponseResult };
 	"ops.slo": { params: OpsSloParams; result: OpsSloResult };
 	"ops.holds": { params: OpsHoldsParams | undefined; result: OpsHoldsResult };
@@ -1760,6 +1927,7 @@ export const VERBS_V01 = [
 	"gateway.restart.transfer",
 	"gateway.adapterOwners",
 	"chat.send",
+	"chat.preflight",
 	"chat.edit",
 	"delivery.confirm",
 	"delivery.fail",
@@ -1783,8 +1951,13 @@ export const VERBS_V01 = [
 	"ops.redeliver",
 	"ops.integrity",
 	"ops.deliveries",
+	"ops.cancelInbound",
 	"work.run",
 	"work.start",
+	"work.queue.add",
+	"work.queue.list",
+	"work.queue.remove",
+	"work.queue.limit",
 	"work.status",
 	"work.progress",
 	"work.steer",
@@ -1794,6 +1967,7 @@ export const VERBS_V01 = [
 	"work.directive",
 	"chat.react",
 	"engagement.reaction",
+	"engagement.callback",
 	"engagement.panel_response",
 	"gateway.reloadConfig",
 	"ops.slo",

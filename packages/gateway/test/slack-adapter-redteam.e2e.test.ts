@@ -105,6 +105,8 @@ test("RT-SLACK-21 mention-open engages and persona markup is escaped at Slack bo
 	expect(f.posts).toEqual([["C1", "&lt;script&gt;&amp;", "1.0"]]);
 	await waitFor(() => f.database.outbox.rows()[0]?.state === "confirmed");
 	expect(f.database.outbox.rows()[0]?.state).toBe("confirmed");
+	const [delivery] = f.database.outbox.rows();
+	expect(f.database.inbox.lookupMessageIdAlias("C1:9.0", "slack/channel/C1")).toBe(`post/${delivery?.delivery_id}`);
 });
 
 test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Telegram", async () => {
@@ -121,6 +123,7 @@ test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Teleg
 		text: "check",
 		engagement,
 	});
+	// Check for absent reactions only once the Telegram turn has finished.
 	await eventually(() => f.database.inbox.messageRow("2", "telegram/channel/C2")?.turn_state === "done");
 	expect(f.turns).toHaveLength(2);
 	expect(
@@ -188,7 +191,7 @@ for (const explicit of [false, true]) {
 				})
 			)?.engaged,
 		).toBe(true);
-		await eventually(() => f.posts.length >= 2 && f.database.outbox.rows()[0]?.state === "confirmed");
+		await eventually(() => f.posts.length === 2 && f.database.outbox.rows().every((row) => row.state === "confirmed"));
 		expect(f.posts).toHaveLength(2);
 		for (const post of f.posts) {
 			expect(post[0]).toBe("D1");

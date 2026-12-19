@@ -9,6 +9,7 @@ import type {
 	MonitorRecord,
 	MonitorScheduleProjection,
 	MonitorUpdateParams,
+	OpsCancelInboundParams,
 	OpsCycleParams,
 	OpsCycleResult,
 	OpsDeliveriesParams,
@@ -23,6 +24,11 @@ import type {
 	WorkJobsResult,
 	WorkProgressParams,
 	WorkProgressResult,
+	WorkQueueAddParams,
+	WorkQueueAddResult,
+	WorkQueueLimitResult,
+	WorkQueueListResult,
+	WorkQueueRemoveResult,
 	WorkRetireResult,
 	WorkRunResult,
 	WorkStartParams,
@@ -37,6 +43,7 @@ import {
 	OPS_HOLDS_MAX_LIMIT,
 	originKey,
 	ProtocolError,
+	parseOpsCancelInboundParams,
 	SESSION_LIST_MAX_LIMIT,
 	WORK_JOBS_MAX_LIMIT,
 	WORK_PROGRESS_MAX_LIMIT,
@@ -52,6 +59,7 @@ import {
 	type MonitorListRow,
 	parseListOptions,
 	renderList,
+	renderTable,
 	SESSION_COLUMNS,
 	type SessionListRow,
 } from "./list";
@@ -540,7 +548,21 @@ export function sloExitCode(result: OpsSloResult): number {
 }
 
 const OPS_USAGE =
-	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|holds [--offset N] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|restart-stack [--status|--recover --confirm-service-manager-settled]";
+	"usage: gajaeway ops backup <path>|deliveries [--since ISO] [--state S] [--limit N] [--json]|holds [--offset N] [--limit N] [--json]|redeliver <deliveryId>|redeliver --since <iso>|slo [--days N] [--json]|cycle [--limit N] [--offset N] [--wait SECONDS] [--json]|integrity|cancel-inbound --restart-id ID --message-id ID [--message-id ID ...]|restart-stack [--status|--recover --confirm-service-manager-settled]";
+
+function parseOpsCancelInboundArgs(args: readonly string[]): OpsCancelInboundParams {
+	let restartId: string | undefined;
+	const messageIds: string[] = [];
+	for (let index = 0; index < args.length; index++) {
+		const flag = args[index];
+		const value = args[++index];
+		if (!value || value.startsWith("--")) throw new Error(OPS_USAGE);
+		if (flag === "--restart-id" && restartId === undefined) restartId = value;
+		else if (flag === "--message-id") messageIds.push(value);
+		else throw new Error(OPS_USAGE);
+	}
+	return parseOpsCancelInboundParams({ restartId, messageIds });
+}
 
 const OPS_CYCLE_USAGE = "usage: gajaeway ops cycle [--limit N] [--offset N] [--wait SECONDS] [--json] (1-300 seconds)";
 
@@ -992,14 +1014,24 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 				const [command, path] = parsed.rest;
 				if (
 					command === undefined ||
-					!["backup", "deliveries", "holds", "redeliver", "integrity", "slo", "cycle", "restart-stack"].includes(
-						command,
-					)
+					![
+						"backup",
+						"deliveries",
+						"holds",
+						"redeliver",
+						"integrity",
+						"slo",
+						"cycle",
+						"cancel-inbound",
+						"restart-stack",
+					].includes(command)
 				)
 					throw new Error(`unknown ops command: ${command ?? "(missing)"}\n${OPS_USAGE}`);
 				const deliveries = command === "deliveries" ? parseOpsDeliveriesArgs(parsed.rest.slice(1)) : undefined;
 				const slo = command === "slo" ? parseOpsSloArgs(parsed.rest.slice(1)) : undefined;
 				const cycle = command === "cycle" ? parseOpsCycleArgs(parsed.rest.slice(1)) : undefined;
+				const cancelInbound =
+					command === "cancel-inbound" ? parseOpsCancelInboundArgs(parsed.rest.slice(1)) : undefined;
 				if (command === "restart-stack") {
 					// Deliberately socket-free: the reason to run this is a gateway that
 					// has to come back, so it must not need the gateway to answer first.
@@ -1152,6 +1184,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 						else for (const line of renderDeliveries(result)) console.log(line);
 					} else if (redeliverParams)
 						console.log(JSON.stringify(await client.request("ops.redeliver", redeliverParams)));
+					else if (cancelInbound) console.log(JSON.stringify(await client.opsCancelInbound(cancelInbound)));
 					else if (command === "integrity") console.log(JSON.stringify(await client.request("ops.integrity")));
 					else if (cycle) {
 						const result = await readCycle(client, cycle.params, cycle.waitMs);
@@ -1346,8 +1379,125 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 			}
 			case "work": {
 				const [command, ...args] = parsed.rest;
+				if (command === "queue") {
+					const usage =
+						"usage: gajaeway work queue add <name> [--cwd DIR | --repo PATH|URL [--base REF]] [--model ID|--preset NAME] [--notify originKey] <task text>|list [--json]|remove <name>|limit [N]";
+					const [action, ...rest] = args;
+					const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+					const context = callerSessionId ? { callerSessionId } : {};
+					let addParams: WorkQueueAddParams | undefined;
+					let limit: number | undefined;
+					if (action === "add") {
+						const name = rest[0];
+						let cwd: string | undefined;
+						let repo: string | undefined;
+						let base: string | undefined;
+						let model: WorkQueueAddParams["model"];
+						let notifyOriginKey: string | undefined;
+						const textParts: string[] = [];
+						for (let i = 1; i < rest.length; i++) {
+							const arg = rest[i] as string;
+							if (["--cwd", "--repo", "--base", "--model", "--preset", "--notify"].includes(arg)) {
+								const value = rest[++i];
+								if (!value?.trim() || value.startsWith("--")) throw new Error(usage);
+								if (arg === "--cwd") {
+									if (cwd !== undefined || !isAbsolute(value)) throw new Error(usage);
+									cwd = value;
+								} else if (arg === "--repo") {
+									if (repo !== undefined) throw new Error(usage);
+									repo = value.includes("://") || /^[^/@\s]+@[^:/\s]+:/.test(value) ? value : resolve(value);
+								} else if (arg === "--base") {
+									if (base !== undefined) throw new Error(usage);
+									base = value;
+								} else if (arg === "--notify") {
+									if (notifyOriginKey !== undefined) throw new Error(usage);
+									notifyOriginKey = value;
+								} else {
+									if (model !== undefined) throw new Error(`${usage}\n--model and --preset are mutually exclusive`);
+									model = arg === "--preset" ? { preset: value } : value;
+								}
+							} else if (arg.startsWith("--")) throw new Error(usage);
+							else textParts.push(arg);
+						}
+						const text = textParts.join(" ").trim();
+						if (
+							!name ||
+							!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name) ||
+							!text ||
+							(base !== undefined && repo === undefined) ||
+							(cwd !== undefined && repo !== undefined)
+						)
+							throw new Error(usage);
+						addParams = {
+							name,
+							text,
+							...context,
+							...(cwd === undefined ? {} : { cwd }),
+							...(repo === undefined ? {} : { repo }),
+							...(base === undefined ? {} : { base }),
+							...(model === undefined ? {} : { model }),
+							...(notifyOriginKey === undefined ? {} : { notifyOriginKey }),
+						};
+					} else if (action === "list") {
+						if (rest.length > 1 || (rest.length === 1 && rest[0] !== "--json")) throw new Error(usage);
+					} else if (action === "remove") {
+						if (rest.length !== 1 || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(rest[0] as string))
+							throw new Error(usage);
+					} else if (action === "limit") {
+						if (rest.length > 1) throw new Error(usage);
+						if (rest.length === 1) {
+							limit = Number(rest[0]);
+							if (!/^\d+$/.test(rest[0] as string) || !Number.isSafeInteger(limit) || limit < 1) throw new Error(usage);
+						}
+					} else throw new Error(usage);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						if (action === "add") {
+							const result = await client.request<WorkQueueAddResult>("work.queue.add", addParams);
+							console.log(
+								result.queued ? `queued: ${addParams?.name} id=${result.id}` : `not queued: ${result.reason}`,
+							);
+							if (!result.queued) process.exitCode = 1;
+						} else if (action === "list") {
+							const result = await client.request<WorkQueueListResult>("work.queue.list", context);
+							if (rest[0] === "--json") console.log(JSON.stringify(result));
+							else
+								for (const line of renderTable<WorkQueueListResult["entries"][number]>(
+									[
+										{ name: "name", value: (entry) => entry.name },
+										{ name: "state", value: (entry) => entry.state },
+										{ name: "createdAt", value: (entry) => entry.createdAt },
+										{ name: "laneAttemptName", value: (entry) => entry.laneAttemptName },
+										{ name: "lastError", value: (entry) => entry.lastError },
+									],
+									result.entries.map((row, index) => ({ row, index })),
+								))
+									console.log(line);
+						} else if (action === "remove") {
+							const result = await client.request<WorkQueueRemoveResult>("work.queue.remove", {
+								name: rest[0],
+								...context,
+							});
+							console.log(result.removed ? `removed: ${rest[0]}` : `not removed: ${result.reason}`);
+							if (!result.removed) process.exitCode = 1;
+						} else {
+							const result = await client.request<WorkQueueLimitResult>("work.queue.limit", {
+								...context,
+								...(limit === undefined ? {} : { limit }),
+							});
+							if ("current" in result) console.log(`limit: ${result.current}`);
+							else {
+								console.log(result.set ? `limit: ${result.limit}` : `limit not set: ${result.reason}`);
+								if (!result.set) process.exitCode = 1;
+							}
+						}
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				const usage =
-					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>';
+					'usage: gajaeway work run|start <name> [--cwd DIR] [--repo PATH|URL [--base REF]] [--resume] [--model ID|--preset NAME] [--successor-of NAME --source-op REF --source-session ID --acknowledge-unresolved (start only; requires --repo and --base FULL_SHA; no --cwd/--resume)] "<task text>"|status <name> [--progress [--limit N] [--json]]|steer <name> <text>|retire <name>|jobs|directive add "<text>"|directive list|directive remove <id>|queue add|list|remove|limit';
 				if (command === "dispose") {
 					const [name, ...flags] = args;
 					const values: Record<string, string> = {};

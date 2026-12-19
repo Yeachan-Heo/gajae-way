@@ -294,7 +294,7 @@ async function runProvisionVerb(fixture: Fixture): Promise<void> {
 		agentDir?: unknown;
 		genId?: unknown;
 	};
-	expect(manifest.version).toBe(2);
+	expect(manifest.version).toBe(3);
 	expect(manifest.agentDir).toBe(await realpath(fixture.agentDir));
 	expect(typeof manifest.genId).toBe("string");
 	expect(await Bun.file(join(fixture.agentDir, "agent.db")).exists()).toBe(true);

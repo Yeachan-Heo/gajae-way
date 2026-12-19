@@ -12,10 +12,22 @@ export const DEFAULT_BOT_AUDIENCE_TURNS_PER_WINDOW = 30;
 /** Bound on the retained admission ids so a long bot conversation cannot grow the meta row without limit. */
 const MAX_TRACKED_ADMISSIONS = 64;
 
+/** An admission kept refund-eligible after it rolled out of the bounded id window. */
+interface RetainedBotAdmission {
+	readonly id: string;
+	readonly at: number;
+}
+
 /** Durable per-origin state for the bot-audience admission guard. */
 export interface BotAudienceTurnState {
 	/** Ids of admitted bot turns still eligible for a refund. */
 	readonly admissions: readonly string[];
+	/**
+	 * Unanswered admissions outside the bounded rolling id window. Retained until
+	 * answered, refunded, or cleared by a human message so a delayed late-watch
+	 * refund can still decrement its own count and rate-window timestamp.
+	 */
+	readonly retainedAdmissions: readonly RetainedBotAdmission[];
 	/** Consecutive bot turns since the last human message. */
 	readonly count: number;
 	/** Admission timestamps inside the rate window; a human message does NOT clear these. */
@@ -51,7 +63,7 @@ function botAudienceStateKey(originKey: string): string {
 	return `${BOT_AUDIENCE_STATE_PREFIX}${originKey}`;
 }
 
-const EMPTY_STATE: BotAudienceTurnState = { admissions: [], count: 0, recent: [] };
+const EMPTY_STATE: BotAudienceTurnState = { admissions: [], retainedAdmissions: [], count: 0, recent: [] };
 
 /**
  * Unreadable state fails closed on the consecutive budget: a corrupt row must
@@ -59,16 +71,35 @@ const EMPTY_STATE: BotAudienceTurnState = { admissions: [], count: 0, recent: []
  * rather than 1 so every configured cap treats it as spent; the next human
  * message clears it.
  */
-const UNREADABLE_STATE: BotAudienceTurnState = { admissions: [], count: Number.MAX_SAFE_INTEGER, recent: [] };
+const UNREADABLE_STATE: BotAudienceTurnState = {
+	admissions: [],
+	retainedAdmissions: [],
+	count: Number.MAX_SAFE_INTEGER,
+	recent: [],
+};
 
 function parseState(raw: string | undefined): BotAudienceTurnState {
 	if (raw === undefined) return EMPTY_STATE;
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (!parsed || typeof parsed !== "object") return UNREADABLE_STATE;
-		const value = parsed as { admissions?: unknown; count?: unknown; recent?: unknown };
+		const value = parsed as {
+			admissions?: unknown;
+			retainedAdmissions?: unknown;
+			count?: unknown;
+			recent?: unknown;
+		};
 		const admissions = Array.isArray(value.admissions)
 			? value.admissions.filter((entry): entry is string => typeof entry === "string")
+			: [];
+		const retainedAdmissions = Array.isArray(value.retainedAdmissions)
+			? value.retainedAdmissions.flatMap((entry): RetainedBotAdmission[] => {
+					if (!entry || typeof entry !== "object") return [];
+					const item = entry as { id?: unknown; at?: unknown };
+					return typeof item.id === "string" && typeof item.at === "number" && Number.isFinite(item.at)
+						? [{ id: item.id, at: item.at }]
+						: [];
+				})
 			: [];
 		const recent = Array.isArray(value.recent)
 			? value.recent.filter((entry): entry is number => typeof entry === "number" && Number.isFinite(entry))
@@ -77,6 +108,7 @@ function parseState(raw: string | undefined): BotAudienceTurnState {
 			return UNREADABLE_STATE;
 		return {
 			admissions: admissions.slice(-MAX_TRACKED_ADMISSIONS),
+			retainedAdmissions,
 			count: value.count,
 			recent,
 		};
@@ -131,12 +163,32 @@ export class BotAudienceTurnGuard {
 
 	recordBotAdmission(originKey: string, admissionId?: string, now = Date.now()): void {
 		const state = this.#state(originKey);
-		if (admissionId !== undefined && state.admissions.includes(admissionId)) return;
+		if (
+			admissionId !== undefined &&
+			(state.admissions.includes(admissionId) || state.retainedAdmissions.some((entry) => entry.id === admissionId))
+		)
+			return;
 		const admissions = admissionId === undefined ? state.admissions : [...state.admissions, admissionId];
+		const retainedAdmissions =
+			admissionId === undefined
+				? state.retainedAdmissions
+				: [...state.retainedAdmissions, { id: admissionId, at: now }];
 		this.#save(originKey, {
 			admissions: admissions.slice(-MAX_TRACKED_ADMISSIONS),
+			retainedAdmissions,
 			count: state.count + 1,
-			recent: [...withinWindow(state.recent, now), now].slice(-MAX_TRACKED_ADMISSIONS),
+			recent: [...withinWindow(state.recent, now), now],
+		});
+	}
+
+	/** An answered admission is no longer refund-eligible after it leaves the rolling history. */
+	acknowledgeBotAdmission(originKey: string, admissionId?: string): void {
+		if (admissionId === undefined) return;
+		const state = this.#state(originKey);
+		if (!state.retainedAdmissions.some((entry) => entry.id === admissionId)) return;
+		this.#save(originKey, {
+			...state,
+			retainedAdmissions: state.retainedAdmissions.filter((entry) => entry.id !== admissionId),
 		});
 	}
 
@@ -144,14 +196,43 @@ export class BotAudienceTurnGuard {
 	releaseUnansweredAdmission(originKey: string, admissionId?: string): void {
 		const state = this.#state(originKey);
 		if (state.count === 0) return;
-		if (admissionId !== undefined && state.admissions.length > 0 && !state.admissions.includes(admissionId)) return;
-		const admissions =
-			admissionId === undefined ? state.admissions.slice(1) : state.admissions.filter((id) => id !== admissionId);
+		const tracked = state.admissions.length > 0 || state.retainedAdmissions.length > 0;
+		const inRolling = admissionId !== undefined && state.admissions.includes(admissionId);
+		const retainedIndex =
+			admissionId === undefined ? -1 : state.retainedAdmissions.findIndex((entry) => entry.id === admissionId);
+		if (admissionId !== undefined && tracked && !inRolling && retainedIndex < 0) return;
+		let admissions: readonly string[];
+		let retainedAdmissions: readonly RetainedBotAdmission[];
+		let recent: readonly number[];
+		if (admissionId === undefined) {
+			admissions = state.admissions.slice(1);
+			retainedAdmissions = state.retainedAdmissions.slice(1);
+			recent = state.recent.slice(0, -1);
+		} else if (inRolling) {
+			admissions = state.admissions.filter((id) => id !== admissionId);
+			retainedAdmissions =
+				retainedIndex >= 0
+					? state.retainedAdmissions.filter((entry) => entry.id !== admissionId)
+					: state.retainedAdmissions;
+			// Late watches settle out of order. Both lists append in admission order
+			// but age out from the front independently, so align from the newest end.
+			const newer = state.admissions.length - 1 - state.admissions.indexOf(admissionId);
+			recent = state.recent.filter((_, index) => index !== state.recent.length - 1 - newer);
+		} else if (retainedIndex >= 0) {
+			admissions = state.admissions;
+			const removed = state.retainedAdmissions[retainedIndex];
+			retainedAdmissions = state.retainedAdmissions.filter((entry) => entry.id !== admissionId);
+			const atIndex = state.recent.lastIndexOf(removed.at);
+			recent = atIndex >= 0 ? state.recent.filter((_, index) => index !== atIndex) : state.recent;
+		} else {
+			admissions = state.admissions;
+			retainedAdmissions = state.retainedAdmissions;
+			recent = state.recent.slice(0, -1);
+		}
 		const count = Math.max(0, state.count - 1);
-		// The refunded turn produced no reply, so it also gives back its rate slot.
-		const recent = state.recent.slice(0, -1);
-		if (count === 0 && recent.length === 0) this.#delete(originKey);
-		else this.#save(originKey, { admissions, count, recent });
+		if (count === 0 && recent.length === 0 && admissions.length === 0 && retainedAdmissions.length === 0)
+			this.#delete(originKey);
+		else this.#save(originKey, { admissions, retainedAdmissions, count, recent });
 	}
 
 	/** A human message clears the consecutive budget. The runaway rate window survives it. */
@@ -162,8 +243,14 @@ export class BotAudienceTurnGuard {
 			this.#delete(originKey);
 			return;
 		}
-		if (state.count === 0 && state.admissions.length === 0 && recent.length === state.recent.length) return;
-		this.#save(originKey, { admissions: [], count: 0, recent });
+		if (
+			state.count === 0 &&
+			state.admissions.length === 0 &&
+			state.retainedAdmissions.length === 0 &&
+			recent.length === state.recent.length
+		)
+			return;
+		this.#save(originKey, { admissions: [], retainedAdmissions: [], count: 0, recent });
 	}
 
 	/**

@@ -251,7 +251,7 @@ export class OriginSilentAlerter {
 					row.terminal_delivery_id === null &&
 					core.metaGet(`persona-local-preflight-rejection:${row.turn_op_ref}`) === undefined
 				) {
-					retryInboundTurn(database, tx, row.turn_op_ref);
+					retryInboundTurn(database, tx, row.turn_op_ref, { provenance: "other" });
 					outcome = "requeued";
 					reason = "send_not_attempted";
 				}

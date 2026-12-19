@@ -30,8 +30,10 @@ export type WorkAttemptDecision =
 	| "suppressed"
 	| "no_target"
 	| "wake_unaccepted"
-	| "recovery_indeterminate";
-export type WorkAttemptRequestedDecision = "report" | "suppressed" | "no_target" | "wake_unaccepted";
+	| "recovery_indeterminate"
+	/** A failed completion check re-steered the lane; this attempt owes its parent no report. */
+	| "resteered";
+export type WorkAttemptRequestedDecision = "report" | "suppressed" | "no_target" | "wake_unaccepted" | "resteered";
 
 export function workAttemptEndState(
 	reason: string,
@@ -91,6 +93,12 @@ export interface WorkAttemptOutput {
 	readonly proof: WorkAttemptOutputProof | null;
 	/** Proven original attempt-final silence survives output loss and ledger pruning. */
 	readonly knownSilence: WorkAttemptOutputProof | null;
+	/**
+	 * Set on a settled silent attempt whose internal no-text report was admitted.
+	 * The settled record clears knownSilence and uses an unavailable disposition so
+	 * older same-schema binaries can still validate and read it.
+	 */
+	readonly reportedSilence?: true;
 	/** Transport failure details for failed attempts with terminal_missing_receipt. */
 	readonly transportCause?: {
 		readonly kind: string;
@@ -231,7 +239,7 @@ export interface WorkAttemptAdmissionPersona {
 		readonly body: string;
 		readonly receivedAt: string;
 	};
-	readonly fallbackPayload: ChatMessagePayload;
+	readonly fallbackPayload?: ChatMessagePayload;
 	readonly holdReason?: string;
 }
 
@@ -244,8 +252,17 @@ export interface WorkAttemptAdmissionLane {
 		readonly childOpRef: string;
 		readonly body: string;
 		readonly root: WorkReportRoot | null;
+		/** Captured effective owner for a private nested hold report; absent on ordinary reports. */
+		readonly owner?: WorkAuthorizationOwner | null;
 	};
 	readonly fallbackPayload: ChatMessagePayload | null;
+}
+
+const DURABLE_PERSONA_HOLD_REASONS: ReadonlySet<string> = new Set(["quarantined_turn"]);
+
+/** Holds that cannot clear without breaking immutable broker quarantine or operator recovery. */
+export function isDurablePersonaHoldReason(reason: string | undefined): boolean {
+	return reason !== undefined && DURABLE_PERSONA_HOLD_REASONS.has(reason);
 }
 
 export type WorkAttemptAdmission = WorkAttemptAdmissionPersona | WorkAttemptAdmissionLane;
@@ -258,6 +275,7 @@ export interface WorkAttemptSettleResult {
 
 export interface WorkAttemptSettleChecks {
 	readonly personaSessionExists?: boolean;
+	readonly personaSessionBound?: boolean;
 	readonly personaMessageExists?: boolean;
 	readonly laneParentAvailable?: boolean;
 }
@@ -270,6 +288,7 @@ export interface LaneReportRow {
 	readonly child_op_ref: string;
 	readonly body: string;
 	readonly root_json: string | null;
+	readonly owner_json: string | null;
 	readonly state: LaneReportState;
 	readonly claim_kind: "steer" | "wake" | null;
 	readonly claim_ref: string | null;
@@ -310,6 +329,32 @@ export function workAttemptReportId(instanceId: string, jobId: string, opRef: st
 		hash.update(length).update(value, "utf8");
 	}
 	return `lane-report-${hash.digest("hex")}`;
+}
+
+/** Known inbox lane-report -> source job links derivable from durable job and attempt records. */
+export function collectKnownLaneReportSources(
+	instanceId: string,
+	input: {
+		readonly jobs: readonly { readonly jobId: string; readonly recordJson: string }[];
+		readonly attempts: readonly { readonly jobId: string; readonly opRef: string }[];
+	},
+): ReadonlyMap<string, string> {
+	const sources = new Map<string, string>();
+	for (const row of input.jobs) {
+		let job: LaneJobRecord;
+		try {
+			job = parseLaneJobRecord(row.recordJson);
+		} catch {
+			continue;
+		}
+		if (job.jobId !== row.jobId) continue;
+		for (const event of job.holdEvents ?? []) sources.set(event.id, row.jobId);
+		for (const id of job.holdReportIds ?? []) sources.set(id, row.jobId);
+		for (const attempt of job.attempts)
+			sources.set(workAttemptReportId(instanceId, row.jobId, attempt.opRef), row.jobId);
+	}
+	for (const row of input.attempts) sources.set(workAttemptReportId(instanceId, row.jobId, row.opRef), row.jobId);
+	return sources;
 }
 
 export function workAccepted(runtime: WorkAttemptRuntime): boolean {
@@ -384,6 +429,34 @@ function validateAuthorizationOrigin(key: unknown): void {
 	workAssert(["discord", "slack", "telegram", "loopback"].includes(origin.platform));
 }
 
+function validateWorkAuthorizationOwner(owner: unknown): asserts owner is WorkAuthorizationOwner {
+	workAssert(typeof owner === "object" && owner !== null && !Array.isArray(owner));
+	const candidate = owner as {
+		readonly kind?: unknown;
+		readonly originKey?: unknown;
+		readonly name?: unknown;
+		readonly rootOriginKey?: unknown;
+	};
+	if (candidate.kind === "persona") {
+		workAssert(Object.keys(owner).length === 2);
+		validateAuthorizationOrigin(candidate.originKey);
+	} else {
+		workAssert(candidate.kind === "lane" && Object.keys(owner).length === 3);
+		workAssert(typeof candidate.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(candidate.name));
+		if (candidate.rootOriginKey !== null) validateAuthorizationOrigin(candidate.rootOriginKey);
+	}
+}
+
+function sameWorkAuthorizationOwner(
+	left: WorkAuthorizationOwner | null,
+	right: WorkAuthorizationOwner | null,
+): boolean {
+	if (left === null || right === null) return left === right;
+	if (left.kind !== right.kind) return false;
+	if (left.kind === "persona") return right.kind === "persona" && left.originKey === right.originKey;
+	return right.kind === "lane" && left.name === right.name && left.rootOriginKey === right.rootOriginKey;
+}
+
 export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: string): void {
 	workAssert(value && typeof value === "object");
 	workAssert(workString(value.opRef));
@@ -425,17 +498,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(value.parent === null || (value.parent && typeof value.parent === "object"));
 	if (value.parent !== null) validateWorkParent(value.parent, value.mode);
 	const owner = value.authorizationOwner;
-	if (owner !== undefined && owner !== null) {
-		workAssert(typeof owner === "object");
-		if (owner.kind === "persona") {
-			workAssert(Object.keys(owner).length === 2);
-			validateAuthorizationOrigin(owner.originKey);
-		} else {
-			workAssert(owner.kind === "lane" && Object.keys(owner).length === 3);
-			workAssert(typeof owner.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(owner.name));
-			if (owner.rootOriginKey !== null) validateAuthorizationOrigin(owner.rootOriginKey);
-		}
-	}
+	if (owner !== undefined && owner !== null) validateWorkAuthorizationOwner(owner);
 	workAssert(value.mode !== "run" || value.parent === null);
 	workAssert(value.reportId === workAttemptReportId(instanceId, value.jobId, value.opRef));
 	workAssert(value.wakeReportId === null || /^lane-report-[0-9a-f]{64}$/.test(value.wakeReportId));
@@ -505,6 +568,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(Number.isSafeInteger(proof.byteLength) && proof.byteLength >= 0);
 		for (const id of [proof.turnId, proof.commandId]) workAssert(id === undefined || workString(id));
 	}
+	workAssert(output.reportedSilence === undefined || output.reportedSilence === true);
 	workAssert(output.disposition !== "available" || (output.proof !== null && output.excerpt !== null));
 	workAssert(output.disposition !== "silent" || output.knownSilence !== null);
 	workAssert(
@@ -516,6 +580,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 			"no_target",
 			"wake_unaccepted",
 			"recovery_indeterminate",
+			"resteered",
 		].includes(value.decision),
 	);
 	workAssert(value.decision === "undecided" ? value.settledAt === null : workTime(value.settledAt));
@@ -524,6 +589,8 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(
 			!["reported", "fallback"].includes(value.decision) || (value.parent !== null && output.knownSilence === null),
 		);
+		if (output.reportedSilence === true)
+			workAssert(value.decision === "reported" && output.disposition === "unavailable" && output.proof !== null);
 		workAssert(
 			value.decision !== "fallback" ||
 				value.parent?.kind === "persona" ||
@@ -535,6 +602,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 				(value.parent.kind === "lane" && value.parent.root === null),
 		);
 		workAssert(value.decision !== "suppressed" || output.knownSilence !== null);
+		workAssert(value.decision !== "resteered" || (value.mode === "start" && value.terminal.reasonCode === "end_turn"));
 		workAssert(
 			value.decision !== "wake_unaccepted" ||
 				(value.wakeReportId !== null && value.mode === "start" && value.terminal !== null && !workAccepted(value)),
@@ -581,6 +649,14 @@ function laneReportRoot(row: LaneReportRow): WorkReportRoot | null {
 	return root;
 }
 
+/** Parses a validated lane report's persisted captured owner, when present. */
+export function laneReportOwner(row: LaneReportRow): WorkAuthorizationOwner | null {
+	if (row.owner_json === null) return null;
+	const owner: unknown = JSON.parse(row.owner_json);
+	validateWorkAuthorizationOwner(owner);
+	return owner;
+}
+
 /** Resolve Slack channel roots to trigger threads; Discord reports keep their admitted origin. */
 export function resolveLaneReportOrigin(parent: WorkParent | null, admissionOriginRefJson: string): string {
 	if (parent?.kind !== "persona" || !parent.triggerMessageId) return admissionOriginRefJson;
@@ -623,6 +699,7 @@ function validateLaneReportRow(row: LaneReportRow): void {
 	workAssert(row.state === "consumed" ? workString(row.consumed_op_ref, 128) : row.consumed_op_ref === null);
 	workAssert(workTime(row.created_at) && workTime(row.updated_at));
 	laneReportRoot(row);
+	laneReportOwner(row);
 }
 
 export interface WorkAttemptDbRow {
@@ -947,23 +1024,40 @@ export class WorkGroup {
 		} else {
 			workAssert(requested !== "wake_unaccepted");
 			if (requested === "report") {
-				workAssert(admission !== undefined && draft.parent !== null && draft.output.knownSilence === null);
+				workAssert(admission !== undefined && draft.parent !== null);
+				const silent = draft.output.knownSilence !== null;
 				if (admission.kind === "persona") {
 					workAssert(draft.parent.kind === "persona");
 					workAssert(
 						admission.row.messageId === draft.reportId &&
 							admission.row.originKey === draft.parent.originKey &&
 							originKey(draft.parent.origin) === draft.parent.originKey &&
-							Buffer.byteLength(admission.row.body, "utf8") <= 2048 &&
-							admission.fallbackPayload.turnId === opRef &&
-							admission.fallbackPayload.deliveryId === draft.deliveryId &&
-							originKey(admission.fallbackPayload.origin) === draft.parent.originKey &&
-							admission.fallbackPayload.text === admission.row.body,
+							Buffer.byteLength(admission.row.body, "utf8") <= 2048,
 					);
-					const refused =
-						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
-					decision = refused ? "fallback" : "reported";
-					if (refused) fallbackPayload = admission.fallbackPayload;
+					workAssert(silent === (admission.fallbackPayload === undefined));
+					if (admission.fallbackPayload) {
+						workAssert(
+							admission.fallbackPayload.turnId === opRef &&
+								admission.fallbackPayload.deliveryId === draft.deliveryId &&
+								admission.fallbackPayload.text === admission.row.body &&
+								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
+						);
+					}
+					const personaBound = checks.personaSessionBound ?? checks.personaSessionExists;
+					if (silent && (!personaBound || isDurablePersonaHoldReason(admission.holdReason))) {
+						// A proven-silent report has no chat route, and an unbound persona
+						// parent or immutable quarantine hold has no admissible inbound
+						// destination; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						const refused =
+							Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
+						// Keep the staged output open for the reconciliation loop to retry
+						// transient refusals without falling back to chat.
+						if (silent && refused) return undefined;
+						decision = refused ? "fallback" : "reported";
+						if (refused) fallbackPayload = admission.fallbackPayload;
+					}
 				} else {
 					workAssert(draft.parent.kind === "lane");
 					const report = admission.report;
@@ -973,7 +1067,7 @@ export class WorkGroup {
 							report.childOpRef === opRef &&
 							report.childName === draft.sessionKey.slice("work/task/".length) &&
 							Buffer.byteLength(report.body, "utf8") <= 2048 &&
-							JSON.stringify(report.root) === JSON.stringify(draft.parent.root),
+							JSON.stringify(report.root) === JSON.stringify(silent ? null : draft.parent.root),
 					);
 					if (report.root === null) workAssert(admission.fallbackPayload === null);
 					else
@@ -984,16 +1078,37 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === report.root.originKey &&
 								admission.fallbackPayload.text === report.body,
 						);
-					decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
-					if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					if (silent && !checks.laneParentAvailable) {
+						// The proven-silent parented report cannot be admitted to a finished or
+						// unavailable lane parent; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
+						if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					}
 				}
 			} else {
 				workAssert(admission === undefined);
+				// A re-steer owes its lane a durable marker; without it no recovery would ever report.
+				workAssert(requested !== "resteered" || record.completionCheck?.pendingResteer?.opRef === opRef);
 				decision = requested;
 			}
 		}
 
-		const next: WorkAttemptRuntime = { ...draft, decision };
+		const settledOutput =
+			decision === "reported" && draft.output.knownSilence !== null
+				? {
+						...draft.output,
+						disposition: "unavailable" as const,
+						knownSilence: null,
+						reportedSilence: true as const,
+					}
+				: draft.output;
+		const next: WorkAttemptRuntime = {
+			...draft,
+			decision,
+			...(settledOutput !== draft.output ? { output: settledOutput } : {}),
+		};
 		validateWorkRuntime(next, this.instanceId);
 		this.#workValidateHistory(next, record);
 		const previous = this.#workHistory(current);
@@ -1092,7 +1207,11 @@ export class WorkGroup {
 		let clearClaim = false;
 		let childFallback: ChatMessagePayload | undefined;
 		let requeuedParent: string | undefined;
-		if (!definitiveRefusal) {
+		if (this.laneReportChildDisposed(row.child_name)) {
+			// A disposed source must never fall back to a public root or requeue.
+			state = "undeliverable";
+			clearClaim = true;
+		} else if (!definitiveRefusal) {
 			state = "held";
 			holdReason = "wake_acceptance_uncertain";
 		} else if (!isHeld) {
@@ -1416,6 +1535,29 @@ export class WorkGroup {
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 	}
 
+	/**
+	 * Drops source pointers whose inbox lane report no longer needs the pre-send
+	 * disposal fence (terminal, cancelled or pruned). Bounded per sweep batch.
+	 */
+	sweepLaneReportSources(tx: WriteTx, batch: number): { deleted: number; more: boolean } {
+		this.#core.assertActive(tx);
+		const prefix = "lane-report-source:";
+		const keys = this.#db
+			.prepare(
+				`SELECT m.key FROM meta m
+				WHERE m.key >= ? AND m.key < ?
+					AND NOT EXISTS (
+						SELECT 1 FROM inbound_messages i
+						WHERE i.message_id = substr(m.key, ?) AND i.source = 'lane_report' AND i.state = 'pending'
+					)
+				ORDER BY m.key LIMIT ?`,
+			)
+			.allWithWrite(tx, prefix, `${prefix}\uffff`, prefix.length + 1, batch + 1) as Array<{ key: string }>;
+		const more = keys.length > batch;
+		for (const { key } of keys.slice(0, batch)) this.#core.metaDelete(key);
+		return { deleted: Math.min(keys.length, batch), more };
+	}
+
 	#laneReportGetInside(reportId: string): LaneReportRow | undefined {
 		const row = this.#db
 			.prepare("SELECT * FROM lane_reports WHERE report_id = ?")
@@ -1432,9 +1574,11 @@ export class WorkGroup {
 
 	#putLaneReport(tx: WriteTx, report: WorkAttemptAdmissionLane["report"], createdAt: string): void {
 		if (this.#assertLaneReportMatches(report)) return;
+		const owner = report.owner ?? null;
+		if (owner !== null) validateWorkAuthorizationOwner(owner);
 		this.#db
 			.prepare(
-				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, owner_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
 			)
 			.run(
 				tx,
@@ -1444,6 +1588,7 @@ export class WorkGroup {
 				report.childOpRef,
 				report.body,
 				report.root === null ? null : JSON.stringify(report.root),
+				owner === null ? null : JSON.stringify(owner),
 				createdAt,
 				createdAt,
 			);
@@ -1453,11 +1598,15 @@ export class WorkGroup {
 		const existing = this.#laneReportGetInside(report.reportId);
 		if (!existing) return false;
 		const root = laneReportRoot(existing);
+		const owner = laneReportOwner(existing);
+		const reportOwner = report.owner ?? null;
+		if (reportOwner !== null) validateWorkAuthorizationOwner(reportOwner);
 		workAssert(
 			existing.parent_name === report.parentName &&
 				existing.child_name === report.childName &&
 				existing.child_op_ref === report.childOpRef &&
-				(root === null ? report.root === null : report.root !== null && root.originKey === report.root.originKey),
+				(root === null ? report.root === null : report.root !== null && root.originKey === report.root.originKey) &&
+				sameWorkAuthorizationOwner(owner, reportOwner),
 		);
 		return true;
 	}
@@ -1466,12 +1615,103 @@ export class WorkGroup {
 		return this.#laneReportGetInside(reportId);
 	}
 
-	laneReportsByParent(parentName: string): readonly LaneReportRow[] {
+	/** Associates an inbox lane report with its source lane so pre-send fences can recheck disposal. */
+	recordLaneReportSource(tx: WriteTx, reportId: string, jobId: string): void {
+		this.#core.assertActive(tx);
+		this.#core.metaSet(`lane-report-source:${reportId}`, jobId);
+	}
+
+	/** True only when the id has the WorkLaneManager report identity shape. */
+	isWorkLaneReportId(reportId: string): boolean {
+		return /^lane-report-[0-9a-f]{64}$/.test(reportId);
+	}
+
+	laneReportSourceJobId(reportId: string): string | undefined {
+		return this.#core.metaGet(`lane-report-source:${reportId}`);
+	}
+
+	/** Inbox report ids whose recorded source job is `jobId`. */
+	laneReportIdsForJob(jobId: string): readonly string[] {
+		const prefix = "lane-report-source:";
 		return (
 			this.#db
+				.prepare("SELECT key FROM meta WHERE key >= ? AND key < ? AND value = ? ORDER BY key")
+				.all(prefix, `${prefix}\uffff`, jobId) as Array<{ key: string }>
+		).map((row) => row.key.slice(prefix.length));
+	}
+
+	/** Reconstruct legacy report provenance from durable job and attempt records. */
+	knownLaneReportSources(): ReadonlyMap<string, string> {
+		const jobs = this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
+			job_id: string;
+			record_json: string;
+		}>;
+		const attempts = this.#db.prepare("SELECT job_id, op_ref FROM work_attempt_runtime").all() as Array<{
+			job_id: string;
+			op_ref: string;
+		}>;
+		return collectKnownLaneReportSources(this.instanceId, {
+			jobs: jobs.map((row) => ({ jobId: row.job_id, recordJson: row.record_json })),
+			attempts: attempts.map((row) => ({ jobId: row.job_id, opRef: row.op_ref })),
+		});
+	}
+
+	laneJobSourceState(jobId: string): "live" | "disposed" | "missing" {
+		const row = this.#db.prepare("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId) as {
+			state: string;
+		} | null;
+		if (!row) return "missing";
+		return row.state === "disposed" ? "disposed" : "live";
+	}
+
+	/** True only when this report's source lane is durably disposed. */
+	laneReportSourceDisposed(reportId: string): boolean {
+		const jobId = this.laneReportSourceJobId(reportId);
+		if (jobId === undefined) return false;
+		return this.#laneJobDisposed(jobId);
+	}
+
+	/** True only when the child lane that produced a lane_reports row is durably disposed. */
+	laneReportChildDisposed(childName: string): boolean {
+		return this.#laneJobDisposed(laneJobDatabaseId(childName));
+	}
+
+	#laneJobDisposed(jobId: string): boolean {
+		const row = this.#db.prepare("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId) as {
+			state: string;
+		} | null;
+		return row?.state === "disposed";
+	}
+
+	cancelableLaneReportIds(reportIds: readonly string[]): readonly string[] {
+		const ids = [...new Set(reportIds)];
+		if (ids.length === 0) return [];
+		const placeholders = ids.map(() => "?").join(", ");
+		return (
+			this.#db
+				.prepare(`SELECT report_id FROM lane_reports WHERE report_id IN (${placeholders}) AND state = 'pending'`)
+				.all(...ids) as Array<{ report_id: string }>
+		).map((row) => row.report_id);
+	}
+
+	laneReportsByParent(parentName: string): readonly LaneReportRow[] {
+		return this.#laneReportRows(
+			this.#db
 				.prepare("SELECT * FROM lane_reports WHERE parent_name = ? ORDER BY created_at, rowid")
-				.all(parentName) as LaneReportRow[]
-		).map((row) => {
+				.all(parentName) as LaneReportRow[],
+		);
+	}
+
+	laneReportsByChild(childName: string): readonly LaneReportRow[] {
+		return this.#laneReportRows(
+			this.#db
+				.prepare("SELECT * FROM lane_reports WHERE child_name = ? ORDER BY created_at, rowid")
+				.all(childName) as LaneReportRow[],
+		);
+	}
+
+	#laneReportRows(rows: readonly LaneReportRow[]): readonly LaneReportRow[] {
+		return rows.map((row) => {
 			try {
 				validateLaneReportRow(row);
 				return row;
@@ -1609,6 +1849,31 @@ export class WorkGroup {
 					"UPDATE lane_reports SET state = 'undeliverable', updated_at = ? WHERE report_id = ? AND state = 'pending' AND claim_seq = ?",
 				)
 				.run(tx, new Date().toISOString(), reportId, current.claim_seq).changes === 1
+		);
+	}
+
+	/**
+	 * Invalidate an unsent report after source disposal: pending rows, claimed or
+	 * held steer rows (no durable send marker), and wake rows with no attempt yet.
+	 * A wake claim whose attempt already exists must settle through its attempt.
+	 */
+	laneReportInvalidateUnsent(tx: WriteTx, reportId: string): boolean {
+		const current = this.#laneReportGetInside(reportId);
+		if (!current || ["consumed", "fallback", "undeliverable"].includes(current.state)) return false;
+		let eligible = current.state === "pending";
+		if ((current.state === "claimed" || current.state === "held") && current.claim_kind === "steer") eligible = true;
+		else if ((current.state === "claimed" || current.state === "held") && current.claim_kind === "wake") {
+			eligible =
+				current.claim_ref !== null &&
+				this.#db.prepare("SELECT 1 FROM work_attempt_runtime WHERE op_ref = ?").get(current.claim_ref) === null;
+		}
+		if (!eligible) return false;
+		return (
+			this.#db
+				.prepare(
+					"UPDATE lane_reports SET state = 'undeliverable', updated_at = ? WHERE report_id = ? AND state = ? AND claim_seq = ?",
+				)
+				.run(tx, new Date().toISOString(), reportId, current.state, current.claim_seq).changes === 1
 		);
 	}
 }

@@ -25,6 +25,7 @@ export const RECOVERY_PARTICIPATED_THREAD_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 export const RECOVERY_MAX_ATTEMPTS = 3;
 export const RECOVERY_DEAD_LETTER_CAP = 50;
 export const RECOVERY_ATTEMPT_LEDGER_CAP = 200;
+export const RECOVERY_PENDING_CONFIRM_CAP = 500;
 
 /**
  * How a failed recovery send is classified, mirroring the Discord adapter.
@@ -86,6 +87,8 @@ export interface RecoveryCursorState {
 	readonly attempts: Readonly<Record<string, RecoveryAttemptRecord>>;
 	readonly deadLetters: readonly RecoveryDeadLetter[];
 	readonly deadLetterDigest: Readonly<Record<string, RecoveryDeadLetterDigest>>;
+	/** Delivery id -> platform message id for idempotent late confirmations awaiting gateway ack. */
+	readonly pendingDeliveryConfirms: Readonly<Record<string, string>>;
 }
 
 export const EMPTY_RECOVERY_STATE: RecoveryCursorState = {
@@ -98,6 +101,7 @@ export const EMPTY_RECOVERY_STATE: RecoveryCursorState = {
 	attempts: {},
 	deadLetters: [],
 	deadLetterDigest: {},
+	pendingDeliveryConfirms: {},
 };
 
 export function recoveryCursorPath(home: string = adapterHome()): string {
@@ -157,6 +161,12 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 				(!record(state.deadLetterDigest) ||
 					!Object.values(state.deadLetterDigest).every(
 						(entry) => record(entry) && Number.isInteger(entry.count) && isClass(entry.classification),
+					))) ||
+			(state.pendingDeliveryConfirms !== undefined &&
+				(!record(state.pendingDeliveryConfirms) ||
+					!Object.entries(state.pendingDeliveryConfirms).every(
+						([deliveryId, platformMessageId]) =>
+							deliveryId.length > 0 && typeof platformMessageId === "string" && platformMessageId.length > 0,
 					))) ||
 			!Object.values(state.recoveredThrough).every(isTs) ||
 			!Object.values(state.knownDms).every(
@@ -223,6 +233,28 @@ export function rememberKnownDm(state: RecoveryCursorState, channel: string, now
 			: state,
 		nowMs,
 	);
+}
+
+export function rememberPendingDeliveryConfirm(
+	state: RecoveryCursorState,
+	deliveryId: string,
+	platformMessageId: string,
+): RecoveryCursorState {
+	if (state.pendingDeliveryConfirms[deliveryId] === platformMessageId) return state;
+	const entries = Object.entries({ ...state.pendingDeliveryConfirms, [deliveryId]: platformMessageId }).slice(
+		-RECOVERY_PENDING_CONFIRM_CAP,
+	);
+	return { ...state, pendingDeliveryConfirms: Object.fromEntries(entries) };
+}
+
+export function forgetPendingDeliveryConfirm(
+	state: RecoveryCursorState,
+	deliveryId: string,
+	platformMessageId: string,
+): RecoveryCursorState {
+	if (state.pendingDeliveryConfirms[deliveryId] !== platformMessageId) return state;
+	const { [deliveryId]: _done, ...pendingDeliveryConfirms } = state.pendingDeliveryConfirms;
+	return { ...state, pendingDeliveryConfirms };
 }
 
 export function pruneParticipatedThreads(state: RecoveryCursorState, nowMs: number): RecoveryCursorState {

@@ -18,8 +18,8 @@ export interface TelegramReplyRoute extends PersistedRoute {}
 
 export interface TelegramUpdateRejection {
 	readonly updateId: number;
-	readonly verb: "chat.send" | "engagement.reaction";
-	readonly code: "invalid_params";
+	readonly verb: "chat.send" | "engagement.reaction" | "engagement.callback";
+	readonly code: "invalid_params" | "unauthorized";
 }
 
 /** Durable data Telegram cannot resolve again through its Bot API after restart. */
@@ -43,8 +43,11 @@ export class TelegramAdapterState {
 				rejection.updateId >= 0 &&
 				state.#updateId !== undefined &&
 				rejection.updateId <= state.#updateId &&
-				(rejection.verb === "chat.send" || rejection.verb === "engagement.reaction") &&
-				rejection.code === "invalid_params"
+				(rejection.verb === "chat.send" ||
+					rejection.verb === "engagement.reaction" ||
+					rejection.verb === "engagement.callback") &&
+				(rejection.code === "invalid_params" ||
+					(rejection.verb === "engagement.callback" && rejection.code === "unauthorized"))
 			)
 				state.#lastRejection = { updateId: rejection.updateId, verb: rejection.verb, code: rejection.code };
 			for (const [key, topic] of Object.entries(parsed.topics ?? {})) {
@@ -77,8 +80,22 @@ export class TelegramAdapterState {
 		return this.#commitUpdate(updateId);
 	}
 
-	async rejectUpdate(updateId: number, verb: TelegramUpdateRejection["verb"]): Promise<boolean> {
-		return this.#commitUpdate(updateId, { updateId, verb, code: "invalid_params" });
+	async rejectUpdate(
+		updateId: number,
+		verb: TelegramUpdateRejection["verb"],
+		code?: "invalid_params",
+	): Promise<boolean>;
+	async rejectUpdate(
+		updateId: number,
+		verb: "engagement.callback",
+		code: TelegramUpdateRejection["code"],
+	): Promise<boolean>;
+	async rejectUpdate(
+		updateId: number,
+		verb: TelegramUpdateRejection["verb"],
+		code: TelegramUpdateRejection["code"] = "invalid_params",
+	): Promise<boolean> {
+		return this.#commitUpdate(updateId, { updateId, verb, code });
 	}
 
 	async #commitUpdate(updateId: number, rejection?: TelegramUpdateRejection): Promise<boolean> {

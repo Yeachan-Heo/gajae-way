@@ -60,6 +60,37 @@ test("retention deletes old terminal inbound rows and keeps pending, recent and 
 	});
 });
 
+test("retention prunes lane-report source pointers once their report is no longer pending", async () => {
+	await withDb((database, raw) => {
+		const key = originKey(LOOPBACK_ORIGIN);
+		for (const id of ["old-done", "old-pending", "recent-done"]) {
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: id,
+					originKey: key,
+					originRefJson: JSON.stringify(LOOPBACK_ORIGIN),
+					body: id,
+					receivedAt: id.startsWith("recent") ? RECENT : OLD,
+					source: "lane_report",
+				}),
+			);
+		}
+		database.transaction((tx) => {
+			for (const id of ["old-done", "old-pending", "recent-done", "orphan"])
+				database.work.recordLaneReportSource(tx, id, "job-1");
+		});
+		raw.exec("UPDATE inbound_messages SET state = 'done' WHERE message_id IN ('old-done','recent-done')");
+
+		const result = database.sweep(NOW);
+
+		expect(result.deleted.inbound_messages).toBe(1);
+		expect(result.deleted.lane_report_sources).toBe(3);
+		expect(
+			raw.query<{ key: string }, []>("SELECT key FROM meta WHERE key LIKE 'lane-report-source:%' ORDER BY key").all(),
+		).toEqual([{ key: "lane-report-source:old-pending" }]);
+	});
+});
+
 test("retention drops settled monitor events with their outputs and failures, keeps open ones", async () => {
 	await withDb((database, raw) => {
 		database.transaction((tx) => {
@@ -130,6 +161,43 @@ test("retention prunes confirmed deliveries after a week but never unsettled one
 				.all()
 				.map((r) => r.delivery_id),
 		).toEqual(["conf-new", "pend-old"]);
+	});
+});
+
+test("retention deletes message id aliases when their delivery or context target is pruned", async () => {
+	await withDb((database, raw) => {
+		const eightDays = new Date(NOW.getTime() - 8 * 86_400_000).toISOString();
+		const insertDelivery = raw.query(
+			"INSERT INTO deliveries(delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, 't', 'o', '{}', 'confirmed', 0, ?, ?)",
+		);
+		insertDelivery.run("old-delivery", eightDays, eightDays);
+		insertDelivery.run("new-delivery", RECENT, RECENT);
+		raw
+			.query(
+				"INSERT INTO conversation_context(message_id, origin_key, author_name, body, received_at, consumed_at) VALUES (?, 'o', 'you', 'x', ?, ?)",
+			)
+			.run("post/old-context", eightDays, eightDays);
+		raw
+			.query(
+				"INSERT INTO conversation_context(message_id, origin_key, author_name, body, received_at, consumed_at) VALUES (?, 'o', 'you', 'x', ?, ?)",
+			)
+			.run("post/new-context", RECENT, RECENT);
+		database.transaction((tx) => {
+			database.inbox.recordMessageIdAlias(tx, "p-old-delivery", "post/old-delivery", "o");
+			database.inbox.recordMessageIdAlias(tx, "p-new-delivery", "post/new-delivery", "o");
+			database.inbox.recordMessageIdAlias(tx, "p-old-context", "post/old-context", "o");
+			database.inbox.recordMessageIdAlias(tx, "p-new-context", "post/new-context", "o");
+		});
+
+		database.transaction((tx) => database.inbox.contextMaintain(tx, NOW));
+		expect(database.inbox.lookupMessageIdAlias("p-old-context", "o")).toBeUndefined();
+		expect(database.inbox.lookupMessageIdAlias("p-new-context", "o")).toBe("post/new-context");
+		expect(database.inbox.lookupMessageIdAlias("p-old-delivery", "o")).toBe("post/old-delivery");
+
+		const result = database.sweep(NOW);
+		expect(result.deleted.message_id_aliases).toBe(1);
+		expect(database.inbox.lookupMessageIdAlias("p-old-delivery", "o")).toBeUndefined();
+		expect(database.inbox.lookupMessageIdAlias("p-new-delivery", "o")).toBe("post/new-delivery");
 	});
 });
 
