@@ -4,6 +4,7 @@ import { acquireLease, clearGatewayStoppingMarker, homeLayout, type Lease, Lease
 
 import { type ConfigOverrides, DEFAULT_SESSIONS_MAX_LIVE_HOSTS, loadConfig } from "./config";
 import { DeliveryService } from "./delivery/delivery";
+import { SecretGuard, secretSourcesFromEnv } from "./guard/secret-guard";
 import { seedDefaultMonitors } from "./monitors/defaults";
 import { MonitorRegistry } from "./monitors/registry";
 import { assertNoRestoreJournal } from "./offline";
@@ -19,6 +20,7 @@ import {
 import { linkOpenEscalatedHoldNotices } from "./orchestrator/persona-session";
 import { sanitizeDiagnostic } from "./orchestrator/rebind";
 import { BrokerSessionPort } from "./orchestrator/session-port";
+import { activeSessionPrincipalTokens } from "./orchestrator/session-principal";
 import { TailRunner } from "./orchestrator/tail-runner";
 import { PersonaLoader } from "./persona/persona";
 import { recordGatewayStart, recordGatewayStop } from "./restart-history";
@@ -194,6 +196,10 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				repo: personaWorkspace,
 				stallTimeoutMs: config.stallTimeoutMs,
 			});
+			const secretGuard = new SecretGuard({
+				...secretSourcesFromEnv(process.env, broker.agentDir, config.home),
+				dynamicValues: () => activeSessionPrincipalTokens(database),
+			});
 			const sessionPort = new BrokerSessionPort({
 				gatewayHome: config.home,
 				database,
@@ -201,6 +207,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 				tailRunner,
 				authority,
 				brokerGeneration: () => supervisor.generation,
+				onSessionPrincipalDelivered: () => secretGuard.refreshSecrets(),
 			});
 			const close = async (reason?: string) => {
 				try {
@@ -238,6 +245,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						config,
 						database,
 						sessionPort,
+						secretGuard,
 						persona,
 						broker,
 						slo,
@@ -252,6 +260,7 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 						config,
 						database,
 						sessionPort,
+						secretGuard,
 						persona,
 						broker,
 						slo,

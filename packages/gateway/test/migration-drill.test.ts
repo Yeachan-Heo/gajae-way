@@ -725,7 +725,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("migrations 46, 47, 56, and 61 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 46, 47, 56, 61, and 62 are idempotent when a partially upgraded database already has their columns and index (PR #781, #946)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -786,7 +786,7 @@ test("migrations 46, 47, 56, and 61 are idempotent when a partially upgraded dat
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61, 62) ORDER BY version",
 			)
 			.all();
 		versions.close();
@@ -797,6 +797,7 @@ test("migrations 46, 47, 56, and 61 are idempotent when a partially upgraded dat
 			{ version: 56 },
 			{ version: 57 },
 			{ version: 61 },
+			{ version: 62 },
 		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -877,8 +878,8 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 	}
 });
 
-test("a dev schema-56 database upgrades to schema 61 with retry budget generation columns and lane report owner_json and no synthetic 58 row", async () => {
-	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-collision-"));
+test("a dev-56 database upgrades to schema 62 with retry budget generation columns and lane report owner_json and no synthetic 58 row", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
 	const path = join(directory, "gateway.db");
 	try {
 		const fresh = await Store.open(path);
@@ -894,7 +895,7 @@ test("a dev schema-56 database upgrades to schema 61 with retry budget generatio
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(61);
+		expect(LATEST_SCHEMA_VERSION).toBe(62);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -908,7 +909,7 @@ test("a dev schema-56 database upgrades to schema 61 with retry budget generatio
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60], [61]]);
+			).toEqual([[56], [57], [59], [60], [61], [62]]);
 		} finally {
 			after.close();
 		}

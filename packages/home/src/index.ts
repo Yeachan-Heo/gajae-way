@@ -1,3 +1,4 @@
+export { formatBrokerCredentialWarning, uniqueCredentialProviders } from "./credential-notice";
 export { type HomeLayout, homeLayout, LEASE_NAMES, type LeaseName } from "./layout";
 export {
 	acquireLease,

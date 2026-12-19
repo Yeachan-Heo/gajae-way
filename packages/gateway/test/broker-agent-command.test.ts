@@ -57,6 +57,37 @@ describe("broker-agent command", () => {
 		}
 	});
 
+	test("provision reads agent.db from an explicit --data-source directory", async () => {
+		const f = await fixture();
+		const dataSource = join(f.root, "recorded-data-source");
+		await mkdir(dataSource);
+		const database = new Database(join(dataSource, "agent.db"));
+		database.exec(
+			"CREATE TABLE auth_credentials (provider TEXT, token TEXT); INSERT INTO auth_credentials VALUES ('recorded-provider', 'recorded-token');",
+		);
+		database.close();
+		await rm(join(f.source, "agent.db"));
+		const log = spyOn(console, "log").mockImplementation(() => {});
+		try {
+			expect(
+				await runBrokerAgentCommand(
+					["provision", "--mode", "force", "--from", f.source, "--data-source", dataSource],
+					f.config,
+				),
+			).toBe(0);
+		} finally {
+			log.mockRestore();
+		}
+		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(brokerDb.query("SELECT provider, token FROM auth_credentials").all()).toEqual([
+				{ provider: "recorded-provider", token: "recorded-token" },
+			]);
+		} finally {
+			brokerDb.close();
+		}
+	});
+
 	test("usage and refusal errors map to exit 2 or 1, and lease wait can be disabled", async () => {
 		const f = await fixture();
 		const error = spyOn(console, "error").mockImplementation(() => {});

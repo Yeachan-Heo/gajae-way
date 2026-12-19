@@ -62,6 +62,7 @@ export const JOURNAL_PROJECTIONS: {
 			"turn_id",
 			"origin_key",
 			"payload_json",
+			"coordinator_origin_key",
 			"state",
 			"attempts",
 			"created_at",
@@ -72,8 +73,11 @@ export const JOURNAL_PROJECTIONS: {
 };
 
 /** SQLite expression producing the journal snapshot of one projection row. */
-export function journalSnapshotSql(entity: JournalEntity): string {
-	return `json_object(${JOURNAL_PROJECTIONS[entity].columns.map((column) => `'${column}', ${column}`).join(", ")})`;
+export function journalSnapshotSql(
+	entity: JournalEntity,
+	columns: readonly string[] = JOURNAL_PROJECTIONS[entity].columns,
+): string {
+	return `json_object(${columns.map((column) => `'${column}', ${column}`).join(", ")})`;
 }
 
 const RECORD_SQL: Readonly<Record<JournalEntity, string>> = Object.fromEntries(
@@ -130,7 +134,12 @@ export class JournalGroup {
 			)
 			.all(entity) as Array<{ entity_key: string; row_json: string | null }>;
 		return new Map(
-			rows.map((row) => [row.entity_key, row.row_json === null ? null : (JSON.parse(row.row_json) as JournalRows[E])]),
+			rows.map((row) => {
+				const snapshot = row.row_json === null ? null : JSON.parse(row.row_json);
+				// Pre-v52 delivery snapshots have no provenance; never infer it from the destination.
+				if (entity === "delivery" && snapshot) snapshot.coordinator_origin_key ??= null;
+				return [row.entity_key, snapshot];
+			}),
 		);
 	}
 

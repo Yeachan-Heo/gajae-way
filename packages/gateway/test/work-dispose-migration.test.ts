@@ -163,6 +163,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[59],
 			[60],
 			[61],
+			[62],
 		]);
 	} finally {
 		missing.close();
@@ -181,13 +182,13 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [61]]);
+		).toEqual([[55], [56], [57], [59], [60], [61], [62]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to schema 61 with lane report owner persistence without a synthetic 58 row", () => {
+test("a dev-56 database upgrades to schema 62 with lane report owner persistence without synthetic 58 or 61 rows", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -217,6 +218,7 @@ test("a dev-56 database upgrades to schema 61 with lane report owner persistence
 			[59],
 			[60],
 			[61],
+			[62],
 		]);
 	} finally {
 		db.close();
@@ -283,7 +285,61 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine").all()).toEqual([
 			{ kind: "inbound", subject_id: syntheticId, cutover_id: "lane-report-source-reconcile" },
 		]);
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[59], [60], [61]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[59],
+			[60],
+			[61],
+			[62],
+		]);
+	} finally {
+		db.close();
+	}
+});
+
+test("a dev-60 database upgrades to schema 62 with requester answers and delivery coordinator provenance", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		INSERT INTO schema_migrations VALUES (55, 'dev'), (56, 'dev'), (57, 'dev'), (59, 'dev'), (60, 'dev');
+		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL);`);
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 60,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values()).toEqual([
+			[55],
+			[56],
+			[57],
+			[59],
+			[60],
+			[61],
+			[62],
+		]);
+		expect(
+			db
+				.query("PRAGMA table_info(requester_answers)")
+				.all()
+				.map((row) => (row as { name: string }).name),
+		).toEqual(["request_id", "origin_key", "state", "created_at", "next_check_at", "delivery_id", "record_json"]);
+		expect(
+			db
+				.query("PRAGMA table_info(deliveries)")
+				.all()
+				.map((row) => (row as { name: string }).name),
+		).toContain("coordinator_origin_key");
+		expect(
+			db
+				.query(
+					"SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'requester_answers' AND name NOT LIKE 'sqlite_%' ORDER BY name",
+				)
+				.values(),
+		).toEqual([["requester_answers_delivery"], ["requester_answers_due"], ["requester_answers_origin"]]);
+		expect(
+			db.query("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'requester_answer_links'").get(),
+		).toEqual({ name: "requester_answer_links" });
 	} finally {
 		db.close();
 	}
