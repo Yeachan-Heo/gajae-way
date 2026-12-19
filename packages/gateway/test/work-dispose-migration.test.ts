@@ -6,8 +6,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
-		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
+		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
 		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
 		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
@@ -68,7 +69,7 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 		});
 		expect(
 			db.query("SELECT version FROM schema_migrations WHERE version BETWEEN 44 AND 58 ORDER BY version").values(),
-		).toEqual([[44], [45], [46], [47], [48], [49], [50], [51], [52], [53], [54], [55], [56], [58]]);
+		).toEqual([[44], [45], [46], [47], [48], [49], [50], [51], [52], [53], [54], [55], [56], [57], [58]]);
 		expect(db.query("SELECT publication_json FROM monitors WHERE monitor_id = 'legacy'").get()).toEqual({
 			publication_json: null,
 		});
@@ -119,6 +120,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			assertNotQuarantined: () => {},
 		});
 	const schema54Support = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
 		CREATE TABLE monitor_events (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, event_type TEXT NOT NULL, fired_at TEXT NOT NULL, stage TEXT NOT NULL, updated_at TEXT NOT NULL);
 		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
 		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
@@ -152,6 +154,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[54],
 			[55],
 			[56],
+			[57],
 			[58],
 		]);
 	} finally {
@@ -170,8 +173,10 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			{ id: 1, origin_key: "origin", origin_ref_json: "{}", text: "kept", at: "now", dedupe_key: null },
 		]);
 		expect(
-			existing.query("SELECT version FROM schema_migrations WHERE version IN (55, 56, 58) ORDER BY version").values(),
-		).toEqual([[55], [56], [58]]);
+			existing
+				.query("SELECT version FROM schema_migrations WHERE version IN (55, 56, 57, 58) ORDER BY version")
+				.values(),
+		).toEqual([[55], [56], [57], [58]]);
 	} finally {
 		existing.close();
 	}
@@ -182,6 +187,8 @@ test("v58 upgrades a dev-56 database with requester answers and delivery provena
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
 		INSERT INTO schema_migrations VALUES (56, 'dev');
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
 		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY, turn_id TEXT NOT NULL);`);
 		runMigrations({
 			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
@@ -190,7 +197,7 @@ test("v58 upgrades a dev-56 database with requester answers and delivery provena
 			withTransaction: (run) => db.transaction(run)(),
 			assertNotQuarantined: () => {},
 		});
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[56], [58]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[56], [57], [58]]);
 		expect(
 			db
 				.query("PRAGMA table_info(requester_answers)")

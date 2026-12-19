@@ -1159,22 +1159,26 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			if (this.authoredOutput(eventId) !== undefined) return { retried: false, reason: "already_authored" };
 			return { retried: false, reason: "dispatch_in_flight" };
 		}
+		// Attempts increment again on dispatch; the reset budget belongs to the
+		// operator, not the original slot, even across a gateway restart.
+		this.#core.metaSet(`monitor_operator_retry:${eventId}`, nowIso);
 		if (row.stage === "failed_no_retry") this.#restoreCoveragePending(eventId);
 		return { retried: true, previousStage: row.stage };
 	}
 
 	/**
 	 * Reopen a given-up event for late-result recovery: back to `failed` with its
-	 * exhausted reclaim budget kept, so reconcile can only resume the saved turn,
-	 * never send a fresh prompt.
+	 * reclaim budget exhausted, including events given up early at a scheduled
+	 * slot's expiry, so reconcile can only resume the saved turn, never send a
+	 * fresh prompt. Preserve any attempt count already above the limit.
 	 */
 	eventReopenGivenUp(tx: WriteTx, eventId: string, now = Date.now()): boolean {
 		const nowIso = new Date(now).toISOString();
 		const changed = this.#db
 			.prepare(
-				"UPDATE monitor_events SET stage = 'failed', updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
+				"UPDATE monitor_events SET stage = 'failed', dispatch_attempts = MAX(dispatch_attempts, ?), updated_at = ? WHERE event_id = ? AND stage = 'failed_no_retry' AND NOT EXISTS (SELECT 1 FROM authored_outputs a WHERE a.event_id = monitor_events.event_id) AND NOT EXISTS (SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.expires_at > ?)",
 			)
-			.run(tx, nowIso, eventId, nowIso).changes;
+			.run(tx, MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS, nowIso, eventId, nowIso).changes;
 		if (changed) this.#restoreCoveragePending(eventId);
 		return changed > 0;
 	}
@@ -1320,6 +1324,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 * that operation, even when the cursor has passed it. Ordered and limited by
 	 * `event_id` so the caller can advance a durable cursor one operation at a time;
 	 * `fired_at` ordering is not cursor-comparable when timestamps tie.
+	 * No attempt-count floor: scheduled events may give up before exhausting their
+	 * reclaim budget and must remain eligible for saved-turn late-result recovery.
 	 */
 	eventsGivenUp(code: string, afterEventId: string): MonitorEventDbRow[] {
 		return this.#db
@@ -1586,6 +1592,10 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			)
 			.run(tx, row.monitorId, row.slotAt, row.eventId, new Date().toISOString()).changes;
 		if (claim === 0) return { admitted: false };
+		// Fresh stores must remain pristine for broker initialization. Mark
+		// their first slot here so restart won't grandfather a new retry.
+		if (this.#core.metaGet("monitor_retry_budget_upgrade_v1") === undefined)
+			this.#core.metaSet("monitor_retry_budget_upgrade_v1", "1");
 		const skippedBy = this.eventCreate(tx, {
 			eventId: row.eventId,
 			monitorId: row.monitorId,
@@ -1607,6 +1617,15 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			.prepare("SELECT COUNT(*) AS n FROM monitor_slots WHERE monitor_id = ? AND slot_at = ?")
 			.get(monitorId, slotAt) as { n: number } | null;
 		return (row?.n ?? 0) > 0;
+	}
+
+	/** Resolve the atomically linked slot governing this retry, never an inferred legacy claim. */
+	scheduledRetrySlot(event: MonitorEventDbRow): string | undefined {
+		if (this.#core.metaGet(`monitor_operator_retry:${event.event_id}`) !== undefined) return;
+		// Only an atomic slot claim (schema 12+) proves scheduled provenance.
+		// Unlinked legacy slots can be matched by payload and dispatch time from a
+		// pre-v12 manual monitor.test event whose scheduled counterpart was pruned.
+		return this.isScheduledSlot(event) ? event.fired_at : undefined;
 	}
 
 	slotCursor(monitorId: string): string | undefined {
@@ -1634,6 +1653,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
 			this.#core.metaDelete(`monitor_authoring_turn:${event_id}`);
+			this.#core.metaDelete(`monitor_operator_retry:${event_id}`);
 		}
 		const slots = this.#db
 			.prepare(

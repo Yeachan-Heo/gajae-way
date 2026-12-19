@@ -786,11 +786,18 @@ test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded dat
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 58) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 58) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 58 }]);
+		expect(recorded).toEqual([
+			{ version: 46 },
+			{ version: 47 },
+			{ version: 55 },
+			{ version: 56 },
+			{ version: 57 },
+			{ version: 58 },
+		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

@@ -57,6 +57,47 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 	`);
 }
 
+/** Preserve pre-upgrade operator retry budgets once, before scheduled expiry. */
+function backfillMonitorRetryProvenance(host: MigrationHost): void {
+	// Before scheduled expiry, an operator reset left no durable distinction
+	// from an ordinary retry, even after attempts incremented again. Preserve
+	// those outstanding budgets once, not on every restart. An operator reset
+	// committed before dispatch persisted its turn pointer also leaves a
+	// linked scheduled slot with stage failed and no saved-turn pointer, either
+	// at attempts=0 or after reconciliation incremented attempts and crashed
+	// before saving the pointer. That post-increment state cannot be
+	// distinguished from an ordinary legacy retry, so every linked pointerless
+	// failed slot preserves its pre-upgrade budget before the one-time fence.
+	// Untouched v11 slots predate operator resets; unlinked legacy slots no
+	// longer qualify for next-slot expiry without an atomic claim.
+	host.database.execute(`
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e JOIN meta p ON p.key = 'monitor_authoring_turn:' || e.event_id
+		WHERE e.stage IN ('failed', 'dispatched', 'batched', 'admitted')
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND (s.event_id = e.event_id OR (s.event_id IS NULL
+					AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e
+		WHERE e.stage = 'failed'
+			AND NOT EXISTS (SELECT 1 FROM meta p WHERE p.key = 'monitor_authoring_turn:' || e.event_id)
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND s.event_id = e.event_id);
+		INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
+	`);
+}
+
+function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
+	return (
+		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
+		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
+	);
+}
+
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
 function ensureRecallDedupeSchema(host: MigrationHost): void {
 	// Minimal fixtures can reach v55 without the v3 recall table. Production
@@ -1314,11 +1355,24 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(56, new Date().toISOString());
 		});
 	}
+	if (current < 57) {
+		// Marker only: schema-55 gateways accept the database but do not record
+		// operator-retry provenance, so a rollback could otherwise write retries
+		// that a later upgrade's one-time backfill cannot distinguish. Commit the
+		// backfill and fence atomically so an interrupted upgrade cannot leave the
+		// completion marker without the fence.
+		host.withTransaction(() => {
+			if (monitorRetryProvenanceBackfillNeeded(host)) backfillMonitorRetryProvenance(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(57, new Date().toISOString());
+		});
+	}
 	if (current < 58) {
 		// Requester-answer obligations and authored delivery provenance. Never infer
 		// authorship from the destination or backfill old receipts. Schema 57 is
-		// intentionally skipped (claimed by another migration), so databases at
-		// dev schema 56 upgrade directly to 58.
+		// claimed by the operator-retry provenance fence; databases at dev schema 56
+		// upgrade through 57 to 58.
 		host.withTransaction(() => {
 			const columns = host.database.statement<{ name: string }>("PRAGMA table_info(deliveries)").all();
 			if (columns.length > 0 && !columns.some(({ name }) => name === "coordinator_origin_key"))

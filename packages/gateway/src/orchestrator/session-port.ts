@@ -46,6 +46,12 @@ import {
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
+import {
+	MAX_SNAPSHOT_BYTES,
+	OBSERVER_SNAPSHOT_TIMEOUT_MS,
+	type ObserverSnapshot,
+	parseObserverSnapshot,
+} from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
@@ -157,6 +163,10 @@ export interface SessionPort {
 	/** True when the pending create has outlived the session-create readiness budget. */
 	pendingSessionCreateExceededReadiness?(input: { readonly originKey: string; readonly epoch: number }): boolean;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
+	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
+	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
+	/** Free tail slots available without evicting or waiting; undefined means unknown/unbounded. */
+	availableTailSlots?(): number;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
@@ -1437,6 +1447,27 @@ export class BrokerSessionPort implements SessionPort {
 				? { activity: { state, at } }
 				: {}),
 		};
+	}
+
+	async observerSnapshot(): Promise<ObserverSnapshot | undefined> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		try {
+			const result = await this.#cli(["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"], {
+				timeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+				queueTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+				priority: "background",
+				maxStdoutBytes: MAX_SNAPSHOT_BYTES,
+			});
+			this.#database.bindings.assertAuthority(this.#authority);
+			return result.exitCode === 0 ? parseObserverSnapshot(result.stdout) : undefined;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return undefined;
+		}
+	}
+
+	availableTailSlots(): number {
+		return this.#tailRunner.availableSlots;
 	}
 
 	async inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined> {
