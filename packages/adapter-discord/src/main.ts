@@ -1511,22 +1511,42 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 			return;
 		}
 		ingress.run(origin.conversationId, async () => {
-			// Non-image attachments (voice, unsupported formats) are rendered into
-			// the body; only native images travel through the durable image owner.
-			origin = await gateway.prepareThreadOrigin(message, engagement, origin);
-			// A voice message carries no text at all, so without a transcript the
-			// history shows a url and nothing about what was said. Doing this in the
-			// runtime rather than the persona is a standing owner instruction.
-			const body = withTranscript(rendered, await transcribeIfVoice(message, config.voice));
-			// The modality of the question decides the modality of the answer: a
-			// spoken message is answered in voice and text both, without the
-			// persona having to ask for it.
-			const spoken = firstVoiceMessage(message) !== undefined;
-			// Durable images replay outside this live chain, so a restored image that is
-			// still retrying after a restart has no ingress slot of its own. Hold this text
-			// behind it instead of letting a newer message reach the gateway first.
-			await gateway.awaitImagePredecessors(message.id as string, messageChannelId, origin.conversationId, origin);
-			gateway.sendInbound(message.id as string, origin, body, engagement, receivedAt, spoken, messageChannelId);
+			try {
+				await gateway.requestPrepared(
+					message.id as string,
+					async () => {
+						// Non-image attachments (voice, unsupported formats) are rendered into
+						// the body; only native images travel through the durable image owner.
+						origin = await gateway.prepareThreadOrigin(message, engagement, origin);
+						// A voice message carries no text at all, so without a transcript the
+						// history shows a url and nothing about what was said. Doing this in the
+						// runtime rather than the persona is a standing owner instruction.
+						const body = withTranscript(rendered, await transcribeIfVoice(message, config.voice));
+						// The modality of the question decides the modality of the answer: a
+						// spoken message is answered in voice and text both, without the
+						// persona having to ask for it.
+						const spoken = firstVoiceMessage(message) !== undefined;
+						// Durable images replay outside this live chain, so a restored image that is
+						// still retrying after a restart has no ingress slot of its own. Hold this text
+						// behind it instead of letting a newer message reach the gateway first.
+						await gateway.awaitImagePredecessors(message.id as string, messageChannelId, origin.conversationId, origin);
+						return gateway.requestInboundResult(
+							message.id as string,
+							origin,
+							body,
+							engagement,
+							receivedAt,
+							spoken,
+							messageChannelId,
+						);
+					},
+					true,
+				);
+			} catch {
+				// The shared helper sanitizes its failure; omit its details here as a
+				// final guard against a signed CDN URL reaching logs. No text fallback.
+				console.error(`Discord message preparation failed message=${message.id}; no chat.send was issued.`);
+			}
 		});
 	});
 	// An edit is an update of a message the persona may already have read, not a
@@ -2451,11 +2471,12 @@ export class ReconnectingGateway {
 		if (preparedFence) return this.terminateImage(latest ?? entry, preparedFence);
 		// Identity from the Discord message id is stable across a restart; every live
 		// intent's destination (channel or thread) is persisted with it, so a retry
-		// answers where the first attempt already did. A history-discovered intent
-		// never creates a Discord thread.
+		// answers where the first attempt already did. The thread lifecycle is shared
+		// with live/recovery preparation so one message id creates at most one thread.
 		let origin = entry.origin ?? discordMessageOrigin(message);
 		if (entry.origin === undefined) {
 			origin = await this.prepareThreadOrigin(message, engagement, origin, {
+				unnamed,
 				recoverAmbiguous: async (messageId) => {
 					const attached = (message as { thread?: unknown }).thread;
 					const existing = isRecoveryThread(attached, channelId)
@@ -4282,20 +4303,24 @@ export class ReconnectingGateway {
 		message: DiscordInboundMessage,
 		engagement: EngagementContext,
 		origin: OriginRef,
-		options: { readonly recoverAmbiguous?: (messageId: string) => Promise<OriginRef | undefined> } = {},
+		options: {
+			readonly recoverAmbiguous?: (messageId: string) => Promise<OriginRef | undefined>;
+			readonly unnamed?: UnnamedThreads;
+		} = {},
 	): Promise<OriginRef> {
 		const existing = this.#threadOrigins.get(message.id);
 		if (existing) return existing;
+		const unnamed = options.unnamed ?? this.unnamedThreads;
 		const preparation = (async () => {
-			void nameThreadFromMessage(message, origin, this.unnamedThreads);
+			void nameThreadFromMessage(message, origin, unnamed);
 			return maybeCreateThreadOnMention(
 				message,
 				engagement,
 				origin,
 				this.config.channels?.[origin.conversationId],
-				this.unnamedThreads,
+				unnamed,
 				this.config.threadOnMention,
-				options,
+				options.recoverAmbiguous ? { recoverAmbiguous: options.recoverAmbiguous } : {},
 			);
 		})();
 		this.#threadOrigins.set(message.id, preparation);
@@ -4346,6 +4371,7 @@ export class ReconnectingGateway {
 				return this.requestPrepared(messageId, send);
 			}
 		}
+		if (this.imageInFlight(messageId)) return { verdict: "duplicate" };
 		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined)
 			return { verdict: "duplicate" };
 		const attempt = send();
@@ -4414,10 +4440,7 @@ export class ReconnectingGateway {
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
-		await this.ensureCursors();
-		if (origin.platform === "discord" && origin.kind === "dm") {
-			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
-		}
+		await this.rememberInboundDm(origin);
 		let result: { engaged?: boolean; turnId?: string | null } | undefined;
 		let own = false;
 		let failure: RecoveryFailureClass = "write-path-unknown";
