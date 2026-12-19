@@ -807,7 +807,7 @@ test("migration 45 promotes legacy undeliverable reports and no_target holds bef
 	}
 });
 
-test("migrations 46, 47, and 56 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded database already has their columns and index (PR #781, #946)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -868,11 +868,18 @@ test("migrations 46, 47, and 56 are idempotent when a partially upgraded databas
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 62) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 57 }]);
+		expect(recorded).toEqual([
+			{ version: 46 },
+			{ version: 47 },
+			{ version: 55 },
+			{ version: 56 },
+			{ version: 57 },
+			{ version: 62 },
+		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -952,7 +959,7 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 	}
 });
 
-test("a dev-56 database upgrades to schema 60 with lane report owner_json and no synthetic 58 row", async () => {
+test("a dev-56 database upgrades to schema 62 with lane report owner_json and no synthetic 58 or 61 rows", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -966,7 +973,7 @@ test("a dev-56 database upgrades to schema 60 with lane report owner_json and no
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(60);
+		expect(LATEST_SCHEMA_VERSION).toBe(62);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -975,7 +982,7 @@ test("a dev-56 database upgrades to schema 60 with lane report owner_json and no
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60]]);
+			).toEqual([[56], [57], [59], [60], [62]]);
 		} finally {
 			after.close();
 		}

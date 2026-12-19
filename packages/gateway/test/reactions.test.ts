@@ -822,7 +822,12 @@ test("UNREACT in reply-token form requires a target message id", async () => {
 test("a malformed [UNREACT:...] token invalidates the entire reply text", async () => {
 	const { client } = await gateway("[UNREACT:🚀@m1] invalid emoji");
 	sendMessage(client, "c1", "bad unreact", "m1");
-	await settle();
+	for (
+		let attempt = 0;
+		attempt < 400 && textEvents(client.frames).length === 0 && reactionEvents(client.frames).length === 0;
+		attempt++
+	)
+		await Bun.sleep(5);
 	const reactions = reactionEvents(client.frames);
 	expect(reactions).toHaveLength(0);
 	const texts = textEvents(client.frames);
