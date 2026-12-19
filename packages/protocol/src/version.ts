@@ -48,6 +48,15 @@ export interface HelloPayload {
 	 */
 	readonly clientInfo?: { readonly name?: string; readonly version?: string; readonly startedAt?: string };
 	/**
+	 * Per-session credential injected by the gateway into hosted chat sessions
+	 * (`GAJAEWAY_SESSION_TOKEN`) and forwarded by the CLI on hello. The gateway
+	 * resolves it to the current durable conversation binding, giving that
+	 * connection an authenticated principal for conversation-bound RPCs such as
+	 * requester answers. Missing, malformed, or stale tokens authenticate nothing;
+	 * adapters and operator connections do not present one.
+	 */
+	readonly sessionToken?: string;
+	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application,
 	 * reported only by an authenticated adapter connection and accepted only for
 	 * `platform`'s origins (issue #862). The Discord adapter resolves the

@@ -47,6 +47,14 @@ async function settle(): Promise<void> {
 	for (let attempt = 0; attempt < 60; attempt++) await Bun.sleep(5);
 }
 
+async function waitUntil(predicate: () => boolean, message: string): Promise<void> {
+	for (let attempt = 0; attempt < 600; attempt++) {
+		if (predicate()) return;
+		await Bun.sleep(5);
+	}
+	expect(predicate(), message).toBe(true);
+}
+
 interface Harness {
 	readonly client: Client;
 	readonly database: Store;
@@ -394,7 +402,7 @@ test("a token may target a specific message instead of the trigger", async () =>
 test("a malformed reaction token sends the text verbatim instead of dropping the reply", async () => {
 	const { client } = await gateway("[REACT:🚀] 발사합니다");
 	sendMessage(client, "c1");
-	await settle();
+	await waitUntil(() => textEvents(client.frames).length > 0, "the malformed reaction reply reaches the client");
 	expect(reactionEvents(client.frames)).toHaveLength(0);
 	const texts = textEvents(client.frames);
 	expect(texts).toHaveLength(1);
@@ -822,7 +830,12 @@ test("UNREACT in reply-token form requires a target message id", async () => {
 test("a malformed [UNREACT:...] token invalidates the entire reply text", async () => {
 	const { client } = await gateway("[UNREACT:🚀@m1] invalid emoji");
 	sendMessage(client, "c1", "bad unreact", "m1");
-	await settle();
+	for (
+		let attempt = 0;
+		attempt < 400 && textEvents(client.frames).length === 0 && reactionEvents(client.frames).length === 0;
+		attempt++
+	)
+		await Bun.sleep(5);
 	const reactions = reactionEvents(client.frames);
 	expect(reactions).toHaveLength(0);
 	const texts = textEvents(client.frames);

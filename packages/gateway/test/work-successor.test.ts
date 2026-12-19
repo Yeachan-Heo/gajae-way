@@ -428,6 +428,59 @@ test("rootless child report survives a held parent's end evidence until late rec
 	}
 });
 
+test("a private child hold retains an unavailable-owner receipt for an accepted open held parent", async () => {
+	const f = await fixture(8, undefined, { allowNested: true });
+	const parent = await f.manager.start({ name: "held-parent", text: "parent work", repo: f.repo, base: f.base });
+	if (!parent.started) throw new Error("unexpected parent hold");
+	const child = await f.manager.start({
+		name: "held-child",
+		text: "child work",
+		cwd: f.dir,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("unexpected child hold");
+	await until(() => f.db.work.workAttemptGet(child.opRef)?.sendPhase === "accepted");
+	const missing = new Set([parent.opRef]);
+	const live = f.port.status;
+	f.port.status = async (input) => {
+		if (!missing.has(input.opRef)) return live(input);
+		const startedAt = Date.parse(f.db.work.workAttemptGet(input.opRef)!.startedAt);
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "failed",
+				clientRef: input.opRef,
+				commandId: `command-${input.opRef}`,
+				turnId: `turn-${input.opRef}`,
+				startedAt,
+				terminalAt: startedAt + 1,
+				receiptState: "missing",
+				error: { code: "prompt_deadline_exceeded" },
+			},
+			summaryCompleted: true,
+		};
+	};
+	await until(() => f.job("held-parent").state === "awaiting_operator");
+	// Ordinary settlement still considers this accepted, bound open parent available.
+	expect(f.db.work.laneParentAvailable("held-parent")).toBe(true);
+	expect(f.db.bindings.getSessionRecord(workSessionKey("held-parent"))?.sessionId).toBe(parent.sessionId);
+	expect(f.job("held-parent").attempts.at(-1)?.endedAt).toBeUndefined();
+	missing.add(child.opRef);
+	await until(() => f.job("held-child").state === "awaiting_operator");
+	expect(f.job("held-child").holdEvents).toEqual([
+		expect.objectContaining({
+			opRef: child.opRef,
+			owner: { kind: "lane", name: "held-parent", rootOriginKey: "discord/channel/recovery-owner" },
+			routing: "no_target",
+			routingFailure: "owner_unavailable",
+			execution: "unproven",
+		}),
+	]);
+	expect(f.db.work.laneReportsByParent("held-parent")).toEqual([]);
+	expect(f.notices).toEqual([]);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
 test("a child report drained after the parent's hold lands is retained instead of steered", async () => {
 	const f = await fixture(8, undefined, { allowNested: true });
 	const parent = await f.manager.start({ name: "steady", text: "steady parent work", repo: f.repo, base: f.base });
@@ -971,11 +1024,11 @@ test("response-only successor replacement preserves its original owner and null 
 	};
 	const f = await fixture(8, undefined, {
 		runPredecessor: true,
-		callerOriginKey: "discord/channel/caller-owner",
+		callerOriginKey: "discord/dm/caller-owner/peer=caller",
 		checkStatusClient: checks,
 	});
 	const other = crypto.randomUUID();
-	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord/channel/other-caller", other));
+	f.db.transaction((tx) => f.db.bindings.bind(tx, "discord/dm/other-caller/peer=caller", other));
 	const successor = await f.manager.start({ ...f.request(), callerSessionId: f.callerSessionId });
 	if (!successor.started) throw new Error("successor held");
 	const initial = f.db.work.workAttemptGet(successor.opRef)!;
@@ -998,7 +1051,23 @@ test("response-only successor replacement preserves its original owner and null 
 	await until(() => f.db.work.workAttemptGet(replacement.opRef)?.settledAt != null);
 	expect(f.db.work.workAttemptGet(replacement.opRef)?.decision).toBe("no_target");
 	expect(f.db.outbox.rows()).toHaveLength(0);
-	expect(f.db.inbox.pendingCount("discord/channel/caller-owner")).toBe(0);
+	// Response-only completions stay silent; the predecessor's execution hold
+	// independently owes its captured owner one private intervention (#934).
+	const holdEvent = f.job("predecessor").holdEvents?.[0];
+	expect(holdEvent).toMatchObject({
+		opRef: f.first.opRef,
+		state: "awaiting_operator",
+		sequence: 1,
+		routing: "admitted",
+	});
+	const inbox = f.db.core
+		.collectOpenWork("all")
+		.inbound.filter((row) => row.originKey === "discord/dm/caller-owner/peer=caller" && row.state === "pending");
+	expect(inbox.filter((row) => row.messageId === holdEvent?.id && row.source === "lane_report")).toHaveLength(1);
+	expect(inbox.filter((row) => row.messageId !== holdEvent?.id)).toHaveLength(0);
+	expect(f.db.inbox.pendingOldest("discord/dm/caller-owner/peer=caller")?.body).not.toContain(
+		"private replacement answer",
+	);
 	expect(f.db.inbox.pendingCount("discord/channel/recovery-owner")).toBe(0);
 	expect(f.notices).toEqual([]);
 	expect(f.db.work.workAttemptGet(f.first.opRef)).toMatchObject({

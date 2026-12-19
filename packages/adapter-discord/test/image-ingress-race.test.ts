@@ -22,6 +22,7 @@ async function fixture(options: { dm?: boolean; watermarkPast?: boolean } = {}) 
 			quarantined: {},
 			knownDms: {},
 			attempts: {},
+			acknowledged: {},
 			deadLetters: [],
 			deadLetterDigest: {},
 			sequence: 0,
@@ -149,6 +150,7 @@ async function invalidationFixture(options: { summary: string; failTerminalWrite
 		quarantined: {},
 		knownDms: {},
 		attempts: {},
+		acknowledged: {},
 		deadLetters: [],
 		deadLetterDigest: {},
 		sequence: 0,
@@ -263,7 +265,7 @@ async function assertDelivered(f: Awaited<ReturnType<typeof fixture>>, dm = fals
 	]);
 }
 
-test("recovery and a concurrent live event share image preparation without a recovery-side thread", async () => {
+test("recovery and a concurrent live event share one image preparation and one mention thread", async () => {
 	const f = await fixture();
 	try {
 		const recovery = f.gateway.recoverMissedMessages();
@@ -274,9 +276,9 @@ test("recovery and a concurrent live event share image preparation without a rec
 		f.release();
 		expect(await live).toBe("acked");
 		await recovery;
-		await assertDelivered(f, false, false);
+		await assertDelivered(f, false, true);
 		await f.gateway.recoverMissedMessages();
-		await assertDelivered(f, false, false);
+		await assertDelivered(f, false, true);
 	} finally {
 		f.release();
 		await rm(f.home, { recursive: true, force: true });
@@ -318,6 +320,7 @@ test("an unreadable image outbox fails closed until durable storage is repaired"
 			quarantined: {},
 			knownDms: {},
 			attempts: {},
+			acknowledged: {},
 			deadLetters: [],
 			deadLetterDigest: {},
 			sequence: 0,

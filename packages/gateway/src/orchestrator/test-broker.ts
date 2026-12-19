@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CliResult, CliRunner } from "@gajae-gateway/subsession";
 import { readPinnedGjcVersion, type SpawnFn } from "./broker";
 
@@ -51,6 +52,7 @@ export function testOnlyBrokerDependencies(
 	const jobsUnavailable = new Set<string>();
 	const activityUnavailable = new Set<string>();
 	const activeRuns = new Set<string>();
+	const activityAt = new Map<string, number>();
 	const submitted: Array<{ sessionId: string; text: string }> = [];
 	let connections = 0;
 	const emit = (relay: Relay, frame: Record<string, unknown>) => {
@@ -345,6 +347,24 @@ export function testOnlyBrokerDependencies(
 			};
 		}
 		if (args.includes("model.set")) return success({ changed: true });
+		if (args.includes("session.list")) {
+			// The close-authority lookup: one row per session this stub created.
+			const { resolveSessionId } = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as {
+				resolveSessionId?: string;
+			};
+			return success({
+				sessions:
+					resolveSessionId && repositories.has(resolveSessionId)
+						? [
+								{
+									sessionId: resolveSessionId,
+									endpointGeneration: 1,
+									endpointIncarnation: createHash("sha256").update(resolveSessionId).digest("hex"),
+								},
+							]
+						: [],
+			});
+		}
 		if (args.includes("session.close")) return success({ closed: true });
 		if (args.includes("session.resume")) return success({ resumed: true });
 		if (args[2] === "inspect") {
@@ -359,7 +379,12 @@ export function testOnlyBrokerDependencies(
 					locator: { cwd: repo },
 					...(activityUnavailable.has(sessionId!)
 						? {}
-						: { activity: { state: activeRuns.has(sessionId!) ? "working" : "idle", at: Date.now() } }),
+						: {
+								activity: {
+									state: activeRuns.has(sessionId!) ? "working" : "idle",
+									at: activityAt.get(sessionId!) ?? 0,
+								},
+							}),
 				},
 			});
 		}
@@ -397,6 +422,7 @@ export function testOnlyBrokerDependencies(
 			return response;
 		},
 		startAgentRun: (sessionId: string) => {
+			if (!activeRuns.has(sessionId)) activityAt.set(sessionId, Date.now());
 			activeRuns.add(sessionId);
 			lifecycle(sessionId, { type: "agent_start", sessionId });
 		},
@@ -416,7 +442,7 @@ export function testOnlyBrokerDependencies(
 			sessionId: string,
 			options?: { positionedOnly?: boolean; correlation?: { commandId: string; turnId: string }; failed?: boolean },
 		) => {
-			if (!options?.correlation) activeRuns.delete(sessionId);
+			if (!options?.correlation && activeRuns.delete(sessionId)) activityAt.set(sessionId, Date.now());
 			const frame = { type: options?.failed ? "agent_failed" : "agent_end", sessionId, ...options?.correlation };
 			if (options?.positionedOnly)
 				broadcast(sessionId, { type: "event", kind: frame.type, payload: frame, generation: 1, seq: 1 });

@@ -32,6 +32,7 @@ const emptyCursors = () => ({
 	quarantined: {},
 	knownDms: {},
 	attempts: {},
+	acknowledged: {},
 	deadLetters: [],
 	deadLetterDigest: {},
 	sequence: 0,
@@ -1040,7 +1041,7 @@ test("a first-time channel uses the bootstrap floor before independent image rep
 	}
 }, 12_000);
 
-test("a recovered image is admitted without creating a thread first", async () => {
+test("a recovered image mention creates one thread before delivery", async () => {
 	const home = await mkdtemp(join(tmpdir(), "discord-image-order-nothread-"));
 	const cleanupTimers = trackTimers();
 	const cursorPath = join(home, "recovery-cursor.json");
@@ -1068,8 +1069,11 @@ test("a recovered image is admitted without creating a thread first", async () =
 		};
 		const adapter = gateway(cursorPath, async () => channel, requests, { [channelId]: { engagement: "open" } });
 		await bounded(adapter.recoverMissedMessages());
-		expect(created).toBe(0);
+		expect(created).toBe(1);
 		expect(requests.filter((entry) => entry.verb === "chat.send").map((entry) => entry.params.messageId)).toEqual([id]);
+		expect(
+			requests.find((entry) => entry.verb === "chat.send" && entry.params.messageId === id)?.params.origin,
+		).toMatchObject({ kind: "thread", conversationId: "created-thread", parentId: channelId });
 	} finally {
 		cleanupTimers();
 		await rm(home, { recursive: true, force: true });
