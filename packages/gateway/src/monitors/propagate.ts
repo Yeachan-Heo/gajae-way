@@ -637,9 +637,14 @@ export class MonitorPropagator {
 					"gateway_shutdown",
 					`dispatch interrupted by gateway shutdown (gateway_shutdown): the authoring turn was still in flight when the gateway stopped at ${stoppedAt}; its session host may outlive this process ${evidence}`,
 					now,
+					false,
+					{ preserveExistingFailure: true },
 				);
 				// A controlled stop is not an authoring failure; keep the event's retry budget
 				// intact so repeated healthcheck restarts cannot push it to failed_no_retry.
+				// If a normal dispatch failure already committed while this attempt awaited
+				// failure handling, shutdown loses: preserve the original diagnostic and the
+				// attempt it consumed instead of appending a backoff-exempt row and refunding.
 				if (failed) this.#database.monitors.eventRefundShutdownAttempt(tx, eventId);
 				this.#database.monitors.eventReleaseLease(tx, eventId, claim.leaseId);
 			});

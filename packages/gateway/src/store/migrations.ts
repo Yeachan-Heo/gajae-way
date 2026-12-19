@@ -1496,7 +1496,9 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			// upgrade compensation never attributes a pre-retry shutdown row to the
 			// current budget. Legacy failure rows keep NULL (unknown provenance) unless
 			// the initial budget is established by the absence of operator-retry
-			// provenance, in which case legacy shutdown rows can be attributed to it.
+			// provenance, or a timestamped operator-retry marker provably precedes the
+			// shutdown row (strictly later `failed_at`). Ties and invalid timestamps
+			// stay ambiguous and uncredited.
 			if (tables.has("monitor_events") && !columns.has("retry_budget_generation"))
 				host.database.execute(
 					"ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0",
@@ -1517,11 +1519,21 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 					SET retry_budget_generation = 0
 					WHERE retry_budget_generation IS NULL
 						AND code = 'gateway_shutdown'
-						AND event_id IN (
-							SELECT e.event_id FROM monitor_events e
-							WHERE e.retry_budget_generation = 0
-								AND NOT EXISTS (
-									SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+						AND EXISTS (
+							SELECT 1 FROM monitor_events e
+							WHERE e.event_id = monitor_failures.event_id
+								AND e.retry_budget_generation = 0
+								AND (
+									NOT EXISTS (
+										SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+									)
+									OR EXISTS (
+										SELECT 1 FROM meta m
+										WHERE m.key = 'monitor_operator_retry:' || e.event_id
+											AND unixepoch(m.value, 'subsec') IS NOT NULL
+											AND unixepoch(monitor_failures.failed_at, 'subsec') IS NOT NULL
+											AND unixepoch(monitor_failures.failed_at, 'subsec') > unixepoch(m.value, 'subsec')
+									)
 								)
 						)
 				`);

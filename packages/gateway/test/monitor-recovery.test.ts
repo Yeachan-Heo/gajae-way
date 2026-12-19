@@ -8,6 +8,7 @@ import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { MemoryClosureQueue } from "../src/memory/closure";
 import { initializeMemory } from "../src/memory/doctrine";
+import type { CompactionPort } from "../src/monitors/compaction";
 import { failureDetail, MonitorPropagator } from "../src/monitors/propagate";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { MonitorRuntime } from "../src/monitors/runtime";
@@ -58,6 +59,7 @@ async function harness(
 		ownerTarget?: { origin: { platform: "loopback"; kind: "loopback"; conversationId: "loopback" } };
 		now?: () => number;
 		sweep?: SweepLimiter;
+		compaction?: CompactionPort;
 	} = {},
 ) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-"));
@@ -81,6 +83,7 @@ async function harness(
 		...(options.ownerTarget ? { ownerTarget: options.ownerTarget } : {}),
 		...(options.now ? { now: options.now } : {}),
 		...(options.sweep ? { sweep: options.sweep } : {}),
+		...(options.compaction ? { compaction: options.compaction } : {}),
 	});
 	propagators.push(propagator);
 	return { propagator, monitor, database, registry, sessionPort };
@@ -1374,6 +1377,55 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.authoredOutput(eventId)).toBe("recovered");
 	});
 
+	test("shutdown during authoring-failure handling preserves the committed failure and consumed attempt (#999)", async () => {
+		let compactionEntered: (() => void) | undefined;
+		const entered = new Promise<void>((resolve) => {
+			compactionEntered = resolve;
+		});
+		let releaseCompaction: (() => void) | undefined;
+		const compactionGate = new Promise<void>((resolve) => {
+			releaseCompaction = resolve;
+		});
+		const {
+			propagator,
+			monitor,
+			database: db,
+		} = await harness(
+			async () => {
+				throw new Error("session send failed: context_too_large");
+			},
+			{
+				compaction: {
+					run: async () => {
+						compactionEntered?.();
+						await compactionGate;
+						return { status: "unavailable" };
+					},
+				},
+			},
+		);
+		const eventId = seedEvent(db, monitor.monitorId, "admitted");
+		const reconcile = propagator.reconcile();
+		await entered;
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		await propagator.drain(50);
+		expect(stage(db, eventId)).toBe("failed");
+		expect(db.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+		expect(
+			db.monitors
+				.recentFailures(10)
+				.filter((failure) => failure.event_id === eventId)
+				.map((failure) => failure.code),
+		).toEqual(["authoring_context_exhausted"]);
+		releaseCompaction?.();
+		await reconcile;
+		expect(db.monitors.failure(eventId)?.code).toBe("authoring_context_exhausted");
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(1);
+	});
+
 	test("upgrade compensates a legacy capped gateway_shutdown row without a saved pointer (#998)", async () => {
 		let turns = 0;
 		const {
@@ -1503,6 +1555,117 @@ describe("monitor crash-boundary state machine", () => {
 		expect(turns).toBe(1);
 		expect(stage(upgraded, eventId)).toBe("authored_no_delivery");
 		expect(upgraded.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("schema-57 upgrade credits post-retry pointerless shutdown failures at the cap (#999)", async () => {
+		let turns = 0;
+		const responder: SessionPortResponder = async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		};
+		const { propagator, monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++)
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			for (let shutdown = 0; shutdown < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; shutdown++)
+				db.monitors.failureRecord(tx, eventId, "gateway_shutdown", `legacy post-retry shutdown ${shutdown}`);
+			db.core.metaSet(`monitor_operator_retry:${eventId}`, "2026-01-01T00:00:00.000Z");
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		await propagator.drain();
+		db.close();
+		database = undefined;
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 57;
+			`);
+			legacy
+				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ?")
+				.run("2026-01-01T00:00:01.000Z", eventId);
+		} finally {
+			legacy.close();
+		}
+		database = await Store.open(join(home, "gateway.db"));
+		const upgraded = database;
+		const migrated = new Database(join(home, "gateway.db"), { readonly: true });
+		try {
+			const generations = migrated
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ?",
+				)
+				.all(eventId);
+			expect(generations).toHaveLength(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+			expect(generations.every((row) => row.retry_budget_generation === 0)).toBe(true);
+		} finally {
+			migrated.close();
+		}
+		const next = new MonitorPropagator({
+			database: upgraded,
+			registry: new MonitorRegistry(upgraded),
+			sessionPort: fakeSessionPort(responder),
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(upgraded),
+			emit: () => {},
+		});
+		propagators.push(next);
+		await next.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(upgraded, eventId)).toBe("authored_no_delivery");
+		expect(upgraded.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
+	test("schema-57 upgrade leaves tied and invalid post-marker shutdown timestamps uncredited (#999)", async () => {
+		const { propagator, monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		const retryAt = "2026-01-01T00:00:00.000Z";
+		db.transaction((tx) => {
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "tied marker time");
+			db.monitors.eventIncrementAttempts(tx, eventId);
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "invalid timestamp");
+			db.core.metaSet(`monitor_operator_retry:${eventId}`, retryAt);
+		});
+		await propagator.drain();
+		db.close();
+		database = undefined;
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 57;
+			`);
+			legacy
+				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ? AND detail = ?")
+				.run(retryAt, eventId, "tied marker time");
+			legacy
+				.query("UPDATE monitor_failures SET failed_at = ? WHERE event_id = ? AND detail = ?")
+				.run("not-a-timestamp", eventId, "invalid timestamp");
+		} finally {
+			legacy.close();
+		}
+		database = await Store.open(join(home, "gateway.db"));
+		const upgraded = database;
+		const migrated = new Database(join(home, "gateway.db"), { readonly: true });
+		try {
+			const generations = migrated
+				.query<{ retry_budget_generation: number | null }, [string]>(
+					"SELECT retry_budget_generation FROM monitor_failures WHERE event_id = ? ORDER BY id",
+				)
+				.all(eventId);
+			expect(generations.map((row) => row.retry_budget_generation)).toEqual([null, null]);
+		} finally {
+			migrated.close();
+		}
+		expect(upgraded.transaction((tx) => upgraded.monitors.eventCompensateLegacyShutdownAttempt(tx, eventId))).toBe(
+			false,
+		);
+		expect(upgraded.monitors.eventDispatchAttempts(eventId)).toBe(2);
 	});
 
 	test("upgrade compensation ignores ambiguous pre-provenance rows after a base operator retry (#999)", async () => {

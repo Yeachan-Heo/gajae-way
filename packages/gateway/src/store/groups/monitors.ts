@@ -942,7 +942,12 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		detail: string,
 		now = Date.now(),
 		terminal = false,
-		options?: MonitorFailureOptions & { sessionId?: string; opRef?: string },
+		options?: MonitorFailureOptions & {
+			sessionId?: string;
+			opRef?: string;
+			/** Keep an already committed `failed` transition, its diagnostic, and its consumed attempt. */
+			preserveExistingFailure?: boolean;
+		},
 	): boolean {
 		this.#core.assertNotQuarantined("monitor", eventId);
 		const changes = this.#db
@@ -950,7 +955,7 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 				`UPDATE monitor_events SET stage = ?, batch_id = ?, updated_at = ?
 WHERE event_id = ? AND EXISTS (
 SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l.lease_id = ? AND l.expires_at > ?
-) AND stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')`,
+) AND stage NOT IN ('delivered','authored_no_delivery','failed_no_retry','skipped','contract_unmet')${options?.preserveExistingFailure ? " AND stage <> 'failed'" : ""}`,
 			)
 			.run(
 				tx,
@@ -1225,7 +1230,11 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return this.eventDispatchAttempts(eventId);
 	}
 
-	/** Own shutdown is not an authoring failure; return the attempt and mark its failure row as refunded. */
+	/**
+	 * Own shutdown is not an authoring failure; return the attempt and mark its
+	 * failure row as refunded. Callers must only invoke this when the fenced
+	 * shutdown failure won the transition (`eventFencedFail` returned true).
+	 */
 	eventRefundShutdownAttempt(tx: WriteTx, eventId: string): void {
 		this.#db
 			.prepare(
