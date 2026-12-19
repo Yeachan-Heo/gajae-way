@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CliResult, CliRunner } from "@gajae-gateway/subsession";
 import { readPinnedGjcVersion, type SpawnFn } from "./broker";
 
@@ -346,6 +347,24 @@ export function testOnlyBrokerDependencies(
 			};
 		}
 		if (args.includes("model.set")) return success({ changed: true });
+		if (args.includes("session.list")) {
+			// The close-authority lookup: one row per session this stub created.
+			const { resolveSessionId } = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as {
+				resolveSessionId?: string;
+			};
+			return success({
+				sessions:
+					resolveSessionId && repositories.has(resolveSessionId)
+						? [
+								{
+									sessionId: resolveSessionId,
+									endpointGeneration: 1,
+									endpointIncarnation: createHash("sha256").update(resolveSessionId).digest("hex"),
+								},
+							]
+						: [],
+			});
+		}
 		if (args.includes("session.close")) return success({ closed: true });
 		if (args.includes("session.resume")) return success({ resumed: true });
 		if (args[2] === "inspect") {

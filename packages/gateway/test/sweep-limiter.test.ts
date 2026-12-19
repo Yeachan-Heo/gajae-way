@@ -245,14 +245,25 @@ test("an optional sweep read cancels its queued work when slot acquisition excee
 });
 
 test("a control operation inside a sweep never waits for the sweep read slot", async () => {
+	const readStarted = deferred();
 	const readGate = deferred();
+	const authority = { endpointGeneration: 7, endpointIncarnation: "a".repeat(64) };
 	const closed: Array<string | undefined> = [];
 	const cli: CliRunner = async (args, options) => {
 		if (args.includes("inspect")) {
+			readStarted.resolve();
 			await readGate.promise;
 			return liveInspect();
 		}
+		if (args.includes("session.list")) {
+			expect(options?.priority).toBeUndefined();
+			const { resolveSessionId } = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "");
+			const result = { sessions: [{ sessionId: resolveSessionId, ...authority }] };
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" };
+		}
 		if (args.includes("session.close")) {
+			const request = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "");
+			expect(request).toEqual({ sessionId: sessionIds[1], ...authority });
 			closed.push(options?.priority);
 			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
 		}
@@ -262,7 +273,7 @@ test("a control operation inside a sweep never waits for the sweep read slot", a
 	const limiter = new SweepLimiter();
 	// One sweep read holds the slot...
 	const reading = limiter.run(async () => await port.liveness({ sessionId: sessionIds[0]!, repo }));
-	await Bun.sleep(1);
+	await readStarted.promise;
 	// ...while another sweep's close (a control operation) proceeds as interactive work.
 	await limiter.run(async () => await port.close({ sessionId: sessionIds[1]!, repo }));
 	expect(closed).toEqual([undefined]);
