@@ -37,6 +37,7 @@ import {
 	managedLaneWorktreePath,
 	workSessionKey,
 } from "../src/orchestrator/lane-governor";
+import { PersonaSessionManager } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
 	parseWorkerOutputResponse,
@@ -831,6 +832,172 @@ test("#934 dispose fences a hold report bound before send intent and rechecks at
 	expect(f.db.inbox.pendingOldest(ownerKey)).toBeUndefined();
 });
 
+test("#934 disposal during persona steer readiness cannot write after the bound row is cancelled", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	const { persona, personaOpRef } = await runningPersonaTurn(f, ownerKey);
+	const lane = await started(f, "a");
+	const laneStatus = f.port.status.bind(f.port);
+	f.port.status = async (input) =>
+		input.opRef === lane.opRef
+			? {
+					operationRef: input.opRef,
+					status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+					summaryCompleted: true,
+				}
+			: laneStatus(input);
+	f.port.complete(lane.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(lane.opRef)?.settledAt != null);
+	const event = f.job("a").holdEvents![0]!;
+	expect(event).toMatchObject({ routing: "admitted", owner: { kind: "persona", originKey: ownerKey } });
+	const baseSteer = f.port.steer.bind(f.port);
+	let enteredResolve!: () => void;
+	const entered = new Promise<void>((resolve) => {
+		enteredResolve = resolve;
+	});
+	let releaseResolve!: () => void;
+	const release = new Promise<void>((resolve) => {
+		releaseResolve = resolve;
+	});
+	f.port.steer = async (input) => {
+		enteredResolve();
+		await release;
+		return await baseSteer(input);
+	};
+	const steering = persona.notifyInbound(ownerKey);
+	await entered;
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({
+		state: "pending",
+		turn_role: "steer",
+		turn_state: "bound",
+		turn_op_ref: personaOpRef,
+	});
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: lane.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-steer-before-write",
+	});
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({ state: "done", turn_state: "done" });
+	releaseResolve();
+	await steering;
+	expect(f.port.steers).toHaveLength(0);
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({ state: "done", turn_state: "done" });
+});
+
+test("#934 persisted steer send intent prevents disposal from cancelling a write that crossed the boundary", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	const { persona } = await runningPersonaTurn(f, ownerKey);
+	const lane = await started(f, "a");
+	const laneStatus = f.port.status.bind(f.port);
+	f.port.status = async (input) =>
+		input.opRef === lane.opRef
+			? {
+					operationRef: input.opRef,
+					status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+					summaryCompleted: true,
+				}
+			: laneStatus(input);
+	f.port.complete(lane.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(lane.opRef)?.settledAt != null);
+	const event = f.job("a").holdEvents![0]!;
+	const baseSteer = f.port.steer.bind(f.port);
+	let enteredResolve!: () => void;
+	const entered = new Promise<void>((resolve) => {
+		enteredResolve = resolve;
+	});
+	let releaseResolve!: () => void;
+	const release = new Promise<void>((resolve) => {
+		releaseResolve = resolve;
+	});
+	f.port.steer = async (input) => {
+		input.beforeWrite?.();
+		enteredResolve();
+		await release;
+		return await baseSteer(input);
+	};
+	const steering = persona.notifyInbound(ownerKey);
+	await entered;
+	expect(f.db.inbox.sendAttemptedForMessage(event.id, ownerKey)).toBeDefined();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: lane.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-steer-after-boundary",
+	});
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({ state: "pending", turn_state: "bound" });
+	releaseResolve();
+	await steering;
+	expect(f.port.steers).toHaveLength(1);
+	expect(f.db.inbox.messageRow(event.id, ownerKey)).toMatchObject({ state: "done", turn_state: "done" });
+});
+
+test("#934 steer pre-write fence cancels a disposed source and quarantines an unproven lane report", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	const lane = await started(f);
+	f.port.status = async (input) => ({
+		operationRef: input.opRef,
+		status: { status: "terminal_ok", receiptState: "unknown", outcome: { reason: "end_turn" } },
+		summaryCompleted: true,
+	});
+	f.port.complete(lane.opRef, "[SILENT]");
+	await until(() => f.db.work.workAttemptGet(lane.opRef)?.settledAt != null);
+	const jobId = f.job().jobId;
+	f.db.transaction((tx) => f.db.bindings.bind(tx, workSessionKey("a"), ""));
+	f.port.liveness = async () => ({ live: false, disowned: false });
+	await f.manager.dispose({
+		name: "a",
+		opRef: lane.opRef,
+		reason: "operator closed the lane",
+		evidence: "reviewed hold",
+		key: "dispose-steer-source-fence",
+	});
+	const disposedId = `lane-report-${"9".repeat(64)}`;
+	const unprovenId = `lane-report-${"8".repeat(64)}`;
+	const disposedOpRef = "gw-p-steer-disposed-source";
+	const unprovenOpRef = "gw-p-steer-unproven-source";
+	f.db.transaction((tx) => {
+		for (const [messageId, opRef] of [
+			[disposedId, disposedOpRef],
+			[unprovenId, unprovenOpRef],
+		] as const) {
+			expect(
+				f.db.inbox.enqueue(tx, {
+					messageId,
+					originKey: ownerKey,
+					originRefJson: JSON.stringify(origin),
+					body: "late lane report",
+					receivedAt: new Date().toISOString(),
+					source: "lane_report",
+				}),
+			).toBe(true);
+			expect(f.db.inbox.steerIssued(tx, { messageId, epoch: 0, opRef })).toBe(true);
+		}
+		f.db.work.recordLaneReportSource(tx, disposedId, jobId);
+	});
+	expect(
+		f.db.transaction((tx) =>
+			f.db.markSteerSendAttempted(tx, { messageId: disposedId, originKey: ownerKey, opRef: disposedOpRef }),
+		),
+	).toBe(false);
+	expect(f.db.inbox.messageRow(disposedId, ownerKey)).toMatchObject({ state: "done", turn_state: "done" });
+	expect(
+		f.db.transaction((tx) =>
+			f.db.markSteerSendAttempted(tx, { messageId: unprovenId, originKey: ownerKey, opRef: unprovenOpRef }),
+		),
+	).toBe(false);
+	expect(f.db.bindings.isQuarantined("inbound", unprovenId)).toBe(true);
+});
+
 test("#934 recovery creates one idempotent no_target receipt for a legacy failed-bind hold", async () => {
 	const f = await fixture({ ownerTarget: () => origin });
 	const name = "legacy-bind";
@@ -866,6 +1033,77 @@ test("#934 recovery creates one idempotent no_target receipt for a legacy failed
 	]);
 	await f.restart();
 	expect(f.job(name).holdEvents).toEqual([event]);
+});
+
+test("#934 queued repo bind failure admits a private hold to the captured persona owner", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("queue-private-hold");
+	try {
+		const ownerOrigin: OriginRef = { platform: "loopback", kind: "loopback", conversationId: "queue-owner" };
+		const ownerKey = originKey(ownerOrigin);
+		const nudges: string[] = [];
+		const f = await fixture({ ownerTarget: () => ownerOrigin, notifyPersona: (key) => nudges.push(key) });
+		f.db.transaction((tx) => f.db.bindings.rotateEpoch(tx, ownerKey, JSON.stringify(ownerOrigin)));
+		const name = "queued-private";
+		const bind = f.port.bind.bind(f.port);
+		f.port.bind = async (request) => {
+			if (request.originKey === workSessionKey(name)) throw new Error("injected queue bind failure");
+			return await bind(request);
+		};
+		expect(await f.manager.queueAdd({ name, text: "work", repo: bareRepo })).toMatchObject({ queued: true });
+		const job = f.job(name);
+		expect(job).toMatchObject({ state: "awaiting_operator", attempts: [] });
+		expect(job.holdEvents).toHaveLength(1);
+		const event = job.holdEvents![0]!;
+		expect(event).toMatchObject({
+			routing: "admitted",
+			owner: { kind: "persona", originKey: ownerKey },
+		});
+		expect("routingFailure" in event).toBe(false);
+		expect(f.db.inbox.pendingCount(ownerKey)).toBe(1);
+		expect(f.db.inbox.pendingOldest(ownerKey)).toMatchObject({ message_id: event.id, source: "lane_report" });
+		expect(f.db.outbox.rows()).toHaveLength(0);
+		expect(f.db.transaction((tx) => f.db.workQueue.list(tx, ownerKey))[0]).toMatchObject({
+			state: "queued",
+			last_error: expect.stringContaining("bind failed"),
+		});
+		await until(() => nudges.includes(ownerKey));
+	} finally {
+		await cleanup();
+	}
+});
+
+test("#934 quarantined nested parent does not abort its child's no_target hold settlement", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	await laneRepo(f.directory, "fix/nested-quarantine", false);
+	const parent = await started(f, "parent");
+	const child = await f.manager.start({
+		name: "child",
+		text: "work",
+		cwd: f.directory,
+		callerSessionId: parent.sessionId,
+	});
+	if (!child.started) throw new Error("child did not start");
+	const parentJobId = f.job("parent").jobId;
+	f.db.transaction((tx) => f.db.bindings.quarantineInvalidWork(tx, parentJobId));
+	const status = f.port.status.bind(f.port);
+	const liveness = f.port.liveness.bind(f.port);
+	f.port.status = async (input) => {
+		if (input.opRef === child.opRef) throw new Error("offline");
+		return status(input);
+	};
+	f.port.liveness = async (input) => {
+		if (input.sessionId === child.sessionId) throw new Error("offline");
+		return liveness(input);
+	};
+	await until(() => f.job("child").state === "awaiting_operator" && (f.job("child").holdEvents?.length ?? 0) === 1);
+	expect(f.job("child").holdEvents![0]).toMatchObject({
+		owner: { kind: "lane", name: "parent", rootOriginKey: originKey(origin) },
+		routing: "no_target",
+		routingFailure: "owner_unavailable",
+	});
+	expect(f.db.work.workAttemptGet(child.opRef)?.settledAt).toBeNull();
+	expect(f.db.work.laneReportsByParent("parent")).toEqual([]);
+	expect(f.port.steers).toHaveLength(0);
 });
 
 test("#934 nested private hold has its own report identity and never gains a public root", async () => {
@@ -1598,6 +1836,30 @@ async function started(f: Awaited<ReturnType<typeof fixture>>, name = "a", paren
 	const result = await f.manager.start({ name, text: "work", cwd: f.directory });
 	if (!result.started) throw new Error("unexpected hold");
 	return result;
+}
+async function runningPersonaTurn(f: Awaited<ReturnType<typeof fixture>>, ownerKey: string) {
+	const persona = new PersonaSessionManager({
+		database: f.db,
+		port: f.port,
+		instanceId: "instance-test",
+		repo: join(f.directory, "workspace"),
+		submissionRetryDelayMs: 1,
+	});
+	cleanups.push(async () => {
+		await persona.stop();
+	});
+	f.db.transaction((tx) =>
+		f.db.inbox.enqueue(tx, {
+			messageId: "persona-race-trigger",
+			originKey: ownerKey,
+			originRefJson: JSON.stringify(origin),
+			body: "persona turn",
+			source: "platform",
+		}),
+	);
+	await persona.notifyInbound(ownerKey);
+	const send = f.port.sends.at(-1)!;
+	return { persona, personaOpRef: send.opRef };
 }
 async function commonsDirectory(): Promise<string> {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-commons-related-"));
@@ -10275,6 +10537,9 @@ test("repo-backed session.create timeout persists a failed-bind hold and explici
 			attempts: [],
 			state: "awaiting_operator",
 		});
+		expect(f.job(name).holdEvents).toEqual([
+			expect.objectContaining({ routing: "no_target", owner: null, routingFailure: "owner_missing" }),
+		]);
 		expect(f.job(name).escalations.at(-1)).toContain("bind hold");
 		expect(f.job(name).escalations.at(-1)).toContain("cause: timeout");
 		expect((await lstat(worktreePath)).isDirectory()).toBe(true);
