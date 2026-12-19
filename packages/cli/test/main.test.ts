@@ -1334,6 +1334,23 @@ describe("cycle rendering", () => {
 		);
 		expect(lines).toContain("gate memory_closure_blocked: since 2026-08-25T23:00:00.000Z durationMs=3600000");
 	});
+	test("active gates render when an older gateway omits gateDurations", () => {
+		const { gateDurations, ...older } = cycleResult({ phase: "degraded", gates: ["memory_closure_blocked"] });
+		expect(gateDurations).toEqual([]);
+		const lines = renderCycle(older);
+		expect(lines).toContain("gates: memory_closure_blocked");
+		expect(lines.join("\n")).not.toContain("durationMs=");
+	});
+	test("gate duration persistence failures render as a bounded diagnostic", () => {
+		const lines = renderCycle(
+			cycleResult({
+				phase: "degraded",
+				gates: ["memory_closure_blocked"],
+				gateDurationPersistenceError: "SQLITE_FULL: database or disk is full",
+			}),
+		);
+		expect(lines).toContain("gate duration persistence error: SQLITE_FULL: database or disk is full");
+	});
 	test("memory git index lock renders its path and age", () => {
 		const path = "/memory/.git/index.lock";
 		const lines = renderCycle(

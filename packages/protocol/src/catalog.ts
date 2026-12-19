@@ -1685,11 +1685,15 @@ export interface OpsCycleResult {
 	readonly gates: readonly CycleGateReason[];
 	/**
 	 * First-observed timestamp and elapsed duration for each active gate, in
-	 * the same order as `gates`. Persisted across restarts and cleared when the
-	 * gate clears, so an operator can distinguish a fresh blip from a gate that
-	 * stayed degraded.
+	 * the same order as `gates`. Omitted by gateways that predate this
+	 * diagnostic, so consumers must handle an absent field.
 	 */
-	readonly gateDurations: readonly CycleGateDuration[];
+	readonly gateDurations?: readonly CycleGateDuration[];
+	/**
+	 * Bounded diagnostic when persisting `gateDurations` timestamps failed; the
+	 * computed cycle result is still returned. Absent on healthy writes.
+	 */
+	readonly gateDurationPersistenceError?: string;
 	readonly generatedAt: string;
 	/** Gateway instance id that produced this snapshot (provenance). */
 	readonly instanceId: string;
