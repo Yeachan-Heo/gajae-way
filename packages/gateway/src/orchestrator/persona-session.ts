@@ -4783,6 +4783,19 @@ class OriginActor {
 		// Outside the bind retry: the stored binding's liveness probe throws only
 		// on lost broker authority, which fails closed as on the attach-failure probe.
 		const stored = await this.#reuseStoredBinding(epoch);
+		if (stored) {
+			try {
+				await this.#requireSessionPrincipal(stored);
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				try {
+					await this.#noteBindFailure(trigger, epoch, error);
+				} finally {
+					this.#manager.releaseHostAdmission(this);
+				}
+				return;
+			}
+		}
 		try {
 			binding = stored ?? (await this.#bindSession(epoch));
 			this.#clearBindWedgeProbe();
@@ -5652,6 +5665,25 @@ class OriginActor {
 			return true;
 		}
 		{
+			try {
+				await this.#requireSessionPrincipal({
+					sessionId: current.sessionId,
+					originKey: this.originKey,
+					epoch: current.epoch,
+					repo: this.#manager.repo,
+				});
+			} catch (error) {
+				if (error instanceof BrokerAuthorityError) throw error;
+				const key = `${current.turn.opRef}:steer_principal`;
+				if (!this.#loggedRecoveryHolds.has(key)) {
+					this.#loggedRecoveryHolds.add(key);
+					this.#manager.log(
+						`steer_principal_hold origin=${this.originKey} session=${current.sessionId} opRef=${current.turn.opRef} detail=${safeDiagnostic(error)}`,
+						"warn",
+					);
+				}
+				return false;
+			}
 			assertControlAllowed("turn.steer", { operatorApproval: true });
 			const clientRef = steerClientRef(this.#manager.instanceId, this.originKey, current.epoch, row.message_id);
 			// Durable BEFORE the first attempt: from here the row belongs to this
@@ -5736,7 +5768,24 @@ class OriginActor {
 	}
 
 	async #ensureSession(epoch: number): Promise<SessionBinding> {
-		return (await this.#reuseStoredBinding(epoch)) ?? (await this.#bindSession(epoch));
+		const stored = await this.#reuseStoredBinding(epoch);
+		if (stored) {
+			await this.#requireSessionPrincipal(stored);
+			return stored;
+		}
+		return await this.#bindSession(epoch);
+	}
+
+	/** A stored binding is dispatched only after its host carries the session principal credential. */
+	async #requireSessionPrincipal(binding: SessionBinding): Promise<void> {
+		const ensure = this.#manager.port.ensureSessionPrincipal;
+		if (!ensure) return;
+		await ensure.call(this.#manager.port, {
+			sessionId: binding.sessionId,
+			repo: this.#manager.repo,
+			originKey: this.originKey,
+			epoch: binding.epoch,
+		});
 	}
 
 	/** The stored binding when its session is live or was resumed; undefined when a bind must replace it. */

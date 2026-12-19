@@ -117,6 +117,9 @@ export async function createOwnedSessionFixture(
 		cli: run,
 		tailRunner: new TailRunner({ stream: noRelay, repo: binding.repo }),
 	});
+	// Creation hands the host its principal credential; seed the matching delivery
+	// marker for fixtures whose binding was recorded without going through broker create.
+	database.core.metaSet(`session_principal_delivered:${binding.originKey}`, `${binding.epoch}:${binding.sessionId}`);
 	return await port.bind(binding);
 }
 
@@ -147,6 +150,14 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
+	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
+	/** Injects a principal readiness failure for the next check. */
+	principalCheckFailure?: (input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}) => Error | undefined;
 	/** Per-session close attempts: errors preserve the live host; undefined succeeds. */
 	readonly closeOutcomes = new Map<string, Array<Error | undefined>>();
 	readonly statusReads: Array<{ sessionId: string; repo: string; opRef: string; relayUsed: boolean }> = [];
@@ -327,6 +338,17 @@ export class ScriptedSessionPort implements SessionPort {
 			throw new Error(`scripted saved authority unavailable for ${input.sessionId}`);
 		this.#sessionStates.set(input.sessionId, { ...state, live: true });
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+	}
+
+	async ensureSessionPrincipal(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}): Promise<void> {
+		this.principalChecks.push(input);
+		const failure = this.principalCheckFailure?.(input);
+		if (failure) throw failure;
 	}
 
 	async send(input: SessionSendInput): Promise<SendReceipt> {

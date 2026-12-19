@@ -1,5 +1,6 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { StoreCore, type StoreOpenOptions } from "./core";
+import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
 import {
 	InboxGroup,
@@ -48,6 +49,7 @@ export class Store {
 	readonly outbox: OutboxGroup;
 	readonly inbox: InboxGroup;
 	readonly work: WorkGroup;
+	readonly answers: AnswersGroup;
 	readonly workQueue: WorkQueueGroup;
 	readonly monitors: MonitorsGroup;
 	readonly memory: MemoryGroup;
@@ -68,7 +70,8 @@ export class Store {
 				this.trackHeldDeliveries(tx, key, receipt);
 		});
 		this.inbox = new InboxGroup(core);
-		this.work = new WorkGroup(core);
+		this.answers = new AnswersGroup(core);
+		this.work = new WorkGroup(core, (tx, opRef) => this.answers.settleWorkLink(tx, opRef));
 		this.workQueue = new WorkQueueGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);
@@ -286,6 +289,13 @@ export class Store {
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}
+		// Schema 58 added requester_answers; a read-only census of an older database
+		// has no such table, but must still count the queued work above.
+		try {
+			openWork += this.answers.openCount();
+		} catch (error) {
+			if (!(error as Error).message.includes("no such table")) throw error;
+		}
 		let openInbound = 0;
 		try {
 			openInbound = this.inbox.openCount();
@@ -310,6 +320,7 @@ export class Store {
 		};
 		return this.transaction((tx) => {
 			const deleted: Record<string, number> = {};
+			this.answers.reconcileConfirmed(tx);
 			let more = false;
 			const note = (table: string, count: number) => {
 				deleted[table] = count;

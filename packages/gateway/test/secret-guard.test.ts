@@ -7,6 +7,7 @@ import { homeLayout } from "@gajae-gateway/home";
 import type { ChatMessagePayload, ChatProgressPayload, Frame } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard, type SecretSources, secretSourcesFromEnv } from "../src/guard/secret-guard";
+import { activeSessionPrincipalTokens, sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
@@ -410,6 +411,44 @@ describe("frames", () => {
 			event: "chat.message",
 			payload: { turnId: "t", origin, role: "assistant", text, final: true, ...extra },
 		}) as Frame;
+
+	test("raw session-principal token echo is redacted, with lifecycle updates on rotation and rebind", async () => {
+		const directory = tempDir("secret-guard-principal-");
+		const store = await Store.open(join(directory, "gateway.db"));
+		try {
+			const key = "discord/channel/session-principal";
+			store.transaction((tx) => store.bindings.bind(tx, key, "session-a"));
+			const token = sessionPrincipalToken(store, key, 0);
+			const logs: string[] = [];
+			const g = guard({ dynamicValues: () => activeSessionPrincipalTokens(store) }, logs);
+			const out = g.guardFrame(message(`echoed ${token}`)) as Extract<Frame, { type: "event" }>;
+			expect((out.payload as ChatMessagePayload).text).toBe("echoed [REDACTED:known_secret]");
+			store.transaction((tx) => store.bindings.rotateEpoch(tx, key));
+			g.refreshSecrets();
+			expect(g.redact(`echoed ${token}`).text).toBe(`echoed ${token}`);
+			const next = sessionPrincipalToken(store, key, 1);
+			store.transaction((tx) => store.bindings.bindAtEpoch(tx, key, "session-b", 1));
+			g.refreshSecrets();
+			expect(g.redact(`echoed ${next}`).text).toBe("echoed [REDACTED:known_secret]");
+			expect(logs).toContain("secret_guard_redacted event=chat.message kinds=known_secret:1");
+		} finally {
+			store.close();
+		}
+	});
+
+	test("closed dynamic source does not break redaction", async () => {
+		const directory = tempDir("secret-guard-closed-dynamic-");
+		const store = await Store.open(join(directory, "gateway.db"));
+		const key = "discord/channel/closed-dynamic";
+		store.transaction((tx) => store.bindings.bind(tx, key, "session-a"));
+		const token = sessionPrincipalToken(store, key, 0);
+		const g = guard({ env: { OG_API_KEY: fake.opaque }, dynamicValues: () => activeSessionPrincipalTokens(store) });
+		expect(g.redact(`token ${token}`).text).toBe("token [REDACTED:known_secret]");
+		store.close();
+		g.refreshSecrets();
+		expect(() => g.redact(`token ${token} and key ${fake.opaque}`)).not.toThrow();
+		expect(g.redact(`key ${fake.opaque}`).text).toBe("key [REDACTED:known_secret]");
+	});
 
 	test("chat.message text and voiceText are redacted and the log names kinds and counts only", () => {
 		const logs: string[] = [];
