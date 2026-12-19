@@ -979,9 +979,16 @@ export class MonitorPropagator {
 						if (!refreshed) continue;
 						row = refreshed;
 					}
-					if (row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS) {
+					const expiredPointer = this.#expiredScheduledRetry(row);
+					const exhausted = row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS;
+					const disposition =
+						exhausted || expiredPointer !== undefined
+							? await this.#sweep.run(() => this.#exhaustedTurnDisposition(row))
+							: undefined;
+					// An expired readback gets one status probe before backoff. Positive
+					// failure evidence still permits ordinary retry within the attempt budget.
+					if (disposition && (exhausted || disposition.kind === "hold" || disposition.kind === "resume")) {
 						// Exhausting dispatch attempts does not settle the turn they may have started.
-						const disposition = await this.#sweep.run(() => this.#exhaustedTurnDisposition(row));
 						if (disposition.kind === "hold") {
 							// Bound the unresolved hold (#702). The authoring-turn pointer exempts this
 							// event from supersession and from the stale reaper, and overlap=skip counts
@@ -994,7 +1001,8 @@ export class MonitorPropagator {
 							// flight is never aged out: it keeps its overlap protection until it ends.
 							if (
 								disposition.reason === "unresolved" &&
-								this.#now() - Date.parse(row.updated_at) > MONITOR_EVENT_MAX_OPEN_AGE_MS
+								(expiredPointer !== undefined ||
+									this.#now() - Date.parse(row.updated_at) > MONITOR_EVENT_MAX_OPEN_AGE_MS)
 							) {
 								const settled = this.#database.transaction((tx) => {
 									const current = this.#database.monitors.eventGet(row.event_id);
@@ -1003,6 +1011,8 @@ export class MonitorPropagator {
 										(TERMINAL_STAGES as readonly string[]).includes(current.stage) ||
 										current.dispatch_attempts !== row.dispatch_attempts ||
 										current.updated_at !== row.updated_at ||
+										(expiredPointer !== undefined &&
+											this.#database.core.metaGet(authoringTurnKey(row.event_id)) !== expiredPointer) ||
 										this.#database.monitors.authoredOutput(row.event_id) !== undefined ||
 										this.#database.core.metaGet(authoringTurnKey(row.event_id)) === undefined ||
 										this.#database.monitors.eventLiveLeaseOwner(row.event_id, this.#now())
@@ -1013,7 +1023,7 @@ export class MonitorPropagator {
 											tx,
 											row.event_id,
 											AUTHORING_TURN_UNRESOLVED,
-											`authoring turn unresolved after ${Math.round((this.#now() - Date.parse(row.updated_at)) / 1000)}s; pointer kept, the batch reopens if its own result becomes readable (#702)`,
+											`authoring turn unresolved ${expiredPointer ? "at next scheduled slot (#910)" : `after ${Math.round((this.#now() - Date.parse(row.updated_at)) / 1000)}s`}; pointer kept, the batch reopens if its own result becomes readable (#702)`,
 										)
 									)
 										return undefined;
@@ -1021,6 +1031,10 @@ export class MonitorPropagator {
 								});
 								if (settled) {
 									this.#emitStage(settled, "failed_no_retry");
+									if (expiredPointer)
+										console.error(
+											`monitor ${row.monitor_id} event ${row.event_id}: authoring_turn_unresolved at next scheduled slot; late result recovery retained`,
+										);
 									this.deliveryExpired([settled.event_id]);
 								}
 							}
@@ -1102,6 +1116,27 @@ export class MonitorPropagator {
 		} finally {
 			this.#reconciling = false;
 		}
+	}
+
+	// Do not split shared turns, expire manual events on a cron monitor, infer
+	// scheduled provenance from an unlinked legacy slot, or override an
+	// operator's explicit reset of the dispatch budget.
+	#expiredScheduledRetry(row: MonitorEventDbRow): string | undefined {
+		if (row.stage !== "failed" || !row.dispatch_attempts) return;
+		const raw = this.#database.core.metaGet(authoringTurnKey(row.event_id));
+		const turn = raw && parseAuthoringTurnPointer(raw);
+		if (!turn || turn.eventIds.length !== 1 || turn.eventIds[0] !== row.event_id) return;
+		if (turn.manualCron === true) return;
+		const trigger = this.#registry.get(row.monitor_id)?.trigger;
+		if (trigger?.kind !== "cron") return;
+		const slot = this.#database.monitors.scheduledRetrySlot(row);
+		if (!slot) return;
+		const next = nextCronFire(
+			trigger.schedule,
+			new Date(slot),
+			trigger.timezone ?? Intl.DateTimeFormat().resolvedOptions().timeZone,
+		);
+		return next && next.getTime() <= this.#now() ? raw : undefined;
 	}
 
 	/** End one recoverable event without discarding its saved authoring-turn pointer. */
@@ -1302,7 +1337,6 @@ export class MonitorPropagator {
 				rows.every(
 					(row) =>
 						row.stage === "failed_no_retry" &&
-						row.dispatch_attempts >= MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS &&
 						row.monitor_id === candidate.monitor_id &&
 						row.event_type === candidate.event_type &&
 						this.#database.monitors.failure(row.event_id)?.code === AUTHORING_TURN_UNRESOLVED &&

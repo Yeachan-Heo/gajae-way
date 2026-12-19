@@ -786,11 +786,18 @@ test("migrations 46, 47, 56, and 61 are idempotent when a partially upgraded dat
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 61) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 61) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 61 }]);
+		expect(recorded).toEqual([
+			{ version: 46 },
+			{ version: 47 },
+			{ version: 55 },
+			{ version: 56 },
+			{ version: 57 },
+			{ version: 61 },
+		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -899,7 +906,7 @@ test("a dev schema-56 database upgrades to schema 61 and gains retry budget gene
 				after
 					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version")
 					.all(),
-			).toEqual([{ version: 56 }, { version: 61 }]);
+			).toEqual([{ version: 56 }, { version: 57 }, { version: 61 }]);
 		} finally {
 			after.close();
 		}
