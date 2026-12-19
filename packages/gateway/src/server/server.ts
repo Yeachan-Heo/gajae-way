@@ -134,6 +134,11 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
+import {
+	activeSessionPrincipalTokens,
+	type SessionPrincipal,
+	verifySessionPrincipalToken,
+} from "../orchestrator/session-principal";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
@@ -255,10 +260,13 @@ interface Connection {
 	/**
 	 * Chat platform the adapter declared on hello. Used to route ledger replays
 	 * to the adapter that can actually deliver them; undefined for untyped clients.
+	 * Delivery destination declared by this adapter, independently of owner metadata.
 	 */
 	adapterPlatform?: string;
 	/** Reported client identity and process generation, recorded at negotiation. */
 	client?: { readonly name: string; readonly startedAt?: string; readonly connectedAt: string };
+	/** Authenticated conversation session identity from the hello session token, when valid. */
+	sessionPrincipal?: SessionPrincipal;
 	/**
 	 * Platform user ids the ADAPTER resolved as owners of its own application
 	 * (issue #862), recorded at negotiation together with the platform they
@@ -549,6 +557,7 @@ interface Runtime {
 	/** Canonical persona workspace shared by session binding and outbound file checks. */
 	readonly workspace: string;
 	readonly delivery: DeliveryService;
+	readonly outbox: Store["outbox"];
 	readonly persona: PersonaLoader;
 	readonly sessionPort: SessionPort;
 	readonly personaSessions: PersonaSessionManager;
@@ -590,6 +599,8 @@ interface Runtime {
 	readonly requests: Set<Promise<void>>;
 	/** Supervisor socket that owns each restart drain; disconnect cancels an uncommitted drain. */
 	readonly restartDrainOwners: Map<string, Connection>;
+	/** Connection that received each routed linked requester-answer delivery. */
+	readonly requesterAnswerDestinations: Map<string, Connection>;
 	/** Terminal reply deliveries remain a restart barrier after their actor settles. */
 	readonly restartTerminalDeliveryIds: Set<string>;
 	/** Read-only runtime-cycle projection (ops.cycle); owns no writes. */
@@ -872,6 +883,8 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			close(socket) {
 				runtime.work.detachWaiters(socket.data.connection);
 				if (!stopping) cancelRestartDrainsForConnection(runtime, socket.data.connection);
+				for (const [deliveryId, recipient] of runtime.requesterAnswerDestinations)
+					if (recipient === socket.data.connection) runtime.requesterAnswerDestinations.delete(deliveryId);
 				socket.data.writer.close();
 				runtime.connections.delete(socket.data.connection);
 			},
@@ -1131,10 +1144,14 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const connections = new Set<Connection>();
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
+	const requesterAnswerDestinations = new Map<string, Connection>();
 	const inbound = new Map<string, InboundContext>();
 	const secretGuard =
 		options.secretGuard ??
-		new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home));
+		new SecretGuard({
+			...secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home),
+			dynamicValues: () => activeSessionPrincipalTokens(options.database),
+		});
 	const delivery = new DeliveryService(options.database, (text) =>
 		redactContextText(secretGuard, text, "delivery_context"),
 	);
@@ -1557,6 +1574,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		stopping: false,
 		workspace,
 		delivery,
+		outbox: options.database.outbox,
 		persona: options.persona ?? new PersonaLoader(options.config.home),
 		sessionPort,
 		personaSessions,
@@ -1593,6 +1611,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		requests: new Set(),
 		restartDrainOwners,
 		restartTerminalDeliveryIds,
+		requesterAnswerDestinations,
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
@@ -1800,9 +1819,11 @@ function confirmAndSettleMonitorDelivery(
 				repairPostContextInConfirm(store, tx, delivery, redactBody);
 				store.monitors.settleForTurn(tx, delivery.turnId, stage);
 			}
+			store.answers.reconcileConfirmed(tx);
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
+		store.answers.reconcileConfirmed(tx);
 		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
 		const fileContext = fileDeliveryContext(delivery, redactBody);
 		if (fileContext) store.inbox.contextRecord(tx, fileContext);
@@ -1841,6 +1862,8 @@ async function handleFrame(
 				!hello.supportedVersions.every((version) => typeof version === "string")
 			)
 				throw new ProtocolError("malformed_frame", "hello requires supportedVersions string array");
+			if (hello.sessionToken !== undefined && typeof hello.sessionToken !== "string")
+				throw new ProtocolError("malformed_frame", "hello sessionToken must be a string");
 			const result = negotiate(hello);
 			if (!result.ok)
 				throw new ProtocolError(result.code, result.detail, {
@@ -1848,6 +1871,8 @@ async function handleFrame(
 					capabilities: result.capabilities,
 				});
 			connection.negotiated = true;
+			const principal = verifySessionPrincipalToken(options.database, hello.sessionToken);
+			if (principal) connection.sessionPrincipal = principal;
 			const info = hello.clientInfo;
 			// An authenticated adapter may report the platform user ids it resolved
 			// as its own application's owners (issue #862). Kept per connection:
@@ -1901,7 +1926,11 @@ async function handleFrame(
 					continue;
 				// Refresh the ledger before writing: restart.prepare must treat this
 				// replayed reply as actively in flight until confirmed or ACK timeout.
-				if (payload.deliveryId) runtime.delivery.markInflight(payload.deliveryId);
+				if (payload.deliveryId) {
+					if (runtime.outbox.isRequesterAnswer(payload.deliveryId))
+						runtime.requesterAnswerDestinations.set(payload.deliveryId, connection);
+					runtime.delivery.markInflight(payload.deliveryId);
+				}
 				connection.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
 			}
 			return;
@@ -2215,6 +2244,7 @@ async function handleRequest(
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
+			assertRequesterAnswerDestination(runtime, connection, delivery, { allowReceipt: true });
 			const batchEvents = delivery ? options.database.monitors.eventsByBatch(delivery.turnId) : [];
 			const hasFailedMonitorEvent = batchEvents.some(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
@@ -2279,6 +2309,7 @@ async function handleRequest(
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack (the
 			// adapter may be retrying a stale outcome).
 			const pendingDelivery = runtime.delivery.get(params.deliveryId);
+			assertRequesterAnswerDestination(runtime, connection, pendingDelivery, { allowReceipt: true });
 			const batchEvents = pendingDelivery ? options.database.monitors.eventsByBatch(pendingDelivery.turnId) : [];
 			const failOutcome = runtime.delivery.fail(params.deliveryId, params.ambiguous, params.reason);
 			if (failOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
@@ -2354,15 +2385,20 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "work.answers": {
+			const result = runtime.work.answers(request.params, connection.sessionPrincipal);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.start":
 		case "work.run":
 		case "work.status":
 		case "work.steer": {
 			const result =
 				request.verb === "work.start"
-					? await runtime.work.start(request.params)
+					? await runtime.work.start(request.params, connection.sessionPrincipal)
 					: request.verb === "work.run"
-						? await runtime.work.run(request.params, connection)
+						? await runtime.work.run(request.params, connection, undefined, connection.sessionPrincipal)
 						: request.verb === "work.status"
 							? await runtime.work.status(request.params)
 							: await runtime.work.steer(request.params);
@@ -3386,7 +3422,11 @@ async function handleRequest(
 	}
 }
 function isInternalReportMessageId(messageId: string): boolean {
-	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
+	return (
+		messageId.startsWith("lane-report-") ||
+		messageId.startsWith("requester-answer/") ||
+		messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX)
+	);
 }
 /** Shared read-only policy evaluation; callers alone own recording and unmuting. */
 function chatEngagement(
@@ -4477,7 +4517,7 @@ async function createInboundTurnLifecycle(
 			) !== deliveryId
 		)
 			return;
-		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId);
+		const payload = runtime.delivery.prepare(turnId, origin, text, undefined, deliveryId, true, key);
 		if (!payload) return;
 		deliveredParts.push(text);
 		assistantDeliveryStarted = true;
@@ -5036,6 +5076,7 @@ async function createInboundTurnLifecycle(
 				step.replyTo,
 				deliveryId,
 				source === "terminal" && step === local.at(-1),
+				key,
 			);
 			if (!payload) {
 				if (source === "terminal") {
@@ -5665,11 +5706,62 @@ export function spokenReply(parts: readonly string[], voiceTurn: boolean): strin
 		.join("\n\n");
 }
 
-/** Marks a prepared delivery in flight and fans it out to every negotiated adapter. */
+/** Linked answers enter flight only when handed to their destination adapter. */
 function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void {
+	if (runtime.outbox.isRequesterAnswer(payload.deliveryId as string)) {
+		const recipient = [...runtime.connections].find(
+			(connection) =>
+				connection.negotiated &&
+				connection.adapterDeclared === true &&
+				connection.adapterPlatform === payload.origin.platform,
+		);
+		if (!recipient) return;
+		if (payload.deliveryId) runtime.requesterAnswerDestinations.set(payload.deliveryId, recipient);
+		runtime.delivery.markInflight(payload.deliveryId as string);
+		recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+		return;
+	}
 	runtime.delivery.markInflight(payload.deliveryId as string);
 	for (const recipient of runtime.connections)
 		if (recipient.negotiated) recipient.write({ v: PROFILE_VERSION, type: "event", event: "chat.message", payload });
+}
+
+/**
+ * Linked requester answers settle only through the connection their delivery was routed to.
+ * After a destination disconnect, gateway restart, or a late link of an ordinary broadcast
+ * the in-memory routing map is gone; a receipt-only confirmation or failure may come back
+ * from the same authenticated logical adapter (the connection that declared the delivery
+ * origin's platform), without replaying it.
+ */
+function assertRequesterAnswerDestination(
+	runtime: Runtime,
+	connection: Connection,
+	delivery: { readonly deliveryId: string; readonly state: string; readonly originKey: string } | undefined,
+	options: { readonly allowReceipt?: boolean } = {},
+): void {
+	if (!delivery || delivery.state === "confirmed" || delivery.state === "expired") return;
+	if (!runtime.outbox.isRequesterAnswer(delivery.deliveryId)) return;
+	const destination = runtime.requesterAnswerDestinations.get(delivery.deliveryId);
+	if (destination !== undefined) {
+		if (destination === connection) return;
+		throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
+	}
+	if (options.allowReceipt === true && (delivery.state === "inflight" || delivery.state === "failed_ambiguous")) {
+		let platform: string | undefined;
+		try {
+			platform = parseOriginKey(delivery.originKey).platform;
+		} catch {
+			platform = undefined;
+		}
+		if (
+			platform !== undefined &&
+			connection.negotiated &&
+			connection.adapterDeclared === true &&
+			connection.adapterPlatform === platform
+		)
+			return;
+	}
+	throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
 }
 
 /**
@@ -6055,6 +6147,11 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 		// A conversation turn is the owner's line to the persona; it must not be
 		// spent waiting. Waits are backgrounded or handed to a lane that reports to its parent.
 		"## Staying responsive while you work",
+		...(isChatPlatform(origin.platform)
+			? [
+					'When delegating an explicit human request that requires a final answer, use `gajaeway work start <name> --request <msg:id from this conversation> ...`. Do not use --request for routine background work. The gateway retains that answer obligation independently of worker completion and inbox steers. Inspect `gajaeway work answers list --json`. Recover the existing result or a concise blocker; never paste raw worker output. Send the final response with `gajaeway work answers resolve --text "<concise answer or blocker>" <request-id>...`: it atomically links the delivery and can explicitly answer multiple requests in this conversation. Then do not repeat the same answer in your terminal reply. For an answer already sent, use `resolve --delivery <verified delivery-id> <request-id>...` instead. Delivery confirmation, not a steering acknowledgement or unrelated reply, closes the obligation. Ambiguous delivery must be reconciled, not resent.',
+				]
+			: []),
 		'Answer in words first. Never block a conversation turn on a foreground wait: no `gh run watch`, `gh pr checks --watch`, `sleep N; <poll>` loops, or repeated `gajaeway work jobs` / `work status` polling. Run a long wait as a background job (bash with async), or delegate to a lane with `gajaeway work start <name> --cwd "$PWD" "<task>"` from the target checkout, or use `--repo <path-or-url>` to create an isolated repository worktree. Its result returns here as an internal report, not a chat post. Say what you started and end the turn.',
 		`When a new message arrives while you are working, it interrupts you: any foreground command is moved to the background so you can answer. Always answer it in words, right away; a reaction alone is never the whole answer to a message from the owner.${isChatPlatform(origin.platform) ? " The gateway already marks the message 👀 when it lands, so do not spend your reply on another reaction." : ""}`,
 	].join("\n");

@@ -19,6 +19,8 @@ import {
  */
 const UNLINKED_ESCALATION_NOTICE =
 	"NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'escalation-notice-delivery:' || deliveries.delivery_id)";
+const UNLINKED_REQUESTER_ANSWER =
+	"NOT EXISTS (SELECT 1 FROM requester_answers a WHERE a.delivery_id = deliveries.delivery_id AND a.state = 'open')";
 
 /** Keep terminal claim evidence until the trigger and its late-text watch are finished.
  * The uncorrelated set avoids scanning all trigger claims for each delivery.
@@ -58,6 +60,7 @@ export interface DeliveryDbRow {
 	readonly turn_id: string;
 	readonly origin_key: string;
 	readonly payload_json: string;
+	readonly coordinator_origin_key: string | null;
 	readonly state: string;
 	readonly attempts: number;
 	readonly created_at: string;
@@ -97,7 +100,7 @@ export interface UnsettledDeliveryRow {
 }
 
 const DELIVERY_COLUMNS =
-	"delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error";
+	"delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at, last_error";
 
 /** Persistence and retry policy for the durable delivery outbox. */
 export class OutboxGroup {
@@ -158,16 +161,23 @@ export class OutboxGroup {
 			readonly turnId: string;
 			readonly originKey: string;
 			readonly payloadJson: string;
+			readonly coordinatorOriginKey?: string;
 		},
 		now = Date.now(),
 	): boolean {
 		const existing = this.#db
-			.prepare("SELECT turn_id, origin_key, payload_json FROM deliveries WHERE delivery_id = ?")
-			.get(row.deliveryId) as { turn_id: string; origin_key: string; payload_json: string } | null;
+			.prepare("SELECT turn_id, origin_key, payload_json, coordinator_origin_key FROM deliveries WHERE delivery_id = ?")
+			.get(row.deliveryId) as {
+			turn_id: string;
+			origin_key: string;
+			payload_json: string;
+			coordinator_origin_key: string | null;
+		} | null;
 		if (existing) {
 			if (
 				existing.turn_id !== row.turnId ||
 				existing.origin_key !== row.originKey ||
+				existing.coordinator_origin_key !== (row.coordinatorOriginKey ?? null) ||
 				existing.payload_json !== row.payloadJson
 			)
 				throw new Error("delivery id conflicts with a different obligation");
@@ -176,9 +186,9 @@ export class OutboxGroup {
 		const at = new Date(now).toISOString();
 		this.#db
 			.prepare(
-				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+				"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
 			)
-			.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, at, at);
+			.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, row.coordinatorOriginKey ?? null, at, at);
 		this.#journal.record(tx, "delivery", row.deliveryId, "delivery_queued");
 		return true;
 	}
@@ -191,6 +201,7 @@ export class OutboxGroup {
 			readonly turnId: string;
 			readonly originKey: string;
 			readonly payloadJson: string;
+			readonly coordinatorOriginKey?: string;
 		},
 		now = Date.now(),
 	): boolean {
@@ -198,9 +209,10 @@ export class OutboxGroup {
 		const created =
 			this.#db
 				.prepare(
-					"INSERT OR IGNORE INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
+					"INSERT OR IGNORE INTO deliveries (delivery_id, turn_id, origin_key, payload_json, coordinator_origin_key, state, attempts, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'pending', 0, ?, ?)",
 				)
-				.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, at, at).changes === 1;
+				.run(tx, row.deliveryId, row.turnId, row.originKey, row.payloadJson, row.coordinatorOriginKey ?? null, at, at)
+				.changes === 1;
 		if (created) this.#journal.record(tx, "delivery", row.deliveryId, "delivery_queued");
 		return created;
 	}
@@ -318,10 +330,17 @@ export class OutboxGroup {
 			.filter((text): text is string => typeof text === "string" && text.length > 0);
 	}
 
+	isRequesterAnswer(deliveryId: string): boolean {
+		return !!this.#db.prepare("SELECT 1 FROM requester_answers WHERE delivery_id = ? LIMIT 1").get(deliveryId);
+	}
+
 	/** Fresh unsettled rows, with the retry backoff and adapter-ack timeout applied. */
 	listUndelivered(freshnessMs: number, now = Date.now(), ignoreBackoff = false): DeliveryRow[] {
 		return this.unsettledRows().filter(
 			(row) =>
+				!(row.state === "inflight" || row.state === "failed_ambiguous"
+					? this.isRequesterAnswer(row.deliveryId)
+					: false) &&
 				now - Date.parse(row.createdAt) <= freshnessMs &&
 				(ignoreBackoff || row.attempts === 0 || now - Date.parse(row.updatedAt) >= retryBackoffMs(row.attempts)) &&
 				(row.state !== "inflight" || ignoreBackoff || now - Date.parse(row.updatedAt) >= ACK_TIMEOUT_MS),
@@ -333,13 +352,13 @@ export class OutboxGroup {
 		const expiredAt = new Date(now).toISOString();
 		const rows = this.#db
 			.prepare(
-				"SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
+				`SELECT delivery_id, origin_key, attempts, last_error FROM deliveries WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
 			)
 			.all(before) as Array<{ delivery_id: string; origin_key: string; attempts: number; last_error: string | null }>;
 		if (rows.length === 0) return [];
 		this.#db
 			.prepare(
-				"UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ?",
+				`UPDATE deliveries SET state = 'expired', updated_at = ? WHERE state NOT IN ('confirmed', 'expired') AND created_at < ? AND (state = 'pending' OR ${UNLINKED_REQUESTER_ANSWER})`,
 			)
 			.run(tx, expiredAt, before);
 		for (const row of rows) {
@@ -543,7 +562,7 @@ export class OutboxGroup {
 	sweep(tx: WriteTx, cutoffs: { deliveryCutoff: string; historyCutoff: string; batch: number }): number {
 		const ids = this.#db
 			.prepare(
-				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE} AND ${UNLINKED_ACTIVE_TERMINAL_CLAIM}) OR (state = 'expired' AND updated_at < ?)) ORDER BY rowid LIMIT ?`,
+				`SELECT delivery_id FROM deliveries WHERE ((state = 'confirmed' AND updated_at < ? AND ${UNLINKED_ESCALATION_NOTICE} AND ${UNLINKED_ACTIVE_TERMINAL_CLAIM}) OR (state = 'expired' AND updated_at < ?)) AND ${UNLINKED_REQUESTER_ANSWER} ORDER BY rowid LIMIT ?`,
 			)
 			.all(cutoffs.deliveryCutoff, cutoffs.historyCutoff, cutoffs.batch) as Array<{ delivery_id: string }>;
 		return this.#delete(tx, ids);
@@ -567,15 +586,14 @@ export class OutboxGroup {
 			const row = deliveries.get(deliveryId);
 			if (row)
 				this.#db
-					.prepare(
-						"INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-					)
+					.prepare(`INSERT INTO deliveries (${DELIVERY_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
 					.run(
 						tx,
 						row.delivery_id,
 						row.turn_id,
 						row.origin_key,
 						row.payload_json,
+						row.coordinator_origin_key,
 						row.state,
 						row.attempts,
 						row.created_at,

@@ -738,11 +738,13 @@ export class WorkGroup {
 	readonly #core: StoreCore;
 	readonly #db: GroupDb;
 	readonly #journal: JournalGroup;
+	readonly #settleRequesterAnswerLink?: (tx: WriteTx, opRef: string) => void;
 
-	constructor(core: StoreCore) {
+	constructor(core: StoreCore, settleRequesterAnswerLink?: (tx: WriteTx, opRef: string) => void) {
 		this.#core = core;
 		this.#db = core.groupDb("work");
 		this.#journal = new JournalGroup(core);
+		this.#settleRequesterAnswerLink = settleRequesterAnswerLink;
 	}
 
 	get instanceId(): string {
@@ -991,6 +993,17 @@ export class WorkGroup {
 		return next;
 	}
 
+	/** Worker prose must never publicly fall back while its request still owes a coordinator answer. */
+	#hasOpenRequesterAnswer(opRef: string): boolean {
+		return (
+			this.#db
+				.prepare(
+					"SELECT 1 FROM requester_answer_links l JOIN requester_answers a ON a.request_id = l.request_id WHERE a.state = 'open' AND l.op_ref = ? LIMIT 1",
+				)
+				.get(opRef) !== null
+		);
+	}
+
 	workAttemptSettle(
 		tx: WriteTx,
 		opRef: string,
@@ -1056,7 +1069,7 @@ export class WorkGroup {
 						// transient refusals without falling back to chat.
 						if (silent && refused) return undefined;
 						decision = refused ? "fallback" : "reported";
-						if (refused) fallbackPayload = admission.fallbackPayload;
+						if (refused && !this.#hasOpenRequesterAnswer(opRef)) fallbackPayload = admission.fallbackPayload;
 					}
 				} else {
 					workAssert(draft.parent.kind === "lane");
@@ -1084,7 +1097,8 @@ export class WorkGroup {
 						decision = "suppressed";
 					} else {
 						decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
-						if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+						if (decision === "fallback" && admission.fallbackPayload !== null && !this.#hasOpenRequesterAnswer(opRef))
+							fallbackPayload = admission.fallbackPayload;
 					}
 				}
 			} else {
@@ -1115,6 +1129,7 @@ export class WorkGroup {
 		workAssert(record.attempts.length === previous.attempts.length);
 		workAssert(JSON.stringify(record.attempts.slice(0, -1)) === JSON.stringify(previous.attempts.slice(0, -1)));
 		if (!this.#workCas(tx, current, next)) return undefined;
+		this.#settleRequesterAnswerLink?.(tx, opRef);
 		this.#journal.record(tx, "attempt", opRef, "attempt_settled");
 		this.#workPutHistory(tx, next, record);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);

@@ -7,9 +7,16 @@ import { type CliResult, type CliRunner, GjcCliError } from "@gajae-gateway/subs
 import { GjcCliUnavailableError } from "../src/orchestrator/broker";
 import { BrokerSessionPort, isSessionBusy } from "../src/orchestrator/session-port";
 import { TailRunner, type TailStreamSpawner } from "../src/orchestrator/tail-runner";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL, type BrokerAuthority } from "../src/store/groups/bindings";
-import { createOwnedSessionFixture, initializeTestBrokerAuthority, noRelay, scriptedRelay } from "./session-port.fake";
+import {
+	answerCloseAuthorityLookup,
+	createOwnedSessionFixture,
+	fakeCloseAuthority,
+	initializeTestBrokerAuthority,
+	noRelay,
+	scriptedRelay,
+} from "./session-port.fake";
 
 /**
  * Issue #568: every broker mutation is journaled intent-first, so a broker that
@@ -30,6 +37,11 @@ afterEach(async () => {
 
 function ok(result: unknown): CliResult {
 	return { exitCode: 0, stdout: JSON.stringify({ ok: true, result }), stderr: "" };
+}
+
+/** The request a new close journals: the session bound to the endpoint authority the broker lists for it. */
+function boundClose(sessionId: string, ifIdle = false): string {
+	return JSON.stringify({ sessionId, ...fakeCloseAuthority(sessionId), ...(ifIdle ? { ifIdle: true } : {}) });
 }
 
 function required<T>(value: T | undefined, label: string): T {
@@ -53,6 +65,8 @@ class FakeBroker {
 	#sessions = 0;
 
 	readonly cli: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
 		if (args.includes("session.create")) {
 			this.createKeys.push(key);
@@ -517,6 +531,8 @@ test("a changed startup model retires a pending cold binding before rotating its
 	const closed: string[] = [];
 	let inspections = 0;
 	const cli: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		if (args.includes("session.create")) {
 			const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
 			createKeys.push(key);
@@ -596,6 +612,8 @@ test("resuming a session invalidates pending and completed closes before a later
 		closeKeys.set(sessionId, []);
 	}
 	const cli: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		if (args.includes("session.close")) {
 			const request = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as { sessionId?: string };
 			const sessionId = request.sessionId ?? "";
@@ -671,6 +689,8 @@ test("resume removes a close intent before a broker-side resume can lose its rep
 	let resumeAttempts = 0;
 	const closeKeys: string[] = [];
 	const cli: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		if (args.includes("session.resume")) {
 			resumeAttempts++;
 			expect(database!.bindings.brokerOperation(authority, "session.close", sessionId)).toBeUndefined();
@@ -739,6 +759,8 @@ test("bind clears a stale pending close when inspection confirms a resumed host 
 		);
 	const closeKeys: string[] = [];
 	const cli: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		if (args.includes("inspect"))
 			return ok({ session: { sessionId, live: true, deleted: false, locator: { cwd: repo } } });
 		if (args.includes("session.close")) {
@@ -1060,6 +1082,8 @@ for (const preflight of ["attachment", "model"] as const) {
 			return { ok: true, result: { status: "unknown" } };
 		});
 		const cli: CliRunner = async (args) => {
+			const listed = answerCloseAuthorityLookup(args);
+			if (listed) return listed;
 			if (args.includes("model.set")) {
 				if (proof) expect(database!.bindings.brokerOperation(authority, "turn.prompt", scope)).toEqual(proof);
 				if (preflight === "model" && failPreflight) {
@@ -1688,10 +1712,7 @@ test("idle-fenced and forced closes are journaled as distinct operations with di
 	await gateway.port.close({ sessionId: "sdk-1", repo, ifIdle: true });
 	await gateway.port.close({ sessionId: "sdk-1", repo });
 
-	expect(broker.closeInputs).toEqual([
-		JSON.stringify({ sessionId: "sdk-1", ifIdle: true }),
-		JSON.stringify({ sessionId: "sdk-1" }),
-	]);
+	expect(broker.closeInputs).toEqual([boundClose("sdk-1", true), boundClose("sdk-1")]);
 	expect(broker.closeKeys[0]).toStartWith("gw-close-idle-");
 	expect(broker.closeKeys[1]).toStartWith("gw-close-");
 	expect(broker.closeKeys[1]).not.toStartWith("gw-close-idle-");
@@ -1700,12 +1721,12 @@ test("idle-fenced and forced closes are journaled as distinct operations with di
 	expect(gateway.database.bindings.brokerOperation(authority, "session.close_if_idle", "sdk-1")).toMatchObject({
 		state: "complete",
 		operationRef: broker.closeKeys[0],
-		requestJson: JSON.stringify({ sessionId: "sdk-1", ifIdle: true }),
+		requestJson: boundClose("sdk-1", true),
 	});
 	expect(gateway.database.bindings.brokerOperation(authority, "session.close", "sdk-1")).toMatchObject({
 		state: "complete",
 		operationRef: broker.closeKeys[1],
-		requestJson: JSON.stringify({ sessionId: "sdk-1" }),
+		requestJson: boundClose("sdk-1"),
 	});
 	expect(journalRows(path).filter((row) => row.scope === "sdk-1")).toEqual([
 		{ operation: "session.close", scope: "sdk-1", state: "complete" },
@@ -1722,7 +1743,7 @@ test("an idle-fenced close refused busy releases its intent and never falls back
 
 	const refusal = await gateway.port.close({ sessionId: "sdk-1", repo, ifIdle: true }).catch((error: unknown) => error);
 	expect(isSessionBusy(refusal)).toBe(true);
-	expect(broker.closeInputs).toEqual([JSON.stringify({ sessionId: "sdk-1", ifIdle: true })]);
+	expect(broker.closeInputs).toEqual([boundClose("sdk-1", true)]);
 	expect(broker.closedSessionIds).toEqual([]);
 	expect(gateway.database.bindings.brokerOperation(authority, "session.close_if_idle", "sdk-1")).toBeUndefined();
 	expect(gateway.database.bindings.brokerOperation(authority, "session.close", "sdk-1")).toBeUndefined();
@@ -1731,7 +1752,7 @@ test("an idle-fenced close refused busy releases its intent and never falls back
 	await gateway.port.close({ sessionId: "sdk-1", repo, ifIdle: true });
 	expect(broker.closeKeys).toHaveLength(2);
 	expect(broker.closeKeys[1]).not.toBe(broker.closeKeys[0]);
-	expect(broker.closeInputs[1]).toBe(JSON.stringify({ sessionId: "sdk-1", ifIdle: true }));
+	expect(broker.closeInputs[1]).toBe(boundClose("sdk-1", true));
 	expect(broker.closedSessionIds).toEqual(["sdk-1"]);
 });
 
@@ -1749,12 +1770,353 @@ test("an interrupted idle-fenced close replays as idle-fenced under its original
 	gateway = await openGateway(path, authority, broker);
 	await gateway.port.close({ sessionId: "sdk-1", repo, ifIdle: true });
 	expect(broker.closeKeys).toEqual([broker.closeKeys[0]!, broker.closeKeys[0]!]);
-	expect(broker.closeInputs).toEqual([
-		JSON.stringify({ sessionId: "sdk-1", ifIdle: true }),
-		JSON.stringify({ sessionId: "sdk-1", ifIdle: true }),
-	]);
+	expect(broker.closeInputs).toEqual([boundClose("sdk-1", true), boundClose("sdk-1", true)]);
 	expect(broker.closes.size).toBe(1);
 	expect(gateway.database.bindings.brokerOperation(authority, "session.close", "sdk-1")).toBeUndefined();
+});
+
+/** A port over a CLI that records every command and answers `session.list` with `sessions`. */
+function closeRecordingPort(authority: BrokerAuthority, repo: string, sessions: () => unknown) {
+	const calls: string[][] = [];
+	const cli: CliRunner = async (args) => {
+		calls.push([...args]);
+		if (args.includes("session.list")) return ok({ sessions: sessions() });
+		if (args.includes("session.close")) return ok({ closed: true });
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const port = new BrokerSessionPort({
+		database: database!,
+		authority,
+		cli,
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+	const closeInputs = () =>
+		calls
+			.filter((args) => args.includes("session.close"))
+			.map((args) => JSON.parse(args[args.indexOf("--json-input") + 1]!) as unknown);
+	return { port, calls, closeInputs };
+}
+
+test("a new close names the endpoint authority the broker lists for exactly that session", async () => {
+	const { authority, repo } = await setup();
+	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	const incarnation = "ab".repeat(32);
+	const { port, calls, closeInputs } = closeRecordingPort(authority, repo, () => [
+		{ sessionId: "sdk-other", endpointGeneration: 9, endpointIncarnation: "cd".repeat(32) },
+		{ sessionId: "sdk-1", endpointGeneration: 1797148954129, endpointIncarnation: incarnation },
+	]);
+
+	await port.close({ sessionId: "sdk-1", repo });
+
+	expect(calls[0]).toEqual([
+		"sdk",
+		"session",
+		"raw",
+		"global",
+		"--op",
+		"session.list",
+		"--json-input",
+		JSON.stringify({ resolveSessionId: "sdk-1" }),
+	]);
+	expect(closeInputs()).toEqual([
+		{ sessionId: "sdk-1", endpointGeneration: 1797148954129, endpointIncarnation: incarnation },
+	]);
+});
+
+test("a new close follows the lookup's continuation cursors to exhaustion before closing", async () => {
+	const { authority, repo } = await setup();
+	const store = required(database, "database");
+	await createOwnedSessionFixture(store, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	const closeAuthority = fakeCloseAuthority("sdk-1");
+	const calls: Array<{ op: unknown; input: unknown }> = [];
+	const port = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async (args) => {
+			const op = args[args.indexOf("--op") + 1];
+			const input = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as Record<string, unknown>;
+			calls.push({ op, input });
+			if (op === "session.list") {
+				if ("resolveSessionId" in input)
+					return ok({
+						sessions: [{ sessionId: "sdk-1", ...closeAuthority }],
+						continuationCursor: "cursor-1",
+					});
+				if (input.cursor === "cursor-1")
+					return ok({ sessions: [{ sessionId: "sdk-other" }], continuationCursor: "cursor-2" });
+				if (input.cursor === "cursor-2") return ok({ sessions: [] });
+				throw new Error(`unexpected session.list input ${JSON.stringify(input)}`);
+			}
+			if (op === "session.close") return ok({ closed: true });
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+
+	await port.close({ sessionId: "sdk-1", repo });
+
+	expect(calls).toEqual([
+		{ op: "session.list", input: { resolveSessionId: "sdk-1" } },
+		{ op: "session.list", input: { cursor: "cursor-1" } },
+		{ op: "session.list", input: { cursor: "cursor-2" } },
+		{ op: "session.close", input: { sessionId: "sdk-1", ...closeAuthority } },
+	]);
+});
+
+test("a close fails before journaling when the lookup's continuation cursor repeats", async () => {
+	const { authority, repo } = await setup();
+	const store = required(database, "database");
+	await createOwnedSessionFixture(store, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	let lookups = 0;
+	const port = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async (args) => {
+			if (!args.includes("session.list")) throw new Error(`unexpected command ${args.join(" ")}`);
+			lookups++;
+			return ok({ sessions: [], continuationCursor: "cursor-repeated" });
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+
+	await expect(port.close({ sessionId: "sdk-1", repo })).rejects.toBeInstanceOf(GjcCliError);
+	expect(lookups).toBe(2);
+	expect(store.bindings.brokerOperation(authority, "session.close", "sdk-1")).toBeUndefined();
+});
+
+test("a close is sent unbound when the broker lists no usable endpoint authority for the session", async () => {
+	const { authority, repo } = await setup();
+	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	let rows: unknown = [];
+	const { port, closeInputs } = closeRecordingPort(authority, repo, () => rows);
+	const release = () =>
+		database!.transaction((tx) =>
+			database!.bindings.releaseBrokerOperation(
+				tx,
+				authority,
+				"session.close",
+				"sdk-1",
+				database!.bindings.brokerOperation(authority, "session.close", "sdk-1")!.operationRef,
+			),
+		);
+
+	// Not indexed, a row without an incarnation, a malformed incarnation, a non-positive generation.
+	for (const listed of [
+		[],
+		[{ sessionId: "sdk-1", endpointGeneration: 4 }],
+		[{ sessionId: "sdk-1", endpointGeneration: 4, endpointIncarnation: "not-a-digest" }],
+		[{ sessionId: "sdk-1", endpointGeneration: 0, endpointIncarnation: "ab".repeat(32) }],
+		"not-a-list",
+	]) {
+		rows = listed;
+		await port.close({ sessionId: "sdk-1", repo });
+		release();
+	}
+
+	expect(closeInputs()).toEqual(Array.from({ length: 5 }, () => ({ sessionId: "sdk-1" })));
+});
+
+test("a close of a host the broker records as ended reaches no broker mutation and journals nothing", async () => {
+	const { authority, repo } = await setup();
+	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	const ended = { sessionId: "sdk-1", ...fakeCloseAuthority("sdk-1"), terminal: true, live: false };
+	let row: Record<string, unknown> = ended;
+	const { port, calls, closeInputs } = closeRecordingPort(authority, repo, () => [row]);
+
+	await port.close({ sessionId: "sdk-1", repo });
+	await port.close({ sessionId: "sdk-1", repo, ifIdle: true });
+	expect(calls.map((args) => args[5])).toEqual(["session.list", "session.list"]);
+	for (const operation of ["session.close", "session.close_if_idle"] as const)
+		expect(database!.bindings.brokerOperation(authority, operation, "sdk-1")).toBeUndefined();
+
+	// Anything short of a certain, ended host is still the broker's to close.
+	const bound = { sessionId: "sdk-1", ...fakeCloseAuthority("sdk-1") };
+	for (const live of [
+		{ ...ended, terminalUncertain: true },
+		{ ...ended, ambiguous: true },
+		{ ...ended, live: true },
+		{ ...ended, terminal: false },
+	]) {
+		row = live;
+		await port.close({ sessionId: "sdk-1", repo });
+		database!.transaction((tx) =>
+			database!.bindings.releaseBrokerOperation(
+				tx,
+				authority,
+				"session.close",
+				"sdk-1",
+				database!.bindings.brokerOperation(authority, "session.close", "sdk-1")!.operationRef,
+			),
+		);
+	}
+	expect(closeInputs()).toEqual([bound, bound, bound, bound]);
+});
+
+test("a bound close whose host rotated after the lookup is spent: the next attempt binds the new authority", async () => {
+	const { authority, repo } = await setup();
+	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	let generation = 1;
+	const incarnation = () => `${generation}`.repeat(64);
+	const closes: Array<{ key: string; input: unknown }> = [];
+	const port = new BrokerSessionPort({
+		database: database!,
+		authority,
+		cli: async (args) => {
+			if (args.includes("session.list"))
+				return ok({
+					sessions: [{ sessionId: "sdk-1", endpointGeneration: generation, endpointIncarnation: incarnation() }],
+				});
+			const input = JSON.parse(args[args.indexOf("--json-input") + 1]!) as { endpointGeneration?: number };
+			closes.push({ key: args[args.indexOf("--idempotency-key") + 1]!, input });
+			// The host rotated after the lookup: the first close names a generation that is gone.
+			if (input.endpointGeneration === 1) {
+				generation = 2;
+				return {
+					exitCode: 1,
+					stdout: JSON.stringify({ ok: false, error: { code: "endpoint_stale", outcomeCertainty: "unknown" } }),
+					stderr: "",
+				};
+			}
+			return ok({ sessionId: "sdk-1" });
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+
+	await expect(port.close({ sessionId: "sdk-1", repo })).rejects.toMatchObject({
+		details: { code: "endpoint_stale" },
+	});
+	expect(database!.bindings.brokerOperation(authority, "session.close", "sdk-1")).toBeUndefined();
+
+	await port.close({ sessionId: "sdk-1", repo });
+	expect(closes.map((close) => close.input)).toEqual([
+		{ sessionId: "sdk-1", endpointGeneration: 1, endpointIncarnation: "1".repeat(64) },
+		{ sessionId: "sdk-1", endpointGeneration: 2, endpointIncarnation: "2".repeat(64) },
+	]);
+	expect(closes[1]!.key).not.toBe(closes[0]!.key);
+	expect(database!.bindings.brokerOperation(authority, "session.close", "sdk-1")).toMatchObject({ state: "complete" });
+});
+
+test("a journaled close replays the request it recorded without looking authority up again", async () => {
+	const { authority, repo } = await setup();
+	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	database!.transaction((tx) =>
+		database!.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.close",
+			scope: "sdk-1",
+			operationRef: "gw-close-interrupted",
+			requestJson: JSON.stringify({ sessionId: "sdk-1" }),
+		}),
+	);
+	const { port, calls, closeInputs } = closeRecordingPort(authority, repo, () => [
+		{ sessionId: "sdk-1", ...fakeCloseAuthority("sdk-1") },
+	]);
+
+	await port.close({ sessionId: "sdk-1", repo });
+
+	expect(calls).toHaveLength(1);
+	expect(calls[0]![calls[0]!.indexOf("--idempotency-key") + 1]).toBe("gw-close-interrupted");
+	expect(closeInputs()).toEqual([{ sessionId: "sdk-1" }]);
+});
+
+test("an aged bare close interrupted after replacement commits replays the bound request and key from a fresh port", async () => {
+	const { path, authority, repo } = await setup();
+	const store = database!;
+	const sessionId = "sdk-1";
+	const oldKey = "gw-close-aged-bare";
+	await createOwnedSessionFixture(store, authority, { sessionId, repo, originKey: "lane/c", epoch: 0 });
+	store.transaction((tx) =>
+		store.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.close",
+			scope: sessionId,
+			operationRef: oldKey,
+			requestJson: JSON.stringify({ sessionId }),
+		}),
+	);
+	const sql = new Database(path);
+	try {
+		sql.run("UPDATE broker_operations SET created_at = ? WHERE operation_ref = ?", [
+			new Date(Date.now() - 25 * 60 * 60_000).toISOString(),
+			oldKey,
+		]);
+	} finally {
+		sql.close();
+	}
+	const first = closeRecordingPort(authority, repo, () => [{ sessionId, ...fakeCloseAuthority(sessionId) }]);
+	const transaction = store.transaction;
+	const runTransaction = transaction.bind(store);
+	let interrupted = false;
+	store.transaction = (fn) => {
+		const result = runTransaction(fn);
+		const committed = store.bindings.brokerOperation(authority, "session.close", sessionId);
+		if (committed && committed.operationRef !== oldKey) {
+			interrupted = true;
+			throw new Error("interrupted after replacement commit");
+		}
+		return result;
+	};
+	try {
+		await expect(first.port.close({ sessionId, repo })).rejects.toThrow("interrupted after replacement commit");
+	} finally {
+		store.transaction = transaction;
+	}
+	expect(interrupted).toBe(true);
+	expect(first.closeInputs()).toEqual([]);
+	const replacement = required(
+		store.bindings.brokerOperation(authority, "session.close", sessionId),
+		"replacement close",
+	);
+	expect(replacement.operationRef).not.toBe(oldKey);
+	expect(replacement).toMatchObject({ state: "pending", requestJson: boundClose(sessionId) });
+
+	store.close();
+	database = await Store.open(path);
+	const fresh = closeRecordingPort(authority, repo, () => {
+		throw new Error("replacement replay must not look up authority again");
+	});
+	await fresh.port.close({ sessionId, repo });
+	expect(fresh.calls).toHaveLength(1);
+	const replay = fresh.calls[0]!;
+	expect(replay).toContain("session.close");
+	expect(replay[replay.indexOf("--idempotency-key") + 1]).toBe(replacement.operationRef);
+	expect(replay[replay.indexOf("--json-input") + 1]).toBe(replacement.requestJson);
+	expect(fresh.closeInputs()).toEqual([JSON.parse(boundClose(sessionId))]);
+	expect(database.bindings.brokerOperation(authority, "session.close", sessionId)).toMatchObject({
+		state: "complete",
+		operationRef: replacement.operationRef,
+		requestJson: replacement.requestJson,
+	});
+});
+
+test("a failed authority lookup fails the close before any intent is journaled", async () => {
+	const { authority, repo } = await setup();
+	await createOwnedSessionFixture(database!, authority, { sessionId: "sdk-1", repo, originKey: "lane/c", epoch: 0 });
+	const calls: string[][] = [];
+	const port = new BrokerSessionPort({
+		database: database!,
+		authority,
+		cli: async (args) => {
+			calls.push([...args]);
+			return {
+				exitCode: 1,
+				stdout: JSON.stringify({ ok: false, error: { code: "unavailable", outcomeCertainty: "unknown" } }),
+				stderr: "",
+			};
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		sleep: async () => {},
+	});
+
+	await expect(port.close({ sessionId: "sdk-1", repo })).rejects.toMatchObject({
+		name: "GjcCliError",
+		details: { code: "unavailable" },
+	});
+	expect(calls).toHaveLength(1);
+	expect(calls[0]).toContain("session.list");
+	expect(database!.bindings.brokerOperation(authority, "session.close", "sdk-1")).toBeUndefined();
 });
 
 test("schema 43 migrates existing journal rows and admits the idle-fenced close kind", async () => {
@@ -1788,9 +2150,11 @@ test("schema 43 migrates existing journal rows and admits the idle-fenced close 
 		DROP TABLE broker_operations;
 		ALTER TABLE broker_operations_v42 RENAME TO broker_operations;
 		CREATE INDEX broker_operations_completed ON broker_operations(state, completed_at);
+		DROP TABLE requester_answers;
 		ALTER TABLE monitors DROP COLUMN publication_json;
-		DELETE FROM schema_migrations WHERE version >= 43;
+		DELETE FROM schema_migrations WHERE version > 42;
 	`);
+	expect(legacy.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 42 });
 	expect(() =>
 		legacy
 			.query(
@@ -1801,6 +2165,7 @@ test("schema 43 migrates existing journal rows and admits the idle-fenced close 
 	legacy.close();
 
 	database = await Store.open(path);
+	expect(database.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 	expect(database.bindings.brokerOperation(authority, "session.close", "sdk-legacy")).toMatchObject({
 		state: "pending",
 		operationRef: "gw-close-legacy",

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
 	type BrokerSession,
 	type CliResult,
@@ -117,6 +118,9 @@ export async function createOwnedSessionFixture(
 		cli: run,
 		tailRunner: new TailRunner({ stream: noRelay, repo: binding.repo }),
 	});
+	// Creation hands the host its principal credential; seed the matching delivery
+	// marker for fixtures whose binding was recorded without going through broker create.
+	database.core.metaSet(`session_principal_delivered:${binding.originKey}`, `${binding.epoch}:${binding.sessionId}`);
 	return await port.bind(binding);
 }
 
@@ -147,6 +151,14 @@ export class ScriptedSessionPort implements SessionPort {
 	readonly models: Array<{ sessionId: string; repo: string; selection: GjcModelSelection }> = [];
 	readonly serviceTiers: Array<{ sessionId: string; repo: string; tier: GjcServiceTier }> = [];
 	readonly closes: Array<{ sessionId: string; repo: string; ifIdle?: boolean }> = [];
+	readonly principalChecks: Array<{ sessionId: string; repo: string; originKey: string; epoch: number }> = [];
+	/** Injects a principal readiness failure for the next check. */
+	principalCheckFailure?: (input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}) => Error | undefined;
 	/** Per-session close attempts: errors preserve the live host; undefined succeeds. */
 	readonly closeOutcomes = new Map<string, Array<Error | undefined>>();
 	readonly statusReads: Array<{ sessionId: string; repo: string; opRef: string; relayUsed: boolean }> = [];
@@ -327,6 +339,17 @@ export class ScriptedSessionPort implements SessionPort {
 			throw new Error(`scripted saved authority unavailable for ${input.sessionId}`);
 		this.#sessionStates.set(input.sessionId, { ...state, live: true });
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+	}
+
+	async ensureSessionPrincipal(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}): Promise<void> {
+		this.principalChecks.push(input);
+		const failure = this.principalCheckFailure?.(input);
+		if (failure) throw failure;
 	}
 
 	async send(input: SessionSendInput): Promise<SendReceipt> {
@@ -1365,4 +1388,26 @@ export class ScriptedRelayStream implements SessionRelayStream {
 		if (waiter) waiter(null);
 		else this.#queue.push(null);
 	}
+}
+
+/** The endpoint authority a fake broker indexes for `sessionId`, shaped like a gjc `session.list` row's. */
+export function fakeCloseAuthority(sessionId: string): { endpointGeneration: number; endpointIncarnation: string } {
+	return { endpointGeneration: 1, endpointIncarnation: createHash("sha256").update(sessionId).digest("hex") };
+}
+
+/**
+ * Answers the port's close-authority lookup (`raw global --op session.list` with
+ * `resolveSessionId`) for a fake CLI, or returns undefined for any other command.
+ */
+export function answerCloseAuthorityLookup(args: readonly string[]): CliResult | undefined {
+	if (!args.includes("session.list")) return undefined;
+	const { resolveSessionId } = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as {
+		resolveSessionId?: string;
+	};
+	const sessions = resolveSessionId ? [{ sessionId: resolveSessionId, ...fakeCloseAuthority(resolveSessionId) }] : [];
+	return {
+		exitCode: 0,
+		stdout: JSON.stringify({ type: "broker_response", ok: true, result: { sessions } }),
+		stderr: "",
+	};
 }
