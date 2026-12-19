@@ -61,6 +61,7 @@ import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
 	isDurablePersonaHoldReason,
 	type LaneReportRow,
+	laneReportOwner,
 	resolveLaneReportOrigin,
 	terminalEvidence,
 	unresolvedTerminalReceipt,
@@ -98,7 +99,7 @@ import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
 import type { SessionPrincipal } from "./session-principal";
 import { SweepLimiter } from "./sweep-limiter";
-import { isRelayTransportFailure, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
+import { isRelayTransportFailure, RelayClosedError, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
 
 const owners = new WeakSet<Store>();
@@ -147,6 +148,24 @@ const ACTIVITY_TOUCH_MS = 1_000;
 const HOST_LOST_GRACE_MS = 30_000;
 /** Conversation platforms a lane report can be admitted into as an internal turn. */
 const PERSONA_PARENT_PLATFORMS: readonly string[] = ["discord", "slack", "telegram", "loopback"];
+
+/** A lane-report effect was fenced before the transport write; never resend or consume it. */
+class LaneReportEffectFencedError extends Error {}
+
+/** Platform metadata must establish a private destination before routing hold state into it. */
+function isPrivatePersonaDestination(origin: OriginRef): boolean {
+	if (origin.kind === "dm" || origin.kind === "loopback") return true;
+	return origin.platform === "discord" && origin.kind === "thread" && origin.threadVisibility === "private";
+}
+/** Parse a captured persona delivery origin only when it is canonical and proven private. */
+function privatePersonaDeliveryOrigin(originRefJson: string, expectedKey: string): OriginRef | undefined {
+	try {
+		const origin = validateOriginRef(JSON.parse(originRefJson) as OriginRef);
+		return originKey(origin) === expectedKey && isPrivatePersonaDestination(origin) ? origin : undefined;
+	} catch {
+		return undefined;
+	}
+}
 /** Re-steers on red PR checks before the lane settles failed (#481). */
 const AWAITING_CHECKS_RETRY_LIMIT = 2;
 /** How long a lane may wait in awaiting_checks before it settles with a timeout. */
@@ -753,6 +772,37 @@ export class WorkLaneManager {
 					? { laneParentAvailable: this.#db.work.laneParentAvailable(admission.report.parentName) }
 					: {}),
 			};
+			if (record.state === "awaiting_operator" || record.state === "stalled") {
+				const owner = runtimeAuthorizationOwner(current);
+				// Only enrich an admission proven private in this transaction. The
+				// existing sanitized public attempt fallback must not gain hold evidence.
+				// Reuse the ordinary report id only when the captured delivery origin is
+				// verified private and settlement will admit that report. A silent attempt
+				// suppresses its report when the owner is unbound, so an unbound session
+				// must take separate hold admission.
+				const reuse =
+					admission?.kind === "persona" &&
+					owner?.kind === "persona" &&
+					owner.originKey === admission.row.originKey &&
+					privatePersonaDeliveryOrigin(admission.row.originRefJson, owner.originKey) !== undefined &&
+					!admission.holdReason &&
+					checks.personaSessionBound &&
+					!checks.personaMessageExists;
+				record = this.#recordHold(tx, current.sessionKey.slice("work/task/".length), record, {
+					runtime: { ...current, ...patch, decision: current.decision },
+					report: admission?.kind === "persona" ? admission.row.body : admission?.report.body,
+					privateReportId: reuse ? current.reportId : undefined,
+				});
+				const event = record.holdEvents?.at(-1);
+				if (reuse && event?.id === current.reportId && admission?.kind === "persona")
+					admission = {
+						...admission,
+						row: { ...admission.row, body: event.body },
+						...(admission.fallbackPayload
+							? { fallbackPayload: { ...admission.fallbackPayload, text: event.body } }
+							: {}),
+					};
+			}
 			const settled = this.#db.work.workAttemptSettle(tx, opRef, expectedVersion, record, patch, admission, checks);
 			if (!settled) return undefined;
 			const prefix = `${DELIVERY_KEY_PREFIX}${opRef}:`;
@@ -769,6 +819,7 @@ export class WorkLaneManager {
 						source: "lane_report",
 					}),
 				);
+				this.#db.work.recordLaneReportSource(tx, admission.row.messageId, settled.runtime.jobId);
 			}
 			for (const payload of [settled.fallbackPayload, settled.childFallback]) {
 				if (!payload) continue;
@@ -1042,6 +1093,42 @@ export class WorkLaneManager {
 		const owner = runtime ? runtimeAuthorizationOwner(runtime) : null;
 		const rootOriginKey = owner?.kind === "persona" ? owner.originKey : (owner?.rootOriginKey ?? null);
 		return { kind: "lane", name: caller.name, rootOriginKey };
+	}
+	/** The lane's current effective owner identity derived from its latest attempt. */
+	#currentLaneOwner(name: string): WorkAuthorizationOwner | null {
+		const runtime = this.#latestRuntime(name);
+		if (!runtime) return null;
+		const owner = runtimeAuthorizationOwner(runtime);
+		if (!owner) return null;
+		return {
+			kind: "lane",
+			name,
+			rootOriginKey: owner.kind === "persona" ? owner.originKey : owner.rootOriginKey,
+		};
+	}
+	#laneOwnerMatchesCurrent(parentName: string, owner: WorkAuthorizationOwner | null): boolean {
+		if (!owner || owner.kind !== "lane" || owner.name !== parentName) return false;
+		return sameAuthorizationOwner(owner, this.#currentLaneOwner(parentName));
+	}
+	#laneReportOwnerEligible(row: LaneReportRow): boolean {
+		let owner: WorkAuthorizationOwner | null;
+		try {
+			owner = laneReportOwner(row);
+		} catch {
+			return false;
+		}
+		if (owner === null) return true;
+		return this.#laneOwnerMatchesCurrent(row.parent_name, owner);
+	}
+	#laneReportBlockedReason(row: LaneReportRow): "source_disposed" | "owner_mismatch" | undefined {
+		if (this.#db.work.laneReportChildDisposed(row.child_name)) return "source_disposed";
+		if (!this.#laneReportOwnerEligible(row)) return "owner_mismatch";
+		return undefined;
+	}
+	#invalidateLaneReport(row: LaneReportRow, reason: string): boolean {
+		const changed = this.#reportMutation((tx) => this.#db.work.laneReportInvalidateUnsent(tx, row.report_id));
+		if (changed) this.#logLaneReportTransition(row, row.state, "undeliverable", reason);
+		return changed;
 	}
 	#assertNoNestedCycle(childName: string, parentName: string): void {
 		const visited = new Set<string>();
@@ -1913,7 +2000,8 @@ export class WorkLaneManager {
 				throw isBrokerUnavailable(error) ? bindFailed(error) : error;
 			});
 		} catch (error) {
-			if (bindAttemptStarted) this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error));
+			if (bindAttemptStarted)
+				this.#holdFailedBind(input.name, bindFailureCause ?? workBindFailureCause(error), context.authorizationOwner);
 			if (createdWorktree && bindAttemptStarted) {
 				console.error(`worktree_creation_retained name=${input.name} reason=session_bind_may_reference_worktree`);
 			} else if (createdWorktree) {
@@ -2017,6 +2105,7 @@ export class WorkLaneManager {
 			if (notSubmitted) throw workError("work send rejected", "send_rejected", notSubmitted);
 			throw workError("work send acceptance uncertain", "send_acceptance_uncertain", runtime);
 		}
+		if (this.#wakeReportFenced(runtime)) await this.#fenceWakeWrite(observer, runtime);
 		let accepted = false;
 		let rejected = false;
 		let refusalCode: string | undefined;
@@ -2024,6 +2113,7 @@ export class WorkLaneManager {
 		let transportUnavailableError = false;
 		let writeStarted = false;
 		let sizeRejected = false;
+		let wakeFence = false;
 		const standing = this.#activeDirectives(runtime);
 		this.#writeDelivery(opRef, standing, { state: "pending", provenance: "initial", clientRef: opRef });
 		try {
@@ -2035,6 +2125,10 @@ export class WorkLaneManager {
 				opRef,
 				text: baseText,
 				beforeWrite: () => {
+					if (this.#wakeReportFenced(runtime)) {
+						wakeFence = true;
+						throw new RelayClosedError(runtime.sessionId, "lane report source disposed", false);
+					}
 					writeStarted = true;
 				},
 				onPayloadTooLarge: () => {
@@ -2052,6 +2146,7 @@ export class WorkLaneManager {
 			try {
 				receipt = await this.#port.send(suffix ? { ...request, text: baseText + suffix } : request);
 			} catch (error) {
+				if (wakeFence) await this.#fenceWakeWrite(observer, runtime);
 				if (!suffix || writeStarted || !sizeRejected || !(error instanceof RelayPayloadTooLargeError)) throw error;
 				sizeRejected = false;
 				this.#live();
@@ -2243,8 +2338,7 @@ export class WorkLaneManager {
 					terminal =
 						result.operationRef === opRef &&
 						(result.status.clientRef === undefined || result.status.clientRef === opRef) &&
-						(result.status.status === "terminal_ok" || result.status.status === "failed") &&
-						result.status.receiptState === "present";
+						hasTerminalReceipt(result.status);
 				} catch {
 					/* Liveness must independently prove absence below. */
 				}
@@ -2268,8 +2362,23 @@ export class WorkLaneManager {
 					at: this.#at(),
 					priorState: "awaiting_operator" as const,
 				};
-				if (!job.disposition && input.dryRun !== true)
-					this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+				if (input.dryRun !== true) {
+					if (!job.disposition)
+						this.#putJob(name, { ...job, state: "disposed", disposition, updatedAt: disposition.at }, tx);
+					// Pending hold notices and attempt reports linked to this lane must
+					// not dispatch later around a disposed lane after its owner rebinds.
+					const reportIds = [
+						...new Set([
+							...job.attempts.map((attempt) => workAttemptReportId(this.#db.instanceId, job.jobId, attempt.opRef)),
+							...(job.holdEvents ?? []).map((event) => event.id),
+							...(job.holdReportIds ?? []),
+							...this.#db.work.laneReportIdsForJob(job.jobId),
+						]),
+					];
+					if (reportIds.length > 0) this.#db.inbox.cancelPendingLaneReports(tx, reportIds);
+					for (const row of this.#db.work.laneReportsByChild(name))
+						this.#db.work.laneReportInvalidateUnsent(tx, row.report_id);
+				}
 				return { jobId: job.jobId, eligible: true, dryRun: input.dryRun === true, disposition };
 			});
 		});
@@ -3645,7 +3754,11 @@ export class WorkLaneManager {
 				facts?.checkStatus && !continuesChecksCycle && laneChecks === undefined
 					? { ...facts, checkStatus: undefined }
 					: facts;
-
+			// Untrusted check names never enter the private owner hold report.
+			const holdFacts =
+				reportFacts?.checkStatus?.status === "red" && (job.state === "awaiting_operator" || job.state === "stalled")
+					? { ...reportFacts, checkStatus: { ...reportFacts.checkStatus, failingChecks: [] } }
+					: reportFacts;
 			const text = silent
 				? status
 					? reportText(
@@ -3667,7 +3780,7 @@ export class WorkLaneManager {
 						reason,
 						runtime.opRef,
 						output,
-						reportFacts,
+						holdFacts,
 						runtime.terminal?.status,
 						false,
 						runtime.terminal?.refusalCode,
@@ -3964,7 +4077,16 @@ export class WorkLaneManager {
 		const parent = runtime && !silentAttempt ? runtime.parent : null;
 		const text = checksReportText(name, cycle, outcome, facts);
 		const reportRef = newOpRef(`checks-${name.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`);
-		const effects = this.#admitJobReport(name, settled, parent, text, reportRef, at);
+		// Both the diagnostic escalation and ordinary report contain CI-controlled names.
+		// Build the owner prompt independently from typed cycle facts.
+		const holdReason =
+			outcome.kind === "failed"
+				? `awaiting_checks failed: checks=red after ${cycle.retries} re-steers; pr=${cycle.prNumber ?? "unknown"} head=${cycle.headSha.slice(0, 12)}`
+				: undefined;
+		const effects = this.#admitJobReport(name, settled, parent, text, reportRef, at, undefined, {
+			hold: { holdReason },
+			suppressOnAdmittedHold: true,
+		});
 		console.error(
 			`awaiting_checks_settled jobId=${job.jobId} pr=${cycle.prNumber} outcome=${outcome.kind}${outcome.kind === "passed" ? "" : ` reason=${outcome.reason}`}`,
 		);
@@ -4014,11 +4136,23 @@ export class WorkLaneManager {
 		reportRef: string,
 		at: string,
 		tx?: WriteTx,
+		options: {
+			hold?: { holdReason?: string; runtime?: WorkAttemptRuntime };
+			suppressOnAdmittedHold?: boolean;
+		} = {},
 	): ChecksReportEffects {
 		const reportId = workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
 		const deliveryId = workAttemptDeliveryId(this.#db.instanceId, job.jobId, reportRef);
 		const admit = (tx: WriteTx): ChecksReportEffects => {
-			this.#putJob(name, job, tx);
+			this.#putJob(name, job, tx, options.hold);
+			// A privately admitted intervention replaces this internal checks
+			// report. Preserve existing sanitized fallback behavior otherwise.
+			if (
+				options.suppressOnAdmittedHold &&
+				(job.state === "awaiting_operator" || job.state === "stalled") &&
+				parseLaneJobRecord(this.#db.work.laneJobJson(job.jobId)!).holdEvents?.at(-1)?.routing === "admitted"
+			)
+				return {};
 			if (parent?.kind === "persona") {
 				const refused =
 					Boolean(this.#options.personaHold?.(parent.originKey)) ||
@@ -4034,6 +4168,7 @@ export class WorkLaneManager {
 							source: "lane_report",
 						}),
 					);
+					this.#db.work.recordLaneReportSource(tx, reportId, job.jobId);
 					return { persona: parent.originKey };
 				}
 				return { fallback: this.#enqueueFallback(tx, reportRef, parent.origin, text, deliveryId) };
@@ -4077,28 +4212,272 @@ export class WorkLaneManager {
 		});
 		return payload;
 	}
-	#putJob(name: string, job: LaneJobRecord, tx?: WriteTx): void {
-		const write = (inner: WriteTx) =>
-			this.#db.work.putLaneJob(inner, { ...job, laneKey: laneJobIdentity(name).laneKey, json: JSON.stringify(job) });
+	#putJob(
+		name: string,
+		job: LaneJobRecord,
+		tx?: WriteTx,
+		hold: {
+			holdReason?: string;
+			runtime?: WorkAttemptRuntime;
+			capturedOwner?: WorkAuthorizationOwner | null;
+		} = {},
+	): void {
+		const write = (inner: WriteTx) => {
+			const record = this.#recordHold(inner, name, job, hold);
+			this.#db.work.putLaneJob(inner, {
+				...record,
+				laneKey: laneJobIdentity(name).laneKey,
+				json: JSON.stringify(record),
+			});
+		};
 		if (tx) write(tx);
 		else this.#db.transaction(write);
 	}
+	/** A state edge, its private owner admission and routing receipt share one commit. */
+	#recordHold(
+		tx: WriteTx,
+		name: string,
+		job: LaneJobRecord,
+		{
+			runtime,
+			report,
+			privateReportId,
+			holdReason,
+			capturedOwner,
+		}: {
+			runtime?: WorkAttemptRuntime;
+			report?: string;
+			privateReportId?: string;
+			holdReason?: string;
+			capturedOwner?: WorkAuthorizationOwner | null;
+		},
+	): LaneJobRecord {
+		const json = this.#db.work.laneJobJson(job.jobId);
+		const previous = json === undefined ? undefined : parseLaneJobRecord(json);
+		const history = previous?.holdEvents ?? job.holdEvents ?? [];
+		const priorTracked =
+			previous?.holdReportIds ??
+			job.holdReportIds ??
+			history.filter((event) => event.routing === "admitted").map((event) => event.id);
+		const retainedSeed = history.length ? { ...job, holdEvents: history } : job;
+		const retained = priorTracked.length ? { ...retainedSeed, holdReportIds: priorTracked } : retainedSeed;
+		if (job.state !== "awaiting_operator" && job.state !== "stalled") return retained;
+		const last = job.attempts.at(-1);
+		const existing = previous?.state === job.state ? history.at(-1) : undefined;
+		if (previous?.state === job.state) {
+			// Recovery or settlement may backfill a pre-upgrade open attempt.
+			// Never announce completed historical holds or unrelated attempts.
+			const prior = previous.attempts.at(-1);
+			const legacyNoAttemptHold =
+				!runtime &&
+				last === undefined &&
+				existing === undefined &&
+				history.length === 0 &&
+				job.state === "awaiting_operator" &&
+				previous.attempts.length === 0;
+			if (!legacyNoAttemptHold) {
+				if (!runtime || runtime.opRef !== last?.opRef) return retained;
+				if (existing ? existing.opRef !== runtime.opRef : prior?.opRef !== runtime.opRef || prior.endedAt !== undefined)
+					return retained;
+			}
+		}
+		runtime ??= last ? this.#attemptByOpRef(last.opRef) : undefined;
+		const owner = existing ? existing.owner : runtime ? runtimeAuthorizationOwner(runtime) : (capturedOwner ?? null);
+		const sequence = existing?.sequence ?? (history.at(-1)?.sequence ?? 0) + 1;
+		const reportRef = `hold-${createHash("sha256")
+			.update(JSON.stringify([last?.opRef ?? null, job.state, sequence]))
+			.digest("hex")}`;
+		const id = existing?.id ?? privateReportId ?? workAttemptReportId(this.#db.instanceId, job.jobId, reportRef);
+		const execution =
+			runtime?.turnEndObservedAt || hasTerminalReceipt(runtime?.terminal?.status)
+				? ("ended" as const)
+				: runtime?.terminal?.reasonCode === "send_rejected" &&
+						runtime.terminal.refusalCode === "busy" &&
+						!hasAcceptanceEvidence(runtime)
+					? ("not_admitted" as const)
+					: ("unproven" as const);
+		const observationActive = last !== undefined && last.endedAt === undefined;
+		const reason = utf8Prefix(
+			sanitizeDiagnostic(holdReason ?? job.escalations.at(-1) ?? `lane entered ${job.state}`),
+			512,
+		);
+		const nextAction =
+			execution === "unproven"
+				? "Reconcile execution and external effects with the owner. Do not replay, resume or take over this checkout without execution-end proof."
+				: "Owner: inspect the blocker and verified artifacts; resolve it before an explicit resume. This event grants no replay or takeover authority.";
+		const text = utf8Prefix(
+			`[lane ${name}] ${job.state}: Automatic continuation stopped.\nReason: ${reason}\nOwner: ${owner?.kind === "persona" ? owner.originKey : owner?.kind === "lane" ? owner.name : "missing"}\nExecution: ${execution}; observation ${observationActive ? "active" : "inactive"}.\nNext safe action: ${nextAction}${report ? `\nAttempt: ${report}` : ""}`,
+			2048,
+		);
+		if (existing)
+			return {
+				...retained,
+				holdEvents: [
+					...history.slice(0, -1),
+					{ ...existing, reason, body: text, execution, observationActive, nextAction },
+				],
+			};
+		let routing: "admitted" | "no_target" = privateReportId ? "admitted" : "no_target";
+		let laneOwnerMatches = false;
+		let laneParentState: LaneJobRecord["state"] | undefined;
+		if (owner?.kind === "lane" && this.#db.work.laneParentAvailable(owner.name)) {
+			try {
+				laneParentState = this.#job(owner.name)?.state;
+				if (laneParentState !== undefined) laneOwnerMatches = this.#laneOwnerMatchesCurrent(owner.name, owner);
+			} catch {
+				laneOwnerMatches = false;
+				laneParentState = undefined;
+			}
+		}
+		if (
+			!privateReportId &&
+			owner?.kind === "persona" &&
+			!this.#options.personaHold?.(owner.originKey) &&
+			this.#db.bindings.getSessionRecord(owner.originKey)
+		) {
+			const target = parseOriginKey(owner.originKey);
+			if (target && PERSONA_PARENT_PLATFORMS.includes(target.platform)) {
+				const parent = runtime?.parent;
+				const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
+				let deliveryOrigin: OriginRef = matchingParent?.origin ?? target;
+				if (!matchingParent) {
+					const stored = this.#db.bindings.getOriginByKey(owner.originKey);
+					if (stored) {
+						try {
+							const admitted = validateOriginRef(stored as unknown as OriginRef);
+							if (originKey(admitted) === owner.originKey) deliveryOrigin = admitted;
+						} catch {
+							/* Unreadable stored metadata cannot establish a private destination. */
+						}
+					}
+				}
+				// Hold state may leave the private owner only when the platform contract proves it private.
+				if (isPrivatePersonaDestination(deliveryOrigin)) {
+					workAssert(
+						this.#db.inbox.enqueue(tx, {
+							messageId: id,
+							originKey: owner.originKey,
+							originRefJson: resolveLaneReportOrigin(matchingParent, JSON.stringify(deliveryOrigin)),
+							body: text,
+							receivedAt: job.updatedAt,
+							source: "lane_report",
+						}),
+					);
+					this.#db.work.recordLaneReportSource(tx, id, job.jobId);
+					routing = "admitted";
+				}
+			}
+		} else if (
+			!privateReportId &&
+			owner?.kind === "lane" &&
+			laneOwnerMatches &&
+			laneParentState !== undefined &&
+			!["awaiting_operator", "stalled"].includes(laneParentState)
+		) {
+			// Private control evidence never falls back to the root's public chat.
+			this.#db.work.laneReportInsert(
+				tx,
+				{
+					reportId: id,
+					parentName: owner.name,
+					childName: name,
+					childOpRef: reportRef,
+					body: text,
+					root: null,
+					owner,
+				},
+				job.updatedAt,
+			);
+			routing = "admitted";
+		}
+		const event: NonNullable<LaneJobRecord["holdEvents"]>[number] = {
+			id,
+			sequence,
+			opRef: last?.opRef ?? null,
+			at: job.updatedAt,
+			state: job.state,
+			reason,
+			body: text,
+			owner,
+			execution,
+			observationActive,
+			nextAction,
+			routing,
+			...(routing === "no_target"
+				? { routingFailure: owner ? ("owner_unavailable" as const) : ("owner_missing" as const) }
+				: {}),
+		};
+		if (routing === "admitted" && !privateReportId)
+			queueMicrotask(() => {
+				// A rollback must not nudge an uncommitted event. Inbox/lane report
+				// recovery remains authoritative if this best-effort nudge is lost.
+				if (this.#stopped) return;
+				const saved = this.#db.work.laneJobJson(job.jobId);
+				if (!saved) return;
+				const current = parseLaneJobRecord(saved);
+				if (
+					(current.state !== "awaiting_operator" && current.state !== "stalled") ||
+					!current.holdEvents?.some((entry) => entry.id === id)
+				)
+					return;
+				void this.#dispatchChecksEffects(
+					owner?.kind === "persona"
+						? { persona: owner.originKey }
+						: owner?.kind === "lane"
+							? { laneParent: owner.name }
+							: {},
+				).catch(() => {
+					console.error(`work_hold_nudge_failed reportId=${id}`);
+				});
+			});
+		return this.#withOutstandingHoldReports(
+			retained,
+			[...history, event].slice(-32),
+			priorTracked,
+			routing === "admitted" ? id : undefined,
+		);
+	}
+	#withOutstandingHoldReports(
+		retained: LaneJobRecord,
+		holdEvents: NonNullable<LaneJobRecord["holdEvents"]>,
+		candidates: readonly string[],
+		admittedId: string | undefined,
+	): LaneJobRecord {
+		const ids = [...new Set(candidates)];
+		const outstanding = [
+			...new Set([...this.#db.inbox.cancelableLaneReportIds(ids), ...this.#db.work.cancelableLaneReportIds(ids)]),
+		];
+		// A report admitted later in the same transaction is not visible to the
+		// cancelable-row lookup yet, so retain its id unconditionally.
+		if (admittedId !== undefined && !outstanding.includes(admittedId)) outstanding.push(admittedId);
+		const { holdReportIds: _previous, ...base } = retained;
+		return {
+			...base,
+			holdEvents,
+			...(outstanding.length > 0 ? { holdReportIds: outstanding } : {}),
+		};
+	}
 	/** A persisted job with no attempt must not stay falsely `running` after a failed bind. */
-	#holdFailedBind(name: string, cause: string): void {
+	#holdFailedBind(name: string, cause: string, capturedOwner?: WorkAuthorizationOwner | null): void {
 		try {
 			const current = this.#job(name);
 			if (!current || current.attempts.length > 0) return;
 			if (current.state === "done" || current.state === "aborted" || current.state === "disposed") return;
 			const at = this.#at();
-			this.#putJob(name, {
-				...current,
-				state: "awaiting_operator",
-				updatedAt: at,
-				escalations: [
-					...current.escalations,
-					`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
-				].slice(-32),
-			});
+			this.#putJob(
+				name,
+				{
+					...current,
+					state: "awaiting_operator",
+					updatedAt: at,
+					escalations: [
+						...current.escalations,
+						`${at} bind hold: work lane bind failed (cause: ${cause}); worktree retained; resume explicitly with work.start resume=true`,
+					].slice(-32),
+				},
+				undefined,
+				{ capturedOwner },
+			);
 		} catch (error) {
 			console.error(
 				`work_bind_hold_write_failed name=${name} reason=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
@@ -4124,6 +4503,11 @@ export class WorkLaneManager {
 					}
 				}
 				if (["consumed", "fallback", "undeliverable"].includes(row.state)) continue;
+				const blockedReason = this.#laneReportBlockedReason(row);
+				if (blockedReason) {
+					const invalidated = this.#invalidateLaneReport(row, blockedReason);
+					if (invalidated || blockedReason === "owner_mismatch") continue;
+				}
 				if (unavailable || !job) {
 					await this.#resolveUnavailableLaneReport(row);
 					continue;
@@ -4324,6 +4708,11 @@ export class WorkLaneManager {
 	}
 
 	async #claimAndSteerLaneReport(row: LaneReportRow, job: LaneJobRecord, runtime: WorkAttemptRuntime): Promise<void> {
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		if (!this.#steerAdmissible(row.parent_name, runtime)) return;
 		const claimSeq = row.claim_seq + 1;
 		const clientRef = laneSteerClientRef(row.report_id, claimSeq);
@@ -4336,6 +4725,11 @@ export class WorkLaneManager {
 	}
 
 	async #replayLaneSteer(row: LaneReportRow, job: LaneJobRecord): Promise<void> {
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		const runtime = this.#attemptByOpRef(row.claim_target_op_ref);
 		if (!runtime) {
 			if (this.#reportMutation((tx) => this.#db.work.laneReportHold(tx, row.report_id, "steer_acceptance_uncertain")))
@@ -4349,16 +4743,33 @@ export class WorkLaneManager {
 
 	async #sendLaneSteer(row: LaneReportRow, job: LaneJobRecord, runtime: WorkAttemptRuntime): Promise<void> {
 		const clientRef = row.claim_ref!;
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		try {
 			await this.#port.steer({
 				sessionId: runtime.sessionId,
 				repo: job.lane.worktreePath,
 				text: this.#laneReportText(row),
 				clientRef,
+				beforeWrite: () => {
+					const fencedReason = this.#laneReportBlockedReason(row);
+					if (fencedReason) {
+						this.#invalidateLaneReport(row, fencedReason);
+						throw new LaneReportEffectFencedError();
+					}
+					const current = this.#db.work.laneReportGet(row.report_id);
+					if (!current || (current.state !== "claimed" && current.state !== "held") || current.claim_ref !== clientRef)
+						throw new LaneReportEffectFencedError();
+					if (!this.#steerAdmissible(row.parent_name, runtime)) throw new LaneReportEffectFencedError();
+				},
 			});
 			if (this.#reportMutation((tx) => this.#db.work.laneReportConsume(tx, row.report_id, clientRef)))
 				this.#logLaneReportTransition(row, row.state, "consumed", "steer_accepted");
 		} catch (error) {
+			if (error instanceof LaneReportEffectFencedError) return;
 			if (definitiveSteerRefusal(error)) {
 				if (safeRefusal(error) === "session_not_found") {
 					if (
@@ -4375,7 +4786,46 @@ export class WorkLaneManager {
 		}
 	}
 
+	/** Recheck the linked wake report's source at the pre-write boundary. */
+	#wakeReportFenced(runtime: WorkAttemptRuntime): boolean {
+		if (runtime.wakeReportId === null) return false;
+		const row = this.#db.work.laneReportGet(runtime.wakeReportId);
+		if (!row) return true;
+		return this.#db.work.laneReportChildDisposed(row.child_name);
+	}
+	#resolveFencedWake(runtime: WorkAttemptRuntime): void {
+		const current = this.#db.work.workAttemptGet(runtime.opRef);
+		if (!current || current.settledAt !== null) return;
+		const at = this.#at();
+		const job = closeAttempt({
+			record: this.#job(runtime.sessionKey.slice("work/task/".length), true)!,
+			opRef: runtime.opRef,
+			endState: "failed",
+			errorCode: "send_rejected",
+			endedAt: at,
+		});
+		const output =
+			current.output.disposition === "pending"
+				? { ...current.output, disposition: "unavailable" as const, nextReadAt: null }
+				: current.output;
+		this.#settleAttempt(runtime.opRef, current.version, job, {
+			terminal: { kind: "local", observedAt: at, reasonCode: "send_rejected" },
+			output,
+			decision: "wake_unaccepted",
+			settledAt: at,
+		});
+	}
+	async #fenceWakeWrite(observer: Observer, runtime: WorkAttemptRuntime): Promise<never> {
+		this.#resolveFencedWake(runtime);
+		await this.#releaseSettledObserver(observer);
+		throw workError("work send rejected", "send_rejected", this.#db.work.workAttemptGet(runtime.opRef) ?? runtime);
+	}
 	async #wakeLaneReport(row: LaneReportRow, job: LaneJobRecord): Promise<void> {
+		const blockedReason = this.#laneReportBlockedReason(row);
+		if (blockedReason) {
+			this.#invalidateLaneReport(row, blockedReason);
+			return;
+		}
 		// Leave the report queued until recovery durably reports a failed start.
 		if (job.completionCheck?.pendingResteer) return;
 		let claimed = row;
@@ -4662,6 +5112,7 @@ export class WorkLaneManager {
 		});
 	}
 	async #recover(): Promise<void> {
+		this.#db.reconcileLaneReportSources();
 		this.#recoverAnswers();
 		for (const row of this.#db.work.laneJobRows()) {
 			if (this.#stopped) return;
@@ -4686,7 +5137,27 @@ export class WorkLaneManager {
 						return undefined;
 					}
 				}
-				if (!job || !open || this.#db.work.workAttemptGet(open.opRef)) return undefined;
+				// Pre-upgrade failed-bind holds have no attempt to observe. Give the
+				// active job one idempotent no_target receipt without inventing an owner.
+				if (job?.state === "awaiting_operator" && job.attempts.length === 0 && !job.holdEvents?.length) {
+					this.#putJob(name, job);
+					return;
+				}
+				if (!job || !open) return;
+				const runtime = this.#db.work.workAttemptGet(open.opRef);
+				if (runtime) {
+					// A held attempt may remain observable indefinitely without settling.
+					if (
+						(job.state === "awaiting_operator" || job.state === "stalled") &&
+						!job.holdEvents?.length &&
+						runtime.settledAt === null &&
+						runtime.jobId === job.jobId &&
+						runtime.sessionKey === workSessionKey(name) &&
+						runtime.sessionId === open.sessionId
+					)
+						this.#putJob(name, job, undefined, { runtime });
+					return;
+				}
 				this.#prepareAttempt(
 					makeRuntime(
 						this.#db,
@@ -5408,13 +5879,13 @@ function safeStatus(status: PromptStatusBody): PromptStatusBody {
 		};
 	return result;
 }
+function hasTerminalReceipt(status?: PromptStatusBody): boolean {
+	return (status?.status === "terminal_ok" || status?.status === "failed") && status.receiptState === "present";
+}
+
 /** Called only after #query has validated the operation and client reference. */
 function provesAcceptance(status: PromptStatusBody): boolean {
-	return (
-		status.status === "accepted" ||
-		status.status === "in_flight" ||
-		((status.status === "terminal_ok" || status.status === "failed") && status.receiptState === "present")
-	);
+	return status.status === "accepted" || status.status === "in_flight" || hasTerminalReceipt(status);
 }
 
 /** Bound the leading excerpt without splitting a Unicode scalar. */
@@ -5547,14 +6018,12 @@ export function reportText(
 		const checkStatus = facts.checkStatus;
 		factsLines.push(`pr=${checkStatus.prNumber}`);
 		const checkStr =
-			checkStatus.status === "green"
-				? "checks=green"
-				: checkStatus.status === "red"
-					? `checks=red(${checkStatus.failingChecks
-							.slice(0, 3)
-							.map((name) => utf8Prefix(name, 96))
-							.join(",")})`
-					: "checks=pending";
+			checkStatus.status === "red" && checkStatus.failingChecks.length
+				? `checks=red(${checkStatus.failingChecks
+						.slice(0, 3)
+						.map((name) => utf8Prefix(name, 96))
+						.join(",")})`
+				: `checks=${checkStatus.status}`;
 		factsLines.push(checkStr);
 		factsLines.push(`prHead=${checkStatus.headSha.slice(0, 12)}`);
 	}

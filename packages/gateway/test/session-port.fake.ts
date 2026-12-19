@@ -381,6 +381,7 @@ export class ScriptedSessionPort implements SessionPort {
 	}
 
 	async steer(input: SessionSteerInput): Promise<void> {
+		input.beforeWrite?.();
 		this.steers.push(input);
 		await this.onSteer?.(input, this);
 	}

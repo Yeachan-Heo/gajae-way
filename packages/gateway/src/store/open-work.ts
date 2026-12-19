@@ -93,6 +93,7 @@ export interface OpenLaneJob {
 	readonly worktreePath: string;
 	readonly state: string;
 	readonly openAttempts: LaneJobRecord["attempts"];
+	readonly holdEvents?: LaneJobRecord["holdEvents"];
 	readonly cutoverId?: string;
 }
 
@@ -241,6 +242,7 @@ export function collectOpenWork(read: OpenWorkRead, options: { scope: OpenWorkSc
 				worktreePath: record.lane.worktreePath,
 				state: record.state,
 				openAttempts,
+				...(record.holdEvents ? { holdEvents: record.holdEvents } : {}),
 				...optionalCutoverId(row.cutover_id),
 			});
 		}

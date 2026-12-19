@@ -598,6 +598,35 @@ export class InboxGroup {
 		);
 	}
 
+	/** Durable steer send intent: stamped at the pre-write fence so disposal cannot cancel a write that may have landed. */
+	markSteerSendAttempted(
+		tx: WriteTx,
+		input: {
+			readonly messageId: string;
+			readonly originKey: string;
+			readonly opRef: string;
+			readonly at?: string;
+		},
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					"UPDATE inbound_messages SET send_attempted_at = COALESCE(send_attempted_at, ?) WHERE message_id = ? AND origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND turn_op_ref = ?",
+				)
+				.run(tx, input.at ?? new Date().toISOString(), input.messageId, input.originKey, input.opRef).changes === 1
+		);
+	}
+
+	sendAttemptedForMessage(messageId: string, originKey: string): string | undefined {
+		return (
+			(
+				this.#db
+					.prepare("SELECT send_attempted_at FROM inbound_messages WHERE message_id = ? AND origin_key = ?")
+					.get(messageId, originKey) as { send_attempted_at: string | null } | null
+			)?.send_attempted_at ?? undefined
+		);
+	}
+
 	/**
 	 * Conversation-context ids a sent op owns: those its prompt claimed, its
 	 * trigger, and every steer attributed to it (with the original id of an edit).
@@ -817,7 +846,7 @@ export class InboxGroup {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE inbound_messages SET turn_role = NULL, turn_epoch = NULL, turn_state = NULL, turn_op_ref = NULL WHERE message_id = ? AND state = 'pending' AND turn_role = 'steer' AND turn_state = 'bound' AND turn_op_ref = ?",
+					"UPDATE inbound_messages SET turn_role = NULL, turn_epoch = NULL, turn_state = NULL, turn_op_ref = NULL, send_attempted_at = NULL, send_context_json = NULL WHERE message_id = ? AND state = 'pending' AND turn_role = 'steer' AND turn_state = 'bound' AND turn_op_ref = ?",
 				)
 				.run(tx, messageId, opRef).changes === 1
 		);
@@ -1072,6 +1101,56 @@ export class InboxGroup {
 					.get() as { n: number } | null
 			)?.n ?? 0
 		);
+	}
+
+	/** Pending lane-report rows whose trigger or steer has not been sent and is not quarantined. */
+	pendingUnsubmittedLaneReportIds(): readonly string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT i.message_id FROM inbound_messages i
+					WHERE i.source = 'lane_report' AND i.state = 'pending'
+						AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
+						AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+					ORDER BY i.rowid`,
+				)
+				.all() as Array<{ message_id: string }>
+		).map((row) => row.message_id);
+	}
+
+	/**
+	 * Lane-report rows still eligible for disposal cancellation: unbound rows and
+	 * bound triggers or steers whose send intent was never stamped.
+	 */
+	cancelableLaneReportIds(messageIds: readonly string[]): readonly string[] {
+		const ids = [...new Set(messageIds)];
+		if (ids.length === 0) return [];
+		const placeholders = ids.map(() => "?").join(", ");
+		return (
+			this.#db
+				.prepare(
+					`SELECT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+				)
+				.all(...ids) as Array<{ message_id: string }>
+		).map((row) => row.message_id);
+	}
+
+	/**
+	 * Persistently cancels pending lane-report rows for a disposed lane's hold
+	 * reports and attempt reports, including triggers or steers already bound by a
+	 * persona consumer that has not yet stamped send intent. Marking them done and
+	 * finishing any unsubmitted bound row removes them from pending-origin
+	 * recovery and inbox dispatch and makes bindTurn/markSendAttempted/steer fences reject them.
+	 */
+	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
+		const ids = [...new Set(messageIds)];
+		if (ids.length === 0) return 0;
+		const placeholders = ids.map(() => "?").join(", ");
+		return this.#db
+			.prepare(
+				`UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+			)
+			.run(tx, ...ids).changes;
 	}
 
 	/** Retains history/dedupe and a no-delivery receipt without inventing a dispatched turn. */

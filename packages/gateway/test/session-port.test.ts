@@ -2513,6 +2513,53 @@ test("a relay that dies before the steer reply is ambiguity, never a definitive 
 	expect(isDefinitiveSteerRejection(failure)).toBe(false);
 });
 
+test("steer runs its local fence after attachment and writes nothing when fenced", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo: "/tmp/repo",
+		originKey: "steer-fence",
+		epoch: 0,
+	});
+	const relay = scriptedRelay(() => ({ ok: true, result: { accepted: true } }));
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("steer must not spawn a CLI");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo: join(home, "workspace") }),
+	});
+	const events: string[] = [];
+	const attach = port.attachTail.bind(port);
+	port.attachTail = async (input) => {
+		const handle = await attach(input);
+		events.push("attached");
+		return handle;
+	};
+	let failure: unknown;
+	try {
+		await port.steer({
+			sessionId: "sdk-1",
+			repo: "/tmp/repo",
+			text: "input",
+			clientRef: "expected-ref",
+			beforeWrite: () => {
+				events.push("beforeWrite");
+				throw new Error("fenced");
+			},
+		});
+	} catch (error) {
+		failure = error;
+	}
+	expect(failure).toBeInstanceOf(Error);
+	expect((failure as Error).message).toBe("fenced");
+	expect(events).toEqual(["attached", "beforeWrite"]);
+	expect(relay.requests).toEqual([]);
+});
+
 test("send distinguishes an explicit model refusal from a transport error with the same code", async () => {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
 	database = await Store.open(join(home, "gateway.db"));
