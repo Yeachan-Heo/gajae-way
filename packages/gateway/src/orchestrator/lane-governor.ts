@@ -733,8 +733,20 @@ export class LaneGovernor {
 									return skipped;
 								}
 							}
+							let worktreeRegistered: boolean;
+							try {
+								worktreeRegistered = !(await worktreeIsUnregistered(repositoryPath, worktreePath, env));
+							} catch (error) {
+								this.#log(
+									`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+									"error",
+								);
+								return skipped;
+							}
 							const restoreQuarantine = async (): Promise<void> => {
-								if (quarantineInfo === undefined || existsSync(worktreePath)) return;
+								// Restoring without a Git worktree registration would leave a
+								// checkout whose .git pointer is dangling; never do that.
+								if (!worktreeRegistered || quarantineInfo === undefined || existsSync(worktreePath)) return;
 								try {
 									await rename(quarantinePath, worktreePath);
 								} catch (error) {
@@ -746,40 +758,73 @@ export class LaneGovernor {
 							};
 							// Positive writer exclusion and a fresh content/index revalidation
 							// are required before crash-finalization deletes quarantined bytes.
-							if (!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath))) {
+							if (
+								!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath, [
+									worktreePath,
+									quarantinePath,
+								]))
+							) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
 								await restoreQuarantine();
 								return skipped;
 							}
 							if (quarantineInfo !== undefined) {
 								const quarantineBudget = new ReclaimWorktreeBudget();
-								const quarantineCleanliness = await independentWorktreeCleanliness(
-									quarantinePath,
-									repositoryPath,
-									quarantineBudget,
-								);
-								if (quarantineCleanliness.status === "error") {
-									this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
-									await restoreQuarantine();
-									return skipped;
-								}
-								if (quarantineCleanliness.status === "exhausted") {
-									this.#log(
-										`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${quarantineCleanliness.detail}`,
-										"warn",
+								if (!worktreeRegistered) {
+									// Crash after `git worktree remove` removed the admin registration but
+									// before the quarantined bytes were deleted: the .git pointer is gone,
+									// so Git cleanliness cannot run. Finish the already-proven clean
+									// reclaim only when the raw bytes still match the persisted HEAD.
+									const bytes = await quarantinedWorktreeBytesMatchCommit(
+										quarantinePath,
+										repositoryPath,
+										reclaimIntent.headSha,
+										quarantineBudget,
 									);
-									await restoreQuarantine();
-									return skipped;
-								}
-								if (quarantineCleanliness.status === "dirty") {
-									this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-									await restoreQuarantine();
-									return skipped;
-								}
-								if (quarantineCleanliness.headSha !== reclaimIntent.headSha) {
-									this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_identity_changed`, "warn");
-									await restoreQuarantine();
-									return skipped;
+									if (bytes.status === "error") {
+										this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+										return skipped;
+									}
+									if (bytes.status === "exhausted") {
+										this.#log(
+											`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${bytes.detail}`,
+											"warn",
+										);
+										return skipped;
+									}
+									if (bytes.status === "dirty") {
+										this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+										return skipped;
+									}
+								} else {
+									const quarantineCleanliness = await independentWorktreeCleanliness(
+										quarantinePath,
+										repositoryPath,
+										quarantineBudget,
+									);
+									if (quarantineCleanliness.status === "error") {
+										this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+										await restoreQuarantine();
+										return skipped;
+									}
+									if (quarantineCleanliness.status === "exhausted") {
+										this.#log(
+											`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${quarantineCleanliness.detail}`,
+											"warn",
+										);
+										await restoreQuarantine();
+										return skipped;
+									}
+									if (quarantineCleanliness.status === "dirty") {
+										this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+										await restoreQuarantine();
+										return skipped;
+									}
+									if (quarantineCleanliness.headSha !== reclaimIntent.headSha) {
+										this.#log(`lane_reclaim_skipped name=${name} reason=missing_worktree_identity_changed`, "warn");
+										await restoreQuarantine();
+										return skipped;
+									}
 								}
 								try {
 									await rm(quarantinePath, { recursive: true, force: true });
@@ -1002,7 +1047,12 @@ export class LaneGovernor {
 							quarantinePath = candidateQuarantine;
 							// Positively exclude the exact session host and its writer
 							// jobs/descendants; broker liveness alone is not process-exit proof.
-							if (!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath))) {
+							if (
+								!(await this.#sessionWritersExcluded(this.#laneSessionIds(record), worktreePath, [
+									worktreePath,
+									quarantinePath,
+								]))
+							) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=session_writers_not_excluded`, "warn");
 								return skipped;
 							}
@@ -1201,12 +1251,16 @@ export class LaneGovernor {
 	 * process exited: the port must prove the exact session host (and its writer
 	 * jobs/descendants) can no longer write.
 	 */
-	async #sessionWritersExcluded(sessionIds: readonly string[], repo: string): Promise<boolean> {
+	async #sessionWritersExcluded(
+		sessionIds: readonly string[],
+		repo: string,
+		paths: readonly string[] = [],
+	): Promise<boolean> {
 		if (sessionIds.length === 0) return false;
 		for (const sessionId of sessionIds) {
 			try {
 				if (this.#port.hostWritersExcluded) {
-					if ((await this.#port.hostWritersExcluded({ sessionId, repo })) !== true) return false;
+					if ((await this.#port.hostWritersExcluded({ sessionId, repo, paths })) !== true) return false;
 				} else if (this.#port.hostExited) {
 					if ((await this.#port.hostExited({ sessionId, repo })) !== true) return false;
 				} else {
@@ -3059,6 +3113,34 @@ async function indexMatchesCommit(
 		if (indexed.oid !== entry.oid) return false;
 	}
 	return true;
+}
+
+/**
+ * Verifies only the raw quarantined worktree bytes against a commit tree when
+ * Git already removed the worktree's admin registration (and with it the
+ * per-worktree index and .git target).
+ */
+async function quarantinedWorktreeBytesMatchCommit(
+	worktreePath: string,
+	repositoryPath: string,
+	commitSha: string,
+	budget: ReclaimWorktreeBudget,
+): Promise<WorktreeCleanliness> {
+	let directory: string | undefined;
+	try {
+		directory = await budget.race(mkdtemp(join(tmpdir(), "lane-status-")), (late) =>
+			rm(late, { recursive: true, force: true }).catch(() => undefined),
+		);
+		const env = isolatedGitEnv(directory);
+		const objectDir = join(resolve(repositoryPath), "objects");
+		const clean = await worktreeMatchesCommit(worktreePath, commitSha, objectDir, env, 0, budget);
+		return clean ? { status: "clean", headSha: commitSha } : { status: "dirty" };
+	} catch (error) {
+		if (error instanceof ReclaimWorktreeBudgetExhausted) return { status: "exhausted", detail: error.detail };
+		return { status: "error" };
+	} finally {
+		if (directory !== undefined) await rm(directory, { recursive: true, force: true });
+	}
 }
 
 /**

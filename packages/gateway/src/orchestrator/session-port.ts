@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
-import { stat } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import { readdir, readFile, readlink, stat } from "node:fs/promises";
+import { resolve, sep } from "node:path";
 import { containsSilenceToken, isSilenceToken, type PromptImage } from "@gajae-gateway/protocol";
 import {
 	assertControlAllowed,
@@ -182,11 +184,17 @@ export interface SessionPort {
 	/**
 	 * Read-only positive exclusion of a session's writer processes: true only
 	 * when the exact broker-selected host pid is gone (OS `ps`), no live
-	 * descendant/process-group member remains, and running-job reads cannot
-	 * contradict it. False when any host, writer job, or descendant is live or
-	 * unverifiable. Never signals a process.
+	 * process belongs to the session's inherited containment scope, and no
+	 * same-UID process still holds the worktree (or its quarantine) as cwd or
+	 * an open descriptor. False when any host, writer job, descendant, or
+	 * unverifiable process remains. Never signals a process.
 	 */
-	hostWritersExcluded?(input: { sessionId: string; repo: string }): Promise<boolean>;
+	hostWritersExcluded?(input: {
+		sessionId: string;
+		repo: string;
+		/** Additional paths (for example the quarantine path) still owned by the same writer set. */
+		paths?: readonly string[];
+	}): Promise<boolean>;
 	/** True when the session's prompt queue has no pending messages (queue.messages.list empty). */
 	queueEmpty?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean>;
 	/** Live execution/queued-turn state from context.get; undefined is not idle proof. */
@@ -899,7 +907,14 @@ export class BrokerSessionPort implements SessionPort {
 		const prefix = "work/task/";
 		if (!originKey.startsWith(prefix)) return undefined;
 		if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
-		return installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		const guard = installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		return {
+			...guard,
+			env: {
+				...guard.env,
+				[WORK_LANE_SCOPE_ENV]: workLaneScopeToken(this.#authority.canonicalAgentDir, originKey),
+			},
+		};
 	}
 
 	async #bind(input: SessionBindInput): Promise<SessionBinding> {
@@ -1459,13 +1474,17 @@ export class BrokerSessionPort implements SessionPort {
 		}
 	}
 
-	async hostWritersExcluded(input: { sessionId: string; repo: string }): Promise<boolean> {
+	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
 		try {
-			this.#assertOwned(input);
+			const binding = this.#database.bindings.assertOwnedSession(input.sessionId, input.repo, this.#authority);
+			// The hosted process gets a per-session containment scope at launch. Without
+			// that scope proof this host cannot positively exclude detached writers.
+			if (!binding.originKey.startsWith("work/task/")) return false;
+			const scope = workLaneScopeToken(this.#authority.canonicalAgentDir, binding.originKey);
 			const host = await this.#inspectHost(input);
 			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
 			if ((await processCommand(host.pid)).outcome !== "gone") return false;
-			return await hostProcessGroupGone(host.pid);
+			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])]);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
@@ -3238,18 +3257,41 @@ async function waitForProcessExit(
 	}
 }
 
+/** Environment marker applied to every work-lane hosted process and inherited by its descendants. */
+export const WORK_LANE_SCOPE_ENV = "GAJAEWAY_LANE_SCOPE";
+
+/** Stable per-work-session identity inherited by every process the session host starts. */
+export function workLaneScopeToken(canonicalAgentDir: string, originKey: string): string {
+	return createHash("sha256")
+		.update(JSON.stringify([canonicalAgentDir, originKey]))
+		.digest("hex");
+}
+
+interface ProcessTableRow {
+	readonly pid: number;
+	readonly ppid: number;
+	readonly pgid: number;
+	readonly uid: number;
+	readonly stat: string;
+}
+
 /**
- * `ps` is the portable process read on macOS and Linux. Gone is a clean
- * no-match, or a zombie without live threads: it runs nothing, and its pid
- * cannot be reused until its parent reaps it.
+ * Positive writer exclusion using the session's inherited containment scope.
+ * A detached, reparented descendant keeps the scope variable inherited from the
+ * hosted process, and a process that stripped it still cannot retain the
+ * worktree as its cwd/open directory unnoticed. An unreadable process table or
+ * inspection failure is treated as a possible writer (fail closed).
  */
-/** True only when no live process remains in the exited host's process group or as its direct child. */
-async function hostProcessGroupGone(rootPid: number): Promise<boolean> {
+async function hostWritersContained(
+	rootPid: number,
+	scopeToken: string,
+	protectedPaths: readonly string[],
+): Promise<boolean> {
 	try {
 		const args =
 			process.platform === "darwin"
-				? ["ps", "-axo", "pid=,ppid=,pgid=,stat="]
-				: ["ps", "-eo", "pid=,ppid=,pgid=,stat="];
+				? ["ps", "-axo", "pid=,ppid=,pgid=,uid=,stat="]
+				: ["ps", "-eo", "pid=,ppid=,pgid=,uid=,stat="];
 		const proc = Bun.spawn(args, {
 			stdout: "pipe",
 			stderr: "pipe",
@@ -3261,23 +3303,138 @@ async function hostProcessGroupGone(rootPid: number): Promise<boolean> {
 			proc.exited,
 		]);
 		if (exitCode !== 0) return false;
+		const rows: ProcessTableRow[] = [];
 		for (const line of stdout.split(/\r?\n/)) {
 			const trimmed = line.trim();
 			if (trimmed.length === 0) continue;
-			const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/.exec(trimmed);
+			const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/.exec(trimmed);
 			if (!match) return false;
-			const pid = Number(match[1]);
-			const ppid = Number(match[2]);
-			const pgid = Number(match[3]);
-			const stat = match[4]!;
-			if (stat.startsWith("Z")) continue;
-			if (pid === rootPid) continue;
-			if (ppid === rootPid || pgid === rootPid) return false;
+			rows.push({
+				pid: Number(match[1]),
+				ppid: Number(match[2]),
+				pgid: Number(match[3]),
+				uid: Number(match[4]),
+				stat: match[5]!,
+			});
+		}
+		const ownUid = typeof process.getuid === "function" ? process.getuid() : undefined;
+		const pathPrefixes = protectedPathPrefixes(protectedPaths);
+		// (resolved once: the worktree may be absent while its quarantine exists)
+		for (const row of rows) {
+			if (row.stat.startsWith("Z")) continue;
+			if (row.pid === rootPid) continue;
+			if (row.ppid === rootPid || row.pgid === rootPid) return false;
+			// Other-UID processes cannot be inspected without privileges, and a
+			// same-UID hosted writer is the writer this fence guards against.
+			if (ownUid !== undefined && row.uid !== ownUid) continue;
+			const environment = await processScopeState(row.pid, scopeToken);
+			if (environment === "match") return false;
+			if (environment === "gone") continue;
+			if (environment === "unreadable") return false;
+			if (row.pid === process.pid) continue;
+			// A process that did not expose its environment (for example a
+			// non-dumpable user service) is still checked for retained cwd/open
+			// descriptors; EACCES on both hides an unrelated service.
+			const references = await processPathState(row.pid, pathPrefixes);
+			if (references === "match" || references === "unreadable") return false;
 		}
 		return true;
 	} catch {
 		return false;
 	}
+}
+
+type ProcessCheckState = "clear" | "match" | "gone" | "unreadable" | "inaccessible";
+
+async function processScopeState(pid: number, scopeToken: string): Promise<ProcessCheckState> {
+	const expected = `${WORK_LANE_SCOPE_ENV}=${scopeToken}`;
+	if (process.platform === "linux") {
+		try {
+			const raw = await readFile(`/proc/${pid}/environ`, "utf8");
+			return raw.split("\0").includes(expected) ? "match" : "clear";
+		} catch (error) {
+			if (isMissingProcessError(error)) return "gone";
+			if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+			return "unreadable";
+		}
+	}
+	try {
+		const proc = Bun.spawn(["ps", "-wwE", "-o", "command=", "-p", String(pid)], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (exitCode !== 0) {
+			if (exitCode === 1 && stdout.trim().length === 0 && stderr.trim().length === 0) return "gone";
+			return "unreadable";
+		}
+		return stdout.includes(expected) ? "match" : "clear";
+	} catch {
+		return "unreadable";
+	}
+}
+
+async function processPathState(pid: number, pathPrefixes: readonly string[]): Promise<ProcessCheckState> {
+	if (process.platform !== "linux" || pathPrefixes.length === 0) return "clear";
+	try {
+		const cwd = await readlink(`/proc/${pid}/cwd`);
+		if (pathMatchesPrefixes(cwd, pathPrefixes)) return "match";
+	} catch (error) {
+		if (isMissingProcessError(error)) return "gone";
+		if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+		return "unreadable";
+	}
+	let descriptors: string[];
+	try {
+		descriptors = await readdir(`/proc/${pid}/fd`);
+	} catch (error) {
+		if (isMissingProcessError(error)) return "gone";
+		if ((error as NodeJS.ErrnoException).code === "EACCES") return "inaccessible";
+		return "unreadable";
+	}
+	for (const descriptor of descriptors) {
+		try {
+			const target = await readlink(`/proc/${pid}/fd/${descriptor}`);
+			if (pathMatchesPrefixes(target, pathPrefixes)) return "match";
+		} catch (error) {
+			if (isMissingProcessError(error)) continue;
+			if ((error as NodeJS.ErrnoException).code === "EACCES") continue;
+			return "unreadable";
+		}
+	}
+	return "clear";
+}
+
+function isMissingProcessError(error: unknown): boolean {
+	const code = (error as NodeJS.ErrnoException | undefined)?.code;
+	return code === "ENOENT" || code === "ESRCH" || code === "ENOTDIR";
+}
+
+function protectedPathPrefixes(paths: readonly string[]): string[] {
+	const prefixes = new Set<string>();
+	for (const path of paths) {
+		const resolved = resolve(path);
+		prefixes.add(resolved);
+		try {
+			prefixes.add(realpathSync(resolved));
+		} catch {
+			/* Missing path: its resolved form is still compared. */
+		}
+	}
+	return [...prefixes];
+}
+
+function pathMatchesPrefixes(target: string, prefixes: readonly string[]): boolean {
+	const normalized = target.endsWith(" (deleted)") ? target.slice(0, -" (deleted)".length) : target;
+	for (const prefix of prefixes) {
+		if (normalized === prefix || normalized.startsWith(prefix.endsWith(sep) ? prefix : `${prefix}${sep}`)) return true;
+	}
+	return false;
 }
 
 async function processCommand(pid: number): Promise<ProcessCommandInspection> {

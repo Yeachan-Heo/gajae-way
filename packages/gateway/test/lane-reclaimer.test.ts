@@ -2441,3 +2441,54 @@ test("restart finalization revalidates quarantined worktree and index after writ
 		}
 	}
 });
+
+test("restart finalization completes a clean reclaim after Git removed the worktree registration", async () => {
+	const f = await fixture();
+	try {
+		const name = "post-unregister-clean";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		markSavedReclaimIntent(f.database, name, head);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await rename(paths.worktreePath, quarantinePath);
+		// Simulate a crash after `git worktree remove` deleted the admin registration
+		// but before the quarantined bytes were deleted. The .git pointer is dangling.
+		const removed = gitAllow(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
+		expect(removed.exitCode).toBe(0);
+		expect(gitAllow(["worktree", "list", "--porcelain"], paths.repositoryPath).stdout).not.toContain(
+			paths.worktreePath,
+		);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(existsSync(quarantinePath)).toBe(false);
+		expect(savedJob(f.database, name).reclaimedAt).toBe(new Date(NOW).toISOString());
+	} finally {
+		await f.close();
+	}
+});
+
+test("restart finalization never restores dirty quarantined bytes after Git removed the worktree registration", async () => {
+	const f = await fixture();
+	try {
+		const name = "post-unregister-dirty";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		markSavedReclaimIntent(f.database, name, head);
+		const quarantinePath = quarantinePathFor(paths.worktreePath);
+		await rename(paths.worktreePath, quarantinePath);
+		await writeFile(join(quarantinePath, "late-writer.txt"), "late write\n");
+		const removed = gitAllow(["worktree", "remove", "--", paths.worktreePath], paths.repositoryPath);
+		expect(removed.exitCode).toBe(0);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		// Restoring would leave a checkout with a dangling .git pointer; retain the
+		// quarantined bytes in place until the inconsistency is resolved manually.
+		expect(existsSync(paths.worktreePath)).toBe(false);
+		expect(existsSync(quarantinePath)).toBe(true);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
+	} finally {
+		await f.close();
+	}
+});

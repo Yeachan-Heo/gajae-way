@@ -25,6 +25,7 @@ import {
 	SessionCreateHeldError,
 	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
+	WORK_LANE_SCOPE_ENV,
 } from "../src/orchestrator/session-port";
 import {
 	RelayClosedError,
@@ -1446,6 +1447,7 @@ function assertLaneLaunch(args: string[]) {
 	const input = JSON.parse(args[args.indexOf("--json-input") + 1]!);
 	expect(input.unsetEnv).toEqual(expect.arrayContaining(["GH_TOKEN", "GITHUB_TOKEN"]));
 	expect(input.env.GH_CONFIG_DIR.startsWith(join(home, "lane-gh") + "/")).toBe(true);
+	expect(input.env[WORK_LANE_SCOPE_ENV]).toMatch(/^[0-9a-f]{64}$/);
 	const result = Bun.spawnSync(["/bin/sh", "-c", "gh pr merge --help"], { env: input.env });
 	expect(result.exitCode).not.toBe(0);
 	expect(result.stderr.toString()).toMatch(/merge/i);

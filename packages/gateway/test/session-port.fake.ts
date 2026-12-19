@@ -329,7 +329,7 @@ export class ScriptedSessionPort implements SessionPort {
 		return this.#exitedHosts.has(input.sessionId);
 	}
 
-	async hostWritersExcluded(input: { sessionId: string; repo: string }): Promise<boolean> {
+	async hostWritersExcluded(input: { sessionId: string; repo: string; paths?: readonly string[] }): Promise<boolean> {
 		const override = this.#writerExclusionOverrides.get(input.sessionId);
 		if (override !== undefined) return override;
 		if ((this.#hostDescendants.get(input.sessionId) ?? 0) > 0) return false;

@@ -1,9 +1,14 @@
 import { expect, spyOn, test } from "bun:test";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
-import { BrokerSessionPort, parseRunningJobs } from "../src/orchestrator/session-port";
+import {
+	BrokerSessionPort,
+	parseRunningJobs,
+	WORK_LANE_SCOPE_ENV,
+	workLaneScopeToken,
+} from "../src/orchestrator/session-port";
 import { TailRunner } from "../src/orchestrator/tail-runner";
 import { Store } from "../src/store";
 import { noRelay } from "./session-port.fake";
@@ -21,6 +26,7 @@ async function harness(
 	omitPid = false,
 	sessionFields: Record<string, unknown> = {},
 	inspectExitCode = 0,
+	originKeyFor?: (sessionId: string) => string | undefined,
 ) {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-terminate-"));
 	const database = await Store.open(join(home, "gateway.db"));
@@ -62,12 +68,12 @@ async function harness(
 	});
 	// The port refuses any session it does not own (#assertOwned): register the
 	// ids these tests will name, exactly as bind() would have.
-	for (const sessionId of ["s-1", "s-2", "s-3", "s-4", "s-5", "s-6", "s-7", "s-8"]) {
+	for (const sessionId of ["s-1", "s-2", "s-3", "s-4", "s-5", "s-6", "s-7", "s-8", "s-9", "s-10"]) {
 		const owned = database.transaction((tx) =>
 			database.bindings.recordOwnedBinding(tx, {
 				authority,
 				sessionId,
-				originKey: `loopback/loopback/${sessionId}`,
+				originKey: originKeyFor?.(sessionId) ?? `loopback/loopback/${sessionId}`,
 				epoch: 0,
 				repo,
 			}),
@@ -77,6 +83,8 @@ async function harness(
 	return {
 		port,
 		repo,
+		home,
+		authority,
 		async close() {
 			database.close();
 			await rm(home, { recursive: true, force: true });
@@ -496,6 +504,96 @@ test("an already-dead host is reported gone without invoking the signal guard", 
 
 // #41: the host's running background jobs are read before it is ended. Shape
 // captured from a live gjc 0.17.2 `runtime.jobs.list` query response.
+function shellQuote(value: string): string {
+	return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+async function waitPidFile(path: string): Promise<number> {
+	const deadline = Date.now() + 3_000;
+	while (Date.now() < deadline) {
+		try {
+			const pid = Number((await readFile(path, "utf8")).trim());
+			if (Number.isSafeInteger(pid) && pid > 1) return pid;
+		} catch {
+			/* Wait for the detached child to publish its pid. */
+		}
+		await Bun.sleep(25);
+	}
+	return 0;
+}
+
+async function waitPidGone(pid: number): Promise<boolean> {
+	const deadline = Date.now() + 3_000;
+	while (Date.now() < deadline) {
+		const probe = Bun.spawnSync(["ps", "-o", "stat=", "-p", String(pid)], { stdout: "pipe", stderr: "ignore" });
+		const stat = probe.stdout.toString().trim();
+		if (probe.exitCode !== 0 || stat.length === 0 || stat.startsWith("Z")) return true;
+		await Bun.sleep(25);
+	}
+	return false;
+}
+
+test("hostWritersExcluded sees detached reparented descendants by scope and worktree reference", async () => {
+	const setsid = Bun.which("setsid");
+	const envBin = Bun.which("env");
+	const sleepBin = Bun.which("sleep");
+	if (!setsid || !envBin || !sleepBin) return; // macOS has no setsid; Linux CI covers this case.
+	for (const mode of ["scope", "cwd"] as const) {
+		const sessionId = mode === "scope" ? "s-9" : "s-10";
+		const originKey = `work/task/detached-${mode}`;
+		const dead = Bun.spawn(["/bin/sh", "-c", "exit 0"]);
+		await dead.exited;
+		const h = await harness(
+			() => dead.pid,
+			false,
+			undefined,
+			false,
+			{},
+			0,
+			(id) => (id === sessionId ? originKey : undefined),
+		);
+		try {
+			await mkdir(h.repo, { recursive: true });
+			const pidFile = join(h.home, `detached-${mode}.pid`);
+			const inner = `echo $$ > ${shellQuote(pidFile)}; exec ${shellQuote(sleepBin)} 30`;
+			// The descendant calls setsid, drops its environment in cwd mode, and is
+			// reparented once the producer exits; it retains only the worktree cwd.
+			const child = `${shellQuote(setsid)} ${shellQuote(envBin)} -i PATH=/usr/bin:/bin /bin/sh -c ${shellQuote(inner)} >/dev/null 2>&1 & exit 0`;
+			// In scope mode keep the inherited scope token but move cwd outside the worktree.
+			const scopedInner = `cd ${shellQuote(h.home)}; ${inner}`;
+			const command =
+				mode === "scope"
+					? `${shellQuote(setsid)} /bin/sh -c ${shellQuote(scopedInner)} >/dev/null 2>&1 & exit 0`
+					: child;
+			const env: Record<string, string> = {};
+			for (const [key, value] of Object.entries(process.env)) if (value !== undefined) env[key] = value;
+			env[WORK_LANE_SCOPE_ENV] = workLaneScopeToken(h.authority.canonicalAgentDir, originKey);
+			const producer = Bun.spawn(["/bin/sh", "-c", command], {
+				cwd: mode === "cwd" ? h.repo : h.home,
+				env,
+				stdout: "ignore",
+				stderr: "ignore",
+			});
+			await producer.exited;
+			const childPid = await waitPidFile(pidFile);
+			expect(childPid).toBeGreaterThan(1);
+			try {
+				expect(await h.port.hostWritersExcluded({ sessionId, repo: h.repo, paths: [h.repo] })).toBe(false);
+			} finally {
+				try {
+					process.kill(childPid, "SIGKILL");
+				} catch {
+					/* Already gone. */
+				}
+				expect(await waitPidGone(childPid)).toBe(true);
+			}
+			expect(await h.port.hostWritersExcluded({ sessionId, repo: h.repo, paths: [h.repo] })).toBe(true);
+		} finally {
+			await h.close();
+		}
+	}
+});
+
 test("runtime.jobs.list: running jobs are parsed; an unreadable answer throws instead of reading as none", () => {
 	const page = (running: unknown[]) =>
 		JSON.stringify({
