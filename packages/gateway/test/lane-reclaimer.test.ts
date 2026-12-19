@@ -1621,6 +1621,39 @@ test("oversized proof patch output retains the lane without reclaiming (issue #8
 	}
 });
 
+test("reclaim persists snapshot intent before moving worktree to quarantine", async () => {
+	const f = await fixture();
+	const lanesDir = join(f.laneRoot, "lanes");
+	let locked = false;
+	try {
+		const name = "intent-before-move";
+		const paths = await managedWorktree(f, name);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const head = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		// Prevent the quarantine rename to emulate an interruption at the path cutover.
+		await chmod(lanesDir, 0o500);
+		locked = true;
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		await chmod(lanesDir, 0o700);
+		locked = false;
+		const saved = savedJob(f.database, name);
+		expect(saved.reclaimIntentAt).toBe(new Date(NOW).toISOString());
+		expect(saved.reclaimIntentState).toBe("done");
+		expect(saved.reclaimIntentUpdatedAt).toBe(saved.updatedAt);
+		expect(saved.reclaimHeadSha).toBe(head);
+		expect(saved.reclaimedAt).toBeUndefined();
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(
+			f.logs.some((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=worktree_move_failed`)),
+		).toBe(true);
+		// The persisted intent lets the next pass finish once the cutover can proceed.
+		expect(await f.governor.reclaimTerminalWorktrees(NOW + 1_000)).toBe(1);
+	} finally {
+		if (locked) await chmod(lanesDir, 0o700);
+		await f.close();
+	}
+});
+
 test("persisted reclaim intent finalizes a crash between removal and marker persistence (issue #834 review, finding 3)", async () => {
 	const f = await fixture();
 	try {

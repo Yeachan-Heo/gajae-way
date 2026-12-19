@@ -858,6 +858,12 @@ export class LaneGovernor {
 								this.#log(`lane_reclaim_skipped name=${name} reason=worktree_quarantine_exists`, "warn");
 								return skipped;
 							}
+							// Persist the snapshot-bound intent before the path cutover so a crash
+							// after quarantine can never strand the checkout without recovery proof.
+							if (!this.#markReclaimIntent(name, record, now, branchTip)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
+								return skipped;
+							}
 							try {
 								await rename(worktreePath, candidateQuarantine);
 							} catch (error) {
@@ -907,10 +913,6 @@ export class LaneGovernor {
 							const movedBranchTip = await resolveLaneBranchTip(record.lane.branch, repositoryPath, env);
 							if (movedBranchTip !== branchTip) {
 								this.#log(`lane_reclaim_skipped name=${name} reason=lane_branch_head_changed`, "warn");
-								return skipped;
-							}
-							if (!this.#markReclaimIntent(name, record, now, branchTip)) {
-								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
 								return skipped;
 							}
 							if (existsSync(worktreePath)) {

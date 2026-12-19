@@ -86,3 +86,48 @@ test("a low-disk incident alerts once across restarts and re-arms after a health
 		await rm(directory, { recursive: true, force: true });
 	}
 });
+
+test("a low-disk incident observed without an owner stays pending and alerts after restart once an owner exists", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-lane-disk-alert-owner-"));
+	const databasePath = join(directory, "gateway.sqlite");
+	const logs: string[] = [];
+	let database: Store | undefined;
+	try {
+		database = await Store.open(databasePath);
+		expect(
+			reconcileLaneDiskAlert({
+				database,
+				disk: snapshot(true),
+				owner: undefined,
+				log: (line) => logs.push(line),
+			}),
+		).toBeUndefined();
+		expect(logs).toEqual([expect.stringContaining("lane_disk_low path=/tmp/lanes")]);
+		database.close();
+		database = undefined;
+
+		// Restarting during the same incident lets a newly configured owner receive the alert.
+		database = await Store.open(databasePath);
+		const delivered = reconcileLaneDiskAlert({
+			database,
+			disk: snapshot(true),
+			owner: OWNER,
+			log: (line) => logs.push(line),
+		});
+		expect(delivered).toBeDefined();
+		expect(delivered?.deliveryId).toBeString();
+		expect(database.outbox.get(delivered?.deliveryId ?? "")).toBeDefined();
+		expect(logs).toHaveLength(1);
+		expect(
+			reconcileLaneDiskAlert({
+				database,
+				disk: snapshot(true),
+				owner: OWNER,
+				log: (line) => logs.push(line),
+			}),
+		).toBeUndefined();
+	} finally {
+		database?.close();
+		await rm(directory, { recursive: true, force: true });
+	}
+});

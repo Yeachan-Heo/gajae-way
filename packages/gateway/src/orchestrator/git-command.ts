@@ -223,11 +223,16 @@ export async function runGit(args: readonly string[], options: GitCommandOptions
 					maxOutputBytes,
 				});
 			}
-			if (storageLimit !== undefined && outcome.exitCode !== 0 && !storageExceeded) {
+			storageMonitorStopped = true;
+			if (storageMonitor !== undefined) {
+				await storageMonitor;
+				storageMonitor = undefined;
+			}
+			if (storageLimit !== undefined && !storageExceeded) {
 				try {
-					if ((await directoryByteSize(storageLimit.directory)) >= storageLimit.maxBytes) storageExceeded = true;
+					if ((await directoryByteSize(storageLimit.directory)) > storageLimit.maxBytes) storageExceeded = true;
 				} catch {
-					/* The directory could not be measured; keep the fetch failure. */
+					/* The directory could not be measured; keep the command outcome. */
 				}
 			}
 			if (storageExceeded) {

@@ -24,31 +24,48 @@ export function reconcileLaneDiskAlert(options: {
 	readonly log?: (line: string) => void;
 	readonly now?: () => Date;
 }): ChatMessagePayload | undefined {
-	const { database, disk } = options;
+	const { database, disk, owner } = options;
 	if (!disk) return undefined;
 	const core = database.core;
 	if (!disk.lowFreeDisk) {
 		if (core.metaGet(LANE_DISK_LOW_INCIDENT_KEY) !== undefined) core.metaDelete(LANE_DISK_LOW_INCIDENT_KEY);
 		return undefined;
 	}
-	if (core.metaGet(LANE_DISK_LOW_INCIDENT_KEY) !== undefined) return undefined;
+	const raw = core.metaGet(LANE_DISK_LOW_INCIDENT_KEY);
+	let incident: { deliveryId?: string; detectedAt?: string; alertedAt?: string; pending?: boolean } | undefined;
+	if (raw !== undefined) {
+		try {
+			const parsed = JSON.parse(raw) as unknown;
+			if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+				incident = parsed as { deliveryId?: string; detectedAt?: string; alertedAt?: string; pending?: boolean };
+		} catch {
+			/* Corrupt latch metadata cannot suppress a fresh incident alert. */
+		}
+	}
+	// An already-delivered incident stays silent until a healthy observation re-arms it.
+	if (incident?.alertedAt !== undefined) return undefined;
 	const detail = `path=${disk.path} free_bytes=${disk.filesystemFreeBytes ?? "unknown"} filesystem_bytes=${disk.filesystemTotalBytes ?? "unknown"} lane_bytes=${disk.totalBytes ?? "unknown"} reclaimable_bytes=${disk.reclaimableBytes ?? "unknown"}`;
-	options.log?.(`lane_disk_low ${detail}`);
-	const deliveryId = `lane-disk-low:${randomUUID()}`;
-	const text = `[operator alert] low or unavailable free disk for work lanes: ${detail}`;
+	if (incident === undefined) options.log?.(`lane_disk_low ${detail}`);
 	const at = (options.now ?? (() => new Date()))().toISOString();
+	const deliveryId = incident?.deliveryId ?? `lane-disk-low:${randomUUID()}`;
+	const detectedAt = incident?.detectedAt ?? at;
+	const text = `[operator alert] low or unavailable free disk for work lanes: ${detail}`;
+	const candidate = owner ? buildDeliveryPayload(deliveryId, owner, text, deliveryId) : undefined;
 	let payload: ChatMessagePayload | undefined;
 	database.transaction((tx) => {
-		core.metaSet(LANE_DISK_LOW_INCIDENT_KEY, JSON.stringify({ deliveryId, alertedAt: at }));
-		if (!options.owner) return;
-		const candidate = buildDeliveryPayload(deliveryId, options.owner, text, deliveryId);
-		if (!candidate) return;
+		if (!owner || !candidate) {
+			// Keep an unrouted incident pending rather than latching it as alerted.
+			if (incident?.pending !== true)
+				core.metaSet(LANE_DISK_LOW_INCIDENT_KEY, JSON.stringify({ deliveryId, detectedAt, pending: true }));
+			return;
+		}
 		database.outbox.create(tx, {
 			deliveryId,
 			turnId: deliveryId,
-			originKey: originKeyOf(options.owner),
+			originKey: originKeyOf(owner),
 			payloadJson: JSON.stringify(candidate),
 		});
+		core.metaSet(LANE_DISK_LOW_INCIDENT_KEY, JSON.stringify({ deliveryId, detectedAt, alertedAt: at }));
 		payload = candidate;
 	});
 	return payload;

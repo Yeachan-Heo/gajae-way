@@ -1,4 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
 import { runGit } from "../src/orchestrator/git-command";
 import { hangingStatusRepo, hookPid, pidAlive, untilGone } from "./fixtures/git-hang";
@@ -32,6 +35,22 @@ test("#615: a git command past its deadline is killed with its whole process gro
 	} finally {
 		clearInterval(timer);
 	}
+});
+
+test("a successful command that leaves the directory over the aggregate storage cap is rejected", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gjc-git-storage-cap-"));
+	cleanups.push(async () => rm(directory, { recursive: true, force: true }));
+	await writeFile(join(directory, "pack-1"), Buffer.alloc(300, 1));
+	await writeFile(join(directory, "pack-2"), Buffer.alloc(300, 2));
+	await expect(
+		runGit(["version"], {
+			timeoutMs: 10_000,
+			storageLimit: { directory, maxBytes: 500 },
+		}),
+	).rejects.toMatchObject({
+		code: "verb_failed",
+		detail: { reasonCode: "git_command_storage_limit", command: "version", maxBytes: 500 },
+	});
 });
 
 test("runGit returns the exit code and output of a command that finishes in time", async () => {
