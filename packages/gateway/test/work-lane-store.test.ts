@@ -2110,6 +2110,27 @@ DELETE FROM schema_migrations WHERE version >= 21;
 	});
 });
 
+test("sweep does not prune an undeliverable report without a durable retained receipt", async () => {
+	const f = await fixture();
+	f.database.transaction((tx) =>
+		f.database.work.putLaneJob(tx, {
+			...f.record,
+			laneKey: f.runtime.laneKey,
+			json: JSON.stringify(f.record),
+		}),
+	);
+	const reportId = `lane-report-${"9".repeat(64)}`;
+	const old = "2026-01-01T00:00:00.000Z";
+	f.raw
+		.query(
+			"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, 'parent', 'a', 'gw-unpromoted-01hq00000000', 'PRIVATE unpromoted', NULL, 'undeliverable', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+		)
+		.run(reportId, old, old);
+	const result = f.database.sweep(new Date("2026-12-01T00:00:00.000Z"), 100);
+	expect(result.deleted.lane_reports).toBe(0);
+	expect(f.database.work.laneReportGet(reportId)?.state).toBe("undeliverable");
+});
+
 test("#778: settles and validates force-retired attempt with operator_abandoned reason", async () => {
 	const f = await fixture();
 	f.database.transaction((tx) => prepareAttempt(f.database, tx, f.runtime, f.record));

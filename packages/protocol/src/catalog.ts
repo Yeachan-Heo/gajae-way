@@ -1956,6 +1956,30 @@ export interface VerbCatalogV01 {
 	"work.queue.remove": { params: WorkQueueRemoveParams; result: WorkQueueRemoveResult };
 	"work.queue.limit": { params: WorkQueueLimitParams; result: WorkQueueLimitResult };
 	"work.status": { params: WorkStatusParams; result: WorkStatusResult };
+	"work.reports": {
+		params: {
+			name: string;
+			action?: "list" | "recover" | "resolve";
+			id?: string;
+			key?: string;
+			reason?: string;
+			evidence?: string;
+			callerSessionId?: string;
+			/** Operator-only credential for cross-owner inspection or disposition. */
+			operatorToken?: string;
+		};
+		result: {
+			reports: readonly {
+				id: string;
+				opRef: string;
+				at: string;
+				ageMs: number;
+				reason: string;
+				state: string;
+				actions: readonly string[];
+			}[];
+		};
+	};
 	"work.progress": { params: WorkProgressParams; result: WorkProgressResult };
 	"work.steer": { params: WorkSteerParams; result: WorkSteerResult };
 	"work.jobs": { params: WorkJobsParams | undefined; result: WorkJobsResult };
@@ -2022,6 +2046,7 @@ export const VERBS_V01 = [
 	"work.queue.remove",
 	"work.queue.limit",
 	"work.status",
+	"work.reports",
 	"work.progress",
 	"work.steer",
 	"work.jobs",

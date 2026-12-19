@@ -3,6 +3,58 @@ import { expect, test } from "bun:test";
 import { workAttemptReportId } from "../src/store/groups/work";
 import { runMigrations } from "../src/store/migrations";
 
+test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates safely", () => {
+	const db = new Database(":memory:");
+	try {
+		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
+		CREATE TABLE deliveries (delivery_id TEXT PRIMARY KEY);
+		CREATE TABLE authored_outputs (event_id TEXT PRIMARY KEY, output_text TEXT NOT NULL, authored_at TEXT NOT NULL);
+		CREATE TABLE monitor_events (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, event_type TEXT NOT NULL, payload_json TEXT NOT NULL, fired_at TEXT NOT NULL, stage TEXT NOT NULL, batch_id TEXT, dispatch_attempts INTEGER NOT NULL DEFAULT 0, skipped_by TEXT, updated_at TEXT NOT NULL, procedure_json TEXT);
+		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
+		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
+		CREATE TABLE broker_operations (authority_key TEXT, operation TEXT, scope TEXT, state TEXT);
+		CREATE TABLE lane_jobs (job_id TEXT PRIMARY KEY, lane_key TEXT NOT NULL UNIQUE, branch TEXT NOT NULL, worktree_path TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('running','attempt_ended','awaiting_operator','awaiting_checks','stalled','done','aborted','disposed')), record_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+		CREATE TABLE work_journal (seq INTEGER PRIMARY KEY AUTOINCREMENT, entity TEXT NOT NULL, entity_key TEXT NOT NULL, event_type TEXT NOT NULL, row_json TEXT, recorded_at TEXT NOT NULL);
+		INSERT INTO schema_migrations(version, applied_at) VALUES (44, 'applied');
+		INSERT INTO lane_jobs VALUES ('job-0', 'lane-0', 'work/test', '/tmp/test', 'done', '{}', 'created', 'updated');`);
+		runMigrations({
+			database: { statement: (sql) => db.query(sql) as never, execute: (sql) => db.exec(sql) },
+			schemaVersion: 44,
+			instanceId: "test",
+			withTransaction: (run) => db.transaction(run)(),
+			assertNotQuarantined: () => {},
+		});
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").all()).toEqual([
+			{ version: 44 },
+			{ version: 45 },
+			{ version: 46 },
+			{ version: 47 },
+			{ version: 48 },
+			{ version: 49 },
+			{ version: 50 },
+			{ version: 51 },
+			{ version: 52 },
+			{ version: 53 },
+			{ version: 54 },
+			{ version: 55 },
+			{ version: 56 },
+			{ version: 57 },
+			{ version: 59 },
+			{ version: 60 },
+			{ version: 62 },
+			{ version: 63 },
+		]);
+		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
+			{ job_id: "job-0", record_json: "{}" },
+		]);
+	} finally {
+		db.close();
+	}
+});
+
 test("v44 disposition upgrade preserves lane rows and journal sequence with closed state constraints", () => {
 	const db = new Database(":memory:");
 	try {
@@ -158,6 +210,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[59],
 			[60],
 			[62],
+			[63],
 		]);
 	} finally {
 		missing.close();
@@ -176,13 +229,13 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [62]]);
+		).toEqual([[55], [56], [57], [59], [60], [62], [63]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to schema 62 with lane report owner persistence without synthetic 58 or 61 rows", () => {
+test("a dev-56 database upgrades to schema 63 with lane report owner persistence without synthetic 58 or 61 rows", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -212,6 +265,7 @@ test("a dev-56 database upgrades to schema 62 with lane report owner persistence
 			[59],
 			[60],
 			[62],
+			[63],
 		]);
 	} finally {
 		db.close();
@@ -278,13 +332,18 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine").all()).toEqual([
 			{ kind: "inbound", subject_id: syntheticId, cutover_id: "lane-report-source-reconcile" },
 		]);
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[59], [60], [62]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[59],
+			[60],
+			[62],
+			[63],
+		]);
 	} finally {
 		db.close();
 	}
 });
 
-test("a dev-60 database upgrades to schema 62 with requester answers and delivery coordinator provenance", () => {
+test("a dev-60 database upgrades to schema 63 with requester answers and delivery coordinator provenance", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -304,6 +363,7 @@ test("a dev-60 database upgrades to schema 62 with requester answers and deliver
 			[59],
 			[60],
 			[62],
+			[63],
 		]);
 		expect(
 			db
