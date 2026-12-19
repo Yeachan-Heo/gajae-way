@@ -53,16 +53,24 @@ export class LaneJobError extends Error {
 }
 
 /**
- * Wire/storage version of the persisted LaneJobRecord. Version 2 added the
- * optional repository identity; version 3 adds the managed repository path;
- * version 4 records terminal-worktree reclamation and prevents older writers
- * from silently dropping private hold receipts; version 5 records the lane's
- * integration provenance (`integrationRef`/`integrationUrl`) so a pre-v5
- * writer refuses the record instead of normalizing it and dropping the
- * landing-proof fields. Earlier records remain readable without newer fields.
+ * Wire/storage version of the persisted LaneJobRecord.
+ *
+ * Version 2 added the optional repository identity; version 3 added the
+ * managed repository path. Versions 4 and 5 are dev's meanings: v4 added
+ * private hold receipts (#934), and v5 added retained report receipts and
+ * dispositions (#945) so v4 writers cannot silently drop them.
+ *
+ * #834 originally reused 4 for terminal-worktree reclamation and 5 for lane
+ * integration provenance (`integrationRef`/`integrationUrl`), colliding with
+ * deployed dev meanings. Version 6 is #834's combined schema: it keeps the
+ * dev v4/v5 fields and adds reclamation and integration provenance. Records
+ * carrying those #834 fields are written as v6 so dev v4/v5 readers refuse
+ * them instead of normalizing and silently dropping the landing-proof state.
+ * Dev v4/v5 records remain readable and upgrade to v6 on parse; earlier
+ * records remain readable without newer fields.
  */
-export const LANE_JOB_SCHEMA_VERSION = 5 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 6 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, 4, 5, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";
@@ -151,8 +159,39 @@ export type LaneHoldEvent = {
 	readonly observationActive: boolean;
 	readonly nextAction: string;
 	readonly routing: "admitted" | "no_target";
-	readonly routingFailure?: "owner_missing" | "owner_unavailable";
+	readonly routingFailure?: "owner_missing" | "owner_unavailable" | "unauthorized_destination";
 };
+
+export type RetainedLaneReport = {
+	readonly id: string;
+	readonly opRef: string;
+	readonly at: string;
+	readonly body: string;
+	readonly owner: LaneHoldEvent["owner"];
+	readonly reason: "missing_parent" | "unavailable_root" | "unauthorized_destination";
+	readonly state: "retained" | "admitted" | "resolved";
+	/** Original private delivery route, preserved when runtime proof is unavailable on recovery. */
+	readonly originRefJson?: string;
+	readonly disposition?: {
+		readonly key: string;
+		readonly opRef: string;
+		readonly actor: string;
+		readonly reason: string;
+		readonly evidence: string;
+		readonly at: string;
+		readonly priorState: "retained";
+	};
+};
+
+/** Routing-failure reason for a private receipt retained outside hold history. */
+export function retainedReportReason(
+	owner: LaneHoldEvent["owner"],
+	routingFailure?: LaneHoldEvent["routingFailure"],
+): RetainedLaneReport["reason"] {
+	if (owner === null) return "unauthorized_destination";
+	if (routingFailure === "unauthorized_destination") return "unauthorized_destination";
+	return owner.kind === "lane" && owner.rootOriginKey === null ? "unavailable_root" : "missing_parent";
+}
 
 /** A lane's completion-check cycle; persisted so the re-steer budget and an owed re-steer survive restarts. */
 export type CompletionCheckState = {
@@ -210,6 +249,8 @@ export type LaneJobRecord = {
 	readonly escalations: readonly string[];
 	/** Bounded private intervention history; retained independently of worker prose. */
 	readonly holdEvents?: readonly LaneHoldEvent[];
+	/** Routing failures and terminal receipts are never pruned with hold history. */
+	readonly retainedReports?: readonly RetainedLaneReport[];
 	/**
 	 * Admitted hold-report identities that may still be pending. Retained
 	 * independently of the bounded holdEvents history so disposal can cancel
@@ -508,6 +549,7 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		...(integrationRef === undefined ? {} : { integrationRef }),
 		...(integrationUrl === undefined ? {} : { integrationUrl }),
 		...(record.holdEvents === undefined ? {} : { holdEvents: parseHoldEvents(record.holdEvents) }),
+		...(record.retainedReports === undefined ? {} : { retainedReports: parseRetainedReports(record.retainedReports) }),
 		...(record.holdReportIds === undefined ? {} : { holdReportIds: parseHoldReportIds(record.holdReportIds) }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
 		...(doneHeadSha === undefined ? {} : { doneHeadSha }),
@@ -535,6 +577,60 @@ function parseCompletionCheck(value: unknown): CompletionCheckState {
 			at: assertRequiredTimestamp(pending.at, "completionCheck.pendingResteer.at"),
 		}),
 	});
+}
+
+function parseRetainedReports(value: unknown): readonly RetainedLaneReport[] {
+	if (!Array.isArray(value)) throw new LaneJobError("invalid retained reports");
+	const ids = new Set<string>();
+	return Object.freeze(
+		value.map((entry): RetainedLaneReport => {
+			if (!entry || typeof entry !== "object") throw new LaneJobError("invalid retained report");
+			const report = entry as RetainedLaneReport;
+			if (
+				!/^lane-report-[0-9a-f]{64}$/.test(asString(report.id)) ||
+				ids.has(report.id) ||
+				Buffer.byteLength(asString(report.body), "utf8") > 2048 ||
+				!["missing_parent", "unavailable_root", "unauthorized_destination"].includes(report.reason) ||
+				!["retained", "admitted", "resolved"].includes(report.state)
+			)
+				throw new LaneJobError("invalid retained report");
+			ids.add(report.id);
+			assertValidOpRef(asString(report.opRef));
+			assertRequiredTimestamp(report.at, "retained report at");
+			const owner = report.owner;
+			if (owner !== null) {
+				if (!owner || !["persona", "lane"].includes(owner.kind)) throw new LaneJobError("invalid report owner");
+				if (owner.kind === "persona") asString(owner.originKey);
+				else {
+					asString(owner.name);
+					if (owner.rootOriginKey !== null) asString(owner.rootOriginKey);
+				}
+			}
+			const d = report.disposition;
+			const originRefJson = report.originRefJson === undefined ? undefined : asString(report.originRefJson);
+			if (originRefJson !== undefined && (originRefJson.length === 0 || originRefJson.length > 4096))
+				throw new LaneJobError("invalid retained report route");
+			if ((report.state === "retained") !== (d === undefined)) throw new LaneJobError("invalid report disposition");
+			if (d) {
+				for (const text of [d.key, d.actor, d.reason, d.evidence])
+					if (!asString(text).trim() || text.length > 2048) throw new LaneJobError("invalid report disposition");
+				if (d.opRef !== report.opRef || d.priorState !== "retained")
+					throw new LaneJobError("invalid report disposition");
+				assertRequiredTimestamp(d.at, "report disposition at");
+			}
+			return Object.freeze({
+				id: report.id,
+				opRef: report.opRef,
+				at: report.at,
+				body: report.body,
+				owner: owner === null ? null : Object.freeze({ ...owner }),
+				reason: report.reason,
+				state: report.state,
+				...(originRefJson === undefined ? {} : { originRefJson }),
+				...(d ? { disposition: Object.freeze({ ...d }) } : {}),
+			});
+		}),
+	);
 }
 
 function parseAwaitingChecks(value: unknown): AwaitingChecks {
@@ -713,7 +809,7 @@ function parseHoldEvents(value: unknown): readonly LaneHoldEvent[] {
 				typeof event.observationActive !== "boolean" ||
 				!["admitted", "no_target"].includes(event.routing) ||
 				(event.routing === "no_target"
-					? !["owner_missing", "owner_unavailable"].includes(event.routingFailure ?? "")
+					? !["owner_missing", "owner_unavailable", "unauthorized_destination"].includes(event.routingFailure ?? "")
 					: event.routingFailure !== undefined)
 			)
 				throw new LaneJobError("invalid hold event disposition");

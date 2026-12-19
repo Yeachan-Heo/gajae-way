@@ -18,6 +18,7 @@ import {
 	type RepositoryFacts,
 	recordChecksRetry,
 	recordCompletionResteer,
+	retainedReportReason,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "../src/job";
@@ -36,6 +37,13 @@ function record() {
 		now: () => NOW,
 	});
 }
+
+test("#945 retained report reason follows the actual privacy rejection", () => {
+	const owner = { kind: "persona" as const, originKey: "discord/dm/owner/peer=owner" };
+	expect(retainedReportReason(owner, "unauthorized_destination")).toBe("unauthorized_destination");
+	expect(retainedReportReason(owner, "owner_unavailable")).toBe("missing_parent");
+	expect(retainedReportReason(null, "owner_missing")).toBe("unauthorized_destination");
+});
 
 test("#934 private hold receipts round-trip without granting continuation authority", () => {
 	const event = {
@@ -157,7 +165,7 @@ describe("op projection: error.code surfaces and deadline kills are attempt_ende
 });
 
 describe("durable record schema: versioned, frozen, fail-closed", () => {
-	test("createLaneJobRecord produces a v3 record with identity that outlives ops", () => {
+	test("createLaneJobRecord produces a current-version record with identity that outlives ops", () => {
 		const created = record();
 		expect(created.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 		expect(created.jobId).toBe("lanejob-project-issue-10-lane-jobs");
@@ -201,27 +209,83 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 	test("refuses an unknown schemaVersion (migration boundary, fail closed)", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 999 });
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
-		// The next version is also unreadable by this build, so a writer that
-		// predates v5 cannot normalize and overwrite a v5 provenance record.
+		// Dev v5 semantics accepted only versions 1-5, so they reject this v6
+		// record instead of normalizing and dropping #834 reclamation/provenance.
+		// This build also refuses versions it does not know (v7+).
 		expect(() =>
 			parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: LANE_JOB_SCHEMA_VERSION + 1 })),
 		).toThrow(/schemaVersion/);
 	});
 
-	test("reads a version-4 record and preserves lane landing provenance in version 5", () => {
-		const raw = JSON.stringify({
-			...record(),
-			schemaVersion: 4,
-			integrationRef: "dev",
-			integrationUrl: "https://example.test/project.git",
-		});
-		const parsed = parseLaneJobRecord(raw);
-		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
-		expect(parsed.integrationRef).toBe("dev");
-		expect(parsed.integrationUrl).toBe("https://example.test/project.git");
+	test("reads dev v4 and v5 records and upgrades them to v6", () => {
+		const hold = {
+			id: `lane-report-${"a".repeat(64)}`,
+			sequence: 1,
+			opRef: null,
+			at: NOW.toISOString(),
+			state: "awaiting_operator" as const,
+			reason: "execution end unproven",
+			body: "Owner must reconcile execution.",
+			owner: null,
+			execution: "unproven" as const,
+			observationActive: true,
+			nextAction: "Do not replay.",
+			routing: "no_target" as const,
+			routingFailure: "owner_missing" as const,
+		};
+		const fromV4 = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 4, holdEvents: [hold] }));
+		expect(fromV4.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(fromV4.holdEvents).toEqual([hold]);
+		const report = {
+			id: `lane-report-${"f".repeat(64)}`,
+			opRef: "gw-lanejob-01hq00000000",
+			at: NOW.toISOString(),
+			body: "private retained report",
+			owner: { kind: "lane" as const, name: "parent", rootOriginKey: null },
+			reason: "unavailable_root" as const,
+			state: "retained" as const,
+		};
+		const fromV5 = parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 5, retainedReports: [report] }));
+		expect(fromV5.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(fromV5.retainedReports).toEqual([report]);
 	});
 
-	test("reads a version-1 record as version 4 without repository metadata", () => {
+	test("writes v6 for #834 reclamation and integration provenance, fenced from dev v5 readers", () => {
+		expect(LANE_JOB_SCHEMA_VERSION).toBe(6);
+		const created = createLaneJobRecord({
+			jobId: "lanejob-project-issue-10-lane-jobs",
+			branch: "work/lane-jobs",
+			worktreePath: "/wt/lane-jobs",
+			integrationRef: "dev",
+			integrationUrl: "https://example.test/project.git",
+			now: () => NOW,
+		});
+		expect(created.schemaVersion).toBe(6);
+		const reclaimed = parseLaneJobRecord(
+			JSON.stringify({
+				...created,
+				state: "done",
+				attempts: [{ ...attempt(), endedAt: NOW.toISOString(), endState: "completed" }],
+				reclaimedAt: NOW.toISOString(),
+				reclaimIntentAt: NOW.toISOString(),
+				reclaimIntentState: "done",
+				reclaimIntentUpdatedAt: NOW.toISOString(),
+				reclaimHeadSha: "a".repeat(40),
+			}),
+		);
+		expect(reclaimed.schemaVersion).toBe(6);
+		expect(reclaimed.integrationRef).toBe("dev");
+		expect(reclaimed.integrationUrl).toBe("https://example.test/project.git");
+		expect(reclaimed.reclaimedAt).toBe(NOW.toISOString());
+		expect(reclaimed.reclaimIntentAt).toBe(NOW.toISOString());
+		expect(reclaimed.reclaimHeadSha).toBe("a".repeat(40));
+		// Dev v5 semantics accepted only versions 1-5, so a v6 record carrying
+		// #834 reclamation/integration provenance is unreadable to them rather
+		// than normalized with those landing-proof fields silently dropped.
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: 7 }))).toThrow(/schemaVersion/);
+	});
+
+	test("reads a version-1 record without repository metadata", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 1 });
 		const parsed = parseLaneJobRecord(raw);
 		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
