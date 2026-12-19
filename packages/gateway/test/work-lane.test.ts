@@ -12735,3 +12735,293 @@ test("operator retire refuses a tracked submodule modification hidden by ignore=
 		await cleanup();
 	}
 });
+
+test("operator retire refuses a detached-only commit left by base-version worktree removal", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-base-removal-detached");
+	try {
+		const f = await fixture();
+		const name = "retire-base-removal-detached";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(worktreePath, "checkout", "-q", "--detach").exitCode).toBe(0);
+		const sha = await laneCommit(
+			worktreePath,
+			"legacy-detached.txt",
+			"legacy detached\n",
+			"detached before base cleanup",
+		);
+
+		// Base-version cleanup removed the checkout and admin registration before crashing
+		// before branch and managed repository deletion, leaving only the dangling commit.
+		expect(gitTest(repository, "worktree", "remove", "--force", worktreePath).exitCode).toBe(0);
+		expect(existsSync(worktreePath)).toBe(false);
+		expect(gitTest(repository, "for-each-ref", "--format=%(refname)", "refs/retire-head/").stdout.trim()).toBe("");
+		expect(gitTest(repository, "worktree", "list", "--porcelain").stdout).not.toContain(worktreePath);
+		expect(gitTest(repository, "show-ref", "--verify", `refs/heads/${managedLaneBranchName(name)}`).exitCode).toBe(0);
+
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+		const before = retireState(f, name);
+		const retired = await f.lanes.retire(name, "operator");
+		expect(retired.retired).toBe(false);
+		if (!retired.retired) {
+			expect(retired.reason).toContain("unlanded commit(s)");
+			expect(retired.reason).toContain(sha.slice(0, 12));
+		}
+		expectRetireRefusedIntact(f, name, before);
+		expect(existsSync(repository)).toBe(true);
+		expect(gitTest(repository, "show", `${sha}:legacy-detached.txt`).stdout).toBe("legacy detached\n");
+	} finally {
+		await cleanup();
+	}
+});
+
+async function quarantineLaneCheckout(
+	worktreePath: string,
+	repository: string,
+	marker: string,
+): Promise<{ readonly fencedWorktree: string; readonly fencedAdmin: string }> {
+	const adminDir = gitTest(worktreePath, "rev-parse", "--absolute-git-dir").stdout.trim();
+	const fencedWorktree = join(dirname(worktreePath), `.${basename(worktreePath)}.retire-worktree-${marker.repeat(32)}`);
+	const quarantineRoot = join(repository, ".retire-admin");
+	await mkdir(quarantineRoot, { recursive: true });
+	const fencedAdmin = join(quarantineRoot, `.${basename(adminDir)}.retire-admin-${marker.repeat(32)}`);
+	await Bun.$`mv ${worktreePath} ${fencedWorktree}`.quiet();
+	await Bun.$`mv ${adminDir} ${fencedAdmin}`.quiet();
+	return { fencedWorktree, fencedAdmin };
+}
+
+test("restart sweep restores a worktree quarantined by a crashed cleanup before retiring", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-quarantine-sweep");
+	try {
+		const f = await fixture();
+		const name = "retire-quarantine-sweep";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		await Bun.write(join(worktreePath, "unsaved.txt"), "unsaved work\n");
+		const { fencedWorktree, fencedAdmin } = await quarantineLaneCheckout(worktreePath, repository, "d");
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+		await f.restart();
+		expect(existsSync(worktreePath)).toBe(false);
+		expect(existsSync(fencedWorktree)).toBe(true);
+		const beforeBinding = f.db.bindings.getSessionRecord(workSessionKey(name));
+
+		expect(await f.lanes.sweep(Date.now() + 1e9)).toBe(1);
+		expect(existsSync(fencedWorktree)).toBe(false);
+		expect(existsSync(fencedAdmin)).toBe(false);
+		expect(existsSync(worktreePath)).toBe(true);
+		expect(await Bun.file(join(worktreePath, "unsaved.txt")).text()).toBe("unsaved work\n");
+		expect(gitTest(worktreePath, "status", "--porcelain").stdout).toContain("?? unsaved.txt");
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "").toBe("");
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.epoch).toBe((beforeBinding?.epoch ?? -1) + 1);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("restart force-retire restores a worktree quarantined by a crashed cleanup before rotating binding", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-quarantine-force");
+	try {
+		const f = await fixture();
+		const name = "retire-quarantine-force";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		await Bun.write(join(worktreePath, "unsaved.txt"), "unsaved force work\n");
+		const { fencedWorktree, fencedAdmin } = await quarantineLaneCheckout(worktreePath, repository, "e");
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+		f.port.setSessionState(result.sessionId, { live: false });
+		await f.restart();
+		expect(existsSync(worktreePath)).toBe(false);
+		const beforeBinding = f.db.bindings.getSessionRecord(workSessionKey(name));
+
+		expect(await f.lanes.forceRetire(name)).toMatchObject({ retired: true });
+		expect(existsSync(fencedWorktree)).toBe(false);
+		expect(existsSync(fencedAdmin)).toBe(false);
+		expect(existsSync(worktreePath)).toBe(true);
+		expect(await Bun.file(join(worktreePath, "unsaved.txt")).text()).toBe("unsaved force work\n");
+		expect(gitTest(worktreePath, "status", "--porcelain").stdout).toContain("?? unsaved.txt");
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.sessionId ?? "").toBe("");
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.epoch).toBe((beforeBinding?.epoch ?? -1) + 1);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("operator retire refuses to remove a foreign linked worktree at the lane path", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-foreign-worktree");
+	const foreignRoot = await mkdtemp(join(tmpdir(), "retire-foreign-repo-"));
+	try {
+		const foreignRepo = join(foreignRoot, "repo");
+		expect(gitTest(foreignRoot, "clone", "-q", bareRepo, foreignRepo).exitCode).toBe(0);
+		const f = await fixture();
+		const name = "retire-foreign-worktree";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		const baseSha = gitTest(worktreePath, "rev-parse", "HEAD").stdout.trim();
+		await rm(worktreePath, { recursive: true, force: true });
+		expect(gitTest(foreignRepo, "worktree", "add", "-q", "--detach", worktreePath, baseSha).exitCode).toBe(0);
+		const foreignAdmin = gitTest(worktreePath, "rev-parse", "--absolute-git-dir").stdout.trim();
+		expect(existsSync(foreignAdmin)).toBe(true);
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const before = retireState(f, name);
+		const retired = await f.lanes.retire(name, "operator");
+		expect(retired.retired).toBe(false);
+		if (!retired.retired) expect(retired.reason).toContain("not expected repository");
+		expectRetireRefusedIntact(f, name, before);
+		expect(existsSync(foreignAdmin)).toBe(true);
+		expect(gitTest(foreignRepo, "worktree", "list", "--porcelain").stdout).toContain(worktreePath);
+		expect(gitTest(worktreePath, "status", "--porcelain").exitCode).toBe(0);
+		expect(existsSync(repository)).toBe(true);
+	} finally {
+		await rm(foreignRoot, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
+test("operator retire refuses a lane path replaced by a symlink to a foreign linked worktree", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-foreign-symlink");
+	const foreignRoot = await mkdtemp(join(tmpdir(), "retire-foreign-symlink-repo-"));
+	try {
+		const foreignRepo = join(foreignRoot, "repo");
+		expect(gitTest(foreignRoot, "clone", "-q", bareRepo, foreignRepo).exitCode).toBe(0);
+		const f = await fixture();
+		const name = "retire-foreign-symlink";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		const baseSha = gitTest(worktreePath, "rev-parse", "HEAD").stdout.trim();
+		const foreignWorktree = join(foreignRoot, "foreign-worktree");
+		expect(gitTest(foreignRepo, "worktree", "add", "-q", "--detach", foreignWorktree, baseSha).exitCode).toBe(0);
+		const foreignAdmin = gitTest(foreignWorktree, "rev-parse", "--absolute-git-dir").stdout.trim();
+		await rm(worktreePath, { recursive: true, force: true });
+		await symlink(foreignWorktree, worktreePath);
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const before = retireState(f, name);
+		const retired = await f.lanes.retire(name, "operator");
+		expect(retired.retired).toBe(false);
+		if (!retired.retired) expect(retired.reason).toContain("not a real directory");
+		expectRetireRefusedIntact(f, name, before);
+		expect(existsSync(foreignAdmin)).toBe(true);
+		expect(gitTest(foreignWorktree, "status", "--porcelain").exitCode).toBe(0);
+		expect(existsSync(repository)).toBe(true);
+	} finally {
+		await rm(foreignRoot, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
+test("operator retire proves a pushed lane-only commit with a no-user host:path remote and stale source refs", async () => {
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("retire-host-path-origin");
+	try {
+		const remoteUrl = "vcs.example:project.git";
+		expect(gitTest(repoDir, "remote", "add", "origin", remoteUrl).exitCode).toBe(0);
+		const f = await fixture();
+		const name = "retire-host-path-origin";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: repoDir });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(repository, "remote", "get-url", "origin").stdout.trim()).toBe(remoteUrl);
+		expect(gitTest(repository, "config", `url.${bareRepo}.insteadOf`, remoteUrl).exitCode).toBe(0);
+		const branch = managedLaneBranchName(name);
+		const sha = await laneCommit(worktreePath, "host-path-pushed.txt", "pushed\n", "pushed to host:path remote");
+		expect(gitTest(worktreePath, "push", "-q", "origin", `HEAD:refs/heads/${branch}`).exitCode).toBe(0);
+		expect(gitTest(bareRepo, "rev-parse", "--verify", `refs/heads/${branch}`).stdout.trim()).toBe(sha);
+		expect(gitTest(repoDir, "show-ref", "--verify", `refs/heads/${branch}`).exitCode).not.toBe(0);
+		expect(gitTest(repoDir, "show-ref", "--verify", `refs/remotes/origin/${branch}`).exitCode).not.toBe(0);
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const retired = await f.lanes.retire(name, "operator");
+		expect(retired.retired).toBe(true);
+		if (retired.retired) expect(retired.worktreeKept).toBeUndefined();
+		expect(existsSync(worktreePath)).toBe(false);
+		expect(existsSync(repository)).toBe(false);
+		expect(gitTest(bareRepo, "rev-parse", `refs/heads/${branch}`).stdout.trim()).toBe(sha);
+	} finally {
+		await cleanup();
+	}
+});
+
+test("Darwin retirement writer scan stays responsive and fails closed when lsof exceeds its deadline", async () => {
+	const { repoDir, cleanup } = await bareRepoFixture("retire-darwin-writer-scan");
+	const bin = await mkdtemp(join(tmpdir(), "retire-darwin-lsof-bin-"));
+	const platformDescriptor = Object.getOwnPropertyDescriptor(process, "platform");
+	const originalPath = process.env.PATH ?? "";
+	try {
+		for (let index = 0; index < 300; index++) {
+			await Bun.write(join(repoDir, "large", `file-${index}.txt`), `content ${index}\n`);
+		}
+		expect(gitTest(repoDir, "add", "large").exitCode).toBe(0);
+		expect(gitTest(repoDir, "commit", "-q", "-m", "large tracked tree").exitCode).toBe(0);
+
+		const f = await fixture();
+		const name = "retire-darwin-writer-scan";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: repoDir });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const marker = join(bin, "lsof-called");
+		const wrapper = join(bin, "lsof");
+		await Bun.write(wrapper, `#!/bin/sh\n: > "${marker}"\nroot="$4"\nfind "$root" -type f >/dev/null 2>&1\nsleep 5\n`);
+		await chmod(wrapper, 0o755);
+		let ticks = 0;
+		const heartbeat = setInterval(() => {
+			ticks++;
+		}, 20);
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		const started = Date.now();
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			clearInterval(heartbeat);
+			process.env.PATH = originalPath;
+			if (platformDescriptor) Object.defineProperty(process, "platform", platformDescriptor);
+		}
+		const elapsed = Date.now() - started;
+		expect(existsSync(marker)).toBe(true);
+		expect(retired.retired).toBe(true);
+		if (retired.retired) {
+			expect(retired.worktreeKept).toContain("could not verify task writers");
+			expect(retired.worktreeKept).toContain("timed out");
+		}
+		expect(elapsed).toBeLessThan(2_500);
+		expect(ticks).toBeGreaterThan(0);
+		expect(existsSync(worktreePath)).toBe(true);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});

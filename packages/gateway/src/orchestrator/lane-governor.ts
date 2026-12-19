@@ -16,7 +16,7 @@ import { type LaneCapacityDetail, ProtocolError } from "@gajae-gateway/protocol"
 import { type LaneJobRecord, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { DEFAULT_WORK_IDLE_RETIRE_MS, DEFAULT_WORK_MAX_LANES } from "../config";
 import type { Store } from "../store";
-import { runGit, stripGitNewline } from "./git-command";
+import { isGitRemoteUrl, isScpLikeGitUrl, killGroup, runGit, stripGitNewline } from "./git-command";
 import { sanitizeDiagnostic } from "./rebind";
 import type { SessionPort } from "./session-port";
 import { currentSweep, inSweep, SweepLimiter, sweepControl } from "./sweep-limiter";
@@ -334,16 +334,20 @@ export class LaneGovernor {
 			// runtime-created worktree and branch. Unattended sweep/force retirement keeps
 			// the durable lane path and its unpushed commits resumable.
 			const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
-			let cleanup: LaneWorktreeCleanup | undefined;
-			let keptWorktreeReason: string | undefined;
-			if (!expected && record?.lane.worktreePath && repositoryPath) {
-				const removeRepository = record.lane.repositoryPath !== undefined;
+			if (record?.lane.worktreePath && repositoryPath) {
+				// Restore a checkout or metadata quarantined by an interrupted cleanup before any
+				// retirement path can rotate or remove the binding that points at it.
 				const recovered = await recoverInterruptedRetirement(record.lane.worktreePath, repositoryPath);
 				if (!recovered.ok) {
 					const detail = sanitizeDiagnostic(recovered.reason);
 					this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 					return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
 				}
+			}
+			let cleanup: LaneWorktreeCleanup | undefined;
+			let keptWorktreeReason: string | undefined;
+			if (!expected && record?.lane.worktreePath && repositoryPath) {
+				const removeRepository = record.lane.repositoryPath !== undefined;
 				cleanup = {
 					worktreePath: record.lane.worktreePath,
 					repository: repositoryPath,
@@ -552,6 +556,15 @@ export class LaneGovernor {
 				return { retired: false, sessionKey, reason: "orphan lane: no job record and no owned binding repo" };
 			}
 			repo = process.cwd();
+		}
+		const repositoryPath = record?.lane.repositoryPath ?? record?.lane.repository;
+		if (record?.lane.worktreePath && repositoryPath) {
+			const recovered = await recoverInterruptedRetirement(record.lane.worktreePath, repositoryPath);
+			if (!recovered.ok) {
+				const detail = sanitizeDiagnostic(recovered.reason);
+				this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
+				return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
+			}
 		}
 		// For force retire, we must have broker liveness proof that the session is dead or disowned,
 		// OR the session must be live but idle with an open attempt (operator abandonment).
@@ -876,9 +889,10 @@ export class LaneGovernor {
 		let quarantinedAdmin: string | undefined;
 		let capturedHead: string | undefined;
 		let headRef: string | undefined;
+		let unreachableCommits: readonly string[] = [];
 		try {
 			if (existsSync(worktreePath)) {
-				const admin = await linkedWorktreeAdmin(worktreePath);
+				const admin = await linkedWorktreeAdmin(worktreePath, repository);
 				if (!admin.ok) throw new Error(`worktree cleanup failed: ${admin.reason}`);
 				adminDir = admin.dir;
 				if (existsSync(join(adminDir, "locked")))
@@ -1012,6 +1026,11 @@ export class LaneGovernor {
 					if (!recorded.ok)
 						throw new Error(`worktree cleanup failed: could not record registered worktree HEAD: ${recorded.reason}`);
 					headRef = recorded.ref;
+				} else {
+					const unreachable = await unreachableCommitShas({ cwd: repository });
+					if (!unreachable.ok)
+						throw new Error(`worktree cleanup failed: could not recover unreachable commits: ${unreachable.reason}`);
+					unreachableCommits = unreachable.shas;
 				}
 				const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
 				if (removeResult.exitCode !== 0) {
@@ -1024,7 +1043,11 @@ export class LaneGovernor {
 			// The worktree is gone; re-prove the branch tip and the captured final worktree HEAD
 			// before deleting anything.
 			const refsBeforeCheck = await nonRemoteRefs({ cwd: repository });
-			const keptAfter = await unkeptLaneWork(cleanup, { inspectPath: undefined, head: capturedHead });
+			const keptAfter = await unkeptLaneWork(cleanup, {
+				inspectPath: undefined,
+				head: capturedHead,
+				unreachableCommits,
+			});
 			if (keptAfter) throw new Error(keptAfter);
 			const settled = await nonRemoteRefs({ cwd: repository });
 			if (!sameRefMap(refsBeforeCheck, settled))
@@ -1217,8 +1240,37 @@ type LinkedWorktreeAdmin =
 	| { readonly ok: true; readonly dir: string }
 	| { readonly ok: false; readonly reason: string };
 
-/** Resolves the linked-worktree metadata directory inside the common repository, or refuses. */
-async function linkedWorktreeAdmin(worktreePath: string): Promise<LinkedWorktreeAdmin> {
+/** Resolves the linked-worktree metadata directory inside the expected repository, or refuses. */
+async function linkedWorktreeAdmin(worktreePath: string, expectedRepository?: string): Promise<LinkedWorktreeAdmin> {
+	try {
+		const stat = lstatSync(worktreePath);
+		if (!stat.isDirectory() || stat.isSymbolicLink())
+			return { ok: false, reason: `worktree path ${worktreePath} is not a real directory` };
+	} catch (error) {
+		return {
+			ok: false,
+			reason: `cannot inspect worktree path ${worktreePath}: ${sanitizeDiagnostic(diagnostic(error))}`,
+		};
+	}
+	let expectedCommon: string | undefined;
+	if (expectedRepository !== undefined) {
+		const repoCommon = await runGit(["-C", expectedRepository, "rev-parse", "--git-common-dir"]).catch(
+			(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
+		);
+		if (repoCommon.exitCode !== 0)
+			return {
+				ok: false,
+				reason: `git rev-parse --git-common-dir failed for expected repository: ${sanitizeDiagnostic(repoCommon.stderr.trim() || `exit ${repoCommon.exitCode}`)}`,
+			};
+		try {
+			expectedCommon = realpathSync(resolve(expectedRepository, stripGitNewline(repoCommon.stdout)));
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `cannot resolve expected repository common directory: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+	}
 	const gitDir = await runGit(["-C", worktreePath, "rev-parse", "--absolute-git-dir"]).catch((error: unknown) => ({
 		exitCode: -1,
 		stdout: "",
@@ -1249,9 +1301,35 @@ async function linkedWorktreeAdmin(worktreePath: string): Promise<LinkedWorktree
 			return { ok: false, reason: `linked-worktree metadata ${dir} is not a real directory` };
 		const canonicalDir = realpathSync(dir);
 		const canonicalCommon = realpathSync(common);
+		if (expectedCommon !== undefined && canonicalCommon !== expectedCommon)
+			return {
+				ok: false,
+				reason: `linked-worktree metadata ${canonicalDir} belongs to repository ${canonicalCommon}, not expected repository ${expectedCommon}`,
+			};
 		const worktreesRoot = join(canonicalCommon, "worktrees");
-		if (canonicalDir === canonicalCommon || !pathWithin(canonicalDir, worktreesRoot) || canonicalDir === worktreesRoot)
+		if (
+			canonicalDir === canonicalCommon ||
+			!pathWithin(canonicalDir, worktreesRoot) ||
+			canonicalDir === worktreesRoot ||
+			dirname(canonicalDir) !== worktreesRoot
+		)
 			return { ok: false, reason: `linked-worktree metadata ${dir} is outside the repository worktree registry` };
+		let recordedRaw: string;
+		try {
+			recordedRaw = readFileSync(join(canonicalDir, "gitdir"), "utf8");
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `cannot inspect linked-worktree registration ${canonicalDir}: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+		const recordedPath = resolve(canonicalDir, stripGitNewline(recordedRaw));
+		const canonicalWorktree = canonicalPathIncludingMissing(worktreePath);
+		if (basename(recordedPath) !== ".git" || canonicalPathIncludingMissing(dirname(recordedPath)) !== canonicalWorktree)
+			return {
+				ok: false,
+				reason: `linked-worktree metadata ${canonicalDir} is not registered to exact worktree path ${worktreePath}`,
+			};
 		return { ok: true, dir: canonicalDir };
 	} catch (error) {
 		return { ok: false, reason: `cannot resolve linked-worktree metadata: ${sanitizeDiagnostic(diagnostic(error))}` };
@@ -1344,6 +1422,10 @@ async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<str
 		const detail = probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`;
 		return `worktree cleanup failed: repository ${cleanup.repository} is not readable: ${sanitizeDiagnostic(detail)}`;
 	}
+	if (existsSync(cleanup.worktreePath)) {
+		const admin = await linkedWorktreeAdmin(cleanup.worktreePath, cleanup.repository);
+		if (!admin.ok) return `worktree cleanup failed: ${admin.reason}`;
+	}
 	if (!existsSync(cleanup.worktreePath)) {
 		const registered = await registeredWorktreeAdmin(cleanup.repository, cleanup.worktreePath);
 		if (!registered.ok) return `worktree cleanup failed: ${registered.reason}`;
@@ -1355,6 +1437,12 @@ async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<str
 				return "worktree cleanup failed: registered worktree HEAD could not be resolved before pruning";
 			return unkeptLaneWork(cleanup, { inspectPath: undefined, head: head.sha });
 		}
+		// A legacy cleanup could remove the worktree and its admin registration before deleting
+		// the repository. With neither a checkout nor an admin HEAD, only dangling commits in
+		// the object store can retain detached work; recover and prove them instead of deleting.
+		const unreachable = await unreachableCommitShas({ cwd: cleanup.repository });
+		if (!unreachable.ok) return `worktree cleanup failed: could not recover unreachable commits: ${unreachable.reason}`;
+		return unkeptLaneWork(cleanup, { inspectPath: undefined, unreachableCommits: unreachable.shas });
 	}
 	return unkeptLaneWork(cleanup);
 }
@@ -1364,6 +1452,8 @@ type LaneWorktreeView = {
 	readonly inspectPath: string | undefined;
 	/** Final worktree HEAD captured in a common-repository ref before the checkout was removed. */
 	readonly head?: string;
+	/** Unreachable commits recovered when a legacy worktree and its admin HEAD are absent. */
+	readonly unreachableCommits?: readonly string[];
 	/** Linked-worktree metadata moved to a fenced sibling while the checkout is inspected. */
 	readonly fencedAdmin?: { readonly original: string; readonly dir: string };
 };
@@ -1443,6 +1533,28 @@ type RegisteredWorktreeAdmin =
 	| { readonly ok: false; readonly reason: string };
 
 /** Finds the linked-worktree metadata directory registered for `worktreePath`, even when the checkout is gone. */
+type UnreachableCommits =
+	| { readonly ok: true; readonly shas: readonly string[] }
+	| { readonly ok: false; readonly reason: string };
+
+/** Recovers dangling commit ids from a repository whose worktree and admin HEAD are both gone. */
+async function unreachableCommitShas(handle: RepositoryHandle): Promise<UnreachableCommits> {
+	const result = await runRepositoryGit(handle, ["fsck", "--unreachable", "--no-reflogs", "--no-progress"]).catch(
+		(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
+	);
+	if (result.exitCode !== 0)
+		return {
+			ok: false,
+			reason: `git fsck exited ${result.exitCode}: ${sanitizeDiagnostic(result.stderr.trim() || "unknown error")}`,
+		};
+	const shas: string[] = [];
+	for (const line of result.stdout.split(/\r?\n/)) {
+		const match = /^(?:unreachable|dangling) commit ([0-9a-f]{40,64})$/.exec(line.trim());
+		if (match?.[1]) shas.push(match[1]);
+	}
+	return { ok: true, shas };
+}
+
 async function registeredWorktreeAdmin(repository: string, worktreePath: string): Promise<RegisteredWorktreeAdmin> {
 	const common = await runGit(["-C", repository, "rev-parse", "--git-common-dir"]).catch((error: unknown) => ({
 		exitCode: -1,
@@ -1634,11 +1746,11 @@ async function survivorSources(handle: RepositoryHandle, sourceRepository: strin
 		for (const raw of result.stdout.split(/\r?\n/)) {
 			const value = raw.trim();
 			if (!value) continue;
-			const url = isRemoteGitUrl(value) ? value : resolve(handle.cwd, value);
+			const url = isGitRemoteUrl(value) ? value : resolve(handle.cwd, value);
 			add(url, `origin ${originLabel(url)}`);
 		}
 	}
-	if (sourceRepository && !isRemoteGitUrl(sourceRepository)) {
+	if (sourceRepository && !isGitRemoteUrl(sourceRepository)) {
 		// A checkout subdirectory is not fetchable; fetch from its top level like lane creation does.
 		const path = resolve(sourceRepository);
 		const top = await runGit(["-C", path, "rev-parse", "--show-toplevel"]).catch(() => undefined);
@@ -1659,9 +1771,10 @@ function originLabel(url: string): string {
 			return "[unparseable origin url]";
 		}
 	}
-	if (/^[^/]+@[^/]+:/.test(url)) {
-		// scp-like user@host:path; drop the userinfo.
-		return sanitizeDiagnostic(url.slice(url.indexOf("@") + 1));
+	if (isScpLikeGitUrl(url)) {
+		// scp-like [user@]host:path; drop the userinfo when present.
+		const at = url.indexOf("@");
+		return sanitizeDiagnostic(at >= 0 ? url.slice(at + 1) : url);
 	}
 	return sanitizeDiagnostic(url);
 }
@@ -1675,7 +1788,7 @@ function localFetchPath(url: string, repository: string): string | undefined {
 			return undefined;
 		}
 	}
-	return isRemoteGitUrl(url) ? undefined : resolve(repository, url);
+	return isGitRemoteUrl(url) ? undefined : resolve(repository, url);
 }
 
 function canonicalPath(path: string): string {
@@ -1731,10 +1844,6 @@ async function selfReferentialSurvivor(
 	return undefined;
 }
 
-function isRemoteGitUrl(value: string): boolean {
-	return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(value) || /^[^/]+@[^/]+:/.test(value);
-}
-
 /**
  * Commits reachable in `repository` at `shas`, minus every commit reachable from a ref of a
  * surviving source. For a managed clone the tool fetches those sources' refs into a temporary
@@ -1759,7 +1868,7 @@ async function fetchProofShas(
 				continue;
 			}
 			const base = `${namespace}${index}/`;
-			const refspecs = isRemoteGitUrl(url)
+			const refspecs = isGitRemoteUrl(url)
 				? [`+refs/heads/*:${base}heads/*`, `+refs/tags/*:${base}tags/*`]
 				: [`+refs/*:${base}*`];
 			const fetched = await runRepositoryGit(
@@ -1811,11 +1920,13 @@ async function unlandedRepositoryCommits(
 	handle: RepositoryHandle,
 	head: string | undefined,
 	survivors: readonly ProofSource[],
+	extraTips: readonly string[] = [],
 ): Promise<string | undefined> {
 	// Everything the clone keeps is a tip, so a commit parked in its local branch, tag or
 	// stash after the lane made it is still caught. Remote-tracking refs are not tips.
 	const tips = new Set<string>();
 	if (head) tips.add(head);
+	for (const sha of extraTips) tips.add(sha);
 	for (const sha of (await nonRemoteRefs(handle)).values()) tips.add(sha);
 	if (tips.size === 0) return undefined;
 	const selfReference = await selfReferentialSurvivor(handle, survivors, cleanup);
@@ -1849,12 +1960,14 @@ async function unlandedLaneCommits(
 		const superprojectHandle: RepositoryHandle = { cwd: repository };
 		const root = checkoutRootFromView(cleanup, view);
 		const head = view.head ?? (root !== undefined ? await checkoutHeadFromRoot(root) : undefined);
+		const recovered = view.unreachableCommits ?? [];
 		if (cleanup.removeRepository) {
-			const unlanded = await unlandedRepositoryCommits(cleanup, superprojectHandle, head, cleanup.survivors);
+			const unlanded = await unlandedRepositoryCommits(cleanup, superprojectHandle, head, cleanup.survivors, recovered);
 			if (unlanded) return unlanded;
 		} else {
 			const tips = new Set<string>();
 			if (head) tips.add(head);
+			for (const sha of recovered) tips.add(sha);
 			const excluded = new Set(cleanup.branches);
 			if (root !== undefined && existsSync(root.workTree)) {
 				const current = await runCheckoutGit(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(
@@ -2129,7 +2242,7 @@ async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: Chec
 			...(root.gitDir === undefined ? [] : [root.gitDir]),
 		];
 		if (root.gitDir === undefined) {
-			const admin = await linkedWorktreeAdmin(root.workTree);
+			const admin = await linkedWorktreeAdmin(root.workTree, cleanup.repository);
 			if (admin.ok) deletedRoots.push(admin.dir);
 		}
 		const normalizedRoots = deletedRoots.map((entry) => canonicalPathIncludingMissing(entry));
@@ -2514,7 +2627,55 @@ type WorktreeWriterScan =
 
 const TASK_WRITER_DRAIN_MS = 500;
 
-function scanWorktreeWriters(roots: readonly string[]): WorktreeWriterScan {
+function spawnLsofWriterScan(root: string) {
+	return Bun.spawn(["lsof", "-nP", "-t", "+D", root], {
+		env: { ...process.env },
+		stdout: "pipe",
+		stderr: "pipe",
+		detached: true,
+	});
+}
+
+/** Runs lsof without blocking the event loop and kills its process group at the deadline. */
+async function darwinLsofWriterScan(root: string, timeoutMs: number): Promise<WorktreeWriterScan> {
+	if (timeoutMs <= 0) return { ok: false, reason: "lsof scan timed out before starting" };
+	let child: ReturnType<typeof spawnLsofWriterScan>;
+	try {
+		child = spawnLsofWriterScan(root);
+	} catch (error) {
+		return { ok: false, reason: `cannot start lsof: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const expired = new Promise<"timeout">((resolve) => {
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	const completed = Promise.all([
+		child.exited,
+		new Response(child.stdout).text(),
+		new Response(child.stderr).text(),
+	]).then(([exitCode, stdout]) => ({ exitCode, stdout }));
+	try {
+		const outcome = await Promise.race([completed, expired]);
+		if (outcome === "timeout") {
+			killGroup(child.pid);
+			await child.exited;
+			completed.catch(() => undefined);
+			return { ok: false, reason: `lsof timed out after ${timeoutMs}ms while inspecting ${root}` };
+		}
+		if (outcome.exitCode === 1) return { ok: true, pids: [] };
+		if (outcome.exitCode !== 0) return { ok: false, reason: `lsof exited ${outcome.exitCode}` };
+		const pids: number[] = [];
+		for (const line of outcome.stdout.split(/\r?\n/)) {
+			const pid = Number(line.trim());
+			if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) pids.push(pid);
+		}
+		return { ok: true, pids };
+	} finally {
+		clearTimeout(timer);
+	}
+}
+
+async function scanWorktreeWriters(roots: readonly string[], deadlineAt: number): Promise<WorktreeWriterScan> {
 	const normalizedRoots = roots.flatMap((root) => {
 		try {
 			return [realpathSync(root)];
@@ -2535,6 +2696,8 @@ function scanWorktreeWriters(roots: readonly string[]): WorktreeWriterScan {
 		}
 		const matched = new Set<number>();
 		for (const name of entries) {
+			if (Date.now() >= deadlineAt)
+				return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
 			if (!/^\d+$/.test(name)) continue;
 			const pid = Number(name);
 			if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
@@ -2581,16 +2744,11 @@ function scanWorktreeWriters(roots: readonly string[]): WorktreeWriterScan {
 	if (process.platform === "darwin") {
 		const matched = new Set<number>();
 		for (const root of normalizedRoots) {
-			const result = Bun.spawnSync(["lsof", "-nP", "-t", "+D", root], {
-				stdout: "pipe",
-				stderr: "pipe",
-			});
-			if (result.exitCode === 1) continue;
-			if (result.exitCode !== 0) return { ok: false, reason: `lsof exited ${result.exitCode}` };
-			for (const line of result.stdout.toString().split(/\r?\n/)) {
-				const pid = Number(line.trim());
-				if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) matched.add(pid);
-			}
+			const remaining = deadlineAt - Date.now();
+			if (remaining <= 0) return { ok: false, reason: `writer scan timed out after ${TASK_WRITER_DRAIN_MS}ms` };
+			const result = await darwinLsofWriterScan(root, remaining);
+			if (!result.ok) return result;
+			for (const pid of result.pids) matched.add(pid);
 		}
 		return { ok: true, pids: [...matched] };
 	}
@@ -2601,7 +2759,7 @@ function scanWorktreeWriters(roots: readonly string[]): WorktreeWriterScan {
 async function drainWorktreeWriters(fencedPath: string, originalPath: string): Promise<string | undefined> {
 	const deadline = Date.now() + TASK_WRITER_DRAIN_MS;
 	while (true) {
-		const scan = scanWorktreeWriters([fencedPath, originalPath]);
+		const scan = await scanWorktreeWriters([fencedPath, originalPath], deadline);
 		if (!scan.ok) return `could not verify task writers left the worktree: ${sanitizeDiagnostic(scan.reason)}`;
 		if (scan.pids.length === 0) return undefined;
 		if (Date.now() >= deadline)
