@@ -82,6 +82,8 @@ export interface SecretSources {
 	readonly gjcDatabase?: string;
 	/** Configured operator dataSource agent.db: the source whose rotating OAuth rows are filtered from the broker copy. */
 	readonly operatorDatabase?: string;
+	/** Re-evaluated on every refresh so lifecycle removals drop stale values. */
+	readonly dynamicValues?: () => Iterable<string>;
 }
 
 /**
@@ -178,6 +180,11 @@ export class SecretGuard {
 	get knownSecrets(): number {
 		this.#refresh();
 		return this.#known;
+	}
+
+	/** Force the next redaction to re-read sources, e.g. after a session credential is issued or rotated. */
+	refreshSecrets(): void {
+		this.#loadedAt = Number.NEGATIVE_INFINITY;
 	}
 
 	redact(text: string): Redaction {
@@ -776,6 +783,13 @@ export function collectSecretValues(sources: SecretSources): Set<string> {
 			for (const data of readAuthCredentialData(database)) addContent(data, add);
 		} catch {
 			// No agent.db yet, or no auth table: nothing to index.
+		}
+	}
+	if (sources.dynamicValues) {
+		try {
+			for (const value of sources.dynamicValues()) add(value);
+		} catch {
+			// A closed or unavailable backing store must not break outbound redaction.
 		}
 	}
 	return values;

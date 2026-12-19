@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 60;
+export const LATEST_SCHEMA_VERSION = 62;
 
 export interface MigrationHost {
 	readonly database: {
@@ -884,9 +884,18 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			const seededAt = new Date().toISOString();
 			for (const entity of ["lane_job", "attempt", "delivery"] as const satisfies readonly JournalEntity[]) {
 				const { table, key } = JOURNAL_PROJECTIONS[entity];
+				// Columns from later migrations are not present yet; omit them from baseline
+				// snapshots and let replay normalize missing fields.
+				const present = new Set(
+					host.database
+						.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+						.all()
+						.map((row) => row.name),
+				);
+				const columns = JOURNAL_PROJECTIONS[entity].columns.filter((column) => present.has(column));
 				host.database
 					.statement(
-						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity)}, ? FROM ${table} ORDER BY ${key}`,
+						`INSERT INTO work_journal (entity, entity_key, event_type, row_json, recorded_at) SELECT ?, ${key}, 'baseline', ${journalSnapshotSql(entity, columns)}, ? FROM ${table} ORDER BY ${key}`,
 					)
 					.run(entity, seededAt);
 			}
@@ -1473,6 +1482,41 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(60, new Date().toISOString());
+		});
+	}
+	// 58 and 61 are reserved by other schema changes; no synthetic marker rows.
+	if (current < 62) {
+		// Requester-answer obligations and authored delivery provenance. Never infer
+		// authorship from the destination or backfill old receipts. Databases at dev
+		// schema 60 upgrade directly to 62; the migration is idempotent for partially
+		// applied schemas.
+		host.withTransaction(() => {
+			const columns = host.database.statement<{ name: string }>("PRAGMA table_info(deliveries)").all();
+			if (columns.length > 0 && !columns.some(({ name }) => name === "coordinator_origin_key"))
+				host.database.execute("ALTER TABLE deliveries ADD COLUMN coordinator_origin_key TEXT");
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS requester_answers (
+					request_id TEXT PRIMARY KEY,
+					origin_key TEXT NOT NULL,
+					state TEXT NOT NULL CHECK(state IN ('open', 'delivered')),
+					created_at TEXT NOT NULL,
+					next_check_at TEXT NOT NULL,
+					delivery_id TEXT,
+					record_json TEXT NOT NULL CHECK(json_valid(record_json))
+				);
+				CREATE INDEX IF NOT EXISTS requester_answers_due ON requester_answers(state, next_check_at, request_id);
+				CREATE INDEX IF NOT EXISTS requester_answers_origin ON requester_answers(origin_key, created_at, request_id);
+				CREATE INDEX IF NOT EXISTS requester_answers_delivery ON requester_answers(delivery_id);
+				CREATE TABLE IF NOT EXISTS requester_answer_links (
+					request_id TEXT NOT NULL,
+					op_ref TEXT NOT NULL,
+					PRIMARY KEY(request_id, op_ref)
+				);
+				CREATE INDEX IF NOT EXISTS requester_answer_links_op ON requester_answer_links(op_ref);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(62, new Date().toISOString());
 		});
 	}
 }
