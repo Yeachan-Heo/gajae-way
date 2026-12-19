@@ -6,8 +6,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
-		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
+		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
 		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
 		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
@@ -118,6 +119,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			assertNotQuarantined: () => {},
 		});
 	const schema54Support = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
 		CREATE TABLE monitor_events (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, event_type TEXT NOT NULL, fired_at TEXT NOT NULL, stage TEXT NOT NULL, updated_at TEXT NOT NULL);
 		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
 		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
@@ -151,6 +153,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[54],
 			[55],
 			[56],
+			[57],
 		]);
 	} finally {
 		missing.close();
@@ -168,8 +171,8 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			{ id: 1, origin_key: "origin", origin_ref_json: "{}", text: "kept", at: "now", dedupe_key: null },
 		]);
 		expect(
-			existing.query("SELECT version FROM schema_migrations WHERE version IN (55, 56) ORDER BY version").values(),
-		).toEqual([[55], [56]]);
+			existing.query("SELECT version FROM schema_migrations WHERE version IN (55, 56, 57) ORDER BY version").values(),
+		).toEqual([[55], [56], [57]]);
 	} finally {
 		existing.close();
 	}
