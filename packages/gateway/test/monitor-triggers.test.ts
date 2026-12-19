@@ -13,7 +13,7 @@ import { cronMatches, cronSlotsBetween, nextCronFire, startCron } from "../src/m
 import { startScript } from "../src/monitors/triggers/script";
 import { startWatcher } from "../src/monitors/triggers/watcher";
 import { startWebhook } from "../src/monitors/triggers/webhook";
-import { startUnixServer } from "../src/server/server";
+import { startStdioServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { sessionPortFromScript } from "./session-port.fake";
 
@@ -956,4 +956,77 @@ test("memory config validates debloatByteThreshold as positive integer", async (
 			memory: { unknownField: 123 },
 		}),
 	).toThrow("unknown field");
+});
+
+test("shutdown closes monitor admission and stops trigger sources before awaiting the stopping marker (#999)", async () => {
+	for (const mode of ["unix", "stdio"] as const) {
+		const home = await mkdtemp(join(tmpdir(), `gajaeway-shutdown-monitors-${mode}-`));
+		const database = await Store.open(join(home, "gateway.db"));
+		const order: string[] = [];
+		const markerEntered = Promise.withResolvers<void>();
+		const markerRelease = Promise.withResolvers<void>();
+		const originalDispose = MonitorPropagator.prototype.dispose;
+		const originalStop = MonitorRuntime.prototype.stop;
+		const disposeSpy = spyOn(MonitorPropagator.prototype, "dispose").mockImplementation(function (
+			this: MonitorPropagator,
+		) {
+			order.push("monitor.dispose");
+			return originalDispose.call(this);
+		});
+		const stopSpy = spyOn(MonitorRuntime.prototype, "stop").mockImplementation(function (this: MonitorRuntime) {
+			order.push("monitorRuntime.stop");
+			return originalStop.call(this);
+		});
+		const stdoutSpy =
+			mode === "stdio"
+				? spyOn(process.stdout, "write").mockImplementation(((
+						_chunk: unknown,
+						callback?: (error?: Error | null) => void,
+					) => {
+						callback?.(null);
+						return true;
+					}) as never)
+				: undefined;
+		let server: Awaited<ReturnType<typeof startUnixServer>> | undefined;
+		try {
+			const options = {
+				config: {
+					schemaVersion: 1 as const,
+					home,
+					gjc: { agentDir: join(home, "agent") },
+					configPath: join(home, "config.json"),
+					socketPath: join(home, "gateway.sock"),
+					dbPath: join(home, "gateway.db"),
+					logVerbosity: "info" as const,
+				},
+				database,
+				sessionPort: sessionPortFromScript({ respond: async () => "[]" }),
+				onStop: () => {},
+				writeStoppingMarker: async () => {
+					order.push("stoppingMarker");
+					markerEntered.resolve();
+					await markerRelease.promise;
+				},
+			};
+			server = mode === "unix" ? await startUnixServer(options) : startStdioServer(options);
+			const stopping = server.stop("test shutdown");
+			await markerEntered.promise;
+			const markerIndex = order.indexOf("stoppingMarker");
+			expect(markerIndex).toBeGreaterThanOrEqual(0);
+			expect(order.indexOf("monitor.dispose")).toBeGreaterThanOrEqual(0);
+			expect(order.indexOf("monitorRuntime.stop")).toBeGreaterThanOrEqual(0);
+			expect(order.indexOf("monitor.dispose")).toBeLessThan(markerIndex);
+			expect(order.indexOf("monitorRuntime.stop")).toBeLessThan(markerIndex);
+			markerRelease.resolve();
+			await stopping;
+		} finally {
+			markerRelease.resolve();
+			await server?.stop().catch(() => {});
+			disposeSpy.mockRestore();
+			stopSpy.mockRestore();
+			stdoutSpy?.mockRestore();
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	}
 });

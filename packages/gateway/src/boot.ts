@@ -106,16 +106,18 @@ export async function bootGateway(options: BootGatewayOptions = {}): Promise<Boo
 	} catch (error) {
 		console.warn(`gateway stopping marker cleanup failed: ${diagnostic(error)}`);
 	}
+	const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
 	let restartRecorded = false;
 	try {
-		await assertNoRestoreJournal(config.home);
-		const processStartedAt = new Date(Date.now() - process.uptime() * 1000).toISOString();
+		// Record the generation before fallible post-lease startup gates so an early
+		// boot failure still appears in restart history as a closed boot_failure row.
 		try {
 			recordGatewayStart(config.home, { pid: process.pid, startedAt: processStartedAt });
 			restartRecorded = true;
 		} catch (error) {
 			console.warn(`gateway restart history could not record start: ${diagnostic(error)}`);
 		}
+		await assertNoRestoreJournal(config.home);
 
 		const layout = homeLayout(config.home);
 		let executable = options.broker?.executable;

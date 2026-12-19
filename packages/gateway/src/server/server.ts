@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { readFile, unlink } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { writeGatewayStoppingMarker } from "@gajae-gateway/home";
+import { type GatewayStoppingMarker, writeGatewayStoppingMarker } from "@gajae-gateway/home";
 import { validatePromptImages } from "@gajae-gateway/images";
 import {
 	type AdapterOwnersParams,
@@ -390,6 +390,8 @@ export interface GatewayServerOptions {
 	readonly interimSpeech?: { readonly maxPerTurn?: number; readonly minGapMs?: number };
 	/** Gateway lease token owned by the booted process, for the cross-process stopping marker. */
 	readonly leaseToken?: string;
+	/** Test seam for the async stopping-marker write; production writes through the home layout. */
+	readonly writeStoppingMarker?: (home: string, marker: GatewayStoppingMarker) => Promise<void>;
 	/** Test seam: outbound secret redaction; production reads its sources from the process env and the broker agent dir. */
 	readonly secretGuard?: SecretGuard;
 	/** Test seam: pre-listener monitor startup operation; production starts the monitor runtime. */
@@ -776,7 +778,8 @@ function notifyOwnerRestartCancelled(
 
 async function markGatewayStopping(options: GatewayServerOptions): Promise<void> {
 	try {
-		await writeGatewayStoppingMarker(options.config.home, {
+		const writeMarker = options.writeStoppingMarker ?? writeGatewayStoppingMarker;
+		await writeMarker(options.config.home, {
 			pid: process.pid,
 			sinceMs: Date.now(),
 			...(options.leaseToken === undefined ? {} : { token: options.leaseToken }),
@@ -859,20 +862,20 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
-			await markGatewayStopping(options);
-			// Stop accepting new sockets first, but keep existing sockets alive. Then
-			// quiesce every admitted producer before taking the final writer snapshot.
+			// Stop accepting new sockets first, but keep existing sockets alive. Close
+			// monitor admission and stop trigger sources before the async stopping-marker
+			// write, so no webhook or trigger can admit new work during that await.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
-			runtime.monitorRuntime.cancel();
 			// Suspend monitor dispatch at the start of shutdown, not after unrelated
 			// requests finish draining, so no new authoring turn starts under teardown.
 			runtime.monitors.dispose();
 			runtime.personaSessions.beginDrain();
+			await runtime.monitorRuntime.stop();
+			await markGatewayStopping(options);
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.monitorRuntime.stop();
 			// Stop persona admission before draining both producers; monitor results
 			// can still persist inbound rows, but they remain queued for the next boot.
 			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
@@ -1039,21 +1042,23 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			clearInterval(runtime.contextMaintenanceTimer);
 			clearInterval(runtime.memoryOpsCleanupTimer);
 			runtime.stopRetention();
+			// Close monitor admission and stop trigger sources before the async
+			// stopping-marker write, so no webhook or trigger can admit new work during
+			// that await.
+			runtime.monitors.dispose();
+			runtime.stopBrokerGenerationListener?.();
+			// Suspend monitor dispatch at the start of shutdown, not after unrelated
+			// requests finish draining, so no new authoring turn starts under teardown.
+			runtime.personaSessions.beginDrain();
+			await runtime.monitorRuntime.stop();
 			await markGatewayStopping(options);
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
-			runtime.stopBrokerGenerationListener?.();
-			runtime.monitorRuntime.cancel();
-			// Suspend monitor dispatch at the start of shutdown, not after unrelated
-			// requests finish draining, so no new authoring turn starts under teardown.
-			runtime.monitors.dispose();
-			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
 			// tracked and awaited before persona/tail/broker teardown.
 			await Promise.all([...runtime.requests]);
 			await Promise.all([...runtime.memoryOperationTasks]);
-			await runtime.monitorRuntime.stop();
 			// Stop persona admission before draining both producers; monitor results
 			// can still persist inbound rows, but they remain queued for the next boot.
 			await Promise.all([runtime.personaSessions.drain(), runtime.monitors.drain()]);
