@@ -1193,6 +1193,7 @@ async function runRestartStackWithLease(
 		try {
 			await removeStaleServices({
 				binDir: installedBinDir,
+				home: options.home,
 				platform,
 				uid: options.uid,
 				env,

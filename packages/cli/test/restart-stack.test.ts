@@ -1508,6 +1508,61 @@ test("an installed adapter with no adapter config is skipped, not a failed resta
 	}
 });
 
+for (const platform of ["darwin", "linux"] as const) {
+	test(`${platform} restart-stack removes a stale adapter definition when its config is missing`, async () => {
+		const { home, cleanup } = await tempHome();
+		const binDir = join(home, "bin");
+		const definitionDir = join(home, platform === "darwin" ? "agents" : "units");
+		const slack = serviceSpecs().find((spec) => spec.id === "adapter-slack");
+		if (slack === undefined) throw new Error("adapter-slack service spec not found");
+		const stalePath =
+			platform === "darwin" ? launchAgentPlistPath(slack, definitionDir) : systemdUnitPath(slack, definitionDir);
+		const commands: string[][] = [];
+		try {
+			await mkdir(binDir);
+			await mkdir(definitionDir);
+			await writeFile(join(binDir, slack.binary), "adapter stub");
+			await writeFile(stalePath, "stale adapter definition");
+			await rm(join(home, "adapter-slack.json"));
+			const receipt = await runRestartStack({
+				home,
+				id: `${platform}-stale-unconfigured-adapter`,
+				platform,
+				uid: 501,
+				binDir,
+				env: { ...process.env, HOME: home },
+				...(platform === "darwin" ? { launchAgentsDir: definitionDir } : { unitDir: definitionDir }),
+				probe: async () => STOPPED,
+				prepareRestartDrain: async () => ({
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {},
+					close: async () => {},
+				}),
+				runner: async (command) => {
+					commands.push([...command]);
+					return 0;
+				},
+			});
+			expect(receipt.state).toBe("ok");
+			expect(commands).toEqual(
+				platform === "darwin"
+					? [
+							["launchctl", "print", `gui/501/${slack.label}`],
+							["launchctl", "bootout", `gui/501/${slack.label}`],
+						]
+					: [
+							["systemctl", "--user", "disable", "--now", systemdUnitName(slack)],
+							["systemctl", "--user", "daemon-reload"],
+						],
+			);
+			expect(await Bun.file(stalePath).exists()).toBe(false);
+		} finally {
+			await cleanup();
+		}
+	});
+}
+
 test("a failed service-manager command fails the receipt and skips later units", async () => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home, fail: "dev.gajaeway.adapter-slack" });
