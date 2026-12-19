@@ -22,7 +22,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 64;
+export const LATEST_SCHEMA_VERSION = 65;
 
 type RetainedLaneReport = NonNullable<LaneJobRecord["retainedReports"]>[number];
 
@@ -1744,7 +1744,8 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(63, new Date().toISOString());
 		});
 	}
-	if (current < 64) {
+	// 64 is reserved for the retry-budget migration (#999); no synthetic marker row.
+	if (current < 65) {
 		// Durable event-linked first-attempt bind failure observations. Recovered
 		// inline retries do not transition the event to failed, but census still
 		// needs them in the same event cohort as the denominator.
@@ -1759,7 +1760,7 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
-				.run(64, new Date().toISOString());
+				.run(65, new Date().toISOString());
 		});
 	}
 }

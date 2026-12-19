@@ -1554,7 +1554,7 @@ WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped'`,
 				cli_subcommand: string;
 			}>;
 		} catch (error) {
-			// Pre-v63 read-only databases have no observation table yet.
+			// Pre-v65 read-only databases have no observation table yet.
 			if (!(error as Error).message.includes("no such table: monitor_first_attempt_bind_observations")) throw error;
 		}
 		const failedEvents = new Set<string>();

@@ -884,8 +884,8 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(64);
-			expect(LATEST_SCHEMA_VERSION).toBe(64);
+			expect(migrated.schemaVersion).toBe(65);
+			expect(LATEST_SCHEMA_VERSION).toBe(65);
 			const persistedJson = migrated.work.laneJobJson(jobId);
 			if (persistedJson === undefined) throw new Error("migrated job missing");
 			const persisted = parseLaneJobRecord(persistedJson);
@@ -909,7 +909,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const reopened = await Store.open(path);
 		try {
-			expect(reopened.schemaVersion).toBe(64);
+			expect(reopened.schemaVersion).toBe(65);
 			const reopenedJson = reopened.work.laneJobJson(jobId);
 			if (reopenedJson === undefined) throw new Error("reopened job missing");
 			expect(parseLaneJobRecord(reopenedJson).retainedReports).toHaveLength(3);
@@ -918,7 +918,7 @@ test("migration 63 promotes schema-62 legacy reports with validated owners and f
 		}
 		const persisted = new Database(path, { readonly: true });
 		try {
-			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 64 });
+			expect(persisted.query("SELECT MAX(version) AS version FROM schema_migrations").get()).toEqual({ version: 65 });
 		} finally {
 			persisted.close();
 		}
@@ -988,7 +988,7 @@ test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded dat
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 62, 63, 64) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57, 62, 63, 65) ORDER BY version",
 			)
 			.all();
 		versions.close();
@@ -1000,7 +1000,7 @@ test("migrations 46, 47, 56, and 58 are idempotent when a partially upgraded dat
 			{ version: 57 },
 			{ version: 62 },
 			{ version: 63 },
-			{ version: 64 },
+			{ version: 65 },
 		]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
@@ -1095,7 +1095,7 @@ test("a dev-56 database upgrades to the latest schema with lane report owner_jso
 		}
 		const upgraded = await Store.open(path);
 		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
-		expect(LATEST_SCHEMA_VERSION).toBe(64);
+		expect(LATEST_SCHEMA_VERSION).toBe(65);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -1104,7 +1104,7 @@ test("a dev-56 database upgrades to the latest schema with lane report owner_jso
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [57], [59], [60], [62], [63], [64]]);
+			).toEqual([[56], [57], [59], [60], [62], [63], [65]]);
 		} finally {
 			after.close();
 		}
