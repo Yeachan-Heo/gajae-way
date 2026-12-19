@@ -82,6 +82,12 @@ function insertMonitorRows(
 			readonly code?: string;
 			readonly detail: string;
 		}>;
+		readonly observations?: ReadonlyArray<{
+			readonly eventId: string;
+			readonly observedAt: string;
+			readonly operation?: string;
+			readonly cliSubcommand?: string;
+		}>;
 	},
 ): void {
 	const raw = new Database(path);
@@ -96,6 +102,16 @@ function insertMonitorRows(
 		);
 		for (const failure of input.failures ?? [])
 			insertFailure.run(failure.eventId, failure.code ?? "session_bind_failed", failure.detail, failure.failedAt);
+		const insertObservation = raw.prepare(
+			"INSERT INTO monitor_first_attempt_bind_observations (event_id, observed_at, operation, cli_subcommand) VALUES (?, ?, ?, ?)",
+		);
+		for (const observation of input.observations ?? [])
+			insertObservation.run(
+				observation.eventId,
+				observation.observedAt,
+				observation.operation ?? "unknown",
+				observation.cliSubcommand ?? "unknown",
+			);
 	} finally {
 		raw.close();
 	}
@@ -299,7 +315,129 @@ test("census reports zero first-attempt monitor bind failures when none occurred
 	});
 });
 
-test("census bounds first-attempt monitor bind failures to the inclusive 24-hour window", async () => {
+test("census aggregates recovered first-attempt bind observations with the same event cohort", async () => {
+	const f = await fixture();
+	const inside = new Date(MONITOR_WINDOW_NOW - 60_000).toISOString();
+	const outside = new Date(MONITOR_WINDOW_NOW - DAY_MS - 1).toISOString();
+	insertMonitorRows(f.path, {
+		events: [
+			{ eventId: "evt-recovered", firedAt: inside },
+			{ eventId: "evt-recovered-skipped", firedAt: inside, stage: "skipped" },
+			{ eventId: "evt-recovered-outside", firedAt: outside },
+		],
+		observations: [
+			{ eventId: "evt-recovered", observedAt: inside, operation: "session.resume", cliSubcommand: "sdk session" },
+			{
+				eventId: "evt-recovered-skipped",
+				observedAt: inside,
+				operation: "session.create",
+				cliSubcommand: "sdk request",
+			},
+			{ eventId: "evt-recovered-outside", observedAt: inside, operation: "session.create" },
+		],
+	});
+
+	const report = await runCensus(f.config, MONITOR_WINDOW_NOW);
+
+	expect(report.monitorFirstAttemptBind24h).toEqual({
+		windowStart: new Date(MONITOR_WINDOW_NOW - DAY_MS).toISOString(),
+		windowEnd: new Date(MONITOR_WINDOW_NOW).toISOString(),
+		totalEvents: 1,
+		firstAttemptFailures: 1,
+		failureRate: 1,
+		byOperation: { "session.resume": 1 },
+		byCliSubcommand: { "sdk session": 1 },
+	});
+});
+
+test("census aligns the first-attempt failure numerator with the non-skipped event cohort", async () => {
+	const f = await fixture();
+	const inside = new Date(MONITOR_WINDOW_NOW - 60_000).toISOString();
+	insertMonitorRows(f.path, {
+		events: [
+			{ eventId: "evt-inside-ok", firedAt: inside },
+			{ eventId: "evt-inside-failure", firedAt: inside },
+			{ eventId: "evt-skipped-failure", firedAt: inside, stage: "skipped" },
+			{ eventId: "evt-before-window", firedAt: new Date(MONITOR_WINDOW_NOW - DAY_MS - 1).toISOString() },
+		],
+		failures: [
+			{
+				eventId: "evt-inside-failure",
+				failedAt: inside,
+				detail: monitorFailureDetail({ operation: "session.create", cliSubcommand: "sdk request" }),
+			},
+			{
+				eventId: "evt-skipped-failure",
+				failedAt: inside,
+				detail: monitorFailureDetail({ operation: "session.create", cliSubcommand: "sdk request" }),
+			},
+			{
+				eventId: "evt-before-window",
+				failedAt: inside,
+				detail: monitorFailureDetail({ operation: "session.resume" }),
+			},
+			{
+				eventId: "evt-missing-event",
+				failedAt: inside,
+				detail: monitorFailureDetail({ operation: "model.profile.set" }),
+			},
+		],
+	});
+
+	const report = await runCensus(f.config, MONITOR_WINDOW_NOW);
+
+	expect(report.monitorFirstAttemptBind24h).toMatchObject({
+		totalEvents: 2,
+		firstAttemptFailures: 1,
+		failureRate: 0.5,
+		byOperation: { "session.create": 1 },
+		byCliSubcommand: { "sdk request": 1 },
+	});
+});
+
+test("census counts qualifying first-attempt bind failures beyond 5000 candidate failure rows", async () => {
+	const f = await fixture();
+	const older = new Date(MONITOR_WINDOW_NOW - 120_000).toISOString();
+	const newer = new Date(MONITOR_WINDOW_NOW - 60_000).toISOString();
+	insertMonitorRows(f.path, {
+		events: [
+			{ eventId: "evt-old-qualifying", firedAt: older },
+			{ eventId: "evt-scan-filler-1", firedAt: older },
+			{ eventId: "evt-scan-filler-2", firedAt: older },
+		],
+		failures: [
+			{
+				eventId: "evt-old-qualifying",
+				failedAt: older,
+				detail: monitorFailureDetail({ operation: "session.create", cliSubcommand: "sdk request" }),
+			},
+		],
+	});
+	const raw = new Database(f.path);
+	try {
+		const insertFailure = raw.prepare(
+			"INSERT INTO monitor_failures (event_id, code, detail, failed_at) VALUES (?, 'session_bind_failed', ?, ?)",
+		);
+		const fillerDetail = monitorFailureDetail({ attempt: 2, operation: "session.resume" });
+		raw.transaction(() => {
+			for (let i = 0; i < 5000; i++) insertFailure.run("evt-scan-filler-1", fillerDetail, newer);
+		})();
+	} finally {
+		raw.close();
+	}
+
+	const report = await runCensus(f.config, MONITOR_WINDOW_NOW);
+
+	expect(report.monitorFirstAttemptBind24h).toMatchObject({
+		totalEvents: 3,
+		firstAttemptFailures: 1,
+		failureRate: 1 / 3,
+		byOperation: { "session.create": 1 },
+		byCliSubcommand: { "sdk request": 1 },
+	});
+});
+
+test("census bounds first-attempt monitor bind failures to the half-open 24-hour window", async () => {
 	const f = await fixture();
 	const start = MONITOR_WINDOW_NOW - DAY_MS;
 	insertMonitorRows(f.path, {
@@ -336,9 +474,9 @@ test("census bounds first-attempt monitor bind failures to the inclusive 24-hour
 	const report = await runCensus(f.config, MONITOR_WINDOW_NOW);
 
 	expect(report.monitorFirstAttemptBind24h).toMatchObject({
-		totalEvents: 2,
-		firstAttemptFailures: 2,
+		totalEvents: 1,
+		firstAttemptFailures: 1,
 		failureRate: 1,
-		byOperation: { "session.create": 1, "session.resume": 1 },
+		byOperation: { "session.create": 1 },
 	});
 });

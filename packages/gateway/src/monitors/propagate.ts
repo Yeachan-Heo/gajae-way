@@ -1983,16 +1983,32 @@ export class MonitorPropagator {
 										safety.escalatedForCurrentStreak = false;
 										this.#safety.set(sessionOriginKey, safety);
 										// A successful inline rebind is still a retry, not a first-attempt success.
+										const firstAttemptRows = claimed.filter(
+											(row) =>
+												row.dispatch_attempts === 0 &&
+												this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) === leaseId,
+										);
 										if (
 											rebindAttempts === 0 &&
 											failureCode(bindError, classifyAuthoringFailure(bindError), "bind") === "session_bind_failed" &&
-											claimed.some(
-												(row) =>
-													row.dispatch_attempts === 0 &&
-													this.#database.monitors.eventLiveLeaseOwner(row.event_id, now()) === leaseId,
-											)
-										)
+											firstAttemptRows.length > 0
+										) {
 											recordFirstAttemptBindFailure();
+											const bindDiagnostic = cliFailureDiagnostic(bindError);
+											const bindOperation = bindDiagnostic.operation ?? dispatchOperation ?? "unknown";
+											const bindSubcommand = bindDiagnostic.cliSubcommand ?? "unknown";
+											this.#database.transaction((tx) => {
+												for (const row of firstAttemptRows)
+													this.#database.monitors.eventFencedFirstAttemptBindObservation(
+														tx,
+														row.event_id,
+														leaseId,
+														bindOperation,
+														bindSubcommand,
+														now(),
+													);
+											});
+										}
 										continue;
 									}
 								}

@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 62;
+export const LATEST_SCHEMA_VERSION = 63;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1517,6 +1517,24 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(62, new Date().toISOString());
+		});
+	}
+	if (current < 63) {
+		// Durable event-linked first-attempt bind failure observations. Recovered
+		// inline retries do not transition the event to failed, but census still
+		// needs them in the same event cohort as the denominator.
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS monitor_first_attempt_bind_observations (
+					event_id TEXT PRIMARY KEY,
+					observed_at TEXT NOT NULL,
+					operation TEXT NOT NULL,
+					cli_subcommand TEXT NOT NULL
+				);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(63, new Date().toISOString());
 		});
 	}
 }

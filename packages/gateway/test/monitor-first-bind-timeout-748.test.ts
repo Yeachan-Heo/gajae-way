@@ -580,7 +580,20 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 			firstEvents.push(await pipeline.submitAwaitable(monitor.monitorId, "test.retry_success", {}));
 		}
 		expect(database.monitors.eventGet(firstEvents[2])?.stage).toBe("authored_no_delivery");
+		expect(database.monitors.failure(firstEvents[2])).toBeUndefined();
 		expect(bindAttempts).toBe(4);
+		const summaryNow = Date.now();
+		expect(
+			database.monitors.firstAttemptBindSummary(
+				new Date(summaryNow - 60_000).toISOString(),
+				new Date(summaryNow + 60_000).toISOString(),
+			),
+		).toMatchObject({
+			totalEvents: 3,
+			firstAttemptFailures: 3,
+			byOperation: { bind: 3 },
+			byCliSubcommand: { unknown: 3 },
+		});
 
 		// Wait for degraded signal
 		for (let i = 0; i < 200; i++) {

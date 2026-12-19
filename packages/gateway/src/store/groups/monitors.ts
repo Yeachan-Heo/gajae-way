@@ -108,8 +108,6 @@ export interface MonitorFirstAttemptBindSummary {
 	readonly byCliSubcommand: Readonly<Record<string, number>>;
 }
 
-const MONITOR_FIRST_ATTEMPT_BIND_SCAN_LIMIT = 5000;
-
 function monitorFailureMetadata(detail: string): Record<string, unknown> | undefined {
 	const end = detail.lastIndexOf("}");
 	if (end < 2) return undefined;
@@ -1000,6 +998,41 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 		return true;
 	}
 
+	/** Record a first-attempt bind failure recovered by an inline retry without failing the event. */
+	eventFencedFirstAttemptBindObservation(
+		tx: WriteTx,
+		eventId: string,
+		leaseId: string,
+		operation: string,
+		cliSubcommand: string,
+		now = Date.now(),
+	): boolean {
+		this.#core.assertNotQuarantined("monitor", eventId);
+		const observedAt = new Date(now).toISOString();
+		return (
+			this.#db
+				.prepare(
+					`INSERT OR IGNORE INTO monitor_first_attempt_bind_observations (event_id, observed_at, operation, cli_subcommand)
+SELECT ?, ?, ?, ?
+WHERE EXISTS (SELECT 1 FROM monitor_events WHERE event_id = ?)
+AND EXISTS (
+SELECT 1 FROM dispatch_leases l WHERE l.event_id = ? AND l.lease_id = ? AND l.expires_at > ?
+)`,
+				)
+				.run(
+					tx,
+					eventId,
+					observedAt,
+					operation.slice(0, 200),
+					cliSubcommand.slice(0, 200),
+					eventId,
+					eventId,
+					leaseId,
+					observedAt,
+				).changes > 0
+		);
+	}
+
 	eventFencedContractUnmet(
 		tx: WriteTx,
 		eventId: string,
@@ -1493,32 +1526,55 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			(
 				this.#db
 					.prepare(
-						"SELECT COUNT(*) AS count FROM monitor_events WHERE fired_at >= ? AND fired_at <= ? AND stage <> 'skipped'",
+						"SELECT COUNT(*) AS count FROM monitor_events WHERE fired_at >= ? AND fired_at < ? AND stage <> 'skipped'",
 					)
 					.get(windowStart, windowEnd) as { count: number } | null
 			)?.count ?? 0;
-		const rows = this.#db
+		const failureRows = this.#db
 			.prepare(
-				"SELECT event_id, detail FROM monitor_failures WHERE failed_at >= ? AND failed_at <= ? AND code = 'session_bind_failed' ORDER BY failed_at DESC, rowid DESC, event_id DESC LIMIT ?",
+				`SELECT f.event_id AS event_id, f.detail AS detail
+FROM monitor_failures f
+JOIN monitor_events e ON e.event_id = f.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped' AND f.code = 'session_bind_failed'
+ORDER BY f.failed_at DESC, f.rowid DESC, f.event_id DESC`,
 			)
-			.all(windowStart, windowEnd, MONITOR_FIRST_ATTEMPT_BIND_SCAN_LIMIT) as Array<{
-			event_id: string;
-			detail: string;
-		}>;
+			.all(windowStart, windowEnd) as Array<{ event_id: string; detail: string }>;
+		let observationRows: Array<{ event_id: string; operation: string; cli_subcommand: string }> = [];
+		try {
+			observationRows = this.#db
+				.prepare(
+					`SELECT o.event_id AS event_id, o.operation AS operation, o.cli_subcommand AS cli_subcommand
+FROM monitor_first_attempt_bind_observations o
+JOIN monitor_events e ON e.event_id = o.event_id
+WHERE e.fired_at >= ? AND e.fired_at < ? AND e.stage <> 'skipped'`,
+				)
+				.all(windowStart, windowEnd) as Array<{
+				event_id: string;
+				operation: string;
+				cli_subcommand: string;
+			}>;
+		} catch (error) {
+			// Pre-v63 read-only databases have no observation table yet.
+			if (!(error as Error).message.includes("no such table: monitor_first_attempt_bind_observations")) throw error;
+		}
 		const failedEvents = new Set<string>();
 		const byOperation: Record<string, number> = {};
 		const byCliSubcommand: Record<string, number> = {};
-		for (const row of rows) {
+		const recordFailure = (eventId: string, operation: unknown, cliSubcommand: unknown) => {
+			if (failedEvents.has(eventId)) return;
+			failedEvents.add(eventId);
+			const operationKey = typeof operation === "string" && operation ? operation : "unknown";
+			const subcommandKey = typeof cliSubcommand === "string" && cliSubcommand ? cliSubcommand : "unknown";
+			byOperation[operationKey] = (byOperation[operationKey] ?? 0) + 1;
+			byCliSubcommand[subcommandKey] = (byCliSubcommand[subcommandKey] ?? 0) + 1;
+		};
+		for (const row of failureRows) {
 			if (failedEvents.has(row.event_id)) continue;
 			const metadata = monitorFailureMetadata(row.detail);
 			if (metadata?.phase !== "bind" || metadata.attempt !== 1) continue;
-			failedEvents.add(row.event_id);
-			const operation = typeof metadata.operation === "string" && metadata.operation ? metadata.operation : "unknown";
-			const cliSubcommand =
-				typeof metadata.cliSubcommand === "string" && metadata.cliSubcommand ? metadata.cliSubcommand : "unknown";
-			byOperation[operation] = (byOperation[operation] ?? 0) + 1;
-			byCliSubcommand[cliSubcommand] = (byCliSubcommand[cliSubcommand] ?? 0) + 1;
+			recordFailure(row.event_id, metadata.operation, metadata.cliSubcommand);
 		}
+		for (const row of observationRows) recordFailure(row.event_id, row.operation, row.cli_subcommand);
 		return {
 			totalEvents,
 			firstAttemptFailures: failedEvents.size,
@@ -1722,6 +1778,7 @@ ORDER BY monitor_failures.rowid DESC LIMIT ?`,
 		for (const { event_id } of events) {
 			this.#db.prepare("DELETE FROM authored_outputs WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_failures WHERE event_id = ?").run(tx, event_id);
+			this.#db.prepare("DELETE FROM monitor_first_attempt_bind_observations WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM dispatch_leases WHERE event_id = ?").run(tx, event_id);
 			this.#db.prepare("DELETE FROM monitor_events WHERE event_id = ?").run(tx, event_id);
 			// A pointer outliving its event can never be recovered or matched again.
