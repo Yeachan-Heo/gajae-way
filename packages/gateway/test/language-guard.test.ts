@@ -7,6 +7,7 @@ import {
 	kanaStats,
 	languageRewritePrompt,
 } from "../src/server/language-guard";
+import { LocalizationResolver } from "../src/server/localization";
 
 test("kana guard blocks a Japanese reply in a Korean conversation", () => {
 	const violation = checkKanaGuard("修正内容と判定結果の独立確認も始めました。目安は5〜10分です。", "ko");
@@ -63,4 +64,24 @@ test("language instructions carry Korean and English conversation language expli
 	expect(conversationLanguageInstruction("ko")).toContain("Do not answer in Japanese");
 	expect(buildLanguageInstruction("en")).toContain("English (en)");
 	expect(languageRewritePrompt("ko")).toContain("Rewrite that reply now in Korean only");
+});
+
+test("locale resolution ignores code and log blocks so ASCII-heavy Korean stays Korean", () => {
+	const code = Array.from({ length: 40 }, (_, index) => `const value${index} = "hello world";`).join("\n");
+	const text = ["이 코드를 확인해 주세요.", "```ts", code, "```"].join("\n");
+	const resolver = new LocalizationResolver("en");
+	expect(resolver.resolveLocale(text)).toBe("ko");
+	expect(checkKanaGuard("修正内容と判定結果の独立確認も始めました。", resolver.resolveLocale(text))).toBeDefined();
+});
+
+test("kana guard ignores Discord multiline quotes through the end of the message", () => {
+	const text = ["한국어로 정리했습니다.", ">>> 修正内容と判定結果の独立確認も始めました。", "目安は5〜10分です。"].join(
+		"\n",
+	);
+	expect(checkKanaGuard(text, "ko")).toBeUndefined();
+});
+
+test("kana guard does not count katakana middle-dot punctuation as kana", () => {
+	expect(kanaStats("네・네・네").kanaCount).toBe(0);
+	expect(checkKanaGuard("네・네・네", "ko")).toBeUndefined();
 });

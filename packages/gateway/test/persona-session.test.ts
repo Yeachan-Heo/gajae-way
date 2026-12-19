@@ -6754,7 +6754,7 @@ test("lane_report steer uses lane framing, not user framing", async () => {
 	await manager!.notifyInbound(KEY);
 	await eventually(() => port.steers.length === 1, "lane report was not steered into the running turn");
 	expect(port.steers[0]?.text).toBe(
-		"[Internal report that arrived while you were working. Absorb it; mention it to the conversation only if useful.]\n\n[lane child] completed: result",
+		"[Internal report that arrived while you were working. Absorb it; mention it to the conversation only if useful.]\n\n[lane child] completed: result\n\nConversation language: English (en). Write every reply to this conversation in English, including replies to internal reports and monitor results.",
 	);
 	expect(port.steers[0]?.text).not.toContain("Additional message from the user");
 	expect(database!.inbox.turnRows(latestOpRef)).toEqual(
@@ -9314,4 +9314,52 @@ test("language guard withholds a still-Japanese rewrite with a visible Korean no
 	expect(port.sends).toHaveLength(2);
 	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
 	expect(delivered[0]).not.toContain("確認");
+});
+
+test("language guard does not rewrite a turn that already used tools", async () => {
+	const port = new ScriptedSessionPort();
+	const delivered: string[] = [];
+	await harness(port, {
+		terminal: (text) => {
+			delivered.push(text);
+			return true;
+		},
+	});
+	enqueue("ko-tool", "한국어로 작업해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	const send = port.sends[0]!;
+	port.emitTool(send.sessionId, { toolName: "bash" });
+	port.emitToolEnd(send.sessionId, "bash");
+	await Bun.sleep(10);
+	port.complete(send.opRef, "修正内容と判定結果の独立確認も始めました。");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
+	expect(port.sends).toHaveLength(1);
+	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
+});
+
+test("withheld notice follows the latest human message language instead of the older trigger", async () => {
+	const port = new ScriptedSessionPort();
+	const delivered: string[] = [];
+	await harness(port, {
+		terminal: (text) => {
+			delivered.push(text);
+			return true;
+		},
+	});
+	enqueue("en-trigger", "Please check the result.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	enqueue("ko-steer", "한국어로 답해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.steers.length === 1, "Korean steer was not delivered");
+	port.complete(port.sends[0]!.opRef, "修正内容と判定結果の独立確認も始めました。");
+	await manager!.tick(KEY);
+	await eventually(() => port.sends.length === 2, "rewrite was not requested");
+	port.complete(port.sends[1]!.opRef, "確認はまだ終わっていません。");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
+	expect(port.sends).toHaveLength(2);
+	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
 });

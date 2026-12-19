@@ -167,6 +167,7 @@ import {
 	buildHandoffDigest,
 	extendHandoffChain,
 	extractRoutingBlocks,
+	extractRoutingSegments,
 	extractWakeLines,
 	extractWatchLines,
 	type HandoffProvenance,
@@ -182,6 +183,7 @@ import {
 	renderWatchedInputTurn,
 	renderWatchFailure,
 	renderWatchRegistered,
+	replaceLocalReplyText,
 	resolveHandoffTarget,
 	WATCH_REASON_MAX_LENGTH,
 	type WakeLine,
@@ -4569,6 +4571,22 @@ async function createInboundTurnLifecycle(
 			);
 			return;
 		}
+		const handoffViolation = checkKanaGuard(handoff.note, runtime.personaSessions.conversationLocale(relay.originKey));
+		if (handoffViolation) {
+			console.error(
+				`gateway language guard withheld handoff origin=${key} target=${relay.originKey} kana=${handoffViolation.kanaCount}/${handoffViolation.letterCount} ratio=${handoffViolation.kanaRatio.toFixed(3)}`,
+			);
+			deliverTerminalLine(
+				renderHandoffFailure(
+					handoff.target,
+					"the handoff note did not match the destination conversation language",
+					runtime.personaSessions.localizationResolver,
+					userText,
+				),
+				deliveredParts.length,
+			);
+			return;
+		}
 		const provenance = relayProvenance(relay.chain);
 		const digest = buildHandoffDigest(
 			recentConversation(
@@ -4821,13 +4839,21 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
+	const languageBlockedPost = (body: string, post: NonNullable<PlannedPart["post"]>): boolean => {
+		const violation = checkKanaGuard(body, runtime.personaSessions.conversationLocale(post.key));
+		if (!violation) return false;
+		console.error(
+			`gateway language guard withheld post origin=${key} target=${post.key} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+		);
+		return true;
+	};
 	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
 		if (!nonLoopback) return true;
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
-		let handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs] : [];
+		const handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs] : [];
 		let message = routed.text;
 		if (!message) {
 			await handOffAll(handoffsAfterDelivery);
@@ -4916,19 +4942,6 @@ async function createInboundTurnLifecycle(
 				return true;
 			}
 		}
-		// Pre-send language guard: never deliver a Japanese reply into a Korean
-		// conversation. Hold interim speech; for a terminal answer (late/recovered
-		// paths that reached delivery without the actor's rewrite pass) deliver one
-		// visible localized notice instead of silently dropping it.
-		const languageViolation = checkKanaGuard(message, runtime.personaSessions.conversationLocale(key));
-		if (languageViolation) {
-			console.error(
-				`gateway language guard withheld ${source} reply origin=${key} turn=${turnId} kana=${languageViolation.kanaCount}/${languageViolation.letterCount} ratio=${languageViolation.kanaRatio.toFixed(3)}`,
-			);
-			if (source === "interim") return false;
-			handoffsAfterDelivery = [];
-			message = runtime.personaSessions.renderLocalizedNotice("reply.withheld.language", undefined, row, key);
-		}
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
 		// platforms whose upload goes through the ledger. Elsewhere the lines stay in
 		// the text for an adapter that attaches them natively.
@@ -4957,7 +4970,7 @@ async function createInboundTurnLifecycle(
 				: spokenParts;
 		// Explicit [REPLY:…] always wins over the trigger's default thread.
 		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
-		const planned: PlannedPart[] = [];
+		let planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
 			// Cross-room post: a part opening with [POST:<target>] (block-form posts
@@ -5013,6 +5026,36 @@ async function createInboundTurnLifecycle(
 			const replyTo = replyTarget || inboundThreadRoot;
 			planned.push({ body, ...(replyTo ? { replyTo } : {}) });
 		}
+		// Language enforcement runs after routing resolution: the source locale applies only
+		// to locally delivered prose, never to a successful cross-room payload.
+		let localLanguageWithheld = false;
+		let interimLanguageWithheld = false;
+		const sourceLocale = runtime.personaSessions.conversationLocale(key);
+		const localLanguageText = planned
+			.filter((step) => step.post === undefined)
+			.map((step) => step.body)
+			.join("\n\n");
+		const localLanguageViolation = checkKanaGuard(localLanguageText, sourceLocale);
+		if (localLanguageViolation) {
+			localLanguageWithheld = true;
+			console.error(
+				`gateway language guard withheld ${source} reply origin=${key} turn=${turnId} kana=${localLanguageViolation.kanaCount}/${localLanguageViolation.letterCount} ratio=${localLanguageViolation.kanaRatio.toFixed(3)}`,
+			);
+			if (source === "terminal") {
+				const notice = runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key);
+				let placed = false;
+				planned = planned.flatMap((step) => {
+					if (step.post !== undefined) return [step];
+					if (placed) return [];
+					placed = true;
+					return [{ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) }];
+				});
+				if (!placed) planned.unshift({ body: notice, ...(inboundThreadRoot ? { replyTo: inboundThreadRoot } : {}) });
+			} else {
+				interimLanguageWithheld = true;
+				planned = planned.filter((step) => step.post !== undefined);
+			}
+		}
 		const local = planned.filter((step) => step.post === undefined);
 		const spoken = spokenReply(
 			local.map((step) => step.body),
@@ -5035,6 +5078,7 @@ async function createInboundTurnLifecycle(
 			if (source === "interim" && deliveredParts.length >= maxTurnParts) break;
 			const step = planned[index] as PlannedPart;
 			if (step.post) {
+				if (languageBlockedPost(step.body, step.post)) continue;
 				// A post leaves this conversation, so it is sent once, from the
 				// finished answer: mid-work speech only holds it for the turn's end.
 				const postKey = `${step.post.key}\n${step.body}`;
@@ -5111,8 +5155,10 @@ async function createInboundTurnLifecycle(
 			const isLast = step === local.at(-1);
 			broadcastDelivery(runtime, isLast && spoken !== "" ? { ...payload, voiceText: spoken } : payload);
 		}
-		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
+		if (fileReply && !localLanguageWithheld)
+			await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
+		if (interimLanguageWithheld) return false;
 		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
@@ -5159,6 +5205,7 @@ async function createInboundTurnLifecycle(
 		for (const line of wakeOutput.wakes) wake(line);
 		for (const [postKey, held] of heldPosts) {
 			if (terminalPosts.has(postKey)) continue;
+			if (languageBlockedPost(held.body, held.post)) continue;
 			postElsewhere(
 				held.body,
 				held.post,
@@ -5361,13 +5408,19 @@ async function createInboundTurnLifecycle(
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
-			const languageViolation = checkKanaGuard(text, runtime.personaSessions.conversationLocale(key));
+			const languageViolation = checkKanaGuard(
+				extractRoutingSegments(text).local,
+				runtime.personaSessions.conversationLocale(key),
+			);
 			let finalText = text;
 			if (languageViolation) {
 				console.error(
 					`gateway language guard withheld terminal reply origin=${key} turn=${turnId} kana=${languageViolation.kanaCount}/${languageViolation.letterCount} ratio=${languageViolation.kanaRatio.toFixed(3)}`,
 				);
-				finalText = runtime.personaSessions.renderLocalizedNotice("reply.withheld.language", undefined, row, key);
+				finalText = replaceLocalReplyText(
+					text,
+					runtime.personaSessions.renderConversationNotice("reply.withheld.language", undefined, key),
+				);
 			}
 			// A reconnect must not replay a superseded notice after the answer.
 			// Keep slot zero intact: the adapter may already have seen its id.
@@ -5545,7 +5598,6 @@ async function createInboundTurnLifecycle(
 
 	return {
 		text: turnText,
-		conversationLanguage,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
 		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),

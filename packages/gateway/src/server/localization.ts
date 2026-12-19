@@ -4,12 +4,16 @@
  * appropriate locale, falling back to the configured default.
  */
 
+import { stripNonProse } from "./language-guard";
+
 /** Supported locale codes. */
 export type SupportedLocale = "en" | "ko";
 
-/** Detect language from text using Hangul ratio heuristic. */
+/** Detect language from human-readable prose using Hangul ratio heuristic. */
 export function detectLanguage(text: string): SupportedLocale | undefined {
 	if (!text || text.trim().length === 0) return undefined;
+	const readable = stripNonProse(text);
+	if (readable.trim().length === 0) return undefined;
 
 	// Count Hangul characters (Korean script) and ASCII/Latin characters (English)
 	// Hangul syllables: AC00–D7A3 (19,968 characters)
@@ -18,7 +22,7 @@ export function detectLanguage(text: string): SupportedLocale | undefined {
 	let latinCount = 0;
 	let totalCharCount = 0;
 
-	for (const char of text) {
+	for (const char of readable) {
 		const code = char.charCodeAt(0);
 		totalCharCount++;
 

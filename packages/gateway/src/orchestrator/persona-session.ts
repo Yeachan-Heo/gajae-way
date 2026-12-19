@@ -26,6 +26,7 @@ import {
 	type GjcServiceTier,
 	type SessionHostConfig,
 } from "../config";
+import { extractRoutingSegments, replaceLocalReplyText } from "../server/handoff";
 import {
 	checkKanaGuard,
 	conversationLanguageInstruction,
@@ -1330,8 +1331,6 @@ export interface PersonaTurnLifecycle {
 	readonly effectiveServiceTier?: GjcServiceTier;
 	/** Legacy/send-time fallback only; persistent persona turns leave this unset. */
 	readonly sendModelFallback?: GjcModelSelection;
-	/** Conversation language derived from recent human messages; internal prompts carry it explicitly. */
-	readonly conversationLanguage?: SupportedLocale;
 	/**
 	 * Message IDs that are included in this turn's unread context.
 	 * Used to prevent double-delivery when a message in context is also steered.
@@ -2646,6 +2645,16 @@ export class PersonaSessionManager {
 		} catch (error) {
 			this.#log(`conversation_locale_failed originKey=${originKey} detail=${safeDiagnostic(error)}`, "error");
 			return this.#localizationResolver.resolveLocale(undefined);
+		}
+	}
+
+	/** Render a notice with the same latest-human locale used by the conversation language guard. */
+	renderConversationNotice(messageId: string, vars: Record<string, string> | undefined, originKey: string): string {
+		try {
+			return this.#localizationResolver.render(messageId, vars, this.database.inbox.latestHumanBody(originKey));
+		} catch (error) {
+			this.#log(`localized_notice_render_failed messageId=${messageId} detail=${safeDiagnostic(error)}`, "error");
+			return this.#localizationResolver.render(messageId, vars);
 		}
 	}
 
@@ -4001,11 +4010,7 @@ class OriginActor {
 				trigger,
 				sentContextIds: database.inbox.sentContextIds(opRef),
 			});
-			const lateText = this.#guardTerminalTextWithoutRewrite(
-				trigger,
-				found.text,
-				`opRef=${opRef} reason=late_terminal_text`,
-			);
+			const lateText = this.#guardTerminalTextWithoutRewrite(found.text, `opRef=${opRef} reason=late_terminal_text`);
 			this.#expirePendingTerminalNotice(trigger.message_id);
 			const delivered = await lifecycle.onTerminal?.({
 				originKey: this.originKey,
@@ -5336,7 +5341,7 @@ class OriginActor {
 				await this.#manager.port.steer({
 					sessionId,
 					repo: this.#manager.repo,
-					text: laneSteerText(held),
+					text: laneSteerText(held, undefined, this.#manager.conversationLocale(this.originKey)),
 					clientRef,
 					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, opRef) } : {}),
 				});
@@ -5728,7 +5733,7 @@ class OriginActor {
 			const steer = {
 				sessionId: current.sessionId,
 				repo: this.#manager.repo,
-				text: laneSteerText(row, current.lifecycle),
+				text: laneSteerText(row, current.lifecycle, this.#manager.conversationLocale(this.originKey)),
 				clientRef,
 				...(row.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(row, current.turn.opRef) } : {}),
 				...(current.tail ? { relay: current.tail } : {}),
@@ -7526,15 +7531,17 @@ class OriginActor {
 		);
 	}
 
-	/** Replaces a violating late/recovered reply with a visible localized notice (no rewrite possible here). */
-	#guardTerminalTextWithoutRewrite(trigger: InboundMessageRow | undefined, text: string, context: string): string {
-		const violation = checkKanaGuard(text, this.#manager.conversationLocale(this.originKey));
+	/** Replaces a violating late/recovered local reply with a visible notice, preserving routed payloads. */
+	#guardTerminalTextWithoutRewrite(text: string, context: string): string {
+		const localText = extractRoutingSegments(text).local;
+		const violation = checkKanaGuard(localText, this.#manager.conversationLocale(this.originKey));
 		if (!violation) return text;
 		this.#manager.log(
 			`language_guard_withheld origin=${this.originKey} ${context} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)} reason=rewrite_unavailable`,
 			"warn",
 		);
-		return this.#manager.renderLocalizedNotice("reply.withheld.language", undefined, trigger, this.originKey);
+		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
+		return replaceLocalReplyText(text, notice);
 	}
 
 	/**
@@ -7548,7 +7555,8 @@ class OriginActor {
 		text: string,
 	): Promise<{ readonly requeued: boolean; readonly text: string }> {
 		const locale = this.#manager.conversationLocale(this.originKey);
-		const violation = checkKanaGuard(text, locale);
+		const localText = extractRoutingSegments(text).local;
+		const violation = checkKanaGuard(localText, locale);
 		if (!violation) return { requeued: false, text };
 		const trigger = this.#manager.database.inbox.turnRow(bound.turn.opRef);
 		const retryKey = languageGuardRetryMetaKey(this.originKey, bound.turn.triggerMessageId);
@@ -7557,6 +7565,9 @@ class OriginActor {
 		const canRewrite =
 			!bound.retired &&
 			this.#current === bound &&
+			!bound.hadToolActivity &&
+			!bound.permissionRequestObserved &&
+			!bound.openTool &&
 			attempts < MAX_LANGUAGE_REWRITE_ATTEMPTS &&
 			trigger?.state === "pending";
 		this.#manager.log(
@@ -7598,9 +7609,10 @@ class OriginActor {
 				return { requeued: true, text };
 			}
 		}
+		const notice = this.#manager.renderConversationNotice("reply.withheld.language", undefined, this.originKey);
 		return {
 			requeued: false,
-			text: this.#manager.renderLocalizedNotice("reply.withheld.language", undefined, trigger, this.originKey),
+			text: replaceLocalReplyText(text, notice),
 		};
 	}
 
@@ -8085,7 +8097,7 @@ class OriginActor {
 				await this.#manager.port.steer({
 					sessionId: bound.sessionId,
 					repo: this.#manager.repo,
-					text: laneSteerText(held, bound.lifecycle),
+					text: laneSteerText(held, bound.lifecycle, this.#manager.conversationLocale(this.originKey)),
 					clientRef,
 					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, bound.turn.opRef) } : {}),
 				});
@@ -9452,19 +9464,21 @@ function hasPersistedImages(imagesJson: string | null): boolean {
 	}
 }
 
-function internalLanguageText(text: string, lifecycle?: PersonaTurnLifecycle): string {
-	return lifecycle?.conversationLanguage
-		? `${text}\n\n${conversationLanguageInstruction(lifecycle.conversationLanguage)}`
-		: text;
+function internalLanguageText(text: string, conversationLanguage: SupportedLocale): string {
+	return `${text}\n\n${conversationLanguageInstruction(conversationLanguage)}`;
 }
 
-function laneSteerText(row: InboundMessageRow, lifecycle?: PersonaTurnLifecycle): string {
+function laneSteerText(
+	row: InboundMessageRow,
+	lifecycle: PersonaTurnLifecycle | undefined,
+	conversationLanguage: SupportedLocale,
+): string {
 	if (row.source === "lane_report" && row.message_id.startsWith("agent-run/"))
-		return internalLanguageText(row.body, lifecycle);
+		return internalLanguageText(row.body, conversationLanguage);
 	if (row.source === "lane_report")
 		return internalLanguageText(
 			`[Internal report that arrived while you were working. Absorb it; mention it to the conversation only if useful.]\n\n${row.body}`,
-			lifecycle,
+			conversationLanguage,
 		);
 	return renderSteer(lifecycle?.renderSteer?.(row) ?? row.body, steerDirectedAtPersona(row));
 }

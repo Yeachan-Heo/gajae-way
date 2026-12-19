@@ -29,11 +29,12 @@ function isKana(codePoint: number): boolean {
  * do not count as the reply's own language. Hanja are CJK ideographs, not kana,
  * and remain prose (they affect the denominator without raising the kana count).
  */
-function stripNonProse(text: string): string {
+export function stripNonProse(text: string): string {
 	return text
 		.replace(/```[\s\S]*?```/g, " ")
 		.replace(/~~~[\s\S]*?~~~/g, " ")
 		.replace(/`[^`\n]*`/g, " ")
+		.replace(/^[ \t]*>>>[\s\S]*$/m, " ")
 		.replace(/^[ \t]*>.*$/gm, " ")
 		.replace(/"[^"\n]*"/g, " ")
 		.replace(/“[^”\n]*”/g, " ")
@@ -57,8 +58,9 @@ export function kanaStats(text: string): {
 	for (const char of prose) {
 		const codePoint = char.codePointAt(0);
 		if (codePoint === undefined) continue;
+		if (!/\p{L}/u.test(char)) continue;
+		letterCount++;
 		if (isKana(codePoint)) kanaCount++;
-		if (/\p{L}/u.test(char)) letterCount++;
 	}
 	return { kanaCount, letterCount, kanaRatio: letterCount > 0 ? kanaCount / letterCount : 0 };
 }
