@@ -63,15 +63,18 @@ const PLATFORMS: Partial<Record<NodeJS.Platform, Platform>> = {
 	},
 };
 
+type RenameNoReplace = (from: string, to: string) => number;
+
 interface Libc {
 	readonly platform: Platform;
 	flock(fd: number, operation: number): number;
 	getfd(fd: number): number;
 	errno(): number;
-	renameNoReplace(from: string, to: string): number;
 }
 
 let libc: Libc | undefined;
+let renameSupport: { readonly platform: Platform; readonly rename: RenameNoReplace | undefined } | undefined;
+let forceRenameUnavailableForTests = false;
 
 // A held lease must never be closed by garbage collection: that would drop the
 // kernel lock while the owner still believes it holds it. Held handles stay
@@ -91,7 +94,23 @@ function loadLibc(name: string): Libc {
 	} as const;
 	const library = dlopen(platform.library, symbols);
 	const errnoLocation = library.symbols[platform.errnoSymbol] as unknown as () => number;
-	const renameNoReplace = (() => {
+	libc = {
+		platform,
+		flock: (fd, operation) => library.symbols.flock(fd, operation),
+		getfd: (fd) => library.symbols.fcntl(fd, F_GETFD),
+		errno: () => read.i32(errnoLocation() as never, 0),
+	};
+	return libc;
+}
+
+/**
+ * The no-replace directory rename is only needed to publish path guards. Resolve
+ * it lazily and keep it out of the shared lease loader: Bun resolves FFI symbols
+ * eagerly during dlopen, and Linux glibc only gained `renameat2` in 2.28, while
+ * the documented runtime baseline still includes older glibc hosts.
+ */
+function resolveRenameNoReplace(platform: Platform): RenameNoReplace | undefined {
+	try {
 		if (platform.renameAt2) {
 			const renameLibrary = dlopen(platform.library, {
 				renameat2: {
@@ -116,15 +135,22 @@ function loadLibc(name: string): Libc {
 		} as const);
 		const renamex = renameLibrary.symbols.renamex_np as unknown as (from: string, to: string, flags: number) => number;
 		return (from: string, to: string) => renamex(from, to, platform.renameNoReplaceFlags);
-	})();
-	libc = {
-		platform,
-		flock: (fd, operation) => library.symbols.flock(fd, operation),
-		getfd: (fd) => library.symbols.fcntl(fd, F_GETFD),
-		errno: () => read.i32(errnoLocation() as never, 0),
-		renameNoReplace,
-	};
-	return libc;
+	} catch {
+		return undefined;
+	}
+}
+
+function loadRenameNoReplace(platform: Platform): RenameNoReplace | undefined {
+	if (renameSupport?.platform === platform) return renameSupport.rename;
+	const rename = forceRenameUnavailableForTests ? undefined : resolveRenameNoReplace(platform);
+	renameSupport = { platform, rename };
+	return rename;
+}
+
+/** Internal test seam for hosts whose libc lacks the optional no-replace rename symbol. */
+export function setRenameNoReplaceUnavailableForTests(unavailable: boolean): void {
+	forceRenameUnavailableForTests = unavailable;
+	renameSupport = undefined;
 }
 
 export interface LeaseOwner {
@@ -353,8 +379,14 @@ export type PathGuardPhase =
 /** Internal fault-injection seam for crash-window tests. */
 export type PathGuardPhaseHook = (phase: PathGuardPhase) => void | Promise<void>;
 
-function renameNoReplace(lib: Libc, from: string, to: string, path: string): "renamed" | "exists" {
-	if (lib.renameNoReplace(from, to) === 0) return "renamed";
+function renameNoReplace(
+	rename: RenameNoReplace,
+	lib: Libc,
+	from: string,
+	to: string,
+	path: string,
+): "renamed" | "exists" {
+	if (rename(from, to) === 0) return "renamed";
 	const errno = lib.errno();
 	if (errno === EEXIST) return "exists";
 	throw new LeaseError("lease_failed", path, "rename", errno);
@@ -434,6 +466,10 @@ function pathGuardHandle(
  */
 export async function acquirePathGuard(path: string, onPhase?: PathGuardPhaseHook): Promise<PathGuard | undefined> {
 	const lib = loadLibc(path);
+	const rename = loadRenameNoReplace(lib.platform);
+	// Without atomic no-replace publication a guard cannot be published safely;
+	// fail closed without touching the native lock path.
+	if (rename === undefined) throw new LeaseError("lease_unsupported", path, "rename", "symbol_unavailable");
 	const directory = dirname(path);
 	try {
 		await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -500,7 +536,7 @@ export async function acquirePathGuard(path: string, onPhase?: PathGuardPhaseHoo
 			if (!tryLock(tempHandle, path, lib)) throw new LeaseError("lease_failed", path, "flock", "busy");
 			await writeGuardMarker(tempHandle, path);
 			await onPhase?.("publication-before-rename");
-			const published = renameNoReplace(lib, stagingDir, path, path);
+			const published = renameNoReplace(rename, lib, stagingDir, path, path);
 			if (published === "exists") {
 				await closeAndUnlinkOwnedPath(tempHandle, markerTempPath).catch(() => undefined);
 				tempHandle = undefined;

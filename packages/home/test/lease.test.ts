@@ -12,6 +12,7 @@ import {
 	leaseHeld,
 	readLeaseOwner,
 } from "../src/index";
+import { setRenameNoReplaceUnavailableForTests } from "../src/lease";
 
 let home: string;
 beforeEach(async () => {
@@ -82,6 +83,24 @@ describe("acquireLease", () => {
 		expect(error).toBeInstanceOf(LeaseError);
 		expect(error).not.toBeInstanceOf(LeaseHeldError);
 		expect((error as LeaseError).errno).toBe("EACCES");
+	});
+
+	test("lease acquisition works without the optional renameat2 symbol and path guards fail closed", async () => {
+		setRenameNoReplaceUnavailableForTests(true);
+		try {
+			const lease = await acquireLease(home, "gateway");
+			expect(await leaseHeld(home, "gateway")).toBe(true);
+			await lease.release();
+			expect(await leaseHeld(home, "gateway")).toBe(false);
+
+			const path = join(home, "git", "HEAD.lock");
+			const error = await acquirePathGuard(path).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(LeaseError);
+			expect((error as LeaseError).code).toBe("lease_unsupported");
+			expect(existsSync(path)).toBe(false);
+		} finally {
+			setRenameNoReplaceUnavailableForTests(false);
+		}
 	});
 });
 

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, realpathSync, rmSync, statfsSync, statSync } from "node:fs";
+import { constants, existsSync, lstatSync, realpathSync, rmSync, type Stats, statfsSync, statSync } from "node:fs";
 import { lstat, mkdir, mkdtemp, open, readdir, readlink, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -696,7 +696,7 @@ export class LaneGovernor {
 					try {
 						gitHome = await mkdtemp(join(tmpdir(), "lane-reclaim-git-"));
 						const env = isolatedGitEnv(gitHome);
-						guard = await acquireWorktreeWriterGuard(worktreePath, repositoryPath, env);
+						guard = await acquireWorktreeWriterGuard(worktreePath, repositoryPath, record.lane.branch, env);
 						if (!guard.ok) {
 							this.#log(
 								`lane_reclaim_skipped name=${name} reason=${guard.reason === "locked" ? "git_locked" : "git_status_failed"}`,
@@ -732,7 +732,19 @@ export class LaneGovernor {
 							};
 						}
 						const headSha = cleanliness.headSha;
-						if (reclaimIntent !== undefined && !graceExpired && headSha !== reclaimIntent.headSha) {
+						// Prove the lane's durable work branch, not just whatever commit is
+						// currently checked out: a worktree parked on the baseline or detached
+						// must not authorize removing an unlanded branch tip.
+						const branchTip = await resolveLaneBranchTip(record.lane.branch, repositoryPath, env);
+						if (branchTip === undefined) {
+							this.#log(`lane_reclaim_skipped name=${name} reason=lane_branch_unresolved`, "warn");
+							return skipped;
+						}
+						if (branchTip !== headSha) {
+							this.#log(`lane_reclaim_skipped name=${name} reason=lane_branch_head_mismatch`, "warn");
+							return skipped;
+						}
+						if (reclaimIntent !== undefined && !graceExpired && branchTip !== reclaimIntent.headSha) {
 							this.#log(`lane_reclaim_skipped name=${name} reason=reclaim_intent_head_changed`, "warn");
 							return skipped;
 						}
@@ -762,75 +774,98 @@ export class LaneGovernor {
 							this.#log(`lane_reclaim_skipped name=${name} reason=git_config_unreadable`, "warn");
 							return skipped;
 						}
-						// Re-check immediately before deletion and require the proven HEAD to
-						// still be the worktree HEAD. Removal is never forced: Git's own
-						// dirty/untracked refusal detects writes that land after this check.
-						const finalCleanliness = await independentWorktreeCleanliness(worktreePath, repositoryPath, worktreeBudget);
-						if (finalCleanliness.status === "error") {
-							this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+						// Fence tracked files read-only across the final raw comparison and
+						// removal. Git's non-forced status ignores assume-unchanged/skip-worktree
+						// writes, and an owner-write DAC fence blocks a same-user writer even
+						// when those index flags remain set. If the fence cannot be applied,
+						// retain the worktree instead of trusting Git status.
+						const fenced = await fenceWorktreeWrites(worktreePath);
+						if (fenced === undefined) {
+							this.#log(`lane_reclaim_skipped name=${name} reason=worktree_fence_failed`, "warn");
 							return skipped;
 						}
-						if (finalCleanliness.status === "exhausted") {
-							this.#log(
-								`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${finalCleanliness.detail}`,
-								"warn",
+						try {
+							// Re-check immediately before deletion and require the proven HEAD to
+							// still be the worktree HEAD. Removal is never forced: Git's own
+							// dirty/untracked refusal detects writes that land after this check.
+							const finalCleanliness = await independentWorktreeCleanliness(
+								worktreePath,
+								repositoryPath,
+								worktreeBudget,
 							);
-							cacheable = true;
-							return skipped;
-						}
-						if (finalCleanliness.status === "dirty") {
-							this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
-							cacheable = true;
-							return {
-								reclaimed: false,
-								eligible: false,
-								bytes: 0,
-								dirty: record.state === "attempt_ended",
-								unprovenLanding: false,
-							};
-						}
-						if (finalCleanliness.headSha !== headSha) {
-							this.#log(`lane_reclaim_skipped name=${name} reason=git_head_changed`, "warn");
-							return skipped;
-						}
-						if (!this.#markReclaimIntent(name, record, now, headSha)) {
-							this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
-							return skipped;
-						}
-						if (existsSync(worktreePath)) {
-							const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
-								cwd: repositoryPath,
-								env,
-							});
-							if (removed.exitCode !== 0) {
-								const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
+							if (finalCleanliness.status === "error") {
+								this.#log(`lane_reclaim_skipped name=${name} reason=git_status_failed`, "warn");
+								return skipped;
+							}
+							if (finalCleanliness.status === "exhausted") {
 								this.#log(
-									`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
-									"error",
+									`lane_reclaim_skipped name=${name} reason=cleanliness_budget_exhausted detail=${finalCleanliness.detail}`,
+									"warn",
 								);
 								cacheable = true;
 								return skipped;
 							}
-						}
-						try {
-							if (existsSync(worktreePath) || !(await worktreeIsUnregistered(repositoryPath, worktreePath, env))) {
-								this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+							if (finalCleanliness.status === "dirty") {
+								this.#log(`lane_reclaim_skipped name=${name} reason=dirty`, "warn");
+								cacheable = true;
+								return {
+									reclaimed: false,
+									eligible: false,
+									bytes: 0,
+									dirty: record.state === "attempt_ended",
+									unprovenLanding: false,
+								};
+							}
+							if (finalCleanliness.headSha !== headSha) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=git_head_changed`, "warn");
 								return skipped;
 							}
-						} catch (error) {
-							this.#log(
-								`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
-								"error",
-							);
-							return skipped;
+							const finalBranchTip = await resolveLaneBranchTip(record.lane.branch, repositoryPath, env);
+							if (finalBranchTip !== branchTip) {
+								this.#log(`lane_reclaim_skipped name=${name} reason=lane_branch_head_changed`, "warn");
+								return skipped;
+							}
+							if (!this.#markReclaimIntent(name, record, now, branchTip)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_intent`, "error");
+								return skipped;
+							}
+							if (existsSync(worktreePath)) {
+								const removed = await isolatedRunGit([...filterOverrides, "worktree", "remove", "--", worktreePath], {
+									cwd: repositoryPath,
+									env,
+								});
+								if (removed.exitCode !== 0) {
+									const detail = sanitizeDiagnostic(removed.stderr.trim() || "unknown error");
+									this.#log(
+										`lane_reclaim_failed name=${name} reason=git_worktree_remove_failed detail=${detail}`,
+										"error",
+									);
+									cacheable = true;
+									return skipped;
+								}
+							}
+							try {
+								if (existsSync(worktreePath) || !(await worktreeIsUnregistered(repositoryPath, worktreePath, env))) {
+									this.#log(`lane_reclaim_failed name=${name} reason=worktree_remains`, "error");
+									return skipped;
+								}
+							} catch (error) {
+								this.#log(
+									`lane_reclaim_failed name=${name} reason=git_worktree_verify_failed detail=${sanitizeDiagnostic(diagnostic(error))}`,
+									"error",
+								);
+								return skipped;
+							}
+							if (!this.#markReclaimed(name, record, now)) {
+								this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
+								return skipped;
+							}
+							const at = new Date(now).toISOString();
+							this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
+							return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unprovenLanding: false };
+						} finally {
+							await restoreWorktreeWrites(fenced);
 						}
-						if (!this.#markReclaimed(name, record, now)) {
-							this.#log(`lane_reclaim_failed name=${name} reason=job_changed_after_remove`, "error");
-							return skipped;
-						}
-						const at = new Date(now).toISOString();
-						this.#log(`lane_worktree_reclaimed name=${name} state=${record.state} reclaimed_at=${at}`, "info");
-						return { reclaimed: true, eligible: true, bytes: 0, dirty: false, unprovenLanding: false };
 					} finally {
 						if (guard?.ok) await guard.release();
 						if (gitHome !== undefined) await rm(gitHome, { recursive: true, force: true });
@@ -1850,7 +1885,7 @@ class ReclaimWorktreeBudgetExhausted extends Error {
 }
 
 /** Shared cumulative byte, entry, and monotonic-time budget for raw worktree comparisons. */
-class ReclaimWorktreeBudget {
+export class ReclaimWorktreeBudget {
 	#bytes = 0;
 	#entries = 0;
 	#elapsedMs = 0;
@@ -1878,6 +1913,37 @@ class ReclaimWorktreeBudget {
 
 	checkTime(): void {
 		this.#checkTime();
+	}
+
+	remainingMs(): number {
+		return Math.max(0, RECLAIM_WORKTREE_BUDGET_MS - this.#elapsed());
+	}
+
+	/**
+	 * Races an awaited filesystem operation against the remaining scan deadline so
+	 * a blocking or pathological entry can never hold reclamation past budget.
+	 */
+	async race<T>(operation: Promise<T>, onLate?: (value: T) => void | Promise<void>): Promise<T> {
+		this.#checkTime();
+		const remaining = this.remainingMs();
+		if (remaining <= 0) throw new ReclaimWorktreeBudgetExhausted("time");
+		let timer: ReturnType<typeof setTimeout> | undefined;
+		const deadline = new Promise<never>((_, reject) => {
+			timer = setTimeout(() => reject(new ReclaimWorktreeBudgetExhausted("time")), remaining);
+		});
+		try {
+			return await Promise.race([operation, deadline]);
+		} catch (error) {
+			operation
+				.then(
+					(value) => (onLate === undefined ? undefined : Promise.resolve(onLate(value)).catch(() => undefined)),
+					() => undefined,
+				)
+				.catch(() => undefined);
+			throw error;
+		} finally {
+			if (timer !== undefined) clearTimeout(timer);
+		}
 	}
 
 	consumeEntries(count: number): void {
@@ -1937,6 +2003,105 @@ function isolatedRunGit(
 	});
 }
 
+type FencedWorktreeFile = {
+	readonly path: string;
+	readonly mode: number;
+	readonly dev: number;
+	readonly ino: number;
+};
+
+/**
+ * Removes write permission from every regular file under the worktree so a
+ * same-user writer cannot modify tracked content across the final raw scan and
+ * non-forced removal, even while index flags hide edits from `git status`.
+ * Returns undefined when any entry cannot be fenced or changes underneath us;
+ * callers retain the worktree instead of trusting Git status.
+ */
+async function fenceWorktreeWrites(root: string): Promise<FencedWorktreeFile[] | undefined> {
+	const budget = new ReclaimWorktreeBudget();
+	const fenced: FencedWorktreeFile[] = [];
+	let completed = false;
+	budget.begin();
+	try {
+		const resolvedRoot = resolve(root);
+		const stack = [resolvedRoot];
+		while (stack.length > 0) {
+			budget.checkTime();
+			const directory = stack.pop();
+			if (directory === undefined) break;
+			const names = await budget.race(readdir(directory));
+			budget.consumeEntries(names.length);
+			for (const name of names) {
+				budget.checkTime();
+				if (name === ".git") continue;
+				const abs = join(directory, name);
+				let stat: Awaited<ReturnType<typeof lstat>>;
+				try {
+					stat = await budget.race(lstat(abs));
+				} catch (error) {
+					if (error instanceof ReclaimWorktreeBudgetExhausted) throw error;
+					if (isMissingPath(error)) continue;
+					return undefined;
+				}
+				if (stat.isSymbolicLink()) continue;
+				if (stat.isDirectory()) {
+					stack.push(abs);
+					continue;
+				}
+				if (!stat.isFile()) continue;
+				let handle: Awaited<ReturnType<typeof open>> | undefined;
+				let timedOut = false;
+				try {
+					handle = await budget.race(open(abs, WORKTREE_READ_FLAGS), (late) => late.close().catch(() => undefined));
+					const opened = await budget.race(handle.stat());
+					if (!opened.isFile() || !statIdentityMatches(opened, stat)) return undefined;
+					const originalMode = opened.mode & 0o777;
+					const fencedMode = originalMode & ~0o222;
+					fenced.push({ path: abs, mode: originalMode, dev: opened.dev, ino: opened.ino });
+					if (fencedMode !== originalMode) await budget.race(handle.chmod(fencedMode));
+					const after = await budget.race(handle.stat());
+					if (!after.isFile() || !statIdentityMatches(opened, after) || (after.mode & 0o222) !== 0) return undefined;
+				} catch (error) {
+					if (error instanceof ReclaimWorktreeBudgetExhausted) {
+						timedOut = true;
+						throw error;
+					}
+					return undefined;
+				} finally {
+					if (handle !== undefined) {
+						if (timedOut) void handle.close().catch(() => undefined);
+						else await handle.close().catch(() => undefined);
+					}
+				}
+			}
+		}
+		completed = true;
+		return fenced;
+	} catch {
+		return undefined;
+	} finally {
+		budget.end();
+		if (!completed) await restoreWorktreeWrites(fenced);
+	}
+}
+
+/** Best-effort restoration of original file modes when a fenced worktree is retained. */
+async function restoreWorktreeWrites(fenced: readonly FencedWorktreeFile[]): Promise<void> {
+	for (const file of fenced) {
+		let handle: Awaited<ReturnType<typeof open>> | undefined;
+		try {
+			handle = await open(file.path, WORKTREE_READ_FLAGS);
+			const stat = await handle.stat();
+			if (!stat.isFile() || !statIdentityMatches(stat, file)) continue;
+			if ((stat.mode & 0o777) !== file.mode) await handle.chmod(file.mode);
+		} catch {
+			/* Missing or replaced entries are not touched; removal may have completed. */
+		} finally {
+			if (handle !== undefined) await handle.close().catch(() => undefined);
+		}
+	}
+}
+
 /**
  * Config overrides that neutralize worker-configured clean/process filters for
  * the one Git command (`worktree remove`) whose own dirty-worktree guard runs
@@ -1994,10 +2159,25 @@ type WorktreeWriterGuard =
 	| { readonly ok: true; readonly release: () => Promise<void> }
 	| { readonly ok: false; readonly reason: "locked" | "unverifiable" };
 
-/** Holds the worktree HEAD and lane branch locks so no external writer can move HEAD during reclamation. */
+async function resolveLaneBranchTip(
+	branch: string,
+	repositoryPath: string,
+	env: Record<string, string | undefined>,
+): Promise<string | undefined> {
+	const result = await isolatedRunGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], {
+		cwd: repositoryPath,
+		env,
+		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+	});
+	const sha = result.stdout.trim();
+	return result.exitCode === 0 && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha) ? sha : undefined;
+}
+
+/** Holds the worktree HEAD and lane branch locks so no external writer can move HEAD or the lane branch during reclamation. */
 async function acquireWorktreeWriterGuard(
 	worktreePath: string,
 	repositoryPath: string,
+	laneBranch: string,
 	env: Record<string, string | undefined>,
 ): Promise<WorktreeWriterGuard> {
 	const gitDirResult = await isolatedRunGit(["rev-parse", "--absolute-git-dir"], {
@@ -2023,18 +2203,28 @@ async function acquireWorktreeWriterGuard(
 		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
 	});
 	const locks: string[] = [];
+	const addLock = (lock: string) => {
+		if (!locks.includes(lock)) locks.push(lock);
+	};
+	// Always lock the recorded lane branch: a detached or switched worktree HEAD
+	// must not leave the durable lane branch ref free to move while it is proven.
+	try {
+		addLock(branchRefLockPath(repositoryPath, laneBranch));
+	} catch {
+		return { ok: false, reason: "unverifiable" };
+	}
 	if (symbolic.exitCode === 0) {
 		const ref = symbolic.stdout.trim();
 		if (!ref.startsWith("refs/heads/")) return { ok: false, reason: "unverifiable" };
 		try {
-			locks.push(branchRefLockPath(repositoryPath, ref.slice("refs/heads/".length)));
+			addLock(branchRefLockPath(repositoryPath, ref.slice("refs/heads/".length)));
 		} catch {
 			return { ok: false, reason: "unverifiable" };
 		}
 	} else if (symbolic.exitCode !== 1) {
 		return { ok: false, reason: "unverifiable" };
 	}
-	locks.push(join(canonicalGitDir, "HEAD.lock"));
+	addLock(join(canonicalGitDir, "HEAD.lock"));
 	const held: PathGuard[] = [];
 	try {
 		for (const lock of locks) {
@@ -2064,31 +2254,98 @@ function blobOid(data: Buffer, algorithm: string): string {
 	return hash.digest("hex");
 }
 
-async function fileBlobOid(
+function statIdentityMatches(
+	left: { readonly dev: number | bigint; readonly ino: number | bigint },
+	right: { readonly dev: number | bigint; readonly ino: number | bigint },
+): boolean {
+	return left.dev === right.dev && left.ino === right.ino;
+}
+
+const WORKTREE_READ_FLAGS =
+	constants.O_RDONLY |
+	((constants as { readonly O_NOFOLLOW?: number }).O_NOFOLLOW ?? 0) |
+	((constants as { readonly O_NONBLOCK?: number }).O_NONBLOCK ?? 0);
+
+export async function fileBlobOid(
 	path: string,
-	size: number,
+	expected: Stats,
 	algorithm: string,
 	budget: ReclaimWorktreeBudget,
-): Promise<string> {
-	budget.checkFileSize(size);
+): Promise<string | undefined> {
+	budget.checkFileSize(expected.size);
 	const hash = createHash(algorithm);
-	hash.update(`blob ${size}\0`);
-	const handle = await open(path, "r");
+	hash.update(`blob ${expected.size}\0`);
+	let handle: Awaited<ReturnType<typeof open>> | undefined;
+	let timedOut = false;
 	try {
+		handle = await budget.race(open(path, WORKTREE_READ_FLAGS), (late) => late.close().catch(() => undefined));
+		const opened = await budget.race(handle.stat());
+		// O_NONBLOCK keeps a raced FIFO from blocking and O_NOFOLLOW refuses a
+		// raced symlink; fstat then requires the same regular file that lstat saw.
+		if (
+			!opened.isFile() ||
+			!statIdentityMatches(opened, expected) ||
+			opened.size !== expected.size ||
+			opened.mode !== expected.mode
+		)
+			return undefined;
 		const buffer = Buffer.allocUnsafe(64 * 1024);
 		let offset = 0;
 		while (true) {
 			budget.checkTime();
-			const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+			const { bytesRead } = await budget.race(handle.read(buffer, 0, buffer.length, offset));
 			if (bytesRead === 0) break;
 			budget.consumeBytes(bytesRead);
 			hash.update(buffer.subarray(0, bytesRead));
 			offset += bytesRead;
 		}
+		const after = await budget.race(handle.stat());
+		if (
+			!after.isFile() ||
+			!statIdentityMatches(opened, after) ||
+			after.size !== opened.size ||
+			after.mode !== opened.mode ||
+			after.mtimeMs !== opened.mtimeMs ||
+			after.ctimeMs !== opened.ctimeMs ||
+			offset !== opened.size
+		)
+			return undefined;
+	} catch (error) {
+		if (error instanceof ReclaimWorktreeBudgetExhausted) {
+			timedOut = true;
+			throw error;
+		}
+		return undefined;
 	} finally {
-		await handle.close();
+		if (handle !== undefined) {
+			if (timedOut) void handle.close().catch(() => undefined);
+			else await handle.close().catch(() => undefined);
+		}
 	}
 	return hash.digest("hex");
+}
+
+async function budgetedRunGit(
+	args: string[],
+	options: {
+		readonly cwd: string;
+		readonly env?: Record<string, string | undefined>;
+		readonly maxOutputBytes?: number;
+	},
+	budget: ReclaimWorktreeBudget,
+): ReturnType<typeof runGit> {
+	const remaining = budget.remainingMs();
+	if (remaining <= 0) throw new ReclaimWorktreeBudgetExhausted("time");
+	try {
+		return await isolatedRunGit(args, { ...options, timeoutMs: Math.max(1, Math.ceil(remaining)) });
+	} catch (error) {
+		if (
+			error instanceof ProtocolError &&
+			(error.detail as { readonly reasonCode?: string } | undefined)?.reasonCode === "git_command_timeout"
+		)
+			throw new ReclaimWorktreeBudgetExhausted("time");
+		throw error;
+	}
 }
 
 type TreeEntry = {
@@ -2143,18 +2400,22 @@ async function worktreeMatchesCommit(
 	const topLevel = depth === 0;
 	if (topLevel) budget.begin();
 	try {
-		const treeScratch = await mkdtemp(join(tmpdir(), "lane-tree-"));
+		const treeScratch = await budget.race(mkdtemp(join(tmpdir(), "lane-tree-")));
 		try {
 			const treeEnv = isolatedGitEnv(treeScratch);
 			budget.checkTime();
-			const init = await isolatedRunGit(["init", "--bare", "--template="], { cwd: treeScratch, env: treeEnv });
+			const init = await budgetedRunGit(["init", "--bare", "--template="], { cwd: treeScratch, env: treeEnv }, budget);
 			if (init.exitCode !== 0) throw new Error(init.stderr.trim() || "proof init failed");
 			budget.checkTime();
-			const list = await isolatedRunGit(["ls-tree", "-r", "-z", "--full-tree", commitSha], {
-				cwd: treeScratch,
-				env: { ...treeEnv, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
-				maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-			});
+			const list = await budgetedRunGit(
+				["ls-tree", "-r", "-z", "--full-tree", commitSha],
+				{
+					cwd: treeScratch,
+					env: { ...treeEnv, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
+					maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+				},
+				budget,
+			);
 			if (list.exitCode !== 0) throw new Error(list.stderr.trim() || "ls-tree failed");
 			const entries = parseTreeEntries(list.stdout);
 			const algorithm = commitSha.length === 64 ? "sha256" : "sha1";
@@ -2164,7 +2425,7 @@ async function worktreeMatchesCommit(
 			while (stack.length > 0) {
 				budget.checkTime();
 				const frame = stack.pop()!;
-				const names = await readdir(frame.dir);
+				const names = await budget.race(readdir(frame.dir));
 				budget.consumeEntries(names.length);
 				for (const name of names) {
 					budget.checkTime();
@@ -2173,8 +2434,9 @@ async function worktreeMatchesCommit(
 					const abs = join(frame.dir, name);
 					let stat: Awaited<ReturnType<typeof lstat>>;
 					try {
-						stat = await lstat(abs);
+						stat = await budget.race(lstat(abs));
 					} catch (error) {
+						if (error instanceof ReclaimWorktreeBudgetExhausted) throw error;
 						if (isMissingPath(error)) continue;
 						throw error;
 					}
@@ -2185,17 +2447,17 @@ async function worktreeMatchesCommit(
 							continue;
 						}
 						if (tracked.kind !== "gitlink") return false;
-						const subHead = await isolatedRunGit(["rev-parse", "--verify", "HEAD^{commit}"], {
-							cwd: abs,
-							env,
-							maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-						});
+						const subHead = await budgetedRunGit(
+							["rev-parse", "--verify", "HEAD^{commit}"],
+							{ cwd: abs, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+							budget,
+						);
 						if (subHead.exitCode !== 0 || subHead.stdout.trim() !== tracked.oid) return false;
-						const subGitDir = await isolatedRunGit(["rev-parse", "--absolute-git-dir"], {
-							cwd: abs,
-							env,
-							maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-						});
+						const subGitDir = await budgetedRunGit(
+							["rev-parse", "--absolute-git-dir"],
+							{ cwd: abs, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+							budget,
+						);
 						if (subGitDir.exitCode !== 0) return false;
 						const subObjects = join(resolve(subGitDir.stdout.trim()), "objects");
 						if (!(await worktreeMatchesCommit(abs, tracked.oid, subObjects, env, depth + 1, budget))) return false;
@@ -2206,7 +2468,21 @@ async function worktreeMatchesCommit(
 					if (tracked.kind === "gitlink") return false;
 					if (tracked.kind === "symlink") {
 						if (!stat.isSymbolicLink()) return false;
-						const target = await readlink(abs);
+						let target: string;
+						try {
+							target = await budget.race(readlink(abs));
+						} catch (error) {
+							if (error instanceof ReclaimWorktreeBudgetExhausted) throw error;
+							return false;
+						}
+						let after: Awaited<ReturnType<typeof lstat>> | undefined;
+						try {
+							after = await budget.race(lstat(abs));
+						} catch (error) {
+							if (error instanceof ReclaimWorktreeBudgetExhausted) throw error;
+							return false;
+						}
+						if (!after.isSymbolicLink() || !statIdentityMatches(stat, after)) return false;
 						const data = Buffer.from(target, "utf8");
 						budget.checkFileSize(data.length);
 						budget.consumeBytes(data.length);
@@ -2215,7 +2491,7 @@ async function worktreeMatchesCommit(
 						if (!stat.isFile() || stat.isSymbolicLink()) return false;
 						if (Boolean(stat.mode & 0o100) !== tracked.executable) return false;
 						budget.checkFileSize(stat.size);
-						if ((await fileBlobOid(abs, stat.size, algorithm, budget)) !== tracked.oid) return false;
+						if ((await fileBlobOid(abs, stat, algorithm, budget)) !== tracked.oid) return false;
 					}
 					seen.add(rel);
 				}
@@ -2267,19 +2543,20 @@ async function indexMatchesCommit(
 	commitSha: string,
 	objectDir: string,
 	env: Record<string, string | undefined>,
+	budget: ReclaimWorktreeBudget,
 ): Promise<boolean> {
-	const tree = await isolatedRunGit(["ls-tree", "-r", "-z", "--full-tree", commitSha], {
-		cwd: worktreePath,
-		env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
-		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-	});
+	const tree = await budgetedRunGit(
+		["ls-tree", "-r", "-z", "--full-tree", commitSha],
+		{
+			cwd: worktreePath,
+			env: { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir },
+			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
+		},
+		budget,
+	);
 	if (tree.exitCode !== 0) throw new Error(tree.stderr.trim() || "ls-tree failed");
 	const expected = parseTreeEntries(tree.stdout);
-	const index = await isolatedRunGit(["ls-files", "--stage", "-z"], {
-		cwd: worktreePath,
-		env,
-		maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-	});
+	const index = await budgetedRunGit(["ls-files", "--stage", "-z"], { cwd: worktreePath, env }, budget);
 	if (index.exitCode !== 0) throw new Error(index.stderr.trim() || "ls-files failed");
 	const actual = parseIndexEntries(index.stdout);
 	if (actual === undefined || actual.size !== expected.size) return false;
@@ -2303,18 +2580,20 @@ async function independentWorktreeCleanliness(
 ): Promise<WorktreeCleanliness> {
 	let directory: string | undefined;
 	try {
-		directory = await mkdtemp(join(tmpdir(), "lane-status-"));
+		directory = await budget.race(mkdtemp(join(tmpdir(), "lane-status-")), (late) =>
+			rm(late, { recursive: true, force: true }).catch(() => undefined),
+		);
 		const env = isolatedGitEnv(directory);
-		const head = await isolatedRunGit(["rev-parse", "--verify", "HEAD^{commit}"], {
-			cwd: worktreePath,
-			env,
-			maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES,
-		});
+		const head = await budgetedRunGit(
+			["rev-parse", "--verify", "HEAD^{commit}"],
+			{ cwd: worktreePath, env, maxOutputBytes: RECLAIM_PROOF_MAX_OUTPUT_BYTES },
+			budget,
+		);
 		const headSha = head.stdout.trim();
 		if (head.exitCode !== 0 || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(headSha)) return { status: "error" };
 		const objectDir = join(resolve(repositoryPath), "objects");
 		if (!(await worktreeMatchesCommit(worktreePath, headSha, objectDir, env, 0, budget))) return { status: "dirty" };
-		if (!(await indexMatchesCommit(worktreePath, headSha, objectDir, env))) return { status: "dirty" };
+		if (!(await indexMatchesCommit(worktreePath, headSha, objectDir, env, budget))) return { status: "dirty" };
 		return { status: "clean", headSha };
 	} catch (error) {
 		if (error instanceof ReclaimWorktreeBudgetExhausted) return { status: "exhausted", detail: error.detail };

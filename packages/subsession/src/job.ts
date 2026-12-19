@@ -198,7 +198,7 @@ export type LaneJobRecord = {
 	readonly reclaimIntentState?: LaneJobState;
 	/** Exact record revision timestamp bound to {@link reclaimIntentAt}. */
 	readonly reclaimIntentUpdatedAt?: string;
-	/** Exact HEAD proven and authorized for removal with {@link reclaimIntentAt}. */
+	/** Exact durable lane branch tip proven and authorized for removal with {@link reclaimIntentAt}. */
 	readonly reclaimHeadSha?: string;
 	/** The integration branch this lane's work lands on (recorded by work.start). */
 	readonly integrationRef?: string;

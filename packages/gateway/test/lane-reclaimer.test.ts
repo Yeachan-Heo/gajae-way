@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ProtocolError } from "@gajae-gateway/protocol";
@@ -17,11 +17,13 @@ import { renderCycle } from "../../cli/src/main";
 import { parseConfigFile } from "../src/config";
 import { RuntimeCycleProjector } from "../src/ops/cycle";
 import {
+	fileBlobOid,
 	LaneGovernor,
 	laneJobIdentity,
 	managedLaneBranchName,
 	managedLaneRepositoryPath,
 	managedLaneWorktreePath,
+	ReclaimWorktreeBudget,
 } from "../src/orchestrator/lane-governor";
 import { WorkLaneManager } from "../src/orchestrator/work-lane";
 import { Store } from "../src/store";
@@ -1466,6 +1468,90 @@ test("worker index flags cannot hide tracked edits from reclamation (issue #834 
 		} finally {
 			await f.close();
 		}
+	}
+});
+
+test("a raced FIFO replacement cannot hold the raw worktree scan past its deadline (issue #834 review, finding 2)", async () => {
+	const f = await fixture();
+	try {
+		const paths = await managedWorktree(f, "fifo-race");
+		const target = join(paths.worktreePath, "README.md");
+		const before = await lstat(target);
+		await rm(target);
+		const fifo = Bun.spawnSync(["mkfifo", target], { stdout: "pipe", stderr: "pipe" });
+		expect(fifo.exitCode).toBe(0);
+		const budget = new ReclaimWorktreeBudget();
+		budget.begin();
+		const started = performance.now();
+		try {
+			expect(await fileBlobOid(target, before, "sha1", budget)).toBeUndefined();
+		} finally {
+			budget.end();
+		}
+		expect(performance.now() - started).toBeLessThan(1000);
+	} finally {
+		await f.close();
+	}
+});
+
+test("a worktree parked off an unlanded lane branch tip is retained (issue #834 review, finding 3)", async () => {
+	const f = await fixture();
+	try {
+		const name = "branch-tip-unlanded";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		await addCommit(paths.worktreePath, "unlanded branch work");
+		const branchTip = git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim();
+		git(["checkout", "--detach", paths.baselineSha], paths.worktreePath);
+		expect(git(["rev-parse", "HEAD"], paths.worktreePath).trim()).toBe(paths.baselineSha);
+		// The old reclamation path proved only this checked-out baseline and could
+		// remove the worktree while the durable lane branch still held unlanded work.
+		persistJob(f.database, name, paths, "done", NOW - 2 * DAY, { doneHeadSha: paths.baselineSha });
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(git(["rev-parse", `refs/heads/${paths.branch}`], paths.repositoryPath).trim()).toBe(branchTip);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=lane_branch_head_mismatch`);
+	} finally {
+		await f.close();
+	}
+});
+
+test("late tracked writes at removal are fenced even with assume-unchanged set (issue #834 review, finding 4)", async () => {
+	const f = await fixture();
+	const originalPath = process.env.PATH;
+	try {
+		const name = "late-tracked";
+		const paths = await managedWorktree(f, name);
+		setUpstreamDefaultBranch(paths);
+		git(["update-index", "--assume-unchanged", "README.md"], paths.worktreePath);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		const realGit = Bun.which("git");
+		expect(realGit).toBeString();
+		if (realGit === null) throw new Error("git is unavailable");
+		const wrapperDirectory = join(f.directory, "git-fence-wrapper");
+		await mkdir(wrapperDirectory);
+		const marker = join(f.directory, "late-tracked-write.txt");
+		const quotedGit = realGit.replaceAll("'", "'\\''");
+		const quotedTarget = paths.worktreePath.replaceAll("'", "'\\''");
+		const quotedMarker = marker.replaceAll("'", "'\\''");
+		const quotedReadme = join(paths.worktreePath, "README.md").replaceAll("'", "'\\''");
+		const wrapper = join(wrapperDirectory, "git");
+		await writeFile(
+			wrapper,
+			`#!/bin/sh\nis_remove=0\ntarget=""\nprevious=""\nfor argument in "$@"; do\n  if [ "$previous" = "worktree" ] && [ "$argument" = "remove" ]; then is_remove=1; fi\n  if [ "$previous" = "--" ]; then target="$argument"; fi\n  previous="$argument"\ndone\nif [ "$is_remove" = "1" ] && [ "$target" = '${quotedTarget}' ]; then\n  if printf 'late tracked write\\n' > '${quotedReadme}'; then\n    printf 'written\\n' > '${quotedMarker}'\n  else\n    printf 'blocked\\n' > '${quotedMarker}'\n  fi\nfi\nexec '${quotedGit}' "$@"\n`,
+		);
+		await chmod(wrapper, 0o755);
+		process.env.PATH = `${wrapperDirectory}:${originalPath ?? ""}`;
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(1);
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		expect(await readFile(marker, "utf8")).toBe("blocked\n");
+		expect(existsSync(paths.worktreePath)).toBe(false);
+	} finally {
+		if (originalPath === undefined) delete process.env.PATH;
+		else process.env.PATH = originalPath;
+		await f.close();
 	}
 });
 
