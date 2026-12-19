@@ -92,6 +92,13 @@ export interface RecoveryCursorState {
 	 * channel forever. Bounded by RECOVERY_ATTEMPT_LEDGER_CAP, lowest `seq` pruned first.
 	 */
 	readonly attempts: Readonly<Record<string, RecoveryAttemptRecord>>;
+	/**
+	 * Message ids the gateway acknowledged live or during a recovery attempt, with their
+	 * insertion sequence. Persisted separately from recoveredThrough so a restart can skip
+	 * duplicate image preparation without claiming recovery progress it never made.
+	 * Bounded by RECOVERY_ACKNOWLEDGED_CAP, lowest `seq` pruned first.
+	 */
+	readonly acknowledged: Readonly<Record<string, number>>;
 	/** Bounded discard log, oldest pruned first (RECOVERY_DEAD_LETTER_CAP). */
 	readonly deadLetters: readonly RecoveryDeadLetter[];
 	/** Per-conversation discard aggregates; never evicted. */
@@ -107,6 +114,7 @@ const EMPTY_STATE: RecoveryCursorState = {
 	quarantined: {},
 	knownDms: {},
 	attempts: {},
+	acknowledged: {},
 	deadLetters: [],
 	deadLetterDigest: {},
 	sequence: 0,
@@ -160,6 +168,11 @@ export class RecoveryGate {
 		return this.#acked.has(messageId);
 	}
 
+	/** The in-flight attempt for this id, or undefined; lets callers join before extra work. */
+	pending(messageId: string): Promise<RecoveryGateResult> | undefined {
+		return this.#pending.get(messageId);
+	}
+
 	/** Bounded memory: forget acked ids beyond the limit (least-recently added first). */
 	forgetBeyond(limit: number): void {
 		while (this.#acked.size > limit) this.#acked.delete(this.#acked.values().next().value as string);
@@ -183,10 +196,12 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 	const quarantined = readQuarantined(record.quarantined);
 	const knownDms = readKnownDms(record.knownDms);
 	const attempts = readAttempts(record.attempts);
+	const acknowledged = readAcknowledged(record.acknowledged);
 	const seqs = [
 		...Object.values(quarantined).map((entry) => entry.seq),
 		...Object.values(knownDms).map((entry) => entry.seq),
 		...Object.values(attempts).map((entry) => entry.seq),
+		...Object.values(acknowledged),
 	];
 	const stored = typeof record.sequence === "number" && Number.isSafeInteger(record.sequence) ? record.sequence : 0;
 	return {
@@ -194,6 +209,7 @@ export async function loadRecoveryCursors(path: string): Promise<RecoveryCursorS
 		quarantined,
 		knownDms,
 		attempts,
+		acknowledged,
 		deadLetters: readDeadLetters(record.deadLetters),
 		deadLetterDigest: readDigest(record.deadLetterDigest),
 		// Never hand back a sequence below anything already stored, or fresh entries would
@@ -283,6 +299,41 @@ export function rememberKnownDm(
 		cap,
 		ttlMs,
 	);
+}
+
+function readAcknowledged(entries: unknown): Record<string, number> {
+	const acknowledged: Record<string, number> = {};
+	if (typeof entries === "object" && entries !== null && !Array.isArray(entries)) {
+		for (const [id, value] of Object.entries(entries)) {
+			if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) acknowledged[id] = value;
+		}
+	}
+	return acknowledged;
+}
+
+/**
+ * Records a gateway-acknowledged message id durably so a restart can recognize it before
+ * image preparation. Deliberately does not touch recoveredThrough: only a completed
+ * recovery pass may advance the recovery watermark.
+ */
+export function recordAcknowledged(
+	state: RecoveryCursorState,
+	messageId: string,
+	cap = RECOVERY_ACKNOWLEDGED_CAP,
+): RecoveryCursorState {
+	if (state.acknowledged[messageId] !== undefined) return state;
+	const sequence = state.sequence + 1;
+	const acknowledged: Record<string, number> = { ...state.acknowledged, [messageId]: sequence };
+	let overflow = Object.keys(acknowledged).length - cap;
+	if (overflow > 0) {
+		const oldest = Object.entries(acknowledged).sort((a, b) => a[1] - b[1]);
+		for (const [id] of oldest) {
+			if (overflow <= 0) break;
+			delete acknowledged[id];
+			overflow--;
+		}
+	}
+	return { ...state, acknowledged, sequence };
 }
 
 function readAttempts(entries: unknown): Record<string, RecoveryAttemptRecord> {
@@ -602,6 +653,8 @@ export const RECOVERY_QUARANTINE_CAP = 100;
 export const RECOVERY_DEAD_LETTER_CAP = 50;
 /** Retention bound for the cross-pass per-message attempt ledger. */
 export const RECOVERY_ATTEMPT_LEDGER_CAP = 200;
+/** Retention bound for durable gateway-acknowledged message ids. */
+export const RECOVERY_ACKNOWLEDGED_CAP = 10_000;
 /**
  * How many consecutive discard candidates (distinct message ids, no success in between) mean
  * "this looks uniform, not message-specific". At that point the pass bails out without
