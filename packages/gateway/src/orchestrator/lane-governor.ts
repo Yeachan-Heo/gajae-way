@@ -1,4 +1,14 @@
-import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
+import {
+	existsSync,
+	lstatSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	readlinkSync,
+	realpathSync,
+	renameSync,
+	rmSync,
+} from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LogLevel } from "@gajae-gateway/log";
@@ -328,6 +338,12 @@ export class LaneGovernor {
 			let keptWorktreeReason: string | undefined;
 			if (!expected && record?.lane.worktreePath && repositoryPath) {
 				const removeRepository = record.lane.repositoryPath !== undefined;
+				const recovered = await recoverInterruptedRetirement(record.lane.worktreePath, repositoryPath);
+				if (!recovered.ok) {
+					const detail = sanitizeDiagnostic(recovered.reason);
+					this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
+					return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
+				}
 				cleanup = {
 					worktreePath: record.lane.worktreePath,
 					repository: repositoryPath,
@@ -341,8 +357,8 @@ export class LaneGovernor {
 				// branch and repository. Decide before the close so no refusal or late discovery
 				// can leave a closed-session binding.
 				const ignored = await ignoredCheckoutFiles(cleanup.worktreePath);
-				if (ignored) {
-					keptWorktreeReason = ignoredKeptReason(cleanup, ignored);
+				if (ignored.ok && ignored.ignored.length > 0) {
+					keptWorktreeReason = ignoredKeptReason(cleanup, ignored.ignored);
 					cleanup = undefined;
 				}
 			}
@@ -357,7 +373,7 @@ export class LaneGovernor {
 						this.#log(`lane_worktree_cleanup_failed name=${name} session=${lane.sessionId} reason=${detail}`, "error");
 						return { retired: false, sessionKey, reason: `worktree cleanup failed: ${detail}` };
 					}
-					survivors = await survivorSources(removable.repository, record?.lane.repository);
+					survivors = await survivorSources({ cwd: removable.repository }, record?.lane.repository);
 				}
 				cleanup = { ...removable, survivors };
 				// Every check that can refuse runs before the session closes, so a refusal keeps
@@ -814,6 +830,9 @@ export class LaneGovernor {
 		const { worktreePath, repository, removeRepository } = cleanup;
 		if (removeRepository) assertManagedRepositoryPath(this.#laneRoot, name, repository);
 
+		const recovered = await recoverInterruptedRetirement(worktreePath, repository);
+		if (!recovered.ok) throw new Error(`worktree cleanup failed: ${sanitizeDiagnostic(recovered.reason)}`);
+
 		// A previous cleanup can have removed the managed bare repository before
 		// the binding epoch was rotated. Treat that state as already cleaned up.
 		if (!existsSync(repository)) {
@@ -880,16 +899,34 @@ export class LaneGovernor {
 				}
 				quarantinedWorktree = fencedWorktree;
 
+				const writerRefusal = await drainWorktreeWriters(fencedWorktree, worktreePath);
+				if (writerRefusal) throw new Error(keptWorkReason(cleanup, [writerRefusal], true));
+
 				const dirty = await dirtyCheckout(fencedWorktree, worktreePath);
 				if (dirty) throw new Error(keptWorkReason(cleanup, [dirty], true));
 				// Non-forced removal refuses untracked gjc runtime state that the dirty check discounts.
 				// Delete that state only; any other ignored file refuses while the fenced tree can still be restored.
-				await removeGjcRuntimeState(fencedWorktree, worktreePath);
+				await removeGjcRuntimeState(
+					{
+						label: "",
+						workTree: fencedWorktree,
+						originalWorkTree: worktreePath,
+					},
+					worktreePath,
+				);
 
 				// Move the linked-worktree metadata out of git's registry. This fences Git writers
 				// (including a detached-HEAD commit) before the final worktree HEAD is captured.
-				const fencedAdmin = uniqueSiblingPath(adminDir, "retire-admin");
+				// Keep the quarantine at the same depth below the common repository so its
+				// relative `commondir` stays valid, outside the worktrees registry git prunes.
+				const commonDir = dirname(dirname(adminDir));
+				const adminQuarantineRoot = join(commonDir, ".retire-admin");
+				const fencedAdmin = join(
+					adminQuarantineRoot,
+					`.${basename(adminDir)}.retire-admin-${crypto.randomUUID().replace(/-/g, "")}`,
+				);
 				try {
+					mkdirSync(adminQuarantineRoot, { recursive: true });
 					renameSync(adminDir, fencedAdmin);
 				} catch (error) {
 					throw new Error(
@@ -925,11 +962,57 @@ export class LaneGovernor {
 					throw new Error(
 						`worktree cleanup failed: worktree path ${worktreePath} was recreated during retirement; kept it, fenced worktree ${fencedWorktree}, and repository ${repository}`,
 					);
+
+				// Prove nested repositories while their checkout and metadata still exist: their
+				// object stores live under the managed repository or the fenced worktree and are
+				// deleted below. A late writer is fenced by re-checking the complete checkout
+				// immediately before deletion.
+				const fencedRoot: CheckoutRoot = {
+					label: "",
+					workTree: fencedWorktree,
+					originalWorkTree: worktreePath,
+					gitDir: fencedAdmin,
+					adminRemap: { from: adminDir, to: fencedAdmin },
+				};
+				const nestedRefusal = await unkeptNestedRepositories(cleanup, fencedRoot);
+				if (nestedRefusal) throw new Error(keptWorkReason(cleanup, [nestedRefusal], true));
+				const finalDirty = await dirtyCheckoutRootAtHead(fencedRoot, worktreePath, capturedHead);
+				if (finalDirty) throw new Error(keptWorkReason(cleanup, [finalDirty], true));
+				const finalIgnored = await inspectIgnoredFiles(fencedRoot);
+				if (!finalIgnored.ok)
+					throw new Error(
+						keptWorkReason(cleanup, [`worktree inspection failed: ${sanitizeDiagnostic(finalIgnored.reason)}`], true),
+					);
+				if (finalIgnored.ignored.length > 0)
+					throw new Error(keptWorkReason(cleanup, [ignoredCleanupReason(finalIgnored.ignored, worktreePath)], true));
+				const lateWriter = await drainWorktreeWriters(fencedWorktree, worktreePath);
+				if (lateWriter) throw new Error(keptWorkReason(cleanup, [lateWriter], true));
+				if (existsSync(worktreePath))
+					throw new Error(
+						`worktree cleanup failed: worktree path ${worktreePath} was recreated during retirement; kept it, fenced worktree ${fencedWorktree}, and repository ${repository}`,
+					);
+
 				rmSync(fencedWorktree, { recursive: true, force: true });
 				quarantinedWorktree = undefined;
 				if (existsSync(fencedAdmin)) rmSync(fencedAdmin, { recursive: true, force: true });
 				quarantinedAdmin = undefined;
 			} else {
+				const registered = await registeredWorktreeAdmin(repository, worktreePath);
+				if (!registered.ok) throw new Error(`worktree cleanup failed: ${registered.reason}`);
+				if (registered.dir !== undefined) {
+					const head = await captureWorktreeHead(registered.dir, repository);
+					if (!head.ok)
+						throw new Error(
+							`worktree cleanup failed: could not capture registered worktree HEAD before pruning: ${head.reason}`,
+						);
+					if (head.sha === undefined)
+						throw new Error("worktree cleanup failed: registered worktree HEAD could not be resolved before pruning");
+					capturedHead = head.sha;
+					const recorded = await createRetireHeadRef(repository, capturedHead);
+					if (!recorded.ok)
+						throw new Error(`worktree cleanup failed: could not record registered worktree HEAD: ${recorded.reason}`);
+					headRef = recorded.ref;
+				}
 				const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
 				if (removeResult.exitCode !== 0) {
 					const stderr = removeResult.stderr.trim() || "unknown error";
@@ -940,10 +1023,10 @@ export class LaneGovernor {
 
 			// The worktree is gone; re-prove the branch tip and the captured final worktree HEAD
 			// before deleting anything.
-			const refsBeforeCheck = await nonRemoteRefs(repository);
+			const refsBeforeCheck = await nonRemoteRefs({ cwd: repository });
 			const keptAfter = await unkeptLaneWork(cleanup, { inspectPath: undefined, head: capturedHead });
 			if (keptAfter) throw new Error(keptAfter);
-			const settled = await nonRemoteRefs(repository);
+			const settled = await nonRemoteRefs({ cwd: repository });
 			if (!sameRefMap(refsBeforeCheck, settled))
 				throw new Error("repository refs changed during retirement; kept the lane branch");
 			if (existsSync(worktreePath))
@@ -978,7 +1061,7 @@ export class LaneGovernor {
 					await deleteRetireHeadRef(repository, headRef, capturedHead);
 				return;
 			}
-			const beforeRemove = await nonRemoteRefs(repository);
+			const beforeRemove = await nonRemoteRefs({ cwd: repository });
 			const expected = new Map(settled);
 			expected.delete(branchRef);
 			if (!sameRefMap(beforeRemove, expected))
@@ -997,6 +1080,7 @@ export class LaneGovernor {
 				!existsSync(adminDir)
 			) {
 				try {
+					if (!existsSync(dirname(adminDir))) mkdirSync(dirname(adminDir), { recursive: true });
 					renameSync(quarantinedAdmin, adminDir);
 				} catch (restoreError) {
 					notes.push(
@@ -1105,11 +1189,6 @@ function gjcSessionRuntimePath(path: string): boolean {
 	return /^\.gjc\/_session-[^/]+\//.test(path) || path.startsWith(".gjc/state/sdk/");
 }
 
-async function checkoutHead(worktreePath: string): Promise<string | undefined> {
-	const result = await runGit(["-C", worktreePath, "rev-parse", "HEAD"]).catch(() => undefined);
-	const head = result?.exitCode === 0 ? result.stdout.trim() : "";
-	return /^[0-9a-f]{40,64}$/.test(head) ? head : undefined;
-}
 const RETIRE_PROOF_PREFIX = "refs/retire-proof/";
 const RETIRE_HEAD_PREFIX = "refs/retire-head/";
 
@@ -1248,6 +1327,8 @@ function laneBranches(name: string, record: LaneJobRecord | undefined): string[]
  * again inside cleanup; returns a refusal reason or undefined when removal may proceed.
  */
 async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+	const recovered = await recoverInterruptedRetirement(cleanup.worktreePath, cleanup.repository);
+	if (!recovered.ok) return `worktree cleanup failed: ${sanitizeDiagnostic(recovered.reason)}`;
 	if (!existsSync(cleanup.repository)) {
 		if (existsSync(cleanup.worktreePath)) {
 			return `worktree cleanup failed: ${cleanup.removeRepository ? "managed " : ""}repository is missing while the worktree still exists`;
@@ -1263,6 +1344,18 @@ async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<str
 		const detail = probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`;
 		return `worktree cleanup failed: repository ${cleanup.repository} is not readable: ${sanitizeDiagnostic(detail)}`;
 	}
+	if (!existsSync(cleanup.worktreePath)) {
+		const registered = await registeredWorktreeAdmin(cleanup.repository, cleanup.worktreePath);
+		if (!registered.ok) return `worktree cleanup failed: ${registered.reason}`;
+		if (registered.dir !== undefined) {
+			const head = await captureWorktreeHead(registered.dir, cleanup.repository);
+			if (!head.ok)
+				return `worktree cleanup failed: could not capture registered worktree HEAD before pruning: ${head.reason}`;
+			if (head.sha === undefined)
+				return "worktree cleanup failed: registered worktree HEAD could not be resolved before pruning";
+			return unkeptLaneWork(cleanup, { inspectPath: undefined, head: head.sha });
+		}
+	}
 	return unkeptLaneWork(cleanup);
 }
 
@@ -1271,7 +1364,215 @@ type LaneWorktreeView = {
 	readonly inspectPath: string | undefined;
 	/** Final worktree HEAD captured in a common-repository ref before the checkout was removed. */
 	readonly head?: string;
+	/** Linked-worktree metadata moved to a fenced sibling while the checkout is inspected. */
+	readonly fencedAdmin?: { readonly original: string; readonly dir: string };
 };
+
+/** Shared Git command handle for a repository or a linked worktree. */
+type RepositoryHandle = {
+	readonly cwd: string;
+	/** Explicit git dir when metadata was fenced away from its recorded path. */
+	readonly gitDir?: string;
+	/** Explicit worktree paired with gitDir. */
+	readonly workTree?: string;
+};
+
+function repositoryGitArgs(handle: RepositoryHandle, args: readonly string[]): string[] {
+	if (handle.gitDir === undefined) return ["-C", handle.cwd, ...args];
+	return [
+		"--git-dir",
+		handle.gitDir,
+		...(handle.workTree === undefined ? [] : ["--work-tree", handle.workTree]),
+		...args,
+	];
+}
+
+async function runRepositoryGit(
+	handle: RepositoryHandle,
+	args: readonly string[],
+	options: { readonly timeoutMs?: number; readonly input?: string } = {},
+) {
+	if (handle.gitDir !== undefined)
+		return await runGit(repositoryGitArgs(handle, args), { cwd: handle.cwd, ...options });
+	return await runGit(args, { cwd: handle.cwd, ...options });
+}
+
+/** Runs a worktree-local command (status/rev-parse), keeping `-C` for unfenced checkouts. */
+async function runCheckoutGit(root: CheckoutRoot, args: readonly string[]) {
+	if (root.gitDir === undefined) return await runGit(["-C", root.workTree, ...args]);
+	return await runRepositoryGit(checkoutHandle(root), args);
+}
+
+/** A checkout root being verified, including any nested gitlink repositories. */
+type CheckoutRoot = {
+	readonly label: string;
+	readonly workTree: string;
+	readonly originalWorkTree: string;
+	readonly gitDir?: string;
+	readonly adminRemap?: { readonly from: string; readonly to: string };
+};
+
+type CheckoutTreeNode = {
+	readonly root: CheckoutRoot;
+	readonly parentRelative?: string;
+	readonly expectedHead?: string;
+};
+
+function checkoutHandle(root: CheckoutRoot): RepositoryHandle {
+	if (root.gitDir === undefined) return { cwd: root.workTree };
+	return { cwd: root.workTree, gitDir: root.gitDir, workTree: root.workTree };
+}
+
+function checkoutRootFromView(cleanup: LaneWorktreeCleanup, view: LaneWorktreeView): CheckoutRoot | undefined {
+	if (view.inspectPath === undefined) return undefined;
+	return {
+		label: "",
+		workTree: view.inspectPath,
+		originalWorkTree: cleanup.worktreePath,
+		...(view.fencedAdmin === undefined
+			? {}
+			: {
+					gitDir: view.fencedAdmin.dir,
+					adminRemap: { from: view.fencedAdmin.original, to: view.fencedAdmin.dir },
+				}),
+	};
+}
+
+type RegisteredWorktreeAdmin =
+	| { readonly ok: true; readonly dir: string | undefined }
+	| { readonly ok: false; readonly reason: string };
+
+/** Finds the linked-worktree metadata directory registered for `worktreePath`, even when the checkout is gone. */
+async function registeredWorktreeAdmin(repository: string, worktreePath: string): Promise<RegisteredWorktreeAdmin> {
+	const common = await runGit(["-C", repository, "rev-parse", "--git-common-dir"]).catch((error: unknown) => ({
+		exitCode: -1,
+		stdout: "",
+		stderr: sanitizeDiagnostic(diagnostic(error)),
+	}));
+	if (common.exitCode !== 0) {
+		return {
+			ok: false,
+			reason: `git rev-parse --git-common-dir failed: ${sanitizeDiagnostic(common.stderr.trim() || `exit ${common.exitCode}`)}`,
+		};
+	}
+	const commonDir = resolve(repository, stripGitNewline(common.stdout));
+	const worktreesRoot = join(commonDir, "worktrees");
+	if (!existsSync(worktreesRoot)) return { ok: true, dir: undefined };
+	let entries: string[];
+	try {
+		entries = readdirSync(worktreesRoot);
+	} catch (error) {
+		return { ok: false, reason: `cannot inspect ${worktreesRoot}: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	const target = canonicalPathIncludingMissing(worktreePath);
+	const matches: string[] = [];
+	for (const name of entries) {
+		if (name.startsWith(".")) continue;
+		const dir = join(worktreesRoot, name);
+		try {
+			if (!lstatSync(dir).isDirectory()) continue;
+		} catch {
+			continue;
+		}
+		let recordedRaw: string;
+		try {
+			recordedRaw = readFileSync(join(dir, "gitdir"), "utf8");
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `cannot inspect worktree registration ${dir}: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+		const recorded = resolve(dir, stripGitNewline(recordedRaw));
+		if (canonicalPathIncludingMissing(dirname(recorded)) === target) matches.push(dir);
+	}
+	if (matches.length > 1) return { ok: false, reason: `multiple worktree registrations exist for ${worktreePath}` };
+	return { ok: true, dir: matches[0] };
+}
+
+/** Restores checkout/metadata copies left by an interrupted retirement before starting another pass. */
+async function recoverInterruptedRetirement(
+	worktreePath: string,
+	repository: string,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly reason: string }> {
+	try {
+		const parent = dirname(worktreePath);
+		const prefix = `.${basename(worktreePath)}.retire-worktree-`;
+		let names: string[] = [];
+		try {
+			names = readdirSync(parent).filter((name) => name.startsWith(prefix));
+		} catch (error) {
+			const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+			if (code !== "ENOENT" && code !== "ENOTDIR") throw error;
+		}
+		if (names.length > 1)
+			return { ok: false, reason: `multiple interrupted worktree copies exist for ${worktreePath}` };
+		const fencedName = names[0];
+		if (fencedName !== undefined) {
+			const fenced = join(parent, fencedName);
+			if (existsSync(worktreePath))
+				return {
+					ok: false,
+					reason: `interrupted retirement copy ${fenced} cannot be restored because ${worktreePath} exists`,
+				};
+			renameSync(fenced, worktreePath);
+		}
+		if (!existsSync(repository)) return { ok: true };
+		const common = await runGit(["-C", repository, "rev-parse", "--git-common-dir"]).catch(() => undefined);
+		if (common?.exitCode !== 0) return { ok: true };
+		const commonDir = resolve(repository, stripGitNewline(common.stdout));
+		const worktreesRoot = join(commonDir, "worktrees");
+		const target = canonicalPathIncludingMissing(worktreePath);
+		const matches: Array<{ readonly dir: string; readonly destination: string }> = [];
+		const quarantineRoots = [worktreesRoot, join(commonDir, ".retire-admin")];
+		for (const quarantineRoot of quarantineRoots) {
+			if (!existsSync(quarantineRoot)) continue;
+			let entries: string[];
+			try {
+				entries = readdirSync(quarantineRoot);
+			} catch (error) {
+				return { ok: false, reason: `cannot inspect ${quarantineRoot}: ${sanitizeDiagnostic(diagnostic(error))}` };
+			}
+			for (const name of entries) {
+				const match = /^\.(.+)\.retire-admin-([0-9a-f]{32})$/.exec(name);
+				if (!match?.[1]) continue;
+				const dir = join(quarantineRoot, name);
+				try {
+					if (!lstatSync(dir).isDirectory()) continue;
+				} catch {
+					continue;
+				}
+				let raw: string;
+				try {
+					raw = readFileSync(join(dir, "gitdir"), "utf8");
+				} catch (error) {
+					return {
+						ok: false,
+						reason: `cannot inspect interrupted worktree metadata ${dir}: ${sanitizeDiagnostic(diagnostic(error))}`,
+					};
+				}
+				const recorded = resolve(dir, stripGitNewline(raw));
+				if (canonicalPathIncludingMissing(dirname(recorded)) !== target) continue;
+				matches.push({ dir, destination: join(worktreesRoot, match[1]) });
+			}
+		}
+		if (matches.length > 1)
+			return { ok: false, reason: `multiple interrupted worktree metadata copies exist for ${worktreePath}` };
+		const match = matches[0];
+		if (match) {
+			if (existsSync(match.destination))
+				return {
+					ok: false,
+					reason: `interrupted worktree metadata ${match.dir} cannot be restored because ${match.destination} exists`,
+				};
+			if (!existsSync(worktreesRoot)) mkdirSync(worktreesRoot, { recursive: true });
+			renameSync(match.dir, match.destination);
+		}
+		return { ok: true };
+	} catch (error) {
+		return { ok: false, reason: sanitizeDiagnostic(diagnostic(error)) };
+	}
+}
 
 function keptWorkReason(
 	cleanup: LaneWorktreeCleanup,
@@ -1294,8 +1595,12 @@ async function unkeptLaneWork(
 	view: LaneWorktreeView = { inspectPath: cleanup.worktreePath },
 ): Promise<string | undefined> {
 	const reasons: string[] = [];
+	const root = checkoutRootFromView(cleanup, view);
 	if (view.inspectPath !== undefined) {
-		const dirty = await dirtyCheckout(view.inspectPath, cleanup.worktreePath);
+		const dirty = await dirtyCheckoutRoot(
+			root ?? { label: "", workTree: view.inspectPath, originalWorkTree: cleanup.worktreePath },
+			cleanup.worktreePath,
+		);
 		if (dirty) reasons.push(dirty);
 	}
 	const unlanded = await unlandedLaneCommits(cleanup, view);
@@ -1314,8 +1619,8 @@ type ProofSource = { readonly url: string; readonly label: string };
  * The managed clone's origin fetch and push URLs plus the local source repository the lane
  * was created from: the repositories that outlive the clone's removal.
  */
-async function survivorSources(repository: string, sourceRepository: string | undefined): Promise<ProofSource[]> {
-	if (!existsSync(repository)) return [];
+async function survivorSources(handle: RepositoryHandle, sourceRepository: string | undefined): Promise<ProofSource[]> {
+	if (!existsSync(handle.cwd)) return [];
 	const sources: ProofSource[] = [];
 	const add = (url: string, label: string) => {
 		if (!sources.some((source) => source.url === url)) sources.push({ url, label });
@@ -1324,12 +1629,12 @@ async function survivorSources(repository: string, sourceRepository: string | un
 		["remote", "get-url", "--all", "origin"],
 		["remote", "get-url", "--push", "--all", "origin"],
 	]) {
-		const result = await runGit(args, { cwd: repository }).catch(() => undefined);
+		const result = await runRepositoryGit(handle, args).catch(() => undefined);
 		if (result?.exitCode !== 0) continue;
 		for (const raw of result.stdout.split(/\r?\n/)) {
 			const value = raw.trim();
 			if (!value) continue;
-			const url = isRemoteGitUrl(value) ? value : resolve(repository, value);
+			const url = isRemoteGitUrl(value) ? value : resolve(handle.cwd, value);
 			add(url, `origin ${originLabel(url)}`);
 		}
 	}
@@ -1392,22 +1697,24 @@ function pathWithin(path: string, root: string): boolean {
  * repository about to be removed. Compares canonical paths and git common directories of both
  * the configured URL and the URL after `insteadOf` rewriting.
  */
-async function selfReferentialSurvivor(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+async function selfReferentialSurvivor(
+	handle: RepositoryHandle,
+	survivors: readonly ProofSource[],
+	cleanup: LaneWorktreeCleanup,
+): Promise<string | undefined> {
 	const deleted = [
 		{ root: canonicalPath(cleanup.repository), what: "managed repository" },
 		{ root: canonicalPath(cleanup.worktreePath), what: "lane worktree" },
 	];
-	for (const source of cleanup.survivors) {
+	for (const source of survivors) {
 		const urls = [source.url];
 		if (!source.url.startsWith("-")) {
-			const rewritten = await runGit(["ls-remote", "--get-url", source.url], { cwd: cleanup.repository }).catch(
-				() => undefined,
-			);
+			const rewritten = await runRepositoryGit(handle, ["ls-remote", "--get-url", source.url]).catch(() => undefined);
 			const effective = rewritten?.exitCode === 0 ? rewritten.stdout.trim() : "";
 			if (effective && effective !== source.url) urls.push(effective);
 		}
 		for (const url of urls) {
-			const path = localFetchPath(url, cleanup.repository);
+			const path = localFetchPath(url, handle.cwd);
 			if (path === undefined) continue;
 			const candidates = [canonicalPath(path)];
 			if (existsSync(path)) {
@@ -1435,7 +1742,7 @@ function isRemoteGitUrl(value: string): boolean {
  * unreachable source is an error rather than an empty proof.
  */
 async function fetchProofShas(
-	repository: string,
+	handle: RepositoryHandle,
 	survivors: readonly ProofSource[],
 	deadlineAt: number,
 ): Promise<{ readonly shas: string[]; readonly errors: string[]; readonly survived: number }> {
@@ -1455,10 +1762,11 @@ async function fetchProofShas(
 			const refspecs = isRemoteGitUrl(url)
 				? [`+refs/heads/*:${base}heads/*`, `+refs/tags/*:${base}tags/*`]
 				: [`+refs/*:${base}*`];
-			const fetched = await runGit(["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs], {
-				cwd: repository,
-				timeoutMs: remaining,
-			}).catch((error: unknown) => ({ exitCode: -1, failure: error }));
+			const fetched = await runRepositoryGit(
+				handle,
+				["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs],
+				{ timeoutMs: remaining },
+			).catch((error: unknown) => ({ exitCode: -1, failure: error }));
 			// Fetch stderr can echo the raw URL and its credentials; reasons carry only the label.
 			if (fetched.exitCode !== 0) {
 				const timedOut =
@@ -1472,7 +1780,7 @@ async function fetchProofShas(
 			}
 			survived++;
 		}
-		const listed = await runGit(["for-each-ref", "--format=%(objectname)", namespace], { cwd: repository });
+		const listed = await runRepositoryGit(handle, ["for-each-ref", "--format=%(objectname)", namespace]);
 		if (listed.exitCode !== 0) errors.push(`git for-each-ref exited ${listed.exitCode}: ${listed.stderr.trim()}`);
 		else {
 			for (const line of listed.stdout.split(/\r?\n/)) {
@@ -1481,22 +1789,52 @@ async function fetchProofShas(
 			}
 		}
 	} finally {
-		await deleteProofRefs(repository, namespace);
+		await deleteProofRefs(handle, namespace);
 	}
 	return { shas: [...shas], errors, survived };
 }
 
-async function deleteProofRefs(repository: string, namespace: string): Promise<void> {
-	const listed = await runGit(["for-each-ref", "--format=%(refname)", namespace], { cwd: repository }).catch(
+async function deleteProofRefs(handle: RepositoryHandle, namespace: string): Promise<void> {
+	const listed = await runRepositoryGit(handle, ["for-each-ref", "--format=%(refname)", namespace]).catch(
 		() => undefined,
 	);
 	if (listed?.exitCode !== 0) return;
 	const refs = listed.stdout.split(/\r?\n/).filter(Boolean);
 	if (refs.length === 0) return;
-	await runGit(["update-ref", "--stdin"], {
-		cwd: repository,
+	await runRepositoryGit(handle, ["update-ref", "--stdin"], {
 		input: `${refs.map((ref) => `delete ${ref}`).join("\n")}\n`,
 	}).catch(() => undefined);
+}
+
+async function unlandedRepositoryCommits(
+	cleanup: LaneWorktreeCleanup,
+	handle: RepositoryHandle,
+	head: string | undefined,
+	survivors: readonly ProofSource[],
+): Promise<string | undefined> {
+	// Everything the clone keeps is a tip, so a commit parked in its local branch, tag or
+	// stash after the lane made it is still caught. Remote-tracking refs are not tips.
+	const tips = new Set<string>();
+	if (head) tips.add(head);
+	for (const sha of (await nonRemoteRefs(handle)).values()) tips.add(sha);
+	if (tips.size === 0) return undefined;
+	const selfReference = await selfReferentialSurvivor(handle, survivors, cleanup);
+	if (selfReference) return `cannot verify that lane commits exist in a surviving repository: ${selfReference}`;
+	const proof = await fetchProofShas(handle, survivors, cleanup.proofDeadlineAt);
+	if (proof.survived === 0)
+		return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
+	const input = `${[...tips, ...proof.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
+	const listed = await runRepositoryGit(handle, ["rev-list", "--stdin"], { input });
+	if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
+	const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
+	if (commits.length === 0) return undefined;
+	const named = commits
+		.slice(0, 10)
+		.map((sha) => sha.slice(0, 12))
+		.join(", ");
+	const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
+	const unchecked = proof.errors.length > 0 ? `; could not check ${proof.errors.join("; ")}` : "";
+	return `${commits.length} unlanded commit(s) not reachable from any surviving source repository or origin: ${named}${more}${unchecked}`;
 }
 
 /** Commits reachable from the lane's worktree or branches but from no surviving ref. */
@@ -1508,83 +1846,314 @@ async function unlandedLaneCommits(
 	try {
 		// A missing repository is reported by cleanup itself, not as an unlanded commit.
 		if (!existsSync(repository)) return undefined;
-		const head = view.head ?? (view.inspectPath !== undefined ? await checkoutHead(view.inspectPath) : undefined);
+		const superprojectHandle: RepositoryHandle = { cwd: repository };
+		const root = checkoutRootFromView(cleanup, view);
+		const head = view.head ?? (root !== undefined ? await checkoutHeadFromRoot(root) : undefined);
 		if (cleanup.removeRepository) {
-			// Everything the clone keeps is a tip, so a commit parked in its local branch, tag or
-			// stash after the lane made it is still caught. Remote-tracking refs are not tips.
+			const unlanded = await unlandedRepositoryCommits(cleanup, superprojectHandle, head, cleanup.survivors);
+			if (unlanded) return unlanded;
+		} else {
 			const tips = new Set<string>();
 			if (head) tips.add(head);
-			for (const sha of (await nonRemoteRefs(repository)).values()) tips.add(sha);
-			if (tips.size === 0) return undefined;
-			const selfReference = await selfReferentialSurvivor(cleanup);
-			if (selfReference) return `cannot verify that lane commits exist in a surviving repository: ${selfReference}`;
-			const proof = await fetchProofShas(repository, cleanup.survivors, cleanup.proofDeadlineAt);
-			if (proof.survived === 0)
-				return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
-			const input = `${[...tips, ...proof.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
-			const listed = await runGit(["rev-list", "--stdin"], { cwd: repository, input });
-			if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
-			const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
-			if (commits.length === 0) return undefined;
-			const named = commits
-				.slice(0, 10)
-				.map((sha) => sha.slice(0, 12))
-				.join(", ");
-			const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
-			const unchecked = proof.errors.length > 0 ? `; could not check ${proof.errors.join("; ")}` : "";
-			return `${commits.length} unlanded commit(s) not reachable from any surviving source repository or origin: ${named}${more}${unchecked}`;
+			const excluded = new Set(cleanup.branches);
+			if (root !== undefined && existsSync(root.workTree)) {
+				const current = await runCheckoutGit(root, ["symbolic-ref", "--quiet", "--short", "HEAD"]).catch(
+					() => undefined,
+				);
+				const branch = current?.exitCode === 0 ? current.stdout.trim() : "";
+				if (branch) excluded.add(branch);
+			}
+			for (const branch of cleanup.branches) {
+				const tip = await runRepositoryGit(superprojectHandle, [
+					"rev-parse",
+					"--verify",
+					"--quiet",
+					`refs/heads/${branch}^{commit}`,
+				]);
+				if (tip.exitCode !== 0) continue;
+				const sha = tip.stdout.trim();
+				if (/^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
+			}
+			if (tips.size > 0) {
+				const args = ["rev-list", ...tips, "--not"];
+				for (const branch of excluded) args.push(`--exclude=${branch}`);
+				args.push("--branches", "--tags", "--remotes");
+				const listed = await runRepositoryGit(superprojectHandle, args);
+				if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
+				const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
+				if (commits.length > 0) {
+					const named = commits
+						.slice(0, 10)
+						.map((sha) => sha.slice(0, 12))
+						.join(", ");
+					const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
+					return `${commits.length} unlanded commit(s) not reachable from any other local branch, tag or remote-tracking ref: ${named}${more}`;
+				}
+			}
 		}
-		const tips = new Set<string>();
-		if (head) tips.add(head);
-		const excluded = new Set(cleanup.branches);
-		if (view.inspectPath !== undefined && existsSync(view.inspectPath)) {
-			const current = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
-				cwd: view.inspectPath,
-			}).catch(() => undefined);
-			const branch = current?.exitCode === 0 ? current.stdout.trim() : "";
-			if (branch) excluded.add(branch);
+		if (root !== undefined) {
+			const nested = await unkeptNestedRepositories(cleanup, root);
+			if (nested) return nested;
 		}
-		for (const branch of cleanup.branches) {
-			const tip = await runGit(["rev-parse", "--verify", "--quiet", `refs/heads/${branch}^{commit}`], {
-				cwd: repository,
-			});
-			if (tip.exitCode !== 0) continue;
-			const sha = tip.stdout.trim();
-			if (/^[0-9a-f]{40,64}$/.test(sha)) tips.add(sha);
-		}
-		if (tips.size === 0) return undefined;
-		const args = ["rev-list", ...tips, "--not"];
-		for (const branch of excluded) args.push(`--exclude=${branch}`);
-		args.push("--branches", "--tags", "--remotes");
-		const listed = await runGit(args, { cwd: repository });
-		if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
-		const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
-		if (commits.length === 0) return undefined;
-		const named = commits
-			.slice(0, 10)
-			.map((sha) => sha.slice(0, 12))
-			.join(", ");
-		const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
-		return `${commits.length} unlanded commit(s) not reachable from any other local branch, tag or remote-tracking ref: ${named}${more}`;
+		return undefined;
 	} catch (error) {
 		return `cannot verify that lane commits exist in another ref: ${sanitizeDiagnostic(diagnostic(error))}`;
 	}
 }
 
-/** Non-remote refs of a repository, excluding the temporary retire proof namespace. */
-async function nonRemoteRefs(repository: string): Promise<Map<string, string>> {
-	const listed = await runGit(["for-each-ref", "--format=%(objectname)%09%(refname)"], { cwd: repository });
+/** Non-remote refs of a repository, including any lane/user refs in retirement namespaces. */
+async function nonRemoteRefs(handle: RepositoryHandle): Promise<Map<string, string>> {
+	const listed = await runRepositoryGit(handle, ["for-each-ref", "--format=%(objectname)%09%(refname)"]);
 	if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git for-each-ref exited ${listed.exitCode}`);
 	const refs = new Map<string, string>();
 	for (const line of listed.stdout.split(/\r?\n/)) {
 		if (!line) continue;
 		const [sha, ref] = line.split("\t");
 		if (!sha || !ref) continue;
-		if (ref.startsWith("refs/remotes/") || ref.startsWith(RETIRE_PROOF_PREFIX) || ref.startsWith(RETIRE_HEAD_PREFIX))
-			continue;
+		if (ref.startsWith("refs/remotes/")) continue;
 		refs.set(ref, sha);
 	}
 	return refs;
+}
+
+/** Resolves the submodule gitdir path recorded by its `.git` file, including fenced-admin remapping. */
+function remapGitDir(path: string, remap: CheckoutRoot["adminRemap"]): string {
+	if (remap === undefined) return path;
+	const canonical = canonicalPathIncludingMissing(path);
+	const from = canonicalPathIncludingMissing(remap.from);
+	if (!pathWithin(canonical, from)) return canonical;
+	const relativePath = canonical === from ? "" : canonical.slice(from.length).replace(/^[/\\]/, "");
+	return relativePath ? join(remap.to, relativePath) : remap.to;
+}
+
+async function checkoutHeadFromRoot(root: CheckoutRoot): Promise<string | undefined> {
+	const result = await runCheckoutGit(root, ["rev-parse", "HEAD"]).catch(() => undefined);
+	const head = result?.exitCode === 0 ? result.stdout.trim() : "";
+	return /^[0-9a-f]{40,64}$/.test(head) ? head : undefined;
+}
+
+type GitlinkEntry = { readonly path: string; readonly sha: string };
+
+async function gitlinkEntries(
+	root: CheckoutRoot,
+): Promise<{ readonly ok: true; readonly entries: GitlinkEntry[] } | { readonly ok: false; readonly reason: string }> {
+	const listed = await runRepositoryGit(checkoutHandle(root), ["ls-files", "--stage", "-z"]).catch(
+		(error: unknown) => ({
+			exitCode: -1,
+			stdout: "",
+			stderr: sanitizeDiagnostic(diagnostic(error)),
+		}),
+	);
+	if (listed.exitCode !== 0) {
+		return {
+			ok: false,
+			reason: `git ls-files failed for ${root.originalWorkTree}: ${sanitizeDiagnostic(listed.stderr.trim() || `exit ${listed.exitCode}`)}`,
+		};
+	}
+	const entries: GitlinkEntry[] = [];
+	for (const raw of listed.stdout.split("\0")) {
+		if (!raw) continue;
+		const tab = raw.indexOf("\t");
+		if (tab < 0) continue;
+		const [mode, sha, stage] = raw.slice(0, tab).split(" ");
+		if (mode !== "160000" || stage !== "0") continue;
+		const path = raw.slice(tab + 1);
+		if (!sha || !/^[0-9a-f]{40,64}$/.test(sha))
+			return { ok: false, reason: `gitlink ${path} in ${root.originalWorkTree} has an invalid commit id` };
+		entries.push({ path, sha });
+	}
+	return { ok: true, entries };
+}
+
+type ResolvedSubmodule =
+	| { readonly ok: true; readonly root: CheckoutRoot | undefined }
+	| { readonly ok: false; readonly reason: string };
+
+async function resolveSubmoduleRoot(
+	parentRoot: CheckoutRoot,
+	relPath: string,
+	adminRemap: CheckoutRoot["adminRemap"],
+): Promise<ResolvedSubmodule> {
+	const label = parentRoot.label ? `${parentRoot.label}/${relPath}` : relPath;
+	if (!relPath || relPath.split(/[\\/]/).includes(".."))
+		return { ok: false, reason: `submodule path ${relPath} escapes its checkout` };
+	const subPath = resolve(parentRoot.workTree, relPath);
+	if (!pathWithin(subPath, parentRoot.workTree) || subPath === parentRoot.workTree)
+		return { ok: false, reason: `submodule path ${relPath} escapes its checkout` };
+	let stat: ReturnType<typeof lstatSync>;
+	try {
+		stat = lstatSync(subPath);
+	} catch (error) {
+		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, root: undefined };
+		return { ok: false, reason: `cannot inspect submodule ${label}: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (!stat.isDirectory() || stat.isSymbolicLink())
+		return { ok: false, reason: `submodule ${label} is not a real directory` };
+	const dotGit = join(subPath, ".git");
+	let dotStat: ReturnType<typeof lstatSync>;
+	try {
+		dotStat = lstatSync(dotGit);
+	} catch (error) {
+		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+		if (code !== "ENOENT" && code !== "ENOTDIR")
+			return {
+				ok: false,
+				reason: `cannot inspect submodule ${label} git metadata: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		let names: string[];
+		try {
+			names = readdirSync(subPath);
+		} catch (listError) {
+			return { ok: false, reason: `cannot inspect submodule ${label}: ${sanitizeDiagnostic(diagnostic(listError))}` };
+		}
+		if (names.length === 0) return { ok: true, root: undefined };
+		return { ok: false, reason: `submodule ${label} has files but no git metadata` };
+	}
+	if (dotStat.isSymbolicLink() || (!dotStat.isDirectory() && !dotStat.isFile()))
+		return { ok: false, reason: `submodule ${label} has invalid git metadata` };
+	let gitDir: string;
+	if (dotStat.isDirectory()) {
+		try {
+			const canonicalDotGit = realpathSync(dotGit);
+			const canonicalSubPath = realpathSync(subPath);
+			const canonicalDotGitStat = lstatSync(canonicalDotGit);
+			if (!canonicalDotGitStat.isDirectory() || canonicalDotGitStat.isSymbolicLink())
+				return { ok: false, reason: `submodule ${label} git metadata is not a real directory` };
+			if (!pathWithin(canonicalDotGit, canonicalSubPath))
+				return { ok: false, reason: `submodule ${label} git metadata is outside its checkout` };
+			gitDir = canonicalDotGit;
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `cannot resolve submodule ${label} git metadata: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+	} else {
+		let raw: string;
+		try {
+			raw = readFileSync(dotGit, "utf8");
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `cannot read submodule ${label} git metadata: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+		const line = stripGitNewline(raw);
+		if (!line.startsWith("gitdir: "))
+			return { ok: false, reason: `submodule ${label} .git file is not a gitdir pointer` };
+		const recorded = line.slice("gitdir: ".length);
+		if (!recorded) return { ok: false, reason: `submodule ${label} .git file has no gitdir path` };
+		const remapped = remapGitDir(resolve(subPath, recorded), adminRemap);
+		let gitStat: ReturnType<typeof lstatSync>;
+		try {
+			gitStat = lstatSync(remapped);
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `submodule ${label} git metadata is missing: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+		if (!gitStat.isDirectory() || gitStat.isSymbolicLink())
+			return { ok: false, reason: `submodule ${label} git metadata is not a real directory` };
+		try {
+			gitDir = realpathSync(remapped);
+		} catch (error) {
+			return {
+				ok: false,
+				reason: `cannot resolve submodule ${label} git metadata: ${sanitizeDiagnostic(diagnostic(error))}`,
+			};
+		}
+	}
+	const childRoot: CheckoutRoot = {
+		label,
+		workTree: subPath,
+		originalWorkTree: join(parentRoot.originalWorkTree, relPath),
+		gitDir,
+		...(adminRemap === undefined ? {} : { adminRemap }),
+	};
+	const probe = await runRepositoryGit(checkoutHandle(childRoot), ["rev-parse", "--show-toplevel"]).catch(
+		(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
+	);
+	if (probe.exitCode !== 0)
+		return {
+			ok: false,
+			reason: `submodule ${label} cannot be inspected: ${sanitizeDiagnostic(probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`)}`,
+		};
+	let probeRoot: string;
+	try {
+		probeRoot = canonicalPathIncludingMissing(stripGitNewline(probe.stdout));
+	} catch (error) {
+		return { ok: false, reason: `cannot resolve submodule ${label} root: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (probeRoot !== canonicalPathIncludingMissing(subPath))
+		return { ok: false, reason: `submodule ${label} is not its own worktree root` };
+	return { ok: true, root: childRoot };
+}
+
+async function collectCheckoutTree(
+	root: CheckoutRoot,
+	parent: { readonly parentRelative?: string; readonly expectedHead?: string } = {},
+	budget = { remaining: 256 },
+): Promise<
+	{ readonly ok: true; readonly nodes: CheckoutTreeNode[] } | { readonly ok: false; readonly reason: string }
+> {
+	if (budget.remaining-- <= 0) return { ok: false, reason: "checkout contains too many nested repositories to verify" };
+	const nodes: CheckoutTreeNode[] = [{ root, ...parent }];
+	const links = await gitlinkEntries(root);
+	if (!links.ok) return links;
+	for (const link of links.entries) {
+		const resolved = await resolveSubmoduleRoot(root, link.path, root.adminRemap);
+		if (!resolved.ok) return resolved;
+		if (resolved.root === undefined) continue;
+		const nested = await collectCheckoutTree(
+			resolved.root,
+			{ parentRelative: link.path, expectedHead: link.sha },
+			budget,
+		);
+		if (!nested.ok) return nested;
+		nodes.push(...nested.nodes);
+	}
+	return { ok: true, nodes };
+}
+
+/** Nested repositories whose object stores will be deleted must prove their commits survive elsewhere. */
+async function unkeptNestedRepositories(cleanup: LaneWorktreeCleanup, root: CheckoutRoot): Promise<string | undefined> {
+	try {
+		const tree = await collectCheckoutTree(root);
+		if (!tree.ok) return `cannot verify nested repository state: ${tree.reason}`;
+		const deletedRoots = [
+			...(cleanup.removeRepository ? [cleanup.repository] : []),
+			cleanup.worktreePath,
+			root.workTree,
+			...(root.gitDir === undefined ? [] : [root.gitDir]),
+		];
+		if (root.gitDir === undefined) {
+			const admin = await linkedWorktreeAdmin(root.workTree);
+			if (admin.ok) deletedRoots.push(admin.dir);
+		}
+		const normalizedRoots = deletedRoots.map((entry) => canonicalPathIncludingMissing(entry));
+		for (const node of tree.nodes.slice(1)) {
+			const gitDirPath = node.root.gitDir ?? join(node.root.workTree, ".git");
+			const canonicalGitDir = canonicalPathIncludingMissing(gitDirPath);
+			if (!normalizedRoots.some((entry) => pathWithin(canonicalGitDir, entry))) continue;
+			const handle = checkoutHandle(node.root);
+			const headResult = await runRepositoryGit(handle, ["rev-parse", "--verify", "HEAD"]).catch((error: unknown) => ({
+				exitCode: -1,
+				stdout: "",
+				stderr: sanitizeDiagnostic(diagnostic(error)),
+			}));
+			const nestedHead = headResult.stdout.trim();
+			if (headResult.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(nestedHead))
+				return `submodule ${node.root.label}: cannot verify nested repository HEAD: ${sanitizeDiagnostic(headResult.stderr.trim() || `git rev-parse exited ${headResult.exitCode}`)}`;
+			const survivors = await survivorSources(handle, undefined);
+			const unlanded = await unlandedRepositoryCommits(cleanup, handle, nestedHead, survivors);
+			if (unlanded) return `submodule ${node.root.label}: ${unlanded}`;
+		}
+		return undefined;
+	} catch (error) {
+		return `cannot verify nested repository state: ${sanitizeDiagnostic(diagnostic(error))}`;
+	}
 }
 
 function sameRefMap(left: Map<string, string>, right: Map<string, string>): boolean {
@@ -1593,36 +2162,54 @@ function sameRefMap(left: Map<string, string>, right: Map<string, string>): bool
 	return true;
 }
 
-/**
- * Ignored files (except gjc runtime state) currently in the worktree, or undefined when
- * there are none or the checkout cannot be read (the removal check then refuses it).
- */
-async function ignoredCheckoutFiles(worktreePath: string): Promise<string[] | undefined> {
-	if (!existsSync(worktreePath)) return undefined;
-	const status = await runGit([
-		"-C",
-		worktreePath,
-		"status",
-		"--porcelain=v1",
-		"-z",
-		"--ignored=traditional",
-		"--untracked-files=all",
-	]).catch(() => undefined);
-	if (status?.exitCode !== 0) return undefined;
+type IgnoredCheckoutResult =
+	| { readonly ok: true; readonly ignored: string[] }
+	| { readonly ok: false; readonly reason: string };
+
+/** Ignored files (except gjc runtime state) in the checkout and every initialized submodule. */
+async function inspectIgnoredFiles(root: CheckoutRoot): Promise<IgnoredCheckoutResult> {
+	if (!existsSync(root.workTree)) return { ok: true, ignored: [] };
+	const tree = await collectCheckoutTree(root);
+	if (!tree.ok) return tree;
 	const ignored: string[] = [];
-	const entries = status.stdout.split("\0");
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index];
-		if (!entry) continue;
-		const code = entry.slice(0, 2);
-		if (code === "??" || code === "!!") {
-			const path = entry.slice(3);
-			if (code === "!!" && !gjcSessionRuntimePath(path)) ignored.push(path);
-			continue;
+	for (const node of tree.nodes) {
+		if (!existsSync(node.root.workTree)) continue;
+		const status = await runCheckoutGit(node.root, [
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--ignored=traditional",
+			"--untracked-files=all",
+			"--ignore-submodules=all",
+		]).catch((error: unknown) => ({
+			exitCode: -1,
+			stdout: "",
+			stderr: sanitizeDiagnostic(diagnostic(error)),
+		}));
+		if (status.exitCode !== 0)
+			return {
+				ok: false,
+				reason: `git status --ignored failed for ${node.root.originalWorkTree}: ${sanitizeDiagnostic(status.stderr.trim() || `exit ${status.exitCode}`)}`,
+			};
+		const entries = status.stdout.split("\0");
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index];
+			if (!entry) continue;
+			const code = entry.slice(0, 2);
+			if (code === "??" || code === "!!") {
+				const path = entry.slice(3);
+				if (code === "!!" && !gjcSessionRuntimePath(path))
+					ignored.push(node.root.label ? `${node.root.label}/${path}` : path);
+				continue;
+			}
+			if (code.includes("R") || code.includes("C")) index++;
 		}
-		if (code.includes("R") || code.includes("C")) index++;
 	}
-	return ignored.length === 0 ? undefined : ignored;
+	return { ok: true, ignored };
+}
+
+async function ignoredCheckoutFiles(worktreePath: string): Promise<IgnoredCheckoutResult> {
+	return await inspectIgnoredFiles({ label: "", workTree: worktreePath, originalWorkTree: worktreePath });
 }
 
 /** Quotes and escapes a worktree path so terminal control characters render inert. */
@@ -1640,48 +2227,63 @@ function ignoredKeptReason(cleanup: LaneWorktreeCleanup, ignored: readonly strin
 	return `ignored files present: ${ignored.length} ignored path(s) in worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${cleanup.branches.join(", ")}); kept worktree, branch and repository: ${examples.join(", ")}${more}`;
 }
 
+function ignoredCleanupReason(ignored: readonly string[], reportedPath: string): string {
+	const examples = ignored.slice(0, 5).map(escapedPath);
+	const more = ignored.length > examples.length ? `, and ${ignored.length - examples.length} more` : "";
+	return `ignored files present: ${ignored.length} ignored path(s) in worktree ${reportedPath} appeared during cleanup; kept the worktree: ${examples.join(", ")}${more}`;
+}
+
 /**
  * Deletes untracked gjc runtime state from a checkout so a non-forced `git worktree remove`
- * agrees with the dirty check, which discounts exactly these paths. Any other ignored file
- * appearing after the pre-close check refuses before removal so it is never deleted.
+ * agrees with the dirty check, which discounts exactly these paths. Any non-runtime change
+ * appearing after the earlier check refuses before removal so it is never deleted.
  */
-async function removeGjcRuntimeState(worktreePath: string, reportedPath = worktreePath): Promise<void> {
-	if (!existsSync(worktreePath)) return;
-	const status = await runGit([
-		"-C",
-		worktreePath,
-		"status",
-		"--porcelain=v1",
-		"-z",
-		"--ignored=traditional",
-		"--untracked-files=all",
-	]);
-	if (status.exitCode !== 0) throw new Error(status.stderr.trim() || `git status exited ${status.exitCode}`);
-	const blocking: string[] = [];
-	const entries = status.stdout.split("\0");
-	for (let index = 0; index < entries.length; index++) {
-		const entry = entries[index];
-		if (!entry) continue;
-		const code = entry.slice(0, 2);
-		if (code === "??" || code === "!!") {
-			const path = entry.slice(3);
-			if (gjcSessionRuntimePath(path)) {
-				rmSync(join(worktreePath, path), { recursive: true, force: true });
+async function removeGjcRuntimeState(root: CheckoutRoot, reportedPath = root.workTree): Promise<void> {
+	const tree = await collectCheckoutTree(root);
+	if (!tree.ok) throw new Error(`worktree cleanup failed: ${sanitizeDiagnostic(tree.reason)}`);
+	const blockingIgnored: string[] = [];
+	const blockingOther: string[] = [];
+	for (const node of tree.nodes) {
+		if (!existsSync(node.root.workTree)) continue;
+		const status = await runCheckoutGit(node.root, [
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--ignored=traditional",
+			"--untracked-files=all",
+			"--ignore-submodules=all",
+		]).catch((error: unknown) => ({
+			exitCode: -1,
+			stdout: "",
+			stderr: sanitizeDiagnostic(diagnostic(error)),
+		}));
+		if (status.exitCode !== 0) throw new Error(status.stderr.trim() || `git status exited ${status.exitCode}`);
+		const entries = status.stdout.split("\0");
+		for (let index = 0; index < entries.length; index++) {
+			const entry = entries[index];
+			if (!entry) continue;
+			const code = entry.slice(0, 2);
+			if (code === "??" || code === "!!") {
+				const path = entry.slice(3);
+				const label = node.root.label ? `${node.root.label}/${path}` : path;
+				if (gjcSessionRuntimePath(path)) {
+					rmSync(join(node.root.workTree, path), { recursive: true, force: true });
+					continue;
+				}
+				if (code === "!!") blockingIgnored.push(label);
+				else blockingOther.push(label);
 				continue;
 			}
-			if (code === "!!") blocking.push(path);
-			continue;
+			if (code.includes("R") || code.includes("C")) index++;
+			blockingOther.push(node.root.label ? `${node.root.label}: ${entry}` : entry);
 		}
-		if (code.includes("R") || code.includes("C")) index++;
 	}
-	if (blocking.length > 0) {
-		const named = blocking
-			.slice(0, 5)
-			.map((path) => path)
-			.join(", ");
-		const more = blocking.length > 5 ? `, and ${blocking.length - 5} more` : "";
+	if (blockingIgnored.length > 0) throw new Error(ignoredCleanupReason(blockingIgnored, reportedPath));
+	if (blockingOther.length > 0) {
+		const named = blockingOther.slice(0, 5).join(", ");
+		const more = blockingOther.length > 5 ? `, and ${blockingOther.length - 5} more` : "";
 		throw new Error(
-			`ignored files present: ${blocking.length} ignored path(s) in worktree ${reportedPath} appeared during cleanup; kept the worktree: ${named}${more}`,
+			`checkout changed during cleanup: ${blockingOther.length} tracked or untracked change(s) in worktree ${reportedPath} appeared after the final check; kept the worktree: ${named}${more}`,
 		);
 	}
 }
@@ -1690,10 +2292,10 @@ type CheckoutReadout =
 	| { readonly ok: false; readonly reason: string }
 	| { readonly ok: true; readonly changes: string[] };
 
-async function readCheckout(repo: string): Promise<CheckoutReadout> {
+async function readCheckoutNode(node: CheckoutTreeNode): Promise<CheckoutReadout> {
 	let root: string;
 	try {
-		root = realpathSync(repo);
+		root = realpathSync(node.root.workTree);
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
 		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, changes: [] };
@@ -1701,7 +2303,7 @@ async function readCheckout(repo: string): Promise<CheckoutReadout> {
 	}
 	let uninspectable: string | undefined;
 	try {
-		const probe = await runGit(["-C", repo, "rev-parse", "--show-toplevel"]);
+		const probe = await runCheckoutGit(node.root, ["rev-parse", "--show-toplevel"]);
 		if (probe.exitCode !== 0) uninspectable = probe.stderr.trim() || `git rev-parse exited ${probe.exitCode}`;
 		// Remove only git's terminating newline: a worktree path may end in whitespace.
 		else if (realpathSync(stripGitNewline(probe.stdout)) !== root)
@@ -1720,7 +2322,13 @@ async function readCheckout(repo: string): Promise<CheckoutReadout> {
 	}
 	let status: Awaited<ReturnType<typeof runGit>>;
 	try {
-		status = await runGit(["-C", repo, "status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+		status = await runCheckoutGit(node.root, [
+			"status",
+			"--porcelain=v1",
+			"-z",
+			"--untracked-files=all",
+			"--ignore-submodules=all",
+		]);
 	} catch (error) {
 		return { ok: false, reason: diagnostic(error) };
 	}
@@ -1740,6 +2348,96 @@ async function readCheckout(repo: string): Promise<CheckoutReadout> {
 	return { ok: true, changes };
 }
 
+async function inspectCheckoutChanges(root: CheckoutRoot): Promise<CheckoutReadout> {
+	const tree = await collectCheckoutTree(root);
+	if (!tree.ok) return tree;
+	const changes: string[] = [];
+	for (const [index, node] of tree.nodes.entries()) {
+		const readout = await readCheckoutNode(node);
+		if (!readout.ok) return readout;
+		if (index === 0) {
+			changes.push(...readout.changes);
+			continue;
+		}
+		const headResult = await runRepositoryGit(checkoutHandle(node.root), ["rev-parse", "--verify", "HEAD"]).catch(
+			(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
+		);
+		const head = headResult.stdout.trim();
+		if (headResult.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(head))
+			return {
+				ok: false,
+				reason: `submodule ${node.root.label} HEAD cannot be read: ${sanitizeDiagnostic(headResult.stderr.trim() || `git rev-parse exited ${headResult.exitCode}`)}`,
+			};
+		if (node.expectedHead !== undefined && head !== node.expectedHead) changes.push(`M ${node.root.label}`);
+		for (const change of readout.changes) changes.push(`${node.root.label}: ${change}`);
+	}
+	return { ok: true, changes };
+}
+
+async function dirtyCheckoutRoot(root: CheckoutRoot, reportedRepo: string): Promise<string | undefined> {
+	const readout = await inspectCheckoutChanges(root);
+	if (!readout.ok) return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(readout.reason)}`;
+	if (readout.changes.length === 0) return undefined;
+	return `dirty checkout at ${reportedRepo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
+}
+
+/**
+ * Re-checks the top worktree against its captured HEAD instead of the moving branch ref,
+ * so an external branch update during cleanup is handled by the commit proof rather than
+ * masquerading as a checkout file change. Nested repositories still use their own HEAD.
+ */
+async function dirtyCheckoutRootAtHead(
+	root: CheckoutRoot,
+	reportedRepo: string,
+	head: string | undefined,
+): Promise<string | undefined> {
+	if (head === undefined) return await dirtyCheckoutRoot(root, reportedRepo);
+	try {
+		const tree = await collectCheckoutTree(root);
+		if (!tree.ok) return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(tree.reason)}`;
+		const changes: string[] = [];
+		const handle = checkoutHandle(root);
+		for (const args of [
+			["diff", "--ignore-submodules=all", "--name-only", "-z", head, "--"],
+			["diff", "--ignore-submodules=all", "--cached", "--name-only", "-z", head, "--"],
+		]) {
+			const listed = await runRepositoryGit(handle, args).catch((error: unknown) => ({
+				exitCode: -1,
+				stdout: "",
+				stderr: sanitizeDiagnostic(diagnostic(error)),
+			}));
+			if (listed.exitCode !== 0)
+				return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(listed.stderr.trim() || `git diff exited ${listed.exitCode}`)}`;
+			for (const name of listed.stdout.split("\0")) if (name) changes.push(name);
+		}
+		const untracked = await runRepositoryGit(handle, ["ls-files", "--others", "--exclude-standard", "-z"]).catch(
+			(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
+		);
+		if (untracked.exitCode !== 0)
+			return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(untracked.stderr.trim() || `git ls-files exited ${untracked.exitCode}`)}`;
+		for (const name of untracked.stdout.split("\0")) {
+			if (!name || gjcSessionRuntimePath(name)) continue;
+			changes.push(name);
+		}
+		for (const node of tree.nodes.slice(1)) {
+			const readout = await readCheckoutNode(node);
+			if (!readout.ok) return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(readout.reason)}`;
+			const headResult = await runRepositoryGit(checkoutHandle(node.root), ["rev-parse", "--verify", "HEAD"]).catch(
+				(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
+			);
+			const nestedHead = headResult.stdout.trim();
+			if (headResult.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(nestedHead))
+				return `dirty checkout check failed at ${reportedRepo}: submodule ${node.root.label} HEAD cannot be read: ${sanitizeDiagnostic(headResult.stderr.trim() || `git rev-parse exited ${headResult.exitCode}`)}`;
+			if (node.expectedHead !== undefined && nestedHead !== node.expectedHead) changes.push(`M ${node.root.label}`);
+			for (const change of readout.changes) changes.push(`${node.root.label}: ${change}`);
+		}
+		if (changes.length === 0) return undefined;
+		return `dirty checkout at ${reportedRepo}: ${changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
+	} catch (error) {
+		return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(diagnostic(error))}`;
+	}
+}
+
 /**
  * Held reason when the task checkout may hold work, or undefined when its release is proven
  * safe. Only three outcomes release:
@@ -1755,10 +2453,7 @@ async function readCheckout(repo: string): Promise<CheckoutReadout> {
  * them separately by keeping the worktree when any are present.
  */
 export async function dirtyCheckout(repo: string, reportedRepo = repo): Promise<string | undefined> {
-	const readout = await readCheckout(repo);
-	if (!readout.ok) return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(readout.reason)}`;
-	if (readout.changes.length === 0) return undefined;
-	return `dirty checkout at ${reportedRepo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
+	return await dirtyCheckoutRoot({ label: "", workTree: repo, originalWorkTree: repo }, reportedRepo);
 }
 
 /**
@@ -1811,6 +2506,108 @@ function gjcRuntimeOnly(directory: string, relative: string, budget = { remainin
 		if (!gjcRuntimeOnly(join(directory, name), child, budget)) return false;
 	}
 	return true;
+}
+
+type WorktreeWriterScan =
+	| { readonly ok: true; readonly pids: number[] }
+	| { readonly ok: false; readonly reason: string };
+
+const TASK_WRITER_DRAIN_MS = 500;
+
+function scanWorktreeWriters(roots: readonly string[]): WorktreeWriterScan {
+	const normalizedRoots = roots.flatMap((root) => {
+		try {
+			return [realpathSync(root)];
+		} catch {
+			return [resolve(root)];
+		}
+	});
+	const affects = (candidate: string): boolean => {
+		const target = candidate.endsWith(" (deleted)") ? candidate.slice(0, -" (deleted)".length) : candidate;
+		return normalizedRoots.some((root) => pathWithin(target, root));
+	};
+	if (process.platform === "linux") {
+		let entries: string[];
+		try {
+			entries = readdirSync("/proc");
+		} catch (error) {
+			return { ok: false, reason: `cannot read /proc: ${sanitizeDiagnostic(diagnostic(error))}` };
+		}
+		const matched = new Set<number>();
+		for (const name of entries) {
+			if (!/^\d+$/.test(name)) continue;
+			const pid = Number(name);
+			if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+			let found = false;
+			try {
+				if (affects(readlinkSync(`/proc/${pid}/cwd`))) found = true;
+			} catch {
+				// The process exited or is not readable; neither is a writer we can fence.
+			}
+			if (!found) {
+				try {
+					for (const fd of readdirSync(`/proc/${pid}/fd`)) {
+						try {
+							if (affects(readlinkSync(`/proc/${pid}/fd/${fd}`))) {
+								found = true;
+								break;
+							}
+						} catch {
+							// An fd that vanished during the scan cannot still be a writer.
+						}
+					}
+				} catch {
+					// Unreadable fd table; rely on the next scan or fail closed there.
+				}
+			}
+			if (!found) {
+				try {
+					const maps = readFileSync(`/proc/${pid}/maps`, "utf8");
+					for (const line of maps.split(/\r?\n/)) {
+						const match = /^\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.*)$/.exec(line);
+						if (match?.[1] && affects(match[1].trim())) {
+							found = true;
+							break;
+						}
+					}
+				} catch {
+					// Maps are optional evidence; cwd and open files cover ordinary writers.
+				}
+			}
+			if (found) matched.add(pid);
+		}
+		return { ok: true, pids: [...matched] };
+	}
+	if (process.platform === "darwin") {
+		const matched = new Set<number>();
+		for (const root of normalizedRoots) {
+			const result = Bun.spawnSync(["lsof", "-nP", "-t", "+D", root], {
+				stdout: "pipe",
+				stderr: "pipe",
+			});
+			if (result.exitCode === 1) continue;
+			if (result.exitCode !== 0) return { ok: false, reason: `lsof exited ${result.exitCode}` };
+			for (const line of result.stdout.toString().split(/\r?\n/)) {
+				const pid = Number(line.trim());
+				if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) matched.add(pid);
+			}
+		}
+		return { ok: true, pids: [...matched] };
+	}
+	return { ok: false, reason: `active worktree process inspection is unavailable on ${process.platform}` };
+}
+
+/** Waits briefly for task-owned processes still holding the fenced checkout, then refuses deletion. */
+async function drainWorktreeWriters(fencedPath: string, originalPath: string): Promise<string | undefined> {
+	const deadline = Date.now() + TASK_WRITER_DRAIN_MS;
+	while (true) {
+		const scan = scanWorktreeWriters([fencedPath, originalPath]);
+		if (!scan.ok) return `could not verify task writers left the worktree: ${sanitizeDiagnostic(scan.reason)}`;
+		if (scan.pids.length === 0) return undefined;
+		if (Date.now() >= deadline)
+			return `task process(es) ${scan.pids.join(", ")} still reference the worktree; kept the checkout`;
+		await Bun.sleep(25);
+	}
 }
 
 function diagnostic(error: unknown): string {

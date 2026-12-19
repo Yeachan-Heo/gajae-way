@@ -73,10 +73,22 @@ export function stripGitNewline(text: string): string {
 	return text.replace(/\r?\n$/u, "");
 }
 
-/** The git subcommand, past any leading `-C <dir>` / `-c <key=value>` globals. */
+/** The git subcommand, past any leading global options. */
 function subcommand(args: readonly string[]): string {
 	let index = 0;
-	while (args[index] === "-C" || args[index] === "-c") index += 2;
+	while (index < args.length) {
+		const arg = args[index];
+		if (arg === undefined) break;
+		if (arg === "-C" || arg === "-c" || arg === "--git-dir" || arg === "--work-tree") {
+			index += 2;
+			continue;
+		}
+		if (arg.startsWith("--git-dir=") || arg.startsWith("--work-tree=")) {
+			index++;
+			continue;
+		}
+		break;
+	}
 	return args[index] ?? "git";
 }
 
