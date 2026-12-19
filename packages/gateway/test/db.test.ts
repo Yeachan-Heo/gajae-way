@@ -602,7 +602,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		try {
 			expect(
 				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-			).toEqual([[55], [56], [57], [59], [60], [62], [63]]);
+			).toEqual([[55], [56], [57], [59], [60], [62], [63], [64]]);
 		} finally {
 			migrated.close();
 		}
@@ -699,7 +699,11 @@ test("legacy database with auto_vacuum=0 is converted on open and gives its free
 		const insert = legacy.prepare("INSERT INTO bloat VALUES (randomblob(4096))");
 		for (let index = 0; index < 2_000; index++) insert.run();
 		legacy.exec("DROP TABLE bloat");
-		const pragma = (name: string) => (legacy.query(`PRAGMA ${name}`).get() as Record<string, number>)[name]!;
+		const pragma = (name: string) => {
+			const value = (legacy.query(`PRAGMA ${name}`).get() as Record<string, number>)[name];
+			if (value === undefined) throw new Error(`missing pragma ${name}`);
+			return value;
+		};
 		expect(pragma("auto_vacuum")).toBe(0);
 		const pagesBefore = pragma("page_count");
 		expect(pragma("freelist_count")).toBeGreaterThan(1_900);

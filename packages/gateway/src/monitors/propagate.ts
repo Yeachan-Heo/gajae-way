@@ -4808,7 +4808,12 @@ export function failureDetail(error: unknown): string {
 		const found: Record<string, unknown>[] = [];
 		const seen = new Set<object>();
 		const visit = (candidate: unknown, depth: number, inCause: boolean): void => {
-			if (depth > 4 || candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
+			if (depth > 4) return;
+			if (typeof candidate === "string") {
+				if (inCause) found.push({ message: candidate });
+				return;
+			}
+			if (candidate === null || typeof candidate !== "object" || seen.has(candidate)) return;
 			seen.add(candidate);
 			const fields = object(candidate);
 			if (inCause) found.push(fields);
@@ -4819,9 +4824,15 @@ export function failureDetail(error: unknown): string {
 		return found;
 	};
 	const causes = nestedCauses(error);
+	// Untrusted cause/detail codes and messages must not leak credential or
+	// env-shaped tokens (#657), whether at the top level or inside a cause chain.
+	const unsafeGenericMessage =
+		/(?:^|[^A-Za-z0-9])(?:[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+|[A-Z]{6,}|[A-Za-z0-9_-]{32,})(?=$|[^A-Za-z0-9])/;
 	const safeCode = (value: unknown): string | undefined => {
 		const token = sdkToken(value);
-		return token !== undefined && sanitizeDiagnostic(token) === token ? token : undefined;
+		return token !== undefined && sanitizeDiagnostic(token) === token && !unsafeGenericMessage.test(token)
+			? token
+			: undefined;
 	};
 	const causeCode = causes
 		.slice()
@@ -4834,18 +4845,30 @@ export function failureDetail(error: unknown): string {
 		if (!cleaned || cleaned === causeCode) return undefined;
 		return cleaned;
 	};
-	// A top-level message is recorded only for classes that build it from fixed
-	// text and numbers. Every other message can carry operation ids or remote
-	// text (SessionTerminalError, RelayRefusedError, plain Error).
+	// A plain Error's top-level message is only a fallback when a cause chain
+	// exists without a message. Fixed-text classes keep their messages
+	// unconditionally; a cause-less plain Error stays body-free (public-safe).
+	const genericMessage = (value: unknown): string | undefined => {
+		const cleaned = safeMessage(value);
+		if (!cleaned || unsafeGenericMessage.test(cleaned)) return undefined;
+		return cleaned;
+	};
+	// Named classes that build their message from fixed text and numbers are
+	// safe to record directly. Other classes can carry operation ids or remote
+	// text (SessionTerminalError, RelayRefusedError, unlisted subclasses).
 	const messageSourceClasses = new Set(["RelayHelloError", "ModelNotSelectedError", "SessionContractError"]);
+	const topLevelMessage = (): string | undefined => {
+		if (!(error instanceof Error)) return undefined;
+		if (messageSourceClasses.has(name)) return safeMessage(error.message);
+		return rawName === "Error" && causes.length > 0 ? genericMessage(error.message) : undefined;
+	};
 	const message =
 		causes
 			.slice()
 			.reverse()
-			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason])
-			.map(safeMessage)
-			.find((candidate) => candidate !== undefined) ??
-		(messageSourceClasses.has(name) && error instanceof Error ? safeMessage(error.message) : undefined);
+			.flatMap((fields) => [fields.runtimeMessage, fields.message, fields.reason, fields.detail])
+			.map(genericMessage)
+			.find((candidate) => candidate !== undefined) ?? topLevelMessage();
 	const outcomeBody = object(terminal.outcome);
 	// #178: a GjcCliError carries the SDK envelope code in `details`, and a
 	// terminal status carries it in `error.code` or `outcome.code`. Those are the
