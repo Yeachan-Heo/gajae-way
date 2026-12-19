@@ -3571,8 +3571,42 @@ async function processScopeState(pid: number, scopeToken: string): Promise<Proce
 	}
 }
 
+/** Parses `lsof -Fn` output and reports whether a protected path is still referenced. */
+export function lsofReferencesProtectedPath(output: string, pathPrefixes: readonly string[]): boolean {
+	for (const line of output.split(/\r?\n/)) {
+		if (!line.startsWith("n")) continue;
+		if (pathMatchesPrefixes(line.slice(1), pathPrefixes)) return true;
+	}
+	return false;
+}
+
+async function darwinProcessPathState(pid: number, pathPrefixes: readonly string[]): Promise<ProcessCheckState> {
+	const lsof = Bun.which("lsof") ?? "/usr/sbin/lsof";
+	try {
+		const proc = Bun.spawn([lsof, "-a", "-n", "-P", "-p", String(pid), "-d", "cwd,fd", "-Fn"], {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, _stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (exitCode !== 0) {
+			if ((await processCommand(pid)).outcome === "gone") return "gone";
+			return "unreadable";
+		}
+		return lsofReferencesProtectedPath(stdout, pathPrefixes) ? "match" : "clear";
+	} catch {
+		return "unreadable";
+	}
+}
+
 async function processPathState(pid: number, pathPrefixes: readonly string[]): Promise<ProcessCheckState> {
-	if (process.platform !== "linux" || pathPrefixes.length === 0) return "clear";
+	if (pathPrefixes.length === 0) return "clear";
+	if (process.platform === "darwin") return darwinProcessPathState(pid, pathPrefixes);
+	if (process.platform !== "linux") return "clear";
 	try {
 		const cwd = await readlink(`/proc/${pid}/cwd`);
 		if (pathMatchesPrefixes(cwd, pathPrefixes)) return "match";

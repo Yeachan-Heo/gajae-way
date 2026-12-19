@@ -16,6 +16,7 @@ import {
 	CREATE_HOLD_BASE_MS,
 	isPermanentBindFailure,
 	isPermanentRefusal,
+	lsofReferencesProtectedPath,
 	MAX_POISONED_CREATE_ROTATIONS,
 	ModelNotSelectedError,
 	ModelPartiallyAppliedError,
@@ -1484,6 +1485,23 @@ test("work and persona launches on the same SDK port use distinct host environme
 	expect(typeof persona.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
 	expect(persona.env.GAJAEWAY_SESSION_TOKEN).not.toBe(lane.env.GAJAEWAY_SESSION_TOKEN);
 	expect(persona.unsetEnv).toEqual([]);
+});
+
+test("lsof path references detect retained cwd and descriptors under protected prefixes", () => {
+	const worktree = "/tmp/worktree-abc";
+	expect(
+		lsofReferencesProtectedPath(
+			["p123", "fcwd", "n/tmp/home", "f3", "n/tmp/worktree-abc/src/file.ts", "f4", "n/dev/null"].join("\n"),
+			[worktree],
+		),
+	).toBe(true);
+	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/home", "f3", "n/dev/null"].join("\n"), [worktree])).toBe(
+		false,
+	);
+	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/worktree-abc-old"].join("\n"), [worktree])).toBe(false);
+	expect(lsofReferencesProtectedPath(["p123", "fcwd", "n/tmp/worktree-abc (deleted)"].join("\n"), [worktree])).toBe(
+		true,
+	);
 });
 
 test("reusing a pre-feature live host refreshes its principal credential via idle close and resume", async () => {
