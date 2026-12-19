@@ -1630,7 +1630,12 @@ describe("usage exits the process instead of blocking", () => {
 });
 
 describe("work operator commands", () => {
-	async function run(args: string[], result: unknown, sessionId?: string) {
+	async function run(
+		args: string[],
+		result: unknown,
+		sessionId?: string,
+		capabilities: readonly string[] = ["work.retire.preserve"],
+	) {
 		const previousSessionId = process.env.GJC_SESSION_ID;
 		if (sessionId === undefined) delete process.env.GJC_SESSION_ID;
 		else process.env.GJC_SESSION_ID = sessionId;
@@ -1639,6 +1644,7 @@ describe("work operator commands", () => {
 		const errors: string[] = [];
 		let closed = false;
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
 			if (result instanceof Error) throw result;
@@ -2343,6 +2349,50 @@ describe("work operator commands", () => {
 			expect(output.exitCode).toBe(1);
 		});
 	}
+
+	test("work retire requires the preservation capability before sending requests", async () => {
+		for (const args of [
+			["retire", "fix"],
+			["retire", "fix", "--force"],
+			["retire", "--all-dead"],
+		]) {
+			const output = await run(args, { retired: true }, undefined, []);
+			expect(output.requests).toEqual([]);
+			expect(output.errors.join(" ")).toContain("work.retire.preserve");
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		}
+	});
+
+	test("work retire requests the preservation capability at negotiation", async () => {
+		const output = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+		});
+		expect(output.connectOptions).toMatchObject({ requiredCapabilities: ["work.retire.preserve"] });
+		expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+	});
+
+	test("work retire escapes control characters in worktree_kept and refusal lines", async () => {
+		const kept = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+			worktreeKept: "ignored files present: \u001b[31mspoof\u001b[0m",
+		});
+		expect(kept.lines).toEqual([
+			"retired: work/task/fix session=session-1 closed=true worktree_kept=ignored files present: \\u001b[31mspoof\\u001b[0m",
+		]);
+		const refused = await run(["retire", "fix"], {
+			retired: false,
+			sessionKey: "work/task/fix",
+			reason: "retire keeps worktree: \u001b[2Jspoof",
+		});
+		expect(refused.lines).toEqual(["not retired: retire keeps worktree: \\u001b[2Jspoof"]);
+	});
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {

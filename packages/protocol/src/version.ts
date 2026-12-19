@@ -28,6 +28,8 @@ export const CAPABILITIES = [
 	"monitor.change-only",
 	/** Explicit monitor publication modes and targets (publication). */
 	"monitor.publication",
+	/** work.retire preserves unlanded worktrees and managed repositories before rotating a lane binding. */
+	"work.retire.preserve",
 ] as const;
 
 export type Capability = (typeof CAPABILITIES)[number];

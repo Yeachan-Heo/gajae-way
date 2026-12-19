@@ -86,7 +86,13 @@ import { type BrokerWaitOptions, isBrokerUnavailable, waitForBroker } from "./br
 import type { CompletionCheckClient } from "./completion-check";
 import { isEmbeddedModuleDir } from "./embedded-module";
 import { locateSavedTranscript, readFailedTransportCause } from "./failed-turn-evidence";
-import { credentialFreeIntegrationUrl, GIT_COMMAND_TIMEOUT_MS, integrationProofUrl, runGit } from "./git-command";
+import {
+	credentialFreeIntegrationUrl,
+	GIT_COMMAND_TIMEOUT_MS,
+	integrationProofUrl,
+	isGitRemoteUrl,
+	runGit,
+} from "./git-command";
 import {
 	type LaneForceRetireReason,
 	type LaneGovernor,
@@ -6360,21 +6366,10 @@ async function branchWithSha(repositoryPath: string, baseRef: string): Promise<s
 	return branchSha === baseSha ? branchName : undefined;
 }
 
-function isGitRemoteUrl(value: string): boolean {
-	try {
-		const url = new URL(value);
-		return ["file:", "git:", "https:", "ssh:"].includes(url.protocol) && (url.protocol === "file:" || !!url.hostname);
-	} catch {
-		return /^[^/@\s]+@[^:/\s]+:.+/.test(value);
-	}
-}
-
 function resolveLocalRemoteUrl(sourceRepository: string, remoteUrl: string): string {
 	const windowsDrivePath = /^[A-Za-z]:/.test(remoteUrl);
 	const windowsAbsolutePath = /^[A-Za-z]:[\\/]/.test(remoteUrl) || remoteUrl.startsWith("\\\\");
-	const transportUrl = !windowsDrivePath && /^[A-Za-z][A-Za-z\d+.-]*:/.test(remoteUrl);
-	const scpLikeUrl = !windowsDrivePath && /^(?:[^/@:\s]+@)?[^/:\\\s]+:.+/.test(remoteUrl);
-	if (isAbsolute(remoteUrl) || windowsAbsolutePath || transportUrl || scpLikeUrl) return remoteUrl;
+	if (isAbsolute(remoteUrl) || windowsAbsolutePath || windowsDrivePath || isGitRemoteUrl(remoteUrl)) return remoteUrl;
 	return resolve(sourceRepository, remoteUrl);
 }
 
