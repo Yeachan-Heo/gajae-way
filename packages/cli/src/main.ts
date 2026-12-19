@@ -113,7 +113,11 @@ function stripControlCharacters(value: string): string {
 
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
+	options: {
+		readonly requestTimeoutMs?: number;
+		readonly negotiationTimeoutMs?: number;
+		readonly requiredCapabilities?: readonly string[];
+	} = {},
 ): Promise<GajaewayClient> {
 	const sessionToken = process.env.GAJAEWAY_SESSION_TOKEN?.trim();
 	return GajaewayClient.connectSocketWithBackoff(path, {
@@ -1689,9 +1693,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					} else if (args.length !== 0) {
 						jobsPage = parseWorkJobsArgs(args, usage);
 					}
-					const client = await connectGatewaySocket(parsed.socket);
+					const client = await connectGatewaySocket(
+						parsed.socket,
+						command === "retire" ? { requiredCapabilities: ["work.retire.preserve"] } : {},
+					);
 					try {
 						if (command === "retire") {
+							if (!client.negotiatedCapabilities.includes("work.retire.preserve"))
+								throw new Error(
+									"gateway does not support safe work retirement (missing capability work.retire.preserve); restart it on a newer build first",
+								);
 							const result = await client.request<WorkRetireResult>("work.retire", {
 								...(name !== undefined ? { name } : {}),
 								...(force ? { force } : {}),

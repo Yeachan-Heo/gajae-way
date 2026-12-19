@@ -1637,8 +1637,16 @@ async function recoverInterruptedRetirement(
 			renameSync(fenced, worktreePath);
 		}
 		if (!existsSync(repository)) return { ok: true };
-		const common = await runGit(["-C", repository, "rev-parse", "--git-common-dir"]).catch(() => undefined);
-		if (common?.exitCode !== 0) return { ok: true };
+		const common = await runGit(["-C", repository, "rev-parse", "--git-common-dir"]).catch((error: unknown) => ({
+			exitCode: -1,
+			stdout: "",
+			stderr: sanitizeDiagnostic(diagnostic(error)),
+		}));
+		if (common.exitCode !== 0)
+			return {
+				ok: false,
+				reason: `git rev-parse --git-common-dir failed: ${sanitizeDiagnostic(common.stderr.trim() || `exit ${common.exitCode}`)}`,
+			};
 		const commonDir = resolve(repository, stripGitNewline(common.stdout));
 		const worktreesRoot = join(commonDir, "worktrees");
 		const target = canonicalPathIncludingMissing(worktreePath);

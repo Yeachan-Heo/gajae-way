@@ -14450,6 +14450,65 @@ test("restart sweep restores a worktree quarantined by a crashed cleanup before 
 	}
 });
 
+test("force-retire refuses to rotate binding when quarantine recovery git probe fails", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-quarantine-probe-failure");
+	const bin = await mkdtemp(join(tmpdir(), "retire-quarantine-probe-bin-"));
+	try {
+		const f = await fixture();
+		const name = "retire-quarantine-probe-failure";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		await Bun.write(join(worktreePath, "unsaved.txt"), "unsaved force work\n");
+		const { fencedWorktree, fencedAdmin } = await quarantineLaneCheckout(worktreePath, repository, "f");
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+		f.port.setSessionState(result.sessionId, { live: false });
+		await f.restart();
+		const beforeBinding = f.db.bindings.getSessionRecord(workSessionKey(name));
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git not found");
+		const wrapper = join(bin, "git");
+		await Bun.write(
+			wrapper,
+			`#!/bin/sh
+if [ "$3" = "rev-parse" ] && [ "$4" = "--git-common-dir" ]; then
+  printf 'probe denied\\n' >&2
+  exit 1
+fi
+exec ${realGit} "$@"
+`,
+		);
+		Bun.spawnSync(["chmod", "+x", wrapper]);
+		const originalPath = process.env.PATH ?? "";
+		let refused: Awaited<ReturnType<typeof f.lanes.forceRetire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			refused = await f.lanes.forceRetire(name);
+		} finally {
+			process.env.PATH = originalPath;
+		}
+		expect(refused).toMatchObject({ retired: false });
+		if (!refused.retired) expect(refused.reason).toContain("git rev-parse --git-common-dir failed");
+		expect(existsSync(fencedAdmin)).toBe(true);
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))).toEqual(beforeBinding);
+
+		const retried = await f.lanes.forceRetire(name);
+		expect(retried).toMatchObject({ retired: true });
+		expect(existsSync(fencedWorktree)).toBe(false);
+		expect(existsSync(fencedAdmin)).toBe(false);
+		expect(existsSync(worktreePath)).toBe(true);
+		expect(await Bun.file(join(worktreePath, "unsaved.txt")).text()).toBe("unsaved force work\n");
+		expect(f.db.bindings.getSessionRecord(workSessionKey(name))?.epoch).toBe((beforeBinding?.epoch ?? -1) + 1);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
 test("restart force-retire restores a worktree quarantined by a crashed cleanup before rotating binding", async () => {
 	const { bareRepo, cleanup } = await bareRepoFixture("retire-quarantine-force");
 	try {
