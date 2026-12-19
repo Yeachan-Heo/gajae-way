@@ -2405,6 +2405,11 @@ async function handleRequest(
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
+		case "work.reports": {
+			const result = await runtime.work.reports(request.params, connection.sessionPrincipal);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
 		case "work.progress": {
 			// Read-only: never routed through work.status's broker query or work.steer.
 			// Transcript text is lane output, so it gets the same redaction as chat.

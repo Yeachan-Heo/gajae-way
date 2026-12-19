@@ -3,6 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { createLaneJobRecord, LANE_JOB_SCHEMA_VERSION, parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { MonitorRegistry } from "../src/monitors/registry";
 import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 
@@ -720,6 +721,87 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 		after.close();
 		expect(columns).toContain("agents_md_epoch");
 		expect(columns).toContain("agents_md_digest");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("migration 45 promotes legacy undeliverable reports and no_target holds before retention sweep", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-retained-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		const name = "legacy";
+		const jobId = `lanejob-${Buffer.from(name, "utf8").toString("hex")}`;
+		const holdId = `lane-report-${"e".repeat(64)}`;
+		const reportId = `lane-report-${"d".repeat(64)}`;
+		const hold = {
+			id: holdId,
+			sequence: 1,
+			opRef: null,
+			at: "2026-01-01T00:00:00.000Z",
+			state: "awaiting_operator" as const,
+			reason: "execution end unproven",
+			body: "PRIVATE legacy hold",
+			owner: { kind: "lane" as const, name: "parent", rootOriginKey: null },
+			execution: "unproven" as const,
+			observationActive: false,
+			nextAction: "do not replay",
+			routing: "no_target" as const,
+			routingFailure: "owner_unavailable" as const,
+		};
+		const record = createLaneJobRecord({
+			jobId,
+			branch: "work/legacy",
+			worktreePath: "/tmp/legacy",
+			now: () => new Date("2026-01-01T00:00:00.000Z"),
+		});
+		const legacyJob = { ...record, schemaVersion: 4, state: "awaiting_operator" as const, holdEvents: [hold] };
+		initial.transaction((tx) =>
+			initial.work.putLaneJob(tx, {
+				...legacyJob,
+				laneKey: `work-${name}`,
+				json: JSON.stringify(legacyJob),
+			}),
+		);
+		initial.close();
+
+		const raw = new Database(path);
+		raw
+			.query(
+				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, 'parent', ?, 'gw-lanejob-01hq00000000', 'PRIVATE legacy report', NULL, 'undeliverable', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+			)
+			.run(reportId, name, "2026-01-01T00:00:00.000Z", "2026-01-01T00:00:00.000Z");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 45");
+		raw.close();
+
+		const migrated = await Store.open(path);
+		try {
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+			const job = parseLaneJobRecord(migrated.work.laneJobJson(jobId)!);
+			expect(job.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+			expect(job.retainedReports).toEqual(
+				expect.arrayContaining([
+					expect.objectContaining({
+						id: holdId,
+						owner: hold.owner,
+						reason: "unavailable_root",
+						state: "retained",
+					}),
+					expect.objectContaining({
+						id: reportId,
+						body: "PRIVATE legacy report",
+						reason: "unavailable_root",
+						state: "retained",
+					}),
+				]),
+			);
+			migrated.sweep(new Date(), 100);
+			expect(migrated.work.laneReportGet(reportId)).toBeUndefined();
+			expect(parseLaneJobRecord(migrated.work.laneJobJson(jobId)!).retainedReports).toHaveLength(2);
+		} finally {
+			migrated.close();
+		}
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}

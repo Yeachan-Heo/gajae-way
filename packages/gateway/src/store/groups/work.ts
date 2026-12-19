@@ -14,6 +14,7 @@ import {
 	type LaneJobState,
 	type PromptStatusBody,
 	parseLaneJobRecord,
+	retainedReportReason,
 } from "@gajae-gateway/subsession";
 import { buildDeliveryPayload } from "../../delivery/delivery";
 import type { GroupDb, StoreCore } from "../core";
@@ -350,6 +351,7 @@ export function collectKnownLaneReportSources(
 		if (job.jobId !== row.jobId) continue;
 		for (const event of job.holdEvents ?? []) sources.set(event.id, row.jobId);
 		for (const id of job.holdReportIds ?? []) sources.set(id, row.jobId);
+		for (const report of job.retainedReports ?? []) sources.set(report.id, row.jobId);
 		for (const attempt of job.attempts)
 			sources.set(workAttemptReportId(instanceId, row.jobId, attempt.opRef), row.jobId);
 	}
@@ -638,7 +640,7 @@ function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRun
 	);
 }
 
-function laneJobDatabaseId(name: string): string {
+export function laneJobDatabaseId(name: string): string {
 	return `lanejob-${Buffer.from(name, "utf8").toString("hex")}`;
 }
 
@@ -647,6 +649,24 @@ function laneReportRoot(row: LaneReportRow): WorkReportRoot | null {
 	const root = JSON.parse(row.root_json) as WorkReportRoot;
 	validateWorkRoot(root);
 	return root;
+}
+
+/** Capture the resolved persona route so recovery survives missing runtime provenance. */
+export function retainedReportOriginRefJson(
+	parent: WorkParent | null,
+	owner: WorkAuthorizationOwner | null,
+): string | undefined {
+	if (owner?.kind !== "persona") return undefined;
+	let target: OriginRef;
+	try {
+		target = parseOriginKey(owner.originKey);
+	} catch {
+		return undefined;
+	}
+	const admissionOriginRefJson = JSON.stringify(target);
+	const matchingParent = parent?.kind === "persona" && parent.originKey === owner.originKey ? parent : null;
+	const originRefJson = resolveLaneReportOrigin(matchingParent, admissionOriginRefJson);
+	return originRefJson === admissionOriginRefJson ? undefined : originRefJson;
 }
 
 /** Parses a validated lane report's persisted captured owner, when present. */
@@ -1131,6 +1151,40 @@ export class WorkGroup {
 		if (!this.#workCas(tx, current, next)) return undefined;
 		this.#settleRequesterAnswerLink?.(tx, opRef);
 		this.#journal.record(tx, "attempt", opRef, "attempt_settled");
+		const owner =
+			next.authorizationOwner === undefined
+				? next.parent?.kind === "persona"
+					? { kind: "persona" as const, originKey: next.parent.originKey }
+					: next.parent?.kind === "lane"
+						? { kind: "lane" as const, name: next.parent.name, rootOriginKey: next.parent.root?.originKey ?? null }
+						: null
+				: next.authorizationOwner;
+		if (decision === "no_target" && owner && next.mode !== "run") {
+			const originRefJson = retainedReportOriginRefJson(next.parent, owner);
+			record = {
+				...record,
+				retainedReports: [
+					...(record.retainedReports ?? []),
+					{
+						id: next.reportId,
+						opRef,
+						at: next.settledAt!,
+						owner,
+						state: "retained",
+						reason: retainedReportReason(owner),
+						...(originRefJson === undefined ? {} : { originRefJson }),
+						body:
+							admission?.kind === "lane"
+								? admission.report.body
+								: Buffer.from(
+										next.output.excerpt ?? "Private work report unavailable; reconcile original attempt evidence.",
+									)
+										.subarray(0, 2045)
+										.toString("utf8"),
+					},
+				],
+			};
+		}
 		this.#workPutHistory(tx, next, record);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);
 		if (next.decision === "reported" && admission?.kind === "lane")
@@ -1361,6 +1415,18 @@ export class WorkGroup {
 
 	putLaneJob(tx: WriteTx, job: WorkLaneJobInput): void {
 		this.#assertNotQuarantined(job.jobId);
+		const saved = this.laneJobJson(job.jobId);
+		if (saved) {
+			const previous = parseLaneJobRecord(saved).retainedReports ?? [];
+			if (previous.length) {
+				const next = parseLaneJobRecord(job.json);
+				const retained = new Map((next.retainedReports ?? []).map((report) => [report.id, report]));
+				// An asynchronous attempt writer cannot erase a routing receipt committed meanwhile.
+				for (const report of previous)
+					if (!retained.has(report.id) || report.state !== "retained") retained.set(report.id, report);
+				job = { ...job, json: JSON.stringify({ ...next, retainedReports: [...retained.values()] }) };
+			}
+		}
 		this.#db
 			.prepare(
 				"INSERT INTO lane_jobs (job_id, lane_key, branch, worktree_path, state, record_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(job_id) DO UPDATE SET lane_key = excluded.lane_key, branch = excluded.branch, worktree_path = excluded.worktree_path, state = excluded.state, record_json = excluded.record_json, updated_at = excluded.updated_at",
@@ -1543,9 +1609,26 @@ export class WorkGroup {
 	}
 
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
+		// A legacy undeliverable report is never pruned until its durable retained receipt exists.
 		return this.#db
 			.prepare(
-				"DELETE FROM lane_reports WHERE rowid IN (SELECT rowid FROM lane_reports WHERE state IN ('consumed','fallback','undeliverable') AND updated_at < ? LIMIT ?)",
+				`DELETE FROM lane_reports WHERE rowid IN (
+					SELECT r.rowid FROM lane_reports r
+					WHERE r.updated_at < ?
+					AND (
+						r.state IN ('consumed','fallback')
+						OR (
+							r.state = 'undeliverable'
+							AND EXISTS (
+								SELECT 1 FROM lane_jobs lj,
+									json_each(CASE WHEN json_valid(lj.record_json) THEN lj.record_json ELSE '{}' END, '$.retainedReports') retained
+								WHERE lj.job_id = 'lanejob-' || lower(hex(r.child_name))
+									AND json_extract(retained.value, '$.id') = r.report_id
+							)
+						)
+					)
+					LIMIT ?
+				)`,
 			)
 			.run(tx, cutoffs.historyCutoff, cutoffs.batch).changes;
 	}
@@ -1628,6 +1711,12 @@ export class WorkGroup {
 
 	laneReportGet(reportId: string): LaneReportRow | undefined {
 		return this.#laneReportGetInside(reportId);
+	}
+
+	laneReportsUndeliverable(childName: string): readonly LaneReportRow[] {
+		return this.#db
+			.prepare("SELECT * FROM lane_reports WHERE child_name = ? AND state = 'undeliverable' ORDER BY report_id")
+			.all(childName) as LaneReportRow[];
 	}
 
 	/** Associates an inbox lane report with its source lane so pre-send fences can recheck disposal. */
