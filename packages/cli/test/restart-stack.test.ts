@@ -1,10 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
+import * as fs from "node:fs/promises";
 import { chmod, mkdir, mkdtemp, readdir, readFile, readlink, rm, symlink, writeFile } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, type Lease, type LeaseName, leaseHeld } from "@gajae-gateway/home";
-import { ProtocolError } from "@gajae-gateway/protocol";
+import { acquireLease, homeLayout, type Lease, LeaseHeldError, type LeaseName, leaseHeld } from "@gajae-gateway/home";
+import { encodeFrame, FrameDecoder, PROFILE_VERSION, ProtocolError } from "@gajae-gateway/protocol";
 
 import { main } from "../src/main";
 import {
@@ -12,6 +13,7 @@ import {
 	effectiveRestartState,
 	launchRestartStack,
 	parseSystemdJobs,
+	type RestartReceipt,
 	readRestartReceipt,
 	recoverRestartStack,
 	renderRestartReceipt,
@@ -24,6 +26,7 @@ import { launchAgentPlistPath, restartOrder, serviceSpecs, systemdUnitName, syst
 
 const DEPLOYED_AT = Date.parse("2026-08-29T06:40:00.000Z");
 const BIN_DIR = "/opt/gajaeway/bin";
+const STOPPED = { status: "stopped" } as const;
 const LEASES: Partial<Record<string, LeaseName>> = {
 	broker: "broker",
 	gateway: "gateway",
@@ -59,13 +62,17 @@ async function fakeHost(options: {
 	for (const spec of serviceSpecs()) pids.set(spec.label, spec.id === "admin" ? 7000 : process.pid);
 
 	const restart = async (id: string): Promise<void> => {
+		const spec = serviceSpecs().find((candidate) => candidate.id === id);
+		if (spec !== undefined && options.stuck?.has(spec.label)) return;
 		const leaseName = LEASES[id];
 		if (leaseName !== undefined) {
 			await leases.get(leaseName)?.release();
 			leases.set(leaseName, await acquireLease(options.home, leaseName));
 		}
-		const spec = serviceSpecs().find((candidate) => candidate.id === id);
-		if (spec !== undefined && id === "admin") pids.set(spec.label, (pids.get(spec.label) ?? 0) + 1);
+		if (spec !== undefined) {
+			if (id === "admin") pids.set(spec.label, (pids.get(spec.label) ?? 0) + 1);
+			else pids.set(spec.label, process.pid);
+		}
 		clock = Date.now();
 	};
 
@@ -98,6 +105,16 @@ async function fakeHost(options: {
 				);
 				const label = spec?.label ?? commandTarget;
 				ran.push(label);
+				const isStop = command[1] === "bootout" || (command[0] === "systemctl" && command.includes("stop"));
+				if (isStop && spec !== undefined) {
+					const leaseName = LEASES[spec.id];
+					if (leaseName !== undefined) {
+						await leases.get(leaseName)?.release();
+						leases.delete(leaseName);
+					}
+					pids.delete(spec.label);
+					return 0;
+				}
 				if (label === options.fail) return 3;
 				if (options.platform === "linux" && spec?.id === "gateway") {
 					for (const candidate of serviceSpecs()) await restart(candidate.id);
@@ -106,7 +123,7 @@ async function fakeHost(options: {
 			},
 			probe: async (label: string) => {
 				const pid = pids.get(label);
-				return pid === undefined ? undefined : { pid };
+				return pid === undefined ? STOPPED : { pid };
 			},
 			binaryModifiedAt: async (path: string) => {
 				binaryPaths.push(path);
@@ -116,6 +133,50 @@ async function fakeHost(options: {
 		},
 	};
 }
+
+type ManagerProbeFailureMode = "failed" | "timeout" | "invalid" | "restart-delay";
+
+async function installDefaultManagerProbe(options: {
+	platform: "darwin" | "linux";
+	binDir: string;
+	mode: ManagerProbeFailureMode;
+}): Promise<void> {
+	const gateway = serviceSpecs().find((spec) => spec.id === "gateway");
+	const broker = serviceSpecs().find((spec) => spec.id === "broker");
+	if (gateway === undefined || broker === undefined) throw new Error("service spec not found");
+	const behavior =
+		options.mode === "restart-delay"
+			? options.platform === "darwin"
+				? "printf 'state = waiting\\n'; exit 0"
+				: "printf '0\\n'; exit 0"
+			: options.mode === "timeout"
+				? "exec sleep 10"
+				: options.mode === "invalid"
+					? options.platform === "darwin"
+						? "printf 'state = running\\n'; exit 0"
+						: "printf 'not-a-main-pid\\n'; exit 0"
+					: options.platform === "darwin"
+						? "printf 'Failed to connect to launchd\\n' >&2; exit 1"
+						: "printf 'Failed to connect to bus\\n' >&2; exit 1";
+	const gatewayPattern = `*${options.platform === "darwin" ? gateway.label : systemdUnitName(gateway)}*`;
+	const brokerPattern = `*${options.platform === "darwin" ? broker.label : systemdUnitName(broker)}*`;
+	const stoppedBroker =
+		options.platform === "darwin" ? "printf 'Could not find service\\n' >&2; exit 113" : "printf '0\\n'";
+	const script = [
+		"#!/bin/sh",
+		'printf \'%s\\n\' "$*" >> "$PROBE_ARGS"',
+		'case "$*" in',
+		`  ${gatewayPattern}) ${behavior} ;;`,
+		`  ${brokerPattern}) ${stoppedBroker} ;;`,
+		`  *) ${stoppedBroker} ;;`,
+		"esac",
+		"",
+	].join("\n");
+	const command = join(options.binDir, options.platform === "darwin" ? "launchctl" : "systemctl");
+	await writeFile(command, script);
+	await chmod(command, 0o755);
+}
+
 test("defaultServiceProbe reads MainPID from launchd and systemd", async () => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
@@ -147,6 +208,220 @@ test("defaultServiceProbe reads MainPID from launchd and systemd", async () => {
 		else process.env.PATH = previousPath;
 		if (previousArgsPath === undefined) delete process.env.PROBE_ARGS;
 		else process.env.PROBE_ARGS = previousArgsPath;
+		await cleanup();
+	}
+});
+
+for (const platform of ["darwin", "linux"] as const) {
+	for (const mode of ["failed", "timeout", "invalid"] as const) {
+		test(`${platform} fail-closed stop requires positive shutdown evidence when the manager probe is ${mode}`, async () => {
+			const { home, cleanup } = await tempHome();
+			const probeBin = join(home, "probe-bin");
+			const probeArgs = join(home, "probe-args");
+			const previousPath = process.env.PATH;
+			const previousArgsPath = process.env.PROBE_ARGS;
+			const gateway = serviceSpecs().find((spec) => spec.id === "gateway");
+			const broker = serviceSpecs().find((spec) => spec.id === "broker");
+			if (gateway === undefined || broker === undefined) throw new Error("service spec not found");
+			const commands: string[][] = [];
+			let gatewayLease: Lease | undefined;
+			try {
+				await mkdir(probeBin);
+				await installDefaultManagerProbe({ platform, binDir: probeBin, mode });
+				process.env.PATH = `${probeBin}:${previousPath ?? ""}`;
+				process.env.PROBE_ARGS = probeArgs;
+				gatewayLease = await acquireLease(home, "gateway");
+				const gatewayStop =
+					platform === "darwin"
+						? ["launchctl", "bootout", `gui/501/${gateway.label}`]
+						: ["systemctl", "--user", "stop", systemdUnitName(gateway)];
+				const brokerStop =
+					platform === "darwin"
+						? ["launchctl", "bootout", `gui/501/${broker.label}`]
+						: ["systemctl", "--user", "stop", systemdUnitName(broker)];
+				const receipt = await runRestartStack({
+					home,
+					id: `default-probe-${platform}-${mode}`,
+					trigger: "update",
+					platform,
+					uid: 501,
+					binDir: BIN_DIR,
+					env: { ...process.env, HOME: home },
+					launchAgentsDir: join(home, "agents"),
+					unitDir: join(home, "units"),
+					isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+					verifyTimeoutMs: 1,
+					pollMs: 1,
+					runner: async (command) => {
+						commands.push([...command]);
+						if (command.includes("provision")) return 4;
+						if (
+							command.some(
+								(part) => part.endsWith(`/dev.gajaeway.gateway`) || part.endsWith("gajaeway-gateway.service"),
+							)
+						)
+							return 3;
+						return 0;
+					},
+					prepareRestartDrain: async () => ({
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {},
+						close: async () => {},
+					}),
+				});
+				expect(commands).toHaveLength(4);
+				expect(commands[2]).toEqual(gatewayStop);
+				expect(commands[3]).toEqual(brokerStop);
+				const detail = receipt.detail ?? "";
+				expect(receipt.state).toBe("indeterminate");
+				expect(detail).toContain("fail-closed gateway stop did not verify");
+				expect(detail).toContain("stop command exited with status 3");
+				expect(detail).toContain("no positive shutdown evidence");
+				expect(detail).toContain("replacement broker stopped");
+				expect(detail).not.toContain("unverified gateway stopped");
+				expect(detail).not.toContain("fail-closed broker stop did not verify");
+				expect(await leaseHeld(home, "gateway")).toBe(true);
+				const probed = await Bun.file(probeArgs).text();
+				expect(probed).toContain(platform === "darwin" ? gateway.label : systemdUnitName(gateway));
+				expect(probed).toContain(platform === "darwin" ? broker.label : systemdUnitName(broker));
+			} finally {
+				await gatewayLease?.release();
+				if (previousPath === undefined) delete process.env.PATH;
+				else process.env.PATH = previousPath;
+				if (previousArgsPath === undefined) delete process.env.PROBE_ARGS;
+				else process.env.PROBE_ARGS = previousArgsPath;
+				await cleanup();
+			}
+		}, 30_000);
+	}
+}
+
+test.each([
+	["darwin", "unknown"],
+	["linux", "unknown"],
+	["darwin", "held-lease"],
+	["linux", "held-lease"],
+	["darwin", "confirmed"],
+	["linux", "confirmed"],
+] as const)("%s shutdown evidence=%s preserves nonzero stop status", async (platform, evidence) => {
+	const { home, cleanup } = await tempHome();
+	let gatewayLease: Lease | undefined;
+	let clock = Date.now();
+	const commands: string[][] = [];
+	try {
+		if (evidence === "held-lease") gatewayLease = await acquireLease(home, "gateway");
+		const receipt = await runRestartStack({
+			home,
+			id: `stop-evidence-${platform}-${evidence}`,
+			trigger: "update",
+			platform,
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			unitDir: join(home, "units"),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			verifyTimeoutMs: 1,
+			pollMs: 1,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command.includes("provision")) return 4;
+				return command.some((part) => part.endsWith("/dev.gajaeway.gateway") || part === "gajaeway-gateway.service")
+					? 3
+					: 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.gateway" && evidence === "unknown" ? undefined : STOPPED),
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("stop command exited with status 3");
+		expect(commands).toHaveLength(4);
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.detail).toContain("replacement broker stopped");
+		expect(receipt.detail).toContain(
+			evidence === "confirmed"
+				? "no proof that an automatic restart is suppressed"
+				: evidence === "held-lease"
+					? "lease is still held"
+					: "no positive shutdown evidence",
+		);
+		expect((await readRestartReceipt(home))?.detail).toBe(receipt.detail);
+	} finally {
+		await gatewayLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	["darwin", "missing"],
+	["linux", "missing"],
+	["darwin", "legacy"],
+	["linux", "legacy"],
+] as const)("%s failed gateway stop during automatic-restart delay stops replacement broker with %s drain", async (platform, drain) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, platform });
+	const probeBin = join(home, "probe-bin");
+	const previousPath = process.env.PATH;
+	const previousArgsPath = process.env.PROBE_ARGS;
+	const commands: string[][] = [];
+	try {
+		await mkdir(probeBin);
+		await installDefaultManagerProbe({ platform, binDir: probeBin, mode: "restart-delay" });
+		process.env.PATH = `${probeBin}:${previousPath ?? ""}`;
+		process.env.PROBE_ARGS = join(home, "probe-args");
+		const managerProbe = defaultServiceProbe(platform, 501);
+		const receipt = await runRestartStack({
+			...host.options,
+			id: `restart-delay-${platform}-${drain}`,
+			trigger: "update",
+			verifyTimeoutMs: 1,
+			pollMs: 1,
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command.some((part) => part.endsWith("/dev.gajaeway.gateway") || part === "gajaeway-gateway.service"))
+					return 3;
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				return host.options.runner(command);
+			},
+			probe: async (label) => (label === "dev.gajaeway.gateway" ? managerProbe(label) : host.options.probe(label)),
+			prepareRestartDrain: async () => {
+				if (drain === "legacy") throw new ProtocolError("unknown_verb", "old gateway has no drain verb");
+				return undefined;
+			},
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.drainPrepared).toBe(false);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.result).toBe("ok");
+		expect(receipt.detail).toContain("stop command exited with status 3");
+		expect(receipt.detail).toContain("no proof that an automatic restart is suppressed");
+		expect(receipt.detail).toContain("replacement broker stopped");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(commands.at(-1)).toEqual(
+			platform === "darwin"
+				? ["launchctl", "bootout", "gui/501/dev.gajaeway.broker"]
+				: ["systemctl", "--user", "stop", "gajaeway-broker.service"],
+		);
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		if (previousArgsPath === undefined) delete process.env.PROBE_ARGS;
+		else process.env.PROBE_ARGS = previousArgsPath;
+		await host.close();
 		await cleanup();
 	}
 });
@@ -270,7 +545,7 @@ test("an unverified gateway restart keeps the drain recoverable", async () => {
 		const gatewayLease = await acquireLease(home, "gateway");
 		try {
 			await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
-				"gateway lease is still held but its socket is unavailable",
+				"full-stack broker recovery requires stopping the unverified gateway",
 			);
 			expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 		} finally {
@@ -280,6 +555,75 @@ test("an unverified gateway restart keeps the drain recoverable", async () => {
 		expect(recovered.state).toBe("failed");
 	} finally {
 		await host.close();
+		await cleanup();
+	}
+});
+
+test.each([
+	true,
+	false,
+])("recovery refuses a reachable old gateway without a lease, persisted marker=%s", async (marked) => {
+	const { home, cleanup } = await tempHome();
+	const socketPath = join(home, "gateway.sock");
+	let hellos = 0;
+	let cancellations = 0;
+	const listener = Bun.listen<{ decoder: FrameDecoder }>({
+		unix: socketPath,
+		socket: {
+			open(socket) {
+				socket.data = { decoder: new FrameDecoder() };
+			},
+			data(socket, bytes) {
+				for (const frame of socket.data.decoder.feed(Buffer.from(bytes).toString("utf8"))) {
+					if (frame.type === "hello") {
+						hellos++;
+						socket.write(
+							encodeFrame({
+								v: PROFILE_VERSION,
+								type: "negotiated",
+								payload: { profileVersion: PROFILE_VERSION, capabilities: [] },
+							}),
+						);
+					}
+					if (frame.type === "request" && frame.verb === "gateway.restart.cancel") {
+						cancellations++;
+						socket.write(
+							encodeFrame({ v: PROFILE_VERSION, type: "response", id: frame.id, result: { cancelled: true } }),
+						);
+					}
+				}
+			},
+		},
+	});
+	try {
+		await writeFile(
+			restartReceiptPath(home),
+			JSON.stringify({
+				id: "interrupted-broker-mutation",
+				trigger: "update",
+				state: "running",
+				drainPrepared: true,
+				platform: "darwin",
+				requestedAt: new Date().toISOString(),
+				steps: [
+					{
+						label: "dev.gajaeway.broker",
+						result: "pending",
+						...(marked ? { brokerRecoveryState: "recovery_required" } : {}),
+					},
+					{ label: "dev.gajaeway.gateway", result: "pending" },
+				],
+			}),
+		);
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect(hellos).toBe(1);
+		expect(cancellations).toBe(0);
+		expect((await readRestartReceipt(home))?.state).toBe("running");
+	} finally {
+		listener.stop(true);
 		await cleanup();
 	}
 });
@@ -561,8 +905,9 @@ test("restart-stack waits for an in-flight service command before releasing a su
 			prepareRestartDrain: async () => ({
 				superseded: superseded.signal,
 				assertActive: async () => {},
-				cancel: async () => {
+				cancel: async (options) => {
 					expect(commandFinished).toBe(true);
+					expect(options).toEqual({ transferOnly: true });
 					drainCancelled = true;
 				},
 				close: async () => {
@@ -586,14 +931,228 @@ test("restart-stack waits for an in-flight service command before releasing a su
 		expect(commands).toHaveLength(1);
 		finishCommand.resolve();
 		const receipt = await running;
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("handed off to an owner restart");
 		expect(receipt.steps[0]?.detail).toContain("owner restart requested");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
 		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
 		expect(drainCancelled).toBe(true);
 		expect(drainClosed).toBe(true);
 		expect(commands).toHaveLength(1);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		finishCommand.resolve();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a settled handoff without broker replacement can finalize the supervisor receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, installed: async (label) => label === "dev.gajaeway.adapter-discord" });
+	const superseded = new AbortController();
+	let transferred = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "uncommitted-owner-handoff",
+			runner: async (command) => {
+				const status = await host.options.runner(command);
+				superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					transferred = true;
+				},
+				close: async () => {},
+			}),
+		});
+		expect(transferred).toBe(true);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.steps[0]?.result).toBe("skipped");
+		expect(receipt.steps.some((step) => step.brokerRecoveryState !== undefined)).toBe(false);
+		expect((await readRestartReceipt(home))?.state).toBe("failed");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a committed settled handoff retains usable broker replacement recovery evidence", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const superseded = new AbortController();
+	const gatewayLease = await acquireLease(home, "gateway");
+	let transfers = 0;
+	let closed = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "committed-owner-handoff",
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				const status = await host.options.runner(command);
+				if (command.at(-1)?.includes("adapter-discord")) superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					const persisted = await readRestartReceipt(home);
+					expect(persisted?.state).toBe("indeterminate");
+					expect(persisted?.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+					transfers++;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+		});
+		expect(transfers).toBe(1);
+		expect(closed).toBe(true);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.steps[0]?.result).toBe("ok");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.steps[0]?.brokerRecoveryReason).toBe("owner restart requested");
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "would-overwrite-recovery" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+		await gatewayLease.release();
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.detail).toContain("operator recovered");
+	} finally {
+		await gatewayLease.release();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("manual supersession between broker verification and the next step preserves recoverable commitment", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const superseded = new AbortController();
+	const gatewayLease = await acquireLease(home, "gateway");
+	const rename = fs.rename;
+	let supersededAfterVerification = false;
+	let transferred = false;
+	// Settle the successful broker-step receipt write before superseding the
+	// supervisor, so the next step sees supersession outside its command catch.
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		await rename(source, destination);
+		if (destination !== restartReceiptPath(home) || superseded.signal.aborted) return;
+		const receipt = await readRestartReceipt(home);
+		const broker = receipt?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		if (broker?.result !== "ok") return;
+		expect(broker.brokerRecoveryState).toBeUndefined();
+		supersededAfterVerification = true;
+		superseded.abort(new Error("owner restart requested between steps"));
+	});
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "manual-between-step-handoff",
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					const persisted = await readRestartReceipt(home);
+					expect(persisted?.state).toBe("indeterminate");
+					expect(persisted?.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+					transferred = true;
+				},
+				close: async () => {},
+			}),
+		});
+		expect(supersededAfterVerification).toBe(true);
+		expect(transferred).toBe(true);
+		expect(host.ran).toEqual(["dev.gajaeway.broker"]);
+		expect(receipt.id).toBe("manual-between-step-handoff");
+		expect(receipt.trigger).toBe("manual");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.steps[0]?.result).toBe("ok");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect(typeof receipt.steps[0]?.brokerRecoveryReason).toBe("string");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-overwrite-manual-recovery" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await gatewayLease.release();
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+	} finally {
+		persist.mockRestore();
+		await gatewayLease.release();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a refused settled ownership transfer retains the recovery fence", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const superseded = new AbortController();
+	let transfers = 0;
+	let closed = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "owner-transfer-refused",
+			runner: async (command) => {
+				const status = await host.options.runner(command);
+				superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					transfers++;
+					throw new Error("gateway did not confirm restart-drain ownership transfer");
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+		});
+		expect(transfers).toBe(1);
+		expect(closed).toBe(true);
+		expect(host.ran).toEqual(["dev.gajaeway.broker"]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("ownership transfer failed");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+	} finally {
 		await host.close();
 		await cleanup();
 	}
@@ -682,15 +1241,80 @@ test("restart-stack fences a stale supervisor before restarting the gateway", as
 				},
 			}),
 		});
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
 		expect(receipt.steps[1]?.detail).toContain("restart drain ownership was transferred");
 		expect(assertions).toBe(2);
-		expect(cancelled).toBe(true);
+		expect(cancelled).toBe(false);
 		expect(closed).toBe(true);
 		expect(host.ran).toEqual(["dev.gajaeway.broker"]);
+		expect(receipt.steps[0]?.result).toBe("ok");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
 		expect(receipt.steps.slice(2).every((step) => step.result === "skipped")).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await host.close();
+		await cleanup();
+	}
+});
+
+test("manual broker supersession after a settled start transfers the fence", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	const drainController = new AbortController();
+	let brokerLease: Lease | undefined;
+	let drainCancelled = false;
+	let drainClosed = false;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "manual-broker-superseded-after-start",
+			trigger: "manual",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command.at(-1)?.includes("dev.gajaeway.broker")) {
+					brokerLease = await acquireLease(home, "broker");
+					drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+				}
+				return 0;
+			},
+			probe: async () => ({ pid: process.pid }),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 1_000,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					drainCancelled = true;
+				},
+				close: async () => {
+					drainClosed = true;
+				},
+			}),
+		});
+		expect(commands.map((command) => command[1])).toEqual(["kickstart"]);
+		expect(commands.at(-1)?.at(-1)).toBe("gui/501/dev.gajaeway.broker");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("superseded");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("superseded");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(drainCancelled).toBe(true);
+		expect(drainClosed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+	} finally {
+		await brokerLease?.release();
 		await cleanup();
 	}
 });
@@ -940,7 +1564,7 @@ for (const platform of ["darwin", "linux"] as const) {
 				binDir,
 				env: { ...process.env, HOME: home },
 				...(platform === "darwin" ? { launchAgentsDir: definitionDir } : { unitDir: definitionDir }),
-				probe: async () => undefined,
+				probe: async () => STOPPED,
 				prepareRestartDrain: async () => {
 					drainPrepared = true;
 					return {
@@ -995,7 +1619,7 @@ test("restart-stack does not stop stale services when persona drain fails", asyn
 			binDir,
 			unitDir,
 			env: { ...process.env, HOME: home },
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 			prepareRestartDrain: async () => {
 				throw new ProtocolError("verb_failed", "persona reply delivery was not confirmed");
 			},
@@ -1034,7 +1658,7 @@ test("Linux restart-stack preserves a stale unit when systemd cannot stop it", a
 			binDir,
 			unitDir,
 			env: { ...process.env, HOME: home },
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 			prepareRestartDrain: async () => ({
 				superseded: new AbortController().signal,
 				assertActive: async () => {},
@@ -1122,6 +1746,415 @@ test("launchRestartStack queues a detached worker and preserves the home", async
 	}
 });
 
+test("launchRestartStack holds the update lease through queued receipt publication", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	const receiptPath = restartReceiptPath(home);
+	await writeFile(
+		receiptPath,
+		`${JSON.stringify({
+			id: "stale-completed",
+			trigger: "manual",
+			state: "ok",
+			drainPrepared: false,
+			platform: "darwin",
+			requestedAt: new Date().toISOString(),
+			steps: [],
+		})}\n`,
+	);
+	const readFile = fs.readFile;
+	let enterReceiptRead!: () => void;
+	const receiptReadEntered = new Promise<void>((resolve) => {
+		enterReceiptRead = resolve;
+	});
+	let releaseReceiptRead!: () => void;
+	const receiptReadGate = new Promise<void>((resolve) => {
+		releaseReceiptRead = resolve;
+	});
+	let captured = false;
+	const callReadFile = readFile as unknown as (...args: unknown[]) => Promise<unknown>;
+	const read = spyOn(fs, "readFile").mockImplementation((async (...args: unknown[]) => {
+		const bytes = await callReadFile(...args);
+		if (!captured && String(args[0]) === receiptPath) {
+			captured = true;
+			enterReceiptRead();
+			await receiptReadGate;
+		}
+		return bytes;
+	}) as unknown as typeof fs.readFile);
+	const prepareRestartDrain = async () => ({
+		superseded: new AbortController().signal,
+		assertActive: async () => {},
+		cancel: async () => {},
+		close: async () => {},
+	});
+	const launcher = launchRestartStack({
+		home,
+		platform: "darwin",
+		trigger: "update",
+		worker: [process.execPath, "-e", "process.exit(0)"],
+	});
+	try {
+		await Promise.race([
+			receiptReadEntered,
+			launcher.then(() => {
+				throw new Error("launcher completed before reading the receipt");
+			}),
+		]);
+		const contention = await runRestartStack({
+			...host.options,
+			id: "contending-worker",
+			trigger: "update",
+			prepareRestartDrain,
+		}).then(
+			(receipt) => ({ kind: "committed" as const, receipt }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
+		releaseReceiptRead();
+		const queued = await launcher;
+		if (contention.kind !== "error") {
+			expect(contention.receipt.state).toBe("indeterminate");
+			expect(contention.receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+				"recovery_required",
+			);
+			expect(await readRestartReceipt(home)).toEqual(contention.receipt);
+			throw new Error("contending worker must observe the launcher's held update lease");
+		}
+		expect(contention.error).toBeInstanceOf(LeaseHeldError);
+		expect((contention.error as LeaseHeldError).name).toBe("update");
+		expect((contention.error as LeaseHeldError).owner?.pid).toBe(process.pid);
+		expect(queued.receipt.state).toBe("queued");
+		const committed = await runRestartStack({
+			...host.options,
+			id: queued.receipt.id,
+			trigger: "update",
+			prepareRestartDrain,
+		});
+		expect(committed.state).toBe("indeterminate");
+		expect(committed.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(committed);
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		releaseReceiptRead();
+		await launcher.catch(() => undefined);
+		read.mockRestore();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("queued receipt publication cannot overwrite a concurrently committed broker recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	const receiptPath = restartReceiptPath(home);
+	await writeFile(
+		receiptPath,
+		`${JSON.stringify({
+			id: "stale-completed",
+			trigger: "manual",
+			state: "ok",
+			drainPrepared: false,
+			platform: "darwin",
+			requestedAt: new Date().toISOString(),
+			steps: [],
+		})}\n`,
+	);
+	const rename = fs.rename;
+	let enterPublication!: () => void;
+	const publicationEntered = new Promise<void>((resolve) => {
+		enterPublication = resolve;
+	});
+	let releasePublication!: () => void;
+	const publicationGate = new Promise<void>((resolve) => {
+		releasePublication = resolve;
+	});
+	let publicationPaused = false;
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		if (!publicationPaused && destination === receiptPath) {
+			publicationPaused = true;
+			enterPublication();
+			await publicationGate;
+		}
+		await rename(source, destination);
+	});
+	const prepareRestartDrain = async () => ({
+		superseded: new AbortController().signal,
+		assertActive: async () => {},
+		cancel: async () => {},
+		close: async () => {},
+	});
+	const launcher = launchRestartStack({
+		home,
+		platform: "darwin",
+		trigger: "update",
+		worker: [process.execPath, "-e", "process.exit(0)"],
+	});
+	let queuedWorker: ReturnType<typeof runRestartStack> | undefined;
+	try {
+		await Promise.race([
+			publicationEntered,
+			launcher.then(() => {
+				throw new Error("launcher completed before pausing queued receipt publication");
+			}),
+		]);
+		const contention = await runRestartStack({
+			...host.options,
+			id: "contending-worker",
+			trigger: "update",
+			prepareRestartDrain,
+		}).then(
+			(receipt) => ({ kind: "committed" as const, receipt }),
+			(error: unknown) => ({ kind: "error" as const, error }),
+		);
+		if (contention.kind !== "error") {
+			releasePublication();
+			await launcher.catch(() => undefined);
+			throw new Error("contending worker must observe the launcher's held update lease");
+		}
+		expect(contention.error).toBeInstanceOf(LeaseHeldError);
+		expect((contention.error as LeaseHeldError).name).toBe("update");
+		expect((contention.error as LeaseHeldError).owner?.pid).toBe(process.pid);
+		releasePublication();
+		const queued = await launcher;
+		expect(queued.receipt.state).toBe("queued");
+		queuedWorker = runRestartStack({
+			...host.options,
+			id: queued.receipt.id,
+			trigger: "update",
+			prepareRestartDrain,
+		});
+		const committed = await queuedWorker;
+		expect(committed.state).toBe("indeterminate");
+		expect(committed.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(committed);
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		releasePublication();
+		await launcher.catch(() => undefined);
+		await queuedWorker?.catch(() => undefined);
+		persist.mockRestore();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("a launcher delayed before acquisition re-reads a committed broker recovery receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	const receiptPath = restartReceiptPath(home);
+	const leasePath = homeLayout(home).lease("update");
+	const rename = fs.rename;
+	const open = fs.open;
+	let enterWorkerCommit!: () => void;
+	const workerCommitEntered = new Promise<void>((resolve) => {
+		enterWorkerCommit = resolve;
+	});
+	let releaseWorker!: () => void;
+	const workerGate = new Promise<void>((resolve) => {
+		releaseWorker = resolve;
+	});
+	let workerPaused = false;
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		await rename(source, destination);
+		if (workerPaused || destination !== receiptPath) return;
+		const receipt = await readRestartReceipt(home);
+		const broker = receipt?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		if (receipt?.state === "indeterminate" && broker?.brokerRecoveryState === "recovery_required") {
+			workerPaused = true;
+			enterWorkerCommit();
+			await workerGate;
+		}
+	});
+	let restoreOpen: (() => void) | undefined;
+	let launcherGateRelease: (() => void) | undefined;
+	const worker = runRestartStack({
+		...host.options,
+		id: "committed-recovery-worker",
+		trigger: "update",
+		prepareRestartDrain: async () => ({
+			superseded: new AbortController().signal,
+			assertActive: async () => {},
+			cancel: async () => {},
+			close: async () => {},
+		}),
+	});
+	let launcher: ReturnType<typeof launchRestartStack> | undefined;
+	try {
+		await Promise.race([
+			workerCommitEntered,
+			worker.then((receipt) => {
+				throw new Error(`worker returned state=${receipt.state} before committing broker recovery`);
+			}),
+		]);
+		expect(await leaseHeld(home, "update")).toBe(true);
+		let enterLauncherOpen!: () => void;
+		const launcherOpenEntered = new Promise<void>((resolve) => {
+			enterLauncherOpen = resolve;
+		});
+		let releaseLauncherOpen!: () => void;
+		const launcherOpenGate = new Promise<void>((resolve) => {
+			releaseLauncherOpen = resolve;
+		});
+		launcherGateRelease = releaseLauncherOpen;
+		let launcherPaused = false;
+		const openSpy = spyOn(fs, "open").mockImplementation(async (path, flags, mode) => {
+			if (!launcherPaused && String(path) === leasePath) {
+				launcherPaused = true;
+				enterLauncherOpen();
+				await launcherOpenGate;
+			}
+			return open(path as never, flags as never, mode as never);
+		});
+		restoreOpen = () => openSpy.mockRestore();
+		const pendingLauncher = launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] });
+		launcher = pendingLauncher;
+		await Promise.race([
+			launcherOpenEntered,
+			pendingLauncher.then(() => {
+				throw new Error("launcher completed before pausing at lease acquisition");
+			}),
+		]);
+		expect(await leaseHeld(home, "update")).toBe(true);
+		releaseWorker();
+		const committed = await worker;
+		expect(committed.state).toBe("indeterminate");
+		expect(committed.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		expect(await leaseHeld(home, "update")).toBe(false);
+		releaseLauncherOpen();
+		await expect(pendingLauncher).rejects.toThrow("full-stack broker recovery is required before another restart");
+		expect(await readRestartReceipt(home)).toEqual(committed);
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		releaseWorker();
+		launcherGateRelease?.();
+		await worker.catch(() => undefined);
+		await launcher?.catch(() => undefined);
+		restoreOpen?.();
+		persist.mockRestore();
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("launchRestartStack releases the update lease before the systemdRun boundary", async () => {
+	const { home, cleanup } = await tempHome();
+	let supervisor: Bun.Subprocess | undefined;
+	let acquiredLease: Lease | undefined;
+	let boundaryAcquisition: Promise<Lease> | undefined;
+	try {
+		const launched = await launchRestartStack({
+			home,
+			platform: "linux",
+			systemdRun: () => {
+				const child = Bun.spawn(
+					[process.execPath, "-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(0));"],
+					{ stdin: "pipe", stdout: "ignore", stderr: "ignore" },
+				);
+				supervisor = child;
+				const acquisition = acquireLease(home, "update").finally(() => {
+					child.stdin?.end();
+				});
+				void acquisition.catch(() => undefined);
+				boundaryAcquisition = acquisition;
+				return child;
+			},
+		});
+		expect(launched.receipt.state).toBe("queued");
+		if (boundaryAcquisition === undefined) throw new Error("systemdRun did not start the supervisor");
+		const acquired = await boundaryAcquisition;
+		acquiredLease = acquired;
+		expect(acquired.name).toBe("update");
+		expect(await leaseHeld(home, "update")).toBe(true);
+		await acquired.release();
+		acquiredLease = undefined;
+		expect(await leaseHeld(home, "update")).toBe(false);
+	} finally {
+		await acquiredLease?.release();
+		supervisor?.kill();
+		await supervisor?.exited.catch(() => undefined);
+		await cleanup();
+	}
+});
+
+test("launchRestartStack releases the update lease when receipt publication fails", async () => {
+	const { home, cleanup } = await tempHome();
+	const rename = fs.rename;
+	const persist = spyOn(fs, "rename").mockImplementation(async (source, destination) => {
+		if (destination === restartReceiptPath(home)) throw new Error("simulated receipt persist failure");
+		await rename(source, destination);
+	});
+	try {
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"simulated receipt persist failure",
+		);
+		expect(await leaseHeld(home, "update")).toBe(false);
+		const acquired = await acquireLease(home, "update");
+		await acquired.release();
+	} finally {
+		persist.mockRestore();
+		await cleanup();
+	}
+});
+
+test("a failed supervisor launch does not overwrite a concurrently committed broker recovery receipt", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.gateway" });
+	let supervisor: Bun.Subprocess | undefined;
+	let worker: ReturnType<typeof runRestartStack> | undefined;
+	try {
+		await expect(
+			launchRestartStack({
+				home,
+				platform: "linux",
+				worker: [process.execPath, "-e", "process.exit(0)"],
+				systemdRun: () => {
+					const child = Bun.spawn(
+						[process.execPath, "-e", "process.stdin.resume(); process.stdin.on('end', () => process.exit(23));"],
+						{ stdin: "pipe", stdout: "ignore", stderr: "ignore" },
+					);
+					supervisor = child;
+					worker = runRestartStack({
+						...host.options,
+						id: "concurrent-committed-recovery",
+						trigger: "update",
+						prepareRestartDrain: async () => ({
+							superseded: new AbortController().signal,
+							assertActive: async () => {},
+							cancel: async () => {},
+							close: async () => {},
+						}),
+					});
+					void worker.finally(() => child.stdin?.end()).catch(() => undefined);
+					return child;
+				},
+			}),
+		).rejects.toThrow(/systemd-run exited with status 23/);
+		const committed = await worker;
+		expect(committed?.state).toBe("indeterminate");
+		const brokerStep = committed?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(await readRestartReceipt(home)).toEqual(committed);
+	} finally {
+		await worker?.catch(() => undefined);
+		supervisor?.kill();
+		await supervisor?.exited.catch(() => undefined);
+		await host.close();
+		await cleanup();
+	}
+});
+
 test("restart status reads the persisted lease diagnostics without a gateway connection", async () => {
 	const { home, cleanup } = await tempHome();
 	const host = await fakeHost({ home, stuck: new Set(["dev.gajaeway.admin"]) });
@@ -1162,7 +2195,8 @@ test("update-triggered broker restart provisions and verifies while manual resta
 			{ mode: 0o600 },
 		);
 		let brokerLease: Lease | undefined = await acquireLease(home, "broker");
-		let running = true;
+		let brokerRunning = true;
+		let gatewayRunning = true;
 		const commands: string[][] = [];
 		try {
 			const receipt = await runRestartStack({
@@ -1178,19 +2212,27 @@ test("update-triggered broker restart provisions and verifies while manual resta
 					commands.push([...command]);
 					if (command.includes("provision")) return provisionStatus;
 					if (command[1] === "bootout") {
+						if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+							gatewayRunning = false;
+							return 0;
+						}
 						await brokerLease?.release();
 						brokerLease = undefined;
-						running = false;
+						brokerRunning = false;
 						return 0;
 					}
 					if (command[1] === "bootstrap") {
 						brokerLease = await acquireLease(home, "broker");
-						running = true;
+						brokerRunning = true;
 						return 0;
 					}
 					return 0;
 				},
-				probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+				probe: async (label) => {
+					if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+					if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+					return STOPPED;
+				},
 				isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 				binaryModifiedAt: async () => Date.now() - 1000,
 				verifyTimeoutMs: 100,
@@ -1212,19 +2254,24 @@ test("update-triggered broker restart provisions and verifies while manual resta
 			]);
 			const brokerStep = receipt.steps[0];
 			expect(brokerStep?.agentSync?.exitStatus).toBe(provisionStatus);
-			if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
-				expect(receipt.state).toBe("ok");
-				expect(commands.at(-1)?.[1]).toBe("bootstrap");
+			expect(commands.at(-1)).toEqual(["launchctl", "bootout", "gui/501/dev.gajaeway.gateway"]);
+			expect(gatewayRunning).toBe(false);
+			expect(receipt.state).toBe("indeterminate");
+			expect(receipt.detail).toContain("unverified gateway stopped");
+			if (provisionStatus === 4) {
+				expect(commands.some((command) => command[1] === "bootstrap")).toBe(false);
+				expect(brokerStep?.agentSync?.error).toBe("broker_agent_unrecoverable");
+				expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+			} else {
+				expect(commands.some((command) => command[1] === "bootstrap")).toBe(true);
 				expect(brokerStep?.result).toBe("ok");
+				expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
 				expect(brokerStep?.agentSync?.error).toBe(
 					provisionStatus === 0 ? undefined : `broker-agent provision exited with status ${provisionStatus}`,
 				);
-			} else {
-				expect(receipt.state).toBe("failed");
-				expect(commands.some((command) => command[1] === "bootstrap")).toBe(false);
-				expect(brokerStep?.result).toBe("failed");
-				expect(brokerStep?.agentSync?.error).toBe("broker_agent_unrecoverable");
-				expect(brokerStep?.detail).toContain("broker left stopped");
+				if (provisionStatus === 0)
+					expect(receipt.detail).toContain("broker step completed without a verified replacement gateway");
+				else expect(receipt.detail).toContain(`broker-agent provision exited with status ${provisionStatus}`);
 			}
 		} finally {
 			await brokerLease?.release();
@@ -1235,7 +2282,7 @@ test("update-triggered broker restart provisions and verifies while manual resta
 
 test.each([
 	1, 3,
-] as const)("update restart starts and verifies an intact v3 broker after recoverable provisioning status %s", async (provisionStatus) => {
+] as const)("update with recoverable broker provision status %s still replaces the full stack but never reports ok", async (provisionStatus) => {
 	const { home, cleanup } = await tempHome();
 	const source = join(home, "custom-gjc-agent");
 	const dataSource = join(home, "custom-gjc-data");
@@ -1246,49 +2293,49 @@ test.each([
 		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
 		{ mode: 0o600 },
 	);
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
-	let running = true;
+	const host = await fakeHost({ home });
 	const commands: string[][] = [];
+	let brokerRunning = true;
 	try {
 		const receipt = await runRestartStack({
-			home,
-			id: `update-v3-restore-${provisionStatus}`,
+			...host.options,
+			id: `update-provision-${provisionStatus}-full-stack`,
 			trigger: "update",
-			platform: "darwin",
-			uid: 501,
-			binDir: BIN_DIR,
-			env: { ...process.env, HOME: home },
-			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
 				commands.push([...command]);
-				if (command.includes("provision")) return provisionStatus;
 				if (command[1] === "bootout") {
-					await brokerLease?.release();
-					brokerLease = undefined;
-					running = false;
+					brokerRunning = false;
 					return 0;
 				}
+				if (command.includes("provision")) return provisionStatus;
 				if (command[1] === "bootstrap") {
-					brokerLease = await acquireLease(home, "broker");
-					running = true;
-					return 0;
+					brokerRunning = true;
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
 				}
-				return 0;
+				return host.options.runner(command);
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
-			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			binaryModifiedAt: async () => Date.now() - 1000,
-			verifyTimeoutMs: 100,
-			sleep: async () => {},
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker" && !brokerRunning) return STOPPED;
+				return await host.options.probe(label);
+			},
 		});
-		expect(receipt.state).toBe("ok");
-		expect(
-			commands.map((command) => (command.includes("provision") ? "provision" : (command[1] ?? command[0]))),
-		).toEqual(["bootout", "provision", "bootstrap"]);
-		expect(receipt.steps[0]?.result).toBe("ok");
-		expect(receipt.steps[0]?.agentSync?.exitStatus).toBe(provisionStatus);
+		expect(commands.slice(0, 3).map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap"]);
+		expect(commands.slice(3).map((command) => command.at(-1))).toEqual(
+			restartOrder("darwin")
+				.slice(1)
+				.map((spec) => `gui/501/${spec.label}`),
+		);
+		expect(commands.filter((command) => command[1] === "bootout")).toHaveLength(1);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.agentSync?.error).toBe(`broker-agent provision exited with status ${provisionStatus}`);
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.detail).toContain(`broker-agent provision exited with status ${provisionStatus}`);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.gateway")?.result).toBe("ok");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
-		await brokerLease?.release();
+		await host.close();
 		await cleanup();
 	}
 });
@@ -1312,7 +2359,7 @@ test("manual broker restarts do not run provisioning", async () => {
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
@@ -1371,13 +2418,14 @@ test("manual restart migrates a legacy v2 broker manifest before starting the br
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
 			sleep: async () => {},
 		});
-		expect(receipt.state).toBe("ok");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		const brokerStep = receipt.steps[0];
 		expect(brokerStep?.agentSync?.exitStatus).toBe(0);
 		const provision = commands.find((command) => command.includes("provision"));
@@ -1396,7 +2444,7 @@ test("manual restart migrates a legacy v2 broker manifest before starting the br
 		]);
 		expect(
 			commands.map((command) => (command.includes("provision") ? "provision" : (command[1] ?? command[0]))),
-		).toEqual(["bootout", "provision", "bootstrap"]);
+		).toEqual(["bootout", "provision", "bootstrap", "bootout"]);
 		expect(JSON.parse(await readFile(manifestPath, "utf8"))).toEqual({ version: 3 });
 	} finally {
 		await brokerLease?.release();
@@ -1462,13 +2510,14 @@ test("broker migration replay persists the operator credential reauthentication 
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
 			sleep: async () => {},
 		});
-		expect(receipt.state).toBe("ok");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		const brokerStep = receipt.steps[0];
 		expect(brokerStep?.agentSync?.credentialNotice).toContain("providers=anthropic");
 		expect(brokerStep?.agentSync?.credentialNotice).toContain("gjc auth-broker login <provider>");
@@ -1537,13 +2586,14 @@ test("broker update restart surfaces a pending credential notice even after prov
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
 			sleep: async () => {},
 		});
-		expect(receipt.state).toBe("ok");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		expect(receipt.steps[0]?.agentSync?.credentialNotice).toContain("providers=openai-codex");
 		expect(warn.mock.calls.some((call) => String(call[0]).includes("providers=openai-codex"))).toBe(true);
 	} finally {
@@ -1591,13 +2641,14 @@ test.each([
 				if (command[1] === "bootstrap") return 0;
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
 			sleep: async () => {},
 		});
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		expect(commands.some((command) => command[1] === "bootstrap")).toBe(false);
 		const brokerStep = receipt.steps[0];
 		expect(brokerStep?.result).toBe("failed");
@@ -1677,7 +2728,7 @@ test("manual restart bootstraps a provisioned LaunchAgent that was never loaded"
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" && running ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
@@ -1717,7 +2768,7 @@ test("manual restart does not bootstrap the broker before it is provisioned", as
 				commands.push([...command]);
 				return 113;
 			},
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 		});
 
@@ -1854,7 +2905,7 @@ test("an uninstalled service is skipped and does not abort the remaining stack",
 
 				probe: async (label) => {
 					const pid = processes.get(label);
-					return pid === undefined ? undefined : { pid };
+					return pid === undefined ? STOPPED : { pid };
 				},
 				binaryModifiedAt: async () => DEPLOYED_AT,
 				sleep: async () => {},
@@ -1954,7 +3005,7 @@ test("update restart flips gjc pin before broker step and restores on failure", 
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
@@ -2007,7 +3058,7 @@ test("update restart with pin flip restores pin on drain failure", async () => {
 				throw new Error("drain preparation failed");
 			},
 			runner: async () => 0,
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 		});
 
 		// Verify pin stayed on old version since drain failed
@@ -2043,6 +3094,7 @@ test("update restart keeps the flipped pin when the broker restarts and a later 
 
 	// The broker must see the flipped pin through gjc/current when it starts.
 	let brokerSawNewPin = false;
+	let gatewayRunning = true;
 
 	// The fixture's "start" re-registers the service's lease owner, mimicking the
 	// fresh process a real launchctl bootstrap/kickstart produces.
@@ -2064,6 +3116,10 @@ test("update restart keeps the flipped pin when the broker restarts and a later 
 			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
 				const joined = command.join(" ");
+				if (joined.includes("bootout") && joined.includes("dev.gajaeway.gateway")) {
+					gatewayRunning = false;
+					return 0;
+				}
 				if (joined.includes("dev.gajaeway.broker")) {
 					// The broker host launches gjc through gjc/current; the pin must already
 					// be flipped when the stop/bootstrap commands run for the broker.
@@ -2079,8 +3135,12 @@ test("update restart keeps the flipped pin when the broker restarts and a later 
 				if (joined.includes("kickstart") && joined.includes("dev.gajaeway.adapter-discord")) return 1;
 				return 0;
 			},
-			probe: async (label) =>
-				label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord" ? { pid: process.pid } : undefined,
+			probe: async (label) => {
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord"
+					? { pid: process.pid }
+					: STOPPED;
+			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
@@ -2088,10 +3148,15 @@ test("update restart keeps the flipped pin when the broker restarts and a later 
 		});
 
 		expect(brokerSawNewPin).toBe(true);
-		// The adapter kickstart exits 1 and the lease has no owner: failed, not stale.
-		expect(receipt.state).toBe("failed");
+		// The adapter kickstart exits 1 after the broker changed: the whole stack
+		// needs operator recovery rather than resuming the old gateway.
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
+		expect(gatewayRunning).toBe(false);
 		const failedAdapter = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
 		expect(failedAdapter?.result).toBe("failed");
+		expect(failedAdapter?.detail).toContain("exited with status 1");
 		// The broker already restarted on the new gjc, so the pin must stay new.
 		expect(await readlink(currentLink)).toBe(newVersion);
 	} finally {
@@ -2123,6 +3188,7 @@ test("update restart restores the pin when the broker start command fails", asyn
 	// The broker step requires the provision manifest and an installed unit.
 	await mkdir(join(home, "broker", "provision"), { recursive: true });
 	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}\n");
+	let gatewayRunning = true;
 
 	try {
 		const receipt = await runRestartStack({
@@ -2137,17 +3203,26 @@ test("update restart restores the pin when the broker start command fails", asyn
 			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
 				const joined = command.join(" ");
+				if (joined.includes("bootout") && joined.includes("dev.gajaeway.gateway")) {
+					gatewayRunning = false;
+					return 0;
+				}
 				// Any broker step command that fails leaves the new broker unstarted.
 				if (joined.includes("dev.gajaeway.broker") && !joined.includes("bootout")) return 1;
 				return 0;
 			},
-			probe: async () => undefined,
+			probe: async (label) =>
+				label === "dev.gajaeway.gateway" ? (gatewayRunning ? { pid: process.pid } : STOPPED) : STOPPED,
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 		});
 
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.result).toBe("failed");
 		expect(brokerStep?.detail).toContain("exited with status 1");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
+		expect(gatewayRunning).toBe(false);
 		// The new broker never started, so the pin is rolled back to the old version.
 		expect(brokerStep?.detail).toContain(`gjc pin restored to ${oldVersion}`);
 		expect(await readlink(currentLink)).toBe(oldVersion);
@@ -2214,7 +3289,7 @@ test("manual restart after failed drain flips the pin if it differs from current
 				}
 				return 0;
 			},
-			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : undefined),
+			probe: async (label) => (label === "dev.gajaeway.broker" ? { pid: process.pid } : STOPPED),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 100,
@@ -2269,7 +3344,7 @@ test("manual restart fails if pinned version is not installed", async () => {
 			env: { HOME: home },
 			launchAgentsDir: join(home, "agents"),
 			runner: async () => 0,
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 		});
 
 		// Restart should fail because the pinned version is not installed
@@ -2332,7 +3407,7 @@ test("manual restart does not roll back the pin when broker verification fails a
 			// The runner succeeds, allowing the start command to complete
 			runner: async () => 0,
 			// The probe fails, causing the verification to fail even though the start succeeded
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
 			binaryModifiedAt: async () => Date.now() - 1000,
 			verifyTimeoutMs: 10, // Short timeout to quickly fail verification
@@ -2349,132 +3424,170 @@ test("manual restart does not roll back the pin when broker verification fails a
 	}
 });
 
-test("broker restart restores and verifies the broker when drain fails after a successful stop", async () => {
+test.each([
+	"deadline",
+	"rpc",
+])("update restart aborts before service mutation when the pre-stop drain assertion refuses via %s", async (refusal) => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
 	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions (unchanged pin)
 	const gjcPrefix = join(home, "gjc");
 	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	for (const version of [oldVersion, newVersion]) {
+		const versionDir = join(gjcPrefix, version, "bin");
+		await mkdir(versionDir, { recursive: true });
+		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	}
 	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	await symlink(oldVersion, currentLink, "dir");
 	const commands: string[][] = [];
-	let brokerStopped = false;
-	let brokerRunning = true;
-	let assertActiveCallsSinceStop = 0;
-	let clock = Date.now();
-
+	let cancelled = false;
+	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-drain-after-stop",
+			id: "update-pre-stop-refusal",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				return 0;
+			},
+			probe: async () => ({ pid: process.pid }),
+			isServiceInstalled: async () => true,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (refusal === "rpc")
+						throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
+					throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+		});
+		expect(commands).toEqual([]);
+		expect(receipt.state).toBe("failed");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain(
+			refusal === "rpc" ? "superseded by an owner restart" : "persona turn delivery was not confirmed",
+		);
+		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(receipt.steps.filter((step) => step.result !== "failed").every((step) => step.result === "skipped")).toBe(
+			true,
+		);
+		expect(cancelled).toBe(true);
+		expect(closed).toBe(true);
+		expect(await readlink(currentLink)).toBe(oldVersion);
+		expect((await readRestartReceipt(home))?.state).toBe("failed");
+	} finally {
+		await cleanup();
+	}
+});
+
+test("update restart does not revalidate the broker-dependent drain while the broker is stopped", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	let brokerLease: Lease | undefined;
+	let brokerRunning = true;
+	let gatewayRunning = true;
+	let offlineAssertActiveCalls = 0;
+	let activeAssertActiveCalls = 0;
+	let cancelled = false;
+	let closed = false;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-broker-outage",
 			trigger: "update",
 			platform: "darwin",
 			uid: 501,
 			binDir: BIN_DIR,
 			env: { ...process.env, HOME: home },
 			launchAgentsDir: join(home, "agents"),
-			// Mock service runner: track stop command and provision never reaches runner
 			runner: async (command) => {
 				commands.push([...command]);
 				if (command[1] === "bootout") {
-					brokerStopped = true;
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+						gatewayRunning = false;
+						return 0;
+					}
 					brokerRunning = false;
-					assertActiveCallsSinceStop = 0;
 					await brokerLease?.release();
 					brokerLease = undefined;
 					return 0;
 				}
 				if (command[1] === "bootstrap") {
 					brokerLease = await acquireLease(home, "broker");
-					// The broker owns the lease before the manager acknowledges bootstrap.
-					clock = Date.now() + 1_000;
 					brokerRunning = true;
 					return 0;
 				}
 				return 0;
 			},
-			// Mock probe: broker starts alive, drain assertion changes response
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000, // Binary modified 10 seconds before restart
+			binaryModifiedAt: async () => DEPLOYED_AT,
 			verifyTimeoutMs: 5_000,
 			pollMs: 1_000,
-			// Mock drain that succeeds initially, but fails on assertion after stop
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						if (brokerStopped) {
-							assertActiveCallsSinceStop++;
-							// Fail on the first assertion after stop (provision command)
-							if (assertActiveCallsSinceStop === 1) {
-								throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
-							}
-						}
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
-			},
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (!brokerRunning) {
+						offlineAssertActiveCalls++;
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+					}
+					activeAssertActiveCalls++;
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that provision never ran (drain failed before provision)
-		const provisionCommand = commands.find((cmd) => cmd.includes("provision"));
-		expect(provisionCommand).toBeUndefined();
-
-		// Verify receipt shows failure with original drain error
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
+		expect(commands.map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap", "bootout"]);
+		expect(commands.at(-1)).toEqual(["launchctl", "bootout", "gui/501/dev.gajaeway.gateway"]);
+		expect(gatewayRunning).toBe(false);
+		expect(offlineAssertActiveCalls).toBe(0);
+		// Full prepare runs once before the stop; no full drain assertion runs
+		// after a successful broker stop or before the replacement gateway verifies.
+		expect(activeAssertActiveCalls).toBe(1);
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		expect(receipt.state).toBe("failed");
-		expect(brokerStep?.result).toBe("failed");
-		expect(brokerStep?.detail).toContain("persona turn delivery was not confirmed");
-
-		// Verify broker is restored and verification passes:
-		// - Broker should be restored (restarted with bootstrap)
-		// - The receipt detail should record the original failure AND the recovery result
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeDefined();
-		expect(brokerRunning).toBe(true);
-		// The detail should record both the original failure and the recovery success
-		expect(brokerStep?.detail).toContain("persona turn delivery was not confirmed");
-		expect(brokerStep?.detail).toContain("recovered");
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
 	}
 });
 
-test("post-stop provision assertion timeout recovers the broker and finishes the gateway restart", async () => {
+test("post-stop update uses the dedicated terminal-delivery barrier and finishes the gateway restart", async () => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
 	await mkdir(binDir);
@@ -2500,6 +3613,7 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 	let brokerStopped = false;
 	let brokerRunning = true;
 	let postStopAsserts = 0;
+	let terminalDeliveryChecks = 0;
 	let clock = Date.now();
 
 	try {
@@ -2561,7 +3675,9 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 						postStopAsserts++;
 						throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
 					},
-					assertTerminalDeliveries: async () => {},
+					assertTerminalDeliveries: async () => {
+						terminalDeliveryChecks++;
+					},
 					cancel: async () => {},
 					close: async () => {},
 				};
@@ -2571,15 +3687,15 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
 		expect(commands.some((command) => command[1] === "bootout")).toBe(true);
-		expect(commands.some((command) => command.includes("provision"))).toBe(false);
+		expect(commands.some((command) => command.includes("provision"))).toBe(true);
 		expect(commands.some((command) => command[1] === "bootstrap")).toBe(true);
 		expect(commands.some((command) => command.join(" ").includes("dev.gajaeway.gateway"))).toBe(true);
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
-		expect(brokerStep?.detail).toContain("broker recovered and verified");
-		expect(receipt.state).toBe("failed");
-		// The old gateway must not remain active beside the recovered broker and new pin.
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
+		expect(receipt.state).toBe("ok");
 		expect(gatewayStep?.result).toBe("ok");
-		expect(postStopAsserts).toBe(1);
+		expect(postStopAsserts).toBe(0);
+		expect(terminalDeliveryChecks).toBe(1);
 		expect(await readlink(currentLink)).toBe(newVersion);
 	} finally {
 		await brokerLease?.release();
@@ -2589,7 +3705,7 @@ test("post-stop provision assertion timeout recovers the broker and finishes the
 });
 
 async function runLinuxPostStopProvisionTimeout(
-	options: { gatewayFails?: boolean; terminalDeliveriesUnsettled?: boolean } = {},
+	options: { adapterFails?: boolean; gatewayFails?: boolean; terminalDeliveriesUnsettled?: boolean } = {},
 ) {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
@@ -2630,7 +3746,9 @@ async function runLinuxPostStopProvisionTimeout(
 			home,
 			id: options.gatewayFails
 				? "update-post-stop-provision-timeout-linux-gateway-fail"
-				: "update-post-stop-provision-timeout-linux",
+				: options.adapterFails
+					? "update-post-stop-provision-timeout-linux-adapter-fail"
+					: "update-post-stop-provision-timeout-linux",
 			trigger: "update",
 			platform: "linux",
 			uid: 1000,
@@ -2656,21 +3774,22 @@ async function runLinuxPostStopProvisionTimeout(
 					gatewayCommandStarted = true;
 					gatewayReceiptAtRestart = await readRestartReceipt(home);
 					gatewayLease = await acquireLease(home, "gateway");
-					adapterLease = await acquireLease(home, "adapter-discord");
+					if (!options.adapterFails) adapterLease = await acquireLease(home, "adapter-discord");
 					return options.gatewayFails ? 1 : 0;
 				}
 				if (joined.includes("gajaeway-discord")) {
+					if (options.adapterFails) return 1;
 					adapterLease = await acquireLease(home, "adapter-discord");
 					return 0;
 				}
 				return 0;
 			},
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : undefined;
-				if (label === "dev.gajaeway.gateway") return gatewayLease === undefined ? undefined : { pid: process.pid };
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayLease === undefined ? STOPPED : { pid: process.pid };
 				if (label === "dev.gajaeway.adapter-discord")
-					return adapterLease === undefined ? undefined : { pid: process.pid };
-				return undefined;
+					return adapterLease === undefined ? STOPPED : { pid: process.pid };
+				return STOPPED;
 			},
 			isServiceInstalled: async (label) =>
 				label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway" || label === "dev.gajaeway.adapter-discord",
@@ -2702,6 +3821,7 @@ async function runLinuxPostStopProvisionTimeout(
 					},
 					assertTerminalDeliveries: async () => {
 						if (gatewayCommandStarted) throw new Error("terminal delivery barrier ran after gateway restart");
+						if (!brokerRunning) throw new Error("terminal delivery barrier ran before the broker was verified");
 						terminalDeliveryChecks++;
 						if (options.terminalDeliveriesUnsettled)
 							throw new Error("terminal delivery acknowledgement was not confirmed before restart");
@@ -2738,25 +3858,25 @@ async function runLinuxPostStopProvisionTimeout(
 	}
 }
 
-test("post-stop provision assertion timeout on Linux systemd recovers the broker and finishes gateway and adapter restarts", async () => {
-	const fixture = await runLinuxPostStopProvisionTimeout();
+test("post-stop update keeps broker and gateway continuation and clears pending drain release after a later verified failure", async () => {
+	const fixture = await runLinuxPostStopProvisionTimeout({ adapterFails: true });
 	try {
 		const { receipt, commands, gatewayReceiptAtRestart, reattachReceiptAtRelease, home } = fixture;
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
 		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
 		expect(commands).toContainEqual(["systemctl", "--user", "stop", "gajaeway-broker.service"]);
-		expect(commands.some((command) => command.includes("provision"))).toBe(false);
+		expect(commands.some((command) => command.includes("provision"))).toBe(true);
 		expect(commands).toContainEqual(["systemctl", "--user", "start", "gajaeway-broker.service"]);
 		expect(commands).toContainEqual(["systemctl", "--user", "restart", "gajaeway-gateway.service"]);
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
-		expect(brokerStep?.detail).toContain("broker recovered and verified");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
 		// The new gateway must boot under the durable drain fence while the stack restarts.
 		expect(gatewayReceiptAtRestart?.state).toBe("running");
 		expect(gatewayReceiptAtRestart?.drainPrepared).toBe(true);
 		expect(
 			gatewayReceiptAtRestart?.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState,
-		).toBe("recovered");
+		).toBeUndefined();
 		expect(receipt.state).toBe("failed");
 		// The failed receipt stays recovery-eligible until the replacement gateway confirms drain cancel.
 		expect(reattachReceiptAtRelease?.state).toBe("failed");
@@ -2765,8 +3885,9 @@ test("post-stop provision assertion timeout on Linux systemd recovers the broker
 		expect(receipt.drainReleasePending).toBeUndefined();
 		expect((await readRestartReceipt(home))?.drainReleasePending).toBeUndefined();
 		expect(gatewayStep?.result).toBe("ok");
-		expect(adapterStep?.result).toBe("ok");
-		expect(fixture.postStopAsserts).toBe(1);
+		expect(adapterStep?.result).toBe("failed");
+		expect(adapterStep?.detail).toContain("no running process after restart");
+		expect(fixture.postStopAsserts).toBe(0);
 		expect(fixture.terminalDeliveryChecks).toBe(1);
 		expect(await readlink(fixture.currentLink)).toBe(fixture.newVersion);
 	} finally {
@@ -2775,42 +3896,51 @@ test("post-stop provision assertion timeout on Linux systemd recovers the broker
 	}
 });
 
-test("gateway restart failure during recovered-broker continuation becomes indeterminate and skips remaining steps", async () => {
+test("gateway restart failure after broker replacement becomes indeterminate and skips remaining steps", async () => {
 	const fixture = await runLinuxPostStopProvisionTimeout({ gatewayFails: true });
 	try {
 		const { receipt, gatewayReceiptAtRestart } = fixture;
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
 		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
+		expect(brokerStep?.result).toBe("ok");
 		expect(gatewayReceiptAtRestart?.state).toBe("running");
 		expect(gatewayReceiptAtRestart?.drainPrepared).toBe(true);
 		expect(gatewayStep?.result).toBe("failed");
 		expect(adapterStep?.result).toBe("skipped");
 		expect(receipt.state).toBe("indeterminate");
 		expect(receipt.detail).toContain("gateway restart did not verify");
-		expect(fixture.postStopAsserts).toBe(1);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(fixture.postStopAsserts).toBe(0);
+		expect(fixture.terminalDeliveryChecks).toBe(1);
+		expect(await readlink(fixture.currentLink)).toBe(fixture.newVersion);
 	} finally {
 		await fixture.releaseLeases();
 		await fixture.cleanup();
 	}
 });
 
-test("recovered-broker continuation preserves the terminal-delivery ACK barrier before gateway restart", async () => {
+test("post-stop update preserves the terminal-delivery ACK barrier before gateway restart", async () => {
 	const fixture = await runLinuxPostStopProvisionTimeout({ terminalDeliveriesUnsettled: true });
 	try {
 		const { receipt, commands } = fixture;
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
 		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
-		expect(fixture.postStopAsserts).toBe(1);
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("terminal delivery acknowledgement was not confirmed");
+		expect(fixture.postStopAsserts).toBe(0);
 		expect(fixture.terminalDeliveryChecks).toBe(1);
 		expect(fixture.gatewayReceiptAtRestart).toBeUndefined();
 		expect(commands).not.toContainEqual(["systemctl", "--user", "restart", "gajaeway-gateway.service"]);
 		expect(gatewayStep?.result).toBe("failed");
 		expect(gatewayStep?.detail).toContain("terminal delivery acknowledgement was not confirmed");
 		expect(adapterStep?.result).toBe("skipped");
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("full-stack operator recovery");
 		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(await readlink(fixture.currentLink)).toBe(fixture.newVersion);
 	} finally {
 		await fixture.releaseLeases();
 		await fixture.cleanup();
@@ -2939,9 +4069,9 @@ async function runBaseGatewayUpdate(
 				return 0;
 			},
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : undefined;
-				if (label === "dev.gajaeway.gateway") return gatewayLease === undefined ? undefined : { pid: process.pid };
-				return undefined;
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayLease === undefined ? STOPPED : { pid: process.pid };
+				return STOPPED;
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
 			now: () => clock,
@@ -2984,12 +4114,13 @@ test("base-gateway-to-head-CLI update falls back to prepare terminal-delivery ba
 		expect(fallbackPrepare).toBeDefined();
 		expect(fallbackPrepare?.brokerRunning).toBe(true);
 		expect(fallbackPrepare?.gatewayRestarted).toBe(false);
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBeUndefined();
 		expect(commands).toContainEqual(["systemctl", "--user", "restart", "gajaeway-gateway.service"]);
 		expect(gatewayStep?.result).toBe("ok");
 		expect(gatewayReceiptAtRestart?.state).toBe("running");
 		expect(gatewayReceiptAtRestart?.drainPrepared).toBe(true);
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("ok");
 		expect(receipt.drainReleasePending).toBeUndefined();
 		expect(
 			gateway.requests.some((request) => request.verb === "gateway.restart.cancel" && request.gatewayRestarted),
@@ -3009,7 +4140,9 @@ test("base-gateway-to-head-CLI update fails closed when the fallback prepare ter
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
 		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("terminal delivery acknowledgement was not confirmed");
 		const terminalDeliveriesIndex = gateway.requests.findIndex(
 			(request) => request.verb === "gateway.restart.terminalDeliveries",
 		);
@@ -3022,7 +4155,8 @@ test("base-gateway-to-head-CLI update fails closed when the fallback prepare ter
 		expect(gatewayStep?.result).toBe("failed");
 		expect(gatewayStep?.detail).toContain("terminal delivery acknowledgement was not confirmed");
 		expect(adapterStep?.result).toBe("skipped");
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("full-stack operator recovery");
 		expect(receipt.drainReleasePending).toBeUndefined();
 	} finally {
 		await fixture.cleanup();
@@ -3042,8 +4176,11 @@ test("head-gateway terminalDeliveries RPC is used directly without the prepare f
 			.find((request) => request.verb === "gateway.restart.prepare" && !request.gatewayRestarted);
 		expect(prepareAfter).toBeUndefined();
 		expect(gatewayReceiptAtRestart?.state).toBe("running");
-		expect(receipt.state).toBe("failed");
+		expect(receipt.state).toBe("ok");
 		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(
+			gateway.requests.some((request) => request.verb === "gateway.restart.cancel" && request.gatewayRestarted),
+		).toBe(true);
 	} finally {
 		await fixture.cleanup();
 	}
@@ -3088,7 +4225,7 @@ test("a missing launchd job after failed bootout is not a confirmed stop for dra
 			env: { ...process.env, HOME: home },
 			launchAgentsDir: join(home, "agents"),
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			probe: async () => undefined,
+			probe: async () => STOPPED,
 			runner: async (command) => {
 				commands.push(command[1] ?? "");
 				return 3;
@@ -3106,21 +4243,137 @@ test("a missing launchd job after failed bootout is not a confirmed stop for dra
 		expect(receipt.state).toBe("failed");
 		const broker = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(broker?.detail).toContain("drain rejected before provision");
-		expect(broker?.brokerRecoveryState).toBe("not_attempted");
+		expect(broker?.brokerRecoveryState).toBeUndefined();
 	} finally {
 		await cleanup();
 	}
 });
 
-test("a timed-out launchd broker restore retains the drain and persists the restart fence", async () => {
+test.each([
+	"darwin",
+	"linux",
+] as const)("%s update broker verification failure preserves the pin and recovery fence", async (platform) => {
+	const { home, cleanup } = await tempHome();
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const gjcPrefix = join(home, "gjc");
+	for (const version of [oldVersion, newVersion]) await mkdir(join(gjcPrefix, version), { recursive: true });
+	const currentLink = join(gjcPrefix, "current");
+	await symlink(oldVersion, currentLink, "dir");
+	let clock = Date.now();
+	const commands: string[][] = [];
+	let stopped = false;
+	let brokerRunning = true;
+	let gatewayRunning = true;
+	let cancelled = false;
+	let assertions = 0;
+	let gatewayLease: Lease | undefined;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: `${platform}-broker-verification-failure`,
+			trigger: "update",
+			platform,
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			unitDir: join(home, "units"),
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			verifyTimeoutMs: 10,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async () => true,
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return { pid: process.pid };
+			},
+			runner: async (command) => {
+				commands.push([...command]);
+				const stopGateway =
+					(platform === "darwin" && command[1] === "bootout" && command.at(-1)?.endsWith("/dev.gajaeway.gateway")) ||
+					(platform === "linux" && command.includes("stop") && command.includes("gajaeway-gateway.service"));
+				if (stopGateway) {
+					gatewayRunning = false;
+					return 0;
+				}
+				const stopBroker =
+					(platform === "darwin" && command[1] === "bootout" && command.at(-1)?.endsWith("/dev.gajaeway.broker")) ||
+					(platform === "linux" && command.includes("stop") && command.includes("gajaeway-broker.service"));
+				if (stopBroker) {
+					stopped = true;
+					brokerRunning = false;
+					return 0;
+				}
+				const startBroker =
+					(platform === "darwin" && command[1] === "bootstrap") ||
+					(platform === "linux" && command.includes("start") && command.includes("gajaeway-broker.service"));
+				if (startBroker) brokerRunning = true;
+				return 0;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					assertions++;
+					if (stopped) throw new Error("must not assert before broker verification");
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {},
+			}),
+		});
+		expect(commands).toHaveLength(4);
+		expect(commands[1]).toContain("provision");
+		expect(commands[2]?.[platform === "linux" ? 2 : 1]).toBe(platform === "linux" ? "start" : "bootstrap");
+		expect(commands[3]).toEqual(
+			platform === "linux"
+				? ["systemctl", "--user", "stop", "gajaeway-gateway.service"]
+				: ["launchctl", "bootout", "gui/501/dev.gajaeway.gateway"],
+		);
+		expect(assertions).toBe(1);
+		expect(brokerRunning).toBe(true);
+		expect(gatewayRunning).toBe(false);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("unverified gateway stopped");
+		expect(receipt.steps[0]?.result).toBe("stale");
+		expect(receipt.steps[0]?.detail).toContain("no lease owner after restart");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(await readlink(currentLink)).toBe(newVersion);
+		expect(cancelled).toBe(false);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+		// Manager settlement alone cannot prove that a still-running old gateway
+		// can safely resume against the replacement broker and pin.
+		gatewayLease = await acquireLease(home, "gateway");
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+	} finally {
+		await gatewayLease?.release();
+		await cleanup();
+	}
+});
+
+test("a timed-out update broker start after stop retains the drain and persists the restart fence", async () => {
 	const { home, cleanup } = await tempHome();
 	const commands: string[] = [];
+	let stopped = false;
+	let brokerRunning = true;
+	let gatewayRunning = true;
+	let offlineAssertActiveCalls = 0;
 	let cancelled = false;
 	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "restore-timeout",
+			id: "update-broker-start-timeout",
 			trigger: "update",
 			platform: "darwin",
 			uid: 501,
@@ -3129,12 +4382,26 @@ test("a timed-out launchd broker restore retains the drain and persists the rest
 			launchAgentsDir: join(home, "agents"),
 			commandTimeoutMs: 20,
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			probe: async () => undefined,
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
+			},
 			runner: async (command, options) => {
 				commands.push(command[1] ?? "");
+				if (command[1] === "bootout") {
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+						gatewayRunning = false;
+						return 0;
+					}
+					stopped = true;
+					brokerRunning = false;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
 				if (command[1] !== "bootstrap") return 0;
 				const signal = options?.signal;
-				if (!signal) throw new Error("missing restore timeout signal");
+				if (!signal) throw new Error("missing broker start timeout signal");
 				return new Promise<number>((_, reject) => {
 					signal.addEventListener("abort", () => reject(signal.reason), { once: true });
 				});
@@ -3142,7 +4409,10 @@ test("a timed-out launchd broker restore retains the drain and persists the rest
 			prepareRestartDrain: async () => ({
 				superseded: new AbortController().signal,
 				assertActive: async () => {
-					if (commands.includes("bootout")) throw new Error("drain rejected after stop");
+					if (stopped) {
+						offlineAssertActiveCalls++;
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+					}
 				},
 				cancel: async () => {
 					cancelled = true;
@@ -3152,10 +4422,14 @@ test("a timed-out launchd broker restore retains the drain and persists the rest
 				},
 			}),
 		});
-		expect(commands).toEqual(["bootout", "bootstrap"]);
+		expect(commands).toEqual(["bootout", "broker-agent", "bootstrap", "bootout"]);
+		expect(gatewayRunning).toBe(false);
+		expect(offlineAssertActiveCalls).toBe(0);
 		expect(receipt.state).toBe("indeterminate");
-		expect(receipt.detail).toContain("drain rejected after stop");
 		expect(receipt.detail).toContain("launchd operation could not be confirmed");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		expect(cancelled).toBe(false);
 		expect(closed).toBe(true);
 		const persisted = await readRestartReceipt(home);
@@ -3168,43 +4442,107 @@ test("a timed-out launchd broker restore retains the drain and persists the rest
 	}
 });
 
-test.each([
-	"signal abort",
-	"gateway RPC rejection",
-])("superseded drain skips broker recovery: %s", async (supersession) => {
+test("a timed-out broker operation superseded by an owner restart does not fail-closed the gateway", async () => {
 	const { home, cleanup } = await tempHome();
-	const binDir = join(home, "bin");
-	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions (unchanged pin)
-	const gjcPrefix = join(home, "gjc");
-	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
-	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	const commands: string[][] = [];
-	let brokerStopped = false;
-	let brokerRunning = true;
-	let clock = Date.now();
-	let drainCancelled = false;
 	const drainController = new AbortController();
-
+	let brokerRunning = true;
+	let gatewayRunning = true;
+	let offlineAssertActiveCalls = 0;
+	let cancelled = false;
+	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-superseded-drain",
+			id: "update-broker-timeout-superseded",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			commandTimeoutMs: 20,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
+			},
+			runner: async (command, options) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+						gatewayRunning = false;
+						return 0;
+					}
+					brokerRunning = false;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[1] !== "bootstrap") return 0;
+				const signal = options?.signal;
+				if (!signal) throw new Error("missing broker start timeout signal");
+				return new Promise<number>((_, reject) => {
+					signal.addEventListener(
+						"abort",
+						() => {
+							drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+							reject(signal.reason);
+						},
+						{ once: true },
+					);
+				});
+			},
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {
+					if (!brokerRunning) {
+						offlineAssertActiveCalls++;
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+					}
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+		});
+		expect(commands.map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap"]);
+		expect(gatewayRunning).toBe(true);
+		expect(offlineAssertActiveCalls).toBe(0);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("launchd operation could not be confirmed");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+	} finally {
+		await cleanup();
+	}
+});
+
+test.each([
+	"stop",
+	"provision",
+	"start",
+])("acknowledged settled supersession during broker %s retains recovery evidence", async (phase) => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	const drainController = new AbortController();
+	let brokerLease: Lease | undefined;
+	let brokerRunning = true;
+	let drainCancelled = false;
+	let drainClosed = false;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: `update-superseded-${phase}`,
 			trigger: "update",
 			platform: "darwin",
 			uid: 501,
@@ -3214,336 +4552,327 @@ test.each([
 			runner: async (command) => {
 				commands.push([...command]);
 				if (command[1] === "bootout") {
-					brokerStopped = true;
 					brokerRunning = false;
 					await brokerLease?.release();
 					brokerLease = undefined;
+					if (phase === "stop")
+						drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+					return 0;
+				}
+				if (command.includes("provision")) {
+					if (phase === "provision")
+						drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
 					return 0;
 				}
 				if (command[1] === "bootstrap") {
+					if (phase === "start")
+						drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
 					brokerLease = await acquireLease(home, "broker");
 					brokerRunning = true;
 					return 0;
 				}
 				return 0;
 			},
-			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
-			},
-			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						if (brokerStopped) {
-							if (supersession === "gateway RPC rejection") {
-								throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
-							}
-							// Abort with superseded error after stop
-							drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
-							throw new Error("gateway restart drain was superseded by an owner restart");
-						}
-					},
-					cancel: async () => {
-						drainCancelled = true;
-					},
-					close: async () => {},
-				};
-				return obj;
-			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && brokerRunning ? { pid: process.pid } : STOPPED),
+			isServiceInstalled: async () => true,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 1_000,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {
+					if (!brokerRunning)
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+				},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					drainCancelled = true;
+				},
+				close: async () => {
+					drainClosed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that bootstrap was NOT called (recovery should not be attempted for superseded)
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeUndefined();
-
-		// Verify receipt shows failure
+		expect(commands.map((command) => command[1])).toEqual(
+			phase === "stop"
+				? ["bootout"]
+				: phase === "provision"
+					? ["bootout", "broker-agent"]
+					: ["bootout", "broker-agent", "bootstrap"],
+		);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("superseded");
+		expect(receipt.detail).toContain("handed off to an owner restart");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		expect(receipt.state).toBe("failed");
 		expect(brokerStep?.result).toBe("failed");
 		expect(brokerStep?.detail).toContain("superseded");
-		// Recovery should NOT have been attempted
-		expect(brokerStep?.brokerRecoveryState).not.toBe("recovered");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
 		expect(drainCancelled).toBe(true);
-		expect(drainController.signal.aborted).toBe(supersession === "signal abort");
+		expect(drainClosed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
 	}
 });
 
-test("drain recovery starts and keeps the gjc pin required by the installed broker host", async () => {
+test("Linux update restart restarts the full configured stack without broker-down drain assertions", async () => {
 	const { home, cleanup } = await tempHome();
 	const binDir = join(home, "bin");
 	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions (CHANGED pin: old 0.19.0 -> new 0.20.0)
 	const gjcPrefix = join(home, "gjc");
 	await mkdir(gjcPrefix);
 	const oldVersion = "0.19.0";
 	const newVersion = "0.20.0";
-
-	for (const v of [oldVersion, newVersion]) {
-		const versionDir = join(gjcPrefix, v, "bin");
+	for (const version of [oldVersion, newVersion]) {
+		const versionDir = join(gjcPrefix, version, "bin");
 		await mkdir(versionDir, { recursive: true });
-		await writeFile(join(versionDir, "gjc"), `gjc ${v}`);
+		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
 	}
-
 	const currentLink = join(gjcPrefix, "current");
 	await symlink(oldVersion, currentLink, "dir");
 
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-	await writeFile(join(binDir, "package.json"), JSON.stringify({ gjc: { version: newVersion } }));
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
-	const commands: string[][] = [];
-	let bootstrapPin: string | undefined;
-	let brokerStopped = false;
-	let brokerRunning = true;
-	let assertActiveCallsSinceStop = 0;
 	let clock = Date.now();
-
+	let brokerRunning = true;
+	const commands: string[][] = [];
+	const leases = new Map<LeaseName, Lease>();
+	const pids = new Map<string, number>();
+	for (const spec of serviceSpecs()) pids.set(spec.label, spec.id === "admin" ? 7000 : process.pid);
+	let offlineAssertActiveCalls = 0;
+	let activeAssertActiveCalls = 0;
+	let originalCancelled = false;
+	let replacementCancelled = false;
+	let reattachAttempts = 0;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-flipped-pin",
+			id: "linux-update-full-stack",
 			trigger: "update",
-			platform: "darwin",
-			uid: 501,
+			platform: "linux",
+			uid: 1000,
 			binDir,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
 			env: { ...process.env, HOME: home },
-			launchAgentsDir: join(home, "agents"),
+			unitDir: join(home, "units"),
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 5_000,
+			pollMs: 1_000,
+			isServiceInstalled: async () => true,
+			probe: async (label) => {
+				const pid = pids.get(label);
+				return pid === undefined ? STOPPED : { pid };
+			},
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					reattachAttempts++;
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							replacementCancelled = true;
+						},
+						close: async () => {},
+					};
+				}
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {
+						if (!brokerRunning) {
+							offlineAssertActiveCalls++;
+							throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+						}
+						activeAssertActiveCalls++;
+					},
+					cancel: async () => {
+						originalCancelled = true;
+					},
+					close: async () => {},
+				};
+			},
 			runner: async (command) => {
 				commands.push([...command]);
-				if (command[1] === "bootout") {
-					brokerStopped = true;
+				if (command.includes("provision")) return 0;
+				if (command[0] === "systemctl" && command[1] === "--user" && command[2] === "stop") {
 					brokerRunning = false;
-					assertActiveCallsSinceStop = 0;
-					await brokerLease?.release();
-					brokerLease = undefined;
+					await leases.get("broker")?.release();
+					leases.delete("broker");
 					return 0;
 				}
-				if (command[1] === "bootstrap") {
-					bootstrapPin = await readlink(currentLink);
-					if (bootstrapPin !== newVersion) return 1;
-
-					brokerLease = await acquireLease(home, "broker");
+				if (command[0] === "systemctl" && command[1] === "--user" && command[2] === "start") {
+					expect(await readlink(currentLink)).toBe(newVersion);
+					leases.set("broker", await acquireLease(home, "broker"));
 					brokerRunning = true;
 					return 0;
 				}
-				return 0;
-			},
-			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
-			},
-			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						if (brokerStopped) {
-							assertActiveCallsSinceStop++;
-							if (assertActiveCallsSinceStop === 1) {
-								throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
-							}
+				if (
+					command[0] === "systemctl" &&
+					command[1] === "--user" &&
+					command[2] === "restart" &&
+					command[3] === "gajaeway-gateway.service"
+				) {
+					for (const spec of serviceSpecs()) {
+						if (spec.id === "broker") continue;
+						const leaseName = LEASES[spec.id];
+						if (leaseName !== undefined) {
+							await leases.get(leaseName)?.release();
+							leases.set(leaseName, await acquireLease(home, leaseName));
 						}
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
+						if (spec.id === "admin") pids.set(spec.label, (pids.get(spec.label) ?? 0) + 1);
+					}
+					return 0;
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
 			},
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that bootstrap was called (recovery attempted)
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeDefined();
-
-		expect(bootstrapPin).toBe(newVersion);
+		expect(commands.map((command) => command.join(" "))).toEqual([
+			"systemctl --user stop gajaeway-broker.service",
+			`${join(binDir, "gajaeway-gateway")} broker-agent provision --mode update --lease-wait-ms 35000`,
+			"systemctl --user start gajaeway-broker.service",
+			"systemctl --user restart gajaeway-gateway.service",
+		]);
+		expect(receipt.state).toBe("ok");
+		expect(receipt.steps.map((step) => step.label)).toEqual(restartOrder("linux").map((spec) => spec.label));
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		expect(offlineAssertActiveCalls).toBe(0);
+		// The old gateway's drain is asserted exactly once before the broker stop.
+		// After a successful stop there are no full drain RPCs while the outage
+		// interval runs, including after broker verification and gateway restart.
+		expect(activeAssertActiveCalls).toBe(1);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+		expect(originalCancelled).toBe(false);
+		expect(replacementCancelled).toBe(true);
+		expect(reattachAttempts).toBe(1);
 		expect(await readlink(currentLink)).toBe(newVersion);
-		expect(receipt.state).toBe("failed");
-
-		// Verify broker recovery was successful
-		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
 	} finally {
-		await brokerLease?.release();
+		for (const lease of leases.values()) await lease.release();
 		await cleanup();
 	}
 });
 
-test("broker restore command failure records recovery_required state", async () => {
+test.each([
+	"darwin",
+	"linux",
+] as const)("%s update broker start failure after stop stops the old gateway and records recovery_required", async (platform) => {
 	const { home, cleanup } = await tempHome();
-	const binDir = join(home, "bin");
-	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions
-	const gjcPrefix = join(home, "gjc");
-	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
-	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	const commands: string[][] = [];
-	let brokerStopped = false;
+	let brokerLease: Lease | undefined;
 	let brokerRunning = true;
-	let assertActiveCallsSinceStop = 0;
-	let clock = Date.now();
-
+	let gatewayRunning = true;
+	let offlineAssertActiveCalls = 0;
+	let cancelled = false;
+	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-restore-fails",
+			id: `${platform}-update-start-fails`,
 			trigger: "update",
-			platform: "darwin",
+			platform,
 			uid: 501,
 			binDir: BIN_DIR,
 			env: { ...process.env, HOME: home },
 			launchAgentsDir: join(home, "agents"),
+			unitDir: join(home, "units"),
 			runner: async (command) => {
 				commands.push([...command]);
-				if (command[1] === "bootout") {
-					brokerStopped = true;
+				const stopGateway =
+					(platform === "darwin" && command[1] === "bootout" && command.at(-1)?.endsWith("/dev.gajaeway.gateway")) ||
+					(platform === "linux" && command.includes("stop") && command.includes("gajaeway-gateway.service"));
+				if (stopGateway) {
+					gatewayRunning = false;
+					return 0;
+				}
+				const stopBroker =
+					(platform === "darwin" && command[1] === "bootout" && command.at(-1)?.endsWith("/dev.gajaeway.broker")) ||
+					(platform === "linux" && command.includes("stop") && command.includes("gajaeway-broker.service"));
+				if (stopBroker) {
 					brokerRunning = false;
-					assertActiveCallsSinceStop = 0;
 					await brokerLease?.release();
 					brokerLease = undefined;
 					return 0;
 				}
-				if (command[1] === "bootstrap") {
-					// Restore fails (return non-zero)
-					return 127;
-				}
+				if (command.includes("provision")) return 0;
+				const startBroker =
+					(platform === "darwin" && command[1] === "bootstrap") ||
+					(platform === "linux" && command.includes("start") && command.includes("gajaeway-broker.service"));
+				if (startBroker) return 127;
 				return 0;
 			},
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						if (brokerStopped) {
-							assertActiveCallsSinceStop++;
-							if (assertActiveCallsSinceStop === 1) {
-								throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
-							}
-						}
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
-			},
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (!brokerRunning) {
+						offlineAssertActiveCalls++;
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+					}
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that bootstrap was attempted
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeDefined();
-
-		// Verify receipt shows recovery_required state
+		expect(commands).toEqual([
+			platform === "linux"
+				? ["systemctl", "--user", "stop", "gajaeway-broker.service"]
+				: ["launchctl", "bootout", "gui/501/dev.gajaeway.broker"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+			platform === "linux"
+				? ["systemctl", "--user", "start", "gajaeway-broker.service"]
+				: ["launchctl", "bootstrap", "gui/501", join(home, "agents", "dev.gajaeway.broker.plist")],
+			platform === "linux"
+				? ["systemctl", "--user", "stop", "gajaeway-gateway.service"]
+				: ["launchctl", "bootout", "gui/501/dev.gajaeway.gateway"],
+		]);
+		expect(gatewayRunning).toBe(false);
+		expect(brokerRunning).toBe(false);
+		expect(offlineAssertActiveCalls).toBe(0);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("exited with status 127");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
-		expect(brokerStep?.brokerRecoveryReason).toContain("broker restore failed");
+		expect(brokerStep?.brokerRecoveryReason).toContain("exited with status 127");
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
 	}
 });
 
-test("broker restore succeeds but verification fails records recovery_required state", async () => {
+test.each([
+	false,
+	true,
+])("a fail-closed gateway stop refusal attempts broker shutdown (broker refuses=%s)", async (brokerStopRefused) => {
 	const { home, cleanup } = await tempHome();
-	const binDir = join(home, "bin");
-	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions
-	const gjcPrefix = join(home, "gjc");
-	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
-	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	const commands: string[][] = [];
-	let brokerStopped = false;
-	let brokerRunning = false; // Start stopped
-	let assertActiveCallsSinceStop = 0;
-	let brokerPidAfterRestore: number | undefined;
 	let clock = Date.now();
-
+	let brokerRunning = true;
+	const gatewayRunning = true;
+	let cancelled = false;
+	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-verify-fails",
+			id: "update-gateway-stop-refused",
 			trigger: "update",
 			platform: "darwin",
 			uid: 501,
@@ -3553,109 +4882,195 @@ test("broker restore succeeds but verification fails records recovery_required s
 			runner: async (command) => {
 				commands.push([...command]);
 				if (command[1] === "bootout") {
-					brokerStopped = true;
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) throw new Error("gateway bootout refused");
+					if (brokerStopRefused && commands.length > 1) throw new Error("broker bootout refused");
 					brokerRunning = false;
-					assertActiveCallsSinceStop = 0;
-					await brokerLease?.release();
-					brokerLease = undefined;
 					return 0;
 				}
+				if (command.includes("provision")) return 0;
 				if (command[1] === "bootstrap") {
-					// Restore succeeds but broker won't come up verified
-					// Return a different PID than current process so verification fails on PID mismatch
-					brokerPidAfterRestore = 99999; // Different PID than process.pid
 					brokerRunning = true;
-					// Don't re-acquire the lease so verification fails
 					return 0;
 				}
 				return 0;
 			},
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					if (!brokerRunning) return undefined;
-					// Return the PID set during restore (which won't match the lease owner)
-					return { pid: brokerPidAfterRestore ?? process.pid };
-				}
-				return undefined;
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
 			},
-			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			isServiceInstalled: async () => true,
+			binaryModifiedAt: async () => DEPLOYED_AT,
 			now: () => clock,
-			sleep: async (ms: number) => {
+			verifyTimeoutMs: 10,
+			pollMs: 10,
+			sleep: async (ms) => {
 				clock += ms;
 			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						if (brokerStopped) {
-							assertActiveCallsSinceStop++;
-							if (assertActiveCallsSinceStop === 1) {
-								throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
-							}
-						}
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
-			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that bootstrap was attempted
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeDefined();
-
-		// Verify receipt shows recovery_required state (verify failed)
+		expect(commands.map((command) => command[1])).toEqual([
+			"bootout",
+			"broker-agent",
+			"bootstrap",
+			"bootout",
+			"bootout",
+		]);
+		expect(commands[3]).toEqual(["launchctl", "bootout", "gui/501/dev.gajaeway.gateway"]);
+		expect(commands[4]).toEqual(["launchctl", "bootout", "gui/501/dev.gajaeway.broker"]);
+		expect(brokerRunning).toBe(brokerStopRefused);
+		expect(gatewayRunning).toBe(true);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("no lease owner after restart");
+		expect(receipt.detail).toContain("gateway bootout refused");
+		expect(receipt.detail).toContain("fail-closed gateway stop did not verify");
+		if (brokerStopRefused) {
+			expect(receipt.detail).toContain("fail-closed broker stop did not verify: broker bootout refused");
+			expect(receipt.detail).not.toContain("replacement broker stopped");
+		} else {
+			expect(receipt.detail).toContain("replacement broker stopped");
+		}
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
 		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
-		expect(brokerStep?.brokerRecoveryReason).toContain("broker restore verification failed");
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
-		await brokerLease?.release();
 		await cleanup();
 	}
 });
 
-test("non-zero provision exit after successful stop does not attempt drain-path recovery", async () => {
+test.each([
+	"deadline",
+	"rpc",
+])("update restart completes the full stack without post-return drain assertions (%s refusal)", async (refusal) => {
 	const { home, cleanup } = await tempHome();
-	const binDir = join(home, "bin");
-	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions
-	const gjcPrefix = join(home, "gjc");
-	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
-	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	const host = await fakeHost({ home });
 	const commands: string[][] = [];
-	let brokerStopped = false;
 	let brokerRunning = true;
-	let provisionCalled = false;
-	let clock = Date.now();
+	let brokerStopped = false;
+	let brokerRestarted = false;
+	let offlineAssertActiveCalls = 0;
+	let activeAssertActiveCalls = 0;
+	let postReturnAssertActiveCalls = 0;
+	let originalCancelled = false;
+	let replacementCancelled = false;
+	let reattachAttempts = 0;
+	let closed = 0;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "update-post-return-refusal",
+			trigger: "update",
+			binDir: BIN_DIR,
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					reattachAttempts++;
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							replacementCancelled = true;
+						},
+						close: async () => {},
+					};
+				}
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {
+						if (brokerStopped && !brokerRestarted) {
+							offlineAssertActiveCalls++;
+							throw new Error("broker-dependent drain assertion timed out while the broker was stopped");
+						}
+						if (brokerRestarted) {
+							postReturnAssertActiveCalls++;
+							if (refusal === "rpc")
+								throw new ProtocolError("verb_failed", "restart drain is being superseded by an owner restart");
+							throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
+						}
+						activeAssertActiveCalls++;
+					},
+					cancel: async () => {
+						originalCancelled = true;
+					},
+					close: async () => {
+						closed++;
+					},
+				};
+			},
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) return 0;
+					brokerRunning = false;
+					brokerStopped = true;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap") {
+					brokerRunning = true;
+					brokerRestarted = true;
+					return await host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				}
+				return await host.options.runner(command);
+			},
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker" && !brokerRunning) return STOPPED;
+				return await host.options.probe(label);
+			},
+		});
+		expect(commands.slice(0, 3).map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap"]);
+		expect(commands.slice(3).map((command) => command.at(-1))).toEqual(
+			restartOrder("darwin")
+				.slice(1)
+				.map((spec) => `gui/501/${spec.label}`),
+		);
+		expect(offlineAssertActiveCalls).toBe(0);
+		expect(activeAssertActiveCalls).toBe(1);
+		expect(postReturnAssertActiveCalls).toBe(0);
+		expect(receipt.state).toBe("ok");
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+		expect(receipt.detail ?? "").not.toContain("persona turn delivery was not confirmed");
+		expect(receipt.detail ?? "").not.toContain("superseded");
+		expect(originalCancelled).toBe(false);
+		expect(replacementCancelled).toBe(true);
+		expect(reattachAttempts).toBe(1);
+		expect(closed).toBe(1);
+		expect((await readRestartReceipt(home))?.state).toBe("ok");
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
 
+test.each([
+	4,
+	5,
+	"spawn",
+] as const)("provision failure %s after successful stop retains the old gateway drain fence", async (failure) => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[] = [];
+	let brokerLease: Lease | undefined;
+	let brokerRunning = true;
+	let gatewayRunning = true;
+	let offlineAssertActiveCalls = 0;
+	let cancelled = false;
+	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-provision-nonzero",
+			id: "update-provision-failure",
 			trigger: "update",
 			platform: "darwin",
 			uid: 501,
@@ -3663,107 +5078,332 @@ test("non-zero provision exit after successful stop does not attempt drain-path 
 			env: { ...process.env, HOME: home },
 			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
-				commands.push([...command]);
+				commands.push(command[1] ?? "");
 				if (command[1] === "bootout") {
-					brokerStopped = true;
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+						gatewayRunning = false;
+						return 0;
+					}
 					brokerRunning = false;
 					await brokerLease?.release();
 					brokerLease = undefined;
 					return 0;
 				}
 				if (command.includes("provision")) {
-					provisionCalled = true;
-					// Throw an error during provision (simulating a spawn/command failure)
-					throw new Error("provision command failed: subprocess error");
+					if (failure === "spawn") throw new Error("provision command failed: subprocess error");
+					return failure;
 				}
 				if (command[1] === "bootstrap") {
-					// Should not be called if provision fails
 					brokerRunning = true;
-					await brokerLease?.release();
 					return 0;
 				}
 				return 0;
 			},
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						// Should not throw since provision fails before drain is checked
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
-			},
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (!brokerRunning) {
+						offlineAssertActiveCalls++;
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+					}
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that provision was attempted
-		expect(provisionCalled).toBe(true);
-
-		// Verify that bootstrap was NOT attempted (provision failed)
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeUndefined();
-
-		// Verify receipt shows not_attempted state (failure was not drain-related)
+		expect(commands).toEqual(["bootout", "broker-agent", "bootout"]);
+		expect(gatewayRunning).toBe(false);
+		expect(offlineAssertActiveCalls).toBe(0);
+		expect(receipt.state).toBe("indeterminate");
+		const failureDetail =
+			failure === "spawn"
+				? "provision command failed"
+				: failure === 4
+					? "broker_agent_unrecoverable"
+					: "unexpected status 5";
+		expect(receipt.detail).toContain(failureDetail);
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		expect(brokerStep?.brokerRecoveryState).toBe("not_attempted");
-		expect(brokerStep?.brokerRecoveryReason).toBe("failure was not a drain-rejection error");
-		// Verify that the step detail contains the provision error
-		expect(brokerStep?.detail).toContain("provision command failed");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain(failureDetail);
+		if (typeof failure === "number") expect(brokerStep?.agentSync?.exitStatus).toBe(failure);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
 	}
 });
 
-test("provision spawn error after successful stop does not attempt drain-path recovery", async () => {
+test("Darwin failed bootout with a positively stopped broker and provision exit 4 persists recovery_required and retains the drain", async () => {
 	const { home, cleanup } = await tempHome();
-	const binDir = join(home, "bin");
-	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions
-	const gjcPrefix = join(home, "gjc");
-	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
-	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
 	const commands: string[][] = [];
-	let brokerStopped = false;
 	let brokerRunning = true;
-	let provisionCalled = false;
-	let clock = Date.now();
+	let gatewayLease: Lease | undefined;
+	let activeAssertions = 0;
+	let cancelled = false;
+	let closed = 0;
+	const baseOptions = {
+		home,
+		trigger: "update" as const,
+		platform: "darwin" as const,
+		uid: 501,
+		binDir: BIN_DIR,
+		env: { ...process.env, HOME: home },
+		launchAgentsDir: join(home, "agents"),
+		runner: async (command: readonly string[]) => {
+			commands.push([...command]);
+			if (command[1] === "bootout") {
+				if (command.at(-1)?.endsWith("/dev.gajaeway.gateway"))
+					throw new Error("must not stop the old gateway without accepted stop evidence");
+				if (command.at(-1)?.endsWith("/dev.gajaeway.broker")) {
+					brokerRunning = false;
+					return 3;
+				}
+			}
+			if (command.includes("provision")) return 4;
+			if (command[1] === "bootstrap") throw new Error("must not bootstrap an unrecoverable broker");
+			return 0;
+		},
+		probe: async (label: string) =>
+			label === "dev.gajaeway.broker" ? (brokerRunning ? { pid: process.pid } : STOPPED) : { pid: process.pid },
+		isServiceInstalled: async (label: string) => label === "dev.gajaeway.broker",
+		prepareRestartDrain: async () => ({
+			superseded: new AbortController().signal,
+			assertActive: async () => {
+				activeAssertions++;
+			},
+			cancel: async () => {
+				cancelled = true;
+			},
+			close: async () => {
+				closed++;
+			},
+		}),
+	};
+	try {
+		const receipt = await runRestartStack({ ...baseOptions, id: "darwin-stopped-bootout-provision-4" });
+		expect(commands).toEqual([
+			["launchctl", "bootout", "gui/501/dev.gajaeway.broker"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+		]);
+		expect(activeAssertions).toBe(2);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.drainPrepared).toBe(true);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		expect(receipt.detail).toContain("broker left stopped: broker_agent_unrecoverable");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.detail).not.toContain("replacement broker stopped");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBe(4);
+		expect(brokerStep?.agentSync?.exitStatus).toBe(4);
+		expect(brokerStep?.agentSync?.error).toBe("broker_agent_unrecoverable");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("broker_agent_unrecoverable");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(1);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted).toEqual(receipt);
+		expect(persisted?.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
 
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...baseOptions, id: "would-overwrite-unrecoverable" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+
+		gatewayLease = await acquireLease(home, "gateway");
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: false })).rejects.toThrow(
+			"restart-stack recovery requires --confirm-service-manager-settled",
+		);
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+		await gatewayLease.release();
+		gatewayLease = undefined;
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.detail).toContain("operator recovered");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+		expect((await readRestartReceipt(home))?.state).toBe("failed");
+	} finally {
+		await gatewayLease?.release();
+		await cleanup();
+	}
+});
+
+for (const failedService of ["adapter-discord", "admin", "gateway"]) {
+	for (const failure of ["command", "verification"]) {
+		test(`update ${failedService} ${failure} failure ${failedService === "gateway" ? "stops the failed gateway" : "continues the remaining stack"}`, async () => {
+			const { home, cleanup } = await tempHome();
+			const label = `dev.gajaeway.${failedService}`;
+			const host = await fakeHost({
+				home,
+				...(failure === "command" ? { fail: label } : { stuck: new Set([label]) }),
+			});
+			const oldVersion = "0.19.0";
+			const newVersion = "0.21.0";
+			const gjcPrefix = join(home, "gjc");
+			for (const version of [oldVersion, newVersion]) await mkdir(join(gjcPrefix, version), { recursive: true });
+			const currentLink = join(gjcPrefix, "current");
+			await symlink(oldVersion, currentLink, "dir");
+			let gatewayRunning = true;
+			let gatewayStopCommands = 0;
+			let cancelled = false;
+			try {
+				const receipt = await runRestartStack({
+					...host.options,
+					id: `update-${failedService}-${failure}-failure`,
+					trigger: "update",
+					// Lease timestamps use the real clock. A failed virtual-time probe
+					// must not put subsequent restart issue times ahead of those leases.
+					now: Date.now,
+					sleep: async (ms) => {
+						await Bun.sleep(ms);
+					},
+					verifyTimeoutMs: 30,
+					pollMs: 5,
+					gjcVersionToPinAfterBrokerRestart: newVersion,
+					runner: async (command) => {
+						if (command[1] === "bootout") {
+							if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+								gatewayStopCommands++;
+								gatewayRunning = false;
+								return 0;
+							}
+							return 0;
+						}
+						if (command.includes("provision")) return 0;
+						if (command[1] === "bootstrap")
+							return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+						return host.options.runner(command);
+					},
+					probe: async (candidate) => {
+						if (candidate === "dev.gajaeway.gateway" && !gatewayRunning) return STOPPED;
+						return await host.options.probe(candidate);
+					},
+					prepareRestartDrain: async () => ({
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel: async () => {
+							cancelled = true;
+						},
+						close: async () => {},
+					}),
+				});
+				expect(receipt.state).toBe("indeterminate");
+				expect(receipt.detail).toContain("full-stack operator recovery");
+				expect(receipt.steps[0]?.result).toBe("ok");
+				expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+				const failedStep = receipt.steps.find((step) => step.label === label);
+				expect(failedStep?.result).toBe(failure === "command" ? "failed" : "stale");
+				if (failure === "command") expect(failedStep?.detail).toContain("exited with status 3");
+				expect(receipt.detail).toContain(failedStep?.detail ?? "missing failure detail");
+				const gatewayStep = receipt.steps.find((step) => step.label === "dev.gajaeway.gateway");
+				if (failedService === "gateway") {
+					expect(gatewayStep?.result).not.toBe("ok");
+					expect(gatewayStopCommands).toBe(1);
+					expect(gatewayRunning).toBe(false);
+					expect(receipt.detail).toContain("unverified gateway stopped");
+				} else {
+					expect(gatewayStep?.result).toBe("ok");
+					expect(gatewayStopCommands).toBe(0);
+					expect(receipt.steps.filter((step) => step.label !== label).every((step) => step.result === "ok")).toBe(true);
+				}
+				expect(cancelled).toBe(false);
+				expect(await readlink(currentLink)).toBe(newVersion);
+				expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+			} finally {
+				await host.close();
+				await cleanup();
+			}
+		});
+	}
+}
+
+test.each([
+	"adapter-discord",
+	"adapter-slack",
+	"adapter-telegram",
+	"admin",
+])("Linux update %s verification failure is not a coherent full-stack success", async (service) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, platform: "linux" });
+	const label = `dev.gajaeway.${service}`;
+	let gatewayRestarted = false;
+	let replacementReleased = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: `linux-update-${service}-verification-failure`,
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("stop") || command.includes("provision")) return 0;
+				if (command.includes("start"))
+					return host.options.runner(["systemctl", "--user", "restart", "gajaeway-broker.service"]);
+				if (command.includes("gajaeway-gateway.service")) gatewayRestarted = true;
+				return host.options.runner(command);
+			},
+			probe: async (candidate) => {
+				if (gatewayRestarted && candidate === label) return service === "admin" ? { pid: 7000 } : STOPPED;
+				return host.options.probe(candidate);
+			},
+			prepareRestartDrain: async (_path, _id, _trigger, options) => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					if (options?.mode === "reattach") replacementReleased = true;
+				},
+				close: async () => {},
+			}),
+		});
+		expect(receipt.state).toBe(service === "admin" ? "stale" : "failed");
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.gateway")?.result).toBe("ok");
+		const failedStep = receipt.steps.find((step) => step.label === label);
+		expect(failedStep?.result).toBe(service === "admin" ? "stale" : "failed");
+		expect(receipt.detail).toContain(failedStep?.detail ?? "missing failure detail");
+		expect(receipt.steps.filter((step) => step.label !== label).every((step) => step.result === "ok")).toBe(true);
+		expect(replacementReleased).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe(receipt.state);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("provision spawn error after successful stop retains the old gateway drain fence", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[] = [];
+	let brokerRunning = true;
+	let gatewayRunning = true;
+	let offlineAssertActiveCalls = 0;
+	let cancelled = false;
+	let closed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
@@ -3775,182 +5415,1464 @@ test("provision spawn error after successful stop does not attempt drain-path re
 			env: { ...process.env, HOME: home },
 			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
-				commands.push([...command]);
+				commands.push(command[1] ?? "");
 				if (command[1] === "bootout") {
-					brokerStopped = true;
+					if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+						gatewayRunning = false;
+						return 0;
+					}
 					brokerRunning = false;
-					await brokerLease?.release();
-					brokerLease = undefined;
 					return 0;
 				}
-				if (command.includes("provision")) {
-					provisionCalled = true;
-					// Throw a spawn/execution error during provision
-					throw new Error("command failed: ENOENT - cannot spawn process");
-				}
+				if (command.includes("provision")) throw new Error("command failed: ENOENT - cannot spawn process");
 				if (command[1] === "bootstrap") {
-					// Should not be called if provision fails
 					brokerRunning = true;
-					await brokerLease?.release();
 					return 0;
 				}
 				return 0;
 			},
 			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
 			},
 			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						// Should not throw since provision fails before drain is checked
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
-			},
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 100,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (!brokerRunning) {
+						offlineAssertActiveCalls++;
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+					}
+				},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd[1] === "bootout");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that provision was attempted
-		expect(provisionCalled).toBe(true);
-
-		// Verify that bootstrap was NOT attempted (provision failed)
-		const bootstrapCommand = commands.find((cmd) => cmd[1] === "bootstrap");
-		expect(bootstrapCommand).toBeUndefined();
-
-		// Verify receipt shows not_attempted state (failure was not drain-related)
+		expect(commands).toEqual(["bootout", "broker-agent", "bootout"]);
+		expect(gatewayRunning).toBe(false);
+		expect(offlineAssertActiveCalls).toBe(0);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("ENOENT");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
 		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		expect(brokerStep?.brokerRecoveryState).toBe("not_attempted");
-		expect(brokerStep?.brokerRecoveryReason).toBe("failure was not a drain-rejection error");
-		// Verify that the step detail contains the spawn error
-		expect(brokerStep?.detail).toContain("ENOENT");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("ENOENT");
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
+	} finally {
+		await cleanup();
+	}
+});
+
+test("supersession after broker verification transfers the fence and skips the gateway", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	const drainController = new AbortController();
+	let brokerLease: Lease | undefined;
+	let brokerRunning = true;
+	let drainCancelled = false;
+	let drainClosed = false;
+	try {
+		const receipt = await runRestartStack({
+			home,
+			id: "update-superseded-after-verification",
+			trigger: "update",
+			platform: "darwin",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			launchAgentsDir: join(home, "agents"),
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "bootout") {
+					brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap") {
+					brokerLease = await acquireLease(home, "broker");
+					brokerRunning = true;
+					return 0;
+				}
+				if (command.at(-1)?.includes("dev.gajaeway.adapter-discord"))
+					drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+				return 0;
+			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && !brokerRunning ? STOPPED : { pid: process.pid }),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 1_000,
+			pollMs: 100,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {
+					if (!brokerRunning)
+						throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+				},
+				cancel: async (options) => {
+					expect(options).toEqual({ transferOnly: true });
+					drainCancelled = true;
+				},
+				close: async () => {
+					drainClosed = true;
+				},
+			}),
+		});
+		expect(commands.map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap", "kickstart"]);
+		expect(commands.some((command) => command.at(-1)?.includes("dev.gajaeway.gateway"))).toBe(false);
+		expect(commands.filter((command) => command[1] === "bootout")).toHaveLength(1);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("superseded");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("ok");
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		const adapterStep = receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord");
+		expect(adapterStep?.result).toBe("failed");
+		expect(adapterStep?.detail).toContain("superseded");
+		expect(receipt.steps.slice(2).every((step) => step.result === "skipped")).toBe(true);
+		expect(drainCancelled).toBe(true);
+		expect(drainClosed).toBe(true);
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
 		await cleanup();
 	}
 });
 
-test("broker restart on linux systemd with drain failure after stop", async () => {
+test("receipt persistence failure after broker verification retains the old gateway fence", async () => {
 	const { home, cleanup } = await tempHome();
-	const binDir = join(home, "bin");
-	await mkdir(binDir);
-
-	// Set up gjc symlinks and versions
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
 	const gjcPrefix = join(home, "gjc");
 	await mkdir(gjcPrefix);
-	const version = "0.19.0";
-
-	const versionDir = join(gjcPrefix, version, "bin");
-	await mkdir(versionDir, { recursive: true });
-	await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
-
+	for (const version of [oldVersion, newVersion]) {
+		const versionDir = join(gjcPrefix, version, "bin");
+		await mkdir(versionDir, { recursive: true });
+		await writeFile(join(versionDir, "gjc"), `gjc ${version}`);
+	}
 	const currentLink = join(gjcPrefix, "current");
-	await symlink(version, currentLink, "dir");
-
-	// Create the binary and provision manifest
-	await writeFile(join(binDir, "gajaeway-gateway"), "#!/bin/sh\necho binary");
-	await mkdir(join(home, "broker", "provision"), { recursive: true });
-	await writeFile(join(home, "broker", "provision", "manifest.json"), "{}");
-
-	let brokerLease: Lease | undefined = await acquireLease(home, "broker");
+	await symlink(oldVersion, currentLink, "dir");
+	const temporaryReceipt = `${restartReceiptPath(home)}.${process.pid}.tmp`;
 	const commands: string[][] = [];
-	let brokerStopped = false;
+	let brokerLease: Lease | undefined;
+	let gatewayLease: Lease | undefined;
 	let brokerRunning = true;
-	let assertActiveCallsSinceStop = 0;
-	let clock = Date.now();
+	let brokerStarted = false;
+	let gatewayRunning = true;
+	let injectedAtBrokerProbe = false;
+	let activeAssertActiveCalls = 0;
+	let cancelled = false;
+	let closed = false;
+	let thrown: unknown;
+	try {
+		try {
+			await runRestartStack({
+				home,
+				id: "post-broker-receipt-write-failure",
+				trigger: "update",
+				platform: "darwin",
+				uid: 501,
+				binDir: BIN_DIR,
+				gjcVersionToPinAfterBrokerRestart: newVersion,
+				env: { ...process.env, HOME: home },
+				launchAgentsDir: join(home, "agents"),
+				binaryModifiedAt: async () => DEPLOYED_AT,
+				verifyTimeoutMs: 1_000,
+				pollMs: 100,
+				sleep: async () => {},
+				runner: async (command) => {
+					commands.push([...command]);
+					if (command[1] === "bootout") {
+						if (command.at(-1)?.endsWith("/dev.gajaeway.gateway")) {
+							gatewayRunning = false;
+							return 0;
+						}
+						brokerRunning = false;
+						await brokerLease?.release();
+						brokerLease = undefined;
+						return 0;
+					}
+					if (command.includes("provision")) return 0;
+					if (command[1] === "bootstrap") {
+						brokerLease = await acquireLease(home, "broker");
+						brokerRunning = true;
+						brokerStarted = true;
+						return 0;
+					}
+					return 0;
+				},
+				probe: async (label) => {
+					if (label === "dev.gajaeway.broker") {
+						if (!brokerRunning) return STOPPED;
+						if (brokerStarted && !injectedAtBrokerProbe) {
+							injectedAtBrokerProbe = true;
+							await mkdir(temporaryReceipt);
+						}
+						return { pid: process.pid };
+					}
+					if (label === "dev.gajaeway.gateway") return gatewayRunning ? { pid: process.pid } : STOPPED;
+					return { pid: process.pid };
+				},
+				isServiceInstalled: async () => true,
+				prepareRestartDrain: async () => ({
+					superseded: new AbortController().signal,
+					assertActive: async () => {
+						if (!brokerRunning)
+							throw new Error("broker-dependent drain assertion must not run while the broker is stopped");
+						activeAssertActiveCalls++;
+					},
+					cancel: async () => {
+						cancelled = true;
+					},
+					close: async () => {
+						closed = true;
+					},
+				}),
+			});
+		} catch (error) {
+			thrown = error;
+		}
+		expect(injectedAtBrokerProbe).toBe(true);
+		expect((thrown as NodeJS.ErrnoException | undefined)?.code).toBe("EISDIR");
+		expect(activeAssertActiveCalls).toBe(1);
+		expect(commands.map((command) => command[1])).toEqual(["bootout", "broker-agent", "bootstrap", "bootout"]);
+		expect(commands.at(-1)).toEqual(["launchctl", "bootout", "gui/501/dev.gajaeway.gateway"]);
+		expect(gatewayRunning).toBe(false);
+		expect(await readlink(currentLink)).toBe(newVersion);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("running");
+		expect(persisted?.drainPrepared).toBe(true);
+		expect(persisted?.steps[0]?.brokerRecoveryState).toBeUndefined();
+		gatewayLease = await acquireLease(home, "gateway");
+		await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+			"full-stack broker recovery requires stopping the unverified gateway",
+		);
+		expect((await readRestartReceipt(home))?.state).toBe("running");
+	} finally {
+		await gatewayLease?.release();
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
 
+test.each([
+	[1, "cancelled"],
+	[3, "cancelled"],
+	[1, "transferred"],
+	[1, "unconfirmed"],
+	[1, "failed"],
+] as const)("verified gateway broker sync warning status %s cancellation=%s persists its drain outcome", async (provisionStatus, cancelOutcome) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	let reattachAttempts = 0;
+	let replacementCancelled = false;
+	let originalCancelled = false;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: `update-broker-sync-warning-${provisionStatus}`,
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("provision")) return provisionStatus;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				return host.options.runner(command);
+			},
+			prepareRestartDrain: async (_socketPath, _restartId, _trigger, prepareOptions) => {
+				if (prepareOptions?.mode === "reattach") {
+					reattachAttempts++;
+					return {
+						superseded: new AbortController().signal,
+						assertActive: async () => {},
+						cancel:
+							cancelOutcome === "unconfirmed"
+								? async () => {
+										replacementCancelled = true;
+									}
+								: async () => {
+										replacementCancelled = true;
+										if (cancelOutcome === "failed") throw new Error("cancellation was not confirmed");
+										return cancelOutcome;
+									},
+						close: async () => {},
+					};
+				}
+				return {
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {
+						originalCancelled = true;
+					},
+					close: async () => {},
+				};
+			},
+		});
+		expect(receipt.state).toBe(cancelOutcome === "cancelled" ? "failed" : "indeterminate");
+		expect(receipt.steps.every((step) => step.result === "ok")).toBe(true);
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.agentSync?.error).toBe(`broker-agent provision exited with status ${provisionStatus}`);
+		expect(brokerStep?.brokerRecoveryState).toBe(cancelOutcome === "cancelled" ? undefined : "recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toBe(
+			cancelOutcome === "cancelled" ? undefined : `broker-agent provision exited with status ${provisionStatus}`,
+		);
+		if (cancelOutcome === "failed") expect(receipt.detail).toContain("cancellation was not confirmed");
+		else expect(receipt.detail).toContain(`broker-agent provision exited with status ${provisionStatus}`);
+		if (cancelOutcome === "cancelled") expect(receipt.detail).toContain("restart drain cancellation confirmed");
+		expect(reattachAttempts).toBe(1);
+		expect(replacementCancelled).toBe(true);
+		expect(originalCancelled).toBe(false);
+		if (cancelOutcome === "failed") expect(receipt.drainReleasePending).toBe(true);
+		else expect(receipt.drainReleasePending).toBeUndefined();
+		expect(await readRestartReceipt(home)).toEqual(receipt);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("verified gateway broker sync warning with a later adapter failure releases the drain before another launch", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, fail: "dev.gajaeway.adapter-discord" });
+	const source = join(home, "custom-gjc-agent");
+	const dataSource = join(home, "custom-gjc-data");
+	await mkdir(source);
+	await mkdir(dataSource);
+	await writeFile(
+		join(home, "broker", "provision", "manifest.json"),
+		`${JSON.stringify({ version: 3, genId: "gen123", source, dataSource, entries: {} })}\n`,
+		{ mode: 0o600 },
+	);
+	let reattachAttempts = 0;
+	let replacementCancelled = false;
+	let originalCancelled = false;
+	const prepareRestartDrain = async (
+		_socketPath: string,
+		_restartId: string,
+		_trigger: "update" | "manual",
+		prepareOptions?: { readonly mode?: "prepare" | "reattach" },
+	) => {
+		if (prepareOptions?.mode === "reattach") {
+			reattachAttempts++;
+			return {
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					replacementCancelled = true;
+					return "cancelled" as const;
+				},
+				close: async () => {},
+			};
+		}
+		return {
+			superseded: new AbortController().signal,
+			assertActive: async () => {},
+			cancel: async () => {
+				originalCancelled = true;
+			},
+			close: async () => {},
+		};
+	};
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "update-warning-adapter-failure",
+			trigger: "update",
+			runner: async (command) => {
+				if (command.includes("provision")) return 1;
+				if (command[1] === "bootstrap")
+					return host.options.runner(["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.broker"]);
+				return host.options.runner(command);
+			},
+			prepareRestartDrain,
+		});
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.adapter-discord")?.result).toBe("failed");
+		expect(reattachAttempts).toBe(1);
+		expect(replacementCancelled).toBe(true);
+		expect(originalCancelled).toBe(false);
+		expect(receipt.drainReleasePending).toBeUndefined();
+		const launched = await launchRestartStack({
+			home,
+			platform: "darwin",
+			worker: [process.execPath, "-e", "process.exit(0)"],
+		});
+		expect(launched.receipt.id).not.toBe(receipt.id);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+const legacyFailedBrokerReceipt = (overrides: {
+	readonly id: string;
+	readonly brokerRecoveryState: "recovery_required" | "not_attempted" | "recovered";
+	readonly brokerDetail: string;
+}): RestartReceipt => ({
+	id: overrides.id,
+	trigger: "update",
+	state: "failed",
+	drainPrepared: true,
+	platform: "darwin",
+	requestedAt: "2026-12-17T00:00:00.000Z",
+	steps: [
+		{
+			label: "dev.gajaeway.broker",
+			result: "failed",
+			detail: overrides.brokerDetail,
+			...(overrides.brokerRecoveryState === "recovered"
+				? {}
+				: {
+						exitStatus: 4,
+						agentSync: {
+							command: [
+								join(BIN_DIR, "gajaeway-gateway"),
+								"broker-agent",
+								"provision",
+								"--mode",
+								"update",
+								"--lease-wait-ms",
+								"35000",
+							],
+							exitStatus: 4,
+							error: "broker_agent_unrecoverable",
+						},
+					}),
+			brokerRecoveryState: overrides.brokerRecoveryState,
+			...(overrides.brokerRecoveryState === "recovered"
+				? {}
+				: {
+						brokerRecoveryReason:
+							overrides.brokerRecoveryState === "not_attempted"
+								? "failure was not a drain-rejection error"
+								: overrides.brokerDetail,
+					}),
+		},
+		{ label: "dev.gajaeway.gateway", result: "skipped" },
+	],
+});
+
+test.each([
+	"recovery_required",
+	"recovered",
+] as const)("launcher and worker preserve a legacy failed receipt with broker recovery state %s", async (brokerRecoveryState) => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const fixture = legacyFailedBrokerReceipt({
+		id: "legacy-recovery-required",
+		brokerRecoveryState,
+		brokerDetail:
+			brokerRecoveryState === "recovered"
+				? "gateway restart drain was rejected; broker recovered and verified"
+				: "broker restore failed; full-stack operator recovery is required",
+	});
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-legacy-recovery" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const gatewayLease = await acquireLease(home, "gateway");
+		try {
+			await expect(recoverRestartStack({ home, confirmServiceManagerSettled: true })).rejects.toThrow(
+				"full-stack broker recovery requires stopping the unverified gateway",
+			);
+			expect(await readRestartReceipt(home)).toEqual(fixture);
+		} finally {
+			await gatewayLease.release();
+		}
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.detail).toContain("operator recovered");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("launcher retains the exact legacy stopped-broker failed receipt until full-stack recovery", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home });
+	const fixture = legacyFailedBrokerReceipt({
+		id: "legacy-stopped-broker",
+		brokerRecoveryState: "not_attempted",
+		brokerDetail: "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent",
+	});
+	try {
+		await writeFile(restartReceiptPath(home), `${JSON.stringify(fixture, null, 2)}\n`, { mode: 0o600 });
+		await expect(launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		await expect(runRestartStack({ ...host.options, id: "must-not-replace-stopped-broker" })).rejects.toThrow(
+			"full-stack broker recovery is required before another restart",
+		);
+		expect(await readRestartReceipt(home)).toEqual(fixture);
+		const recovered = await recoverRestartStack({ home, confirmServiceManagerSettled: true });
+		expect(recovered.state).toBe("failed");
+		expect(recovered.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBeUndefined();
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+test("legacy gateway transfer-only unknown_verb keeps a committed handoff fenced and recoverable", async () => {
+	const { home, cleanup } = await tempHome();
+	const commands: string[][] = [];
+	const drainController = new AbortController();
+	let brokerLease: Lease | undefined;
+	let brokerRunning = true;
+	let fallbackCancelCalls = 0;
+	let drainClosed = false;
 	try {
 		const receipt = await runRestartStack({
 			home,
-			id: "update-linux-drain",
+			id: "legacy-transfer-committed",
 			trigger: "update",
-			platform: "linux",
-			uid: 1000,
+			platform: "darwin",
+			uid: 501,
 			binDir: BIN_DIR,
 			env: { ...process.env, HOME: home },
-			unitDir: join(home, "systemd", "user"),
+			launchAgentsDir: join(home, "agents"),
 			runner: async (command) => {
 				commands.push([...command]);
-				if (command[1] === "stop" || command.includes("stop")) {
-					brokerStopped = true;
+				if (command[1] === "bootout") {
 					brokerRunning = false;
-					assertActiveCallsSinceStop = 0;
 					await brokerLease?.release();
 					brokerLease = undefined;
 					return 0;
 				}
-				if (command[1] === "start" || command.includes("start")) {
+				if (command.includes("provision")) return 0;
+				if (command[1] === "bootstrap") {
 					brokerLease = await acquireLease(home, "broker");
 					brokerRunning = true;
 					return 0;
 				}
+				if (command.at(-1)?.includes("dev.gajaeway.adapter-discord"))
+					drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
 				return 0;
 			},
-			probe: async (label) => {
-				if (label === "dev.gajaeway.broker") {
-					return brokerRunning ? { pid: process.pid } : undefined;
-				}
-				return undefined;
-			},
-			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
-			now: () => clock,
-			sleep: async (ms: number) => {
-				clock += ms;
-			},
-			binaryModifiedAt: async () => clock - 10_000,
-			verifyTimeoutMs: 5_000,
-			pollMs: 1_000,
-			prepareRestartDrain: async () => {
-				const drainController = new AbortController();
-				const obj = {
-					superseded: drainController.signal,
-					assertActive: async () => {
-						if (brokerStopped) {
-							assertActiveCallsSinceStop++;
-							if (assertActiveCallsSinceStop === 1) {
-								throw new Error("persona turn delivery was not confirmed before the restart drain deadline");
-							}
-						}
-					},
-					cancel: async () => {},
-					close: async () => {},
-				};
-				return obj;
-			},
+			probe: async (label) => (label === "dev.gajaeway.broker" && !brokerRunning ? STOPPED : { pid: process.pid }),
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.adapter-discord",
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			verifyTimeoutMs: 1_000,
+			pollMs: 100,
+			sleep: async () => {},
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly)
+						throw new ProtocolError("unknown_verb", "unknown verb: gateway.restart.transfer");
+					fallbackCancelCalls++;
+					return "cancelled";
+				},
+				close: async () => {
+					drainClosed = true;
+				},
+			}),
 		});
-
-		// Verify that broker stop succeeded
-		const stopCommand = commands.find((cmd) => cmd.includes("stop") || cmd[1] === "stop");
-		expect(stopCommand).toBeDefined();
-
-		// Verify that start was called (recovery attempted)
-		const startCommand = commands.find((cmd) => cmd.includes("start") || cmd[1] === "start");
-		expect(startCommand).toBeDefined();
-
-		// Verify receipt shows successful recovery
-		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
-		expect(receipt.state).toBe("failed"); // Step failed initially but recovered
-		expect(brokerStep?.brokerRecoveryState).toBe("recovered");
-		expect(brokerStep?.detail).toContain("recovered and verified");
+		expect(fallbackCancelCalls).toBe(0);
+		expect(drainClosed).toBe(true);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("does not support transfer-only restart-drain handoff");
+		expect(receipt.detail).toContain("committed broker replacement remains fenced");
+		expect(receipt.steps[0]?.brokerRecoveryState).toBe("recovery_required");
+		expect((await readRestartReceipt(home))?.state).toBe("indeterminate");
 	} finally {
 		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test("legacy gateway transfer-only unknown_verb completes an uncommitted handoff through legacy cancel", async () => {
+	const { home, cleanup } = await tempHome();
+	const host = await fakeHost({ home, installed: async (label) => label === "dev.gajaeway.adapter-discord" });
+	const superseded = new AbortController();
+	let fallbackCancelCalls = 0;
+	try {
+		const receipt = await runRestartStack({
+			...host.options,
+			id: "legacy-transfer-uncommitted",
+			runner: async (command) => {
+				const status = await host.options.runner(command);
+				superseded.abort(new Error("owner restart requested"));
+				return status;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: superseded.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly)
+						throw new ProtocolError("unknown_verb", "unknown verb: gateway.restart.transfer");
+					fallbackCancelCalls++;
+					return "transferred";
+				},
+				close: async () => {},
+			}),
+		});
+		expect(fallbackCancelCalls).toBe(1);
+		expect(receipt.state).toBe("failed");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.steps.some((step) => step.brokerRecoveryState !== undefined)).toBe(false);
+	} finally {
+		await host.close();
+		await cleanup();
+	}
+});
+
+async function installFakeSystemdJobProbe(
+	binDir: string,
+	mode: "empty" | "canceled" | "delayed-empty",
+): Promise<{ readonly argsPath: string }> {
+	const argsPath = join(binDir, "systemctl-args");
+	const canceledPath = join(binDir, "systemd-jobs-canceled");
+	const script =
+		mode === "empty"
+			? `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argsPath}"\nexit 0\n`
+			: mode === "delayed-empty"
+				? `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argsPath}"\ncase " $* " in\n  *" list-jobs "*) sleep 0.2 ;;\nesac\nexit 0\n`
+				: `#!/bin/sh\nprintf '%s\\n' "$*" >> "${argsPath}"\ncase " $* " in\n  *" cancel "*) : > "${canceledPath}" ;;\nesac\ncase " $* " in\n  *" list-jobs "*)\n    if [ -f "${canceledPath}" ]; then exit 0; fi\n    printf ' 42 gajaeway-gateway.service stop running\\n'\n    ;;\nesac\nexit 0\n`;
+	const command = join(binDir, "systemctl");
+	await writeFile(command, script);
+	await chmod(command, 0o755);
+	return { argsPath };
+}
+
+test.each([
+	"empty",
+	"canceled",
+] as const)("Linux timed-out fail-closed gateway stop with %s systemd jobs falls back to the replacement broker", async (jobsMode) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let clock = Date.now();
+	let brokerLease: Lease | undefined;
+	let brokerRunning = false;
+	let gatewayStopTimeouts = 0;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, jobsMode);
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-fail-closed-gateway-stop-timeout-${jobsMode}`,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			commandTimeoutMs: 20,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") return brokerRunning ? { pid: process.pid } : STOPPED;
+				return STOPPED;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command.includes("provision")) return 0;
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					brokerRunning = false;
+					await brokerLease?.release();
+					brokerLease = undefined;
+					return 0;
+				}
+				if (command[0] === "systemctl" && command.includes("start") && command.includes("gajaeway-broker.service")) {
+					brokerLease = await acquireLease(home, "broker");
+					brokerRunning = true;
+					return 0;
+				}
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-gateway.service"))
+					return 0;
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-gateway.service")) {
+					gatewayStopTimeouts++;
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing gateway stop timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+			["systemctl", "--user", "start", "gajaeway-broker.service"],
+			["systemctl", "--user", "restart", "gajaeway-gateway.service"],
+			["systemctl", "--user", "stop", "gajaeway-gateway.service"],
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+		]);
+		expect(gatewayStopTimeouts).toBe(1);
+		expect(brokerRunning).toBe(false);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("fail-closed gateway stop did not verify");
+		expect(receipt.detail).toContain("stop command timed out after systemd jobs settled without an accepted exit");
+		expect(receipt.detail).toContain("no proof that an automatic restart is suppressed");
+		expect(receipt.detail).toContain("replacement broker stopped");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.steps.find((step) => step.label === "dev.gajaeway.broker")?.brokerRecoveryState).toBe(
+			"recovery_required",
+		);
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+		if (jobsMode === "canceled") expect(systemctlArgs).toContain("--user cancel 42");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await brokerLease?.release();
+		await cleanup();
+	}
+});
+
+test.each([
+	"empty",
+	"canceled",
+] as const)("Linux timed-out initial update broker stop with %s systemd jobs persists recovery, preserves the new pin, and fail-closed stops the gateway", async (jobsMode) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let cancelCalls = 0;
+	let closed = false;
+	let gatewayStopCalls = 0;
+	const gatewayStopPins: string[] = [];
+	let brokerStopTimedOut = false;
+	let persistedAtGatewayStop: RestartReceipt | undefined;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, jobsMode);
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-update-initial-broker-stop-timeout-${jobsMode}`,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {
+					if (brokerStopTimedOut) throw new Error("assertActive called after broker stop timed out");
+				},
+				cancel: async () => {
+					cancelCalls++;
+					return "cancelled";
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker stop timeout signal");
+					return new Promise<number>((_, reject) => {
+						const onAbort = () => {
+							brokerStopTimedOut = true;
+							reject(signal.reason ?? new Error("aborted"));
+						};
+						if (signal.aborted) onAbort();
+						else signal.addEventListener("abort", onAbort, { once: true });
+					});
+				}
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-gateway.service")) {
+					gatewayStopCalls++;
+					persistedAtGatewayStop = await readRestartReceipt(home);
+					gatewayStopPins.push(await readlink(layout.gjcCurrent));
+					return 0;
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+			["systemctl", "--user", "stop", "gajaeway-gateway.service"],
+		]);
+		expect(gatewayStopCalls).toBe(1);
+		expect(gatewayStopPins).toEqual([newVersion]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("initial broker stop timed out");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("broker may have stopped");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).toContain("unverified gateway stopped");
+		expect(receipt.detail).not.toContain("fail-closed gateway stop did not verify");
+		expect(receipt.detail).not.toContain("replacement broker stopped");
+		expect(receipt.detail).not.toContain("gjc pin restored");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("timed out after systemd jobs settled without an accepted stop");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.agentSync).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("broker stop timed out");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(cancelCalls).toBe(0);
+		expect(closed).toBe(true);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		expect(persistedAtGatewayStop?.state).toBe("indeterminate");
+		expect(persistedAtGatewayStop?.detail).toContain("broker may have stopped");
+		const boundaryBroker = persistedAtGatewayStop?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(boundaryBroker?.result).toBe("failed");
+		expect(boundaryBroker?.exitStatus).toBeUndefined();
+		expect(boundaryBroker?.agentSync).toBeUndefined();
+		expect(boundaryBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(boundaryBroker?.brokerRecoveryReason).toContain("broker stop timed out");
+		const persisted = await readRestartReceipt(home);
+		expect(persisted).toEqual(receipt);
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.brokerRecoveryReason).toContain("broker stop timed out");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+		if (jobsMode === "canceled") expect(systemctlArgs).toContain("--user cancel 42");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test.each([
+	"timeout",
+	"settlement",
+] as const)("Linux timed-out initial update broker stop superseded during %s preserves the new pin and recovery fence with transfer-only handoff", async (timing) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const drainController = new AbortController();
+	const commands: string[][] = [];
+	let supersedeTimer: ReturnType<typeof setTimeout> | undefined;
+	let transferOnlyCalls = 0;
+	let uncommittedCancelCalls = 0;
+	let handoffBoundaryChecked = false;
+	let settlementMarkersChecked = false;
+	let settlementMarkerError: unknown;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		const { argsPath } = await installFakeSystemdJobProbe(
+			fakeBinDir,
+			timing === "settlement" ? "delayed-empty" : "empty",
+		);
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-update-initial-broker-stop-superseded-${timing}`,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly) {
+						expect(cancelOptions).toEqual({ transferOnly: true });
+						transferOnlyCalls++;
+						const persisted = await readRestartReceipt(home);
+						expect(persisted?.state).toBe("indeterminate");
+						expect(persisted?.detail).toContain("broker may have stopped");
+						const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+						expect(persistedBroker?.result).toBe("failed");
+						expect(persistedBroker?.exitStatus).toBeUndefined();
+						expect(persistedBroker?.agentSync).toBeUndefined();
+						expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+						expect(persistedBroker?.brokerRecoveryReason).toContain("broker stop timed out");
+						expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+						handoffBoundaryChecked = true;
+						return "transferred";
+					}
+					uncommittedCancelCalls++;
+					return "cancelled";
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker stop timeout signal");
+					return new Promise<number>((_, reject) => {
+						const supersede = () =>
+							drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+						const onAbort = () => {
+							if (timing === "timeout") supersede();
+							else {
+								supersedeTimer = setTimeout(() => {
+									void (async () => {
+										try {
+											for (let attempt = 0; attempt < 20; attempt++) {
+												const persisted = await readRestartReceipt(home);
+												const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+												if (
+													persisted?.state === "indeterminate" &&
+													persistedBroker?.brokerRecoveryState === "recovery_required"
+												) {
+													expect(persisted.detail).toContain("broker may have stopped");
+													expect(persistedBroker.exitStatus).toBeUndefined();
+													expect(persistedBroker.brokerRecoveryReason).toContain("broker stop timed out");
+													settlementMarkersChecked = true;
+													break;
+												}
+												await Bun.sleep(5);
+											}
+											expect(settlementMarkersChecked).toBe(true);
+										} catch (error) {
+											settlementMarkerError = error;
+										} finally {
+											drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+										}
+									})();
+								}, 10);
+							}
+							reject(signal.reason ?? new Error("broker stop timed out"));
+						};
+						if (signal.aborted) onAbort();
+						else signal.addEventListener("abort", onAbort, { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(settlementMarkerError).toBeUndefined();
+		if (timing === "settlement") expect(settlementMarkersChecked).toBe(true);
+		expect(commands).toEqual([["systemctl", "--user", "stop", "gajaeway-broker.service"]]);
+		expect(commands.some((command) => command.includes("gajaeway-gateway.service"))).toBe(false);
+		expect(commands.some((command) => command.includes("provision") || command.includes("start"))).toBe(false);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.detail).toContain("committed broker replacement remains fenced");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.detail).not.toContain("unverified gateway stopped");
+		expect(receipt.detail).not.toContain("fail-closed gateway stop");
+		expect(receipt.detail).not.toContain("gjc pin restored");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("superseded");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.agentSync).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.brokerRecoveryReason).toContain("broker stop timed out");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(transferOnlyCalls).toBe(1);
+		expect(handoffBoundaryChecked).toBe(true);
+		expect(uncommittedCancelCalls).toBe(0);
+		expect(closed).toBe(true);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted).toEqual(receipt);
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+		expect(persistedBroker?.brokerRecoveryReason).toContain("broker stop timed out");
+		expect(await leaseHeld(home, "gateway")).toBe(false);
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+	} finally {
+		if (supersedeTimer !== undefined) clearTimeout(supersedeTimer);
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test("Linux timed-out stale service disable fails closed and preserves the unit", async () => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const binDir = join(home, "bin");
+	const unitDir = join(home, "units");
+	const admin = serviceSpecs().find((spec) => spec.id === "admin");
+	if (!admin) throw new Error("admin service spec not found");
+	const stalePath = systemdUnitPath(admin, unitDir);
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(binDir);
+		await mkdir(unitDir);
+		await writeFile(stalePath, "stale systemd unit");
+		await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: "linux-stale-disable-timeout",
+			platform: "linux",
+			binDir,
+			unitDir,
+			env: { ...process.env, HOME: home },
+			commandTimeoutMs: 20,
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {},
+				close: async () => {},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (
+					command[0] === "systemctl" &&
+					command.includes("disable") &&
+					command.includes("--now") &&
+					command.includes("gajaeway-admin.service")
+				) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing stale disable timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "disable", "--now", "gajaeway-admin.service"]]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("stale service cleanup failed");
+		expect(receipt.detail).toContain("stale service command timed out without an accepted exit");
+		expect(await Bun.file(stalePath).exists()).toBe(true);
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test.each([
+	"MainPID=0",
+	"throws",
+] as const)("Linux timed-out update broker start after an accepted stop preserves the new pin and recovery fence when verification fails with %s", async (probeMode) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let clock = Date.now();
+	let gatewayRunning = true;
+	let cancelled = false;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-update-broker-start-timeout-verify-${probeMode}`,
+			trigger: "update",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker" || label === "dev.gajaeway.gateway",
+			probe: async (label) => {
+				if (label === "dev.gajaeway.broker") {
+					if (probeMode === "throws") throw new Error("broker MainPID verification failed");
+					return STOPPED;
+				}
+				return label === "dev.gajaeway.gateway" && gatewayRunning ? { pid: process.pid } : STOPPED;
+			},
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-broker.service"))
+					return 0;
+				if (command.includes("provision")) return 0;
+				if (command[0] === "systemctl" && command.includes("start") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker start timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), {
+							once: true,
+						});
+					});
+				}
+				if (command[0] === "systemctl" && command.includes("stop") && command.includes("gajaeway-gateway.service")) {
+					gatewayRunning = false;
+					return 0;
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([
+			["systemctl", "--user", "stop", "gajaeway-broker.service"],
+			[join(BIN_DIR, "gajaeway-gateway"), "broker-agent", "provision", "--mode", "update", "--lease-wait-ms", "35000"],
+			["systemctl", "--user", "start", "gajaeway-broker.service"],
+			["systemctl", "--user", "stop", "gajaeway-gateway.service"],
+		]);
+		expect(gatewayRunning).toBe(false);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		if (probeMode === "MainPID=0") {
+			expect(brokerStep?.detail).toContain("no running process after restart");
+			expect(brokerStep?.detail).toContain("timed out after systemd jobs settled without an accepted exit");
+		} else {
+			expect(brokerStep?.detail).toContain("broker MainPID verification failed");
+		}
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+		await expect(
+			runRestartStack({
+				home,
+				id: `linux-update-broker-start-timeout-reentry-${probeMode}`,
+				platform: "linux",
+				binDir: BIN_DIR,
+				env: { ...process.env, HOME: home },
+				isServiceInstalled: async () => false,
+				probe: async () => STOPPED,
+				prepareRestartDrain: async () => ({
+					superseded: new AbortController().signal,
+					assertActive: async () => {},
+					cancel: async () => {},
+					close: async () => {},
+				}),
+				runner: async (command) => {
+					throw new Error(`unexpected command: ${command.join(" ")}`);
+				},
+			}),
+		).rejects.toThrow("full-stack broker recovery is required before another restart");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test("Linux timed-out manual broker restart with settled empty jobs keeps the new pin, recovery fence, and uncancelled drain", async () => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const commands: string[][] = [];
+	let clock = Date.now();
+	let cancelled = false;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		const { argsPath } = await installFakeSystemdJobProbe(fakeBinDir, "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		const receipt = await runRestartStack({
+			home,
+			id: "linux-manual-broker-restart-timeout",
+			trigger: "manual",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			now: () => clock,
+			sleep: async (ms) => {
+				clock += ms;
+			},
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 25,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: new AbortController().signal,
+				assertActive: async () => {},
+				cancel: async () => {
+					cancelled = true;
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker restart timeout signal");
+					return new Promise<number>((_, reject) => {
+						if (signal.aborted) reject(signal.reason ?? new Error("aborted"));
+						signal.addEventListener("abort", () => reject(signal.reason ?? new Error("aborted")), {
+							once: true,
+						});
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "restart", "gajaeway-broker.service"]]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("old gateway drain retained");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.detail).toContain("no running process after restart");
+		expect(brokerStep?.detail).toContain("timed out after systemd jobs settled without an accepted exit");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(cancelled).toBe(false);
+		expect(closed).toBe(true);
+		expect(await leaseHeld(home, "broker")).toBe(false);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+		const systemctlArgs = await Bun.file(argsPath).text();
+		expect(systemctlArgs).toContain("--user list-jobs --no-legend --no-pager");
+	} finally {
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
+		await cleanup();
+	}
+});
+
+test.each([
+	"timeout",
+	"settlement",
+] as const)("Linux timed-out manual broker restart superseded during %s preserves the pin and committed recovery fence with transfer-only handoff", async (timing) => {
+	const { home, cleanup } = await tempHome();
+	const fakeBinDir = join(home, "fake-systemctl");
+	const unitDir = join(home, "units");
+	const layout = homeLayout(home);
+	const oldVersion = "0.19.0";
+	const newVersion = "0.21.0";
+	const previousPath = process.env.PATH;
+	const drainController = new AbortController();
+	const commands: string[][] = [];
+	let supersedeTimer: ReturnType<typeof setTimeout> | undefined;
+	let transferOnlyCalls = 0;
+	let uncommittedCancelCalls = 0;
+	let closed = false;
+	try {
+		await mkdir(fakeBinDir);
+		await mkdir(unitDir);
+		for (const version of [oldVersion, newVersion])
+			await mkdir(join(layout.gjcPrefix, version, "bin"), { recursive: true });
+		await symlink(oldVersion, layout.gjcCurrent, "dir");
+		await installFakeSystemdJobProbe(fakeBinDir, timing === "settlement" ? "delayed-empty" : "empty");
+		process.env.PATH = `${fakeBinDir}:${previousPath ?? ""}`;
+		const receipt = await runRestartStack({
+			home,
+			id: `linux-manual-broker-timeout-superseded-${timing}`,
+			trigger: "manual",
+			platform: "linux",
+			uid: 501,
+			binDir: BIN_DIR,
+			gjcVersionToPinAfterBrokerRestart: newVersion,
+			env: { ...process.env, HOME: home },
+			unitDir,
+			commandTimeoutMs: 20,
+			verifyTimeoutMs: 1_000,
+			pollMs: 10,
+			binaryModifiedAt: async () => DEPLOYED_AT,
+			isServiceInstalled: async (label) => label === "dev.gajaeway.broker",
+			probe: async () => STOPPED,
+			prepareRestartDrain: async () => ({
+				superseded: drainController.signal,
+				assertActive: async () => {},
+				cancel: async (cancelOptions) => {
+					if (cancelOptions?.transferOnly) {
+						transferOnlyCalls++;
+						return "transferred";
+					}
+					uncommittedCancelCalls++;
+					return "cancelled";
+				},
+				close: async () => {
+					closed = true;
+				},
+			}),
+			runner: async (command, runOptions) => {
+				commands.push([...command]);
+				if (command[0] === "systemctl" && command.includes("restart") && command.includes("gajaeway-broker.service")) {
+					const signal = runOptions?.signal;
+					if (signal === undefined) throw new Error("missing broker restart timeout signal");
+					return new Promise<number>((_, reject) => {
+						const supersede = () =>
+							drainController.abort(new Error("gateway restart drain was superseded by an owner restart"));
+						const onAbort = () => {
+							if (timing === "timeout") supersede();
+							else supersedeTimer = setTimeout(supersede, 10);
+							reject(signal.reason ?? new Error("broker restart timed out"));
+						};
+						if (signal.aborted) onAbort();
+						else signal.addEventListener("abort", onAbort, { once: true });
+					});
+				}
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		});
+		expect(commands).toEqual([["systemctl", "--user", "restart", "gajaeway-broker.service"]]);
+		expect(receipt.state).toBe("indeterminate");
+		expect(receipt.detail).toContain("handed off to an owner restart");
+		expect(receipt.detail).toContain("committed broker replacement remains fenced");
+		expect(receipt.detail).toContain("full-stack operator recovery");
+		const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(brokerStep?.result).toBe("failed");
+		expect(brokerStep?.detail).toContain("superseded");
+		expect(brokerStep?.exitStatus).toBeUndefined();
+		expect(brokerStep?.brokerRecoveryState).toBe("recovery_required");
+		expect(brokerStep?.detail).not.toContain("gjc pin restored");
+		expect(receipt.steps.slice(1).every((step) => step.result === "skipped")).toBe(true);
+		expect(receipt.steps.every((step) => step.result !== "ok")).toBe(true);
+		expect(transferOnlyCalls).toBe(1);
+		expect(uncommittedCancelCalls).toBe(0);
+		expect(closed).toBe(true);
+		expect(await readlink(layout.gjcCurrent)).toBe(newVersion);
+		const persisted = await readRestartReceipt(home);
+		expect(persisted?.state).toBe("indeterminate");
+		const persistedBroker = persisted?.steps.find((step) => step.label === "dev.gajaeway.broker");
+		expect(persistedBroker?.brokerRecoveryState).toBe("recovery_required");
+		expect(persistedBroker?.exitStatus).toBeUndefined();
+	} finally {
+		if (supersedeTimer !== undefined) clearTimeout(supersedeTimer);
+		if (previousPath === undefined) delete process.env.PATH;
+		else process.env.PATH = previousPath;
 		await cleanup();
 	}
 });

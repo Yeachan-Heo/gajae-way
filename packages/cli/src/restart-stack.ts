@@ -52,7 +52,8 @@ export interface RestartDrainLease {
 	assertActive(): Promise<void>;
 	/** Re-check terminal delivery acknowledgements without broker-dependent actor drain. */
 	assertTerminalDeliveries?(): Promise<void>;
-	cancel(): Promise<void>;
+	/** Injected test seams may return void; real gateway leases resolve cancelled or transferred. */
+	cancel(options?: { readonly transferOnly?: boolean }): Promise<"cancelled" | "transferred"> | Promise<void>;
 	close(): Promise<void>;
 }
 
@@ -76,9 +77,9 @@ export interface RestartStep {
 		readonly credentialNotice?: string;
 	};
 	detail?: string;
-	/** Broker recovery state: recovered (stop + restore succeeded), recovery_required (restore failed or not attempted), or not_attempted (conditions not met). */
-	brokerRecoveryState?: "recovered" | "recovery_required" | "not_attempted";
-	/** Reason for recovery state, if recovery_required or not_attempted. */
+	/** Broker outage required full-stack operator recovery while the restart drain remained fenced. */
+	brokerRecoveryState?: "recovery_required" | "not_attempted" | "recovered";
+	/** Reason the broker stopped outage needs operator recovery. */
 	brokerRecoveryReason?: string;
 }
 
@@ -114,7 +115,16 @@ export type CommandRunner = (
 	command: readonly string[],
 	options?: CommandRunnerOptions,
 ) => number | PromiseLike<number>;
-export type ServiceProbe = (label: string) => Promise<ServiceProcess | undefined>;
+export interface ServiceProbeStopped {
+	readonly status: "stopped";
+}
+export interface ServiceProbeUnknown {
+	readonly status: "unknown";
+	readonly reason: string;
+}
+export type ServiceProbeResult = ServiceProcess | ServiceProbeStopped | ServiceProbeUnknown;
+/** Returning `undefined` means probe evidence is unknown, never a confirmed stop. */
+export type ServiceProbe = (label: string) => Promise<ServiceProbeResult | undefined>;
 export type IsServiceInstalled = (label: string) => Promise<boolean>;
 
 interface RestartDrainOptions {
@@ -191,13 +201,6 @@ class CommandUnsettledError extends Error {
 	constructor(command: readonly string[]) {
 		super(`command did not exit after SIGKILL: ${command.join(" ")}`);
 		this.name = "CommandUnsettledError";
-	}
-}
-
-class RestartDrainRejectedError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "RestartDrainRejectedError";
 	}
 }
 
@@ -298,25 +301,44 @@ async function defaultCommandRunner(command: readonly string[], options?: Comman
 	return await waitForChildExit(child, command, options?.signal);
 }
 
-async function capture(
-	command: readonly string[],
-	timeoutMs = SYSTEMD_JOB_PROBE_TIMEOUT_MS,
-): Promise<string | undefined> {
-	const child = Bun.spawn([...command], {
-		stdin: "ignore",
-		stdout: "pipe",
-		stderr: "ignore",
-		env: { ...process.env, LC_ALL: "C" },
-	});
+type CaptureResult =
+	| { readonly kind: "ok"; readonly stdout: string; readonly stderr: string }
+	| {
+			readonly kind: "exit";
+			readonly exitStatus: number;
+			readonly stdout: string;
+			readonly stderr: string;
+	  }
+	| { readonly kind: "timed_out"; readonly reason: string }
+	| { readonly kind: "failed"; readonly reason: string };
+
+async function capture(command: readonly string[], timeoutMs = SYSTEMD_JOB_PROBE_TIMEOUT_MS): Promise<CaptureResult> {
 	const controller = new AbortController();
 	const timeout = setTimeout(() => controller.abort(), timeoutMs);
-	const output = new Response(child.stdout).text().catch(() => undefined);
 	try {
-		const status = await waitForChildExit(child, command, controller.signal);
-		const text = await output;
-		return status === 0 ? text : undefined;
-	} catch {
-		return undefined;
+		const child = Bun.spawn([...command], {
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const output = Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text()]).catch(
+			() => undefined,
+		);
+		try {
+			const status = await waitForChildExit(child, command, controller.signal);
+			const captured = await output;
+			if (captured === undefined) return { kind: "failed", reason: "could not read service manager output" };
+			const [out, err] = captured;
+			return status === 0
+				? { kind: "ok", stdout: out, stderr: err }
+				: { kind: "exit", exitStatus: status, stdout: out, stderr: err };
+		} catch (error) {
+			const reason = error instanceof Error ? error.message : String(error);
+			return error instanceof CommandTimedOutError ? { kind: "timed_out", reason } : { kind: "failed", reason };
+		}
+	} catch (error) {
+		return { kind: "failed", reason: error instanceof Error ? error.message : String(error) };
 	} finally {
 		clearTimeout(timeout);
 	}
@@ -359,7 +381,7 @@ async function timedSystemdCommand(command: readonly string[], timeoutMs: number
 
 async function systemdJobs(): Promise<SystemdJob[] | undefined> {
 	const output = await capture(["systemctl", "--user", "list-jobs", "--no-legend", "--no-pager"]);
-	return output === undefined ? undefined : parseSystemdJobs(output);
+	return output.kind === "ok" ? parseSystemdJobs(output.stdout) : undefined;
 }
 
 async function waitForSystemdServiceJobs(command: readonly string[]): Promise<boolean> {
@@ -384,19 +406,83 @@ async function waitForSystemdServiceJobs(command: readonly string[]): Promise<bo
 	}
 }
 
-/** Reads the current main PID directly from launchd or systemd. */
+function unknownProbe(reason: string): ServiceProbeUnknown {
+	return { status: "unknown", reason };
+}
+
+function classifyDarwinProbe(captured: CaptureResult): ServiceProbeResult {
+	if (captured.kind === "timed_out") return unknownProbe(`launchctl probe timed out: ${captured.reason}`);
+	if (captured.kind === "failed") return unknownProbe(`launchctl probe failed: ${captured.reason}`);
+	const output = `${captured.stdout}\n${captured.stderr}`;
+	if (captured.kind === "exit") {
+		if (/could not find service|service not found|no such process/i.test(output)) return { status: "stopped" };
+		return unknownProbe(`launchctl probe exited with status ${captured.exitStatus}: ${output.trim() || "no output"}`);
+	}
+	const pidLines = captured.stdout.split(/\r?\n/).filter((line) => /^\s*pid\s*=/.test(line));
+	if (pidLines.length > 0) {
+		if (pidLines.length !== 1) return unknownProbe("launchctl probe returned multiple pid entries");
+		const match = pidLines[0]?.match(/^\s*pid\s*=\s*(\d+);?\s*$/);
+		if (match === null || match === undefined) return unknownProbe("launchctl probe returned a malformed pid entry");
+		const pid = Number(match[1]);
+		if (!Number.isSafeInteger(pid) || pid < 0) return unknownProbe("launchctl probe returned an invalid pid");
+		return pid === 0 ? { status: "stopped" } : { pid };
+	}
+	if (/^\s*state\s*=\s*(?:not running|waiting|stopped)\s*$/m.test(captured.stdout)) return { status: "stopped" };
+	return unknownProbe(
+		`launchctl probe returned no running pid or explicit stopped state: ${captured.stdout.trim() || "empty output"}`,
+	);
+}
+
+function classifyLinuxProbe(captured: CaptureResult): ServiceProbeResult {
+	if (captured.kind === "timed_out") return unknownProbe(`systemctl probe timed out: ${captured.reason}`);
+	if (captured.kind === "failed") return unknownProbe(`systemctl probe failed: ${captured.reason}`);
+	if (captured.kind === "exit")
+		return unknownProbe(
+			`systemctl probe exited with status ${captured.exitStatus}: ${(captured.stderr || captured.stdout).trim() || "no output"}`,
+		);
+	const raw = captured.stdout.trim();
+	if (!/^\d+$/.test(raw)) return unknownProbe(`systemctl probe returned invalid MainPID: ${raw || "empty output"}`);
+	const pid = Number(raw);
+	if (!Number.isSafeInteger(pid)) return unknownProbe(`systemctl probe returned invalid MainPID: ${raw}`);
+	return pid === 0 ? { status: "stopped" } : { pid };
+}
+
+type NormalizedServiceProbe =
+	| { readonly kind: "running"; readonly pid: number }
+	| { readonly kind: "stopped" }
+	| { readonly kind: "unknown"; readonly reason: string };
+
+function serviceProbePid(result: ServiceProbeResult | undefined): number | undefined {
+	if (result === undefined || !("pid" in result)) return undefined;
+	return Number.isSafeInteger(result.pid) && result.pid > 0 ? result.pid : undefined;
+}
+
+function isServicePositivelyStopped(result: ServiceProbeResult | undefined): boolean {
+	return result !== undefined && "status" in result && result.status === "stopped";
+}
+
+function normalizeServiceProbe(result: ServiceProbeResult | undefined): NormalizedServiceProbe {
+	if (result === undefined) return { kind: "unknown", reason: "service manager probe returned no result" };
+	if ("pid" in result) {
+		const pid = serviceProbePid(result);
+		return pid === undefined
+			? { kind: "unknown", reason: `service manager returned invalid pid: ${String(result.pid)}` }
+			: { kind: "running", pid };
+	}
+	if (result.status === "stopped") return { kind: "stopped" };
+	return { kind: "unknown", reason: result.reason || "service manager probe was unavailable" };
+}
+
+/** Reads the current main PID directly from launchd or systemd, distinguishing a confirmed stop from unavailable evidence. */
 export function defaultServiceProbe(platform: ServicePlatform, uid = process.getuid?.() ?? 0): ServiceProbe {
 	return async (label) => {
 		const spec = serviceSpecs().find((candidate) => candidate.label === label);
 		if (spec === undefined) throw new Error(`unknown service label: ${label}`);
-		const shown =
+		const captured =
 			platform === "darwin"
 				? await capture(["launchctl", "print", `gui/${uid}/${label}`])
 				: await capture(["systemctl", "--user", "show", "-p", "MainPID", "--value", systemdUnitName(spec)]);
-		const rawPid = platform === "darwin" ? shown?.match(/^\s*pid = (\d+);?\s*$/m)?.[1] : shown?.trim();
-		const pid = rawPid === undefined ? undefined : Number(rawPid);
-		if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return undefined;
-		return { pid };
+		return platform === "darwin" ? classifyDarwinProbe(captured) : classifyLinuxProbe(captured);
 	};
 }
 
@@ -514,16 +600,18 @@ async function prepareGatewayRestartDrain(
 			if (result.ready !== true || result.drained !== true)
 				throw new Error("gateway did not confirm terminal delivery acknowledgements");
 		},
-		cancel: async () => {
-			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>("gateway.restart.cancel", {
-				restartId,
-			});
-			if (result.cancelled !== true)
-				throw new Error(
-					result.transferred === true
-						? "gateway transferred the restart drain to an owner restart"
-						: "gateway did not confirm restart-drain cancellation",
-				);
+		cancel: async (cancelOptions) => {
+			const result = await client.request<{ cancelled?: unknown; transferred?: unknown }>(
+				cancelOptions?.transferOnly ? "gateway.restart.transfer" : "gateway.restart.cancel",
+				{ restartId },
+			);
+			if (cancelOptions?.transferOnly) {
+				if (result.transferred !== true) throw new Error("gateway did not confirm restart-drain ownership transfer");
+				return "transferred";
+			}
+			if (result.cancelled === true) return "cancelled";
+			if (result.transferred === true) return "transferred";
+			throw new Error("gateway did not confirm restart-drain cancellation");
 		},
 		close: async () => {
 			offSuperseded();
@@ -576,10 +664,16 @@ const SERVICE_LEASES: Partial<Record<string, LeaseName>> = {
 	"adapter-telegram": "adapter-telegram",
 };
 
-function serviceStopCommand(platform: ServicePlatform, uid: number | undefined): readonly string[] {
-	if (platform === "linux") return ["systemctl", "--user", "stop", BROKER_UNIT];
+function serviceStopCommand(
+	platform: ServicePlatform,
+	uid: number | undefined,
+	label = "dev.gajaeway.broker",
+): readonly string[] {
+	const spec = serviceSpecs().find((candidate) => candidate.label === label);
+	if (spec === undefined) throw new Error(`unknown service label: ${label}`);
+	if (platform === "linux") return ["systemctl", "--user", "stop", systemdUnitName(spec)];
 	const target = uid ?? process.getuid?.() ?? 0;
-	return ["launchctl", "bootout", `gui/${target}/dev.gajaeway.broker`];
+	return ["launchctl", "bootout", `gui/${target}/${label}`];
 }
 
 function serviceBootstrapCommand(
@@ -670,8 +764,9 @@ async function validateBrokerProvisionPaths(
 }
 /**
  * Runs the ordered restart, verifying each service before the next command,
- * and persists the receipt after every transition. The first service that is
- * stale or missing aborts the remainder.
+ * and persists the receipt after every transition. Once an update stops the
+ * broker, replace the whole stack or stop the unverified gateway; never resume
+ * an old gateway against a partially replaced broker.
  */
 export async function runRestartStack(options: RunRestartOptions): Promise<RestartReceipt> {
 	let lease: Lease;
@@ -685,16 +780,44 @@ export async function runRestartStack(options: RunRestartOptions): Promise<Resta
 	}
 	let preparedDrain: { readonly lease: RestartDrainLease; readonly receipt: RestartReceipt } | undefined;
 	let receipt: RestartReceipt | undefined;
+	const mutation = { brokerMutated: false, gatewayVerified: false, managerUnsettled: false };
 	try {
-		receipt = await runRestartStackWithLease(options, (drain, preparedReceipt) => {
-			preparedDrain = { lease: drain, receipt: preparedReceipt };
-		});
+		receipt = await runRestartStackWithLease(
+			options,
+			(drain, preparedReceipt) => {
+				preparedDrain = { lease: drain, receipt: preparedReceipt };
+			},
+			mutation,
+		);
 		return receipt;
+	} catch (error) {
+		const completedReceipt = receipt ?? preparedDrain?.receipt;
+		if (completedReceipt !== undefined && mutation.brokerMutated && !mutation.gatewayVerified) {
+			markBrokerRecoveryRequired(
+				completedReceipt,
+				error instanceof Error ? error.message : String(error),
+				options.now ?? Date.now,
+			);
+			try {
+				await writeReceipt(options.home, completedReceipt);
+			} catch (persistError) {
+				console.error(
+					`restart-stack indeterminate receipt persistence failed id=${options.id} detail=${persistError instanceof Error ? persistError.message : String(persistError)}`,
+				);
+			}
+		}
+		throw error;
 	} finally {
 		try {
 			const completedReceipt = receipt ?? preparedDrain?.receipt;
 			if (completedReceipt !== undefined) {
-				await releaseRestartDrain(preparedDrain?.lease, completedReceipt, options.id, options);
+				await releaseRestartDrain(
+					preparedDrain?.lease,
+					completedReceipt,
+					options.id,
+					options,
+					mutation.managerUnsettled,
+				);
 				if (receipt !== undefined && completedReceipt.state === "running") {
 					completedReceipt.state = "ok";
 					completedReceipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
@@ -713,6 +836,65 @@ export interface RecoverRestartStackOptions {
 	readonly confirmServiceManagerSettled: boolean;
 }
 
+function legacyStoppedBrokerFailure(receipt: RestartReceipt, brokerStep: RestartStep | undefined): boolean {
+	if (receipt.state !== "failed" || brokerStep === undefined || brokerStep.result !== "failed") return false;
+	if (brokerStep.brokerRecoveryState !== "not_attempted") return false;
+	const detail = `${brokerStep.detail ?? ""}\n${receipt.detail ?? ""}`;
+	return detail.includes("broker left stopped") || brokerStep.agentSync?.error === "broker_agent_unrecoverable";
+}
+
+function brokerRecoveryMarker(receipt: RestartReceipt): boolean {
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	return (
+		brokerStep?.brokerRecoveryState === "recovery_required" ||
+		brokerStep?.brokerRecoveryState === "recovered" ||
+		legacyStoppedBrokerFailure(receipt, brokerStep)
+	);
+}
+
+function gatewayVerified(receipt: RestartReceipt): boolean {
+	return receipt.steps.some((step) => step.label === "dev.gajaeway.gateway" && step.result === "ok");
+}
+
+function verifiedBrokerSyncWarning(receipt: RestartReceipt): boolean {
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	return (
+		brokerStep?.result === "ok" &&
+		brokerStep.agentSync?.error !== undefined &&
+		gatewayVerified(receipt) &&
+		receipt.steps.every((step) => step.result === "ok" || step.result === "skipped")
+	);
+}
+
+function brokerRecoveryRequired(receipt: RestartReceipt): boolean {
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	const explicitRecovery = brokerRecoveryMarker(receipt);
+	const preparedBroker = receipt.drainPrepared === true && brokerStep !== undefined && brokerStep.result !== "skipped";
+	// Match the gateway classifier: only a finalized failed/stale receipt with a
+	// terminal failed/stale broker step and no explicit marker is uncommitted.
+	const finalizedUncommittedFailure =
+		(receipt.state === "failed" || receipt.state === "stale") &&
+		(brokerStep?.result === "failed" || brokerStep?.result === "stale") &&
+		!explicitRecovery;
+	return (explicitRecovery || (preparedBroker && !finalizedUncommittedFailure)) && !gatewayVerified(receipt);
+}
+
+function assertBrokerRecoveryNotPending(receipt: RestartReceipt | undefined): void {
+	if (receipt === undefined) return;
+	const inProgressRecovery =
+		(receipt.state === "running" || receipt.state === "indeterminate") && brokerRecoveryRequired(receipt);
+	// Legacy/base finalized receipts can still document a required full-stack
+	// recovery; preserve their marker until the explicit recovery path clears it.
+	const legacyFinalizedRecovery =
+		(receipt.state === "failed" || receipt.state === "stale") &&
+		brokerRecoveryMarker(receipt) &&
+		!gatewayVerified(receipt);
+	if (inProgressRecovery || legacyFinalizedRecovery)
+		throw new Error(`restart-stack ${receipt.id}: full-stack broker recovery is required before another restart`);
+	if (receipt.drainReleasePending === true)
+		throw new Error(`restart-stack ${receipt.id}: restart drain remains held; recover it before another restart`);
+}
+
 /** Clears a persisted restart fence only after an operator confirms the manager has no work in flight. */
 export async function recoverRestartStack(options: RecoverRestartStackOptions): Promise<RestartReceipt> {
 	if (!options.confirmServiceManagerSettled)
@@ -720,11 +902,23 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 	const lease = await acquireLease(options.home, "update");
 	try {
 		const receipt = await readRestartReceipt(options.home);
+		const finalizedRecovery =
+			receipt !== undefined &&
+			(receipt.state === "failed" || receipt.state === "stale") &&
+			brokerRecoveryMarker(receipt) &&
+			!gatewayVerified(receipt);
+		const pendingRelease = receipt?.drainReleasePending === true;
 		if (
 			receipt === undefined ||
-			(receipt.state !== "running" && receipt.state !== "indeterminate" && receipt.drainReleasePending !== true)
+			(receipt.state !== "running" && receipt.state !== "indeterminate" && !finalizedRecovery && !pendingRelease)
 		)
 			throw new Error("restart-stack has no interrupted, indeterminate, or pending-release drain to recover");
+		// The last receipt write can predate a successful broker stop/start. An
+		// interrupted prepared broker step cannot prove the old gateway is safe.
+		const recoveryRequired = brokerRecoveryRequired(receipt);
+		const recoveryError =
+			"full-stack broker recovery requires stopping the unverified gateway before releasing its drain";
+		if (recoveryRequired && (await leaseHeld(options.home, "gateway"))) throw new Error(recoveryError);
 		if (receipt.platform === "linux") {
 			const jobs = await systemdJobs();
 			if (jobs === undefined) throw new Error("could not verify systemd jobs; restart drain remains held");
@@ -747,6 +941,7 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		}
 		if (client !== undefined) {
 			try {
+				if (recoveryRequired) throw new Error(recoveryError);
 				const result = await client.request<{ cancelled: boolean }>("gateway.restart.cancel", {
 					restartId: receipt.id,
 				});
@@ -763,11 +958,16 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 		delete receipt.drainReleasePending;
 		receipt.finishedAt = new Date().toISOString();
 		receipt.detail = "operator recovered after confirming the service manager has no operation in flight";
-		for (const step of receipt.steps)
+		for (const step of receipt.steps) {
+			if (step.label === "dev.gajaeway.broker" && step.brokerRecoveryState !== undefined) {
+				delete step.brokerRecoveryState;
+				delete step.brokerRecoveryReason;
+			}
 			if (step.result === "pending") {
 				step.result = "skipped";
 				step.detail = "not run; restart sequence was recovered by the operator";
 			}
+		}
 		await writeReceipt(options.home, receipt);
 		return receipt;
 	} finally {
@@ -775,9 +975,24 @@ export async function recoverRestartStack(options: RecoverRestartStackOptions): 
 	}
 }
 
+function markBrokerRecoveryRequired(receipt: RestartReceipt, reason: string, now: () => number): void {
+	const context = receipt.detail ?? reason;
+	receipt.state = "indeterminate";
+	receipt.finishedAt = new Date(now()).toISOString();
+	receipt.detail = context.includes("full-stack operator recovery")
+		? context
+		: `${context}; old gateway drain retained; full-stack operator recovery is required because the broker may have stopped before the replacement gateway verified`;
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	if (brokerStep !== undefined) {
+		brokerStep.brokerRecoveryState = "recovery_required";
+		brokerStep.brokerRecoveryReason ??= reason;
+	}
+}
+
 async function runRestartStackWithLease(
 	options: RunRestartOptions,
 	onDrainPrepared: (drain: RestartDrainLease, receipt: RestartReceipt) => void,
+	mutation: { brokerMutated: boolean; gatewayVerified: boolean; managerUnsettled: boolean },
 ): Promise<RestartReceipt> {
 	const platform = options.platform ?? currentPlatform();
 	const runner = options.runner ?? defaultCommandRunner;
@@ -809,10 +1024,11 @@ async function runRestartStackWithLease(
 	const originalPids = new Map<string, number | undefined>();
 	for (const spec of restartOrder(platform)) {
 		if (SERVICE_LEASES[spec.id] === undefined && (await isInstalled(spec.label)))
-			originalPids.set(spec.label, (await probe(spec.label))?.pid);
+			originalPids.set(spec.label, serviceProbePid(await probe(spec.label)));
 	}
 
 	const existing = await readRestartReceipt(options.home);
+	assertBrokerRecoveryNotPending(existing);
 	if (existing?.id === options.id && existing.state !== "queued")
 		throw new Error(`restart-stack ${options.id}: receipt is ${existing.state}; refusing to start worker`);
 	const receipt =
@@ -848,100 +1064,130 @@ async function runRestartStackWithLease(
 		onDrainPrepared(restartDrain, receipt);
 		await writeReceipt(options.home, receipt);
 	}
-	let gatewayRestarted = false;
-	let skipDrainRpcAssert = false;
-	const assertRestartDrain = async (): Promise<void> => {
-		if (restartDrain?.superseded.aborted)
-			throw restartDrain.superseded.reason instanceof Error
-				? restartDrain.superseded.reason
-				: new Error("gateway restart drain was superseded");
-		try {
-			if (restartDrain !== undefined && !gatewayRestarted && !skipDrainRpcAssert) await restartDrain.assertActive();
-		} catch (error) {
-			// Prepare rejects as soon as an owner is pending, before the gateway
-			// sends its superseded event. Yield via cancel() without starting recovery.
-			if (
-				error instanceof ProtocolError &&
-				error.code === "verb_failed" &&
-				error.message === "restart drain is being superseded by an owner restart"
-			)
-				throw error;
-			throw new RestartDrainRejectedError(error instanceof Error ? error.message : String(error));
-		}
+	const assertNotSuperseded = (): void => {
 		if (restartDrain?.superseded.aborted)
 			throw restartDrain.superseded.reason instanceof Error
 				? restartDrain.superseded.reason
 				: new Error("gateway restart drain was superseded");
 	};
+	/** A successful update stop commits us to replacement, not another broker-dependent drain RPC. */
+	let brokerStopSucceeded = false;
+	/** A timeout can mutate the broker without providing accepted stop evidence. */
+	let brokerStopMayHaveMutated = false;
+	const assertRestartDrain = async (): Promise<void> => {
+		assertNotSuperseded();
+		try {
+			if (restartDrain !== undefined && !brokerStopMayHaveMutated && !mutation.gatewayVerified)
+				await restartDrain.assertActive();
+		} catch (error) {
+			assertNotSuperseded();
+			throw error instanceof Error ? error : new Error(String(error));
+		}
+		assertNotSuperseded();
+	};
 	const assertRestartTerminalDeliveries = async (): Promise<void> => {
-		if (restartDrain?.superseded.aborted)
-			throw restartDrain.superseded.reason instanceof Error
-				? restartDrain.superseded.reason
-				: new Error("gateway restart drain was superseded");
+		assertNotSuperseded();
 		try {
 			if (restartDrain !== undefined) {
 				const check = restartDrain.assertTerminalDeliveries;
-				if (check === undefined)
-					throw new Error("gateway restart drain does not support terminal delivery acknowledgement checks");
+				if (check === undefined) return;
 				await check.call(restartDrain);
 			}
 		} catch (error) {
+			assertNotSuperseded();
 			if (
 				error instanceof ProtocolError &&
 				error.code === "verb_failed" &&
 				error.message === "restart drain is being superseded by an owner restart"
 			)
 				throw error;
-			throw new RestartDrainRejectedError(error instanceof Error ? error.message : String(error));
+			throw error instanceof Error ? error : new Error(String(error));
 		}
-		if (restartDrain?.superseded.aborted)
-			throw restartDrain.superseded.reason instanceof Error
-				? restartDrain.superseded.reason
-				: new Error("gateway restart drain was superseded");
+		assertNotSuperseded();
 	};
-	const runSettledCommand = async (command: readonly string[]): Promise<number> => {
+	type ServiceCommandOutcome =
+		| { readonly kind: "exited"; readonly status: number }
+		| {
+				readonly kind: "timed_out";
+				readonly settledByJobs: boolean;
+				readonly status?: number;
+				readonly reason: string;
+		  };
+	const acceptedExit = (outcome: ServiceCommandOutcome): outcome is { readonly kind: "exited"; readonly status: 0 } =>
+		outcome.kind === "exited" && outcome.status === 0;
+	const describeCommandFailure = (command: readonly string[], outcome: ServiceCommandOutcome): string =>
+		outcome.kind === "exited"
+			? `${command.join(" ")} exited with status ${outcome.status}`
+			: `${command.join(" ")} timed out${outcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted exit: ${outcome.reason}`;
+	const runSettledCommand = async (
+		command: readonly string[],
+		onTimedOut?: () => Promise<void>,
+	): Promise<ServiceCommandOutcome> => {
 		const controller = new AbortController();
 		let timedOut = false;
 		const timeout = setTimeout(() => {
 			timedOut = true;
 			controller.abort();
 		}, commandTimeoutMs);
-		let status: number;
+		let status: number | undefined;
+		let failure: unknown;
 		try {
 			status = await runner(command, { signal: controller.signal });
 		} catch (error) {
-			if (!timedOut) throw error;
-			if (platform === "linux" && isSystemdServiceOperation(command)) {
+			failure = error;
+		} finally {
+			clearTimeout(timeout);
+		}
+		if (!timedOut) {
+			if (failure !== undefined) throw failure;
+			return { kind: "exited", status: status as number };
+		}
+		// Persist possible mutation before manager settlement or supersession can
+		// interrupt processing. Empty/cancelled jobs cannot prove no stop occurred.
+		await onTimedOut?.();
+		const reason =
+			failure instanceof Error
+				? failure.message
+				: `command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`;
+		if (platform === "linux" && isSystemdServiceOperation(command)) {
+			if (failure !== undefined) {
 				if (!(await waitForSystemdServiceJobs(command)))
 					throw new RestartOperationIndeterminateError(
 						`systemd operation did not settle after command timeout: ${command.join(" ")}`,
 					);
-				status = 0;
-			} else if (platform === "darwin" && command[0] === "launchctl") {
-				throw new RestartOperationIndeterminateError(
-					`launchd operation could not be confirmed after command timeout: ${command.join(" ")}`,
-				);
-			} else if (error instanceof CommandUnsettledError) {
-				throw new RestartOperationIndeterminateError(error.message);
-			} else throw new Error(`command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`);
-		} finally {
-			clearTimeout(timeout);
+				return { kind: "timed_out", settledByJobs: true, reason };
+			}
+			return { kind: "timed_out", settledByJobs: false, status, reason };
 		}
-		return status;
+		if (platform === "darwin" && command[0] === "launchctl") {
+			throw new RestartOperationIndeterminateError(
+				`launchd operation could not be confirmed after command timeout: ${command.join(" ")}`,
+			);
+		}
+		if (failure instanceof CommandUnsettledError) throw new RestartOperationIndeterminateError(failure.message);
+		throw new Error(`command timed out after ${commandTimeoutMs}ms: ${command.join(" ")}`);
 	};
 	const runServiceCommand = async (
 		command: readonly string[],
-		_runOptions?: { readonly allowFailure?: boolean },
-	): Promise<number> => {
+		runOptions?: {
+			readonly allowFailure?: boolean;
+			readonly afterSettled?: (outcome: ServiceCommandOutcome) => void | Promise<void>;
+			readonly onTimedOut?: () => Promise<void>;
+		},
+	): Promise<ServiceCommandOutcome> => {
 		await assertRestartDrain();
-		const status = await runSettledCommand(command);
+		let outcome: ServiceCommandOutcome;
+		try {
+			outcome = await runSettledCommand(command, runOptions?.onTimedOut);
+		} catch (error) {
+			if (error instanceof RestartOperationIndeterminateError) mutation.managerUnsettled = true;
+			throw error;
+		}
+		await runOptions?.afterSettled?.(outcome);
 		// Keep the lease until the manager command settles; a pending owner restart
 		// can then take over without racing the operation already in flight.
-		if (restartDrain?.superseded.aborted)
-			throw restartDrain.superseded.reason instanceof Error
-				? restartDrain.superseded.reason
-				: new Error("gateway restart drain was superseded");
-		return status;
+		assertNotSuperseded();
+		return outcome;
 	};
 	if (installedBinDir !== undefined) {
 		try {
@@ -952,7 +1198,14 @@ async function runRestartStackWithLease(
 				env,
 				...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
 				...(options.unitDir === undefined ? {} : { unitDir: options.unitDir }),
-				run: runServiceCommand,
+				run: async (command) => {
+					const outcome = await runServiceCommand(command);
+					if (outcome.kind !== "exited")
+						throw new RestartOperationIndeterminateError(
+							`stale service command timed out without an accepted exit: ${command.join(" ")}: ${outcome.reason}`,
+						);
+					return outcome.status;
+				},
 			});
 		} catch (error) {
 			receipt.state = error instanceof RestartOperationIndeterminateError ? "indeterminate" : "failed";
@@ -967,16 +1220,9 @@ async function runRestartStackWithLease(
 	let gatewayRestartAttempted = false;
 	let pinFlippedVersion: string | undefined;
 	let previousPinVersion: string | undefined;
-	/** True once the broker step's start command for the new broker has succeeded. */
-	let brokerStepStartedNewBroker = false;
-	/** True once the broker stop command for an update has succeeded. */
-	let brokerStopSucceeded = false;
-	/** Drain error that occurred after broker stop (used to decide on recovery). */
-	let drainRejectionError: RestartDrainRejectedError | undefined;
-	/** Only a recovered broker failure keeps the remaining stack steps runnable. */
-	let skipRemainingSteps = false;
-	/** A recovered broker step still leaves the restart receipt failed at the end. */
-	let brokerRecoveredContinuation = false;
+	/** Accepted or timed-out broker starts may commit replacement before verification. */
+	let brokerReplacementMayHaveStarted = false;
+	let replacementHalted = false;
 
 	// Flip the gjc pin before broker restart if deferred (issue #876).
 	// After an update whose drain failed, binaries and release manifest are new but gjc/current is old.
@@ -1038,335 +1284,430 @@ async function runRestartStackWithLease(
 		}
 	}
 
-	for (const step of receipt.steps) {
-		if (skipRemainingSteps) {
-			step.result = "skipped";
-			continue;
-		}
-		try {
-			const brokerManifestPath = homeLayout(options.home).brokerProvisionManifest;
-			const brokerManifest =
-				step.label === "dev.gajaeway.broker" ? await readBrokerProvisionManifestState(brokerManifestPath) : undefined;
-			if (step.label === "dev.gajaeway.broker" && brokerManifest?.exists === false) {
+	try {
+		for (const step of receipt.steps) {
+			if (restartDrain?.superseded.aborted) {
+				if (receipt.state !== "failed" && receipt.state !== "stale") receipt.state = "indeterminate";
+				receipt.detail ??= "gateway restart drain was superseded by an owner restart";
+				if (brokerStopMayHaveMutated && !mutation.gatewayVerified)
+					markBrokerRecoveryRequired(receipt, receipt.detail, now);
+			}
+			// A failed dependent must not strand the old gateway after a committed
+			// broker replacement. Preserve the failure while finishing the stack.
+			if (
+				restartDrain?.superseded.aborted ||
+				replacementHalted ||
+				(receipt.state !== "running" && !brokerStopSucceeded)
+			) {
 				step.result = "skipped";
-				step.detail = "broker agent is not provisioned";
-				await writeReceipt(options.home, receipt);
 				continue;
 			}
-			const installed = await isInstalled(step.label);
-			if (!installed) {
-				step.result = "skipped";
-				step.detail = "service is not installed";
-				await writeReceipt(options.home, receipt);
-				continue;
-			}
-			// An installed unit can still be unable to start: an adapter whose
-			// `adapter-<platform>.json` is absent exits on the credential read, and
-			// launchd KeepAlive turns that into a crash loop. Skip it the same way an
-			// uninstalled service is skipped — the rule `gajaeway update` already
-			// applies when it renders adapter units — so one unconfigured adapter
-			// cannot abort the rest of the sequence.
-			const adapterSpec = serviceSpecs().find((candidate) => candidate.label === step.label);
-			const adapterConfig = adapterSpec === undefined ? undefined : adapterConfigPath(options.home, adapterSpec.id);
-			if (adapterConfig !== undefined && !(await Bun.file(adapterConfig).exists())) {
-				step.result = "skipped";
-				step.detail = "adapter is not configured";
-				await writeReceipt(options.home, receipt);
-				continue;
-			}
-
-			const legacyBrokerMigration = brokerManifest?.version === 2;
-			if (step.label === "dev.gajaeway.broker" && (receipt.trigger === "update" || legacyBrokerMigration)) {
-				const provisionPaths = await validateBrokerProvisionPaths(brokerManifest);
-				if ((brokerManifest?.version === 2 || brokerManifest?.version === 3) && provisionPaths === undefined) {
-					throw new Error(
-						`broker manifest version ${brokerManifest.version} is missing a valid source and dataSource; restore the manifest or run \`gajaeway setup --broker-agent --from <dir>\` before provisioning`,
-					);
+			try {
+				const brokerManifestPath = homeLayout(options.home).brokerProvisionManifest;
+				const brokerManifest =
+					step.label === "dev.gajaeway.broker" ? await readBrokerProvisionManifestState(brokerManifestPath) : undefined;
+				if (step.label === "dev.gajaeway.broker" && brokerManifest?.exists === false) {
+					step.result = "skipped";
+					step.detail = "broker agent is not provisioned";
+					await writeReceipt(options.home, receipt);
+					continue;
 				}
-				const stopCommand = serviceStopCommand(platform, options.uid);
-				const stopStatus = await runServiceCommand(stopCommand);
-				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
-					throw new Error(`${stopCommand.join(" ")} exited with status ${stopStatus}`);
-				// An absent launchd job permits normal provisioning, but a failed
-				// bootout is not evidence that this update stopped the broker.
-				brokerStopSucceeded = stopStatus === 0;
-
-				const provisionCommand = [
-					join(binDir, "gajaeway-gateway"),
-					"broker-agent",
-					"provision",
-					"--mode",
-					"update",
-					...(provisionPaths === undefined
-						? []
-						: ["--from", provisionPaths.source, "--data-source", provisionPaths.dataSource]),
-					"--lease-wait-ms",
-					"35000",
-				];
-				const provisionStatus = await runServiceCommand(provisionCommand);
-				step.agentSync = {
-					command: provisionCommand,
-					exitStatus: provisionStatus,
-					...(provisionStatus === 1 || provisionStatus === 3
-						? { error: `broker-agent provision exited with status ${provisionStatus}` }
-						: provisionStatus === 4
-							? { error: "broker_agent_unrecoverable" }
-							: {}),
-				};
-				const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
-				const provisionedProviders = currentManifest.filteredProviders;
-				const previouslyPending =
-					brokerManifest?.filteredProviders !== undefined && brokerManifest.filteredProvidersNotified !== true;
-				if (
-					(provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) &&
-					provisionedProviders !== undefined &&
-					provisionedProviders.length > 0 &&
-					(currentManifest.genId !== brokerManifest?.genId ||
-						currentManifest.filteredProvidersNotified !== true ||
-						previouslyPending)
-				) {
-					const notice = formatBrokerCredentialWarning(
-						provisionedProviders,
-						currentManifest.agentDir ?? homeLayout(options.home).brokerAgentDir,
-					);
-					if (notice !== undefined) {
-						step.agentSync = { ...step.agentSync, credentialNotice: notice };
-						console.warn(notice);
-					}
+				const installed = await isInstalled(step.label);
+				if (!installed) {
+					step.result = "skipped";
+					step.detail = "service is not installed";
+					await writeReceipt(options.home, receipt);
+					continue;
 				}
-				const startBroker = async (): Promise<void> => {
-					const startCommand = serviceBootstrapCommand(options, platform, step.label);
-					step.command = startCommand;
-					issuedAt = now();
-					const startStatus = await runServiceCommand(startCommand);
-					step.exitStatus = startStatus;
-					if (startStatus !== 0) {
-						step.result = "failed";
-						step.detail = `${startCommand.join(" ")} exited with status ${startStatus}`;
-					} else {
-						// The new broker start command succeeded; every later step runs on
-						// the flipped pin, so the pin must not roll back (#876).
-						brokerStepStartedNewBroker = true;
-						await verifyStep(step, issuedAt);
+				// An installed unit can still be unable to start: an adapter whose
+				// `adapter-<platform>.json` is absent exits on the credential read, and
+				// launchd KeepAlive turns that into a crash loop. Skip it the same way an
+				// uninstalled service is skipped — the rule `gajaeway update` already
+				// applies when it renders adapter units — so one unconfigured adapter
+				// cannot abort the rest of the sequence.
+				const adapterSpec = serviceSpecs().find((candidate) => candidate.label === step.label);
+				const adapterConfig = adapterSpec === undefined ? undefined : adapterConfigPath(options.home, adapterSpec.id);
+				if (adapterConfig !== undefined && !(await Bun.file(adapterConfig).exists())) {
+					step.result = "skipped";
+					step.detail = "adapter is not configured";
+					await writeReceipt(options.home, receipt);
+					continue;
+				}
+
+				const legacyBrokerMigration = brokerManifest?.version === 2;
+				if (step.label === "dev.gajaeway.broker" && (receipt.trigger === "update" || legacyBrokerMigration)) {
+					const provisionPaths = await validateBrokerProvisionPaths(brokerManifest);
+					if ((brokerManifest?.version === 2 || brokerManifest?.version === 3) && provisionPaths === undefined) {
+						throw new Error(
+							`broker manifest version ${brokerManifest.version} is missing a valid source and dataSource; restore the manifest or run \`gajaeway setup --broker-agent --from <dir>\` before provisioning`,
+						);
 					}
-				};
-				if (provisionStatus === 4) {
-					delete step.command;
-					step.exitStatus = 4;
-					step.result = "failed";
-					step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
-				} else if (provisionStatus === 0) {
-					await startBroker();
-				} else if (provisionStatus === 1 || provisionStatus === 3) {
-					// A preflight rejection or a successful rollback leaves an intact v3
-					// generation. Start it and let the broker host validate v3 and its
-					// database. Legacy v2 must stay stopped until it is migrated.
-					if (currentManifest.version === 3) {
+					const stopCommand = serviceStopCommand(platform, options.uid);
+					const stopOutcome = await runServiceCommand(stopCommand, {
+						afterSettled: (outcome) => {
+							mutation.managerUnsettled = false;
+							brokerStopSucceeded = acceptedExit(outcome);
+							if (brokerStopSucceeded) {
+								brokerStopMayHaveMutated = true;
+								mutation.brokerMutated = true;
+							}
+						},
+						onTimedOut: async () => {
+							brokerStopMayHaveMutated = true;
+							mutation.brokerMutated = true;
+							// A persistence failure must not enable handoff before job settlement.
+							mutation.managerUnsettled = true;
+							markBrokerRecoveryRequired(receipt, "initial broker stop timed out without accepted stop evidence", now);
+							await writeReceipt(options.home, receipt);
+						},
+					});
+					if (
+						!acceptedExit(stopOutcome) &&
+						!(platform === "darwin" && isServicePositivelyStopped(await probe(step.label)))
+					) {
+						throw new Error(
+							stopOutcome.kind === "exited"
+								? `${stopCommand.join(" ")} exited with status ${stopOutcome.status}`
+								: `${stopCommand.join(" ")} timed out${stopOutcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted stop: ${stopOutcome.reason}`,
+						);
+					}
+					// An absent launchd job permits normal provisioning, but a failed
+					// bootout is not evidence that this update stopped the broker.
+					if (!acceptedExit(stopOutcome)) brokerStopSucceeded = false;
+
+					const provisionCommand = [
+						join(binDir, "gajaeway-gateway"),
+						"broker-agent",
+						"provision",
+						"--mode",
+						"update",
+						...(provisionPaths === undefined
+							? []
+							: ["--from", provisionPaths.source, "--data-source", provisionPaths.dataSource]),
+						"--lease-wait-ms",
+						"35000",
+					];
+					const provisionOutcome = await runServiceCommand(provisionCommand, {
+						afterSettled: async (outcome) => {
+							if (outcome.kind !== "exited") return;
+							const status = outcome.status;
+							step.agentSync = {
+								command: provisionCommand,
+								exitStatus: status,
+								...(status === 1 || status === 3
+									? { error: `broker-agent provision exited with status ${status}` }
+									: status === 4
+										? { error: "broker_agent_unrecoverable" }
+										: {}),
+							};
+							if (status === 4) {
+								delete step.command;
+								step.exitStatus = 4;
+								step.result = "failed";
+								step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
+								// Provisioning can leave the broker stopped even after a rejected
+								// bootout. Persist that independent obligation before supersession
+								// can throw, without treating the stop as accepted mutation evidence.
+								markBrokerRecoveryRequired(receipt, step.detail, now);
+								await writeReceipt(options.home, receipt);
+							}
+						},
+					});
+					if (provisionOutcome.kind !== "exited")
+						throw new RestartOperationIndeterminateError(describeCommandFailure(provisionCommand, provisionOutcome));
+					const provisionStatus = provisionOutcome.status;
+					const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
+					const provisionedProviders = currentManifest.filteredProviders;
+					const previouslyPending =
+						brokerManifest?.filteredProviders !== undefined && brokerManifest.filteredProvidersNotified !== true;
+					if (
+						(provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) &&
+						provisionedProviders !== undefined &&
+						provisionedProviders.length > 0 &&
+						(currentManifest.genId !== brokerManifest?.genId ||
+							currentManifest.filteredProvidersNotified !== true ||
+							previouslyPending)
+					) {
+						const notice = formatBrokerCredentialWarning(
+							provisionedProviders,
+							currentManifest.agentDir ?? homeLayout(options.home).brokerAgentDir,
+						);
+						if (notice !== undefined) {
+							const agentSync = step.agentSync ?? { command: provisionCommand, exitStatus: provisionStatus };
+							step.agentSync = { ...agentSync, credentialNotice: notice };
+							console.warn(notice);
+						}
+					}
+					const startBroker = async (): Promise<void> => {
+						const startCommand = serviceBootstrapCommand(options, platform, step.label);
+						step.command = startCommand;
+						issuedAt = now();
+						const startOutcome = await runServiceCommand(startCommand, {
+							afterSettled: (outcome) => {
+								// A timeout cannot prove that the broker was not replaced. Commit
+								// rollback/fencing protection before supersession can interrupt us.
+								if (acceptedExit(outcome) || outcome.kind === "timed_out") {
+									brokerReplacementMayHaveStarted = true;
+									mutation.brokerMutated = true;
+								}
+							},
+						});
+						step.exitStatus = startOutcome.status;
+						const startRejected =
+							startOutcome.kind === "exited"
+								? startOutcome.status !== 0
+								: startOutcome.status !== undefined && startOutcome.status !== 0;
+						if (startRejected) {
+							step.result = "failed";
+							step.detail = describeCommandFailure(startCommand, startOutcome);
+						} else {
+							// A settled restart still needs positive process verification before
+							// it can claim the replacement broker started.
+							await verifyStep(step, issuedAt);
+							if (startOutcome.kind === "timed_out" && step.result !== "ok") {
+								step.detail = `${step.detail ?? "broker start verification failed"}; ${describeCommandFailure(startCommand, startOutcome)}`;
+							}
+						}
+					};
+					if (provisionStatus === 4) {
+						// Provisioning already marked the broker step failed with the
+						// unrecoverable status; do not attempt to start it.
+					} else if (provisionStatus === 0) {
 						await startBroker();
+					} else if (provisionStatus === 1 || provisionStatus === 3) {
+						// A preflight rejection or a successful rollback leaves an intact v3
+						// generation. Start it and let the broker host validate v3 and its
+						// database. Legacy v2 must stay stopped until it is migrated.
+						if (currentManifest.version === 3) {
+							await startBroker();
+						} else {
+							delete step.command;
+							step.exitStatus = provisionStatus;
+							step.result = "failed";
+							step.detail = `broker left stopped: broker-agent provision exited with status ${provisionStatus}; ${
+								currentManifest.version === 2
+									? "legacy v2 broker database was not migrated"
+									: "previous generation is not a validated v3 broker"
+							}`;
+						}
 					} else {
 						delete step.command;
 						step.exitStatus = provisionStatus;
 						step.result = "failed";
-						step.detail = `broker left stopped: broker-agent provision exited with status ${provisionStatus}; ${
-							currentManifest.version === 2
-								? "legacy v2 broker database was not migrated"
-								: "previous generation is not a validated v3 broker"
-						}`;
+						step.detail = `broker-agent provision exited with unexpected status ${provisionStatus}`;
 					}
 				} else {
-					delete step.command;
-					step.exitStatus = provisionStatus;
-					step.result = "failed";
-					step.detail = `broker-agent provision exited with unexpected status ${provisionStatus}`;
-				}
-			} else {
-				if (step.command !== undefined) {
-					if (skipDrainRpcAssert && step.label === "dev.gajaeway.gateway" && !gatewayRestarted)
-						await assertRestartTerminalDeliveries();
-					if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
-					issuedAt = now();
-					let command = step.command;
-					let status = await runServiceCommand(command);
-					if (status !== 0 && platform === "darwin" && (await probe(step.label)) === undefined) {
-						command = serviceBootstrapCommand(options, platform, step.label);
-						step.command = command;
+					let startTimeoutDetail: string | undefined;
+					if (step.command !== undefined) {
+						if (brokerStopMayHaveMutated && step.label === "dev.gajaeway.gateway" && !mutation.gatewayVerified)
+							await assertRestartTerminalDeliveries();
+						if (step.label === "dev.gajaeway.gateway") gatewayRestartAttempted = true;
+						const markBrokerStart = (outcome: ServiceCommandOutcome): void => {
+							if (step.label === "dev.gajaeway.broker" && (acceptedExit(outcome) || outcome.kind === "timed_out")) {
+								brokerReplacementMayHaveStarted = true;
+								mutation.brokerMutated = true;
+							}
+						};
 						issuedAt = now();
-						status = await runServiceCommand(command);
-					}
-					step.exitStatus = status;
-					if (status !== 0) {
-						step.result = "failed";
-						step.detail = `${command.join(" ")} exited with status ${status}`;
-					} else if (step.label === "dev.gajaeway.broker") {
-						// The broker start command succeeded; every later step runs on
-						// the flipped pin, so the pin must not roll back (#876, #883).
-						brokerStepStartedNewBroker = true;
-					}
-				}
-				if (step.result === "pending") await verifyStep(step, issuedAt);
-			}
-		} catch (error) {
-			step.result = "failed";
-			step.detail = error instanceof Error ? error.message : String(error);
-			if (error instanceof RestartOperationIndeterminateError) {
-				receipt.state = "indeterminate";
-				receipt.detail = step.detail;
-			}
-			// Track if this was a drain-rejection error (after broker stop, not supersession)
-			if (
-				step.label === "dev.gajaeway.broker" &&
-				receipt.trigger === "update" &&
-				brokerStopSucceeded &&
-				error instanceof RestartDrainRejectedError
-			) {
-				if (!restartDrain?.superseded.aborted) {
-					drainRejectionError = error;
-				}
-			}
-		}
-		if (step.label === "dev.gajaeway.gateway" && step.result === "ok") gatewayRestarted = true;
-		if (
-			gatewayRestartAttempted &&
-			step.label === "dev.gajaeway.gateway" &&
-			step.result !== "ok" &&
-			receipt.state !== "indeterminate"
-		) {
-			receipt.state = "indeterminate";
-			receipt.detail = `gateway restart did not verify; operator recovery is required: ${step.detail ?? "unknown outcome"}`;
-		}
-		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
-			receipt.state = step.result === "stale" ? "stale" : "failed";
-			const legacyBrokerAfterFailure =
-				step.label === "dev.gajaeway.broker" &&
-				(await readBrokerProvisionManifestState(homeLayout(options.home).brokerProvisionManifest)).version === 2;
-
-			// Restore the broker if it was successfully stopped but a drain-rejection occurred
-			// (from assertActive, not from superseded). Only restore if the new broker
-			// hasn't been started yet (#929). Only attempt recovery for drain-rejection errors,
-			// not for other command failures or superseded drains (#929).
-			if (
-				step.label === "dev.gajaeway.broker" &&
-				brokerStopSucceeded &&
-				!brokerStepStartedNewBroker &&
-				receipt.trigger === "update" &&
-				drainRejectionError &&
-				!legacyBrokerAfterFailure
-			) {
-				const originalFailure = step.detail;
-				step.brokerRecoveryState = "recovery_required";
-				step.brokerRecoveryReason = originalFailure;
-				try {
-					// Recovery launches the installed update's broker host, which checks
-					// gjc/current against its new release manifest, not the old pin.
-					// Skip the rejected drain assertion, but still wait for manager settlement.
-					const restoreCommand = serviceBootstrapCommand(options, platform, step.label);
-					const restoreIssuedAt = now();
-					const restoreStatus = await runSettledCommand(restoreCommand);
-					if (restoreStatus !== 0) {
-						step.detail = `${originalFailure}; broker restore failed: ${restoreCommand.join(" ")} exited with status ${restoreStatus}`;
-						step.brokerRecoveryState = "recovery_required";
-						step.brokerRecoveryReason = step.detail;
-					} else {
-						// A verification failure does not mean the new process stopped.
-						brokerStepStartedNewBroker = true;
-						let verifyError: string | undefined;
-						let restored: RestartStepResult | undefined;
-						try {
-							await verifyStep(step, restoreIssuedAt);
-							restored = step.result;
-						} catch (error) {
-							// Capture the thrown verify error (P3)
-							verifyError = error instanceof Error ? error.message : String(error);
+						let command = step.command;
+						let outcome = await runServiceCommand(command, { afterSettled: markBrokerStart });
+						if (
+							outcome.kind === "exited" &&
+							outcome.status !== 0 &&
+							platform === "darwin" &&
+							isServicePositivelyStopped(await probe(step.label))
+						) {
+							command = serviceBootstrapCommand(options, platform, step.label);
+							step.command = command;
+							issuedAt = now();
+							outcome = await runServiceCommand(command, { afterSettled: markBrokerStart });
 						}
-						// After verifyStep, step.result could be any RestartStepResult; check if restoration succeeded
-						if (restored === "ok") {
-							// Broker successfully restored and verified; mark it as recovered
-							step.result = "failed"; // Keep result as failed since the step failed initially
-							step.detail = `${originalFailure}; broker recovered and verified`;
-							step.brokerRecoveryState = "recovered";
-							delete step.brokerRecoveryReason;
-						} else {
-							// Restore succeeded but verification failed
+						step.exitStatus = outcome.status;
+						const rejected =
+							outcome.kind === "exited" ? outcome.status !== 0 : outcome.status !== undefined && outcome.status !== 0;
+						if (rejected) {
 							step.result = "failed";
-							const verifyMsg = verifyError ?? step.detail ?? "unknown reason";
-							step.detail = `${originalFailure}; broker restore verification failed: ${verifyMsg}`;
-							step.brokerRecoveryState = "recovery_required";
-							step.brokerRecoveryReason = step.detail;
+							step.detail = describeCommandFailure(command, outcome);
+						} else {
+							if (outcome.kind === "timed_out") startTimeoutDetail = describeCommandFailure(command, outcome);
 						}
 					}
-				} catch (restoreError) {
-					step.result = "failed";
-					step.detail = `${originalFailure}; broker restore error: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
-					step.brokerRecoveryState = "recovery_required";
-					step.brokerRecoveryReason = step.detail;
-					if (restoreError instanceof RestartOperationIndeterminateError) {
-						receipt.state = "indeterminate";
-						receipt.detail = step.detail;
+					if (step.result === "pending") await verifyStep(step, issuedAt);
+					if (startTimeoutDetail !== undefined && step.result !== "ok") {
+						step.detail = `${step.detail ?? "service start verification failed"}; ${startTimeoutDetail}`;
 					}
 				}
-			} else if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
-				// Broker step failed but conditions weren't met for recovery attempt
-				if (!brokerStopSucceeded) {
-					step.brokerRecoveryState = "not_attempted";
-					step.brokerRecoveryReason = "broker was not successfully stopped";
-				} else if (brokerStepStartedNewBroker) {
-					step.brokerRecoveryState = "not_attempted";
-					step.brokerRecoveryReason = "new broker was already started";
-				} else if (legacyBrokerAfterFailure) {
-					step.brokerRecoveryState = "recovery_required";
-					step.brokerRecoveryReason = "legacy v2 broker database was not migrated; broker left stopped";
-				} else if (!drainRejectionError) {
-					step.brokerRecoveryState = "not_attempted";
-					step.brokerRecoveryReason = "failure was not a drain-rejection error";
+			} catch (error) {
+				step.result = "failed";
+				step.detail = error instanceof Error ? error.message : String(error);
+				if (error instanceof RestartOperationIndeterminateError) {
+					receipt.state = "indeterminate";
+					receipt.detail ??= step.detail;
+					replacementHalted = true;
 				}
 			}
-
-			if (step.label === "dev.gajaeway.broker" && step.brokerRecoveryState === "recovered") {
-				// The new broker runs on the flipped pin. Leaving the old gateway
-				// beside it makes the stack unusable, so finish the remaining
-				// restarts without relying on the replaced gateway's drain RPC.
-				// Keep the receipt running until the gateway restarts so the new
-				// process inherits the durable drain fence at boot.
-				skipDrainRpcAssert = true;
-				brokerRecoveredContinuation = true;
-				receipt.state = "running";
-			} else {
-				skipRemainingSteps = true;
+			if (step.label === "dev.gajaeway.gateway" && step.result === "ok") mutation.gatewayVerified = true;
+			if (brokerStopSucceeded && step.agentSync?.error !== undefined && step.result === "ok") {
+				// Recoverable provisioning failures permit a coherent restart, but
+				// successful process verification must not erase the failed agent sync.
+				markBrokerRecoveryRequired(receipt, step.agentSync.error, now);
 			}
-
-			// Restore the pin only when the broker step failed before it started the
-			// new broker (stop, provision, or start command failure); once the
-			// start command succeeded the new broker runs on the flipped pin, so a
-			// later failure must not roll the pin back (#876).
 			if (
-				pinFlippedVersion !== undefined &&
-				previousPinVersion !== undefined &&
-				receipt.state === "failed" &&
-				step.label === "dev.gajaeway.broker" &&
-				!brokerStepStartedNewBroker
+				gatewayRestartAttempted &&
+				step.label === "dev.gajaeway.gateway" &&
+				step.result !== "ok" &&
+				receipt.state !== "indeterminate"
 			) {
-				try {
-					await flipGjcPin({ home: options.home, version: previousPinVersion });
-					if (step.detail !== undefined) {
-						step.detail = `${step.detail}; gjc pin restored to ${previousPinVersion}`;
-					}
-					pinFlippedVersion = undefined;
-				} catch (restoreError) {
-					if (step.detail !== undefined) {
-						step.detail = `${step.detail}; gjc pin restoration failed: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+				receipt.state = "indeterminate";
+				receipt.detail = `gateway restart did not verify; operator recovery is required: ${step.detail ?? "unknown outcome"}`;
+			}
+			if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
+				receipt.state = step.result === "stale" ? "stale" : "failed";
+				if (brokerStopSucceeded)
+					receipt.detail ??= `${step.detail ?? "service replacement failed"}; full-stack operator recovery is required`;
+
+				// Restore the pin only before replacement could have started and when
+				// the initial stop is not indeterminate. A rejected start after an
+				// accepted stop can roll back; timeouts cannot establish that safety (#876).
+				if (
+					pinFlippedVersion !== undefined &&
+					previousPinVersion !== undefined &&
+					receipt.state === "failed" &&
+					step.label === "dev.gajaeway.broker" &&
+					(!brokerStopMayHaveMutated || brokerStopSucceeded) &&
+					!brokerReplacementMayHaveStarted
+				) {
+					try {
+						await flipGjcPin({ home: options.home, version: previousPinVersion });
+						if (step.detail !== undefined) {
+							step.detail = `${step.detail}; gjc pin restored to ${previousPinVersion}`;
+						}
+						pinFlippedVersion = undefined;
+					} catch (restoreError) {
+						if (step.detail !== undefined) {
+							step.detail = `${step.detail}; gjc pin restoration failed: ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`;
+						}
 					}
 				}
+			}
+			if (
+				step.result !== "ok" &&
+				step.result !== "skipped" &&
+				!mutation.gatewayVerified &&
+				(brokerStopMayHaveMutated ||
+					(receipt.drainPrepared === true && brokerReplacementMayHaveStarted) ||
+					step.agentSync?.error === "broker_agent_unrecoverable")
+			) {
+				markBrokerRecoveryRequired(receipt, step.detail ?? receipt.detail ?? "unknown outcome", now);
+			}
+			if (
+				brokerStopMayHaveMutated &&
+				step.result !== "ok" &&
+				(step.label === "dev.gajaeway.broker" || step.label === "dev.gajaeway.gateway")
+			)
+				replacementHalted = true;
+			markDrainReleasePending(receipt, mutation.gatewayVerified);
+			await writeReceipt(options.home, receipt);
+		}
+		if (
+			receipt.state === "running" &&
+			(receipt.drainPrepared === true || brokerStopSucceeded) &&
+			mutation.brokerMutated &&
+			!mutation.gatewayVerified
+		) {
+			markBrokerRecoveryRequired(receipt, "broker step completed without a verified replacement gateway", now);
+		}
+		if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
+		markDrainReleasePending(receipt, mutation.gatewayVerified);
+		await writeReceipt(options.home, receipt);
+		return receipt;
+	} catch (error) {
+		if (brokerStopMayHaveMutated && !mutation.gatewayVerified)
+			markBrokerRecoveryRequired(receipt, error instanceof Error ? error.message : String(error), now);
+		throw error;
+	} finally {
+		if (brokerStopMayHaveMutated && !mutation.gatewayVerified && !restartDrain?.superseded.aborted) {
+			// This also covers persistence/probe errors outside a service command.
+			// Recovery markers alone do not make an old gateway safe to serve.
+			markBrokerRecoveryRequired(receipt, receipt.detail ?? "replacement gateway did not verify", now);
+			try {
+				await stopAndVerify("dev.gajaeway.gateway");
+				receipt.detail = `${receipt.detail}; unverified gateway stopped`;
+			} catch (error) {
+				receipt.detail = `${receipt.detail}; fail-closed gateway stop did not verify: ${error instanceof Error ? error.message : String(error)}`;
+				if (!restartDrain?.superseded.aborted) {
+					// If the manager cannot stop the old gateway, remove the other
+					// half of the unsafe pair rather than leave the new broker serving it.
+					try {
+						await stopAndVerify("dev.gajaeway.broker");
+						receipt.detail = `${receipt.detail}; replacement broker stopped`;
+					} catch (stopError) {
+						receipt.detail = `${receipt.detail}; fail-closed broker stop did not verify: ${stopError instanceof Error ? stopError.message : String(stopError)}`;
+					}
+				}
+			}
+			try {
+				await writeReceipt(options.home, receipt);
+			} catch (error) {
+				console.error(`restart-stack fail-closed receipt persistence failed id=${options.id} detail=${String(error)}`);
 			}
 		}
-		if (receipt.state === "indeterminate") skipRemainingSteps = true;
-		markDrainReleasePending(receipt, gatewayRestarted);
-		await writeReceipt(options.home, receipt);
 	}
-	if (brokerRecoveredContinuation && receipt.state === "running") receipt.state = "failed";
-	if (receipt.state !== "running") receipt.finishedAt = new Date(now()).toISOString();
-	markDrainReleasePending(receipt, gatewayRestarted);
-	await writeReceipt(options.home, receipt);
-	return receipt;
+
+	async function stopAndVerify(label: string): Promise<void> {
+		const command = serviceStopCommand(platform, options.uid, label);
+		const outcome = await runServiceCommand(command);
+		const acceptedStopExit = acceptedExit(outcome);
+		const stopSummary =
+			outcome.kind === "exited"
+				? `stop command exited with status ${outcome.status}`
+				: `stop command timed out${outcome.settledByJobs ? " after systemd jobs settled" : ""} without an accepted exit`;
+		const spec = serviceSpecs().find((candidate) => candidate.label === label);
+		const leaseName = spec === undefined ? undefined : SERVICE_LEASES[spec.id];
+		const deadline = now() + timeoutMs;
+		let reason = "shutdown was not confirmed";
+		for (;;) {
+			assertNotSuperseded();
+			let evidence: NormalizedServiceProbe;
+			try {
+				evidence = normalizeServiceProbe(await probe(label));
+			} catch (error) {
+				evidence = {
+					kind: "unknown",
+					reason: `service manager probe failed: ${error instanceof Error ? error.message : String(error)}`,
+				};
+			}
+			let leaseLive = false;
+			let leaseFailure: string | undefined;
+			try {
+				leaseLive = leaseName !== undefined && (await leaseHeld(options.home, leaseName));
+			} catch (error) {
+				leaseFailure = error instanceof Error ? error.message : String(error);
+			}
+			if (leaseFailure !== undefined) {
+				reason = `service lease evidence unavailable: ${leaseFailure}`;
+			} else if (leaseLive) {
+				reason = `${label} lease is still held`;
+				if (evidence.kind === "running") reason += `; service manager still reports pid ${evidence.pid}`;
+				else if (evidence.kind === "unknown") reason += `; no positive shutdown evidence: ${evidence.reason}`;
+			} else if (evidence.kind === "stopped") {
+				// PID zero / launchd waiting may be an automatic-restart delay. Only
+				// an accepted stop suppresses Restart=always / KeepAlive reliably.
+				if (acceptedStopExit) return;
+				reason =
+					outcome.kind === "exited"
+						? "manager stop was not accepted; no proof that an automatic restart is suppressed"
+						: "manager stop timed out without accepted stop evidence; no proof that an automatic restart is suppressed";
+			} else if (evidence.kind === "running") {
+				reason = `${label} still active (pid ${evidence.pid})`;
+			} else {
+				reason = `no positive shutdown evidence: ${evidence.reason}`;
+			}
+			if (now() >= deadline)
+				throw new Error(`${label} shutdown not confirmed after ${command.join(" ")} (${stopSummary}): ${reason}`);
+			await sleep(pollMs);
+		}
+	}
 
 	async function verifyStep(step: RestartStep, since: number): Promise<void> {
 		const spec = serviceSpecs().find((candidate) => candidate.label === step.label);
@@ -1376,9 +1717,11 @@ async function runRestartStackWithLease(
 		const binaryModifiedAt = leaseName === undefined ? undefined : await modifiedAt(binary);
 		const deadline = now() + timeoutMs;
 		for (;;) {
-			const running = await probe(step.label);
+			assertNotSuperseded();
+			const running = normalizeServiceProbe(await probe(step.label));
 			const owner = leaseName === undefined ? undefined : await readLeaseOwner(options.home, leaseName);
-			if (running !== undefined) step.pid = running.pid;
+			assertNotSuperseded();
+			if (running.kind === "running") step.pid = running.pid;
 
 			if (leaseName !== undefined) {
 				step.binary = binary;
@@ -1386,7 +1729,7 @@ async function runRestartStackWithLease(
 				if (owner !== undefined) step.processStartedAt = owner.startedAt;
 				const startedAt = owner === undefined ? Number.NaN : Date.parse(owner.startedAt);
 				if (
-					running !== undefined &&
+					running.kind === "running" &&
 					owner !== undefined &&
 					running.pid === owner.pid &&
 					Number.isFinite(startedAt) &&
@@ -1396,14 +1739,14 @@ async function runRestartStackWithLease(
 					delete step.detail;
 					return;
 				}
-			} else if (running !== undefined && running.pid !== originalPids.get(step.label)) {
+			} else if (running.kind === "running" && running.pid !== originalPids.get(step.label)) {
 				step.result = "ok";
 				delete step.detail;
 				return;
 			}
 
 			if (now() >= deadline) {
-				if (running === undefined) {
+				if (running.kind !== "running") {
 					step.result = "failed";
 					step.detail = "no running process after restart";
 				} else if (leaseName === undefined) {
@@ -1434,13 +1777,75 @@ async function releaseRestartDrain(
 	receipt: RestartReceipt,
 	restartId: string,
 	options: RunRestartOptions,
+	managerUnsettled: boolean,
 ): Promise<void> {
-	if (receipt.state === "indeterminate") {
-		await closeRestartDrain(restartDrain, restartId);
+	if (restartDrain?.superseded.aborted && !managerUnsettled) {
+		try {
+			const recoveryRequired = brokerRecoveryRequired(receipt);
+			if (recoveryRequired) {
+				markBrokerRecoveryRequired(
+					receipt,
+					receipt.detail ?? "broker replacement handed off before replacement gateway verification",
+					options.now ?? Date.now,
+				);
+				await writeReceipt(options.home, receipt);
+			}
+			// Do not cancel admission if the owner already abandoned its takeover.
+			// The gateway atomically transfers the existing fence or leaves it held.
+			let handoff: "transferred" | "cancelled" | "unsupported-committed" = "transferred";
+			try {
+				const outcome = await restartDrain.cancel({ transferOnly: true });
+				if (outcome === "cancelled") handoff = "cancelled";
+			} catch (error) {
+				if (!(error instanceof ProtocolError && error.code === "unknown_verb")) throw error;
+				if (recoveryRequired) {
+					// A legacy gateway cannot enforce transfer-only semantics. Never fall
+					// back to its cancel verb here: that could release a committed fence.
+					handoff = "unsupported-committed";
+				} else {
+					// Uncommitted legacy handoff: the old cancel verb transfers when an
+					// owner takeover is pending and otherwise cancels an uncommitted drain.
+					const legacyOutcome = await restartDrain.cancel();
+					handoff = legacyOutcome === "cancelled" ? "cancelled" : "transferred";
+				}
+			}
+			receipt.state = recoveryRequired || handoff === "unsupported-committed" ? "indeterminate" : "failed";
+			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+			receipt.detail =
+				handoff === "unsupported-committed"
+					? "gateway restart drain was superseded; running gateway does not support transfer-only restart-drain handoff; committed broker replacement remains fenced; full-stack operator recovery is required until the replacement gateway is verified"
+					: handoff === "cancelled"
+						? "gateway restart drain was superseded; legacy gateway cancelled the uncommitted drain"
+						: "gateway restart drain was superseded; settled service operations handed off to an owner restart" +
+							(recoveryRequired
+								? "; committed broker replacement remains fenced; full-stack operator recovery is required until the replacement gateway is verified"
+								: "");
+			// Acknowledging ownership does not verify the replacement gateway. Keep
+			// the original id and durable obligation usable by startup and --recover.
+			await writeReceipt(options.home, receipt);
+		} catch (error) {
+			receipt.state = "indeterminate";
+			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+			receipt.detail = `restart drain ownership transfer failed: ${error instanceof Error ? error.message : String(error)}`;
+			await writeReceipt(options.home, receipt);
+		} finally {
+			await closeRestartDrain(restartDrain, restartId);
+		}
 		return;
 	}
 	const gatewayRestarted = receipt.steps.some((step) => step.label === "dev.gajaeway.gateway" && step.result === "ok");
-	if (gatewayRestarted && receipt.drainPrepared) {
+	// A verified replacement gateway supersedes a broker-sync warning that made the
+	// receipt indeterminate; it must still reattach and release its inherited drain,
+	// even when a later step failed after gateway verification.
+	const brokerStep = receipt.steps.find((step) => step.label === "dev.gajaeway.broker");
+	const verifiedGatewayWarning =
+		gatewayRestarted && brokerStep?.result === "ok" && brokerStep.agentSync?.error !== undefined;
+	const shouldReattachDrain = gatewayRestarted && receipt.drainPrepared === true;
+	if (receipt.state === "indeterminate" && !(shouldReattachDrain && verifiedGatewayWarning)) {
+		await closeRestartDrain(restartDrain, restartId);
+		return;
+	}
+	if (shouldReattachDrain) {
 		const socketPath =
 			options.gatewaySocketPath ?? options.env?.GAJAEWAY_SOCKET_PATH ?? join(options.home, "gateway.sock");
 		const prepare = options.prepareRestartDrain ?? prepareGatewayRestartDrain;
@@ -1477,12 +1882,26 @@ async function releaseRestartDrain(
 					);
 				await sleep(Math.min(retryDelayMs, remainingMs));
 			}
-			await reattached.cancel();
-			drainCancelled = true;
+			const outcome = await reattached.cancel();
+			drainCancelled = outcome !== "transferred";
+			if (outcome === "cancelled" && receipt.state === "indeterminate" && verifiedBrokerSyncWarning(receipt)) {
+				// Preserve the provisioning warning without leaving an inheritable
+				// drain after the fully verified replacement confirmed cancellation.
+				receipt.state = "failed";
+				receipt.finishedAt = new Date(now()).toISOString();
+				receipt.detail = `${receipt.detail ?? "broker agent synchronization failed"}; full stack verified and restart drain cancellation confirmed`;
+				for (const step of receipt.steps) {
+					if (step.label !== "dev.gajaeway.broker") continue;
+					delete step.brokerRecoveryState;
+					delete step.brokerRecoveryReason;
+				}
+				await writeReceipt(options.home, receipt);
+			}
 		} catch (error) {
 			receipt.state = "indeterminate";
 			receipt.finishedAt = new Date().toISOString();
 			receipt.detail = `restart drain reattachment failed: ${error instanceof Error ? error.message : String(error)}`;
+			receipt.drainReleasePending = true;
 			await writeReceipt(options.home, receipt);
 			console.error(`restart drain reattachment failed id=${restartId} detail=${receipt.detail}`);
 		} finally {
@@ -1498,8 +1917,26 @@ async function releaseRestartDrain(
 	let drainCancelled = false;
 	if (restartDrain !== undefined) {
 		try {
-			await restartDrain.cancel();
-			drainCancelled = true;
+			const outcome = await restartDrain.cancel();
+			drainCancelled = outcome !== "transferred";
+			if (outcome === "transferred") {
+				const recoveryRequired = brokerRecoveryRequired(receipt);
+				if (recoveryRequired) {
+					markBrokerRecoveryRequired(
+						receipt,
+						receipt.detail ?? "broker replacement handed off before replacement gateway verification",
+						options.now ?? Date.now,
+					);
+				}
+				receipt.state = recoveryRequired ? "indeterminate" : "failed";
+				receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
+				receipt.detail =
+					"gateway restart drain was handed off to an owner restart" +
+					(recoveryRequired
+						? "; committed broker replacement remains fenced; full-stack operator recovery is required until the replacement gateway is verified"
+						: "");
+				await writeReceipt(options.home, receipt);
+			}
 		} catch (error) {
 			receipt.state = "indeterminate";
 			receipt.finishedAt = new Date((options.now ?? Date.now)()).toISOString();
@@ -1560,10 +1997,16 @@ export async function launchRestartStack(
 	options: LaunchRestartOptions,
 ): Promise<{ readonly receipt: RestartReceipt; readonly supervisorPid: number }> {
 	const platform = options.platform ?? currentPlatform();
-	if (await leaseHeld(options.home, "update"))
-		throw new LeaseHeldError("update", await readLeaseOwner(options.home, "update"));
-	const receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
-	await writeReceipt(options.home, receipt);
+	// Fence the recovery check and publication against workers, but release before spawning one.
+	const lease = await acquireLease(options.home, "update");
+	let receipt: RestartReceipt;
+	try {
+		assertBrokerRecoveryNotPending(await readRestartReceipt(options.home));
+		receipt = newReceipt(randomUUID(), platform, options.uid, Date.now(), options.trigger ?? "manual");
+		await writeReceipt(options.home, receipt);
+	} finally {
+		await lease.release();
+	}
 	const worker = [...(options.worker ?? [...cliCommand(), "ops", "restart-stack"]), "--run", receipt.id];
 	const workerEnv = options.env ?? process.env;
 	const gatewaySocketPath = options.gatewaySocketPath ?? workerEnv.GAJAEWAY_SOCKET_PATH;
@@ -1624,11 +2067,30 @@ export async function launchRestartStack(
 }
 
 async function failLaunch(home: string, receipt: RestartReceipt, detail: string): Promise<void> {
-	receipt.state = "failed";
-	receipt.finishedAt = new Date().toISOString();
-	receipt.detail = detail;
-	for (const step of receipt.steps) step.result = "skipped";
-	await writeReceipt(home, receipt);
+	let lease: Lease;
+	try {
+		lease = await acquireLease(home, "update");
+	} catch {
+		// Another launcher or worker owns the update lease; never overwrite its receipt.
+		return;
+	}
+	try {
+		let current: RestartReceipt | undefined;
+		try {
+			current = await readRestartReceipt(home);
+		} catch {
+			// Unreadable evidence may belong to a committed recovery; leave it untouched.
+			return;
+		}
+		if (current === undefined || current.id !== receipt.id || current.state !== "queued") return;
+		receipt.state = "failed";
+		receipt.finishedAt = new Date().toISOString();
+		receipt.detail = detail;
+		for (const step of receipt.steps) step.result = "skipped";
+		await writeReceipt(home, receipt);
+	} finally {
+		await lease.release();
+	}
 }
 
 async function waitForLauncher(
