@@ -1,5 +1,6 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { StoreCore, type StoreOpenOptions } from "./core";
+import { AnswersGroup } from "./groups/answers";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
 import {
 	InboxGroup,
@@ -48,6 +49,7 @@ export class Store {
 	readonly outbox: OutboxGroup;
 	readonly inbox: InboxGroup;
 	readonly work: WorkGroup;
+	readonly answers: AnswersGroup;
 	readonly workQueue: WorkQueueGroup;
 	readonly monitors: MonitorsGroup;
 	readonly memory: MemoryGroup;
@@ -68,7 +70,8 @@ export class Store {
 				this.trackHeldDeliveries(tx, key, receipt);
 		});
 		this.inbox = new InboxGroup(core);
-		this.work = new WorkGroup(core);
+		this.answers = new AnswersGroup(core);
+		this.work = new WorkGroup(core, (tx, opRef) => this.answers.settleWorkLink(tx, opRef));
 		this.workQueue = new WorkQueueGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);
@@ -126,6 +129,121 @@ export class Store {
 	}
 
 	/**
+	 * Reconcile pending work-lane reports against durable source provenance.
+	 * Provable legacy links are backfilled, disposed sources are cancelled, and
+	 * rows whose source cannot be established are quarantined instead of sent.
+	 */
+	reconcileLaneReportSources(tx?: WriteTx): {
+		readonly linked: number;
+		readonly cancelled: number;
+		readonly quarantined: number;
+	} {
+		const reconcile = (writeTx: WriteTx) => {
+			const result = { linked: 0, cancelled: 0, quarantined: 0 };
+			const candidates = this.inbox.pendingUnsubmittedLaneReportIds().filter((id) => this.work.isWorkLaneReportId(id));
+			if (candidates.length === 0) return result;
+			let known: ReadonlyMap<string, string> | undefined;
+			const cancelled: string[] = [];
+			for (const reportId of candidates) {
+				let jobId = this.work.laneReportSourceJobId(reportId);
+				if (jobId === undefined) {
+					known ??= this.work.knownLaneReportSources();
+					jobId = known.get(reportId);
+					if (jobId !== undefined) {
+						this.work.recordLaneReportSource(writeTx, reportId, jobId);
+						result.linked++;
+					}
+				}
+				if (jobId === undefined) {
+					this.bindings.quarantineUnprovenLaneReport(writeTx, reportId);
+					result.quarantined++;
+					continue;
+				}
+				const sourceState = this.work.laneJobSourceState(jobId);
+				if (sourceState === "disposed") cancelled.push(reportId);
+				else if (sourceState === "missing") {
+					this.bindings.quarantineUnprovenLaneReport(writeTx, reportId);
+					result.quarantined++;
+				}
+			}
+			if (cancelled.length > 0) result.cancelled = this.inbox.cancelPendingLaneReports(writeTx, cancelled);
+			return result;
+		};
+		return tx ? reconcile(tx) : this.transaction(reconcile);
+	}
+
+	/**
+	 * Pre-send boundary: fence disposed or unproven work-lane sources atomically
+	 * with send intent, terminalizing a rejected unsubmitted trigger.
+	 */
+	markSendAttempted(tx: WriteTx, opRef: string, contextMessageIds: readonly string[] = []): boolean {
+		const trigger = this.inbox.turnRow(opRef);
+		if (trigger?.source === "lane_report" && this.work.isWorkLaneReportId(trigger.message_id)) {
+			let jobId = this.work.laneReportSourceJobId(trigger.message_id);
+			if (jobId === undefined) {
+				jobId = this.work.knownLaneReportSources().get(trigger.message_id);
+				if (jobId === undefined) {
+					this.bindings.quarantineUnprovenLaneReport(tx, trigger.message_id);
+					return false;
+				}
+				this.work.recordLaneReportSource(tx, trigger.message_id, jobId);
+			}
+			const sourceState = this.work.laneJobSourceState(jobId);
+			if (sourceState === "disposed") {
+				this.inbox.cancelPendingLaneReports(tx, [trigger.message_id]);
+				return false;
+			}
+			if (sourceState === "missing") {
+				this.bindings.quarantineUnprovenLaneReport(tx, trigger.message_id);
+				return false;
+			}
+		}
+		return this.inbox.markSendAttempted(tx, opRef, contextMessageIds);
+	}
+
+	/**
+	 * Pre-write boundary for a bound steer: verify the row and source lane are
+	 * still eligible, then persist send intent disposal respects. Replays of a
+	 * row that already crossed this boundary are not fenced by later disposal.
+	 */
+	markSteerSendAttempted(
+		tx: WriteTx,
+		input: { readonly messageId: string; readonly originKey: string; readonly opRef: string },
+	): boolean {
+		const row = this.inbox.messageRow(input.messageId, input.originKey);
+		if (
+			row?.state !== "pending" ||
+			row.turn_role !== "steer" ||
+			row.turn_state !== "bound" ||
+			row.turn_op_ref !== input.opRef ||
+			this.bindings.isQuarantined("inbound", row.message_id)
+		)
+			return false;
+		const attempted = this.inbox.sendAttemptedForMessage(row.message_id, input.originKey) !== undefined;
+		if (!attempted && row.source === "lane_report" && this.work.isWorkLaneReportId(row.message_id)) {
+			let jobId = this.work.laneReportSourceJobId(row.message_id);
+			if (jobId === undefined) {
+				jobId = this.work.knownLaneReportSources().get(row.message_id);
+				if (jobId === undefined) {
+					this.bindings.quarantineUnprovenLaneReport(tx, row.message_id);
+					return false;
+				}
+				this.work.recordLaneReportSource(tx, row.message_id, jobId);
+			}
+			const sourceState = this.work.laneJobSourceState(jobId);
+			if (sourceState === "disposed") {
+				this.inbox.cancelPendingLaneReports(tx, [row.message_id]);
+				return false;
+			}
+			if (sourceState === "missing") {
+				this.bindings.quarantineUnprovenLaneReport(tx, row.message_id);
+				return false;
+			}
+		}
+		return this.inbox.markSteerSendAttempted(tx, input);
+	}
+
+	/**
 	 * Rebuild the work-attempt, lane-job and outbox projections from the journal alone. Rows that
 	 * already equal their latest journaled snapshot are left untouched; the counts are rows rewritten.
 	 */
@@ -171,6 +289,13 @@ export class Store {
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}
+		// Schema 58 added requester_answers; a read-only census of an older database
+		// has no such table, but must still count the queued work above.
+		try {
+			openWork += this.answers.openCount();
+		} catch (error) {
+			if (!(error as Error).message.includes("no such table")) throw error;
+		}
 		let openInbound = 0;
 		try {
 			openInbound = this.inbox.openCount();
@@ -195,6 +320,7 @@ export class Store {
 		};
 		return this.transaction((tx) => {
 			const deleted: Record<string, number> = {};
+			this.answers.reconcileConfirmed(tx);
 			let more = false;
 			const note = (table: string, count: number) => {
 				deleted[table] = count;
@@ -210,6 +336,9 @@ export class Store {
 			note("deliveries", this.outbox.sweep(tx, cutoffs));
 			note("message_id_aliases", this.inbox.sweepAliases(tx, batch));
 			note("lane_reports", this.work.sweep(tx, cutoffs));
+			const laneReportSources = this.work.sweepLaneReportSources(tx, batch);
+			note("lane_report_sources", laneReportSources.deleted);
+			if (laneReportSources.more) more = true;
 			let journalDeleted = this.journal.sweep(tx, cutoffs);
 			const remainingBudget = batch - journalDeleted;
 			if (remainingBudget > 0) {

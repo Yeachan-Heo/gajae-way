@@ -7,7 +7,13 @@ import {
 	renderWatchFailure,
 	renderWatchRegistered,
 } from "../src/server/handoff";
-import { detectLanguage, EN_CATALOG, KO_CATALOG, LocalizationResolver } from "../src/server/localization";
+import {
+	detectLanguage,
+	EN_CATALOG,
+	isLegacyTerminalFallbackNotice,
+	KO_CATALOG,
+	LocalizationResolver,
+} from "../src/server/localization";
 
 test("detectLanguage detects Korean with Hangul characters", () => {
 	// Korean text with significant Hangul ratio
@@ -185,6 +191,27 @@ test("LocalizationResolver.setDefaultLocale updates the default", () => {
 	resolver.setDefaultLocale("en");
 	rendered = resolver.render("turn.held.unresolved");
 	assert(rendered.includes("[turn held]"), "Should render in English again");
+});
+
+test("terminal pending and lost notices localize through the resolver", () => {
+	const resolver = new LocalizationResolver("en");
+	const koreanText = "한국어 질문입니다";
+	const pending = resolver.render("turn.completed.text_pending", undefined, koreanText);
+	const lost = resolver.render("turn.completed.text_lost", undefined, koreanText);
+	assert(pending.includes("[턴 완료됨]"), "pending notice should render in Korean");
+	assert(lost.includes("[턴 완료됨]"), "lost notice should render in Korean");
+	assert(resolver.render("turn.completed.text_pending").includes("[turn completed]"), "default should be English");
+});
+
+test("legacy terminal fallback notices are recognized across locales and internal notices", () => {
+	for (const text of [
+		EN_CATALOG["turn.completed.text_unrecoverable"],
+		EN_CATALOG["turn.completed.internal_text_unrecoverable"],
+		KO_CATALOG["turn.completed.text_unrecoverable"],
+		KO_CATALOG["turn.completed.internal_text_unrecoverable"],
+	])
+		assert(isLegacyTerminalFallbackNotice(text), "catalog fallback notice should be recognized");
+	assert(!isLegacyTerminalFallbackNotice("ordinary answer"), "ordinary text must not be treated as a fallback notice");
 });
 
 test("renderWatchRegistered with localization resolver renders Korean for Korean text", () => {

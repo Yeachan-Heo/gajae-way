@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { GjcCliError } from "@gajae-gateway/subsession";
 import { DeliveryService } from "../src/delivery/delivery";
 import { FUNCTIONAL_READINESS_WINDOW_MS, FunctionalReadiness } from "../src/functional-readiness";
 import { MonitorPropagator } from "../src/monitors/propagate";
@@ -18,6 +19,168 @@ function eventIdsFromPrompt(text: string): string[] {
 	if (!match) throw new Error("prompt has no event array");
 	return (JSON.parse(match[0]) as Array<{ eventId: string }>).map(({ eventId }) => eventId);
 }
+
+for (const fenced of [false, true])
+	test(`failed active binds deduplicate retired replay and preserve fence=${fenced}`, async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-retired-create-"));
+		const database = await Store.open(join(home, "gateway.db"));
+		const authority = { canonicalAgentDir: home, identity: `gjc:${home}` };
+		database.transaction((tx) => database.bindings.initializeAuthority(tx, authority, false));
+		const originKey = "monitor/eventtype/test.retired";
+		const repo = join(home, "workspace");
+		let inspectFails = false;
+		let retiredCalls = 0;
+		let releaseReplay!: () => void;
+		const replayGate = new Promise<void>((resolve) => {
+			releaseReplay = resolve;
+		});
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			cli: async (args) => {
+				if (args.includes("session.create")) {
+					if (args[args.indexOf("--idempotency-key") + 1] === "retired-key") {
+						retiredCalls++;
+						await replayGate;
+						if (fenced)
+							throw new GjcCliError("legacy history", 0, "", { code: "operation_failed" }, [
+								"lifecycle_legacy_history_ambiguous",
+							]);
+						return {
+							exitCode: 1,
+							stdout: JSON.stringify({ ok: false, error: { code: "terminal_uncertain" } }),
+							stderr: "",
+						};
+					}
+					return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: { sessionId: "active" } }), stderr: "" };
+				}
+				if (args.includes("inspect")) {
+					if (inspectFails) throw new GjcCliUnavailableError("broker unavailable");
+					return {
+						exitCode: 0,
+						stdout: JSON.stringify({ ok: true, result: { session: { sessionId: "active", live: true } } }),
+						stderr: "",
+					};
+				}
+				throw new Error(`unexpected command ${args.join(" ")}`);
+			},
+		});
+		try {
+			await port.bind({ originKey, epoch: 1, repo });
+			await Bun.sleep(0);
+			database.transaction((tx) =>
+				database.bindings.beginBrokerOperation(tx, authority, {
+					operation: "session.create",
+					scope: JSON.stringify([originKey, 0]),
+					operationRef: "retired-key",
+					requestJson: JSON.stringify({ cwd: repo }),
+				}),
+			);
+			inspectFails = true;
+			for (let attempt = 0; attempt < 4; attempt++) {
+				await expect(port.bind({ originKey, epoch: 1, repo })).rejects.toThrow();
+			}
+			expect(retiredCalls).toBe(1);
+			expect(database.bindings.pendingSessionCreateCount(originKey, 2)).toBe(1);
+			releaseReplay();
+			for (let attempt = 0; attempt < 100 && database.bindings.pendingSessionCreateCount(originKey, 2); attempt++)
+				await Bun.sleep(1);
+			expect(database.bindings.pendingSessionCreateCount(originKey, 2)).toBe(fenced ? 1 : 0);
+			expect(retiredCalls).toBe(1);
+		} finally {
+			releaseReplay();
+			await Bun.sleep(0);
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+for (const fenced of [false, true])
+	test(`monitor recovery journals ready sessions and respects legacy fence=${fenced}`, async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-bind-retirement-"));
+		const database = await Store.open(join(home, "gateway.db"));
+		try {
+			const registry = new MonitorRegistry(database);
+			const monitor = registry.add({
+				name: "retirement",
+				trigger: { kind: "cron", schedule: "* * * * *" },
+				eventTypes: ["test.retirement"],
+				burstPolicy: "serialize",
+			});
+			const originKey = `monitor/eventtype/test.retirement/parent=${monitor.monitorId}`;
+			if (!fenced) database.transaction((tx) => database.bindings.bind(tx, originKey, "old-session"));
+			const pipeline = new MonitorPropagator({
+				database,
+				registry,
+				repo: home,
+				model: undefined,
+				serviceTier: undefined,
+				memory: { enqueue: () => "intent", enqueueExistingId: () => {} } as never,
+				delivery: new DeliveryService(database),
+				emit: () => {},
+				sessionPort: {
+					bind: async () => {
+						if (fenced)
+							throw new GjcCliError("legacy history", 0, "", { code: "operation_failed" }, [
+								"lifecycle_legacy_history_ambiguous",
+							]);
+						throw new GjcCliUnavailableError("request timed out");
+					},
+					hasPendingSessionCreate: () => fenced,
+					runExclusive: async (_, fn) => fn(),
+				} satisfies Partial<SessionPort> as unknown as SessionPort,
+			});
+			for (let attempt = 0; attempt < 3; attempt++) {
+				const eventId = await pipeline.submitAwaitable(monitor.monitorId, "test.retirement", {});
+				for (
+					let wait = 0;
+					wait < 200 && database.monitors.eventRows().find((row) => row.event_id === eventId)?.stage !== "failed";
+					wait++
+				)
+					await Bun.sleep(1);
+				expect(database.monitors.failure(eventId)?.code).toBe("session_bind_failed");
+			}
+			if (fenced) {
+				expect(database.bindings.getSessionRecord(originKey)?.epoch ?? 0).toBe(0);
+				expect(pipeline.sessionSafetyState(originKey).bindTimeoutFailures).toBe(0);
+			} else {
+				expect(database.bindings.getSessionRecord(originKey)?.epoch).toBe(1);
+				expect(JSON.parse(database.core.metaGet(`monitor_retired_session:${originKey}:old-session`)!)).toMatchObject({
+					sessionId: "old-session",
+					epoch: 0,
+				});
+			}
+		} finally {
+			database.close();
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
+test("pending monitor create cap ignores intents retained under a retired authority", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-create-authority-"));
+	const database = await Store.open(join(home, "gateway.db"));
+	const originKey = "monitor/eventtype/test.authority";
+	try {
+		for (const identity of ["old", "current"]) {
+			const authority = { canonicalAgentDir: home, identity };
+			database.transaction((tx) => {
+				database.bindings.setAuthority(tx, authority);
+				database.bindings.beginBrokerOperation(tx, authority, {
+					operation: "session.create",
+					scope: JSON.stringify([originKey, 0]),
+					operationRef: identity,
+					requestJson: "{}",
+				});
+			});
+		}
+		expect(database.bindings.pendingSessionCreateCount(originKey, 2)).toBe(1);
+		expect(database.transaction((tx) => database.bindings.pendingSessionCreateCount(originKey, 2, tx))).toBe(1);
+	} finally {
+		database.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
 
 test("first-attempt bind timeout is recorded with queue context and degraded signal fires after 3 consecutive failures (#748)", async () => {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-first-bind-timeout-"));
@@ -74,7 +237,8 @@ test("first-attempt bind timeout is recorded with queue context and degraded sig
 			await Bun.sleep(10);
 		}
 
-		expect(bindAttempts).toBe(3);
+		// Three first attempts plus the automatic rebind after the third timeout.
+		expect(bindAttempts).toBe(4);
 
 		// Verify all events failed with session_bind_failed
 		for (const eventId of eventIds) {
@@ -410,10 +574,13 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 
 		const originKey = `monitor/eventtype/test.retry_success/parent=${monitor.monitorId}`;
 
-		// Submit 3 events that will all fail on first attempt
+		// All three first binds fail; the third event recovers on an inline rebind.
+		const firstEvents: string[] = [];
 		for (let i = 0; i < 3; i++) {
-			await pipeline.submitAwaitable(monitor.monitorId, "test.retry_success", {});
+			firstEvents.push(await pipeline.submitAwaitable(monitor.monitorId, "test.retry_success", {}));
 		}
+		expect(database.monitors.eventGet(firstEvents[2])?.stage).toBe("authored_no_delivery");
+		expect(bindAttempts).toBe(4);
 
 		// Wait for degraded signal
 		for (let i = 0; i < 200; i++) {
@@ -431,7 +598,7 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 		let safetyState = pipeline.sessionSafetyState(originKey);
 		expect(safetyState.firstAttemptBindFailures).toBe(3);
 
-		// Now submit an event that will succeed (it's the 4th bind attempt)
+		// The automatic rebind was a retry; a later first-attempt success clears the streak.
 		const successEventId = await pipeline.submitAwaitable(monitor.monitorId, "test.retry_success", {});
 
 		// Wait for the first-attempt dispatch to succeed without delivery.
@@ -441,7 +608,7 @@ test("first-attempt bind failure counter resets on successful bind (#748)", asyn
 			await Bun.sleep(10);
 		}
 
-		expect(bindAttempts).toBe(4);
+		expect(bindAttempts).toBe(5);
 		expect(database.monitors.eventGet(successEventId)?.stage).toBe("authored_no_delivery");
 
 		// Verify counter was reset after successful bind
