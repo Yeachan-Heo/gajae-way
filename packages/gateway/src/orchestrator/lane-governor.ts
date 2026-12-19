@@ -360,7 +360,7 @@ export class LaneGovernor {
 				// any other ignored file is present, retire normally and keep the worktree,
 				// branch and repository. Decide before the close so no refusal or late discovery
 				// can leave a closed-session binding.
-				const ignored = await ignoredCheckoutFiles(cleanup.worktreePath);
+				const ignored = await ignoredCheckoutFiles(cleanup.worktreePath, cleanup.repository);
 				if (ignored.ok && ignored.ignored.length > 0) {
 					keptWorktreeReason = ignoredKeptReason(cleanup, ignored.ignored);
 					cleanup = undefined;
@@ -916,7 +916,7 @@ export class LaneGovernor {
 				const writerRefusal = await drainWorktreeWriters(fencedWorktree, worktreePath);
 				if (writerRefusal) throw new Error(keptWorkReason(cleanup, [writerRefusal], true));
 
-				const dirty = await dirtyCheckout(fencedWorktree, worktreePath);
+				const dirty = await dirtyCheckout(fencedWorktree, worktreePath, [fencedWorktree, repository]);
 				if (dirty) throw new Error(keptWorkReason(cleanup, [dirty], true));
 				// Non-forced removal refuses untracked gjc runtime state that the dirty check discounts.
 				// Delete that state only; any other ignored file refuses while the fenced tree can still be restored.
@@ -925,6 +925,7 @@ export class LaneGovernor {
 						label: "",
 						workTree: fencedWorktree,
 						originalWorkTree: worktreePath,
+						ownedRoots: [fencedWorktree, repository],
 					},
 					worktreePath,
 				);
@@ -987,6 +988,7 @@ export class LaneGovernor {
 					originalWorkTree: worktreePath,
 					gitDir: fencedAdmin,
 					adminRemap: { from: adminDir, to: fencedAdmin },
+					ownedRoots: [fencedWorktree, repository],
 				};
 				const nestedRefusal = await unkeptNestedRepositories(cleanup, fencedRoot);
 				if (nestedRefusal) throw new Error(keptWorkReason(cleanup, [nestedRefusal], true));
@@ -1500,6 +1502,10 @@ type CheckoutRoot = {
 	readonly originalWorkTree: string;
 	readonly gitDir?: string;
 	readonly adminRemap?: { readonly from: string; readonly to: string };
+	/** Directories owned by this lane that nested worktrees and their metadata must remain inside. */
+	readonly ownedRoots?: readonly string[];
+	/** Symlink-free gitlink path from the top-level checkout, used to revalidate containment. */
+	readonly relativePath?: string;
 };
 
 type CheckoutTreeNode = {
@@ -1519,6 +1525,7 @@ function checkoutRootFromView(cleanup: LaneWorktreeCleanup, view: LaneWorktreeVi
 		label: "",
 		workTree: view.inspectPath,
 		originalWorkTree: cleanup.worktreePath,
+		ownedRoots: [view.inspectPath, cleanup.repository],
 		...(view.fencedAdmin === undefined
 			? {}
 			: {
@@ -1710,7 +1717,12 @@ async function unkeptLaneWork(
 	const root = checkoutRootFromView(cleanup, view);
 	if (view.inspectPath !== undefined) {
 		const dirty = await dirtyCheckoutRoot(
-			root ?? { label: "", workTree: view.inspectPath, originalWorkTree: cleanup.worktreePath },
+			root ?? {
+				label: "",
+				workTree: view.inspectPath,
+				originalWorkTree: cleanup.worktreePath,
+				ownedRoots: [view.inspectPath, cleanup.repository],
+			},
 			cleanup.worktreePath,
 		);
 		if (dirty) reasons.push(dirty);
@@ -2082,27 +2094,67 @@ type ResolvedSubmodule =
 	| { readonly ok: true; readonly root: CheckoutRoot | undefined }
 	| { readonly ok: false; readonly reason: string };
 
+function canonicalContainmentRoots(root: CheckoutRoot): string[] {
+	const roots = new Set<string>();
+	for (const candidate of [root.workTree, ...(root.ownedRoots ?? [])]) {
+		try {
+			roots.add(canonicalPathIncludingMissing(candidate));
+		} catch {
+			// An unresolvable root cannot contain a validated path.
+		}
+	}
+	return [...roots];
+}
+
+function pathWithinAny(target: string, roots: readonly string[]): boolean {
+	return roots.some((root) => pathWithin(target, root));
+}
+
+function safeSubmoduleSegments(relPath: string): string[] | undefined {
+	if (!relPath || relPath.startsWith("/") || relPath.startsWith("\\")) return undefined;
+	const segments = relPath.split(/[\\/]/);
+	if (segments.some((segment) => !segment || segment === "." || segment === "..")) return undefined;
+	return segments;
+}
+
 async function resolveSubmoduleRoot(
 	parentRoot: CheckoutRoot,
 	relPath: string,
 	adminRemap: CheckoutRoot["adminRemap"],
 ): Promise<ResolvedSubmodule> {
 	const label = parentRoot.label ? `${parentRoot.label}/${relPath}` : relPath;
-	if (!relPath || relPath.split(/[\\/]/).includes(".."))
-		return { ok: false, reason: `submodule path ${relPath} escapes its checkout` };
+	const segments = safeSubmoduleSegments(relPath);
+	if (segments === undefined) return { ok: false, reason: `submodule path ${relPath} escapes its checkout` };
 	const subPath = resolve(parentRoot.workTree, relPath);
 	if (!pathWithin(subPath, parentRoot.workTree) || subPath === parentRoot.workTree)
 		return { ok: false, reason: `submodule path ${relPath} escapes its checkout` };
-	let stat: ReturnType<typeof lstatSync>;
+	let stat: ReturnType<typeof lstatSync> | undefined;
+	let current = parentRoot.workTree;
 	try {
-		stat = lstatSync(subPath);
+		for (const segment of segments) {
+			current = join(current, segment);
+			stat = lstatSync(current);
+			if (stat.isSymbolicLink()) return { ok: false, reason: `submodule ${label} path traverses a symlink` };
+		}
 	} catch (error) {
 		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
 		if (code === "ENOENT" || code === "ENOTDIR") return { ok: true, root: undefined };
 		return { ok: false, reason: `cannot inspect submodule ${label}: ${sanitizeDiagnostic(diagnostic(error))}` };
 	}
-	if (!stat.isDirectory() || stat.isSymbolicLink())
+	if (stat === undefined || !stat.isDirectory())
 		return { ok: false, reason: `submodule ${label} is not a real directory` };
+	let canonicalParent: string;
+	let canonicalSubPath: string;
+	try {
+		canonicalParent = realpathSync(parentRoot.workTree);
+		canonicalSubPath = realpathSync(subPath);
+	} catch (error) {
+		return { ok: false, reason: `cannot resolve submodule ${label}: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+	if (canonicalSubPath === canonicalParent || !pathWithin(canonicalSubPath, canonicalParent))
+		return { ok: false, reason: `submodule ${label} escapes its checkout` };
+	if (!pathWithinAny(canonicalSubPath, canonicalContainmentRoots(parentRoot)))
+		return { ok: false, reason: `submodule ${label} escapes the lane-owned tree` };
 	const dotGit = join(subPath, ".git");
 	let dotStat: ReturnType<typeof lstatSync>;
 	try {
@@ -2129,7 +2181,6 @@ async function resolveSubmoduleRoot(
 	if (dotStat.isDirectory()) {
 		try {
 			const canonicalDotGit = realpathSync(dotGit);
-			const canonicalSubPath = realpathSync(subPath);
 			const canonicalDotGitStat = lstatSync(canonicalDotGit);
 			if (!canonicalDotGitStat.isDirectory() || canonicalDotGitStat.isSymbolicLink())
 				return { ok: false, reason: `submodule ${label} git metadata is not a real directory` };
@@ -2178,11 +2229,15 @@ async function resolveSubmoduleRoot(
 			};
 		}
 	}
+	if (!pathWithinAny(gitDir, canonicalContainmentRoots(parentRoot)))
+		return { ok: false, reason: `submodule ${label} git metadata is outside the lane-owned tree` };
 	const childRoot: CheckoutRoot = {
 		label,
 		workTree: subPath,
 		originalWorkTree: join(parentRoot.originalWorkTree, relPath),
 		gitDir,
+		ownedRoots: parentRoot.ownedRoots ?? [parentRoot.workTree],
+		relativePath: parentRoot.relativePath ? `${parentRoot.relativePath}/${relPath}` : relPath,
 		...(adminRemap === undefined ? {} : { adminRemap }),
 	};
 	const probe = await runRepositoryGit(checkoutHandle(childRoot), ["rev-parse", "--show-toplevel"]).catch(
@@ -2199,7 +2254,8 @@ async function resolveSubmoduleRoot(
 	} catch (error) {
 		return { ok: false, reason: `cannot resolve submodule ${label} root: ${sanitizeDiagnostic(diagnostic(error))}` };
 	}
-	if (probeRoot !== canonicalPathIncludingMissing(subPath))
+	const currentSubPath = canonicalPathIncludingMissing(subPath);
+	if (probeRoot !== currentSubPath || currentSubPath !== canonicalSubPath)
 		return { ok: false, reason: `submodule ${label} is not its own worktree root` };
 	return { ok: true, root: childRoot };
 }
@@ -2321,8 +2377,13 @@ async function inspectIgnoredFiles(root: CheckoutRoot): Promise<IgnoredCheckoutR
 	return { ok: true, ignored };
 }
 
-async function ignoredCheckoutFiles(worktreePath: string): Promise<IgnoredCheckoutResult> {
-	return await inspectIgnoredFiles({ label: "", workTree: worktreePath, originalWorkTree: worktreePath });
+async function ignoredCheckoutFiles(worktreePath: string, repository?: string): Promise<IgnoredCheckoutResult> {
+	return await inspectIgnoredFiles({
+		label: "",
+		workTree: worktreePath,
+		originalWorkTree: worktreePath,
+		ownedRoots: repository === undefined ? [worktreePath] : [worktreePath, repository],
+	});
 }
 
 /** Quotes and escapes a worktree path so terminal control characters render inert. */
@@ -2346,6 +2407,124 @@ function ignoredCleanupReason(ignored: readonly string[], reportedPath: string):
 	return `ignored files present: ${ignored.length} ignored path(s) in worktree ${reportedPath} appeared during cleanup; kept the worktree: ${examples.join(", ")}${more}`;
 }
 
+/** Re-proves a checkout node is a real, symlink-free path inside its lane-owned roots. */
+function validateCheckoutContainment(topRoot: CheckoutRoot, nodeRoot: CheckoutRoot): string {
+	let topStat: ReturnType<typeof lstatSync>;
+	try {
+		topStat = lstatSync(topRoot.workTree);
+	} catch (error) {
+		throw new Error(`cannot inspect checkout ${topRoot.originalWorkTree}: ${sanitizeDiagnostic(diagnostic(error))}`);
+	}
+	if (topStat.isSymbolicLink() || !topStat.isDirectory())
+		throw new Error(`checkout ${topRoot.originalWorkTree} is not a real directory`);
+	let canonicalTop: string;
+	try {
+		canonicalTop = realpathSync(topRoot.workTree);
+	} catch (error) {
+		throw new Error(`cannot resolve checkout ${topRoot.originalWorkTree}: ${sanitizeDiagnostic(diagnostic(error))}`);
+	}
+	const laneRoots = canonicalContainmentRoots(topRoot);
+	if (!pathWithinAny(canonicalTop, laneRoots))
+		throw new Error(`checkout ${topRoot.originalWorkTree} is outside the lane-owned tree`);
+	const relative = nodeRoot.relativePath ?? "";
+	const segments = relative ? relative.split(/[\\/]/) : [];
+	let current = topRoot.workTree;
+	for (const segment of segments) {
+		if (!segment || segment === "." || segment === "..")
+			throw new Error(`nested checkout ${nodeRoot.label} escapes the lane checkout`);
+		current = join(current, segment);
+		let stat: ReturnType<typeof lstatSync>;
+		try {
+			stat = lstatSync(current);
+		} catch (error) {
+			throw new Error(`cannot inspect nested checkout ${nodeRoot.label}: ${sanitizeDiagnostic(diagnostic(error))}`);
+		}
+		if (stat.isSymbolicLink()) throw new Error(`nested checkout ${nodeRoot.label} path traverses a symlink`);
+		if (!stat.isDirectory()) throw new Error(`nested checkout ${nodeRoot.label} is not a real directory`);
+	}
+	let canonicalNode: string;
+	try {
+		canonicalNode = realpathSync(current);
+	} catch (error) {
+		throw new Error(`cannot resolve nested checkout ${nodeRoot.label}: ${sanitizeDiagnostic(diagnostic(error))}`);
+	}
+	if ((segments.length > 0 && canonicalNode === canonicalTop) || !pathWithin(canonicalNode, canonicalTop))
+		throw new Error(`nested checkout ${nodeRoot.label} escapes the lane checkout`);
+	if (!pathWithinAny(canonicalNode, laneRoots))
+		throw new Error(`nested checkout ${nodeRoot.label} escapes the lane-owned tree`);
+	if (nodeRoot.gitDir !== undefined) {
+		let gitStat: ReturnType<typeof lstatSync>;
+		try {
+			gitStat = lstatSync(nodeRoot.gitDir);
+		} catch (error) {
+			throw new Error(
+				`cannot inspect git metadata for ${nodeRoot.label || "checkout"}: ${sanitizeDiagnostic(diagnostic(error))}`,
+			);
+		}
+		if (gitStat.isSymbolicLink() || !gitStat.isDirectory())
+			throw new Error(`git metadata for ${nodeRoot.label || "checkout"} is not a real directory`);
+		let canonicalGitDir: string;
+		try {
+			canonicalGitDir = realpathSync(nodeRoot.gitDir);
+		} catch (error) {
+			throw new Error(
+				`cannot resolve git metadata for ${nodeRoot.label || "checkout"}: ${sanitizeDiagnostic(diagnostic(error))}`,
+			);
+		}
+		if (canonicalGitDir !== nodeRoot.gitDir)
+			throw new Error(`git metadata path changed for ${nodeRoot.label || "checkout"}`);
+		if (!pathWithinAny(canonicalGitDir, laneRoots))
+			throw new Error(`git metadata for ${nodeRoot.label || "checkout"} is outside the lane-owned tree`);
+	}
+	return canonicalNode;
+}
+
+/** Re-resolves one runtime-state path, refusing symlinked components or escape from the checkout. */
+function resolveRuntimeRemovalTarget(
+	topRoot: CheckoutRoot,
+	nodeRoot: CheckoutRoot,
+	runtimePath: string,
+): string | undefined {
+	const canonicalNode = validateCheckoutContainment(topRoot, nodeRoot);
+	const trimmed = runtimePath.replace(/[/\\]+$/, "");
+	if (!trimmed || trimmed.startsWith("/") || trimmed.startsWith("\\"))
+		throw new Error(`runtime state path ${runtimePath} is not relative to its checkout`);
+	const segments = trimmed.split(/[\\/]/);
+	if (segments.some((segment) => !segment || segment === "." || segment === ".."))
+		throw new Error(`runtime state path ${runtimePath} escapes its checkout`);
+	let current = nodeRoot.workTree;
+	for (const segment of segments) {
+		current = join(current, segment);
+		let stat: ReturnType<typeof lstatSync>;
+		try {
+			stat = lstatSync(current);
+		} catch (error) {
+			const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+			if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+			throw new Error(
+				`cannot inspect runtime state path ${runtimePath} in worktree ${topRoot.originalWorkTree}: ${sanitizeDiagnostic(diagnostic(error))}`,
+			);
+		}
+		if (stat.isSymbolicLink())
+			throw new Error(`runtime state path ${runtimePath} in worktree ${topRoot.originalWorkTree} traverses a symlink`);
+	}
+	let canonicalTarget: string;
+	try {
+		canonicalTarget = realpathSync(current);
+	} catch (error) {
+		const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+		if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+		throw new Error(
+			`cannot resolve runtime state path ${runtimePath} in worktree ${topRoot.originalWorkTree}: ${sanitizeDiagnostic(diagnostic(error))}`,
+		);
+	}
+	if (!pathWithin(canonicalTarget, canonicalNode))
+		throw new Error(`runtime state path ${runtimePath} escapes its checkout`);
+	if (!pathWithinAny(canonicalTarget, canonicalContainmentRoots(topRoot)))
+		throw new Error(`runtime state path ${runtimePath} is outside the lane-owned tree`);
+	return current;
+}
+
 /**
  * Deletes untracked gjc runtime state from a checkout so a non-forced `git worktree remove`
  * agrees with the dirty check, which discounts exactly these paths. Any non-runtime change
@@ -2354,10 +2533,23 @@ function ignoredCleanupReason(ignored: readonly string[], reportedPath: string):
 async function removeGjcRuntimeState(root: CheckoutRoot, reportedPath = root.workTree): Promise<void> {
 	const tree = await collectCheckoutTree(root);
 	if (!tree.ok) throw new Error(`worktree cleanup failed: ${sanitizeDiagnostic(tree.reason)}`);
+	const candidates: { readonly node: CheckoutRoot; readonly path: string }[] = [];
 	const blockingIgnored: string[] = [];
 	const blockingOther: string[] = [];
 	for (const node of tree.nodes) {
-		if (!existsSync(node.root.workTree)) continue;
+		let worktreeStat: ReturnType<typeof lstatSync>;
+		try {
+			worktreeStat = lstatSync(node.root.workTree);
+		} catch (error) {
+			const code = typeof error === "object" && error !== null && "code" in error ? error.code : undefined;
+			if (code === "ENOENT" || code === "ENOTDIR") continue;
+			throw new Error(
+				`cannot inspect worktree ${node.root.originalWorkTree}: ${sanitizeDiagnostic(diagnostic(error))}`,
+			);
+		}
+		if (worktreeStat.isSymbolicLink() || !worktreeStat.isDirectory())
+			throw new Error(`worktree ${node.root.originalWorkTree} is not a real directory`);
+		validateCheckoutContainment(root, node.root);
 		const status = await runCheckoutGit(node.root, [
 			"status",
 			"--porcelain=v1",
@@ -2380,7 +2572,7 @@ async function removeGjcRuntimeState(root: CheckoutRoot, reportedPath = root.wor
 				const path = entry.slice(3);
 				const label = node.root.label ? `${node.root.label}/${path}` : path;
 				if (gjcSessionRuntimePath(path)) {
-					rmSync(join(node.root.workTree, path), { recursive: true, force: true });
+					candidates.push({ node: node.root, path });
 					continue;
 				}
 				if (code === "!!") blockingIgnored.push(label);
@@ -2398,6 +2590,16 @@ async function removeGjcRuntimeState(root: CheckoutRoot, reportedPath = root.wor
 		throw new Error(
 			`checkout changed during cleanup: ${blockingOther.length} tracked or untracked change(s) in worktree ${reportedPath} appeared after the final check; kept the worktree: ${named}${more}`,
 		);
+	}
+	if (candidates.length === 0) return;
+	// Validate every planned removal before deleting any runtime state.
+	for (const candidate of candidates) resolveRuntimeRemovalTarget(root, candidate.node, candidate.path);
+	const writerRefusal = await drainWorktreeWriters(root.workTree, root.originalWorkTree);
+	if (writerRefusal) throw new Error(writerRefusal);
+	for (const candidate of candidates) {
+		// Revalidate synchronously immediately before each removal; no writer can run between check and rm.
+		const target = resolveRuntimeRemovalTarget(root, candidate.node, candidate.path);
+		if (target !== undefined) rmSync(target, { recursive: true, force: true });
 	}
 }
 
@@ -2565,8 +2767,12 @@ async function dirtyCheckoutRootAtHead(
  * change on such a path still is. Ignored files are not changes here; plain retire handles
  * them separately by keeping the worktree when any are present.
  */
-export async function dirtyCheckout(repo: string, reportedRepo = repo): Promise<string | undefined> {
-	return await dirtyCheckoutRoot({ label: "", workTree: repo, originalWorkTree: repo }, reportedRepo);
+export async function dirtyCheckout(
+	repo: string,
+	reportedRepo = repo,
+	ownedRoots: readonly string[] = [repo],
+): Promise<string | undefined> {
+	return await dirtyCheckoutRoot({ label: "", workTree: repo, originalWorkTree: repo, ownedRoots }, reportedRepo);
 }
 
 /**

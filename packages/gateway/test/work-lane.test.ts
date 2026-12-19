@@ -12704,6 +12704,198 @@ test("operator retire removes a lane with a clean initialized submodule", async 
 	}
 });
 
+test("operator retire refuses a nested gitlink reached through an intermediate symlink", async () => {
+	const { superBare, subSrc, cleanup } = await submoduleBareFixture("retire-submodule-symlink");
+	const foreignRoot = await mkdtemp(join(tmpdir(), "retire-submodule-symlink-foreign-"));
+	try {
+		const f = await fixture();
+		const name = "retire-submodule-symlink";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: superBare });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(
+			gitTest(worktreePath, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q").exitCode,
+		).toBe(0);
+		const subHead = gitTest(join(worktreePath, "mods", "sub"), "rev-parse", "HEAD").stdout.trim();
+		const foreignSub = join(foreignRoot, "sub");
+		expect(gitTest(foreignRoot, "clone", "-q", subSrc, foreignSub).exitCode).toBe(0);
+		expect(gitTest(foreignSub, "rev-parse", "HEAD").stdout.trim()).toBe(subHead);
+		const foreignRuntime = join(foreignSub, ".gjc", "_session-foreign", "state.json");
+		await mkdir(dirname(foreignRuntime), { recursive: true });
+		await Bun.write(foreignRuntime, "foreign runtime state\n");
+
+		const rawExclude = gitTest(worktreePath, "rev-parse", "--git-path", "info/exclude").stdout.trim();
+		const excludePath = rawExclude.startsWith("/") ? rawExclude : join(worktreePath, rawExclude);
+		await mkdir(dirname(excludePath), { recursive: true });
+		await Bun.write(excludePath, "mods\n");
+		await rm(join(worktreePath, "mods"), { recursive: true, force: true });
+		await symlink(foreignRoot, join(worktreePath, "mods"));
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const before = retireState(f, name);
+		const retired = await f.lanes.retire(name, "operator");
+		expect(retired.retired).toBe(false);
+		if (!retired.retired) expect(retired.reason).toContain("symlink");
+		expectRetireRefusedIntact(f, name, before);
+		expect(await Bun.file(foreignRuntime).text()).toBe("foreign runtime state\n");
+		expect(existsSync(repository)).toBe(true);
+	} finally {
+		await rm(foreignRoot, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
+test("operator retire refuses a nested symlink swapped in after the dirty check", async () => {
+	const { superBare, subSrc, cleanup } = await submoduleBareFixture("retire-submodule-symlink-race");
+	const foreignRoot = await mkdtemp(join(tmpdir(), "retire-submodule-symlink-race-foreign-"));
+	const bin = await mkdtemp(join(tmpdir(), "retire-submodule-symlink-race-bin-"));
+	const originalPath = process.env.PATH ?? "";
+	try {
+		const f = await fixture();
+		const name = "retire-submodule-symlink-race";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: superBare });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(
+			gitTest(worktreePath, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q").exitCode,
+		).toBe(0);
+		const subHead = gitTest(join(worktreePath, "mods", "sub"), "rev-parse", "HEAD").stdout.trim();
+		const foreignSub = join(foreignRoot, "sub");
+		expect(gitTest(foreignRoot, "clone", "-q", subSrc, foreignSub).exitCode).toBe(0);
+		expect(gitTest(foreignSub, "rev-parse", "HEAD").stdout.trim()).toBe(subHead);
+		const foreignRuntime = join(foreignSub, ".gjc", "_session-foreign", "state.json");
+		await mkdir(dirname(foreignRuntime), { recursive: true });
+		await Bun.write(foreignRuntime, "foreign runtime state\n");
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git not found");
+		const wrapper = join(bin, "git");
+		await Bun.write(
+			wrapper,
+			`#!/bin/sh
+if [ "$1" = "--git-dir" ] && [ "$3" = "--work-tree" ] && [ "$5" = "status" ]; then
+  case "$4" in
+    *.retire-worktree-*)
+      for arg in "$@"; do
+        if [ "$arg" = "--ignored=traditional" ]; then
+          target=$(dirname "$4")
+          if [ -d "$target" ] && [ ! -L "$target" ]; then
+            mv "$target" "$target.swapped"
+            ln -s "${foreignRoot}" "$target"
+          fi
+          break
+        fi
+      done
+      ;;
+  esac
+fi
+exec "${realGit}" "$@"
+`,
+		);
+		Bun.spawnSync(["chmod", "+x", wrapper]);
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			process.env.PATH = originalPath;
+		}
+		expect(retired.retired).toBe(true);
+		if (retired.retired) {
+			expect(retired.worktreeKept).toBeDefined();
+			expect(retired.worktreeKept).toContain("symlink");
+		}
+		expect(await Bun.file(foreignRuntime).text()).toBe("foreign runtime state\n");
+		expect(existsSync(repository)).toBe(true);
+	} finally {
+		process.env.PATH = originalPath;
+		await rm(bin, { recursive: true, force: true });
+		await rm(foreignRoot, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
+test("operator retire keeps nested runtime state when a parent blocker appears during cleanup", async () => {
+	const { superBare, cleanup } = await submoduleBareFixture("retire-submodule-blocker-order");
+	const bin = await mkdtemp(join(tmpdir(), "retire-submodule-blocker-bin-"));
+	const originalPath = process.env.PATH ?? "";
+	try {
+		const f = await fixture();
+		const name = "retire-submodule-blocker-order";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: superBare });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(
+			gitTest(worktreePath, "-c", "protocol.file.allow=always", "submodule", "update", "--init", "-q").exitCode,
+		).toBe(0);
+		const nestedRuntime = join(worktreePath, "mods", "sub", ".gjc", "_session-nested", "state.json");
+		await mkdir(dirname(nestedRuntime), { recursive: true });
+		await Bun.write(nestedRuntime, "nested runtime state\n");
+		const rawExclude = gitTest(worktreePath, "rev-parse", "--git-path", "info/exclude").stdout.trim();
+		const excludePath = rawExclude.startsWith("/") ? rawExclude : join(worktreePath, rawExclude);
+		await mkdir(dirname(excludePath), { recursive: true });
+		await Bun.write(excludePath, "late-ignored.txt\n");
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git not found");
+		const wrapper = join(bin, "git");
+		await Bun.write(
+			wrapper,
+			`#!/bin/sh
+if [ "$1" = "-C" ] && [ "$3" = "status" ]; then
+  case "$2" in
+    *.retire-worktree-*)
+      ignored=0
+      for arg in "$@"; do
+        if [ "$arg" = "--ignored=traditional" ]; then ignored=1; fi
+      done
+      if [ "$ignored" = "1" ]; then
+        printf 'late ignored\\n' > "$2/late-ignored.txt"
+      fi
+      ;;
+  esac
+fi
+exec "${realGit}" "$@"
+`,
+		);
+		Bun.spawnSync(["chmod", "+x", wrapper]);
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			process.env.PATH = originalPath;
+		}
+		expect(retired.retired).toBe(true);
+		if (retired.retired) {
+			expect(retired.worktreeKept).toBeDefined();
+			expect(retired.worktreeKept).toContain("ignored files present");
+			expect(retired.worktreeKept).toContain("late-ignored.txt");
+		}
+		expect(await Bun.file(nestedRuntime).text()).toBe("nested runtime state\n");
+		expect(await Bun.file(join(worktreePath, "late-ignored.txt")).text()).toBe("late ignored\n");
+		expect(existsSync(repository)).toBe(true);
+	} finally {
+		process.env.PATH = originalPath;
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
 test("operator retire refuses a tracked submodule modification hidden by ignore=all", async () => {
 	const { superBare, cleanup } = await submoduleBareFixture("retire-submodule-dirty");
 	try {
