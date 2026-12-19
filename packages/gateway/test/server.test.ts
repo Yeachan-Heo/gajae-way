@@ -5953,9 +5953,33 @@ test("socket work.reports authenticates hosted session principal from the connec
 		await waitFrame(client.frames, id);
 		return client.frames.find((frame) => frame.id === id);
 	};
-	const operator = await request(f.client, "work.reports", { name });
-	expect(operator.error).toBeUndefined();
-	expect(operator.result.reports).toHaveLength(2);
+	await expect(request(f.client, "work.reports", { name })).resolves.toMatchObject({
+		error: { code: "unauthorized" },
+	});
+	const operatorToken = "cd".repeat(32);
+	const previousVerifier = process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+	process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = createHash("sha256").update(operatorToken).digest("hex");
+	try {
+		await expect(request(f.client, "work.reports", { name, operatorToken: "00".repeat(32) })).resolves.toMatchObject({
+			error: { code: "unauthorized" },
+		});
+		const operator = await request(f.client, "work.reports", { name, operatorToken });
+		expect(operator.error).toBeUndefined();
+		expect(operator.result.reports).toHaveLength(2);
+		const operatorResolved = await request(f.client, "work.reports", {
+			name,
+			action: "resolve",
+			id: retainedReports[1]!.id,
+			key: "operator-disposition",
+			reason: "operator disposition",
+			evidence: "receipt",
+			operatorToken,
+		});
+		expect(operatorResolved.error).toBeUndefined();
+	} finally {
+		if (previousVerifier === undefined) delete process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256;
+		else process.env.GAJAEWAY_PROGRESS_TOKEN_SHA256 = previousVerifier;
+	}
 	const authenticated = await connect(f.config.socketPath);
 	authenticated.send({
 		v: "0.1",

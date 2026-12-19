@@ -148,7 +148,7 @@ export type LaneHoldEvent = {
 	readonly observationActive: boolean;
 	readonly nextAction: string;
 	readonly routing: "admitted" | "no_target";
-	readonly routingFailure?: "owner_missing" | "owner_unavailable";
+	readonly routingFailure?: "owner_missing" | "owner_unavailable" | "unauthorized_destination";
 };
 
 export type RetainedLaneReport = {
@@ -173,8 +173,12 @@ export type RetainedLaneReport = {
 };
 
 /** Routing-failure reason for a private receipt retained outside hold history. */
-export function retainedReportReason(owner: LaneHoldEvent["owner"]): RetainedLaneReport["reason"] {
+export function retainedReportReason(
+	owner: LaneHoldEvent["owner"],
+	routingFailure?: LaneHoldEvent["routingFailure"],
+): RetainedLaneReport["reason"] {
 	if (owner === null) return "unauthorized_destination";
+	if (routingFailure === "unauthorized_destination") return "unauthorized_destination";
 	return owner.kind === "lane" && owner.rootOriginKey === null ? "unavailable_root" : "missing_parent";
 }
 
@@ -707,7 +711,7 @@ function parseHoldEvents(value: unknown): readonly LaneHoldEvent[] {
 				typeof event.observationActive !== "boolean" ||
 				!["admitted", "no_target"].includes(event.routing) ||
 				(event.routing === "no_target"
-					? !["owner_missing", "owner_unavailable"].includes(event.routingFailure ?? "")
+					? !["owner_missing", "owner_unavailable", "unauthorized_destination"].includes(event.routingFailure ?? "")
 					: event.routingFailure !== undefined)
 			)
 				throw new LaneJobError("invalid hold event disposition");

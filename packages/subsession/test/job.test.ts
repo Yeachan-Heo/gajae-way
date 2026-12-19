@@ -18,6 +18,7 @@ import {
 	type RepositoryFacts,
 	recordChecksRetry,
 	recordCompletionResteer,
+	retainedReportReason,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "../src/job";
@@ -36,6 +37,13 @@ function record() {
 		now: () => NOW,
 	});
 }
+
+test("#945 retained report reason follows the actual privacy rejection", () => {
+	const owner = { kind: "persona" as const, originKey: "discord/dm/owner/peer=owner" };
+	expect(retainedReportReason(owner, "unauthorized_destination")).toBe("unauthorized_destination");
+	expect(retainedReportReason(owner, "owner_unavailable")).toBe("missing_parent");
+	expect(retainedReportReason(null, "owner_missing")).toBe("unauthorized_destination");
+});
 
 test("#934 private hold receipts round-trip without granting continuation authority", () => {
 	const event = {

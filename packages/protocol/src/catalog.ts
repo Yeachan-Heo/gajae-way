@@ -1937,6 +1937,8 @@ export interface VerbCatalogV01 {
 			reason?: string;
 			evidence?: string;
 			callerSessionId?: string;
+			/** Operator-only credential for cross-owner inspection or disposition. */
+			operatorToken?: string;
 		};
 		result: {
 			reports: readonly {

@@ -45,6 +45,7 @@ test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates s
 			{ version: 59 },
 			{ version: 60 },
 			{ version: 62 },
+			{ version: 63 },
 		]);
 		expect(db.query("SELECT job_id, record_json FROM lane_jobs").all()).toEqual([
 			{ job_id: "job-0", record_json: "{}" },
@@ -209,6 +210,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[59],
 			[60],
 			[62],
+			[63],
 		]);
 	} finally {
 		missing.close();
@@ -227,13 +229,13 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [62]]);
+		).toEqual([[55], [56], [57], [59], [60], [62], [63]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to schema 62 with lane report owner persistence without synthetic 58 or 61 rows", () => {
+test("a dev-56 database upgrades to schema 63 with lane report owner persistence without synthetic 58 or 61 rows", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -263,6 +265,7 @@ test("a dev-56 database upgrades to schema 62 with lane report owner persistence
 			[59],
 			[60],
 			[62],
+			[63],
 		]);
 	} finally {
 		db.close();
@@ -329,13 +332,18 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 		expect(db.query("SELECT kind, subject_id, cutover_id FROM broker_quarantine").all()).toEqual([
 			{ kind: "inbound", subject_id: syntheticId, cutover_id: "lane-report-source-reconcile" },
 		]);
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[59], [60], [62]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[59],
+			[60],
+			[62],
+			[63],
+		]);
 	} finally {
 		db.close();
 	}
 });
 
-test("a dev-60 database upgrades to schema 62 with requester answers and delivery coordinator provenance", () => {
+test("a dev-60 database upgrades to schema 63 with requester answers and delivery coordinator provenance", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -355,6 +363,7 @@ test("a dev-60 database upgrades to schema 62 with requester answers and deliver
 			[59],
 			[60],
 			[62],
+			[63],
 		]);
 		expect(
 			db

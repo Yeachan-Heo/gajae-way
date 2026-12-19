@@ -1536,6 +1536,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					const client = await connectGatewaySocket(parsed.socket);
 					try {
 						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const operatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN?.trim();
 						console.log(
 							JSON.stringify(
 								await client.request("work.reports", {
@@ -1544,6 +1545,7 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 									...(id ? { id } : {}),
 									...(key ? { key, reason, evidence } : {}),
 									...(callerSessionId ? { callerSessionId } : {}),
+									...(operatorToken ? { operatorToken } : {}),
 								}),
 							),
 						);
