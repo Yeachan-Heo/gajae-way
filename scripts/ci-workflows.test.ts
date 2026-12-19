@@ -9,6 +9,7 @@ type Job = {
 	needs?: string[];
 	env?: Record<string, string>;
 	"runs-on"?: string;
+	if?: string;
 	steps: { with?: { "bun-version": string } }[];
 };
 
@@ -50,6 +51,11 @@ test("dev CI resolves stacked PRs against dev and exposes a stable integration g
 	const gate = dev.jobs["integration-gate"];
 	expect(gate).toBeDefined();
 	expect(gate.needs).toEqual(["resolve-effective-base", "test", "docker-image"]);
+	// Title/body-only edits must not skip the required gate: a skipped required
+	// job is reported as success even when dependency validation failed.
+	expect(gate.if).toContain("always()");
+	expect(gate.if).not.toContain("edited");
+	expect(gate.if).not.toContain("changes");
 });
 
 test("local CI reads the repository Bun pin from an active workflow", () => {

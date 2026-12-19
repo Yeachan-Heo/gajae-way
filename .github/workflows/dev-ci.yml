@@ -142,7 +142,7 @@ jobs:
   # 'Dev integration gate' check.
   integration-gate:
     name: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && 'Dev integration gate' || 'Advisory stack snapshot' }}
-    if: ${{ always() && github.event_name == 'pull_request' && !(github.event.action == 'edited' && (github.event.changes.body != null || github.event.changes.title != null) && github.event.changes.base == null) }}
+    if: ${{ always() && github.event_name == 'pull_request' }}
     needs: [resolve-effective-base, test, docker-image]
     runs-on: ubuntu-24.04
     timeout-minutes: 5

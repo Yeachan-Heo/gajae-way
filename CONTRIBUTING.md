@@ -13,7 +13,7 @@ Stacked pull requests whose base is another feature branch are validated against
 
 ## Re-review
 
-Request re-review by posting a pull request comment whose first line is `/re-review`.
+Request re-review by posting a pull request comment whose entire content, after trimming leading and trailing whitespace, is exactly `/re-review`. Adding other text (even on another line) will not trigger a re-review.
 
 ## Ruleset bypass
 
