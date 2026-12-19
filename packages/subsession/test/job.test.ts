@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import {
+	abandonCompletionResteer,
 	appendAttempt,
 	applyReconciliation,
 	classifyWorkEvidence,
+	clearCompletionCheck,
 	closeAttempt,
 	createLaneJobRecord,
 	type JobAttempt,
@@ -15,6 +17,7 @@ import {
 	projectAttemptOutcome,
 	type RepositoryFacts,
 	recordChecksRetry,
+	recordCompletionResteer,
 	settleAwaitingChecks,
 	transitionToAwaitingChecks,
 } from "../src/job";
@@ -33,6 +36,40 @@ function record() {
 		now: () => NOW,
 	});
 }
+
+test("#934 private hold receipts round-trip without granting continuation authority", () => {
+	const event = {
+		id: `lane-report-${"a".repeat(64)}`,
+		sequence: 1,
+		opRef: null,
+		at: NOW.toISOString(),
+		state: "awaiting_operator",
+		reason: "execution end unproven",
+		body: "Owner must reconcile execution before taking action.",
+		owner: null,
+		execution: "unproven",
+		observationActive: true,
+		nextAction: "Do not replay.",
+		routing: "no_target",
+		routingFailure: "owner_missing",
+	} as const;
+	const trackedId = `lane-report-${"b".repeat(64)}`;
+	const saved = { ...record(), state: "awaiting_operator", holdEvents: [event], holdReportIds: [trackedId] };
+	const parsed = parseLaneJobRecord(JSON.stringify(saved));
+	expect(parsed.holdEvents).toEqual([event]);
+	expect(parsed.holdReportIds).toEqual([trackedId]);
+	expect(planContinuation({ ...planInput(), record: parsed }).action).toBe("hold_for_operator");
+	for (const invalid of [
+		{ ...event, routing: "admitted", routingFailure: undefined },
+		{ ...event, body: "가".repeat(700) },
+		{ ...event, sequence: 0 },
+		{ ...event, id: "not-a-report" },
+	])
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdEvents: [invalid] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdEvents: [event, event] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdReportIds: [trackedId, trackedId] }))).toThrow();
+	expect(() => parseLaneJobRecord(JSON.stringify({ ...saved, holdReportIds: ["not-a-report"] }))).toThrow();
+});
 
 function repo(overrides: Partial<RepositoryFacts> = {}): RepositoryFacts {
 	return {
@@ -151,8 +188,9 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			repositoryPath: "/home/user/.gajaeway/repositories/lane-jobs",
 			now: () => NOW,
 		});
-		const parsed = parseLaneJobRecord(JSON.stringify(created));
-		expect(parsed.schemaVersion).toBe(3);
+		const parsed = parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 }));
+		expect(parsed.schemaVersion).toBe(4);
+		expect(parseLaneJobRecord(JSON.stringify(parsed))).toEqual(created);
 		expect(parsed.lane.repository).toBe("https://example.test/project.git");
 		expect(parsed.lane.repositoryPath).toBe("/home/user/.gajaeway/repositories/lane-jobs");
 	});
@@ -162,7 +200,7 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
 	});
 
-	test("reads a version-1 record as version 3 without repository metadata", () => {
+	test("reads a version-1 record without repository metadata", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 1 });
 		const parsed = parseLaneJobRecord(raw);
 		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
@@ -675,5 +713,81 @@ describe("awaiting_checks cycle (#481)", () => {
 		const corrupt = { ...awaiting(), awaitingChecks: { ...awaiting().awaitingChecks, retries: -1 } };
 		expect(() => parseLaneJobRecord(JSON.stringify(corrupt))).toThrow(/retries/);
 		expect(() => recordChecksRetry(record(), NOW.toISOString())).toThrow(LaneJobError);
+	});
+});
+
+describe("completion-check cycle", () => {
+	const at = NOW.toISOString();
+	function ended() {
+		return closeAttempt({
+			record: appendAttempt(record(), attempt()),
+			opRef: attempt().opRef,
+			endState: "completed",
+			endedAt: at,
+		});
+	}
+
+	test("a record without the cycle parses as before, and the cycle round-trips", () => {
+		const plain = ended();
+		expect(plain.completionCheck).toBeUndefined();
+		expect(parseLaneJobRecord(JSON.stringify(plain))).toEqual(plain);
+		expect("completionCheck" in parseLaneJobRecord(JSON.stringify(plain))).toBe(false);
+
+		const owed = recordCompletionResteer(plain, at, attempt().opRef);
+		expect(owed.state).toBe("attempt_ended");
+		expect(owed.completionCheck).toEqual({ retries: 1, pendingResteer: { opRef: attempt().opRef, at } });
+		expect(parseLaneJobRecord(JSON.stringify(owed))).toEqual(owed);
+	});
+
+	test("preparing an attempt preserves the owed re-steer and spent budget", () => {
+		const owed = recordCompletionResteer(ended(), at, attempt().opRef);
+		const reopened = appendAttempt(owed, attempt({ opRef: "gw-lanejob-02" }));
+		expect(reopened.state).toBe("running");
+		expect(reopened.completionCheck).toEqual(owed.completionCheck);
+		expect(parseLaneJobRecord(JSON.stringify(reopened))).toEqual(reopened);
+
+		const failedAgain = recordCompletionResteer(
+			closeAttempt({ record: reopened, opRef: "gw-lanejob-02", endState: "completed", endedAt: at }),
+			at,
+			"gw-lanejob-02",
+		);
+		expect(failedAgain.completionCheck).toEqual({ retries: 2, pendingResteer: { opRef: "gw-lanejob-02", at } });
+		expect(clearCompletionCheck(failedAgain).completionCheck).toBeUndefined();
+		expect(clearCompletionCheck(ended())).toEqual(ended());
+	});
+
+	test("abandoning an owed re-steer ends both cycles, stays continuable and leaves a trail", () => {
+		const parked = transitionToAwaitingChecks({ record: ended(), at, prNumber: 7, headSha: "c".repeat(40) });
+		const resteered = closeAttempt({
+			record: appendAttempt(recordChecksRetry(parked, at), attempt({ opRef: "gw-lanejob-02" })),
+			opRef: "gw-lanejob-02",
+			endState: "completed",
+			endedAt: at,
+		});
+		const owed = recordCompletionResteer(resteered, at, "gw-lanejob-02");
+		expect(owed.awaitingChecks?.retries).toBe(1);
+
+		const abandoned = abandonCompletionResteer(owed, at);
+		expect(abandoned.state).toBe("attempt_ended");
+		expect(abandoned.completionCheck).toBeUndefined();
+		expect(abandoned.awaitingChecks).toBeUndefined();
+		expect(abandoned.escalations.at(-1)).toBe(
+			`${at} completion check re-steer failed: no attempt followed gw-lanejob-02`,
+		);
+		expect(parseLaneJobRecord(JSON.stringify(abandoned))).toEqual(abandoned);
+		expect(() => abandonCompletionResteer(ended(), at)).toThrow(LaneJobError);
+	});
+
+	test("a corrupt cycle fails closed", () => {
+		const owed = recordCompletionResteer(ended(), at, attempt().opRef);
+		const corrupt = (completionCheck: unknown) => () =>
+			parseLaneJobRecord(JSON.stringify({ ...owed, completionCheck }));
+		expect(corrupt("yes")).toThrow(/completionCheck/);
+		expect(corrupt({ retries: -1 })).toThrow(/completionCheck\.retries/);
+		expect(corrupt({ retries: 1, pendingResteer: "yes" })).toThrow(/pendingResteer/);
+		expect(corrupt({ retries: 1, pendingResteer: { opRef: attempt().opRef, at: "yesterday" } })).toThrow(
+			/pendingResteer\.at/,
+		);
+		expect(corrupt({ retries: 1, pendingResteer: { opRef: "", at } })).toThrow();
 	});
 });

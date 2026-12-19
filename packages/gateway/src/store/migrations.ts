@@ -3,13 +3,13 @@ import { type OriginRef, originKey, validateOriginRef } from "@gajae-gateway/pro
 import { DatabaseStartupError } from "./errors";
 import { JOURNAL_PROJECTIONS, type JournalEntity, journalSnapshotSql } from "./groups/journal";
 import type { WorkAttemptRuntime, WorkParent } from "./groups/work";
-import { validateWorkRuntime, workAssert, workAttemptReportId } from "./groups/work";
+import { collectKnownLaneReportSources, validateWorkRuntime, workAssert, workAttemptReportId } from "./groups/work";
 
 export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | "get"> & {
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 49;
+export const LATEST_SCHEMA_VERSION = 60;
 
 export interface MigrationHost {
 	readonly database: {
@@ -55,6 +55,66 @@ function ensureChangeOnlySchema(host: MigrationHost): void {
 		);
 		CREATE INDEX IF NOT EXISTS monitor_fact_delivery ON monitor_fact_reservations(delivery_id);
 	`);
+}
+
+/** Preserve pre-upgrade operator retry budgets once, before scheduled expiry. */
+function backfillMonitorRetryProvenance(host: MigrationHost): void {
+	// Before scheduled expiry, an operator reset left no durable distinction
+	// from an ordinary retry, even after attempts incremented again. Preserve
+	// those outstanding budgets once, not on every restart. An operator reset
+	// committed before dispatch persisted its turn pointer also leaves a
+	// linked scheduled slot with stage failed and no saved-turn pointer, either
+	// at attempts=0 or after reconciliation incremented attempts and crashed
+	// before saving the pointer. That post-increment state cannot be
+	// distinguished from an ordinary legacy retry, so every linked pointerless
+	// failed slot preserves its pre-upgrade budget before the one-time fence.
+	// Untouched v11 slots predate operator resets; unlinked legacy slots no
+	// longer qualify for next-slot expiry without an atomic claim.
+	host.database.execute(`
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e JOIN meta p ON p.key = 'monitor_authoring_turn:' || e.event_id
+		WHERE e.stage IN ('failed', 'dispatched', 'batched', 'admitted')
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND (s.event_id = e.event_id OR (s.event_id IS NULL
+					AND e.updated_at >= (SELECT applied_at FROM schema_migrations WHERE version = 12))));
+		INSERT OR IGNORE INTO meta (key, value)
+		SELECT 'monitor_operator_retry:' || e.event_id, e.updated_at
+		FROM monitor_events e
+		WHERE e.stage = 'failed'
+			AND NOT EXISTS (SELECT 1 FROM meta p WHERE p.key = 'monitor_authoring_turn:' || e.event_id)
+			AND EXISTS (SELECT 1 FROM monitor_slots s WHERE s.monitor_id = e.monitor_id
+				AND s.slot_at IN (e.fired_at, CASE WHEN json_valid(e.payload_json) THEN json_extract(e.payload_json, '$.at') END)
+				AND s.event_id = e.event_id);
+		INSERT OR IGNORE INTO meta (key, value) VALUES ('monitor_retry_budget_upgrade_v1', '1');
+	`);
+}
+
+function monitorRetryProvenanceBackfillNeeded(host: MigrationHost): boolean {
+	return (
+		!host.database.statement("SELECT 1 FROM meta WHERE key = 'monitor_retry_budget_upgrade_v1'").get() &&
+		Boolean(host.database.statement("SELECT 1 FROM monitor_slots LIMIT 1").get())
+	);
+}
+
+/** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
+function ensureRecallDedupeSchema(host: MigrationHost): void {
+	// Minimal fixtures can reach v55 without the v3 recall table. Production
+	// databases that already have it keep their rows and gain the column below.
+	host.database.execute(
+		"CREATE TABLE IF NOT EXISTS recall_snippets (id INTEGER PRIMARY KEY AUTOINCREMENT, origin_key TEXT NOT NULL, origin_ref_json TEXT NOT NULL, text TEXT NOT NULL, at TEXT NOT NULL, dedupe_key TEXT)",
+	);
+	const recallColumns = new Set(
+		host.database
+			.statement<{ name: string }>("PRAGMA table_info(recall_snippets)")
+			.all()
+			.map((row) => row.name),
+	);
+	if (!recallColumns.has("dedupe_key")) host.database.execute("ALTER TABLE recall_snippets ADD COLUMN dedupe_key TEXT");
+	host.database.execute(
+		"CREATE UNIQUE INDEX IF NOT EXISTS recall_snippets_dedupe_key ON recall_snippets(origin_key, dedupe_key) WHERE dedupe_key IS NOT NULL",
+	);
 }
 
 export function runMigrations(host: MigrationHost): void {
@@ -1131,6 +1191,288 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(49, new Date().toISOString());
+		});
+	}
+	if (current < 50) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS message_id_aliases (
+					platform_message_id TEXT NOT NULL, alias_target TEXT NOT NULL, origin_key TEXT NOT NULL,
+					PRIMARY KEY (origin_key, platform_message_id)
+				)
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(50, new Date().toISOString());
+		});
+	}
+	if (current < 51) {
+		// Native continuous-coverage checkpoints persist monitor metadata that schema-50
+		// binaries reject and can terminalize during recovery, so fence them explicitly.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(51, new Date().toISOString());
+		});
+	}
+	if (current < 52) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE IF NOT EXISTS work_queue (
+					id TEXT PRIMARY KEY,
+					conversation_origin_key TEXT NOT NULL,
+					name TEXT NOT NULL,
+					text TEXT NOT NULL,
+					cwd TEXT,
+					repo TEXT,
+					base_ref TEXT,
+					model TEXT,
+					notify_origin_key TEXT,
+					state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+					lane_attempt_name TEXT,
+					created_at TEXT NOT NULL,
+					last_error TEXT,
+					UNIQUE(conversation_origin_key, name)
+				);
+				CREATE TABLE IF NOT EXISTS work_queue_limit (
+					conversation_origin_key TEXT PRIMARY KEY,
+					"limit" INTEGER NOT NULL DEFAULT 4
+				);
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(52, new Date().toISOString());
+		});
+	}
+	if (current < 53) {
+		host.withTransaction(() => {
+			host.database.execute(`
+				CREATE TABLE work_queue_v53 (
+					id TEXT PRIMARY KEY,
+					conversation_origin_key TEXT NOT NULL,
+					name TEXT NOT NULL,
+					text TEXT NOT NULL,
+					cwd TEXT,
+					repo TEXT,
+					base_ref TEXT,
+					model TEXT,
+					notify_origin_key TEXT,
+					state TEXT NOT NULL CHECK(state IN ('queued','started','removed')),
+					lane_attempt_name TEXT,
+					created_at TEXT NOT NULL,
+					last_error TEXT
+				);
+				INSERT INTO work_queue_v53 SELECT * FROM work_queue;
+				DROP TABLE work_queue;
+				ALTER TABLE work_queue_v53 RENAME TO work_queue;
+				CREATE UNIQUE INDEX work_queue_active_name ON work_queue(conversation_origin_key, name) WHERE state = 'queued';
+			`);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(53, new Date().toISOString());
+		});
+	}
+	if (current < 54) {
+		// Marker only: schema-53 gateways must refuse startup before sweeping or
+		// replaying receipts whose operator_cancelled outcome they do not understand.
+		host.withTransaction(() => {
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(54, new Date().toISOString());
+		});
+	}
+	if (current < 55) {
+		// Late-answer callbacks replay after a crash before watch cleanup; the
+		// dedupe key makes their recall insertion idempotent.
+		host.withTransaction(() => {
+			ensureRecallDedupeSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(55, new Date().toISOString());
+		});
+	}
+	if (current < 56) {
+		host.withTransaction(() => {
+			// Heal a database stamped 55 by the monitor-only branch before recall dedupe.
+			ensureRecallDedupeSchema(host);
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!columns.has("session_origin_key"))
+				host.database.execute("ALTER TABLE monitor_events ADD COLUMN session_origin_key TEXT");
+			host.database.execute(
+				"CREATE INDEX IF NOT EXISTS broker_operations_pending_session_create_scope ON broker_operations(scope) WHERE operation = 'session.create' AND state = 'pending'",
+			);
+			if (!columns.has("escalation_epoch")) {
+				host.database.execute("ALTER TABLE monitor_events ADD COLUMN escalation_epoch INTEGER");
+				// Legacy dispatch can follow a rotation. Only a failure tied to the
+				// initial epoch proves the admission epoch; never infer it from
+				// today's routing config, session, or a later replay.
+				host.database.execute(`
+					WITH evidence AS (
+						SELECT f.event_id, MIN(b.origin_key) AS origin
+						FROM monitor_failures f LEFT JOIN broker_owned_bindings b ON b.session_id = f.session_id
+						WHERE f.session_id IS NOT NULL
+						GROUP BY f.event_id
+						HAVING COUNT(*) = COUNT(b.origin_key) AND COUNT(DISTINCT b.origin_key) = 1
+							AND MAX(b.epoch) = 0
+					)
+					UPDATE monitor_events AS e SET session_origin_key = evidence.origin, escalation_epoch = 0
+					FROM evidence WHERE e.event_id = evidence.event_id
+						AND e.stage IN ('failed_no_retry', 'contract_unmet')
+						AND (e.session_origin_key IS NULL OR e.session_origin_key = evidence.origin)
+						AND evidence.origin IN ('monitor/eventtype/' || e.event_type || '/parent=' || e.monitor_id,
+							'monitor/eventtype/catch-all/parent=' || e.monitor_id)
+						-- Never stitch a streak across a possible legacy recovery.
+						AND NOT EXISTS (
+							SELECT 1 FROM monitor_events s WHERE s.monitor_id = e.monitor_id
+								AND (s.fired_at, s.rowid) > (e.fired_at, e.rowid)
+								AND s.stage IN ('delivered', 'authored_no_delivery')
+								AND (s.event_type = e.event_type OR evidence.origin = 'monitor/eventtype/catch-all/parent=' || e.monitor_id)
+						);
+					INSERT OR IGNORE INTO meta(key, value)
+						SELECT 'monitor_escalation_pending:' || event_id, '1' FROM monitor_events
+						WHERE escalation_epoch IS NOT NULL AND stage IN ('failed_no_retry', 'contract_unmet');
+				`);
+			}
+			host.database.execute(
+				"CREATE INDEX IF NOT EXISTS monitor_events_origin_epoch_recent ON monitor_events(monitor_id, session_origin_key, escalation_epoch, fired_at DESC)",
+			);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(56, new Date().toISOString());
+		});
+	}
+	if (current < 57) {
+		// Marker only: schema-55 gateways accept the database but do not record
+		// operator-retry provenance, so a rollback could otherwise write retries
+		// that a later upgrade's one-time backfill cannot distinguish. Commit the
+		// backfill and fence atomically so an interrupted upgrade cannot leave the
+		// completion marker without the fence.
+		host.withTransaction(() => {
+			if (monitorRetryProvenanceBackfillNeeded(host)) backfillMonitorRetryProvenance(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(57, new Date().toISOString());
+		});
+	}
+	// 58 is reserved by another schema change; no synthetic marker rows.
+	if (current < 59) {
+		// Nested private hold reports persist the captured effective owner so
+		// cross-owner resumption can fail closed at delivery and recovery.
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(lane_reports)")
+					.all()
+					.map((row) => row.name),
+			);
+			// Minimal fixtures can reach v59 without the v24 lane_reports table.
+			if (columns.size > 0 && !columns.has("owner_json"))
+				host.database.execute("ALTER TABLE lane_reports ADD COLUMN owner_json TEXT");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(59, new Date().toISOString());
+		});
+	}
+	if (current < 60) {
+		// Reconcile pre-fence pending work-lane reports: backfill provable source
+		// links, cancel disposed-source rows, and quarantine unprovable rows.
+		host.withTransaction(() => {
+			const columns = (table: string) =>
+				new Set(
+					host.database
+						.statement<{ name: string }>(`PRAGMA table_info(${table})`)
+						.all()
+						.map((row) => row.name),
+				);
+			const tables = new Set(
+				host.database
+					.statement<{ name: string }>("SELECT name FROM sqlite_master WHERE type = 'table'")
+					.all()
+					.map((row) => row.name),
+			);
+			const inboundColumns = tables.has("inbound_messages") ? columns("inbound_messages") : new Set<string>();
+			const quarantineColumns = tables.has("broker_quarantine") ? columns("broker_quarantine") : new Set<string>();
+			const metaColumns = tables.has("meta") ? columns("meta") : new Set<string>();
+			if (
+				["source", "state", "turn_state", "send_attempted_at"].every((name) => inboundColumns.has(name)) &&
+				quarantineColumns.has("cutover_id") &&
+				metaColumns.has("key") &&
+				metaColumns.has("value")
+			) {
+				const pending = host.database
+					.statement<{ message_id: string }>(
+						`SELECT i.message_id FROM inbound_messages i
+							WHERE i.source = 'lane_report' AND i.state = 'pending'
+								AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
+								AND i.message_id LIKE 'lane-report-%'
+								AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+							ORDER BY i.rowid`,
+					)
+					.all()
+					.filter((row) => /^lane-report-[0-9a-f]{64}$/.test(row.message_id));
+				if (pending.length > 0) {
+					let known: ReadonlyMap<string, string> | undefined;
+					const jobs = tables.has("lane_jobs")
+						? host.database
+								.statement<{ job_id: string; record_json: string }>("SELECT job_id, record_json FROM lane_jobs")
+								.all()
+								.map((row) => ({ jobId: row.job_id, recordJson: row.record_json }))
+						: [];
+					const attempts = tables.has("work_attempt_runtime")
+						? host.database
+								.statement<{ job_id: string; op_ref: string }>("SELECT job_id, op_ref FROM work_attempt_runtime")
+								.all()
+								.map((row) => ({ jobId: row.job_id, opRef: row.op_ref }))
+						: [];
+					for (const { message_id } of pending) {
+						const recorded = host.database
+							.statement<{ value: string }>("SELECT value FROM meta WHERE key = ?")
+							.get(`lane-report-source:${message_id}`);
+						let jobId = recorded?.value;
+						if (jobId === undefined) {
+							known ??= collectKnownLaneReportSources(host.instanceId, { jobs, attempts });
+							jobId = known.get(message_id);
+							if (jobId !== undefined)
+								host.database
+									.statement(
+										"INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+									)
+									.run(`lane-report-source:${message_id}`, jobId);
+						}
+						if (jobId === undefined) {
+							host.database
+								.statement(
+									"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+								)
+								.run("inbound", message_id, "lane-report-source-reconcile");
+							continue;
+						}
+						const lane = tables.has("lane_jobs")
+							? host.database.statement<{ state: string }>("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId)
+							: null;
+						if (!lane) {
+							host.database
+								.statement(
+									"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+								)
+								.run("inbound", message_id, "lane-report-source-reconcile");
+						} else if (lane.state === "disposed")
+							host.database
+								.statement(
+									"UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id = ? AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))",
+								)
+								.run(message_id);
+					}
+				}
+			}
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(60, new Date().toISOString());
 		});
 	}
 }

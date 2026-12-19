@@ -27,6 +27,7 @@ import {
 	TranscriptIncompleteError,
 } from "@gajae-gateway/subsession";
 import { DEFAULT_SESSIONS_BUSY_STALL_MS, type GjcModelSelection, type GjcServiceTier } from "../config";
+import { installLaneGuard } from "../guard/gh-guard";
 import { BrokerAuthorityError, type Store } from "../store";
 import {
 	BROKER_PROMPT_BUSY_REFUSAL,
@@ -35,7 +36,7 @@ import {
 	type BrokerOperationRecord,
 	isBrokerPromptBusyRefusal,
 } from "../store/groups/bindings";
-import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable } from "./broker";
+import { GjcCliUnavailableError, GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "./broker";
 import {
 	type FailedTransportCause,
 	type FailedTurnEvidence,
@@ -45,6 +46,12 @@ import {
 	readFailedTurnEvidence,
 } from "./failed-turn-evidence";
 import { isSessionGoneCode } from "./gjc-contract";
+import {
+	MAX_SNAPSHOT_BYTES,
+	OBSERVER_SNAPSHOT_TIMEOUT_MS,
+	type ObserverSnapshot,
+	parseObserverSnapshot,
+} from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
@@ -62,6 +69,16 @@ const THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhi
 
 type RequestObservation = <T>(work: () => Promise<T>, mode?: "dispatch") => Promise<T>;
 const observeWithoutDeadline: RequestObservation = (work) => work();
+
+class PromptSubmissionDeadlineExpiredError extends GjcCliError {
+	constructor() {
+		super("gjc sdk turn.prompt submission deadline expired", 0, "", {
+			code: "submission_deadline_expired",
+			refused: true,
+		});
+		this.name = "PromptSubmissionDeadlineExpiredError";
+	}
+}
 
 /** `anthropic/claude-opus-5-5:xhigh` → model id + thinking level; a string without a known level suffix is returned whole. */
 export function splitThinkingSuffix(selection: string): { readonly model: string; readonly thinking?: string } {
@@ -137,8 +154,18 @@ export function isSilentReply(text: string): boolean {
 export interface SessionPort {
 	/** Positive local non-admission evidence, not native execution-end proof. */
 	promptRefusal?(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined;
+	/** Only the owning journal can prove that dispatch never started. */
+	promptIntentAbsent?(input: { sessionId: string; repo: string; opRef: string }): boolean;
 	bind(input: SessionBindInput): Promise<SessionBinding>;
+	/** Read-only observation of the SessionPort-owned durable create journal. */
+	hasPendingSessionCreate?(input: { readonly originKey: string; readonly epoch: number }): boolean;
+	/** True when the pending create has outlived the session-create readiness budget. */
+	pendingSessionCreateExceededReadiness?(input: { readonly originKey: string; readonly epoch: number }): boolean;
 	inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined>;
+	/** Per-sweep discovery hint only. Missing/unknown entries require exact reads. */
+	observerSnapshot?(): Promise<ObserverSnapshot | undefined>;
+	/** Free tail slots available without evicting or waiting; undefined means unknown/unbounded. */
+	availableTailSlots?(): number;
 	/** `queueTimeoutMs` gives the probe its own wait for a command slot. A timed-out probe reads as unknown. */
 	liveness?(input: { sessionId: string; repo: string; queueTimeoutMs?: number }): Promise<SessionLiveness>;
 	/**
@@ -331,6 +358,8 @@ export interface SessionSendInput {
 	readonly codingRegister?: boolean;
 	/** How long a `busy` refusal is retried before it surfaces as a failure. */
 	readonly busyWaitMs?: number;
+	/** Absolute deadline (epoch ms) after which no prompt may be accepted, including after busy re-arms. */
+	readonly sendDeadlineAtMs?: number;
 	/**
 	 * How long a `busy` host may show no progress (activity stamp and transcript
 	 * unchanged) before the wait gives up with `SessionBusyStalledError` (#687).
@@ -354,6 +383,8 @@ export interface SessionSteerInput {
 	readonly text: string;
 	readonly clientRef: string;
 	readonly relay?: TailHandle;
+	/** Durable local fence invoked synchronously after attachment/readiness and before the steer write. */
+	readonly beforeWrite?: () => void;
 }
 
 export interface WorkerOutputInput {
@@ -491,6 +522,19 @@ export interface SessionRequestResult {
 	readonly contextUsage?: SessionContextUsage;
 }
 
+/** A created session failed to become live within the Router indexing budget. */
+export class SessionReadinessTimeoutError extends Error {
+	readonly sessionId: string;
+	readonly lastCode: string | undefined;
+
+	constructor(sessionId: string, lastCode?: string) {
+		super(`session ${sessionId} was created but never became live (${lastCode})`);
+		this.name = "SessionReadinessTimeoutError";
+		this.sessionId = sessionId;
+		this.lastCode = lastCode;
+	}
+}
+
 export class SessionRequestTimeoutError extends Error {
 	readonly sessionId: string;
 	readonly opRef: string;
@@ -577,6 +621,8 @@ export class SessionBusyStalledError extends Error {
 }
 
 export interface BrokerSessionPortOptions {
+	/** Required for work hosts; other origins do not install lane tools. */
+	readonly gatewayHome?: string;
 	readonly database: Store;
 	readonly cli: CliRunner;
 	readonly tailRunner: TailRunner;
@@ -605,6 +651,8 @@ const BROKER_OPERATION_RETENTION_MS = 60 * 60_000;
 const BROKER_INTENT_RETENTION_MS = 24 * 60 * 60_000;
 /** Maximum poisoned-create-key epoch rotations permitted per origin. */
 export const MAX_POISONED_CREATE_ROTATIONS = 3;
+/** A bind only reconciles a bounded batch of pending creates from retired epochs. */
+const RETIRED_SESSION_CREATE_RECONCILIATION_LIMIT = 32;
 
 function createRotationMetaKey(originKey: string): string {
 	return `create_rotation:${originKey}`;
@@ -685,6 +733,7 @@ type SignaledHost = {
  * transport: it neither discovers an endpoint nor opens an authenticated socket.
  */
 export class BrokerSessionPort implements SessionPort {
+	readonly #gatewayHome?: string;
 	readonly #database: Store;
 	readonly #cli: CliRunner;
 	readonly #tailRunner: TailRunner;
@@ -692,10 +741,12 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #sleep: (ms: number) => Promise<void>;
 	readonly #chains = new Map<string, Promise<void>>();
 	readonly #bindings = new Map<string, Promise<SessionBinding>>();
+	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
 
 	constructor(options: BrokerSessionPortOptions) {
+		this.#gatewayHome = options.gatewayHome;
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
 		this.#database.bindings.assertAuthority(this.#authority);
@@ -760,9 +811,87 @@ export class BrokerSessionPort implements SessionPort {
 		if (existing) return existing;
 		const pending = this.#bind(input).finally(() => {
 			if (this.#bindings.get(key) === pending) this.#bindings.delete(key);
+			if (input.epoch > 0 && !this.#retiredCreateReconciliations.has(input.originKey)) {
+				const reconciliation = this.#reconcileRetiredSessionCreates(input.originKey, input.epoch)
+					.catch((error) => {
+						console.error(`pending session.create reconciliation failed: ${sanitizeDiagnostic(String(error))}`);
+					})
+					.finally(() => {
+						this.#retiredCreateReconciliations.delete(input.originKey);
+					});
+				this.#retiredCreateReconciliations.set(input.originKey, reconciliation);
+			}
 		});
 		this.#bindings.set(key, pending);
 		return pending;
+	}
+
+	hasPendingSessionCreate(input: { readonly originKey: string; readonly epoch: number }): boolean {
+		this.#database.bindings.assertAuthority(this.#authority);
+		return this.#database.bindings.hasPendingSessionCreate(JSON.stringify([input.originKey, input.epoch]));
+	}
+
+	pendingSessionCreateExceededReadiness(input: { readonly originKey: string; readonly epoch: number }): boolean {
+		const createdAt = this.#database.bindings.pendingSessionCreateCreatedAt(
+			this.#authority,
+			JSON.stringify([input.originKey, input.epoch]),
+		);
+		return createdAt !== undefined && this.#now() - createdAt > SESSION_CREATE_READINESS_MS;
+	}
+
+	async #reconcileRetiredSessionCreates(originKey: string, epoch: number): Promise<void> {
+		const pendingScopes = this.#database.bindings.pendingSessionCreateScopes(
+			this.#authority,
+			originKey,
+			epoch,
+			RETIRED_SESSION_CREATE_RECONCILIATION_LIMIT,
+		);
+		for (const { scope, epoch: retiredEpoch } of pendingScopes) {
+			try {
+				const pendingCreate = this.#database.bindings.brokerOperation(this.#authority, "session.create", scope);
+				if (pendingCreate?.state !== "pending") continue;
+
+				let created: { readonly sessionId?: unknown };
+				try {
+					created = await this.#createSession(pendingCreate.operationRef, pendingCreate.requestJson);
+				} catch (error) {
+					// This is a resumed intent: a replay's permanent refusal cannot
+					// settle an earlier ambiguous attempt. Only rejected models and
+					// poisoned keys retire it; legacy-history fences remain pending.
+					if (
+						unknownModelCreateError(error) !== undefined ||
+						poisonedCreateKeyCode(error, pendingCreate.operationRef) !== undefined
+					)
+						this.#releaseOperation(pendingCreate);
+					throw error;
+				}
+				if (typeof created.sessionId !== "string" || created.sessionId.length === 0)
+					throw new Error("pending session.create intent did not return a session id");
+
+				const current = this.#database.bindings.getSessionRecord(originKey);
+				if (current?.sessionId !== created.sessionId) {
+					assertControlAllowed("session.close", { operatorApproval: true });
+					try {
+						await this.#closeSessionOperation(created.sessionId);
+					} catch (error) {
+						if (!isSessionGoneCode(sdkErrorCode(error))) throw error;
+					}
+				}
+				this.#releaseOperation(pendingCreate);
+			} catch (error) {
+				console.error(
+					`pending session.create reconciliation failed origin=${originKey} epoch=${retiredEpoch} detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
+				);
+			}
+		}
+	}
+
+	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
+	#launchEnvironment(originKey: string) {
+		const prefix = "work/task/";
+		if (!originKey.startsWith(prefix)) return undefined;
+		if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
+		return installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
 	}
 
 	async #bind(input: SessionBindInput): Promise<SessionBinding> {
@@ -787,7 +916,10 @@ export class BrokerSessionPort implements SessionPort {
 				if (typeof createdRepo !== "string")
 					throw new Error("pending session.create intent does not contain a valid workspace");
 				this.#assertOwned({ sessionId: existing.sessionId, repo: createdRepo });
-				if (pendingCreate.requestJson !== sessionCreateInput(input.repo, input.model)) {
+				if (
+					pendingCreate.requestJson !==
+					sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey))
+				) {
 					assertControlAllowed("session.close", { operatorApproval: true });
 					try {
 						await this.#closeSessionOperation(existing.sessionId);
@@ -853,10 +985,10 @@ export class BrokerSessionPort implements SessionPort {
 								epoch: input.epoch,
 							});
 						} catch (error) {
-							// A broker that went away mid-resume says nothing about the
-							// session: the caller waits for it rather than replacing a
-							// resumable session with a cold one.
-							if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+							// Neither local queue saturation nor broker unavailability
+							// proves the saved session needs a cold replacement.
+							if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+								throw error;
 							// Saved authority cannot be resumed: replace it below.
 							console.error(
 								`session_resume_failed origin=${input.originKey} epoch=${input.epoch} session=${existing.sessionId} path=bind detail=${sanitizeDiagnostic(error instanceof Error ? error.message : String(error))}`,
@@ -869,8 +1001,9 @@ export class BrokerSessionPort implements SessionPort {
 				// An unavailable broker cannot vouch for the persisted session; reusing
 				// it would only move the failure to the first send, where it is no
 				// longer retryable. Surface it so the caller can wait for readiness.
-				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
-				// Any other inspect failure (unparsable output, timeout) keeps the binding.
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+					throw error;
+				// Any other inspect failure (unparsable output, process timeout) keeps the binding.
 				indexed = true;
 			}
 			if (indexed) {
@@ -895,7 +1028,7 @@ export class BrokerSessionPort implements SessionPort {
 		// completes leaves the intent pending; retries replay an ambiguous create
 		// or wait on its durably recorded binding. Release it only after the
 		// binding is ready, so a later bind never inherits an unfinished create.
-		const requestJson = sessionCreateInput(input.repo, input.model);
+		const requestJson = sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey));
 		let intent = this.#beginOperation(
 			"session.create",
 			createScope(input),
@@ -1148,7 +1281,7 @@ export class BrokerSessionPort implements SessionPort {
 	/** Wait for the broker to index a created session; broker outages must reach the caller's readiness retry. */
 	async #awaitIndexed(sessionId: string, repo: string): Promise<void> {
 		this.#assertOwned({ sessionId, repo });
-		const deadline = Date.now() + SESSION_READY_TIMEOUT_MS;
+		const deadline = this.#now() + SESSION_READY_TIMEOUT_MS;
 		let lastCode: string | undefined;
 		for (;;) {
 			try {
@@ -1157,13 +1290,13 @@ export class BrokerSessionPort implements SessionPort {
 				if (!state.disowned && state.live !== false && state.unprovenDead !== true) return;
 				lastCode = state.disowned ? "session_unavailable" : "not_live";
 			} catch (error) {
-				if (error instanceof BrokerAuthorityError || isBrokerUnavailable(error)) throw error;
+				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
+					throw error;
 				const code = sdkErrorCode(error);
 				if (!isSessionGoneCode(code)) return;
 				lastCode = code;
 			}
-			if (Date.now() >= deadline)
-				throw new Error(`session ${sessionId} was created but never became live (${lastCode})`);
+			if (this.#now() >= deadline) throw new SessionReadinessTimeoutError(sessionId, lastCode);
 			await this.#sleep(SESSION_READY_POLL_MS);
 		}
 	}
@@ -1271,6 +1404,27 @@ export class BrokerSessionPort implements SessionPort {
 				? { activity: { state, at } }
 				: {}),
 		};
+	}
+
+	async observerSnapshot(): Promise<ObserverSnapshot | undefined> {
+		this.#database.bindings.assertAuthority(this.#authority);
+		try {
+			const result = await this.#cli(["sdk", "session", "list", "--scope", "all", "--attach-only", "--json"], {
+				timeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+				queueTimeoutMs: OBSERVER_SNAPSHOT_TIMEOUT_MS,
+				priority: "background",
+				maxStdoutBytes: MAX_SNAPSHOT_BYTES,
+			});
+			this.#database.bindings.assertAuthority(this.#authority);
+			return result.exitCode === 0 ? parseObserverSnapshot(result.stdout) : undefined;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return undefined;
+		}
+	}
+
+	availableTailSlots(): number {
+		return this.#tailRunner.availableSlots;
 	}
 
 	async inspect(input: { sessionId: string; repo: string }): Promise<BrokerSession | undefined> {
@@ -1563,6 +1717,7 @@ export class BrokerSessionPort implements SessionPort {
 							sessionId: input.sessionId,
 							sessionPath,
 							cwd: input.repo,
+							...this.#launchEnvironment(input.originKey),
 							readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
 						}),
 					]),
@@ -1573,15 +1728,32 @@ export class BrokerSessionPort implements SessionPort {
 				// A refused request never restored anything. Every other failure -
 				// including the CLI's `operation_failed` (outcome unknown), which is
 				// also how it reports a broker invalid_input - is settled by inspect.
-				if (sdkErrorCode(error) === "invalid_input" || sdkErrorCode(error) === "idempotency_conflict")
-					throw sanitizeSdkFailure(error);
+				// An idempotency conflict is different: an earlier request under this
+				// key (for example a base-version resume without lane env) may have
+				// completed and made the session live. Let the post-request liveness
+				// read reconcile that host before the caller considers replacement.
+				if (sdkErrorCode(error) === "invalid_input") throw sanitizeSdkFailure(error);
 				failure = error;
 			}
 			const resumed = await this.#readLiveness(input);
 			if (!resumable(resumed) || resumed.live !== true) {
+				if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict") {
+					// The conflicting request did not run; a prior request under this key
+					// may still have left a host behind. Until liveness proves the session
+					// dead (or gone), replacing it could orphan that host.
+					if (resumed.live !== false && !resumed.disowned && resumed.deleted !== true)
+						throw new GjcCliUnavailableError(`session.resume conflict for ${input.sessionId} has unresolved liveness`);
+					console.info(
+						`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=${resumed.live}`,
+					);
+				}
 				if (failure !== undefined) throw sanitizeSdkFailure(failure);
 				throw new Error(`session.resume did not restore live authority for ${input.sessionId}`);
 			}
+			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict")
+				console.info(
+					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
+				);
 		}
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
@@ -1593,6 +1765,8 @@ export class BrokerSessionPort implements SessionPort {
 		this.#assertOwned(input);
 		assertValidOpRef(input.opRef);
 		if (input.text.trim().length === 0) throw new OpRefError("prompt text must not be empty");
+		if (input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs)
+			throw new PromptSubmissionDeadlineExpiredError();
 		const text = renderPrompt(input.systemPreamble, input.text);
 		// `turn.prompt` is not idempotent at the broker (a reused clientRef is
 		// refused), so the gateway journals it: intent before the relay call,
@@ -1683,26 +1857,41 @@ export class BrokerSessionPort implements SessionPort {
 		const stallMs = input.busyStallMs ?? DEFAULT_SESSIONS_BUSY_STALL_MS;
 		// A configured stall bound is always reachable: the busy wait outlasts it
 		// by one sample, so a wedged host is replaced rather than requeued forever.
-		const deadline =
+		const configuredDeadline =
 			this.#now() +
 			Math.max(
 				input.busyWaitMs ?? DEFAULT_BUSY_WAIT_MS,
 				input.busyStallMs === undefined ? 0 : input.busyStallMs + BUSY_PROGRESS_SAMPLE_MS,
 			);
+		const deadline =
+			input.sendDeadlineAtMs === undefined ? configuredDeadline : Math.min(configuredDeadline, input.sendDeadlineAtMs);
 		let waited = false;
 		let submission = intent;
+		let lastBusyError: unknown;
 		// Progress evidence while the host refuses with `busy` (#687): a host that
 		// claims to be busy but never moves its activity stamp or transcript is
 		// wedged, and waiting it out would block the origin until the deadline.
 		let progress: string | undefined;
 		let progressAt = this.#now();
 		let nextSampleAt = 0;
+		const deadlineExpired = () => input.sendDeadlineAtMs !== undefined && this.#now() >= input.sendDeadlineAtMs;
+		const throwDeadlineExpired = (retryingBusy: boolean): never => {
+			// A premature expiry must never look like a possibly accepted prompt:
+			// a fresh intent is dropped, while a busy-retry keeps its authenticated
+			// refusal even after the journal was re-armed for the next write.
+			if (retryingBusy) this.#completeOperation(submission, BROKER_PROMPT_BUSY_REFUSAL);
+			else this.#releaseOperation(intent);
+			if (lastBusyError !== undefined) throw lastBusyError;
+			throw new PromptSubmissionDeadlineExpiredError();
+		};
 		for (;;) {
 			const retryingBusy = isBrokerPromptBusyRefusal(submission);
+			if (deadlineExpired()) throwDeadlineExpired(retryingBusy);
 			if (retryingBusy) {
 				// Never rearm a refusal after expiry. Once armed, the journal
 				// requires a write attempt even if the observation budget runs out.
 				await observe(() => Promise.resolve());
+				if (deadlineExpired()) throwDeadlineExpired(true);
 				submission = this.#database.transaction((tx) =>
 					this.#database.bindings.rearmBrokerPromptOperation(tx, this.#authority, submission),
 				);
@@ -1715,29 +1904,36 @@ export class BrokerSessionPort implements SessionPort {
 				this.#releaseOperation(intent);
 				throw error;
 			}
+			if (deadlineExpired()) throwDeadlineExpired(retryingBusy);
 			let response: RelayResponse;
 			try {
-				response = await observe(
-					() =>
-						relay.control(
-							"turn.prompt",
-							{
-								text,
-								clientRef: input.opRef,
-								...(input.images?.length ? { images: input.images } : {}),
+				response = await observe(async () => {
+					// Relay bound_ready waits can span the submission deadline; recheck
+					// after readiness and again at the write fence.
+					await relay.ready;
+					if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError();
+					return await relay.control(
+						"turn.prompt",
+						{
+							text,
+							clientRef: input.opRef,
+							...(input.images?.length ? { images: input.images } : {}),
+						},
+						{
+							beforeWrite: () => {
+								if (deadlineExpired()) throw new PromptSubmissionDeadlineExpiredError();
+								input.beforeWrite?.();
 							},
-							{
-								beforeWrite: input.beforeWrite,
-								onPayloadTooLarge: input.onPayloadTooLarge,
-								...(input.systemPreambleWithoutRebuild !== undefined
-									? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
-									: {}),
-								onRebuildOmitted: input.onRebuildOmitted,
-							},
-						),
-					"dispatch",
-				);
+							onPayloadTooLarge: input.onPayloadTooLarge,
+							...(input.systemPreambleWithoutRebuild !== undefined
+								? { promptTextWithoutRebuild: renderPrompt(input.systemPreambleWithoutRebuild, input.text) }
+								: {}),
+							onRebuildOmitted: input.onRebuildOmitted,
+						},
+					);
+				}, "dispatch");
 			} catch (error) {
+				if (error instanceof PromptSubmissionDeadlineExpiredError) throwDeadlineExpired(retryingBusy);
 				// The retry never reached the host (relay gone before the frame was
 				// written, e.g. the host exited while we waited): the authenticated
 				// busy refusal still stands, so the op stays provably unadmitted (#689).
@@ -1779,6 +1975,7 @@ export class BrokerSessionPort implements SessionPort {
 			}
 			// Preserve the authenticated non-acceptance before deliberately waiting.
 			// A crash here must not look like a possibly accepted submission.
+			lastBusyError = error;
 			this.#completeOperation(submission, BROKER_PROMPT_BUSY_REFUSAL);
 			const sampledAt = this.#now();
 			if (sampledAt >= nextSampleAt) {
@@ -1831,6 +2028,17 @@ export class BrokerSessionPort implements SessionPort {
 			return unavailable("transcript", String(error));
 		}
 	}
+	promptIntentAbsent(input: { sessionId: string; repo: string; opRef: string }): boolean {
+		this.#assertOwned(input);
+		this.#database.bindings.assertAuthority(this.#authority);
+		return (
+			this.#database.bindings.brokerOperation(
+				this.#authority,
+				"turn.prompt",
+				JSON.stringify([input.sessionId, input.opRef]),
+			) === undefined
+		);
+	}
 	promptRefusal(input: { sessionId: string; repo: string; opRef: string }): "busy" | undefined {
 		this.#assertOwned(input);
 		this.#database.bindings.assertAuthority(this.#authority);
@@ -1852,7 +2060,11 @@ export class BrokerSessionPort implements SessionPort {
 		let response: RelayResponse;
 		try {
 			this.#database.bindings.assertAuthority(this.#authority);
-			response = await relay.control("turn.steer", { text: input.text, clientRef: input.clientRef });
+			response = await relay.control(
+				"turn.steer",
+				{ text: input.text, clientRef: input.clientRef },
+				input.beforeWrite ? { beforeWrite: input.beforeWrite } : undefined,
+			);
 			this.#database.bindings.assertAuthority(this.#authority);
 		} finally {
 			if (!input.relay) await relay.close();
@@ -3166,6 +3378,8 @@ function sanitizeSdkFailure(error: unknown): Error {
 			stableErrorCode(error.code) ?? "sdk_error",
 			sanitizedDetails(error.details),
 		);
+	// Preserve local pool saturation separately from broker unavailability.
+	if (error instanceof GjcCommandQueueTimeoutError) return error;
 	if (error instanceof GjcCliError) {
 		const code = sdkErrorCode(error) ?? "sdk_error";
 		return new GjcCliError(
@@ -3269,9 +3483,14 @@ function createScope(input: SessionBindInput): string {
 	return JSON.stringify([input.originKey, input.epoch]);
 }
 
-function sessionCreateInput(repo: string, model: GjcModelSelection | undefined): string {
+function sessionCreateInput(
+	repo: string,
+	model: GjcModelSelection | undefined,
+	environment: ReturnType<typeof installLaneGuard> | undefined,
+): string {
 	return JSON.stringify({
 		cwd: repo,
+		...environment,
 		// A fresh session host boots the full agent (~10s measured on the persona
 		// host); the runtime's 10s default readiness cutoff turns a slow-but-healthy
 		// cold start into spawn_failed. Use the maximum budget: create is idempotent

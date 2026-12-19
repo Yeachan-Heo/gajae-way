@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import type { OpsCycleResult } from "@gajae-gateway/protocol";
+import { isChatPlatform, type OpsCycleResult } from "@gajae-gateway/protocol";
 import type { GroupDb, StoreCore } from "../core";
 import { BrokerAuthorityError } from "../errors";
 import type { WriteTx } from "../tx";
@@ -598,6 +598,35 @@ export class InboxGroup {
 		);
 	}
 
+	/** Durable steer send intent: stamped at the pre-write fence so disposal cannot cancel a write that may have landed. */
+	markSteerSendAttempted(
+		tx: WriteTx,
+		input: {
+			readonly messageId: string;
+			readonly originKey: string;
+			readonly opRef: string;
+			readonly at?: string;
+		},
+	): boolean {
+		return (
+			this.#db
+				.prepare(
+					"UPDATE inbound_messages SET send_attempted_at = COALESCE(send_attempted_at, ?) WHERE message_id = ? AND origin_key = ? AND turn_role = 'steer' AND state = 'pending' AND turn_state = 'bound' AND turn_op_ref = ?",
+				)
+				.run(tx, input.at ?? new Date().toISOString(), input.messageId, input.originKey, input.opRef).changes === 1
+		);
+	}
+
+	sendAttemptedForMessage(messageId: string, originKey: string): string | undefined {
+		return (
+			(
+				this.#db
+					.prepare("SELECT send_attempted_at FROM inbound_messages WHERE message_id = ? AND origin_key = ?")
+					.get(messageId, originKey) as { send_attempted_at: string | null } | null
+			)?.send_attempted_at ?? undefined
+		);
+	}
+
 	/**
 	 * Conversation-context ids a sent op owns: those its prompt claimed, its
 	 * trigger, and every steer attributed to it (with the original id of an edit).
@@ -817,7 +846,7 @@ export class InboxGroup {
 		return (
 			this.#db
 				.prepare(
-					"UPDATE inbound_messages SET turn_role = NULL, turn_epoch = NULL, turn_state = NULL, turn_op_ref = NULL WHERE message_id = ? AND state = 'pending' AND turn_role = 'steer' AND turn_state = 'bound' AND turn_op_ref = ?",
+					"UPDATE inbound_messages SET turn_role = NULL, turn_epoch = NULL, turn_state = NULL, turn_op_ref = NULL, send_attempted_at = NULL, send_context_json = NULL WHERE message_id = ? AND state = 'pending' AND turn_role = 'steer' AND turn_state = 'bound' AND turn_op_ref = ?",
 				)
 				.run(tx, messageId, opRef).changes === 1
 		);
@@ -1021,6 +1050,29 @@ export class InboxGroup {
 		}>;
 	}
 
+	/** Base settled pending results with a single terminal claim and no watch. */
+	recentTerminalNotices(since: string, through: string) {
+		return this.#db
+			.prepare(`
+			SELECT i.origin_key, i.message_id, i.turn_op_ref, d.delivery_id, d.created_at,
+				CASE WHEN json_valid(d.payload_json) THEN json_extract(d.payload_json, '$.text') END AS text
+			FROM deliveries d JOIN inbound_messages i ON i.origin_key = d.origin_key
+				AND i.terminal_delivery_id = json_object('0', d.delivery_id)
+			WHERE d.created_at > ? AND d.created_at <= ?
+				AND i.turn_role = 'trigger' AND i.turn_state = 'done' AND i.state = 'done'
+				AND i.turn_op_ref IS NOT NULL AND i.bound_session_id IS NOT NULL AND i.turn_epoch IS NOT NULL
+				AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+		`)
+			.all(since, through) as Array<{
+			origin_key: string;
+			message_id: string;
+			turn_op_ref: string;
+			delivery_id: string;
+			created_at: string;
+			text: string | null;
+		}>;
+	}
+
 	nonterminalOrigins(): readonly string[] {
 		return this.#db
 			.prepare(
@@ -1051,6 +1103,122 @@ export class InboxGroup {
 		);
 	}
 
+	/** Pending lane-report rows whose trigger or steer has not been sent and is not quarantined. */
+	pendingUnsubmittedLaneReportIds(): readonly string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT i.message_id FROM inbound_messages i
+					WHERE i.source = 'lane_report' AND i.state = 'pending'
+						AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
+						AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+					ORDER BY i.rowid`,
+				)
+				.all() as Array<{ message_id: string }>
+		).map((row) => row.message_id);
+	}
+
+	/**
+	 * Lane-report rows still eligible for disposal cancellation: unbound rows and
+	 * bound triggers or steers whose send intent was never stamped.
+	 */
+	cancelableLaneReportIds(messageIds: readonly string[]): readonly string[] {
+		const ids = [...new Set(messageIds)];
+		if (ids.length === 0) return [];
+		const placeholders = ids.map(() => "?").join(", ");
+		return (
+			this.#db
+				.prepare(
+					`SELECT message_id FROM inbound_messages WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+				)
+				.all(...ids) as Array<{ message_id: string }>
+		).map((row) => row.message_id);
+	}
+
+	/**
+	 * Persistently cancels pending lane-report rows for a disposed lane's hold
+	 * reports and attempt reports, including triggers or steers already bound by a
+	 * persona consumer that has not yet stamped send intent. Marking them done and
+	 * finishing any unsubmitted bound row removes them from pending-origin
+	 * recovery and inbox dispatch and makes bindTurn/markSendAttempted/steer fences reject them.
+	 */
+	cancelPendingLaneReports(tx: WriteTx, messageIds: readonly string[]): number {
+		const ids = [...new Set(messageIds)];
+		if (ids.length === 0) return 0;
+		const placeholders = ids.map(() => "?").join(", ");
+		return this.#db
+			.prepare(
+				`UPDATE inbound_messages SET state = 'done', turn_state = CASE WHEN turn_state = 'bound' THEN 'done' ELSE turn_state END WHERE message_id IN (${placeholders}) AND source = 'lane_report' AND state = 'pending' AND (turn_state IS NULL OR (turn_state = 'bound' AND send_attempted_at IS NULL))`,
+			)
+			.run(tx, ...ids).changes;
+	}
+
+	/** Retains history/dedupe and a no-delivery receipt without inventing a dispatched turn. */
+	cancelPending(tx: WriteTx, restartId: string, messageIds: readonly string[]): string[] {
+		const receipt = JSON.stringify({ none: "operator_cancelled", restartId, cancelledAt: new Date().toISOString() });
+		const pending: string[] = [];
+		for (const messageId of messageIds) {
+			this.#assertNotQuarantined(messageId);
+			const row = this.#db
+				.prepare(`SELECT ${INBOUND_COLUMNS} FROM inbound_messages WHERE message_id = ?`)
+				.get(messageId) as InboundMessageRow | null;
+			if (
+				row === null ||
+				row.source !== "platform" ||
+				!isChatPlatform(JSON.parse(row.origin_ref_json).platform) ||
+				row.turn_role !== null ||
+				row.turn_epoch !== null ||
+				row.turn_state !== null ||
+				row.turn_op_ref !== null ||
+				row.bound_session_id !== null ||
+				row.dispatched_at !== null
+			)
+				throw new Error(`inbound ${messageId} is not an unbound external chat message`);
+			if (row.state === "done" && row.terminal_delivery_id) {
+				try {
+					const previous: unknown = JSON.parse(row.terminal_delivery_id);
+					if (
+						typeof previous === "object" &&
+						previous !== null &&
+						"none" in previous &&
+						previous.none === "operator_cancelled" &&
+						"restartId" in previous &&
+						previous.restartId === restartId
+					)
+						continue;
+				} catch {
+					// A malformed receipt is not evidence of a successful cancellation.
+				}
+			}
+			if (row.state !== "pending" || row.terminal_delivery_id !== null)
+				throw new Error(`inbound ${messageId} is not pending or was cancelled by a different operation`);
+			pending.push(messageId);
+		}
+		// A different trigger may have sent a still-unbound row as context.
+		// Its durable claim survives actor settlement and process restart.
+		const claimed = this.#db
+			.prepare(
+				`SELECT claim.value AS message_id FROM inbound_messages AS trigger_row,
+					json_each(trigger_row.send_context_json) AS claim
+				WHERE trigger_row.send_context_json IS NOT NULL
+					AND claim.value IN (SELECT value FROM json_each(?)) LIMIT 1`,
+			)
+			.get(JSON.stringify(pending)) as { message_id: string } | null;
+		if (claimed) throw new Error(`inbound ${claimed.message_id} was already claimed by a prompt`);
+		const update = this.#db.prepare(
+			"UPDATE inbound_messages SET state = 'done', terminal_delivery_id = ? WHERE message_id = ? AND state = 'pending' AND turn_state IS NULL AND terminal_delivery_id IS NULL",
+		);
+		// recentContext includes consumed rows. Remove only the prompt projection;
+		// inbound_messages remains the durable history and replay receipt.
+		const removeContext = this.#db.prepare("DELETE FROM conversation_context WHERE message_id = ?");
+		for (const messageId of pending) {
+			if (update.run(tx, receipt, messageId).changes !== 1)
+				throw new Error(`inbound ${messageId} changed during cancellation`);
+			removeContext.run(tx, messageId);
+		}
+		return [...messageIds];
+	}
+
 	discardBefore(tx: WriteTx, originKey: string, floorAt: string): string[] {
 		const ids = this.#db
 			.prepare(
@@ -1079,7 +1247,43 @@ export class InboxGroup {
 	): void {
 		this.#db
 			.prepare(
-				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO NOTHING",
+				// Adapter redelivery records context before inbox deduplication.
+				`INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at)
+				SELECT ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (
+					SELECT 1 FROM inbound_messages WHERE message_id = ? AND state = 'done'
+					AND CASE WHEN json_valid(terminal_delivery_id) THEN json_extract(terminal_delivery_id, '$.none') END = 'operator_cancelled'
+				) ON CONFLICT(message_id) DO NOTHING`,
+			)
+			.run(
+				tx,
+				row.messageId,
+				row.originKey,
+				row.authorId ?? null,
+				row.authorName ?? null,
+				row.body,
+				row.receivedAt ?? new Date().toISOString(),
+				row.messageId,
+			);
+	}
+
+	/**
+	 * Upserts durable context for a gateway-posted message. Unlike `contextRecord` (which is
+	 * first-write-wins for inbound messages), an editable root's body follows later edits.
+	 */
+	contextUpsert(
+		tx: WriteTx,
+		row: {
+			readonly messageId: string;
+			readonly originKey: string;
+			readonly authorId?: string;
+			readonly authorName?: string;
+			readonly body: string;
+			readonly receivedAt?: string;
+		},
+	): void {
+		this.#db
+			.prepare(
+				"INSERT INTO conversation_context (message_id, origin_key, author_id, author_name, body, received_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET body = excluded.body",
 			)
 			.run(
 				tx,
@@ -1138,6 +1342,7 @@ export class InboxGroup {
 			deleted += batch;
 			if (batch < RETENTION_BATCH_ROWS) break;
 		}
+		this.sweepAliases(tx, RETENTION_BATCH_ROWS);
 		return { expired, deleted };
 	}
 
@@ -1491,7 +1696,7 @@ export class InboxGroup {
 	sweep(tx: WriteTx, cutoffs: { historyCutoff: string; batch: number }): number {
 		const deleted = this.#db
 			.prepare(
-				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND received_at < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
+				`DELETE FROM inbound_messages WHERE rowid IN (SELECT rowid FROM inbound_messages WHERE state = 'done' AND (CASE WHEN json_valid(terminal_delivery_id) THEN CASE WHEN json_extract(terminal_delivery_id, '$.none') = 'operator_cancelled' THEN COALESCE(json_extract(terminal_delivery_id, '$.cancelledAt'), received_at) ELSE received_at END ELSE received_at END) < ? AND ${REPLAYABLE_INBOUND} AND NOT EXISTS (SELECT 1 FROM inbound_messages s WHERE s.turn_op_ref = inbound_messages.turn_op_ref AND s.state <> 'done') AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = ${ESCALATION_NOTICE_KEY_SQL}) AND NOT EXISTS (SELECT 1 FROM meta m WHERE m.key = 'terminal-text-late:' || inbound_messages.origin_key || '#' || inbound_messages.turn_op_ref) LIMIT ?) RETURNING message_id, origin_key, source, origin_ref_json`,
 			)
 			.allWithWrite(tx, cutoffs.historyCutoff, cutoffs.batch) as {
 			message_id: string;
@@ -1520,10 +1725,12 @@ export class InboxGroup {
 		return deleted.length;
 	}
 
-	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string): void {
+	addRecall(tx: WriteTx, originKey: string, originRefJson: string, text: string, dedupeKey?: string): void {
 		this.#db
-			.prepare("INSERT INTO recall_snippets (origin_key, origin_ref_json, text, at) VALUES (?, ?, ?, ?)")
-			.run(tx, originKey, originRefJson, text.slice(0, 1000), new Date().toISOString());
+			.prepare(
+				"INSERT OR IGNORE INTO recall_snippets (origin_key, origin_ref_json, text, at, dedupe_key) VALUES (?, ?, ?, ?, ?)",
+			)
+			.run(tx, originKey, originRefJson, text.slice(0, 1000), new Date().toISOString(), dedupeKey ?? null);
 		this.#db
 			.prepare(
 				"DELETE FROM recall_snippets WHERE origin_key = ? AND id NOT IN (SELECT id FROM recall_snippets WHERE origin_key = ? ORDER BY id DESC LIMIT 20)",
@@ -1679,5 +1886,53 @@ export class InboxGroup {
 				revision: number;
 			} | null) ?? { expired: 0, truncated: 0, oldest: null, newest: null, revision: 0 }
 		);
+	}
+
+	/**
+	 * Record an alias from a platform message ID to a post/<deliveryId> message.
+	 * Used when delivery.confirm provides platformMessageId to enable thread root lookup
+	 * for messages posted by the gateway (#892).
+	 */
+	recordMessageIdAlias(tx: WriteTx, platformMessageId: string, aliasTarget: string, originKey: string): void {
+		this.#db
+			.prepare(
+				"INSERT INTO message_id_aliases (platform_message_id, alias_target, origin_key) VALUES (?, ?, ?) ON CONFLICT(origin_key, platform_message_id) DO NOTHING",
+			)
+			.run(tx, platformMessageId, aliasTarget, originKey);
+	}
+
+	/**
+	 * Delete aliases whose target row is gone (its 7-day context or delivery retention
+	 * elapsed). Runs in the caller's transaction so a pruned target never leaves a
+	 * dangling alias behind.
+	 */
+	sweepAliases(tx: WriteTx, batch = RETENTION_BATCH_ROWS): number {
+		return this.#db
+			.prepare(
+				`DELETE FROM message_id_aliases WHERE rowid IN (
+					SELECT a.rowid FROM message_id_aliases a
+					WHERE NOT EXISTS (
+						SELECT 1 FROM conversation_context c
+						WHERE c.origin_key = a.origin_key AND c.message_id = a.alias_target
+					)
+					AND NOT EXISTS (
+						SELECT 1 FROM deliveries d
+						WHERE d.origin_key = a.origin_key AND 'post/' || d.delivery_id = a.alias_target
+					)
+					LIMIT ?
+				)`,
+			)
+			.run(tx, batch).changes;
+	}
+
+	/**
+	 * Look up the alias target for a platform message ID, returning the post/<deliveryId>
+	 * message ID if one exists, or undefined if no alias is found.
+	 */
+	lookupMessageIdAlias(platformMessageId: string, originKey: string): string | undefined {
+		const row = this.#db
+			.prepare("SELECT alias_target FROM message_id_aliases WHERE platform_message_id = ? AND origin_key = ?")
+			.get(platformMessageId, originKey) as { alias_target: string } | null;
+		return row?.alias_target;
 	}
 }

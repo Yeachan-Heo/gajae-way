@@ -13,15 +13,6 @@ import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-p
 
 stopLiveGatewaysAfterEach();
 
-/** Poll briefly so a loaded CI machine does not turn a successful turn into a flake. */
-async function waitFor(condition: () => boolean, description: string, timeoutMs = 5_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!condition()) {
-		if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for ${description}`);
-		await Bun.sleep(10);
-	}
-}
-
 let directory = "";
 let server: GatewayServer | undefined;
 afterEach(async () => {
@@ -91,6 +82,15 @@ async function gateway(
 	return { config: fullConfig, database, turns };
 }
 
+async function waitForReply(database: Store, timeoutMs = 5_000) {
+	// requestInbound acknowledges engagement before the model turn and Slack delivery.
+	const deadline = Date.now() + timeoutMs;
+	while (database.outbox.rows()[0]?.state !== "confirmed") {
+		if (Date.now() >= deadline) throw new Error(`timed out after ${timeoutMs}ms waiting for confirmed Slack reply`);
+		await Bun.sleep(10);
+	}
+}
+
 const CHANNEL_ORIGIN = slackMessageOrigin({ channel: "C1", user: "U_GUEST", ts: "1726543210.000100" });
 const DM_ORIGIN = slackMessageOrigin({ channel: "D1", channel_type: "im", user: "U_GUEST", ts: "1726543210.000100" });
 
@@ -147,7 +147,7 @@ test("a guest in channel with channel=drop receives no response and no model cal
 });
 
 test("a regular member in channel is unaffected by guest policy", async () => {
-	const { config, turns } = await gateway(() => "member response", {
+	const { config, database, turns } = await gateway(() => "member response", {
 		channels: { "slack:C1": { engagement: "open" } },
 		slack: {
 			guestPolicy: {
@@ -168,19 +168,19 @@ test("a regular member in channel is unaffected by guest policy", async () => {
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await waitFor(() => turns.length === 1 && slack.posts.length === 1, "member turn and reply");
+	await waitForReply(database);
 	expect(turns).toHaveLength(1);
 	expect(slack.posts).toHaveLength(1);
 	expect(slack.posts[0]?.text).toContain("member response");
 });
 
 test("a guest on allowUsers list bypasses guest policy restrictions", async () => {
-	const { config, turns } = await gateway(() => "allowed guest response", {
+	const { config, database, turns } = await gateway(() => "allowed guest response", {
 		channels: { "slack:C1": { engagement: "open" } },
 		slack: {
 			guestPolicy: {
 				dm: "drop",
-				channel: "allow",
+				channel: "drop",
 				allowUsers: ["U_ALLOWLISTED"],
 			},
 		},
@@ -197,7 +197,7 @@ test("a guest on allowUsers list bypasses guest policy restrictions", async () =
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await waitFor(() => turns.length === 1 && slack.posts.length === 1, "allowlisted guest turn and reply");
+	await waitForReply(database);
 	expect(turns).toHaveLength(1);
 	expect(slack.posts).toHaveLength(1);
 	expect(slack.posts[0]?.text).toContain("allowed guest response");
@@ -331,7 +331,7 @@ test("denyUsers takes precedence over allowUsers (deny list must override allow 
 });
 
 test("a member's DM is answered under the default fail-closed policy", async () => {
-	const { config, turns } = await gateway(() => "member response", { dmPolicy: "open" });
+	const { config, database, turns } = await gateway(() => "member response", { dmPolicy: "open" });
 	const slack = fakeSlackApi();
 	const adapter = liveGateway(config.socketPath, slack.api);
 	await adapter.connect();
@@ -343,7 +343,7 @@ test("a member's DM is answered under the default fail-closed policy", async () 
 		"2026-09-17T00:00:10.000Z",
 	);
 	expect(result?.engaged).toBe(true);
-	await waitFor(() => turns.length === 1, "member DM turn");
+	await waitForReply(database);
 	expect(turns).toHaveLength(1);
 });
 

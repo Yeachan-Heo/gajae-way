@@ -40,6 +40,7 @@ import {
 	type PromptImage,
 	ProtocolError,
 	parseFileReply,
+	parseOpsCancelInboundParams,
 	parseOriginKey,
 	parseReactionReply,
 	platformSupportsFiles,
@@ -61,12 +62,14 @@ import {
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import {
 	type ConfigOverrides,
+	DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+	DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
 	DEFAULT_SESSIONS_MAX_LIVE_HOSTS,
 	type GatewayConfig,
 	type ReloadResult,
 	reloadConfig,
 } from "../config";
-import { ACK_TIMEOUT_MS, DeliveryService } from "../delivery/delivery";
+import { ACK_TIMEOUT_MS, DeliveryService, isPostDeliveryId } from "../delivery/delivery";
 import { ReactionBudget } from "../delivery/reaction-budget";
 import { type KevShadowInput, kevShadowEnabled, recordKevShadow } from "../engagement/kev-shadow";
 import {
@@ -103,6 +106,7 @@ import { cycleResponse, RuntimeCycleProjector } from "../ops/cycle";
 import { OriginSilentAlerter } from "../ops/origin-silent";
 import { DEFAULT_SLO_DAYS, evaluateSlo, type SloRecorder } from "../ops/slo";
 import type { GlobalGjcClient } from "../orchestrator/broker";
+import { commandCompletionCheck } from "../orchestrator/completion-check";
 import { ghCheckStatusClient } from "../orchestrator/gh-checks";
 import { LaneGovernor } from "../orchestrator/lane-governor";
 import {
@@ -119,6 +123,8 @@ import {
 	type PersonaTurnLifecycle,
 	type PersonaTurnSettledInput,
 	type PersonaTurnStartInput,
+	TERMINAL_TEXT_LOST,
+	TERMINAL_TEXT_PENDING,
 	UNRESOLVED_HOLD_ESCALATED,
 } from "../orchestrator/persona-session";
 import {
@@ -140,6 +146,7 @@ import { buildSessionBootstrap } from "../persona/bootstrap";
 import { PersonaLoader } from "../persona/persona";
 import type { Store } from "../store";
 import {
+	type ConversationContextRow,
 	editedOriginalId,
 	type InboundMessageRow,
 	type TerminalUnlinkedReason,
@@ -148,6 +155,7 @@ import {
 import type { MonitorEventStage } from "../store/groups/monitors";
 import type { DeliveryRow, ExpiredDeliveryRow } from "../store/groups/outbox";
 import { CoverageInputError, coveragePage } from "../store/monitor-coverage";
+import type { WriteTx } from "../store/tx";
 import { deriveActivity } from "./activity";
 import { ATTACHMENT_SCOPE_NOTICE, redactHistoricalAttachments } from "./attachment-scope";
 import {
@@ -179,6 +187,7 @@ import {
 } from "./handoff";
 import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
+import { isLegacyTerminalFallbackNotice } from "./localization";
 import {
 	applyModelCommand,
 	commitModelChange,
@@ -561,6 +570,8 @@ interface Runtime {
 	readonly registry: MonitorRegistry;
 	readonly monitors: MonitorPropagator;
 	readonly monitorRuntime: MonitorRuntime;
+	/** Resolves after initial monitor startup and checkpoint recovery on transports that start asynchronously. */
+	monitorStartup: Promise<void>;
 	readonly reconcileTimer: ReturnType<typeof setInterval>;
 	readonly deliverySweepTimer: ReturnType<typeof setInterval>;
 	readonly panelExpirySweepTimer: ReturnType<typeof setInterval>;
@@ -961,6 +972,7 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 			// quiesce every admitted producer before taking the final writer snapshot.
 			listener.stop(false);
 			runtime.stopBrokerGenerationListener?.();
+			runtime.monitorRuntime.cancel();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			await Promise.all([...runtime.requests]);
@@ -1053,9 +1065,20 @@ export async function startUnixServer(options: GatewayServerOptions): Promise<Ga
 export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 	const runtime = createRuntime(options);
 	void runtime.memory.initialize();
-	void runtime.monitorRuntime
-		.start()
-		.then(() => runtime.monitors.reconcile())
+	let monitorStartupFailed = false;
+	const monitorStartup = runtime.monitorRuntime.start().then(
+		() => {},
+		(error: unknown) => {
+			monitorStartupFailed = true;
+			console.error(`gateway monitor startup failed: ${diagnostic(error)}`);
+		},
+	);
+	runtime.monitorStartup = monitorStartup;
+	void monitorStartup
+		.then(() => {
+			if (monitorStartupFailed || runtime.stopping) return;
+			return runtime.monitors.reconcile();
+		})
 		.catch((error: unknown) => console.error(`gateway monitor startup failed: ${diagnostic(error)}`));
 	const pendingStdoutWrites = new Set<Promise<void>>();
 	const connection: Connection = {
@@ -1122,6 +1145,7 @@ export function startStdioServer(options: GatewayServerOptions): GatewayServer {
 			// Announce the start of stdio shutdown; the stream remains open during teardown.
 			connection.write({ v: PROFILE_VERSION, type: "event", event: "gateway.stopping", payload: { reason } });
 			runtime.stopBrokerGenerationListener?.();
+			runtime.monitorRuntime.cancel();
 			runtime.personaSessions.beginDrain();
 			await runtime.work.stop();
 			// Same producer quiescence as the Unix server: in-flight stdio requests are
@@ -1284,7 +1308,12 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const restartDrainOwners = new Map<string, Connection>();
 	const restartTerminalDeliveryIds = new Set<string>();
 	const inbound = new Map<string, InboundContext>();
-	const delivery = new DeliveryService(options.database);
+	const secretGuard =
+		options.secretGuard ??
+		new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home));
+	const delivery = new DeliveryService(options.database, (text) =>
+		redactContextText(secretGuard, text, "delivery_context"),
+	);
 	const botAudienceTurns = new BotAudienceTurnGuard(options.database.core);
 	const registry = new MonitorRegistry(options.database);
 	const memory = new MemoryClosureQueue(options.database, options.config.home);
@@ -1319,6 +1348,8 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		...(restartDrainId === undefined ? {} : { inheritedRestartId: restartDrainId }),
 	});
 	const personaSessions = new PersonaSessionManager({
+		// A loopback request has no durable recipient once its socket context settles.
+		canDeliverLate: (key) => !key.startsWith("loopback/"),
 		database: options.database,
 		port: sessionPort,
 		sweep,
@@ -1352,14 +1383,25 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 			}
 			const context = runtime.inbound.get(trigger.message_id);
 			const deliveryId = deterministicBindHoldDeliveryId(originKey, trigger.message_id, reason);
+			// A notice about a finished turn's answer stands in for that answer: it goes
+			// where the answer goes (the trigger's thread), not to the room.
+			const answerNotice = reason === TERMINAL_TEXT_PENDING || reason === TERMINAL_TEXT_LOST;
 			const payload = runtime.delivery.prepare(
 				context?.turnId ?? crypto.randomUUID(),
 				origin,
 				notice,
-				undefined,
+				answerNotice ? inboundReplyThreadRoot(trigger, origin) : undefined,
 				deliveryId,
 			);
 			if (payload) broadcastDelivery(runtime, payload);
+			if (
+				reason === TERMINAL_TEXT_LOST &&
+				trigger.engagement_json &&
+				(JSON.parse(trigger.engagement_json) as Partial<EngagementContext>).authorIsBot === true &&
+				terminalDeliveryIds(trigger.terminal_delivery_id).length === 0
+			) {
+				runtime.botAudienceTurns.releaseUnansweredAdmission(originKey, trigger.message_id);
+			}
 		},
 		// A dead retired hold is abandoned only once its origin confirmed the
 		// escalation notice; a queued or expired notice is not proof the user was told.
@@ -1462,13 +1504,14 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		},
 		onReadinessFailure: ({ code, detail, originKey, at }) =>
 			readiness.recordFailure({
-				category: "monitor_delivery",
+				category: code === "monitor_bind_degraded" ? "monitor_bind" : "monitor_delivery",
 				code,
 				detail,
 				origin: originKey,
 				at,
 			}),
 		onReadinessSuccess: () => readiness.recordSuccess("monitor_delivery"),
+		onFirstAttemptBindSuccess: () => readiness.recordSuccess("monitor_bind"),
 		// AC7: the ONE production compaction seam. Native compaction runs through the
 		// broker-bound SessionPort, whose authenticated control receipt is the only
 		// affirmative compaction observation (logged by the TailRunner); the monitor
@@ -1499,6 +1542,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		maxLanes: options.config.work?.maxLanes,
 		idleRetireMs: options.config.work?.idleRetireMs,
 	});
+	const completionCheck = options.config.work?.completionCheck;
 	const work = new WorkLaneManager({
 		database: options.database,
 		port: sessionPort,
@@ -1509,12 +1553,25 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		ownerTarget: () => runtime.config.ownerTarget?.origin,
 		brokerGeneration: () => options.broker?.generation ?? 0,
 		allowNested: () => runtime.config.work?.allowNested === true,
+		commons: options.config.work?.commons,
 		personaHold: (originKey) => personaSessions.admissionHold(originKey),
 		notifyPersona: (originKey) => {
 			void personaSessions.notifyInbound(originKey);
 		},
 		deliverFallback: (payload) => broadcastDelivery(runtime, payload),
 		checkStatusClient: ghCheckStatusClient(),
+		...(completionCheck
+			? {
+					completionCheck: {
+						client: commandCompletionCheck(
+							completionCheck.command,
+							completionCheck.timeoutMs ?? DEFAULT_COMPLETION_CHECK_TIMEOUT_MS,
+						),
+						maxResteers: completionCheck.maxResteers ?? DEFAULT_COMPLETION_CHECK_MAX_RESTEERS,
+						trustedWorktrees: completionCheck.trustedWorktrees,
+					},
+				}
+			: {}),
 	});
 	const originSilent = new OriginSilentAlerter(options.database, () => runtime.config.ownerTarget?.origin, {
 		ownsTurn: (originKey, opRef) => personaSessions.ownsTurn(originKey, opRef),
@@ -1686,6 +1743,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		registry,
 		monitors,
 		monitorRuntime,
+		monitorStartup: Promise.resolve(),
 		reconcileTimer,
 		deliverySweepTimer,
 		panelExpirySweepTimer,
@@ -1715,9 +1773,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		permissionPanels,
 		memoryOps: new Map(),
 		memoryOperationTasks: new Set(),
-		secretGuard:
-			options.secretGuard ??
-			new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home)),
+		secretGuard,
 	};
 	try {
 		restartNotices.resumeAfterBoot();
@@ -1756,37 +1812,178 @@ function settleMonitorBatch(database: Store, deliveryId: string, stage: MonitorE
  * `post/<delivery id>` context row, not also as a confirmed delivery - so this
  * reads context rows WITH posts (the judge path uses recentInbound instead).
  */
+function redactContextText(secretGuard: Pick<SecretGuard, "redactProgress">, text: string, event: string): string {
+	if (!text) return text;
+	const redaction = secretGuard.redactProgress(text);
+	if (Object.keys(redaction.counts).length > 0) console.warn(redactionLine(event, redaction.counts));
+	return redaction.text;
+}
+
 function recentConversation(
 	store: Store,
 	originKey: string,
 	limit: number,
 	sinceIso: string,
+	redactBody: (body: string) => string,
 ): Array<{ id?: string; at: string; author: string; body: string }> {
-	const inbound = store.inbox.recentContext(originKey, limit, sinceIso);
+	const inbound = store.inbox
+		.recentContext(originKey, limit, sinceIso)
+		.map((row) => ({ ...row, body: redactBody(row.body) }));
 	const floorAt = [store.inbox.contextFloorAt(originKey) ?? "", sinceIso].sort().at(-1) ?? sinceIso;
 	const replies = store.outbox
 		.confirmedConversation(originKey, floorAt, limit)
 		.map((row) => {
 			const text = (JSON.parse(row.payload_json) as { text?: unknown }).text;
-			return { at: row.created_at, author: "you", body: typeof text === "string" ? text : "" };
+			return { at: row.created_at, author: "you", body: typeof text === "string" ? redactBody(text) : "" };
 		})
 		.filter((row) => row.body.length > 0);
 	return [...inbound, ...replies].sort((a, b) => a.at.localeCompare(b.at)).slice(-limit);
+}
+
+function fileDeliveryContext(
+	delivery: DeliveryRow,
+	redactBody: (text: string) => string,
+):
+	| {
+			messageId: string;
+			originKey: string;
+			authorName: string;
+			body: string;
+			receivedAt: string;
+	  }
+	| undefined {
+	let payload: { file?: unknown; text?: unknown };
+	try {
+		payload = JSON.parse(delivery.payloadJson) as { file?: unknown; text?: unknown };
+	} catch {
+		return undefined;
+	}
+	if (!payload.file || typeof payload.text !== "string" || payload.text.length === 0) return undefined;
+	return {
+		messageId: `post/${delivery.deliveryId}`,
+		originKey: delivery.originKey,
+		authorName: "you",
+		body: redactBody(payload.text),
+		receivedAt: delivery.createdAt,
+	};
+}
+
+function repairPostContextInConfirm(
+	store: Store,
+	tx: WriteTx,
+	delivery: DeliveryRow,
+	redactBody: (text: string) => string,
+): void {
+	if (!isPostDeliveryId(delivery.deliveryId)) return;
+	const messageId = `post/${delivery.deliveryId}`;
+	if (store.inbox.contextRowByMessage(delivery.originKey, messageId)) return;
+	let text: unknown;
+	try {
+		text = (JSON.parse(delivery.payloadJson) as { text?: unknown }).text;
+	} catch {
+		return;
+	}
+	if (typeof text !== "string" || text.length === 0) return;
+	store.inbox.contextRecord(tx, {
+		messageId,
+		originKey: delivery.originKey,
+		authorName: "you (posted here from another conversation)",
+		body: redactBody(text),
+		receivedAt: delivery.createdAt,
+	});
+}
+
+function confirmedDeliveryRootRow(
+	store: Store,
+	originKey: string,
+	messageId: string,
+): ConversationContextRow | undefined {
+	if (!messageId.startsWith("post/")) return undefined;
+	const delivery = store.outbox.get(messageId.slice("post/".length));
+	if (!delivery || delivery.state !== "confirmed" || delivery.originKey !== originKey) return undefined;
+	let payload: { text?: unknown };
+	try {
+		payload = JSON.parse(delivery.payloadJson) as { text?: unknown };
+	} catch {
+		return undefined;
+	}
+	if (typeof payload.text !== "string" || payload.text.length === 0) return undefined;
+	return {
+		message_id: messageId,
+		author_id: null,
+		author_name: "you",
+		body: payload.text,
+		received_at: delivery.createdAt,
+	};
+}
+
+function recordConfirmedDeliveryRoots(
+	store: Store,
+	tx: WriteTx,
+	delivery: DeliveryRow,
+	params: {
+		readonly platformMessageId?: string;
+		readonly platformMessageIds?: readonly string[];
+		readonly contextText?: string;
+	},
+	redactBody: (text: string) => string,
+): void {
+	const ids = new Set<string>();
+	if (params.platformMessageId) ids.add(params.platformMessageId);
+	for (const id of params.platformMessageIds ?? []) if (typeof id === "string" && id.length > 0) ids.add(id);
+	let primaryTarget: string | undefined;
+	for (const id of ids) {
+		const existing = store.inbox.lookupMessageIdAlias(id, delivery.originKey);
+		const target = existing ?? `post/${delivery.deliveryId}`;
+		if (id === params.platformMessageId) primaryTarget = target;
+		store.inbox.recordMessageIdAlias(tx, id, target, delivery.originKey);
+	}
+	if (params.contextText !== undefined) {
+		const body = redactBody(params.contextText);
+		if (body.length > 0) {
+			const target = primaryTarget ?? `post/${delivery.deliveryId}`;
+			store.inbox.contextUpsert(tx, {
+				messageId: target,
+				originKey: delivery.originKey,
+				authorName: "you",
+				body,
+				receivedAt: delivery.createdAt,
+			});
+		}
+	}
 }
 
 function confirmAndSettleMonitorDelivery(
 	store: Store,
 	deliveryId: string,
 	stage: "delivered" | "authored",
+	rootParams: {
+		readonly platformMessageId?: string;
+		readonly platformMessageIds?: readonly string[];
+		readonly contextText?: string;
+	} = {},
+	redactBody: (text: string) => string = (text) => text,
 ): "unknown" | "transitioned" | "already_terminal" {
 	return store.transaction((tx) => {
 		const delivery = store.outbox.get(deliveryId);
 		if (!delivery) return "unknown";
 		if (delivery.state === "confirmed" || delivery.state === "expired") {
-			if (delivery.state === "confirmed") store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			if (delivery.state === "confirmed") {
+				// A late adapter confirmation (e.g. Slack's own file_share event after upload.confirm)
+				// may attach the platform message id to an already-confirmed delivery.
+				recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
+				const fileContext = fileDeliveryContext(delivery, redactBody);
+				if (fileContext) store.inbox.contextRecord(tx, fileContext);
+				repairPostContextInConfirm(store, tx, delivery, redactBody);
+				store.monitors.settleForTurn(tx, delivery.turnId, stage);
+			}
 			return "already_terminal";
 		}
 		store.outbox.confirm(tx, deliveryId);
+		recordConfirmedDeliveryRoots(store, tx, delivery, rootParams, redactBody);
+		const fileContext = fileDeliveryContext(delivery, redactBody);
+		if (fileContext) store.inbox.contextRecord(tx, fileContext);
+		repairPostContextInConfirm(store, tx, delivery, redactBody);
 		store.monitors.settleForTurn(tx, delivery.turnId, stage);
 		return "transitioned";
 	});
@@ -1976,6 +2173,7 @@ async function handleRequest(
 								},
 							};
 						}
+						runtime.monitors.refreshBindReadiness();
 						return runtime.readiness.snapshot();
 					})(),
 					sessions: { active: options.database.bindings.activeSessionCount },
@@ -2116,6 +2314,42 @@ async function handleRequest(
 			}
 			return;
 		}
+		case "ops.cancelInbound": {
+			const { restartId, messageIds } = parseOpsCancelInboundParams(request.params);
+			const assertHeld = () => {
+				const owner = runtime.restartDrainOwners.get(restartId);
+				if (owner !== undefined && owner !== connection)
+					throw new ProtocolError("verb_failed", "restart drain is owned by another supervisor");
+				if (
+					runtime.stopping ||
+					runtime.pendingOwnerRestartId !== undefined ||
+					runtime.personaSessions.restartDrainId !== restartId
+				)
+					throw new ProtocolError("verb_failed", "matching restart drain is not held");
+			};
+			assertHeld();
+			// The ID fences new admissions before actors finish rendering existing
+			// prompts. Probe both prepare barriers, including for inherited drains.
+			if (
+				(await runtime.personaSessions.drainForRestart(restartId, 0)) !== "drained" ||
+				!(await waitForRestartTerminalDeliveries(runtime, options.database, 0))
+			)
+				throw new ProtocolError("verb_failed", "restart drain is not ready for cancellation");
+			assertHeld();
+			// No await between checking the drain and committing the batch: admission
+			// cannot release the fence or bind a selected row during this transaction.
+			const cancelledMessageIds = options.database.transaction((tx) =>
+				options.database.inbox.cancelPending(tx, restartId, messageIds),
+			);
+			await runtime.personaSessions.discardInbound(cancelledMessageIds);
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { restartId, cancelledMessageIds },
+			});
+			return;
+		}
 		case "gateway.restart.cancel": {
 			const restartId = parseRestartId((request.params as { restartId?: unknown } | undefined)?.restartId);
 			const owner = runtime.restartDrainOwners.get(restartId);
@@ -2163,7 +2397,15 @@ async function handleRequest(
 			return;
 		}
 		case "delivery.confirm": {
-			const id = (request.params as { deliveryId?: unknown } | undefined)?.deliveryId;
+			const params = request.params as
+				| {
+						deliveryId?: unknown;
+						platformMessageId?: unknown;
+						platformMessageIds?: unknown;
+						contextText?: unknown;
+				  }
+				| undefined;
+			const id = params?.deliveryId;
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
@@ -2172,8 +2414,24 @@ async function handleRequest(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
 			);
 			const authoredEvents = batchEvents.filter((row) => row.stage === "authored").map((row) => row.event_id);
-			const confirmOutcome = confirmAndSettleMonitorDelivery(options.database, id, "delivered");
+			const platformMessageId = typeof params?.platformMessageId === "string" ? params.platformMessageId : undefined;
+			const platformMessageIds = Array.isArray(params?.platformMessageIds)
+				? params.platformMessageIds.filter((value): value is string => typeof value === "string" && value.length > 0)
+				: undefined;
+			const contextText = typeof params?.contextText === "string" ? params.contextText : undefined;
+			const confirmOutcome = confirmAndSettleMonitorDelivery(
+				options.database,
+				id,
+				"delivered",
+				{
+					...(platformMessageId ? { platformMessageId } : {}),
+					...(platformMessageIds ? { platformMessageIds } : {}),
+					...(contextText !== undefined ? { contextText } : {}),
+				},
+				(text) => redactContextText(runtime.secretGuard, text, "delivery_context"),
+			);
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
+			if (delivery) runtime.monitors.deliveryConfirmed(delivery.turnId);
 			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
 			if (confirmOutcome === "transitioned") {
 				runtime.readiness.recordSuccess("delivery");
@@ -2323,6 +2581,41 @@ async function handleRequest(
 				},
 			);
 			if (Object.keys(counts).length > 0) console.warn(redactionLine("work.progress", counts));
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.add": {
+			const result = await runtime.work.queueAdd(request.params);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.list": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const result = await runtime.work.queueList(key);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.remove": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { name?: unknown } | undefined;
+			if (typeof params?.name !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(params.name))
+				throw new ProtocolError(
+					"invalid_params",
+					"work.queue.remove requires name matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}",
+				);
+			const result = await runtime.work.queueRemove(key, params.name);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
+			return;
+		}
+		case "work.queue.limit": {
+			const key = runtime.work.queueOriginKey(request.params);
+			const params = request.params as { limit?: unknown } | undefined;
+			if (
+				params?.limit !== undefined &&
+				(typeof params.limit !== "number" || !Number.isSafeInteger(params.limit) || params.limit < 1)
+			)
+				throw new ProtocolError("invalid_params", "work.queue.limit requires a positive integer limit");
+			const result = await runtime.work.queueSetLimit(key, params?.limit);
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result });
 			return;
 		}
@@ -2718,13 +3011,20 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.add": {
+			await runtime.monitorStartup;
+			const params = request.params as { continuousCoverage?: unknown } | undefined;
+			if (connection.adapterDeclared && params?.continuousCoverage === true)
+				throw new ProtocolError(
+					"unauthorized",
+					"monitor.add with continuousCoverage is not available to adapter connections",
+				);
 			try {
 				const monitor = runtime.registry.add(request.params as never);
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
 					id: request.id,
-					result: { monitorId: monitor.monitorId },
+					result: { monitorId: monitor.monitorId, reportTo: monitor.reportTo },
 				});
 				void runtime.monitorRuntime.refresh();
 			} catch (error) {
@@ -2733,9 +3033,25 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.update": {
+			await runtime.monitorStartup;
+			const params = request.params as
+				| { monitorId?: unknown; trigger?: unknown; schedule?: unknown; continuousCoverage?: unknown }
+				| undefined;
+			if (connection.adapterDeclared) {
+				const target = typeof params?.monitorId === "string" ? runtime.registry.get(params.monitorId) : undefined;
+				const has = (key: string) => params !== null && params !== undefined && Object.hasOwn(params, key);
+				const mutatesContinuous =
+					target?.continuousCoverage === true && (has("continuousCoverage") || has("trigger") || has("schedule"));
+				if (params?.continuousCoverage === true || mutatesContinuous)
+					throw new ProtocolError(
+						"unauthorized",
+						"monitor.update enabling continuous coverage or altering a continuous-coverage trigger is not available to adapter connections",
+					);
+			}
 			try {
 				const monitor = runtime.registry.update(request.params as never);
 				if (!monitor) throw new Error("unknown monitorId");
+				runtime.monitors.refreshBindReadiness();
 				connection.write({
 					v: PROFILE_VERSION,
 					type: "response",
@@ -2846,9 +3162,11 @@ async function handleRequest(
 			return;
 		}
 		case "monitor.remove": {
+			await runtime.monitorStartup;
 			const monitorId = (request.params as { monitorId?: unknown } | undefined)?.monitorId;
 			if (typeof monitorId !== "string" || !runtime.registry.remove(monitorId))
 				throw new ProtocolError("invalid_params", "unknown monitorId");
+			runtime.monitors.refreshBindReadiness();
 			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { removed: true } });
 			void runtime.monitorRuntime.refresh();
 			return;
@@ -3020,6 +3338,106 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "engagement.callback": {
+			// Inbound callback: user pressed an inline button on a message.
+			// Engagement metadata, NEVER a turn. It is recorded in the conversation-context
+			// ledger so the next engaged turn reads it as part of the unread diff.
+			const params = request.params as
+				| {
+						origin?: unknown;
+						targetMessageId?: unknown;
+						data?: unknown;
+						sourceEventId?: unknown;
+						engagement?: { authorId?: unknown; authorName?: unknown };
+				  }
+				| undefined;
+			let origin: ReturnType<typeof validateOriginRef>;
+			try {
+				origin = validateOriginRef(params?.origin as typeof LOOPBACK_ORIGIN);
+			} catch {
+				throw new ProtocolError("invalid_params", "engagement.callback requires a valid origin");
+			}
+			if (!isChatPlatform(origin.platform))
+				throw new ProtocolError("invalid_params", `engagement.callback requires a ${describeChatPlatforms()} origin`);
+			let sourceEventId: string | undefined;
+			if (params?.sourceEventId !== undefined) {
+				if (typeof params.sourceEventId !== "string" || !/^[\x21-\x7e]{1,256}$/.test(params.sourceEventId))
+					throw new ProtocolError(
+						"invalid_params",
+						"engagement.callback requires sourceEventId to be 1-256 visible ASCII characters",
+					);
+				sourceEventId = params.sourceEventId;
+			}
+			if (typeof params?.targetMessageId !== "string" || !isPlatformMessageId(params.targetMessageId.trim()))
+				throw new ProtocolError(
+					"invalid_params",
+					"engagement.callback requires targetMessageId to be a platform message id ([A-Za-z0-9._:-], 1-64 chars)",
+				);
+			if (typeof params?.data !== "string" || !params.data.trim())
+				throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			if (typeof params.engagement?.authorId !== "string" || !params.engagement.authorId)
+				throw new ProtocolError("invalid_params", "engagement.callback requires engagement.authorId");
+			// The button's data is untrusted text that ends up in the turn's context block:
+			// bound it and strip control characters so it cannot forge extra lines.
+			const data = clipByCodePoints(stripControlCharacters(params.data).trim(), 256);
+			if (!data) throw new ProtocolError("invalid_params", "engagement.callback requires a non-empty data field");
+			const targetMessageId = params.targetMessageId.trim();
+			const authorId = params.engagement.authorId;
+			const actor = typeof params.engagement.authorName === "string" ? params.engagement.authorName : undefined;
+			if (!ownerIdMatches(authorId, runtime.config, connection, origin.platform))
+				throw new ProtocolError("unauthorized", "callback requires the platform owner");
+
+			// Telegram buttons need not belong to a pending coordinator panel.
+			// Only an explicit, unique binding grants admission to a monitor.
+			const key = originKey(origin);
+			const matches = runtime.registry
+				.list()
+				.filter(
+					(m) =>
+						m.enabled &&
+						m.eventTypes.includes("callback") &&
+						m.channelTarget?.callbackMessageId === targetMessageId &&
+						originKey(m.channelTarget.origin) === key,
+				);
+			if (matches.length > 1) throw new ProtocolError("invalid_params", "ambiguous callback message binding");
+			const contextMessageId =
+				sourceEventId === undefined
+					? `callback/${targetMessageId}/${authorId}/${new Date().toISOString()}/${crypto.randomUUID().slice(0, 8)}`
+					: `callback/${key}/${sourceEventId}`;
+			const recordContext = (tx: WriteTx) =>
+				options.database.inbox.contextRecord(tx, {
+					messageId: contextMessageId,
+					originKey: key,
+					authorId,
+					...(actor ? { authorName: actor } : {}),
+					body: `[callback] pressed button on message ${targetMessageId}: ${data}`,
+				});
+			let contextRecorded = false;
+			if (matches[0]) {
+				const payload = {
+					data,
+					messageId: targetMessageId,
+					origin,
+					author: { authorId, ...(actor ? { authorName: actor } : {}) },
+				};
+				if (sourceEventId === undefined) {
+					// Let admission errors reach the adapter before recording retryable context.
+					runtime.monitors.submit(matches[0].monitorId, "callback", payload);
+				} else {
+					runtime.monitors.submitCallback(matches[0].monitorId, "callback", payload, sourceEventId, recordContext);
+					contextRecorded = true;
+				}
+			}
+			if (!contextRecorded) options.database.transaction((tx) => recordContext(tx));
+
+			connection.write({
+				v: PROFILE_VERSION,
+				type: "response",
+				id: request.id,
+				result: { recorded: true, engaged: false },
+			});
+			return;
+		}
 		case "engagement.panel_response": {
 			// Inbound panel response: user answered an interactive panel question.
 			// Validates authorization, resolves the pending gjc coordinator question,
@@ -3122,6 +3540,35 @@ async function handleRequest(
 			});
 			return;
 		}
+		case "chat.preflight": {
+			const params = request.params as
+				| { origin?: unknown; engagement?: { mentioned?: unknown; group?: unknown; authorId?: unknown } }
+				| undefined;
+			let origin: OriginRef;
+			try {
+				origin = validateOriginRef(params?.origin as typeof LOOPBACK_ORIGIN);
+			} catch {
+				throw new ProtocolError("invalid_params", "chat.preflight requires a valid origin");
+			}
+			if (origin.platform !== "loopback" && !isChatPlatform(origin.platform))
+				throw new ProtocolError("invalid_params", "unsupported origin platform");
+			if (
+				origin.platform !== "loopback" &&
+				(!params?.engagement ||
+					typeof params.engagement.mentioned !== "boolean" ||
+					typeof params.engagement.group !== "boolean" ||
+					typeof params.engagement.authorId !== "string")
+			)
+				throw new ProtocolError("invalid_params", "non-loopback chat.preflight requires engagement");
+			const key = originKey(origin);
+			const { engagementDecision } = chatEngagement(origin, params?.engagement, connection, options, runtime);
+			const engaged =
+				engagementDecision.engaged &&
+				(!engagementDecision.botAudienceAdmission ||
+					runtime.botAudienceTurns.canAdmit(key, resolveBotAudienceLimits(origin, runtime.config)).admit);
+			connection.write({ v: PROFILE_VERSION, type: "response", id: request.id, result: { engaged } });
+			return;
+		}
 		case "chat.send":
 			await sendChat(connection, request, options, runtime);
 			return;
@@ -3135,6 +3582,31 @@ async function handleRequest(
 function isInternalReportMessageId(messageId: string): boolean {
 	return messageId.startsWith("lane-report-") || messageId.startsWith(MONITOR_REPORT_MESSAGE_ID_PREFIX);
 }
+/** Shared read-only policy evaluation; callers alone own recording and unmuting. */
+function chatEngagement(
+	origin: OriginRef,
+	engagement: unknown,
+	connection: Connection,
+	options: GatewayServerOptions,
+	runtime: Runtime,
+) {
+	const key = originKey(origin);
+	const threadFollowUp = origin.kind === "thread" && threadFollowUpEngaged(origin, key, options.database.inbox);
+	const muteKey = threadMuteKey(origin, key, engagement as never);
+	const mutedThread = muteKey !== undefined && options.database.inbox.isThreadMuted(muteKey);
+	const muteAddressed = mutedThread && threadMuteAddressed(engagement as never, origin, runtime.config);
+	const threadFollowUpForEngagement = threadFollowUp && (!mutedThread || muteAddressed);
+	const engagementDecision = decideEngagement(
+		origin,
+		engagement as never,
+		runtime.config,
+		threadFollowUpForEngagement,
+		mutedThread,
+		connection,
+	);
+	return { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision };
+}
+
 async function sendChat(
 	connection: Connection,
 	request: RequestFrame,
@@ -3429,17 +3901,12 @@ async function sendChat(
 	)
 		throw new ProtocolError("invalid_params", "non-loopback chat.send requires engagement");
 	// A muted thread (#625) admits only a message that addresses the persona, which also unmutes it.
-	const muteKey = threadMuteKey(origin, key, params.engagement as never);
-	const mutedThread = muteKey !== undefined && options.database.inbox.isThreadMuted(muteKey);
-	const muteAddressed = mutedThread && threadMuteAddressed(params.engagement as never, origin, runtime.config);
-	const threadFollowUpForEngagement = threadFollowUp && (!mutedThread || muteAddressed);
-	const engagementDecision = decideEngagement(
+	const { muteKey, mutedThread, muteAddressed, threadFollowUpForEngagement, engagementDecision } = chatEngagement(
 		origin,
-		params.engagement as never,
-		runtime.config,
-		threadFollowUpForEngagement,
-		mutedThread,
+		params.engagement,
 		connection,
+		options,
+		runtime,
 	);
 	const authorIsBot = (params.engagement as { authorIsBot?: unknown } | undefined)?.authorIsBot === true;
 	if (!authorIsBot) runtime.botAudienceTurns.recordHumanMessage(key);
@@ -3892,6 +4359,22 @@ async function editChat(
 	await runtime.personaSessions.notifyInbound(key);
 }
 
+/** Rendered text carried by a delivery ledger row, if readable. */
+function deliveryPayloadText(row: { readonly payloadJson: string } | undefined): string | undefined {
+	if (!row) return undefined;
+	try {
+		const parsed = JSON.parse(row.payloadJson) as { text?: unknown };
+		return typeof parsed?.text === "string" ? parsed.text : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/** A delivery row still owns its obligation unless it already expired. */
+function deliveryIsUsable(state: string | undefined): boolean {
+	return state === "pending" || state === "inflight" || state === "failed_ambiguous" || state === "confirmed";
+}
+
 async function createInboundTurnLifecycle(
 	input: PersonaTurnStartInput,
 	options: GatewayServerOptions,
@@ -3906,7 +4389,8 @@ async function createInboundTurnLifecycle(
 	// a new lifecycle, which must still answer the original request. It is
 	// dropped once the trigger settles (onSettled) or is discarded (onInboundDiscard).
 	const context = runtime.inbound.get(row.message_id);
-	const connection = context?.connection ?? [...runtime.connections][0];
+	const connection =
+		context?.connection ?? (row.origin_key.startsWith("loopback/") ? undefined : [...runtime.connections][0]);
 	const turnId = context?.turnId ?? crypto.randomUUID();
 	const voiceTurn = context?.voice === true;
 	const key = row.origin_key;
@@ -3914,6 +4398,7 @@ async function createInboundTurnLifecycle(
 	const userText = row.body;
 	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
 	const nonLoopback = origin.platform !== "loopback";
+	const redactPromptContext = (text: string): string => redactContextText(runtime.secretGuard, text, "prompt_context");
 	const engagement = row.engagement_json
 		? (JSON.parse(row.engagement_json) as {
 				mentioned?: boolean;
@@ -3995,13 +4480,22 @@ async function createInboundTurnLifecycle(
 					? origin.conversationId.replace(".", ":")
 					: origin.conversationId;
 			const parentKey = originKey({ platform: origin.platform, kind: "channel", conversationId: origin.parentId });
-			const rootRow =
+			let rootRow =
 				options.database.inbox.contextRowByMessage(key, rootMessageId) ??
 				options.database.inbox.contextRowByMessage(parentKey, rootMessageId);
+			if (!rootRow) {
+				const aliased = options.database.inbox.lookupMessageIdAlias(rootMessageId, parentKey);
+				if (aliased)
+					rootRow =
+						options.database.inbox.contextRowByMessage(parentKey, aliased) ??
+						confirmedDeliveryRootRow(options.database, parentKey, aliased);
+			}
 
 			if (rootRow) {
 				threadRootMessageId = rootRow.message_id;
-				const escapedBody = escapeUntrustedContentDelimiters(redactHistoricalAttachments(rootRow.body));
+				const escapedBody = escapeUntrustedContentDelimiters(
+					redactPromptContext(redactHistoricalAttachments(rootRow.body)),
+				);
 				const escapedAuthorName = escapeUntrustedContentDelimiters(rootRow.author_name ?? "unknown");
 				const escapedAuthorId = escapeUntrustedContentDelimiters(rootRow.author_id ?? "?");
 				const escapedMessageId = escapeUntrustedContentDelimiters(rootRow.message_id);
@@ -4013,7 +4507,7 @@ async function createInboundTurnLifecycle(
 			.filter((entry) => entry.message_id !== threadRootMessageId)
 			.map(
 				(entry) =>
-					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactHistoricalAttachments(entry.body), 4000)}`,
+					`- [${entry.received_at}] ${entry.author_name ?? "unknown"} (author:${entry.author_id ?? "?"}, msg:${entry.message_id}): ${clipContextBody(redactPromptContext(redactHistoricalAttachments(entry.body)), 4000)}`,
 			);
 		const omitted = prepared.expiredCount + prepared.truncatedCount;
 		const omittedRange =
@@ -4034,6 +4528,7 @@ async function createInboundTurnLifecycle(
 					key,
 					RECENT_HISTORY_MAX,
 					new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+					redactPromptContext,
 				)
 			: [];
 		const inWindowIds = new Set(prepared.selectedMessageIds);
@@ -4063,13 +4558,15 @@ async function createInboundTurnLifecycle(
 					...lines,
 				]
 			: lines;
-		const header = `${recentBlock}${
-			allContextLines.length
-				? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
-				: droppedNote
-					? `${droppedNote}\n`
-					: ""
-		}`;
+		const header = redactPromptContext(
+			`${recentBlock}${
+				allContextLines.length
+					? `[Unread messages in this conversation since your last reply]\n${droppedNote}${allContextLines.join("\n")}\n\n`
+					: droppedNote
+						? `${droppedNote}\n`
+						: ""
+			}`,
+		);
 		turnText = `${header}${laneReport ? internalTriggerText() : `${speaker ? `${composeTurnHeader({ speaker, place, authorId: engagement?.authorId, messageId: row.message_id, engagement })}\n` : ""}${userText}`}`;
 	}
 	if (promptImages.length > 0) {
@@ -4113,6 +4610,20 @@ async function createInboundTurnLifecycle(
 	const deliveredParts: string[] = [];
 	/** Ledger ids of every text part and reaction this turn put on the wire, in order. */
 	const deliveredIds: string[] = [];
+	// A matching legacy notice is a replay unless its receipt expired or was swept.
+	const firstTerminalId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, 0);
+	const firstTerminalRow = runtime.delivery.get(firstTerminalId);
+	// A base sweep may already have erased the payload. Never submit new
+	// content under that consumed id: adapters may still remember it.
+	const missingClaim = !firstTerminalRow && terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId);
+	const canReplayNotice = !missingClaim && firstTerminalRow?.state !== "expired";
+	let terminalPartOffset =
+		missingClaim ||
+		(terminalDeliveryIds(row.terminal_delivery_id).includes(firstTerminalId) &&
+			firstTerminalRow !== undefined &&
+			isLegacyTerminalFallbackNotice(deliveryPayloadText(firstTerminalRow)))
+			? 1
+			: 0;
 	/**
 	 * Closes the trigger's terminal link. Terminal parts claim their own slots as
 	 * they ship; a turn whose visible output was interim text or a reaction (then
@@ -4159,6 +4670,8 @@ async function createInboundTurnLifecycle(
 	 * so a replayed or reconciled answer can never post it twice.
 	 */
 	const deliverTerminalLine = (text: string, partIndex = 0) => {
+		if (canReplayNotice && partIndex === 0 && isLegacyTerminalFallbackNotice(text)) terminalPartOffset = 0;
+		partIndex += terminalPartOffset;
 		const deliveryId = deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, partIndex);
 		if (
 			options.database.transaction((tx) =>
@@ -4219,6 +4732,7 @@ async function createInboundTurnLifecycle(
 				key,
 				RECENT_HISTORY_MAX,
 				new Date(Date.now() - RECENT_HISTORY_WINDOW_MS).toISOString(),
+				redactPromptContext,
 			),
 		);
 		// No author identity on the relayed row: nobody in the target conversation
@@ -4228,7 +4742,7 @@ async function createInboundTurnLifecycle(
 				messageId: handoffMessageId(key, relaySourceMessageId, relay.originKey),
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
-				body: renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest }),
+				body: redactPromptContext(renderHandoffTurn({ provenance, sourcePlace: place, note: handoff.note, digest })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
 			}),
 		);
@@ -4286,7 +4800,7 @@ async function createInboundTurnLifecycle(
 				messageId: wakeId,
 				originKey: relay.originKey,
 				originRefJson: JSON.stringify(relay.origin),
-				body: renderWakeTurn({ provenance, sourcePlace: place, summary: line.summary }),
+				body: redactPromptContext(renderWakeTurn({ provenance, sourcePlace: place, summary: line.summary })),
 				engagementJson: JSON.stringify({ mentioned: false, group: relay.origin.kind !== "dm", handoff: provenance }),
 			});
 			if (!accepted) return { accepted, auditIntentId: undefined };
@@ -4463,8 +4977,8 @@ async function createInboundTurnLifecycle(
 			broadcastDelivery(runtime, payload);
 		}
 	};
-	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal") => {
-		if (!nonLoopback) return;
+	const deliverTurnText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
+		if (!nonLoopback) return true;
 		// Routing blocks may sit anywhere and repeat. Handoff blocks never post
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
@@ -4473,14 +4987,14 @@ async function createInboundTurnLifecycle(
 		let message = routed.text;
 		if (!message) {
 			await handOffAll(handoffsAfterDelivery);
-			return;
+			return true;
 		}
 		const reactionReply = parseReactionReply(message);
 		if (reactionReply && reactionsClaimedFor.has(rawMessage)) {
 			message = reactionReply.body;
 			if (!message) {
 				await handOffAll(handoffsAfterDelivery);
-				return;
+				return true;
 			}
 		} else if (reactionReply) {
 			reactionsClaimedFor.add(rawMessage);
@@ -4555,7 +5069,7 @@ async function createInboundTurnLifecycle(
 			message = reactionReply.body;
 			if (!message) {
 				await handOffAll(handoffsAfterDelivery);
-				return;
+				return true;
 			}
 		}
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
@@ -4584,27 +5098,8 @@ async function createInboundTurnLifecycle(
 						(part): part is string => part !== undefined,
 					)
 				: spokenParts;
-		// Slack replies default INTO a thread when the persona names no target:
-		// - a channel mention is answered in a thread rooted at the triggering
-		//   message (the room stays readable; the conversation continues in the
-		//   thread, which is its own session);
-		// - a DM that arrived inside a thread keeps its DM session identity (the
-		//   origin has no thread), so the root survives only in the trigger's
-		//   engagement metadata and is reused here.
-		// Thread origins already carry their root; explicit [REPLY:…] always wins.
-		// Slack only: a Discord DM's reply metadata is an ordinary "replied to X"
-		// note whose delivery would otherwise turn into a quoted reply nobody asked for.
-		const inboundThreadRoot = laneReport
-			? undefined
-			: origin.platform !== "slack"
-				? undefined
-				: origin.kind === "channel" &&
-						nonLoopback &&
-						isSlackMessageId(editedOriginalId(row.message_id) ?? row.message_id)
-					? (editedOriginalId(row.message_id) ?? row.message_id)
-					: origin.kind === "dm" && typeof engagement?.replyTo?.messageId === "string" && engagement.replyTo.messageId
-						? engagement.replyTo.messageId
-						: undefined;
+		// Explicit [REPLY:…] always wins over the trigger's default thread.
+		const inboundThreadRoot = inboundReplyThreadRoot(row, origin);
 		const planned: PlannedPart[] = [];
 		for (const rawPart of parts) {
 			if (planned.length >= maxTurnParts) break;
@@ -4666,7 +5161,17 @@ async function createInboundTurnLifecycle(
 			local.map((step) => step.body),
 			voiceTurn,
 		);
+		if (
+			canReplayNotice &&
+			source === "terminal" &&
+			!planned[0]?.post &&
+			isLegacyTerminalFallbackNotice(planned[0]?.body)
+		)
+			terminalPartOffset = 0;
+		let terminalDeliverySatisfied = true;
+		let terminalDeliveryPlanned = false;
 		for (let index = 0; index < planned.length; index++) {
+			const terminalIndex = index + terminalPartOffset;
 			// The per-turn part budget bounds MID-WORK speech only. The terminal
 			// answer always records its claim: with an ungated stream a chatty turn
 			// could otherwise exhaust the budget on interims and lose its final.
@@ -4681,11 +5186,19 @@ async function createInboundTurnLifecycle(
 					continue;
 				}
 				terminalPosts.add(postKey);
-				const postId = deterministicPostDeliveryId(key, step.post.key, input.turn.triggerMessageId, index);
+				if (source === "terminal") terminalDeliveryPlanned = true;
+				const postId = deterministicPostDeliveryId(key, step.post.key, input.turn.triggerMessageId, terminalIndex);
 				const claimed = options.database.transaction((tx) =>
-					options.database.inbox.claimTerminal(tx, input.turn.opRef, index, postId),
+					options.database.inbox.claimTerminal(tx, input.turn.opRef, terminalIndex, postId),
 				);
-				if (claimed !== postId) continue;
+				if (claimed !== postId) {
+					if (source === "terminal") {
+						const ownerRow = runtime.delivery.get(claimed);
+						if (!deliveryIsUsable(ownerRow?.state) || deliveryPayloadText(ownerRow) !== step.body)
+							terminalDeliverySatisfied = false;
+					}
+					continue;
+				}
 				postElsewhere(step.body, step.post, postId);
 				continue;
 			}
@@ -4696,17 +5209,23 @@ async function createInboundTurnLifecycle(
 			// the same inbound message can never post, whatever its text.
 			const deliveryId =
 				source === "terminal"
-					? deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, index)
+					? deterministicTerminalDeliveryId(key, input.turn.triggerMessageId, terminalIndex)
 					: deterministicInterimDeliveryId(key, input.turn.triggerMessageId, step.body, index);
 			if (source === "terminal") {
+				terminalDeliveryPlanned = true;
 				// A finalized answer that already shipped on the tail satisfied the
 				// slot; the durable claim makes that survive a gateway restart.
 				const interimId = deterministicInterimDeliveryId(key, input.turn.triggerMessageId, step.body, index);
 				const priorRow = runtime.delivery.get(interimId);
 				const owner = options.database.transaction((tx) =>
-					options.database.inbox.claimTerminal(tx, input.turn.opRef, index, priorRow ? interimId : deliveryId),
+					options.database.inbox.claimTerminal(tx, input.turn.opRef, terminalIndex, priorRow ? interimId : deliveryId),
 				);
-				if (owner !== deliveryId) continue;
+				if (owner !== deliveryId) {
+					const ownerRow = runtime.delivery.get(owner);
+					if (!deliveryIsUsable(ownerRow?.state) || deliveryPayloadText(ownerRow) !== step.body)
+						terminalDeliverySatisfied = false;
+					continue;
+				}
 			}
 			// Mid-work speech is not the end of the turn: `final: false` keeps the
 			// adapter's working status (typing, presence, Slack status line) alive
@@ -4720,7 +5239,14 @@ async function createInboundTurnLifecycle(
 				deliveryId,
 				source === "terminal" && step === local.at(-1),
 			);
-			if (!payload) continue;
+			if (!payload) {
+				if (source === "terminal") {
+					const existingRow = runtime.delivery.get(deliveryId);
+					if (!deliveryIsUsable(existingRow?.state) || deliveryPayloadText(existingRow) !== step.body)
+						terminalDeliverySatisfied = false;
+				}
+				continue;
+			}
 			deliveredParts.push(step.body);
 			deliveredIds.push(payload.deliveryId as string);
 			assistantDeliveryStarted = true;
@@ -4729,6 +5255,7 @@ async function createInboundTurnLifecycle(
 		}
 		if (fileReply) await deliverFiles(fileReply.paths, planned.at(-1)?.replyTo ?? inboundThreadRoot);
 		await handOffAll(handoffsAfterDelivery);
+		return source !== "terminal" || !terminalDeliveryPlanned || terminalDeliverySatisfied;
 	};
 	/**
 	 * Sends one [POST:] part to its target conversation through the ordinary
@@ -4738,16 +5265,14 @@ async function createInboundTurnLifecycle(
 	 * status that belongs to a turn running in the target room.
 	 */
 	const postElsewhere = (body: string, post: NonNullable<PlannedPart["post"]>, deliveryId: string) => {
-		const payload = runtime.delivery.prepare(crypto.randomUUID(), post.origin, body, undefined, deliveryId, false);
-		if (!payload) return;
-		options.database.transaction((tx) =>
-			options.database.inbox.contextRecord(tx, {
-				messageId: `post/${deliveryId}`,
-				originKey: post.key,
-				authorName: `you (posted here from ${place})`,
-				body,
-			}),
+		const payload = runtime.delivery.preparePost(
+			crypto.randomUUID(),
+			post.origin,
+			body,
+			deliveryId,
+			`you (posted here from ${place})`,
 		);
+		if (!payload) return;
 		runtime.memory.enqueue({
 			kind: "daily_capture",
 			originRefJson: JSON.stringify(post.origin),
@@ -4765,13 +5290,13 @@ async function createInboundTurnLifecycle(
 	 * terminal pass posts its own and then any held one the final answer did not
 	 * repeat (text-keyed id, so a second terminal pass cannot post it again).
 	 */
-	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal") => {
+	const deliverAssistantText = async (rawMessage: string, source: "interim" | "terminal"): Promise<boolean> => {
 		// Cross-session directives never reach this conversation; only final replies
 		// register watches or enqueue wakes.
 		const wakeOutput = extractWakeLines(rawMessage);
 		const watchOutput = extractWatchLines(wakeOutput.text);
-		await deliverTurnText(watchOutput.text, source);
-		if (source !== "terminal" || !nonLoopback) return;
+		const delivered = await deliverTurnText(watchOutput.text, source);
+		if (source !== "terminal" || !nonLoopback) return delivered;
 		for (const line of watchOutput.watches) watch(line);
 		for (const line of wakeOutput.wakes) wake(line);
 		for (const [postKey, held] of heldPosts) {
@@ -4782,6 +5307,7 @@ async function createInboundTurnLifecycle(
 				deterministicHeldPostDeliveryId(key, held.post.key, input.turn.triggerMessageId, held.body),
 			);
 		}
+		return delivered;
 	};
 
 	const startedAt = Date.now();
@@ -4930,36 +5456,65 @@ async function createInboundTurnLifecycle(
 		runtime.inbound.delete(steered.message_id);
 		acknowledgeSteer(runtime, steered, turnId);
 	};
-	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput) => {
-		runtime.readiness.recordSuccess("turn");
-		let threw = false;
-		try {
-			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
-			options.database.transaction((tx) => {
-				if (nonLoopback)
-					options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision);
-				if (agentsMdBaselinePending)
-					options.database.bindings.recordSessionAgentsBaseline(tx, key, input.epoch, agentsMdSnapshot.digest);
-				if (bootstrap)
-					options.database.bindings.markSessionBootstrapped(tx, key, input.epoch, {
-						includedSections: bootstrap.includedSections,
-						byteCount: bootstrap.byteCount,
-						truncated: bootstrap.truncated,
-						diagnostics: bootstrap.diagnostics,
-					});
-				options.database.bindings.touch(tx, key, JSON.stringify(origin));
+	/** The finished turn's durable bookkeeping; the recall pair is recorded only with an answer. */
+	const commitFinishedTurn = (replyText: string | undefined) =>
+		options.database.transaction((tx) => {
+			if (nonLoopback) options.database.inbox.contextCommitWindow(tx, key, contextMessageIds, contextOmissionRevision);
+			if (agentsMdBaselinePending)
+				options.database.bindings.recordSessionAgentsBaseline(tx, key, input.epoch, agentsMdSnapshot.digest);
+			if (bootstrap)
+				options.database.bindings.markSessionBootstrapped(tx, key, input.epoch, {
+					includedSections: bootstrap.includedSections,
+					byteCount: bootstrap.byteCount,
+					truncated: bootstrap.truncated,
+					diagnostics: bootstrap.diagnostics,
+				});
+			// A Slack channel lane report carries a thread-projected origin for delivery,
+			// but the session row stays keyed by the channel. Persist the key's canonical
+			// origin so idle-reset identity checks still match the row.
+			const sessionOrigin = originKey(origin) === key ? origin : parseOriginKey(key);
+			options.database.bindings.touch(tx, key, JSON.stringify(sessionOrigin));
+			if (replyText !== undefined)
 				options.database.inbox.addRecall(
 					tx,
 					key,
 					JSON.stringify(origin),
 					`user: ${clipByCodePoints(userText, 500)}\nassistant: ${clipByCodePoints(replyText, 500)}`,
+					`trigger:${input.turn.triggerMessageId}`,
 				);
-			});
+		});
+	/**
+	 * The operation finished but its answer is still being looked for: a later
+	 * settlement lifecycle posts it through `onTerminal`. Nothing here may claim
+	 * the trigger's terminal slot - linking interim speech to it would make that
+	 * answer look already delivered.
+	 */
+	let answerPending = false;
+	const onAnswerPending = () => {
+		answerPending = true;
+		runtime.readiness.recordSuccess("turn");
+		try {
+			commitFinishedTurn(undefined);
+		} finally {
+			endProgress();
+		}
+	};
+	const onTerminal = async ({ text, alreadyPosted }: PersonaTerminalInput): Promise<boolean> => {
+		runtime.readiness.recordSuccess("turn");
+		let threw = false;
+		try {
+			// A reconnect must not replay a superseded notice after the answer.
+			// Keep slot zero intact: the adapter may already have seen its id.
+			if (terminalPartOffset === 1 && firstTerminalRow && !isLegacyTerminalFallbackNotice(text)) {
+				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
+			}
+			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			commitFinishedTurn(replyText);
 			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return;
+			if (deliveredParts.length === 0 && isSilentOutput(text)) return true;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
-			if (alreadyPosted) return;
+			if (alreadyPosted) return true;
 			if (!nonLoopback) {
 				if (connection)
 					connection.write({
@@ -4975,7 +5530,7 @@ async function createInboundTurnLifecycle(
 					userText,
 					replyText: text,
 				});
-				return;
+				return true;
 			}
 			const capturedUser = speaker ? `${speaker} @ ${place}: ${userText}` : userText;
 			// Always run the terminal path, even when the tail already shipped this
@@ -4985,7 +5540,7 @@ async function createInboundTurnLifecycle(
 			// answer for the same trigger finds every slot unowned and posts. The
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
-			await deliverAssistantText(text, "terminal");
+			const delivered = await deliverAssistantText(text, "terminal");
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
 					runtime.memory.enqueue({
@@ -4994,7 +5549,7 @@ async function createInboundTurnLifecycle(
 						userText: capturedUser,
 						replyText: text,
 					});
-				return;
+				return delivered;
 			}
 			runtime.memory.enqueue({
 				kind: "daily_capture",
@@ -5002,6 +5557,7 @@ async function createInboundTurnLifecycle(
 				userText: capturedUser,
 				replyText,
 			});
+			return delivered;
 		} catch (error) {
 			threw = true;
 			throw error;
@@ -5107,7 +5663,13 @@ async function createInboundTurnLifecycle(
 	const onSettled = async ({ terminalDeliveryId }: PersonaTurnSettledInput) => {
 		if (runtime.inbound.get(row.message_id) === context) runtime.inbound.delete(row.message_id);
 		if (nonLoopback) trackRestartTerminalDelivery(runtime, terminalDeliveryId);
-		if (engagement?.authorIsBot !== true || terminalDeliveryId !== null) return;
+		if (engagement?.authorIsBot !== true) return;
+		if (terminalDeliveryId !== null) {
+			runtime.botAudienceTurns.acknowledgeBotAdmission(key, input.turn.triggerMessageId);
+			return;
+		}
+		// A pending watch owns this admission until it delivers or reports loss.
+		if (answerPending) return;
 		// A delivered `[turn failed]` notice is a diagnostic, not an answer: it is
 		// deliberately emitted under a different delivery/turn identity, so it does
 		// not claim this trigger's terminal reply slot. Refund from the durable slot
@@ -5146,6 +5708,7 @@ async function createInboundTurnLifecycle(
 		onSteerAccepted,
 		onFrame,
 		onTerminal,
+		onAnswerPending,
 		onModelRefusal,
 		onFailure,
 		onSettled,
@@ -5158,6 +5721,27 @@ async function createInboundTurnLifecycle(
 		onStall: ({ elapsedMs }) =>
 			console.error(`gateway persona turn stalled (${turnId}) after ${elapsedMs}ms; reconciling status.`),
 	};
+}
+
+/**
+ * Where a reply to this trigger goes by default. Slack replies go INTO a thread:
+ * - a channel mention is answered in a thread rooted at the triggering message
+ *   (the room stays readable; the conversation continues in the thread, which
+ *   is its own session);
+ * - a DM that arrived inside a thread keeps its DM session identity (the origin
+ *   has no thread), so the root survives only in the trigger's engagement
+ *   metadata and is reused here.
+ * Thread origins already carry their root. Slack only: a Discord DM's reply
+ * metadata is an ordinary "replied to X" note whose delivery would otherwise
+ * turn into a quoted reply nobody asked for.
+ */
+function inboundReplyThreadRoot(row: InboundMessageRow, origin: OriginRef): string | undefined {
+	if (row.source === "lane_report" || origin.platform !== "slack") return undefined;
+	const messageId = editedOriginalId(row.message_id) ?? row.message_id;
+	if (origin.kind === "channel") return isSlackMessageId(messageId) ? messageId : undefined;
+	if (origin.kind !== "dm" || !row.engagement_json) return undefined;
+	const replyTo = (JSON.parse(row.engagement_json) as { replyTo?: { messageId?: unknown } }).replyTo?.messageId;
+	return typeof replyTo === "string" && replyTo ? replyTo : undefined;
 }
 
 /**
@@ -5393,16 +5977,17 @@ function reportDeliveryExpired(
 		const current = database.outbox.get(expired.deliveryId);
 		if (current?.state !== "expired") return undefined;
 		const hasMonitorEvents = database.monitors.eventsByBatch(current.turnId).length > 0;
-		database.monitors.eventsFailExpiredDelivery(
+		const eventIds = database.monitors.eventsFailExpiredDelivery(
 			tx,
 			current.turnId,
 			current.deliveryId,
 			current.attempts,
 			safeDiagnosticField(reason),
 		);
-		return { current, hasMonitorEvents };
+		return { current, hasMonitorEvents, eventIds };
 	});
 	if (!expiration) return;
+	runtime.monitors.deliveryExpired(expiration.eventIds);
 	if (!readinessFailureRecorded) {
 		const code = expiration.current.lastError ?? "delivery_expired";
 		runtime.readiness.recordFailure({
@@ -5664,6 +6249,8 @@ export function currentConversationNotice(origin: OriginRef, adapterMediaDirecto
 					`File attachments: the Discord adapter sends files only from these directories: ${discordMediaDirectories.map((directory) => `\`${directory}\``).join(", ")}. To upload a file, put MEDIA:<absolute path> at the start of a line of its own (outside fenced code blocks); the line is removed from the text. One line per file, at most 10 per reply, with each file and all files together within 25 MiB. The path must be absolute and inside one of those directories after symlinks resolve, so writing elsewhere in the workspace is refused. A file that cannot be sent shows up as a short "(file not sent: ...)" note.`,
 				]
 			: []),
+		"## Creating monitors",
+		'For `gajaeway monitors add`, omit `reportTo` to follow the delivery channel when people may reply or act on posts. For one-way notifications or frequent heartbeats, set `"reportTo": null` to avoid waking the session. Check the effective destination in the result.',
 		// Live 2026-09-25: the persona held turns open for 13 minutes in a
 		// foreground `gh run watch`, and answered 22 owner steers with a bare
 		// [REACT:👀] while it kept polling lanes with `sleep N; gajaeway work jobs`.

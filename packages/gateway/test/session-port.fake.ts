@@ -111,6 +111,7 @@ export async function createOwnedSessionFixture(
 		throw new Error(`unexpected creation fixture command ${args.join(" ")}`);
 	};
 	const port = new BrokerSessionPort({
+		gatewayHome: authority.canonicalAgentDir,
 		database,
 		authority,
 		cli: run,
@@ -134,6 +135,7 @@ export function steerRefused(message = "no running turn"): GjcCliError {
 }
 
 export class ScriptedSessionPort implements SessionPort {
+	availableTailSlots?: () => number;
 	readonly sends: SessionSendInput[] = [];
 	readonly sendAttempts: SessionSendInput[] = [];
 	readonly steers: SessionSteerInput[] = [];
@@ -357,6 +359,7 @@ export class ScriptedSessionPort implements SessionPort {
 	}
 
 	async steer(input: SessionSteerInput): Promise<void> {
+		input.beforeWrite?.();
 		this.steers.push(input);
 		await this.onSteer?.(input, this);
 	}

@@ -54,11 +54,11 @@ export class LaneJobError extends Error {
 
 /**
  * Wire/storage version of the persisted LaneJobRecord. Version 2 added the
- * optional repository identity; version 3 adds the managed repository path.
- * Version-1 and version-2 records remain readable without newer fields.
+ * optional repository identity; version 3 added the managed repository path.
+ * Version 4 prevents older writers from silently dropping private hold receipts.
  */
-export const LANE_JOB_SCHEMA_VERSION = 3 as const;
-const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, LANE_JOB_SCHEMA_VERSION];
+export const LANE_JOB_SCHEMA_VERSION = 4 as const;
+const READABLE_LANE_JOB_SCHEMA_VERSIONS: readonly unknown[] = [1, 2, 3, LANE_JOB_SCHEMA_VERSION];
 
 /** Issue #9's exact evidence vocabulary. No synonyms. */
 export type WorkEvidenceClass = "work_committed_report_lost" | "work_in_progress_uncommitted" | "no_work_produced";
@@ -130,6 +130,44 @@ export type AwaitingChecks = {
 	readonly retries: number;
 };
 
+/** Private control event, not permission to resume or replay the lane. */
+export type LaneHoldEvent = {
+	readonly id: string;
+	readonly sequence: number;
+	readonly opRef: string | null;
+	readonly at: string;
+	readonly state: "awaiting_operator" | "stalled";
+	readonly reason: string;
+	readonly body: string;
+	readonly owner:
+		| { readonly kind: "persona"; readonly originKey: string }
+		| { readonly kind: "lane"; readonly name: string; readonly rootOriginKey: string | null }
+		| null;
+	readonly execution: "unproven" | "ended" | "not_admitted";
+	readonly observationActive: boolean;
+	readonly nextAction: string;
+	readonly routing: "admitted" | "no_target";
+	readonly routingFailure?: "owner_missing" | "owner_unavailable";
+};
+
+/** A lane's completion-check cycle; persisted so the re-steer budget and an owed re-steer survive restarts. */
+export type CompletionCheckState = {
+	/** Re-steers already spent on failed completion checks in this cycle. */
+	readonly retries: number;
+	/**
+	 * Written by the settlement that decided to re-steer and consumed on
+	 * acceptance. A marker with no open attempt means that start never
+	 * happened, so the lane still owes its parent a report.
+	 */
+	readonly pendingResteer?: {
+		/** The attempt whose completion check failed. */
+		readonly opRef: string;
+		/** Bounded, sanitized re-steer prompt, retained only through dispatch. */
+		readonly prompt?: string;
+		readonly at: string;
+	};
+};
+
 export type LaneJobRecord = {
 	readonly disposition?: {
 		readonly key: string;
@@ -166,16 +204,28 @@ export type LaneJobRecord = {
 	readonly report?: string;
 	/** Bounded escalation trail once work stalls or an operator hold trips. */
 	readonly escalations: readonly string[];
+	/** Bounded private intervention history; retained independently of worker prose. */
+	readonly holdEvents?: readonly LaneHoldEvent[];
+	/**
+	 * Admitted hold-report identities that may still be pending. Retained
+	 * independently of the bounded holdEvents history so disposal can cancel
+	 * notices whose sequence has fallen out of that window.
+	 */
+	readonly holdReportIds?: readonly string[];
 	/**
 	 * The lane's STARTING head at job creation. Context, not progress:
 	 * checkpoints only ever record moves BEYOND this SHA.
 	 */
 	readonly baselineSha?: string;
+	/** Queue operation that created this checkout before the first session bind. */
+	readonly creationOpRef?: string;
 	/**
 	 * Present while the job is in a PR-checks cycle: always in `awaiting_checks`,
 	 * and kept through a re-steered attempt so its retries carry over.
 	 */
 	readonly awaitingChecks?: AwaitingChecks;
+	/** Present only between a failed completion check and the settlement that ends its cycle. */
+	readonly completionCheck?: CompletionCheckState;
 };
 
 export type CreateLaneJobInput = {
@@ -185,6 +235,7 @@ export type CreateLaneJobInput = {
 	readonly sessionId?: string;
 	/** The worktree HEAD at creation; the baseline progress is measured against. */
 	readonly baselineSha?: string;
+	readonly creationOpRef?: string;
 	/** Repository identity (absolute local path or Git URL) used for worktree creation and push target (issue #480). */
 	readonly repository?: string;
 	/** Gateway-owned bare clone path associated with this lane's repository identity. */
@@ -234,6 +285,7 @@ export function createLaneJobRecord(input: CreateLaneJobInput): LaneJobRecord {
 		checkpoints: Object.freeze([]),
 		stalledContinuations: 0,
 		...(input.baselineSha !== undefined ? { baselineSha: input.baselineSha } : {}),
+		...(input.creationOpRef !== undefined ? { creationOpRef: input.creationOpRef } : {}),
 		escalations: Object.freeze([]),
 	});
 }
@@ -338,6 +390,8 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 	if (record.state === "awaiting_checks" && awaitingChecks === undefined) {
 		throw new LaneJobError("awaiting_checks job is missing its awaitingChecks block");
 	}
+	const completionCheck =
+		record.completionCheck === undefined ? undefined : parseCompletionCheck(record.completionCheck);
 
 	return Object.freeze({
 		schemaVersion: LANE_JOB_SCHEMA_VERSION,
@@ -358,11 +412,37 @@ export function parseLaneJobRecord(raw: string): LaneJobRecord {
 		stalledContinuations,
 		...(record.reportSource === undefined ? {} : { reportSource: asReportSource(record.reportSource) }),
 		...(record.report === undefined ? {} : { report: asString(record.report) }),
+		...(record.creationOpRef === undefined ? {} : { creationOpRef: asString(record.creationOpRef) }),
 		...(record.baselineSha === undefined
 			? {}
 			: { baselineSha: assertFullSha(asString(record.baselineSha), "baselineSha") }),
 		escalations,
+		...(record.holdEvents === undefined ? {} : { holdEvents: parseHoldEvents(record.holdEvents) }),
+		...(record.holdReportIds === undefined ? {} : { holdReportIds: parseHoldReportIds(record.holdReportIds) }),
 		...(awaitingChecks === undefined ? {} : { awaitingChecks }),
+		...(completionCheck === undefined ? {} : { completionCheck }),
+	});
+}
+
+function parseCompletionCheck(value: unknown): CompletionCheckState {
+	if (typeof value !== "object" || value === null) {
+		throw new LaneJobError("completionCheck must be an object");
+	}
+	const block = value as Record<string, unknown>;
+	const retries = parseCounter(block.retries, "completionCheck.retries");
+	if (block.pendingResteer === undefined) return Object.freeze({ retries });
+	if (typeof block.pendingResteer !== "object" || block.pendingResteer === null) {
+		throw new LaneJobError("completionCheck.pendingResteer must be an object");
+	}
+	const pending = block.pendingResteer as Record<string, unknown>;
+	assertValidOpRef(asString(pending.opRef));
+	return Object.freeze({
+		retries,
+		pendingResteer: Object.freeze({
+			opRef: pending.opRef as string,
+			...(pending.prompt === undefined ? {} : { prompt: asString(pending.prompt) }),
+			at: assertRequiredTimestamp(pending.at, "completionCheck.pendingResteer.at"),
+		}),
 	});
 }
 
@@ -504,6 +584,82 @@ function parseEscalations(value: unknown): readonly string[] {
 		throw new LaneJobError("escalations must be an array of strings");
 	}
 	return Object.freeze(value.map((entry) => asString(entry)));
+}
+
+function parseHoldReportIds(value: unknown): readonly string[] {
+	if (!Array.isArray(value)) throw new LaneJobError("holdReportIds must be an array");
+	const seen = new Set<string>();
+	const ids = value.map((entry): string => {
+		const id = asString(entry);
+		if (!/^lane-report-[0-9a-f]{64}$/.test(id)) throw new LaneJobError("invalid hold report id");
+		if (seen.has(id)) throw new LaneJobError("duplicate hold report id");
+		seen.add(id);
+		return id;
+	});
+	return Object.freeze(ids);
+}
+
+function parseHoldEvents(value: unknown): readonly LaneHoldEvent[] {
+	if (!Array.isArray(value) || value.length > 32) throw new LaneJobError("invalid holdEvents");
+	let previous = 0;
+	return Object.freeze(
+		value.map((entry): LaneHoldEvent => {
+			if (typeof entry !== "object" || entry === null) throw new LaneJobError("invalid hold event");
+			const event = entry as LaneHoldEvent;
+			const sequence = parseCounter(event.sequence, "holdEvents.sequence");
+			if (!Number.isSafeInteger(sequence) || sequence <= previous)
+				throw new LaneJobError("hold event sequence must increase");
+			previous = sequence;
+			if (
+				!/^lane-report-[0-9a-f]{64}$/.test(asString(event.id)) ||
+				Buffer.byteLength(asString(event.body), "utf8") > 2048
+			)
+				throw new LaneJobError("invalid hold event identity or body");
+			if (event.opRef !== null) assertValidOpRef(asString(event.opRef));
+			if (
+				!["awaiting_operator", "stalled"].includes(event.state) ||
+				!["unproven", "ended", "not_admitted"].includes(event.execution) ||
+				typeof event.observationActive !== "boolean" ||
+				!["admitted", "no_target"].includes(event.routing) ||
+				(event.routing === "no_target"
+					? !["owner_missing", "owner_unavailable"].includes(event.routingFailure ?? "")
+					: event.routingFailure !== undefined)
+			)
+				throw new LaneJobError("invalid hold event disposition");
+			const owner = event.owner;
+			if (owner !== null && (!owner || (owner.kind !== "persona" && owner.kind !== "lane")))
+				throw new LaneJobError("invalid hold owner");
+			if (
+				(owner === null && event.routingFailure !== "owner_missing") ||
+				(owner !== null && event.routingFailure === "owner_missing")
+			)
+				throw new LaneJobError("hold event routing must match its owner");
+			return Object.freeze({
+				id: asString(event.id),
+				sequence,
+				opRef: event.opRef === null ? null : asString(event.opRef),
+				at: assertRequiredTimestamp(event.at, "holdEvents.at"),
+				state: event.state,
+				reason: asString(event.reason),
+				body: asString(event.body),
+				owner:
+					owner === null
+						? null
+						: owner.kind === "persona"
+							? Object.freeze({ kind: "persona" as const, originKey: asString(owner.originKey) })
+							: Object.freeze({
+									kind: "lane" as const,
+									name: asString(owner.name),
+									rootOriginKey: owner.rootOriginKey === null ? null : asString(owner.rootOriginKey),
+								}),
+				execution: event.execution,
+				observationActive: event.observationActive,
+				nextAction: asString(event.nextAction),
+				routing: event.routing,
+				...(event.routingFailure === undefined ? {} : { routingFailure: event.routingFailure }),
+			});
+		}),
+	);
 }
 
 function asReportSource(value: unknown): NonNullable<LaneJobRecord["reportSource"]> {
@@ -682,7 +838,8 @@ export function applyReconciliation(input: TransitionInput): LaneJobRecord {
  * Appends one attempt as the job's single open attempt.
  *
  * At most ONE attempt may lack `endedAt`: a second open op-ref against the
- * same lane is exactly how a restart mints duplicate work.
+ * same lane is exactly how a restart mints duplicate work. Any attempt that
+ * opens is the one a pending completion-check re-steer was waiting for.
  */
 export function appendAttempt(record: LaneJobRecord, attempt: JobAttempt): LaneJobRecord {
 	if (record.attempts.some((existing) => existing.opRef === attempt.opRef)) {
@@ -844,6 +1001,44 @@ export function clearAwaitingChecks(record: LaneJobRecord): LaneJobRecord {
 	if (record.awaitingChecks === undefined) return record;
 	const { awaitingChecks: _, ...rest } = record;
 	return Object.freeze(rest);
+}
+
+/** Counts one completion-check re-steer and records that the next attempt is still owed. */
+export function recordCompletionResteer(record: LaneJobRecord, at: string, opRef: string): LaneJobRecord {
+	return Object.freeze({
+		...record,
+		completionCheck: Object.freeze({
+			retries: (record.completionCheck?.retries ?? 0) + 1,
+			pendingResteer: Object.freeze({ opRef, at }),
+		}),
+		updatedAt: at,
+	});
+}
+
+/** Ends the completion-check cycle without touching the job state. */
+export function clearCompletionCheck(record: LaneJobRecord): LaneJobRecord {
+	if (record.completionCheck === undefined) return record;
+	const { completionCheck: _, ...rest } = record;
+	return Object.freeze(rest);
+}
+
+/**
+ * Gives up on a re-steer that never opened: its cycle and any checks cycle end,
+ * and the job stays continuable with the reason on the escalation trail.
+ */
+export function abandonCompletionResteer(record: LaneJobRecord, at: string): LaneJobRecord {
+	const pending = record.completionCheck?.pendingResteer;
+	if (!pending) {
+		throw new LaneJobError(`${record.jobId} has no pending completion-check re-steer`);
+	}
+	return Object.freeze({
+		...clearAwaitingChecks(clearCompletionCheck(record)),
+		escalations: Object.freeze([
+			...record.escalations,
+			`${at} completion check re-steer failed: no attempt followed ${pending.opRef}`,
+		]),
+		updatedAt: at,
+	});
 }
 
 /**

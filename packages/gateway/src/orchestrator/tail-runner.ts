@@ -104,8 +104,11 @@ export interface TailAttachInput {
 	readonly originKey?: string;
 	/** Cancels attachment only; the returned handle remains owned by its caller. */
 	readonly signal?: AbortSignal;
-	/** Only current tails may queue for capacity. */
-	priority?: "current" | "retired" | "immediate";
+	/**
+	 * Only current tails may queue for capacity. `passive` observer tails only use
+	 * free capacity: they never evict an existing handle or wait for a slot.
+	 */
+	priority?: "current" | "retired" | "immediate" | "passive";
 	/** Lifecycle-only notification; no content stream capabilities required. */
 	onObserverLifecycle?: (
 		kind: "agent_start" | "agent_end" | "agent_failed",
@@ -343,6 +346,11 @@ export class TailRunner {
 		return this.#handles.size;
 	}
 
+	/** Slots currently free for a passive attach that must not evict or wait. */
+	get availableSlots(): number {
+		return Math.max(0, this.#maxTailProcesses - this.#handles.size - this.#reservedSlots);
+	}
+
 	now(): number {
 		return this.#now();
 	}
@@ -449,6 +457,10 @@ export class TailRunner {
 		await this.reapIdle();
 		signal?.throwIfAborted();
 		while (this.#handles.size + this.#reservedSlots >= this.#maxTailProcesses) {
+			if (priority === "passive") {
+				this.#logSaturation();
+				throw new TailCapacityError();
+			}
 			const evictable = [...this.#handles]
 				.filter((handle) => !handle.running)
 				.sort(
@@ -695,7 +707,8 @@ class ManagedTailHandle implements TailHandle {
 		const stream = this.#stream;
 		const connectionId = this.#connectionId;
 		if (!stream || !connectionId) throw new RelayClosedError(this.sessionId, "relay not open", false);
-		const id = `gw-${this.brokerGeneration}-${++this.#requestSeq}`;
+		// A rejected optional payload must not grow the fallback frame's ID (e.g. 9 → 10).
+		const id = `gw-${this.brokerGeneration}-${this.#requestSeq + 1}`;
 		let serialized: string;
 		let rebuildOmitted = false;
 		try {
@@ -722,6 +735,7 @@ class ManagedTailHandle implements TailHandle {
 			if (error instanceof RelayPayloadTooLargeError) options?.onPayloadTooLarge?.(error);
 			throw error;
 		}
+		this.#requestSeq++;
 		if (rebuildOmitted) options?.onRebuildOmitted?.();
 		options?.beforeWrite?.();
 		const timeoutMs = options?.timeoutMs ?? this.#runner.requestTimeoutMs;

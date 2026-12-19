@@ -1,11 +1,15 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
-import { assertAgentDb, credentialFingerprint } from "../src/broker-agent/agent-db";
+import {
+	assertAgentDb,
+	credentialFingerprint,
+	snapshotAgentDbWithoutRotatingCredentials,
+} from "../src/broker-agent/agent-db";
 import {
 	BROKER_AGENT_ALLOWLIST,
 	resolveBrokerAgentDataSource,
@@ -67,6 +71,72 @@ async function putCredential(path: string, token: string): Promise<void> {
 	const database = new Database(path);
 	database.query("UPDATE auth_credentials SET token = ? WHERE provider = 'provider-a'").run(token);
 	database.close();
+}
+
+async function seedLegacyProvision(
+	f: Fixture,
+	options: { brokerLogin?: boolean; oauthProvider?: string; oauthToken?: string } = {},
+): Promise<void> {
+	const oauthProvider = options.oauthProvider ?? "anthropic";
+	const oauthToken = options.oauthToken ?? "operator-anthropic-oauth";
+	const sourceDb = new Database(join(f.source, "agent.db"));
+	try {
+		sourceDb.exec(
+			"DROP TABLE auth_credentials; CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);",
+		);
+		const insert = "INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)";
+		sourceDb.query(insert).run(1, "github", "api_key", "operator-github-key");
+		sourceDb.query(insert).run(2, oauthProvider, "oauth", oauthToken);
+	} finally {
+		sourceDb.close();
+	}
+
+	await provision(f, "force");
+	const brokerPath = join(f.agentDir, "agent.db");
+	const brokerDb = new Database(brokerPath);
+	try {
+		// Recreate the pre-fix full copy, which included the operator's rotating OAuth row.
+		brokerDb
+			.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
+			.run(2, oauthProvider, "oauth", oauthToken);
+	} finally {
+		brokerDb.close();
+	}
+
+	const legacyFingerprint = await credentialFingerprint(brokerPath);
+	const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+	const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as {
+		version: number;
+		entries: Record<string, { sourceFingerprint?: string; copyFingerprint?: string }>;
+	};
+	manifest.version = 2;
+	const record = manifest.entries["agent.db"];
+	if (!record) throw new Error("test fixture is missing agent.db manifest entry");
+	record.sourceFingerprint = legacyFingerprint;
+	record.copyFingerprint = legacyFingerprint;
+	await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+
+	if (options.brokerLogin) {
+		const loggedIn = new Database(brokerPath);
+		try {
+			loggedIn
+				.query("INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)")
+				.run(3, "openai-codex", "oauth", "broker-openai-oauth");
+		} finally {
+			loggedIn.close();
+		}
+	}
+}
+
+function credentialRows(path: string): Array<Record<string, unknown>> {
+	const database = new Database(path, { readonly: true });
+	try {
+		return database
+			.query("SELECT provider, credential_type, data FROM auth_credentials ORDER BY provider, credential_type, data")
+			.all() as Array<Record<string, unknown>>;
+	} finally {
+		database.close();
+	}
 }
 
 async function insertModelUsage(path: string, model: string): Promise<void> {
@@ -530,6 +600,45 @@ describe("broker agent allowlist provisioning", () => {
 		await expect(provision(f)).rejects.toMatchObject({ code: "broker_still_running" });
 	});
 
+	test("explicit dataSource supplies agent.db while source supplies configuration entries", async () => {
+		const f = await fixture();
+		const dataSource = join(f.root, "recorded-data-source");
+		await mkdir(dataSource);
+		const database = new Database(join(dataSource, "agent.db"));
+		database.exec(
+			"CREATE TABLE auth_credentials (provider TEXT, token TEXT); INSERT INTO auth_credentials VALUES ('data-source-provider', 'data-source-token');",
+		);
+		database.close();
+		await rm(join(f.source, "agent.db"));
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				dataSource,
+				mode: "force",
+				lease,
+			});
+		} finally {
+			await lease.release();
+		}
+		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(brokerDb.query("SELECT provider, token FROM auth_credentials").all()).toEqual([
+				{ provider: "data-source-provider", token: "data-source-token" },
+			]);
+		} finally {
+			brokerDb.close();
+		}
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			source: string;
+			dataSource: string;
+		};
+		expect(manifest.source).toBe(f.source);
+		expect(manifest.dataSource).toBe(dataSource);
+	});
+
 	test("default and XDG source resolution preserve explicit --from paths", async () => {
 		const root = await mkdtemp(join(tmpdir(), "gajaeway-agent-xdg-"));
 		roots.push(root);
@@ -625,6 +734,125 @@ describe("broker agent allowlist provisioning", () => {
 				await lease.release();
 			}
 		}
+	});
+	test("head recovery rolls back an authentic base-format journal after recovering a hot SQLite rollback journal", async () => {
+		const f = await fixture();
+		await provision(f);
+		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+		const oldManifest = JSON.parse(await readFile(manifestPath, "utf8")) as { genId: string };
+		const oldFingerprint = await credentialFingerprint(join(f.agentDir, "agent.db"));
+		const marker = join(f.root, "hot-journal.ready");
+		const hotWriter = Bun.spawn(
+			[
+				process.execPath,
+				"--eval",
+				`
+				import { readFileSync, writeFileSync } from "node:fs";
+				import { Database } from "bun:sqlite";
+				const dbPath = ${JSON.stringify(join(f.agentDir, "agent.db"))};
+				const db = new Database(dbPath);
+				db.exec("PRAGMA journal_mode=DELETE");
+				db.exec("PRAGMA cache_size=1");
+				db.exec("PRAGMA cache_spill=ON");
+				db.exec("PRAGMA synchronous=FULL");
+				db.exec("BEGIN IMMEDIATE");
+				db.exec("UPDATE auth_credentials SET token = 'uncommitted-token'");
+				// Wait for SQLite to spill the modified credential page into the main file so the
+				// hot rollback journal has an observable uncommitted page to roll back on every OS.
+				let spilled = false;
+				for (let i = 0; i < 50000 && !spilled; i++) {
+					db.query("INSERT INTO model_usage VALUES (?, ?)").run("x".repeat(100), i);
+					if ((i + 1) % 1000 === 0) {
+						try {
+							spilled = readFileSync(dbPath).includes("uncommitted-token");
+						} catch {}
+					}
+				}
+				if (!spilled) throw new Error("hot journal setup did not spill the uncommitted credential page");
+				writeFileSync(${JSON.stringify(marker)}, "ready");
+				Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+			`,
+			],
+			{ stdout: "pipe", stderr: "pipe", stdin: "ignore" },
+		);
+		processes.push(hotWriter);
+		await waitForFile(marker);
+		hotWriter.kill("SIGKILL");
+		await hotWriter.exited;
+		const sidecar = join(f.agentDir, "agent.db-journal");
+		expect(await Bun.file(sidecar).exists()).toBe(true);
+		expect((await readFile(join(f.agentDir, "agent.db"))).includes(Buffer.from("uncommitted-token"))).toBe(true);
+
+		await putCredential(join(f.source, "agent.db"), "base-journal-new-token");
+		const layout = homeLayout(f.home);
+		const genId = "base01";
+		const stagedDir = join(layout.brokerProvisionDir, `gen-${genId}`);
+		const prevDir = join(layout.brokerProvisionDir, `prev-${genId}`);
+		await mkdir(stagedDir, { mode: 0o700 });
+		await mkdir(prevDir, { mode: 0o700 });
+		await snapshotAgentDbWithoutRotatingCredentials(join(f.source, "agent.db"), join(stagedDir, "agent.db"));
+		const stagedInfo = await lstat(join(stagedDir, "agent.db"));
+		const original: Record<string, { dev: number; ino: number; size: number } | null> = {};
+		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm"] as const) {
+			try {
+				const info = await lstat(join(f.agentDir, name));
+				original[name] = { dev: info.dev, ino: info.ino, size: info.size };
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				original[name] = null;
+			}
+		}
+		// Emulate a base-version swap interrupted after installing the new database but before
+		// manifest publication. Its journal shape has no agent.db-journal component identity,
+		// and the hot journal left beside the old database stays unrecorded in the target.
+		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm"] as const) {
+			if (original[name] !== null) await rename(join(f.agentDir, name), join(prevDir, name));
+		}
+		await rename(join(stagedDir, "agent.db"), join(f.agentDir, "agent.db"));
+		await writeFile(
+			join(layout.brokerProvisionDir, "journal.json"),
+			`${JSON.stringify(
+				{
+					version: 1,
+					genId,
+					phase: "swap",
+					selected: ["agent.db"],
+					stagedDir,
+					prevDir,
+					entries: {
+						"agent.db": {
+							original,
+							stagedIdentity: { dev: stagedInfo.dev, ino: stagedInfo.ino, size: stagedInfo.size },
+						},
+					},
+				},
+				null,
+				2,
+			)}`,
+			{ mode: 0o600 },
+		);
+		expect((await lstat(join(f.agentDir, "agent.db"))).ino).toBe(stagedInfo.ino);
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("rolled_back");
+		} finally {
+			await lease.release();
+		}
+		expect(await credentialFingerprint(join(f.agentDir, "agent.db"))).toBe(oldFingerprint);
+		const restored = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(restored.query("SELECT token FROM auth_credentials WHERE provider = 'provider-a'").get()).toEqual({
+				token: "source-token",
+			});
+			expect(restored.query("SELECT count(*) AS count FROM model_usage").get()).toEqual({ count: 1 });
+		} finally {
+			restored.close();
+		}
+		expect(await Bun.file(sidecar).exists()).toBe(false);
+		expect(JSON.parse(await readFile(manifestPath, "utf8")).genId).toBe(oldManifest.genId);
+		expect(await Bun.file(join(layout.brokerProvisionDir, "journal.json")).exists()).toBe(false);
+		expect(await lstat(stagedDir).catch(() => undefined)).toBeUndefined();
+		expect(await lstat(prevDir).catch(() => undefined)).toBeUndefined();
 	});
 	test("moving the old WAL sidecar and recovering restores its original database pair", async () => {
 		const f = await fixture();
@@ -752,6 +980,812 @@ describe("broker agent allowlist provisioning", () => {
 			} finally {
 				await lease.release();
 			}
+		}
+	});
+
+	test("rotating OAuth credentials are filtered out during provision", async () => {
+		const f = await fixture();
+		// Create a source agent.db with rotating OAuth credentials
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("DELETE FROM auth_credentials").run();
+		// Add a rotating OAuth provider credential (anthropic)
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "anthropic-token");
+		// Add another rotating OAuth provider credential (openai-codex)
+		sourceDb
+			.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+			.run("openai-codex", "openai-codex-token");
+		// GitLab Duo OAuth refresh replaces and invalidates the previous token pair too.
+		sourceDb
+			.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+			.run("gitlab-duo", "gitlab-duo-token");
+		// Add a non-rotating credential (should be kept)
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
+		sourceDb.close();
+
+		const filtered: string[] = [];
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				mode: "force",
+				lease,
+				onFilteredCredentials: (providers) => filtered.push(...providers),
+			});
+		} finally {
+			await lease.release();
+		}
+
+		// Verify that rotating OAuth credentials were filtered
+		expect(filtered.sort()).toEqual(["anthropic", "gitlab-duo", "openai-codex"]);
+
+		// Verify the broker agent.db does not contain the filtered credentials
+		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			const anthropic = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'anthropic'").get() as
+				| { token: unknown }
+				| undefined;
+			const openaiCodex = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'openai-codex'").get() as
+				| { token: unknown }
+				| undefined;
+			const gitlabDuo = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'gitlab-duo'").get() as
+				| { token: unknown }
+				| undefined;
+			const github = brokerDb.query("SELECT token FROM auth_credentials WHERE provider = 'github'").get() as
+				| { token: unknown }
+				| undefined;
+
+			expect(anthropic).toBeNull();
+			expect(openaiCodex).toBeNull();
+			expect(gitlabDuo).toBeNull();
+			expect(github?.token).toBe("github-token");
+		} finally {
+			brokerDb.close();
+		}
+	});
+
+	test("re-provision keeps the broker's own OAuth login without clobbering operator rows (gjc schema)", async () => {
+		const f = await fixture();
+		const schema =
+			"DROP TABLE auth_credentials; CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);";
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.exec(schema);
+		const insert = "INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (?, ?, ?, ?)";
+		sourceDb.query(insert).run(1, "anthropic", "api_key", "operator-anthropic-key");
+		sourceDb.query(insert).run(2, "anthropic", "oauth", "operator-anthropic-oauth");
+		sourceDb.query(insert).run(3, "github", "api_key", "operator-github-key");
+		sourceDb.close();
+
+		const provision = async () => {
+			const lease = await acquireLease(f.home, "broker");
+			try {
+				return await provisionBrokerAgent({
+					home: f.home,
+					agentDir: f.agentDir,
+					source: f.source,
+					mode: "force",
+					lease,
+				});
+			} finally {
+				await lease.release();
+			}
+		};
+		const rows = () => {
+			const db = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+			try {
+				return db
+					.query(
+						"SELECT provider, credential_type, data FROM auth_credentials ORDER BY provider, credential_type, data",
+					)
+					.all();
+			} finally {
+				db.close();
+			}
+		};
+		const { brokerAgentDrift } = await import("../src/broker-agent/drift");
+		const agentDbState = async () =>
+			(await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source })).entries.find(
+				(entry) => entry.name === "agent.db",
+			)?.state;
+
+		await provision();
+		expect(rows()).toEqual([
+			{ provider: "anthropic", credential_type: "api_key", data: "operator-anthropic-key" },
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+
+		// The broker logs in on its own after provisioning.
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		brokerDb
+			.query("INSERT INTO auth_credentials (provider, credential_type, data) VALUES (?, ?, ?)")
+			.run("anthropic", "oauth", "broker-anthropic-oauth");
+		const brokerRowId = (brokerDb.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id;
+		brokerDb.close();
+		expect(await agentDbState()).toBe("in_sync");
+
+		// Token rotation in either store is not drift.
+		const rotated = new Database(join(f.agentDir, "agent.db"));
+		rotated
+			.query("UPDATE auth_credentials SET data = 'broker-anthropic-oauth-rotated' WHERE credential_type = 'oauth'")
+			.run();
+		rotated.close();
+		const operator = new Database(join(f.source, "agent.db"));
+		operator
+			.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE credential_type = 'oauth'")
+			.run();
+		operator.close();
+		expect(await agentDbState()).toBe("in_sync");
+
+		// The operator adds a credential whose rowid equals the broker's login row.
+		const added = new Database(join(f.source, "agent.db"));
+		added.query(insert).run(brokerRowId, "openrouter", "api_key", "operator-openrouter-key");
+		added.close();
+		expect(await agentDbState()).toBe("source_changed");
+
+		await provision();
+		expect(rows()).toEqual([
+			{ provider: "anthropic", credential_type: "api_key", data: "operator-anthropic-key" },
+			{ provider: "anthropic", credential_type: "oauth", data: "broker-anthropic-oauth-rotated" },
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+			{ provider: "openrouter", credential_type: "api_key", data: "operator-openrouter-key" },
+		]);
+		expect(await agentDbState()).toBe("in_sync");
+	});
+
+	test("drift is in_sync right after filtered provision", async () => {
+		const f = await fixture();
+		// Create a source agent.db with rotating OAuth credentials
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("DELETE FROM auth_credentials").run();
+		// Add a rotating OAuth provider credential (anthropic)
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "anthropic-token");
+		// Add a non-rotating credential (should be kept)
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
+		sourceDb.close();
+
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			// Provision the broker
+			await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				mode: "force",
+				lease,
+			});
+
+			// Check drift - should be in_sync
+			const { brokerAgentDrift } = await import("../src/broker-agent/drift");
+			const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+			const agentDbEntry = drift.entries.find((e: any) => e.name === "agent.db");
+			expect(agentDbEntry?.state).toBe("in_sync");
+		} finally {
+			await lease.release();
+		}
+	});
+
+	test("type-less legacy schema token rotation remains in_sync and needs no update", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("DELETE FROM auth_credentials").run();
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "anthropic-token");
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
+		sourceDb.close();
+
+		await provision(f, "force");
+		const state = async () =>
+			(await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source })).entries.find(
+				(entry) => entry.name === "agent.db",
+			)?.state;
+		expect(await state()).toBe("in_sync");
+
+		const rotated = new Database(join(f.source, "agent.db"));
+		rotated.query("UPDATE auth_credentials SET token = 'anthropic-token-rotated' WHERE provider = 'anthropic'").run();
+		rotated.close();
+
+		expect(await state()).toBe("in_sync");
+		expect((await provision(f, "update")).status).toBe("nothing_to_do");
+		const brokerDb = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+		try {
+			expect(brokerDb.query("SELECT provider, token FROM auth_credentials ORDER BY provider").all()).toEqual([
+				{ provider: "github", token: "github-token" },
+			]);
+		} finally {
+			brokerDb.close();
+		}
+	});
+
+	test("update with unchanged source returns nothing_to_do", async () => {
+		const f = await fixture();
+		// Create a source agent.db
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("DELETE FROM auth_credentials").run();
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
+		sourceDb.close();
+
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			// First provision
+			const result1 = await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				mode: "force",
+				lease,
+			});
+			expect(result1.status).toBe("ok");
+
+			// Second provision with update mode, source unchanged
+			const result2 = await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				mode: "update",
+				lease,
+			});
+			expect(result2.status).toBe("nothing_to_do");
+		} finally {
+			await lease.release();
+		}
+	});
+
+	test.each([
+		"update",
+		"force",
+	] as const)("legacy full-copy rotating OAuth rows are discarded during %s provisioning", async (mode) => {
+		const f = await fixture();
+		await seedLegacyProvision(f, { brokerLogin: true });
+
+		const result = await provision(f, mode);
+		expect(result.status).toBe("ok");
+		// Version 2 manifests have no durable per-row provenance, so even a row absent from
+		// the current operator source (the broker-added openai-codex login here) is ambiguous
+		// with a stale copied operator row and must be re-authenticated by the broker.
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth",
+		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("legacy v2 migration removes the replaced credential database and sidecars from the retained previous generation", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const marker = join(f.root, "legacy-writer.ready");
+		const writerScript = `
+			import { writeFileSync } from "node:fs";
+			import { Database } from "bun:sqlite";
+			const db = new Database(${JSON.stringify(join(f.agentDir, "agent.db"))});
+			db.exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;");
+			db.query("UPDATE auth_credentials SET data = 'stale-copied-oauth-with-wal' WHERE provider = 'anthropic'").run();
+			writeFileSync(${JSON.stringify(marker)}, "ready");
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+		`;
+		const writer = Bun.spawn([process.execPath, "--eval", writerScript], {
+			stdout: "pipe",
+			stderr: "pipe",
+			stdin: "ignore",
+		});
+		processes.push(writer);
+		await waitForFile(marker);
+		writer.kill("SIGKILL");
+		await writer.exited;
+		expect(await fileDigest(join(f.agentDir, "agent.db-wal"))).toBeDefined();
+		expect(await fileDigest(join(f.agentDir, "agent.db-shm"))).toBeDefined();
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		const previousDir = join(homeLayout(f.home).brokerProvisionDir, "previous");
+		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm", "agent.db-journal"])
+			expect(await Bun.file(join(previousDir, name)).exists()).toBe(false);
+		expect((await readdir(previousDir)).filter((name) => name.startsWith("agent.db"))).toEqual([]);
+		expect(await Bun.file(join(f.agentDir, "agent.db-wal")).exists()).toBe(false);
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+	});
+
+	test.each([
+		["rotated", "force"],
+		["deleted", "force"],
+		["rotated", "update"],
+		["deleted", "update"],
+	] as const)("absent manifest discards a stale copied OAuth row after %s source credential during %s", async (change, mode) => {
+		const f = await fixture();
+		await seedLegacyProvision(f, { brokerLogin: true });
+		await rm(homeLayout(f.home).brokerProvisionManifest);
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			if (change === "rotated") {
+				sourceDb
+					.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE provider = 'anthropic'")
+					.run();
+			} else {
+				sourceDb.query("DELETE FROM auth_credentials WHERE provider = 'anthropic'").run();
+			}
+		} finally {
+			sourceDb.close();
+		}
+
+		const result = await provision(f, mode);
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("legacy v2 migration discards a stale copied OAuth row after broker divergence and operator rotation", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		// The broker database diverged from the legacy full-copy fingerprint (for example through
+		// a broker-side OAuth refresh), and the operator rotated or deleted its source row.
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb.query("UPDATE auth_credentials SET data = 'stale-rotated-copy' WHERE provider = 'anthropic'").run();
+		} finally {
+			brokerDb.close();
+		}
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE provider = 'anthropic'")
+				.run();
+		} finally {
+			sourceDb.close();
+		}
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth-rotated",
+		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("legacy v2 migration discards a stale copied OAuth row deleted from the operator source", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb.query("UPDATE auth_credentials SET data = 'stale-rotated-copy' WHERE provider = 'anthropic'").run();
+		} finally {
+			brokerDb.close();
+		}
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.query("DELETE FROM auth_credentials WHERE provider = 'anthropic'").run();
+		} finally {
+			sourceDb.close();
+		}
+
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const result = await provision(f, "update");
+			expect(result.status).toBe("ok");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			expect(line).toContain("gjc auth-broker login <provider>");
+		} finally {
+			warn.mockRestore();
+		}
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(manifest.filteredProviders).toEqual(["anthropic"]);
+		expect(manifest.filteredProvidersNotified).toBe(true);
+	});
+
+	test("update replacing the manifest preserves a recovered pending credential notice", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("anthropic", "anthropic-token");
+		sourceDb.close();
+		await provision(f, "force");
+		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+		const first = JSON.parse(await readFile(manifestPath, "utf8")) as {
+			genId: string;
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(first.filteredProviders).toEqual(["anthropic"]);
+		expect(first.filteredProvidersNotified).toBe(true);
+		// Simulate an unacknowledged notice that recovery observes before this update replaces
+		// the manifest after a non-database allowlisted file changes.
+		await writeFile(manifestPath, `${JSON.stringify({ ...first, filteredProvidersNotified: false }, null, 2)}\n`, {
+			mode: 0o600,
+		});
+		await writeFile(join(f.source, "models.yml"), "model: replacement\n");
+
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const result = await provision(f, "update");
+			expect(result.status).toBe("ok");
+			expect(result.genId).not.toBe(first.genId);
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			const replacement = JSON.parse(await readFile(manifestPath, "utf8")) as {
+				genId: string;
+				filteredProviders?: string[];
+				filteredProvidersNotified?: boolean;
+			};
+			expect(replacement.genId).not.toBe(first.genId);
+			expect(replacement.filteredProviders).toEqual(["anthropic"]);
+			expect(replacement.filteredProvidersNotified).toBe(true);
+			const next = await provision(f, "update");
+			expect(next.status).toBe("nothing_to_do");
+		} finally {
+			warn.mockRestore();
+		}
+	});
+
+	test("update migrates an unchanged legacy source/copy pair", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const before = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(before.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+	});
+
+	test("legacy v2 manifest source-only credential change is recognized and resynchronized by update", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f);
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query(
+					"UPDATE auth_credentials SET data = 'operator-github-key-v2' WHERE provider = 'github' AND credential_type = 'api_key'",
+				)
+				.run();
+		} finally {
+			sourceDb.close();
+		}
+
+		const before = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(before.entries.find((entry) => entry.name === "agent.db")?.state).toBe("source_changed");
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key-v2" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const after = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(after.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("force re-provision keeps broker-side anthropic row", async () => {
+		const f = await fixture();
+		// Create a source agent.db with only non-rotating credential
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		sourceDb.query("DELETE FROM auth_credentials").run();
+		sourceDb.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)").run("github", "github-token");
+		sourceDb.close();
+
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			// First provision
+			await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				mode: "force",
+				lease,
+			});
+
+			// Manually add anthropic credential to broker agent.db (broker logs in separately)
+			const brokerDb = new Database(join(f.agentDir, "agent.db"));
+			brokerDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "broker-anthropic-token");
+			brokerDb.close();
+
+			// Force re-provision
+			await provisionBrokerAgent({
+				home: f.home,
+				agentDir: f.agentDir,
+				source: f.source,
+				mode: "force",
+				lease,
+			});
+
+			// Verify broker's anthropic row is still there
+			const brokerDb2 = new Database(join(f.agentDir, "agent.db"), { readonly: true });
+			try {
+				const anthropic = brokerDb2.query("SELECT token FROM auth_credentials WHERE provider = 'anthropic'").get() as
+					| { token: unknown }
+					| undefined;
+				expect(anthropic?.token).toBe("broker-anthropic-token");
+			} finally {
+				brokerDb2.close();
+			}
+		} finally {
+			await lease.release();
+		}
+	});
+
+	test("legacy v2 migration discards a broker-refreshed GitLab Duo credential instead of restoring the revoked source copy", async () => {
+		const f = await fixture();
+		await seedLegacyProvision(f, { oauthProvider: "gitlab-duo", oauthToken: "operator-gitlab-duo-oauth" });
+		// The broker refreshed its copied GitLab Duo token; the idle operator source still holds the revoked original.
+		const brokerDb = new Database(join(f.agentDir, "agent.db"));
+		try {
+			brokerDb
+				.query("UPDATE auth_credentials SET data = 'broker-refreshed-gitlab-duo-oauth' WHERE provider = 'gitlab-duo'")
+				.run();
+		} finally {
+			brokerDb.close();
+		}
+
+		const result = await provision(f, "update");
+		expect(result.status).toBe("ok");
+		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "gitlab-duo",
+			credential_type: "oauth",
+			data: "operator-gitlab-duo-oauth",
+		});
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+		};
+		expect(manifest.version).toBe(3);
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: f.agentDir, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("provisioning fails closed when a source trigger suppresses rotating OAuth deletion", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.exec(`
+				DROP TABLE auth_credentials;
+				CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);
+				CREATE TRIGGER suppress_oauth_delete BEFORE DELETE ON auth_credentials
+				WHEN OLD.provider = 'anthropic' AND OLD.credential_type = 'oauth'
+				BEGIN SELECT RAISE(IGNORE); END;
+				INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (1, 'github', 'api_key', 'operator-github-key');
+				INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (2, 'anthropic', 'oauth', 'operator-anthropic-oauth');
+			`);
+		} finally {
+			sourceDb.close();
+		}
+
+		await expect(provision(f, "force")).rejects.toMatchObject({ code: "broker_agent_failed_restored" });
+		expect(await Bun.file(homeLayout(f.home).brokerProvisionManifest).exists()).toBe(false);
+		expect(await Bun.file(join(f.agentDir, "agent.db")).exists()).toBe(false);
+		expect(credentialRows(join(f.source, "agent.db"))).toContainEqual({
+			provider: "anthropic",
+			credential_type: "oauth",
+			data: "operator-anthropic-oauth",
+		});
+	});
+
+	test.each([
+		"rotated",
+		"deleted",
+	] as const)("v3 manifest for another target does not preserve rotating OAuth rows after source credential %s", async (change) => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.exec(`
+					DROP TABLE auth_credentials;
+					CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (1, 'github', 'api_key', 'operator-github-key');
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (2, 'anthropic', 'oauth', 'operator-anthropic-oauth');
+				`);
+		} finally {
+			sourceDb.close();
+		}
+		await provision(f, "force");
+		const targetB = join(f.root, "broker-target-b");
+		await mkdir(targetB, { recursive: true, mode: 0o700 });
+		const legacyDb = new Database(join(targetB, "agent.db"));
+		try {
+			legacyDb.exec(`
+					CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY AUTOINCREMENT, provider TEXT NOT NULL, credential_type TEXT NOT NULL, data TEXT NOT NULL, identity_key TEXT DEFAULT NULL, revision INTEGER NOT NULL DEFAULT 1);
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (1, 'github', 'api_key', 'operator-github-key');
+					INSERT INTO auth_credentials (id, provider, credential_type, data) VALUES (2, 'anthropic', 'oauth', 'legacy-stale-copied-oauth');
+				`);
+		} finally {
+			legacyDb.close();
+		}
+		const changedSourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			if (change === "rotated") {
+				changedSourceDb
+					.query("UPDATE auth_credentials SET data = 'operator-anthropic-oauth-rotated' WHERE provider = 'anthropic'")
+					.run();
+			} else {
+				changedSourceDb.query("DELETE FROM auth_credentials WHERE provider = 'anthropic'").run();
+			}
+		} finally {
+			changedSourceDb.close();
+		}
+
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			const result = await provisionBrokerAgent({
+				home: f.home,
+				agentDir: targetB,
+				source: f.source,
+				mode: "force",
+				lease,
+			});
+			expect(result.status).toBe("ok");
+		} finally {
+			await lease.release();
+		}
+		expect(credentialRows(join(targetB, "agent.db"))).toEqual([
+			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
+		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			version: number;
+			agentDir: string;
+		};
+		expect(manifest.version).toBe(3);
+		expect(manifest.agentDir).toBe(await realpath(targetB));
+		const drift = await brokerAgentDrift({ home: f.home, agentDir: targetB, source: f.source });
+		expect(drift.entries.find((entry) => entry.name === "agent.db")?.state).toBe("in_sync");
+	});
+
+	test("filtering warning points to the GJC login command and broker agent directory override", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb.query("DELETE FROM auth_credentials").run();
+			sourceDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "anthropic-token");
+		} finally {
+			sourceDb.close();
+		}
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			await provision(f, "force");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("gjc auth-broker login <provider>");
+			expect(line).toContain(`GJC_CODING_AGENT_DIR='${f.agentDir}'`);
+			expect(line).not.toContain("not yet supported");
+		} finally {
+			warn.mockRestore();
+		}
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(manifest.filteredProviders).toEqual(["anthropic"]);
+		expect(manifest.filteredProvidersNotified).toBe(true);
+	});
+	test("recovery replays a persisted credential notice after a crash at manifest commit", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "anthropic-token");
+		} finally {
+			sourceDb.close();
+		}
+		const child = await runProvisionCrash(f, join(f.root, "after-manifest.marker"), "after_manifest");
+		child.kill("SIGKILL");
+		await child.exited;
+		expect(child.signalCode).toBe("SIGKILL");
+		const layout = homeLayout(f.home);
+		const journalPath = join(layout.brokerProvisionDir, "journal.json");
+		expect(await Bun.file(journalPath).exists()).toBe(true);
+		const before = JSON.parse(await readFile(layout.brokerProvisionManifest, "utf8")) as {
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(before.filteredProviders).toEqual(["anthropic"]);
+		expect(before.filteredProvidersNotified).toBe(false);
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("finished");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			expect(line).toContain(`GJC_CODING_AGENT_DIR='${f.agentDir}'`);
+			const after = JSON.parse(await readFile(layout.brokerProvisionManifest, "utf8")) as {
+				filteredProvidersNotified?: boolean;
+			};
+			expect(after.filteredProvidersNotified).toBe(true);
+			const calls = warn.mock.calls.length;
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("none");
+			expect(warn.mock.calls.length).toBe(calls);
+		} finally {
+			warn.mockRestore();
+			await lease.release();
+		}
+	});
+	test("recovery replays a persisted credential notice when the journal was already finished", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "anthropic-token");
+		} finally {
+			sourceDb.close();
+		}
+		const child = await runProvisionCrash(f, join(f.root, "finished-journal.marker"), "after_manifest");
+		child.kill("SIGKILL");
+		await child.exited;
+		expect(child.signalCode).toBe("SIGKILL");
+		const layout = homeLayout(f.home);
+		await rm(join(layout.brokerProvisionDir, "journal.json"));
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("none");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			expect(line).toContain("gjc auth-broker login <provider>");
+			const after = JSON.parse(await readFile(layout.brokerProvisionManifest, "utf8")) as {
+				filteredProvidersNotified?: boolean;
+			};
+			expect(after.filteredProvidersNotified).toBe(true);
+		} finally {
+			warn.mockRestore();
+			await lease.release();
 		}
 	});
 });

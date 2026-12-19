@@ -35,6 +35,10 @@ async function exercisePublication(options: {
 	replaceLegacyTarget?: boolean;
 }) {
 	const { publication, hasOwner, hasReportTo, silent, reopen } = options;
+	// A record without publication falls back to channelTarget; this add form omits
+	// reportTo, so the channel-following default reports internally to that channel.
+	const legacyChannelTarget = options.legacyRecord && publication.kind === "target" ? publication.target : undefined;
+	const expectedReportTo = hasReportTo ? internal : legacyChannelTarget?.origin;
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-monitor-publication-"));
 	const path = join(home, "gateway.db");
 	let database = await Store.open(path);
@@ -48,8 +52,8 @@ async function exercisePublication(options: {
 			burstPolicy: "serialize",
 			...(options.replaceLegacyTarget
 				? { channelTarget: { origin: owner, mentionUserIds: ["345678901234567890"] } }
-				: options.legacyRecord && publication.kind === "target"
-					? { channelTarget: publication.target }
+				: legacyChannelTarget
+					? { channelTarget: legacyChannelTarget }
 					: { publication }),
 			...(hasReportTo ? { reportTo: internal } : {}),
 		});
@@ -114,27 +118,30 @@ async function exercisePublication(options: {
 			expect(JSON.parse(ledger[0].payload_json)).toEqual(delivered[0]);
 		}
 
-		if (hasReportTo && !silent) {
-			const report = database.inbox.pendingOldest(originKey(internal));
+		const reportTarget = silent ? undefined : expectedReportTo;
+		if (reportTarget) {
+			const report = database.inbox.pendingOldest(originKey(reportTarget));
 			expect(report).toMatchObject({
 				message_id: `monitor-report:${eventId}`,
 				source: "lane_report",
-				origin_key: originKey(internal),
-				origin_ref_json: JSON.stringify(internal),
+				origin_key: originKey(reportTarget),
+				origin_ref_json: JSON.stringify(reportTarget),
 				state: "pending",
 			});
 			expect(report?.body).toBe(
 				`Monitor "publication-watch" result for publication.completed (${eventId}):\n\n${note}`,
 			);
-			expect(notifications).toEqual([originKey(internal)]);
+			expect(notifications).toEqual([originKey(reportTarget)]);
 		} else {
 			expect(database.inbox.pendingByOrigin()).toEqual([]);
 			expect(notifications).toEqual([]);
 		}
-		expect(database.inbox.pendingOldest(originKey(owner))).toBeUndefined();
-		expect(database.inbox.pendingOldest(originKey(external))).toBeUndefined();
+		for (const origin of [owner, external, internal]) {
+			if (reportTarget && originKey(origin) === originKey(reportTarget)) continue;
+			expect(database.inbox.pendingOldest(originKey(origin))).toBeUndefined();
+		}
 		expect(registry.get(monitor.monitorId)?.publication).toEqual(options.legacyRecord ? undefined : publication);
-		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(hasReportTo ? internal : undefined);
+		expect(registry.get(monitor.monitorId)?.reportTo).toEqual(expectedReportTo);
 	} finally {
 		await propagator?.drain();
 		database.close();

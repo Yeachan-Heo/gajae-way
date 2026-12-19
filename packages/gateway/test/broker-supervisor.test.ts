@@ -6,6 +6,7 @@ import {
 	type BrokerDiscovery,
 	brokerHealthArgs,
 	GJC_ATTACH_ONLY_ENV,
+	GjcCliOutputLimitError,
 	GjcCommandQueueTimeoutError,
 	GlobalGjcClient,
 	HEALTH_PROBE_SESSION_ID,
@@ -722,9 +723,29 @@ test("a saturated CLI pool times out only the queued call and never marks the br
 	hold = true;
 	const commands = Array.from({ length: 4 }, () => value.cli(["sdk", "session", "list"], { timeoutMs: 500 }));
 	await eventually(() => active === 4);
-	await expect(value.cli(["sdk", "session", "list"], { timeoutMs: 5 })).rejects.toBeInstanceOf(
-		GjcCommandQueueTimeoutError,
-	);
+	const queued = value
+		.cli(["sdk", "request", "--op", "session.create", "--args", '{"text":"private-prompt"}'], {
+			timeoutMs: 500,
+			queueTimeoutMs: 5,
+		})
+		.catch((error: unknown) => error);
+	// Delay timer handling beyond its budget to distinguish actual waiting from the timeout setting.
+	const blockUntil = Date.now() + 40;
+	while (Date.now() < blockUntil) {}
+	const timeout = await queued;
+	expect(timeout).toBeInstanceOf(GjcCommandQueueTimeoutError);
+	if (!(timeout instanceof GjcCommandQueueTimeoutError)) throw new Error("expected queue timeout");
+	expect(timeout.timeoutMs).toBe(5);
+	expect(timeout.timeoutMs).not.toBe(500);
+	expect(timeout.queueWaitMs).toBeGreaterThanOrEqual(40);
+	expect(timeout.message).toContain("gjc command queue timed out after 5ms (local CLI pool saturated)");
+	expect(timeout.message).toContain(`queueWaitMs=${timeout.queueWaitMs}`);
+	expect(timeout.cliSubcommand).toBe("sdk request");
+	expect(timeout.operation).toBe("session.create");
+	expect(timeout.message).toContain('cliSubcommand="sdk request"');
+	expect(timeout.message).not.toContain("--args");
+	expect(timeout.message).not.toContain("private-prompt");
+	expect(timeout.message).not.toContain("--agent-dir");
 	expect(value.isAvailable).toBe(true);
 	expect(outages).toEqual([]);
 	hold = false;
@@ -1027,6 +1048,57 @@ test("session payload values equal to --json are preserved while output mode is 
 	expect(invocation).toEqual([...cursorArgs, "--json", "--agent-dir", value.agentDir]);
 	expect(() => value.cli(["sdk", "session", "list", "--json", "--json"])).toThrow("duplicate --json flags");
 	expect(() => value.cli(["sdk", "session", "list", "--", "--json"])).toThrow("option delimiters");
+});
+
+test("bounded CLI output stops the child while consuming stdout beyond the byte ceiling", async () => {
+	const chunk = new Uint8Array(1024).fill(65);
+	let pulls = 0;
+	let killed = false;
+	let finish = (_code: number) => {};
+	const exited = new Promise<number>((resolve) => {
+		finish = resolve;
+	});
+	const stdout = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulls++;
+			controller.enqueue(chunk);
+		},
+	});
+	const spawn = (() => ({
+		exited,
+		stdout,
+		stderr: new ReadableStream(),
+		kill() {
+			killed = true;
+			finish(0);
+		},
+	})) as unknown as SpawnFn;
+	const value = client({ spawn, command: undefined });
+	await value.start();
+	try {
+		await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 4_096 })).rejects.toBeInstanceOf(
+			GjcCliOutputLimitError,
+		);
+		expect(killed).toBe(true);
+		// Reading stops at the first chunk over the ceiling instead of draining the stream.
+		expect(pulls).toBeLessThanOrEqual(6);
+	} finally {
+		await value.stop();
+	}
+});
+
+test("injected CLI runner receives the stdout ceiling and oversized returns still fail", async () => {
+	const seen: Array<{ readonly maxStdoutBytes?: number }> = [];
+	const value = client({
+		command: async (_args, options) => {
+			seen.push({ ...(options?.maxStdoutBytes === undefined ? {} : { maxStdoutBytes: options.maxStdoutBytes }) });
+			return { exitCode: 0, stdout: "A".repeat(64), stderr: "" };
+		},
+	});
+	await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 32 })).rejects.toBeInstanceOf(
+		GjcCliOutputLimitError,
+	);
+	expect(seen).toEqual([{ maxStdoutBytes: 32 }]);
 });
 
 test("relay stdout and stderr are decoded independently: a multibyte character split across stdout chunks survives interleaved stderr and stderr EOF", async () => {
