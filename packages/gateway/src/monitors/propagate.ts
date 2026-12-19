@@ -49,6 +49,8 @@ import {
 	RelayHelloError,
 	RelayRefusedError,
 } from "../orchestrator/tail-runner";
+import { checkKanaGuard, conversationLanguageInstruction } from "../server/language-guard";
+import { LocalizationResolver } from "../server/localization";
 import { BrokerAuthorityError, type Store } from "../store";
 import { isBrokerPromptBusyRefusal } from "../store/groups/bindings";
 import {
@@ -159,11 +161,13 @@ export function buildMonitorAuthoringPrompt(input: {
 	readonly guidance?: string;
 	readonly procedure?: string;
 	readonly digest?: string;
+	readonly languageInstruction?: string;
 	readonly events: readonly { readonly eventId: string; readonly eventType: string; readonly payload: unknown }[];
 	readonly changeOnlyPolicy?: boolean;
 }): string {
 	const lines = [MONITOR_AUTHORING_HEADER];
 	if (input.guidance) lines.push(`Task: ${input.guidance}`);
+	if (input.languageInstruction) lines.push(input.languageInstruction);
 	if (input.procedure) lines.push(input.procedure);
 	if (input.digest) lines.push(input.digest);
 	lines.push(MONITOR_AUTHORING_REPORT_RULE);
@@ -457,6 +461,7 @@ export class MonitorPropagator {
 	readonly #memoryDebloat: { readonly root: string; readonly thresholdBytes: number } | undefined;
 	#model: GjcModelSelection | undefined;
 	readonly #serviceTier: GjcServiceTier | undefined;
+	readonly #localization: LocalizationResolver;
 	readonly #appliedModels = new Map<string, string>();
 	readonly #appliedServiceTiers = new Map<string, GjcServiceTier>();
 	/**
@@ -507,6 +512,8 @@ export class MonitorPropagator {
 		/** Model/preset and request tier applied to dedicated monitor authoring sessions. */
 		model?: GjcModelSelection;
 		serviceTier?: GjcServiceTier;
+		/** Resolves report-to conversation language for authoring prompt directives. */
+		localizationResolver?: LocalizationResolver;
 		/** Injectable clock for deterministic lease expiry/renewal in tests. */
 		now?: () => number;
 		/**
@@ -539,6 +546,7 @@ export class MonitorPropagator {
 		this.#sweep = options.sweep ?? new SweepLimiter();
 		this.#model = options.model;
 		this.#serviceTier = options.serviceTier;
+		this.#localization = options.localizationResolver ?? new LocalizationResolver("en");
 		this.#registry = options.registry;
 		this.#sessionPort = options.sessionPort;
 		this.#memory = options.memory;
@@ -2051,8 +2059,15 @@ export class MonitorPropagator {
 								this.#database.monitors.eventFencedSetProcedure(tx, row.event_id, leaseId, versionsJson, now());
 						});
 					}
+					const languageTarget = monitor.reportTo ?? resolvePublicationTarget(monitor, this.#ownerTarget)?.origin;
+					const languageInstruction = languageTarget
+						? conversationLanguageInstruction(
+								this.#localization.resolveLocale(this.#database.inbox.latestHumanBody(originKey(languageTarget))),
+							)
+						: undefined;
 					const prompt = buildMonitorAuthoringPrompt({
 						guidance,
+						languageInstruction,
 						procedure: procedure.prompt,
 						digest,
 						changeOnlyPolicy: monitor.changeOnlyPolicy,
@@ -2614,6 +2629,8 @@ export class MonitorPropagator {
 						const audience = originKey(origin);
 						const suppressed = new Set<string>();
 						const preparedAt = this.#now();
+						const lastHumanMessage = this.#database.inbox.latestHumanBody(audience);
+						const targetLanguage = this.#localization.resolveLocale(lastHumanMessage);
 						const payload = this.#database.transaction((tx) => {
 							for (const { event_id: eventId } of fenced) {
 								this.#database.core.assertNotQuarantined("monitor", eventId);
@@ -2641,7 +2658,23 @@ export class MonitorPropagator {
 								}
 							}
 							if (!notes.length) return;
-							const message = monitorDelivery(target, origin, batchId, deliveryId, notes.join("\n"));
+							const safeNotes: string[] = [];
+							let withheldNotes = 0;
+							for (const note of notes) {
+								const violation = checkKanaGuard(note, targetLanguage);
+								if (violation) {
+									withheldNotes++;
+									console.error(
+										`monitor language guard withheld note monitor=${monitor.monitorId} target=${audience} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+									);
+									continue;
+								}
+								safeNotes.push(note);
+							}
+							if (withheldNotes > 0) {
+								safeNotes.push(this.#localization.render("reply.withheld.language", undefined, lastHumanMessage));
+							}
+							const message = monitorDelivery(target, origin, batchId, deliveryId, safeNotes.join("\n"));
 							const admitted = this.#database.outbox.enqueue(
 								tx,
 								{
@@ -4068,7 +4101,16 @@ export class MonitorPropagator {
 						this.#database.monitors.eventUpdate(tx, eventId, terminalStage);
 						return false;
 					}
-					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, storedOutput);
+					const lastHumanMessage = this.#database.inbox.latestHumanBody(originKey(target.origin));
+					const violation = checkKanaGuard(storedOutput, this.#localization.resolveLocale(lastHumanMessage));
+					let deliveredOutput = storedOutput;
+					if (violation) {
+						console.error(
+							`monitor language guard withheld note monitor=${monitor.monitorId} target=${originKey(target.origin)} kana=${violation.kanaCount}/${violation.letterCount} ratio=${violation.kanaRatio.toFixed(3)}`,
+						);
+						deliveredOutput = this.#localization.render("reply.withheld.language", undefined, lastHumanMessage);
+					}
+					recovered = monitorDelivery(target, target.origin, batchId, deliveryId, deliveredOutput);
 					this.#database.outbox.enqueue(
 						tx,
 						{

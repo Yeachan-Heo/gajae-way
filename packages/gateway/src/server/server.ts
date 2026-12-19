@@ -192,6 +192,7 @@ import {
 } from "./handoff";
 import { skipWhileInFlight } from "./in-flight";
 import { InterimSpeechGate } from "./interim-speech";
+import { checkKanaGuard, conversationLanguageInstruction, languageRewriteDirectiveMetaKey } from "./language-guard";
 import { isLegacyTerminalFallbackNotice } from "./localization";
 import {
 	applyModelCommand,
@@ -1338,6 +1339,7 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 		contextFailureRollThreshold: options.config.monitorContextFailureRollThreshold,
 		model: options.config.model,
 		serviceTier: options.config.serviceTier,
+		localizationResolver: personaSessions.localizationResolver,
 		repo: workspace,
 		memoryDebloat: {
 			root: memoryRoot(options.config.home),
@@ -4232,6 +4234,8 @@ async function createInboundTurnLifecycle(
 	const turnId = context?.turnId ?? crypto.randomUUID();
 	const voiceTurn = context?.voice === true;
 	const key = row.origin_key;
+	const conversationLanguage = runtime.personaSessions.conversationLocale(key);
+	const internalLanguageLine = conversationLanguageInstruction(conversationLanguage);
 	const origin = validateOriginRef(JSON.parse(row.origin_ref_json) as typeof LOOPBACK_ORIGIN);
 	const userText = row.body;
 	const promptImages = row.images_json === null ? [] : validatePromptImages(JSON.parse(row.images_json) as unknown);
@@ -4277,7 +4281,7 @@ async function createInboundTurnLifecycle(
 	const agentsMdBaselinePending = input.sentContextIds === undefined && (!hasAgentsMdBaseline || agentsMdChanged);
 	const agentsMdSection = agentsMdChanged ? updatedAgentsMdSection(agentsMdSnapshot) : undefined;
 	const internalTriggerText = () =>
-		row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText);
+		`${row.message_id.startsWith("agent-run/") ? userText : laneReportTriggerText(userText)}\n\n${internalLanguageLine}`;
 	let turnText = laneReport ? internalTriggerText() : userText;
 	let contextMessageIds: readonly string[] = [];
 	let contextOmissionRevision = 0;
@@ -4410,6 +4414,8 @@ async function createInboundTurnLifecycle(
 	if (promptImages.length > 0) {
 		turnText += `\n\n[Current message: ${promptImages.length} native image(s) attached, resized/JPEG-compressed for model input; fine detail may be lost. Images mentioned only in earlier messages are not attached.]`;
 	}
+	const languageRewriteDirective = options.database.core.metaGet(languageRewriteDirectiveMetaKey(key, row.message_id));
+	if (languageRewriteDirective) turnText = `${languageRewriteDirective}\n\n${turnText}`;
 
 	// The bootstrap reads MEMORY.md as-is, and startup fires memory initialization
 	// without awaiting it. An index-policy upgrade (an axis moving from `recent` to
@@ -4821,7 +4827,7 @@ async function createInboundTurnLifecycle(
 		// here and leave only with the final answer, after this conversation's own
 		// parts; post blocks come back as ordinary [POST:] parts.
 		const routed = extractRoutingBlocks(rawMessage);
-		const handoffsAfterDelivery = source === "terminal" ? routed.handoffs : [];
+		let handoffsAfterDelivery = source === "terminal" ? [...routed.handoffs] : [];
 		let message = routed.text;
 		if (!message) {
 			await handOffAll(handoffsAfterDelivery);
@@ -4909,6 +4915,19 @@ async function createInboundTurnLifecycle(
 				await handOffAll(handoffsAfterDelivery);
 				return true;
 			}
+		}
+		// Pre-send language guard: never deliver a Japanese reply into a Korean
+		// conversation. Hold interim speech; for a terminal answer (late/recovered
+		// paths that reached delivery without the actor's rewrite pass) deliver one
+		// visible localized notice instead of silently dropping it.
+		const languageViolation = checkKanaGuard(message, runtime.personaSessions.conversationLocale(key));
+		if (languageViolation) {
+			console.error(
+				`gateway language guard withheld ${source} reply origin=${key} turn=${turnId} kana=${languageViolation.kanaCount}/${languageViolation.letterCount} ratio=${languageViolation.kanaRatio.toFixed(3)}`,
+			);
+			if (source === "interim") return false;
+			handoffsAfterDelivery = [];
+			message = runtime.personaSessions.renderLocalizedNotice("reply.withheld.language", undefined, row, key);
 		}
 		// MEDIA:<path> lines become their own deliveries after the text parts, on
 		// platforms whose upload goes through the ledger. Elsewhere the lines stay in
@@ -5342,15 +5361,23 @@ async function createInboundTurnLifecycle(
 		runtime.readiness.recordSuccess("turn");
 		let threw = false;
 		try {
+			const languageViolation = checkKanaGuard(text, runtime.personaSessions.conversationLocale(key));
+			let finalText = text;
+			if (languageViolation) {
+				console.error(
+					`gateway language guard withheld terminal reply origin=${key} turn=${turnId} kana=${languageViolation.kanaCount}/${languageViolation.letterCount} ratio=${languageViolation.kanaRatio.toFixed(3)}`,
+				);
+				finalText = runtime.personaSessions.renderLocalizedNotice("reply.withheld.language", undefined, row, key);
+			}
 			// A reconnect must not replay a superseded notice after the answer.
 			// Keep slot zero intact: the adapter may already have seen its id.
-			if (terminalPartOffset === 1 && firstTerminalRow && !isLegacyTerminalFallbackNotice(text)) {
+			if (terminalPartOffset === 1 && firstTerminalRow && !isLegacyTerminalFallbackNotice(finalText)) {
 				options.database.transaction((tx) => options.database.outbox.expireSuperseded(tx, firstTerminalId));
 			}
-			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : text;
+			const replyText = deliveredParts.length > 0 ? deliveredParts.join("\n") : finalText;
 			commitFinishedTurn(replyText);
-			applyShutup(text);
-			if (deliveredParts.length === 0 && isSilentOutput(text)) return true;
+			applyShutup(finalText);
+			if (deliveredParts.length === 0 && isSilentOutput(finalText)) return true;
 			// Recovered from the transcript after it already reached the room under
 			// another turn: recorded above, never posted a second time.
 			if (alreadyPosted) return true;
@@ -5361,13 +5388,13 @@ async function createInboundTurnLifecycle(
 						type: "event",
 						event: "chat.message",
 						...(context ? { id: context.requestId } : {}),
-						payload: { turnId, origin, role: "assistant", text, final: true },
+						payload: { turnId, origin, role: "assistant", text: finalText, final: true },
 					});
 				runtime.memory.enqueue({
 					kind: "daily_capture",
 					originRefJson: JSON.stringify(origin),
 					userText,
-					replyText: text,
+					replyText: finalText,
 				});
 				return true;
 			}
@@ -5379,14 +5406,14 @@ async function createInboundTurnLifecycle(
 			// answer for the same trigger finds every slot unowned and posts. The
 			// former "same text → skip" shortcut left that hole whenever the
 			// finalized frame arrived on the tail before onTerminal.
-			const delivered = await deliverAssistantText(text, "terminal");
+			const delivered = await deliverAssistantText(finalText, "terminal");
 			if (deliveredParts.length === 0) {
 				if (reactionTokensSeen)
 					runtime.memory.enqueue({
 						kind: "daily_capture",
 						originRefJson: JSON.stringify(origin),
 						userText: capturedUser,
-						replyText: text,
+						replyText: finalText,
 					});
 				return delivered;
 			}
@@ -5518,6 +5545,7 @@ async function createInboundTurnLifecycle(
 
 	return {
 		text: turnText,
+		conversationLanguage,
 		...(promptImages.length > 0 ? { images: promptImages } : {}),
 		systemPreamble,
 		...(bootstrap?.text ? { sessionBootstrap: bootstrap.text } : {}),

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ChatMessagePayload } from "@gajae-gateway/protocol";
+import { type ChatMessagePayload, originKey } from "@gajae-gateway/protocol";
 import { DeliveryService } from "../src/delivery/delivery";
 import { isAuthoredEchoSuspected } from "../src/monitors/compaction";
 import {
@@ -105,6 +105,53 @@ test("the authoring prompt orders execution before the report, with literal word
 	);
 	expect(lines).toHaveLength(4);
 	expect(prompt).not.toContain("Author monitor events");
+});
+
+test("monitor authoring prompt carries the report conversation language", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-monitor-language-"));
+	try {
+		const database = await Store.open(join(directory, "gateway.db"));
+		const registry = new MonitorRegistry(database);
+		const target = { platform: "discord", kind: "channel", conversationId: "ko-room" } as const;
+		database.transaction((tx) =>
+			database.inbox.enqueue(tx, {
+				messageId: "ko-human",
+				originKey: originKey(target),
+				originRefJson: JSON.stringify(target),
+				body: "한국어로 결과를 보고해 주세요.",
+			}),
+		);
+		const monitor = registry.add({
+			name: "ko-watch",
+			trigger: { kind: "cron", schedule: "*/5 * * * *" },
+			eventTypes: ["deploy.blocked"],
+			reportTo: target,
+		});
+		const prompts: string[] = [];
+		const sessionPort = new ScriptedSessionPort({
+			onSend: (input, scripted) => {
+				prompts.push(input.text);
+				const events = JSON.parse(input.text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+				scripted.complete(input.opRef, JSON.stringify(events.map(({ eventId }) => ({ eventId, note: "보고 완료" }))));
+			},
+		});
+		const pipeline = new MonitorPropagator({
+			database,
+			registry,
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(database),
+			emit: () => {},
+		});
+		pipeline.submit(monitor.monitorId, "deploy.blocked", {});
+		await Bun.sleep(250);
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("Conversation language: Korean (ko)");
+		await pipeline.drain();
+		database.close();
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
 });
 
 test("a monitor's instruction reaches the authoring prompt and survives a store round-trip", async () => {

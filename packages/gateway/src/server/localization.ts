@@ -87,6 +87,8 @@ export const EN_CATALOG: MessageCatalog = {
 		"Moved to {targetLabel}: this work belongs to that conversation, and the follow-up continues there.",
 	"handoff.failure":
 		"Handoff to {target} failed: {reason}. Nothing was sent there; the work stays in this conversation.",
+	"reply.withheld.language":
+		"[Language guard] A reply was withheld because it was not written in the conversation language (Korean). Please ask again if you still need it.",
 };
 
 /** Korean message catalog. */
@@ -117,6 +119,8 @@ export const KO_CATALOG: MessageCatalog = {
 	"handoff.pointer": "{targetLabel}로 이동됨: 이 작업은 해당 대화에 속하고 후속 작업은 그곳에서 계속됩니다.",
 	"handoff.failure":
 		"{target}로의 핸드오프 실패: {reason}. 아무것도 그곳으로 전송되지 않았고 작업은 이 대화에서 유지됩니다.",
+	"reply.withheld.language":
+		"[언어 가드] 응답이 대화 언어(한국어)로 작성되지 않아 전송을 보류했습니다. 필요하면 다시 요청해 주세요.",
 };
 
 /**
@@ -177,6 +181,11 @@ export class LocalizationResolver {
 
 		const detected = detectLanguage(lastHumanMessage);
 		return detected ?? this.#defaultLocale;
+	}
+
+	/** Effective locale for a conversation from its latest human message, falling back to the configured default. */
+	resolveLocale(lastHumanMessage?: string): SupportedLocale {
+		return this.getEffectiveLocale(lastHumanMessage);
 	}
 
 	/** Render a message with optional language detection. */

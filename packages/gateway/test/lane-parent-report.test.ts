@@ -281,6 +281,63 @@ test("AC-A [SILENT] persona answer posts nothing", async () => {
 	expect(chatMessages(f)).toHaveLength(0);
 });
 
+test("Korean conversation internal lane report carries Korean and rewrites a Japanese reply", async () => {
+	const origin: OriginRef = {
+		platform: "discord",
+		kind: "thread",
+		conversationId: "thread-ko",
+		parentId: "channel-ko",
+	};
+	const f = await fixture({
+		ownerTarget: origin,
+		channels: { "channel-ko": { engagement: "open" as const, audience: "all" as const } },
+	});
+	const persona = await startPersonaTurn(f, origin, "ko-human", "안녕하세요. 작업 결과를 알려주세요.");
+	f.port.complete(persona.opRef, "알겠습니다. 진행하겠습니다.");
+	await eventually(
+		() => f.database.inbox.turnRow(persona.opRef),
+		(row) => row?.turn_state === "done",
+		"Korean human turn",
+	);
+	await eventually(
+		() => chatMessages(f),
+		(messages) => messages.length === 1,
+		"Korean human reply",
+	);
+
+	const lane = await startLane(f, "ko-worker", persona.sessionId);
+	await settleLane(f, lane.result.opRef, "bounded result");
+	const sends = await eventually(
+		() => f.port.sends,
+		(items) => items.some((send) => send.text.includes("[Internal report from another Gajae session")),
+		"Korean lane report prompt",
+	);
+	const reportSend = sends.find((send) => send.text.includes("[Internal report from another Gajae session"))!;
+	expect(reportSend.text).toContain("Conversation language: Korean (ko)");
+	expect(reportSend.text).toContain("Do not answer in Japanese");
+
+	f.port.complete(reportSend.opRef, "修正内容と判定結果の独立確認も始めました。目安は5〜10分です。");
+	await eventually(
+		() => f.port.sends,
+		(items) => items.some((send) => send.text.includes("Rewrite that reply now in Korean only")),
+		"Korean rewrite prompt",
+	);
+	const rewrite = f.port.sends.find((send) => send.text.includes("Rewrite that reply now in Korean only"))!;
+	expect(rewrite.text).toContain("Conversation language: Korean (ko)");
+	expect(chatMessages(f)).toHaveLength(1);
+	f.port.complete(rewrite.opRef, "수정 내용과 판정 결과를 확인했고, 5~10분 정도 걸립니다.");
+	await eventually(
+		() => chatMessages(f),
+		(messages) => messages.length === 2,
+		"rewritten Korean reply",
+	);
+	expect(chatMessages(f).map((frame) => frame.payload.text)).toEqual([
+		"알겠습니다. 진행하겠습니다.",
+		"수정 내용과 판정 결과를 확인했고, 5~10분 정도 걸립니다.",
+	]);
+	expect(chatMessages(f).some((frame) => /[\u3040-\u30ff]/.test(frame.payload.text))).toBe(false);
+});
+
 test("AC-C idle persona is woken with one send carrying the internal lane report", async () => {
 	const f = await fixture();
 	const personaSessionId = crypto.randomUUID();

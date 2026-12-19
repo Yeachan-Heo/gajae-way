@@ -46,6 +46,7 @@ import {
 	type TailHandle,
 	TailRunner,
 } from "../src/orchestrator/tail-runner";
+import { languageGuardRetryMetaKey, languageRewriteDirectiveMetaKey } from "../src/server/language-guard";
 import { KO_CATALOG } from "../src/server/localization";
 import { BrokerAuthorityError, Store } from "../src/store";
 import { BROKER_PROMPT_BUSY_REFUSAL } from "../src/store/groups/bindings";
@@ -9248,4 +9249,69 @@ test("a recovered legacy active turn holds steering until its principal can be r
 	await eventually(() => port.sends.length === 2, "follow-up was not dispatched after principal refresh");
 	expect(port.steers).toHaveLength(0);
 	expect(port.sends[1]!.text).toContain("follow up while active");
+});
+
+test("language guard holds a Japanese lane-report reply and requests one Korean rewrite", async () => {
+	const port = new ScriptedSessionPort();
+	const delivered: string[] = [];
+	await harness(port, {
+		terminal: (text) => {
+			delivered.push(text);
+			return true;
+		},
+	});
+	enqueue("ko-human", "안녕하세요. 작업 시작해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "initial human turn did not start");
+	const humanSend = port.sends[0]!;
+	port.complete(humanSend.opRef, "알겠습니다. 진행하겠습니다.");
+	await manager!.tick(KEY);
+	await eventually(
+		() => database!.inbox.turnRow(humanSend.opRef)?.turn_state === "done" && delivered.length === 1,
+		"human turn did not settle",
+	);
+
+	enqueue("lane-report", "[lane child] completed: result", "lane_report");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 2, "lane report turn did not start");
+	const reportSend = port.sends[1]!;
+	port.complete(reportSend.opRef, "修正内容と判定結果の独立確認も始めました。目安は5〜10分です。");
+	await manager!.tick(KEY);
+	await eventually(() => port.sends.length === 3, "rewrite was not requested for the Japanese lane-report reply");
+	expect(delivered).toEqual(["알겠습니다. 진행하겠습니다."]);
+	expect(database!.core.metaGet(languageRewriteDirectiveMetaKey(KEY, "lane-report"))).toContain(
+		"Rewrite that reply now in Korean only",
+	);
+	expect(database!.core.metaGet(languageGuardRetryMetaKey(KEY, "lane-report"))).toBe("1");
+
+	const rewriteSend = port.sends[2]!;
+	port.complete(rewriteSend.opRef, "수정 내용과 판정 결과를 확인했고, 5~10분 정도 걸립니다.");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 2, "rewritten Korean reply was not delivered");
+	expect(delivered[1]).toContain("수정 내용");
+	expect(database!.core.metaGet(languageGuardRetryMetaKey(KEY, "lane-report"))).toBeUndefined();
+	expect(database!.core.metaGet(languageRewriteDirectiveMetaKey(KEY, "lane-report"))).toBeUndefined();
+});
+
+test("language guard withholds a still-Japanese rewrite with a visible Korean notice", async () => {
+	const port = new ScriptedSessionPort();
+	const delivered: string[] = [];
+	await harness(port, {
+		terminal: (text) => {
+			delivered.push(text);
+			return true;
+		},
+	});
+	enqueue("ko-fallback", "한국어로 답해 주세요.");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	port.complete(port.sends[0]!.opRef, "修正内容と判定結果の独立確認も始めました。");
+	await manager!.tick(KEY);
+	await eventually(() => port.sends.length === 2, "rewrite was not requested");
+	port.complete(port.sends[1]!.opRef, "確認はまだ終わっていません。");
+	await manager!.tick(KEY);
+	await eventually(() => delivered.length === 1, "fallback notice was not delivered");
+	expect(port.sends).toHaveLength(2);
+	expect(delivered[0]).toBe(KO_CATALOG["reply.withheld.language"]);
+	expect(delivered[0]).not.toContain("確認");
 });
