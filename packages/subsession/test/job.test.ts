@@ -188,9 +188,12 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 			repositoryPath: "/home/user/.gajaeway/repositories/lane-jobs",
 			now: () => NOW,
 		});
-		const parsed = parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 }));
-		expect(parsed.schemaVersion).toBe(4);
+		const parsed = parseLaneJobRecord(JSON.stringify(created));
+		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
 		expect(parseLaneJobRecord(JSON.stringify(parsed))).toEqual(created);
+		expect(parseLaneJobRecord(JSON.stringify({ ...created, schemaVersion: 3 })).schemaVersion).toBe(
+			LANE_JOB_SCHEMA_VERSION,
+		);
 		expect(parsed.lane.repository).toBe("https://example.test/project.git");
 		expect(parsed.lane.repositoryPath).toBe("/home/user/.gajaeway/repositories/lane-jobs");
 	});
@@ -198,9 +201,27 @@ describe("durable record schema: versioned, frozen, fail-closed", () => {
 	test("refuses an unknown schemaVersion (migration boundary, fail closed)", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 999 });
 		expect(() => parseLaneJobRecord(raw)).toThrow(/schemaVersion/);
+		// The next version is also unreadable by this build, so a writer that
+		// predates v5 cannot normalize and overwrite a v5 provenance record.
+		expect(() =>
+			parseLaneJobRecord(JSON.stringify({ ...record(), schemaVersion: LANE_JOB_SCHEMA_VERSION + 1 })),
+		).toThrow(/schemaVersion/);
 	});
 
-	test("reads a version-1 record without repository metadata", () => {
+	test("reads a version-4 record and preserves lane landing provenance in version 5", () => {
+		const raw = JSON.stringify({
+			...record(),
+			schemaVersion: 4,
+			integrationRef: "dev",
+			integrationUrl: "https://example.test/project.git",
+		});
+		const parsed = parseLaneJobRecord(raw);
+		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
+		expect(parsed.integrationRef).toBe("dev");
+		expect(parsed.integrationUrl).toBe("https://example.test/project.git");
+	});
+
+	test("reads a version-1 record as version 4 without repository metadata", () => {
 		const raw = JSON.stringify({ ...JSON.parse(JSON.stringify(record())), schemaVersion: 1 });
 		const parsed = parseLaneJobRecord(raw);
 		expect(parsed.schemaVersion).toBe(LANE_JOB_SCHEMA_VERSION);
@@ -689,15 +710,20 @@ describe("awaiting_checks cycle (#481)", () => {
 		expect(discovered.awaitingChecks).toEqual({ prNumber: 7, headSha: HEAD, since: startedAt, retries: 0 });
 	});
 
-	test("settling closes the cycle: passed is done, failed holds for an operator, ended is continuable", () => {
+	test("settling closes the cycle: passed is done with its green SHA, failed holds, ended is continuable", () => {
 		const at = NOW.toISOString();
-		expect(settleAwaitingChecks(awaiting(), at, { kind: "passed" })).toMatchObject({ state: "done" });
+		const passed = settleAwaitingChecks(awaiting(), at, { kind: "passed" });
+		expect(passed).toMatchObject({ state: "done", doneHeadSha: HEAD });
+		expect(parseLaneJobRecord(JSON.stringify(passed))).toEqual(passed);
 		const failed = settleAwaitingChecks(awaiting(), at, { kind: "failed", reason: "checks=red(lint)" });
 		expect(failed.state).toBe("awaiting_operator");
+		expect(failed.doneHeadSha).toBeUndefined();
 		expect(failed.escalations.at(-1)).toBe(`${at} awaiting_checks failed: checks=red(lint)`);
 		const ended = settleAwaitingChecks(awaiting(), at, { kind: "ended", reason: "timeout" });
 		expect(ended.state).toBe("attempt_ended");
+		expect(ended.doneHeadSha).toBeUndefined();
 		for (const settled of [failed, ended]) expect(settled.awaitingChecks).toBeUndefined();
+		expect(() => parseLaneJobRecord(JSON.stringify({ ...passed, doneHeadSha: "not-a-sha" }))).toThrow(/doneHeadSha/);
 	});
 
 	test("continuation planning holds an awaiting_checks record until the cycle settles", () => {

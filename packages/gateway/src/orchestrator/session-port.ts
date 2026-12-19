@@ -180,6 +180,14 @@ export interface SessionPort {
 	 * signals a process. BrokerAuthorityError is rethrown.
 	 */
 	hostExited?(input: { sessionId: string; repo: string }): Promise<boolean>;
+	/**
+	 * Read-only positive exclusion of a session's writer processes: true only
+	 * when the exact broker-selected host pid is gone (OS `ps`), no live
+	 * descendant/process-group member remains, and running-job reads cannot
+	 * contradict it. False when any host, writer job, or descendant is live or
+	 * unverifiable. Never signals a process.
+	 */
+	hostWritersExcluded?(input: { sessionId: string; repo: string }): Promise<boolean>;
 	/** True when the session's prompt queue has no pending messages (queue.messages.list empty). */
 	queueEmpty?(input: { sessionId: string; repo: string; relay?: TailHandle }): Promise<boolean>;
 	/** Live execution/queued-turn state from context.get; undefined is not idle proof. */
@@ -1495,6 +1503,19 @@ export class BrokerSessionPort implements SessionPort {
 				host.pid !== undefined &&
 				(await processCommand(host.pid)).outcome === "gone"
 			);
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			return false;
+		}
+	}
+
+	async hostWritersExcluded(input: { sessionId: string; repo: string }): Promise<boolean> {
+		try {
+			this.#assertOwned(input);
+			const host = await this.#inspectHost(input);
+			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
+			if ((await processCommand(host.pid)).outcome !== "gone") return false;
+			return await hostProcessGroupGone(host.pid);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
@@ -3337,6 +3358,43 @@ async function waitForProcessExit(
  * no-match, or a zombie without live threads: it runs nothing, and its pid
  * cannot be reused until its parent reaps it.
  */
+/** True only when no live process remains in the exited host's process group or as its direct child. */
+async function hostProcessGroupGone(rootPid: number): Promise<boolean> {
+	try {
+		const args =
+			process.platform === "darwin"
+				? ["ps", "-axo", "pid=,ppid=,pgid=,stat="]
+				: ["ps", "-eo", "pid=,ppid=,pgid=,stat="];
+		const proc = Bun.spawn(args, {
+			stdout: "pipe",
+			stderr: "pipe",
+			env: { ...process.env, LC_ALL: "C" },
+		});
+		const [stdout, _stderr, exitCode] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		if (exitCode !== 0) return false;
+		for (const line of stdout.split(/\r?\n/)) {
+			const trimmed = line.trim();
+			if (trimmed.length === 0) continue;
+			const match = /^(\d+)\s+(\d+)\s+(\d+)\s+(\S+)$/.exec(trimmed);
+			if (!match) return false;
+			const pid = Number(match[1]);
+			const ppid = Number(match[2]);
+			const pgid = Number(match[3]);
+			const stat = match[4]!;
+			if (stat.startsWith("Z")) continue;
+			if (pid === rootPid) continue;
+			if (ppid === rootPid || pgid === rootPid) return false;
+		}
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 async function processCommand(pid: number): Promise<ProcessCommandInspection> {
 	try {
 		const proc = Bun.spawn(["ps", "-o", "pid=,ppid=,pgid=,stat=,lstart=,command=", "-p", String(pid)], {

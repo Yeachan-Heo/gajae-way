@@ -1,8 +1,18 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmod, link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, link, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { acquireLease, homeLayout, LeaseError, LeaseHeldError, leaseHeld, readLeaseOwner } from "../src/index";
+import {
+	acquireLease,
+	acquirePathGuard,
+	homeLayout,
+	LeaseError,
+	LeaseHeldError,
+	leaseHeld,
+	readLeaseOwner,
+} from "../src/index";
+import { setRenameNoReplaceUnavailableForTests, setSyscallRenameUnavailableForTests } from "../src/lease";
 
 let home: string;
 beforeEach(async () => {
@@ -74,6 +84,48 @@ describe("acquireLease", () => {
 		expect(error).not.toBeInstanceOf(LeaseHeldError);
 		expect((error as LeaseError).errno).toBe("EACCES");
 	});
+
+	test("lease acquisition works without the libc renameat2 wrapper and Linux guards use the raw syscall", async () => {
+		setRenameNoReplaceUnavailableForTests(true);
+		try {
+			const lease = await acquireLease(home, "gateway");
+			expect(await leaseHeld(home, "gateway")).toBe(true);
+			await lease.release();
+			expect(await leaseHeld(home, "gateway")).toBe(false);
+
+			const path = join(home, "git", "HEAD.lock");
+			if (process.platform === "linux") {
+				const guard = await acquirePathGuard(path);
+				expect(guard).toBeDefined();
+				expect(existsSync(path)).toBe(true);
+				expect(await acquirePathGuard(path)).toBeUndefined();
+				await guard?.release();
+				expect(existsSync(path)).toBe(false);
+			} else {
+				const error = await acquirePathGuard(path).catch((e: unknown) => e);
+				expect(error).toBeInstanceOf(LeaseError);
+				expect((error as LeaseError).code).toBe("lease_unsupported");
+				expect(existsSync(path)).toBe(false);
+			}
+		} finally {
+			setRenameNoReplaceUnavailableForTests(false);
+		}
+	});
+
+	test("path guards fail closed when neither the wrapper nor the raw renameat2 syscall is available", async () => {
+		setRenameNoReplaceUnavailableForTests(true);
+		setSyscallRenameUnavailableForTests(true);
+		try {
+			const path = join(home, "git", "HEAD.lock");
+			const error = await acquirePathGuard(path).catch((e: unknown) => e);
+			expect(error).toBeInstanceOf(LeaseError);
+			expect((error as LeaseError).code).toBe("lease_unsupported");
+			expect(existsSync(path)).toBe(false);
+		} finally {
+			setRenameNoReplaceUnavailableForTests(false);
+			setSyscallRenameUnavailableForTests(false);
+		}
+	});
 });
 
 describe("leaseHeld", () => {
@@ -85,6 +137,71 @@ describe("leaseHeld", () => {
 		expect(await acquireLease(home, "gateway").catch((e: unknown) => e)).toBeInstanceOf(LeaseHeldError);
 		await lease.release();
 		expect(await leaseHeld(home, "gateway")).toBe(false);
+	});
+});
+
+describe("acquirePathGuard", () => {
+	test("serializes contenders and removes the guard directory on release", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		const guard = await acquirePathGuard(path);
+		expect(guard).toBeDefined();
+		expect(existsSync(path)).toBe(true);
+		expect((await readdir(path)).sort()).toEqual([".gajae-path-guard"]);
+		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path-guard\n");
+		expect(await readdir(join(home, "git"))).toEqual(["HEAD.lock"]);
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		await guard?.release();
+		expect(existsSync(path)).toBe(false);
+		await guard?.release();
+		const next = await acquirePathGuard(path);
+		expect(next).toBeDefined();
+		await next?.release();
+	});
+
+	test("refuses an existing path that is not a stale guard and leaves it intact", async () => {
+		const path = join(home, "git", "refs", "heads", "work.lock");
+		await mkdir(join(home, "git", "refs", "heads"), { recursive: true });
+		await writeFile(path, "external writer\n");
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		expect(await readFile(path, "utf8")).toBe("external writer\n");
+	});
+
+	test("refuses a foreign directory without touching its files", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		await mkdir(path, { recursive: true });
+		await writeFile(join(path, "native"), "native writer\n");
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		expect(await readdir(path)).toEqual(["native"]);
+		expect(await readFile(join(path, "native"), "utf8")).toBe("native writer\n");
+	});
+
+	test("refuses a partial guard marker without modifying it", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		await mkdir(path, { recursive: true });
+		await writeFile(join(path, ".gajae-path-guard"), "gajae-way-path");
+		expect(await acquirePathGuard(path)).toBeUndefined();
+		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path");
+	});
+
+	test("release removes only the guard and never a replacing native lock file", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		const guard = await acquirePathGuard(path);
+		expect(guard).toBeDefined();
+		await rm(path, { recursive: true, force: true });
+		await writeFile(path, "native lock\n");
+		await guard?.release();
+		expect(await readFile(path, "utf8")).toBe("native lock\n");
+	});
+
+	test("release leaves unexpected files inside the guard directory intact", async () => {
+		const path = join(home, "git", "HEAD.lock");
+		const guard = await acquirePathGuard(path);
+		expect(guard).toBeDefined();
+		await writeFile(join(path, "native"), "native writer\n");
+		await guard?.release();
+		expect(existsSync(path)).toBe(true);
+		expect(await readFile(join(path, "native"), "utf8")).toBe("native writer\n");
+		expect(await readFile(join(path, ".gajae-path-guard"), "utf8")).toBe("gajae-way-path-guard\n");
 	});
 });
 
