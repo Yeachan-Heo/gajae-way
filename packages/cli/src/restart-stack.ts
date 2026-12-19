@@ -5,6 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import {
 	acquireLease,
+	formatBrokerCredentialWarning,
 	homeLayout,
 	type Lease,
 	LeaseHeldError,
@@ -67,7 +68,13 @@ export interface RestartStep {
 	processStartedAt?: string;
 	binary?: string;
 	binaryModifiedAt?: string;
-	agentSync?: { readonly command: readonly string[]; readonly exitStatus: number; readonly error?: string };
+	agentSync?: {
+		readonly command: readonly string[];
+		readonly exitStatus: number;
+		readonly error?: string;
+		/** Operator reauthentication notice when rotating OAuth providers were filtered during migration. */
+		readonly credentialNotice?: string;
+	};
 	detail?: string;
 	/** Broker recovery state: recovered (stop + restore succeeded), recovery_required (restore failed or not attempted), or not_attempted (conditions not met). */
 	brokerRecoveryState?: "recovered" | "recovery_required" | "not_attempted";
@@ -592,8 +599,12 @@ function serviceBootstrapCommand(
 interface BrokerProvisionManifestState {
 	readonly exists: boolean;
 	readonly version?: number;
+	readonly genId?: string;
+	readonly agentDir?: string;
 	readonly source?: string;
 	readonly dataSource?: string;
+	readonly filteredProviders?: readonly string[];
+	readonly filteredProvidersNotified?: boolean;
 }
 
 async function readBrokerProvisionManifestState(path: string): Promise<BrokerProvisionManifestState> {
@@ -607,13 +618,32 @@ async function readBrokerProvisionManifestState(path: string): Promise<BrokerPro
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-			const record = parsed as { version?: unknown; source?: unknown; dataSource?: unknown };
+			const record = parsed as {
+				version?: unknown;
+				genId?: unknown;
+				agentDir?: unknown;
+				source?: unknown;
+				dataSource?: unknown;
+				filteredProviders?: unknown;
+				filteredProvidersNotified?: unknown;
+			};
+			const filteredProviders = Array.isArray(record.filteredProviders)
+				? record.filteredProviders.filter(
+						(provider): provider is string => typeof provider === "string" && provider.length > 0,
+					)
+				: undefined;
 			return {
 				exists: true,
 				...(typeof record.version === "number" ? { version: record.version } : {}),
+				...(typeof record.genId === "string" && record.genId.length > 0 ? { genId: record.genId } : {}),
+				...(typeof record.agentDir === "string" && record.agentDir.length > 0 ? { agentDir: record.agentDir } : {}),
 				...(typeof record.source === "string" && record.source.length > 0 ? { source: record.source } : {}),
 				...(typeof record.dataSource === "string" && record.dataSource.length > 0
 					? { dataSource: record.dataSource }
+					: {}),
+				...(filteredProviders !== undefined && filteredProviders.length > 0 ? { filteredProviders } : {}),
+				...(typeof record.filteredProvidersNotified === "boolean"
+					? { filteredProvidersNotified: record.filteredProvidersNotified }
 					: {}),
 			};
 		}
@@ -1083,6 +1113,27 @@ async function runRestartStackWithLease(
 							? { error: "broker_agent_unrecoverable" }
 							: {}),
 				};
+				const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
+				const provisionedProviders = currentManifest.filteredProviders;
+				const previouslyPending =
+					brokerManifest?.filteredProviders !== undefined && brokerManifest.filteredProvidersNotified !== true;
+				if (
+					(provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) &&
+					provisionedProviders !== undefined &&
+					provisionedProviders.length > 0 &&
+					(currentManifest.genId !== brokerManifest?.genId ||
+						currentManifest.filteredProvidersNotified !== true ||
+						previouslyPending)
+				) {
+					const notice = formatBrokerCredentialWarning(
+						provisionedProviders,
+						currentManifest.agentDir ?? homeLayout(options.home).brokerAgentDir,
+					);
+					if (notice !== undefined) {
+						step.agentSync = { ...step.agentSync, credentialNotice: notice };
+						console.warn(notice);
+					}
+				}
 				const startBroker = async (): Promise<void> => {
 					const startCommand = serviceBootstrapCommand(options, platform, step.label);
 					step.command = startCommand;
@@ -1107,7 +1158,6 @@ async function runRestartStackWithLease(
 				} else if (provisionStatus === 0) {
 					await startBroker();
 				} else if (provisionStatus === 1 || provisionStatus === 3) {
-					const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
 					// A preflight rejection or a successful rollback leaves an intact v3
 					// generation. Start it and let the broker host validate v3 and its
 					// database. Legacy v2 must stay stopped until it is migrated.
@@ -1663,6 +1713,9 @@ export function renderRestartReceipt(
 			step.processStartedAt === undefined ? undefined : `started=${step.processStartedAt}`,
 			step.binaryModifiedAt === undefined ? undefined : `binary=${step.binaryModifiedAt}`,
 			step.agentSync?.error === undefined ? undefined : `agentSync.error=${step.agentSync.error}`,
+			step.agentSync?.credentialNotice === undefined
+				? undefined
+				: `agentSync.credentialNotice: ${step.agentSync.credentialNotice}`,
 			step.brokerRecoveryState === undefined ? undefined : `recovery=${step.brokerRecoveryState}`,
 			step.brokerRecoveryReason === undefined ? undefined : `recoveryReason: ${step.brokerRecoveryReason}`,
 			step.detail,

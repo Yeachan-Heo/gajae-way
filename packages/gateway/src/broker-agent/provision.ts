@@ -16,7 +16,7 @@ import {
 } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import type { Lease } from "@gajae-gateway/home";
-import { homeLayout } from "@gajae-gateway/home";
+import { formatBrokerCredentialWarning, homeLayout, uniqueCredentialProviders } from "@gajae-gateway/home";
 import { defaultPidAlive } from "../orchestrator/broker";
 import { judgeBrokerLiveness } from "../orchestrator/broker-liveness";
 import {
@@ -129,9 +129,13 @@ interface BrokerAgentManifest {
 	readonly provisionedAt: string;
 	readonly by: string;
 	readonly entries: Record<string, ManifestEntry>;
+	readonly filteredProviders?: readonly string[];
+	readonly filteredProvidersNotified?: boolean;
 }
 
 const DB_FILES = ["agent.db", "agent.db-wal", "agent.db-shm", "agent.db-journal"] as const;
+// Journals written before agent.db-journal was managed record only these three components.
+const LEGACY_DB_FILES = ["agent.db", "agent.db-wal", "agent.db-shm"] as const;
 const DIRECTORY_MODE = 0o700;
 const FILE_MODE = 0o600;
 
@@ -314,6 +318,7 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			if (!metadata) throw new BrokerAgentError("broker_agent_unrecoverable", `staged metadata missing: ${entry.name}`);
 			entries[entry.name] = { ...metadata, copiedAt: new Date().toISOString() };
 		}
+		const filteredProviders = uniqueCredentialProviders(filteredCredentials);
 		const manifest: BrokerAgentManifest = {
 			version: 3,
 			genId,
@@ -323,11 +328,13 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			provisionedAt: new Date().toISOString(),
 			by: process.env.USER ?? "gajaeway",
 			entries,
+			...(filteredProviders.length === 0 ? {} : { filteredProviders, filteredProvidersNotified: false }),
 		};
 		await writeJsonAtomic(layout.brokerProvisionDir, layout.brokerProvisionManifest, manifest);
 		await options.fault?.("after_manifest");
 		await finishCommit(layout.brokerProvisionDir, journal);
 		warnFilteredCredentials(filteredCredentials, options);
+		await acknowledgeFilteredProviders(layout.brokerProvisionManifest, manifest);
 		logProvisioned(
 			genId,
 			manifest.by,
@@ -342,10 +349,15 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 			throw asBrokerAgentError(error);
 		}
 		try {
-			const outcome = await recoverProvision(home, agentDir, options.lease);
-			const manifest = await readManifest(layout.brokerProvisionManifest);
-			if (manifest?.genId === genId || outcome === "finished") {
-				warnFilteredCredentials(filteredCredentials, options);
+			const recovery = await recoverProvisionInternal(home, agentDir, options.lease);
+			const manifest = recovery.manifest;
+			if (manifest?.genId === genId || recovery.outcome === "finished") {
+				const providers =
+					manifest?.genId === genId && manifest.filteredProviders?.length
+						? manifest.filteredProviders
+						: filteredCredentials;
+				warnFilteredCredentials(providers, options);
+				await acknowledgeFilteredProviders(layout.brokerProvisionManifest, manifest);
 				logProvisioned(
 					genId,
 					manifest?.by ?? process.env.USER ?? "gajaeway",
@@ -366,11 +378,26 @@ export async function provisionBrokerAgent(options: ProvisionBrokerAgentOptions)
 	}
 }
 
+interface ProvisionRecovery {
+	readonly outcome: "none" | "rolled_back" | "finished";
+	readonly manifest?: BrokerAgentManifest;
+}
+
 export async function recoverProvision(
 	home: string,
 	agentDir: string,
 	lease: Lease,
 ): Promise<"none" | "rolled_back" | "finished"> {
+	const recovery = await recoverProvisionInternal(home, agentDir, lease);
+	const pending = pendingFilteredProviders(recovery.manifest);
+	if (pending.length > 0) {
+		emitFilteredCredentials(pending, resolve(agentDir));
+		await acknowledgeFilteredProviders(homeLayout(resolve(home)).brokerProvisionManifest, recovery.manifest);
+	}
+	return recovery.outcome;
+}
+
+async function recoverProvisionInternal(home: string, agentDir: string, lease: Lease): Promise<ProvisionRecovery> {
 	assertBrokerLease(lease);
 	const layout = homeLayout(resolve(home));
 	const journalPath = join(layout.brokerProvisionDir, "journal.json");
@@ -385,8 +412,14 @@ export async function recoverProvision(
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
 			await cleanupOrphanProvisionDirectories(layout.brokerProvisionDir);
+			const manifest = await readManifest(layout.brokerProvisionManifest).catch((manifestError) => {
+				throw new BrokerAgentError(
+					"broker_agent_unrecoverable",
+					`manifest read failed: ${errorMessage(manifestError)}`,
+				);
+			});
 			console.info("broker_agent_recovered phase=none");
-			return "none";
+			return { outcome: "none", manifest };
 		}
 		throw new BrokerAgentError("broker_agent_unrecoverable", `journal stat failed: ${errorMessage(error)}`);
 	}
@@ -419,7 +452,7 @@ export async function recoverProvision(
 			await assertAgentDb(join(resolve(agentDir), "agent.db"));
 			await finishCommit(layout.brokerProvisionDir, journal);
 			console.info("broker_agent_recovered phase=finished");
-			return "finished";
+			return { outcome: "finished", manifest };
 		} catch (error) {
 			throw new BrokerAgentError("broker_agent_unrecoverable", `committed generation invalid: ${errorMessage(error)}`);
 		}
@@ -428,7 +461,7 @@ export async function recoverProvision(
 		await rollbackJournal(resolve(agentDir), layout.brokerProvisionDir, journal);
 		if (manifest) await assertAgentDb(join(resolve(agentDir), "agent.db"));
 		console.info("broker_agent_recovered phase=rolled_back");
-		return "rolled_back";
+		return { outcome: "rolled_back", manifest };
 	} catch (error) {
 		throw new BrokerAgentError("broker_agent_unrecoverable", `rollback failed: ${errorMessage(error)}`);
 	}
@@ -440,14 +473,36 @@ function logProvisioned(genId: string, by: string, copied: readonly string[], ke
 }
 
 function warnFilteredCredentials(filtered: readonly string[], options: ProvisionBrokerAgentOptions): void {
-	if (filtered.length === 0) return;
-	const unique = [...new Set(filtered)];
-	const providers = unique.join(", ");
-	const agentDir = resolve(options.agentDir);
-	console.warn(
-		`broker_agent_skipped_credentials providers=${providers} detail="The broker agent does not share rotating OAuth refresh tokens with other stores to avoid invalidating both when tokens rotate. Gajaeway does not yet provide an integrated broker login wrapper; to log in directly in the broker agent store, stop the broker service and run GJC_CODING_AGENT_DIR='${agentDir.replaceAll("'", "'\\''")}' gjc auth-broker login <provider>."`,
-	);
+	const unique = uniqueCredentialProviders(filtered);
+	if (unique.length === 0) return;
+	emitFilteredCredentials(unique, resolve(options.agentDir));
 	options.onFilteredCredentials?.(unique);
+}
+
+function emitFilteredCredentials(filtered: readonly string[], agentDir: string): void {
+	const warning = formatBrokerCredentialWarning(filtered, agentDir);
+	if (warning !== undefined) console.warn(warning);
+}
+
+function pendingFilteredProviders(manifest: BrokerAgentManifest | undefined): string[] {
+	if (manifest?.version !== 3 || manifest.filteredProvidersNotified === true) return [];
+	return uniqueCredentialProviders(manifest.filteredProviders ?? []);
+}
+
+async function acknowledgeFilteredProviders(
+	manifestPath: string,
+	manifest: BrokerAgentManifest | undefined,
+): Promise<void> {
+	if (manifest?.version !== 3 || manifest.filteredProvidersNotified === true) return;
+	if (!manifest.filteredProviders || manifest.filteredProviders.length === 0) return;
+	try {
+		await writeJsonAtomic(dirname(manifestPath), manifestPath, {
+			...manifest,
+			filteredProvidersNotified: true,
+		});
+	} catch {
+		// The warning was delivered; a failed acknowledgement only means it may replay later.
+	}
 }
 
 export async function assertAgentDirectory(agentDir: string): Promise<void> {
@@ -591,7 +646,10 @@ async function stageEntry(
 		if (filtered) filtered.push(...filteredProviders);
 		// Merge broker's existing rotating OAuth credentials if the broker agent.db exists
 		if (brokerAgentPath && (await pathExists(brokerAgentPath))) {
-			mergeRotatingOAuthCredentials(brokerAgentPath, stagePath, sourcePath, { preserveBrokerOwnedRows });
+			const discardedProviders = mergeRotatingOAuthCredentials(brokerAgentPath, stagePath, sourcePath, {
+				preserveBrokerOwnedRows,
+			});
+			if (filtered) filtered.push(...discardedProviders);
 		}
 		assertNoSharedRotatingOAuthCredentials(stagePath, sourcePath);
 		await chmod(stagePath, FILE_MODE);
@@ -645,13 +703,24 @@ async function identityOrNull(path: string): Promise<FileIdentity | null> {
 	}
 }
 
+function isLegacyAgentDbRecord(entry: BrokerAgentAllowlistEntry, record: JournalEntry): boolean {
+	return entry.name === "agent.db" && !Object.hasOwn(record.original ?? {}, "agent.db-journal");
+}
+
+function rollbackComponents(entry: BrokerAgentAllowlistEntry, record: JournalEntry): readonly string[] {
+	if (entry.name !== "agent.db") return [entry.name];
+	// Base-version journals recorded only the pre-existing SQLite components. Iterate exactly
+	// what that journal recorded instead of requiring the newer sidecar identity.
+	return isLegacyAgentDbRecord(entry, record) ? LEGACY_DB_FILES : DB_FILES;
+}
+
 async function rollbackJournal(agentDir: string, provisionDir: string, journal: ProvisionJournal): Promise<void> {
 	await validateRollbackJournal(agentDir, journal);
 	for (const name of journal.selected) {
 		const entry = entryByName(name);
 		const record = journal.entries[name];
 		if (!entry || !record) throw new BrokerAgentError("broker_agent_unrecoverable", `unknown journal entry=${name}`);
-		for (const component of targetComponents(entry)) {
+		for (const component of rollbackComponents(entry, record)) {
 			const targetPath = join(agentDir, component);
 			const previousPath = join(journal.prevDir, component);
 			const targetIdentity = await identityOrNull(targetPath);
@@ -660,6 +729,11 @@ async function rollbackJournal(agentDir: string, provisionDir: string, journal: 
 			if (targetIdentity && sameIdentity(targetIdentity, stageIdentity))
 				await rm(targetPath, { recursive: true, force: true });
 			if (oldIdentity && (await identityOrNull(previousPath))) await rename(previousPath, targetPath);
+		}
+		if (isLegacyAgentDbRecord(entry, record)) {
+			// Base journals did not record the sidecar identity; never leave an unattributed hot
+			// journal beside the restored database.
+			await rm(join(agentDir, "agent.db-journal"), { force: true });
 		}
 		const stagePath = brokerAgentEntryPath(entry, journal.stagedDir);
 		if (await identityOrNull(stagePath)) await rm(stagePath, { recursive: true, force: true });
@@ -679,7 +753,13 @@ async function validateRollbackJournal(agentDir: string, journal: ProvisionJourn
 		const record = journal.entries[name];
 		if (!entry || !record || typeof record.original !== "object")
 			throw new BrokerAgentError("broker_agent_unrecoverable", `unknown journal entry=${name}`);
-		for (const component of targetComponents(entry)) {
+		if (isLegacyAgentDbRecord(entry, record)) {
+			// Base journals never managed the sidecar, so its presence in the previous generation
+			// is outside what this journal can restore or safely remove.
+			if (await identityOrNull(join(journal.prevDir, "agent.db-journal")))
+				throw new BrokerAgentError("broker_agent_unrecoverable", "unexpected previous entry=agent.db-journal");
+		}
+		for (const component of rollbackComponents(entry, record)) {
 			if (!Object.hasOwn(record.original ?? {}, component))
 				throw new BrokerAgentError("broker_agent_unrecoverable", `journal identity missing entry=${component}`);
 			const oldIdentity = record.original?.[component] ?? null;
@@ -767,7 +847,11 @@ async function readManifest(path: string): Promise<BrokerAgentManifest | undefin
 			typeof manifest.genId !== "string" ||
 			!manifest.entries ||
 			typeof manifest.entries !== "object" ||
-			Array.isArray(manifest.entries)
+			Array.isArray(manifest.entries) ||
+			(manifest.filteredProviders !== undefined &&
+				(!Array.isArray(manifest.filteredProviders) ||
+					!manifest.filteredProviders.every((provider) => typeof provider === "string" && provider.length > 0))) ||
+			(manifest.filteredProvidersNotified !== undefined && typeof manifest.filteredProvidersNotified !== "boolean")
 		)
 			throw new Error("invalid manifest fields");
 		return manifest as BrokerAgentManifest;

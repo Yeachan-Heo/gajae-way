@@ -1,11 +1,15 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireLease, homeLayout } from "@gajae-gateway/home";
-import { assertAgentDb, credentialFingerprint } from "../src/broker-agent/agent-db";
+import {
+	assertAgentDb,
+	credentialFingerprint,
+	snapshotAgentDbWithoutRotatingCredentials,
+} from "../src/broker-agent/agent-db";
 import {
 	BROKER_AGENT_ALLOWLIST,
 	resolveBrokerAgentDataSource,
@@ -731,6 +735,75 @@ describe("broker agent allowlist provisioning", () => {
 			}
 		}
 	});
+	test("head recovery rolls back an authentic base-format journal interrupted before manifest publication", async () => {
+		const f = await fixture();
+		await provision(f);
+		const manifestPath = homeLayout(f.home).brokerProvisionManifest;
+		const oldManifest = JSON.parse(await readFile(manifestPath, "utf8")) as { genId: string };
+		const oldFingerprint = await credentialFingerprint(join(f.agentDir, "agent.db"));
+		await putCredential(join(f.source, "agent.db"), "base-journal-new-token");
+		const layout = homeLayout(f.home);
+		const genId = "base01";
+		const stagedDir = join(layout.brokerProvisionDir, `gen-${genId}`);
+		const prevDir = join(layout.brokerProvisionDir, `prev-${genId}`);
+		await mkdir(stagedDir, { mode: 0o700 });
+		await mkdir(prevDir, { mode: 0o700 });
+		await snapshotAgentDbWithoutRotatingCredentials(join(f.source, "agent.db"), join(stagedDir, "agent.db"));
+		const stagedInfo = await lstat(join(stagedDir, "agent.db"));
+		const original: Record<string, { dev: number; ino: number; size: number } | null> = {};
+		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm"] as const) {
+			try {
+				const info = await lstat(join(f.agentDir, name));
+				original[name] = { dev: info.dev, ino: info.ino, size: info.size };
+			} catch (error) {
+				if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+				original[name] = null;
+			}
+		}
+		// Emulate a base-version swap interrupted after installing the new database but before
+		// manifest publication. Its journal shape has no agent.db-journal component identity.
+		for (const name of ["agent.db", "agent.db-wal", "agent.db-shm"] as const) {
+			if (original[name] !== null) await rename(join(f.agentDir, name), join(prevDir, name));
+		}
+		await rename(join(stagedDir, "agent.db"), join(f.agentDir, "agent.db"));
+		await writeFile(
+			join(layout.brokerProvisionDir, "journal.json"),
+			`${JSON.stringify(
+				{
+					version: 1,
+					genId,
+					phase: "swap",
+					selected: ["agent.db"],
+					stagedDir,
+					prevDir,
+					entries: {
+						"agent.db": {
+							original,
+							stagedIdentity: { dev: stagedInfo.dev, ino: stagedInfo.ino, size: stagedInfo.size },
+						},
+					},
+				},
+				null,
+				2,
+			)}\n`,
+			{ mode: 0o600 },
+		);
+		expect(await credentialFingerprint(join(f.agentDir, "agent.db"))).not.toBe(oldFingerprint);
+		const sidecar = join(f.agentDir, "agent.db-journal");
+		await writeFile(sidecar, "legacy-unrecorded-sidecar");
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("rolled_back");
+		} finally {
+			await lease.release();
+		}
+		expect(await credentialFingerprint(join(f.agentDir, "agent.db"))).toBe(oldFingerprint);
+		expect(await Bun.file(sidecar).exists()).toBe(false);
+		expect(JSON.parse(await readFile(manifestPath, "utf8")).genId).toBe(oldManifest.genId);
+		expect(await Bun.file(join(layout.brokerProvisionDir, "journal.json")).exists()).toBe(false);
+		expect(await lstat(stagedDir).catch(() => undefined)).toBeUndefined();
+		expect(await lstat(prevDir).catch(() => undefined)).toBeUndefined();
+	});
 	test("moving the old WAL sidecar and recovering restores its original database pair", async () => {
 		const f = await fixture();
 		await provision(f);
@@ -1261,11 +1334,28 @@ describe("broker agent allowlist provisioning", () => {
 			sourceDb.close();
 		}
 
-		const result = await provision(f, "update");
-		expect(result.status).toBe("ok");
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const result = await provision(f, "update");
+			expect(result.status).toBe("ok");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			expect(line).toContain("gjc auth-broker login <provider>");
+		} finally {
+			warn.mockRestore();
+		}
 		expect(credentialRows(join(f.agentDir, "agent.db"))).toEqual([
 			{ provider: "github", credential_type: "api_key", data: "operator-github-key" },
 		]);
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(manifest.filteredProviders).toEqual(["anthropic"]);
+		expect(manifest.filteredProvidersNotified).toBe(true);
 	});
 
 	test("update migrates an unchanged legacy source/copy pair", async () => {
@@ -1514,6 +1604,92 @@ describe("broker agent allowlist provisioning", () => {
 			expect(line).not.toContain("not yet supported");
 		} finally {
 			warn.mockRestore();
+		}
+		const manifest = JSON.parse(await readFile(homeLayout(f.home).brokerProvisionManifest, "utf8")) as {
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(manifest.filteredProviders).toEqual(["anthropic"]);
+		expect(manifest.filteredProvidersNotified).toBe(true);
+	});
+	test("recovery replays a persisted credential notice after a crash at manifest commit", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "anthropic-token");
+		} finally {
+			sourceDb.close();
+		}
+		const child = await runProvisionCrash(f, join(f.root, "after-manifest.marker"), "after_manifest");
+		child.kill("SIGKILL");
+		await child.exited;
+		expect(child.signalCode).toBe("SIGKILL");
+		const layout = homeLayout(f.home);
+		const journalPath = join(layout.brokerProvisionDir, "journal.json");
+		expect(await Bun.file(journalPath).exists()).toBe(true);
+		const before = JSON.parse(await readFile(layout.brokerProvisionManifest, "utf8")) as {
+			filteredProviders?: string[];
+			filteredProvidersNotified?: boolean;
+		};
+		expect(before.filteredProviders).toEqual(["anthropic"]);
+		expect(before.filteredProvidersNotified).toBe(false);
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("finished");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			expect(line).toContain(`GJC_CODING_AGENT_DIR='${f.agentDir}'`);
+			const after = JSON.parse(await readFile(layout.brokerProvisionManifest, "utf8")) as {
+				filteredProvidersNotified?: boolean;
+			};
+			expect(after.filteredProvidersNotified).toBe(true);
+			const calls = warn.mock.calls.length;
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("none");
+			expect(warn.mock.calls.length).toBe(calls);
+		} finally {
+			warn.mockRestore();
+			await lease.release();
+		}
+	});
+	test("recovery replays a persisted credential notice when the journal was already finished", async () => {
+		const f = await fixture();
+		const sourceDb = new Database(join(f.source, "agent.db"));
+		try {
+			sourceDb
+				.query("INSERT INTO auth_credentials (provider, token) VALUES (?, ?)")
+				.run("anthropic", "anthropic-token");
+		} finally {
+			sourceDb.close();
+		}
+		const child = await runProvisionCrash(f, join(f.root, "finished-journal.marker"), "after_manifest");
+		child.kill("SIGKILL");
+		await child.exited;
+		expect(child.signalCode).toBe("SIGKILL");
+		const layout = homeLayout(f.home);
+		await rm(join(layout.brokerProvisionDir, "journal.json"));
+		const warn = spyOn(console, "warn").mockImplementation(() => {});
+		const lease = await acquireLease(f.home, "broker");
+		try {
+			expect(await recoverProvision(f.home, f.agentDir, lease)).toBe("none");
+			const line = warn.mock.calls
+				.map((call) => String(call[0]))
+				.find((value) => value.startsWith("broker_agent_skipped_credentials"));
+			expect(line).toBeDefined();
+			expect(line).toContain("providers=anthropic");
+			expect(line).toContain("gjc auth-broker login <provider>");
+			const after = JSON.parse(await readFile(layout.brokerProvisionManifest, "utf8")) as {
+				filteredProvidersNotified?: boolean;
+			};
+			expect(after.filteredProvidersNotified).toBe(true);
+		} finally {
+			warn.mockRestore();
+			await lease.release();
 		}
 	});
 });
