@@ -5817,7 +5817,11 @@ test("verified gateway broker sync warning with a later adapter failure releases
 		expect(replacementCancelled).toBe(true);
 		expect(originalCancelled).toBe(false);
 		expect(receipt.drainReleasePending).toBeUndefined();
-		const launched = await launchRestartStack({ home, platform: "darwin", worker: ["/bin/true"] });
+		const launched = await launchRestartStack({
+			home,
+			platform: "darwin",
+			worker: [process.execPath, "-e", "process.exit(0)"],
+		});
 		expect(launched.receipt.id).not.toBe(receipt.id);
 	} finally {
 		await host.close();
