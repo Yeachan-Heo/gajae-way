@@ -1402,6 +1402,8 @@ async function resumeHarness(options: {
 	}
 	const calls: string[][] = [];
 	const run: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		calls.push([...args]);
 		if (args.includes("inspect"))
 			return {
