@@ -1247,8 +1247,10 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 	 * Pre-#998 gateway_shutdown rows persisted a failed event without refunding the
 	 * dispatch attempt. Refund only unmarked shutdown rows attributable to the
 	 * event's current retry budget before retry-cap terminalization; pointer-bearing
-	 * rows keep their saved-operation checks and pre-provenance (NULL) rows are
-	 * ambiguous and never refunded. Each row is compensated once.
+	 * rows keep their saved-operation checks. Legacy rows without a stored
+	 * generation belong to the initial budget only when no operator retry marker
+	 * exists; rows after an operator retry remain ambiguous and are never refunded.
+	 * Each row is compensated once.
 	 */
 	eventCompensateLegacyShutdownAttempt(tx: WriteTx, eventId: string): boolean {
 		if (this.#core.metaGet(`monitor_authoring_turn:${eventId}`) !== undefined) return false;
@@ -1257,6 +1259,8 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.prepare("SELECT stage, dispatch_attempts, retry_budget_generation FROM monitor_events WHERE event_id = ?")
 			.get(eventId) as { stage: string; dispatch_attempts: number; retry_budget_generation: number } | undefined;
 		if (row?.stage !== "failed") return false;
+		const initialBudgetEstablished =
+			row.retry_budget_generation === 0 && this.#core.metaGet(`monitor_operator_retry:${eventId}`) === undefined;
 		const failureRows = this.#db
 			.prepare(
 				"SELECT id, retry_budget_generation FROM monitor_failures WHERE event_id = ? AND code = 'gateway_shutdown' ORDER BY id ASC",
@@ -1266,8 +1270,9 @@ SELECT 1 FROM dispatch_leases l WHERE l.event_id = monitor_events.event_id AND l
 			.filter(
 				(failure) =>
 					!refunded.has(failure.id) &&
-					failure.retry_budget_generation !== null &&
-					failure.retry_budget_generation === row.retry_budget_generation,
+					(failure.retry_budget_generation === null
+						? initialBudgetEstablished
+						: failure.retry_budget_generation === row.retry_budget_generation),
 			)
 			.map((failure) => failure.id);
 		if (pending.length === 0) return false;

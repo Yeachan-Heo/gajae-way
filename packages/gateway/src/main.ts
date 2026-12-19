@@ -174,6 +174,7 @@ if (command === "config" && args[0] === "check") {
 				disposeLogging();
 				process.exit(1);
 			},
+			exitMarkerPath: gatewayPendingExitMarkerPath(gatewayHome()),
 		});
 		const server = await bootGateway({
 			stdio,

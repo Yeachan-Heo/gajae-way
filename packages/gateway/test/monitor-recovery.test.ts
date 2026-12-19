@@ -1455,6 +1455,56 @@ describe("monitor crash-boundary state machine", () => {
 		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS - 3);
 	});
 
+	test("schema-57 upgrade compensates a capped pointerless shutdown failure with the initial retry budget (#999)", async () => {
+		let turns = 0;
+		const responder: SessionPortResponder = async (_id, text) => {
+			turns++;
+			return JSON.stringify(eventsFromPrompt(text).map(({ eventId }) => ({ eventId, note: "recovered" })));
+		};
+		const { propagator, monitor, database: db } = await harness(async () => "[]");
+		const eventId = seedEvent(db, monitor.monitorId, "failed");
+		db.transaction((tx) => {
+			for (let attempt = 0; attempt < MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS; attempt++) {
+				db.monitors.eventIncrementAttempts(tx, eventId);
+			}
+			db.monitors.failureRecord(tx, eventId, "gateway_shutdown", "legacy shutdown interruption");
+		});
+		expect(db.monitors.eventDispatchAttempts(eventId)).toBe(MONITOR_EVENT_MAX_DISPATCH_ATTEMPTS);
+		expect(db.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+		expect(db.core.metaGet(`monitor_operator_retry:${eventId}`)).toBeUndefined();
+		await propagator.drain();
+		db.close();
+		database = undefined;
+		// Simulate a schema-57 base: shutdown rows persisted before retry-budget
+		// generations existed and without any operator retry provenance.
+		const legacy = new Database(join(home, "gateway.db"));
+		try {
+			legacy.exec(`
+				ALTER TABLE monitor_events DROP COLUMN retry_budget_generation;
+				ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation;
+				DELETE FROM schema_migrations WHERE version > 57;
+			`);
+		} finally {
+			legacy.close();
+		}
+		database = await Store.open(join(home, "gateway.db"));
+		const upgraded = database;
+		const sessionPort = fakeSessionPort(responder);
+		const next = new MonitorPropagator({
+			database: upgraded,
+			registry: new MonitorRegistry(upgraded),
+			sessionPort,
+			memory: { enqueue: () => crypto.randomUUID(), enqueueExistingId: () => {} } as never,
+			delivery: new DeliveryService(upgraded),
+			emit: () => {},
+		});
+		propagators.push(next);
+		await next.reconcile();
+		expect(turns).toBe(1);
+		expect(stage(upgraded, eventId)).toBe("authored_no_delivery");
+		expect(upgraded.monitors.authoredOutput(eventId)).toBe("recovered");
+	});
+
 	test("upgrade compensation ignores ambiguous pre-provenance rows after a base operator retry (#999)", async () => {
 		const { monitor, database: db } = await harness(async () => "[]");
 		const eventId = seedEvent(db, monitor.monitorId, "failed");

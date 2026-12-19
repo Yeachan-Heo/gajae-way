@@ -15,23 +15,77 @@ export interface LivenessWatchdogOptions {
 export interface StartupWatchdogOptions {
 	readonly deadlineMs?: number;
 	readonly onTimeout: () => void;
+	/** Persisted synchronously by the worker before SIGKILL if the main thread is blocked. */
+	readonly exitMarkerPath?: string;
 }
+
+const STARTUP_KILL_GRACE_MS = 100;
+
+const STARTUP_WORKER_SOURCE = `
+const { writeFileSync, writeSync } = require("node:fs");
+self.onmessage = ({ data }) => {
+	const control = new Int32Array(data.control);
+	setTimeout(() => {
+		if (Atomics.load(control, 0) !== 0) return;
+		try {
+			writeSync(2, data.line);
+		} catch {}
+		if (data.exitMarkerPath && data.exitMarker) {
+			try {
+				writeFileSync(data.exitMarkerPath, data.exitMarker, { mode: 0o600 });
+			} catch {}
+		}
+		process.kill(data.pid, "SIGKILL");
+	}, data.deadlineMs + data.graceMs);
+};
+`;
 
 /**
  * End-to-end boot deadline: a pre-listener boot that never settles (for example,
  * an unresponsive filesystem wait during monitor activation) leaves the lease
  * held and no socket bound. The daemon exits on expiry so the service manager
  * can restart it; the status probe independently fails past the same grace.
+ * The timer runs off-thread so a synchronous pre-listener event-loop stall is
+ * still bounded; the main timer reports the failure while responsive.
  */
 export function installStartupWatchdog(options: StartupWatchdogOptions): () => void {
 	const deadlineMs = options.deadlineMs ?? GATEWAY_STARTING_GRACE_MS;
-	const timer = setTimeout(options.onTimeout, deadlineMs);
+	const detail = `gateway startup exceeded ${deadlineMs}ms; exiting for supervisor restart`;
+	const control = new SharedArrayBuffer(4);
+	const state = new Int32Array(control);
+	const worker = new Worker(URL.createObjectURL(new Blob([STARTUP_WORKER_SOURCE], { type: "application/javascript" })));
+	worker.postMessage({
+		control,
+		pid: process.pid,
+		deadlineMs,
+		graceMs: STARTUP_KILL_GRACE_MS,
+		line: renderExitReport("boot_failure", detail, 1),
+		...(options.exitMarkerPath
+			? {
+					exitMarkerPath: options.exitMarkerPath,
+					exitMarker: JSON.stringify({ pid: process.pid, exitCause: "boot_failure", stopReason: detail }),
+				}
+			: {}),
+	});
 	let disposed = false;
-	return () => {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const dispose = () => {
 		if (disposed) return;
 		disposed = true;
-		clearTimeout(timer);
+		if (timer !== undefined) clearTimeout(timer);
+		Atomics.store(state, 0, 2);
+		worker.terminate();
 	};
+	timer = setTimeout(() => {
+		if (disposed || Atomics.load(state, 0) !== 0) return;
+		Atomics.store(state, 0, 1);
+		try {
+			options.onTimeout();
+		} finally {
+			dispose();
+		}
+	}, deadlineMs);
+	return dispose;
 }
 
 interface WatchdogState {

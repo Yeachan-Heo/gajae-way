@@ -1370,7 +1370,9 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			// Operator retry starts a fresh dispatch budget. Track its generation on the
 			// event and stamp each failure row with the generation it consumed, so
 			// upgrade compensation never attributes a pre-retry shutdown row to the
-			// current budget. Legacy failure rows remain NULL (unknown provenance).
+			// current budget. Legacy failure rows keep NULL (unknown provenance) unless
+			// the initial budget is established by the absence of operator-retry
+			// provenance, in which case legacy shutdown rows can be attributed to it.
 			if (!columns.has("retry_budget_generation"))
 				host.database.execute(
 					"ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0",
@@ -1383,6 +1385,21 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			);
 			if (!failureColumns.has("retry_budget_generation"))
 				host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
+			if (failureColumns.has("code")) {
+				host.database.execute(`
+					UPDATE monitor_failures
+					SET retry_budget_generation = 0
+					WHERE retry_budget_generation IS NULL
+						AND code = 'gateway_shutdown'
+						AND event_id IN (
+							SELECT e.event_id FROM monitor_events e
+							WHERE e.retry_budget_generation = 0
+								AND NOT EXISTS (
+									SELECT 1 FROM meta m WHERE m.key = 'monitor_operator_retry:' || e.event_id
+								)
+						)
+				`);
+			}
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(61, new Date().toISOString());
