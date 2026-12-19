@@ -8,7 +8,7 @@ import { originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { PersonaLoader, SELF_OPS_PREAMBLE_POINTER } from "../src/persona/persona";
 import { startUnixServer } from "../src/server/server";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { attachTestBrokerOwnership, sessionPortFromResponder } from "./session-port.fake";
 
 const LOOPBACK_ORIGIN = { platform: "loopback" as const, kind: "loopback" as const, conversationId: "loopback" };
@@ -203,6 +203,52 @@ test("fresh persona workspace discovers the bundled self-ops skill without pream
 	} finally {
 		await rm(home, { recursive: true, force: true });
 	}
+});
+
+test("seeded self-ops restart docs carry the escalated-hold drain exception and the current schema", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-self-ops-docs-"));
+	try {
+		const persona = new PersonaLoader(home);
+		await persona.ensureWorkspace();
+		const skillRoot = join(home, "workspace", ".gjc", "skills", "self-ops");
+		const service = await readFile(join(skillRoot, "service-control.md"), "utf8");
+		const config = await readFile(join(skillRoot, "config-and-restarts.md"), "utf8");
+		for (const body of [service, config]) {
+			expect(body).toContain("detached escalated hold");
+			expect(body).toContain("age bound");
+			expect(body).toContain("`accepted`");
+			expect(body).toContain("`in_flight`");
+			expect(body).toContain("gajaeway ops holds");
+			expect(body).toContain("readopts");
+		}
+		expect(service).toContain("keeps the hold blocking until a matching terminal report");
+		expect(config).toContain("still blocks");
+		expect(config).toContain(`The current schema is ${LATEST_SCHEMA_VERSION};`);
+	} finally {
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("operator docs state the current schema as LATEST_SCHEMA_VERSION", async () => {
+	const root = join(import.meta.dir, "..", "..", "..");
+	const claim = /\b(?:current schema (?:is )?(?:version )?|currently schema )(\d+)/gi;
+	const files = ["docs/**/*.md", "README*.md", "packages/gateway/src/persona/self-ops/*.md"]
+		.flatMap((pattern) => [...new Bun.Glob(pattern).scanSync({ cwd: root })])
+		.sort();
+	const stated: { file: string; version: number }[] = [];
+	for (const file of files) {
+		for (const match of (await readFile(join(root, file), "utf8")).matchAll(claim))
+			stated.push({ file, version: Number(match[1]) });
+	}
+	// The files known to state it must keep doing so; a dropped statement would pass an equality check.
+	for (const file of [
+		"docs/runbooks/gajaeway-v1.md",
+		"docs/deployment.md",
+		"docs/architecture.md",
+		"packages/gateway/src/persona/self-ops/config-and-restarts.md",
+	])
+		expect({ file, found: stated.some((entry) => entry.file === file) }).toEqual({ file, found: true });
+	expect(stated).toEqual(stated.map(({ file }) => ({ file, version: LATEST_SCHEMA_VERSION })));
 });
 
 test("persona workspace maps relative memory writes to the canonical corpus", async () => {
@@ -481,6 +527,52 @@ test("AGENTS.md baseline survives a gateway and database reload", async () => {
 		client?.close();
 		await gateway?.server.stop();
 		reopenedDatabase?.close();
+		await rm(home, { recursive: true, force: true });
+	}
+});
+
+test("an AGENTS.md update survives a pre-send retry in the same epoch (#676 review)", async () => {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-agents-presend-retry-"));
+	const agentsPath = join(home, "workspace", "AGENTS.md");
+	const seen: string[] = [];
+	let gateway: Awaited<ReturnType<typeof startAgentsGateway>> | undefined;
+	let client: Awaited<ReturnType<typeof connectLoopbackClient>> | undefined;
+	try {
+		await mkdir(join(home, "workspace"), { recursive: true });
+		await writeFile(agentsPath, "session-start instructions");
+		gateway = await startAgentsGateway(home, seen);
+		client = await connectLoopbackClient(gateway.config);
+		await client.sendTurn("before-edit", "first turn");
+		const baseline = createHash("sha256").update("session-start instructions").digest("hex");
+
+		// The update's first attempt dies before anything is sent: the pre-send
+		// compaction fails transiently, so the trigger is requeued in the same epoch.
+		const port = gateway.sessionPort as TestSessionPort & {
+			contextUsage?: () => Promise<{ percent: number; tokens: number }>;
+		};
+		let failures = 1;
+		port.contextUsage = async () => ({ percent: 95, tokens: 250_000 });
+		port.runCompaction = async () => {
+			if (failures-- > 0) throw new Error("broker_unavailable (client stopped or broker unavailable)");
+			return { status: "succeeded" as const };
+		};
+		await writeFile(agentsPath, "updated instructions");
+		await client.sendTurn("after-edit", "second turn");
+		expect(failures).toBeLessThan(0);
+
+		// The retried prompt still carries the update, exactly once.
+		expect(seen).toHaveLength(2);
+		expect(agentsSectionCount(preambleAt(seen, 1))).toBe(1);
+		expect(seen[1]).toContain(`${UPDATED_AGENTS_MD_HEADING}\nupdated instructions`);
+		expect(gateway.database.bindings.getSessionBootstrap(originKey(LOOPBACK_ORIGIN))?.agentsMdDigest).not.toBe(
+			baseline,
+		);
+
+		await client.sendTurn("edit-still-current", "third turn");
+		expect(agentsSectionCount(preambleAt(seen, 2))).toBe(0);
+	} finally {
+		client?.close();
+		await gateway?.server.stop();
 		await rm(home, { recursive: true, force: true });
 	}
 });

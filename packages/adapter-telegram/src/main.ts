@@ -9,24 +9,35 @@ import {
 	type OriginRef,
 	OUTBOUND_FILE_MAX_BYTES,
 	originKey,
+	type PromptImage,
+	ProtocolError,
 } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import {
 	describeInboundBody,
+	prepareTelegramImage,
 	pruneTelegramAttachments,
 	type TelegramAttachmentCarrier,
+	TelegramAttachmentRetryableError,
 	type TelegramAttachmentSaver,
 	TelegramAttachmentStore,
 	type TelegramFileApi,
 	telegramAttachment,
 } from "./attachments";
 import { adapterHome, type LoadedTelegramAdapterConfig, loadTelegramAdapterConfig } from "./config";
+import {
+	escapeHtml,
+	markdownToTelegramHtml,
+	splitTelegramHtml,
+	TELEGRAM_MESSAGE_LIMIT,
+	TELEGRAM_PARSE_MODE,
+	telegramHtmlToPlainText,
+} from "./format";
 import { type TelegramMessageOriginShape, telegramMessageOrigin } from "./origin";
 import { telegramReactionFor } from "./reactions";
 import { resolveTelegramReplyContext, type TelegramReplyMessageShape } from "./reply";
 import { TelegramAdapterState } from "./state";
 
-const TELEGRAM_MESSAGE_LIMIT = 4_096;
 /**
  * sendPhoto refuses photos over 10 MB (https://core.telegram.org/bots/api#sendphoto).
  * Decimal megabytes keep us under the limit whichever unit Telegram means;
@@ -57,6 +68,12 @@ export interface TelegramMessage extends TelegramMessageOriginShape, TelegramAtt
 	/** Media messages carry their text here instead of in `text`. */
 	readonly caption?: string;
 	readonly reply_to_message?: TelegramReplyMessageShape;
+	/** Service message: forum topic was created. */
+	readonly forum_topic_created?: {
+		readonly name: string;
+		readonly icon_color?: number;
+		readonly icon_custom_emoji_id?: string;
+	};
 }
 
 /** One entry of Telegram's `ReactionType` union; bots only ever set/read `type: "emoji"`. */
@@ -85,10 +102,38 @@ export interface TelegramMessageReactionUpdated {
 	readonly new_reaction: readonly TelegramReactionType[];
 }
 
+/**
+ * Telegram callback_query update when a user presses an inline button.
+ * Only messages sent by the bot fire callback_query; Telegram itself filters by origin.
+ */
+export interface TelegramCallbackQuery {
+	readonly id: string;
+	readonly from: {
+		readonly id: number | string;
+		readonly username?: string;
+		readonly first_name?: string;
+		readonly is_bot?: boolean;
+	};
+	readonly chat_instance: string;
+	/** Callback query fires on any message with inline keyboard buttons. */
+	readonly message?: {
+		readonly message_id: number;
+		readonly date: number;
+		readonly chat: TelegramMessageOriginShape["chat"];
+		readonly is_topic_message?: boolean;
+		readonly message_thread_id?: number;
+	};
+	/** Inline mode callbacks have only inline_message_id, which we cannot answer. */
+	readonly inline_message_id?: string;
+	/** Button data as configured; at most 64 bytes. */
+	readonly data?: string;
+}
+
 export interface TelegramUpdate {
 	readonly update_id: number;
 	readonly message?: TelegramMessage;
 	readonly message_reaction?: TelegramMessageReactionUpdated;
+	readonly callback_query?: TelegramCallbackQuery;
 }
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -97,6 +142,8 @@ export class TelegramApiError extends Error {
 	constructor(
 		readonly status: number,
 		message: string,
+		/** Telegram's flood-control `parameters.retry_after`, in seconds, when it sent one. */
+		readonly retryAfterSeconds?: number,
 	) {
 		super(message);
 		this.name = "TelegramApiError";
@@ -225,7 +272,12 @@ export class TelegramBotApi implements TelegramFileApi {
 		if (isObject(body) && body.ok === false) {
 			const description =
 				typeof body.description === "string" ? this.#redact(body.description) : `Telegram ${method} failed`;
-			throw new TelegramApiError(response.status, description);
+			const retryAfter = isObject(body.parameters) ? body.parameters.retry_after : undefined;
+			throw new TelegramApiError(
+				response.status,
+				description,
+				typeof retryAfter === "number" && Number.isFinite(retryAfter) && retryAfter >= 0 ? retryAfter : undefined,
+			);
 		}
 		if (response.ok && isTelegramResult(body)) return body.result as T;
 		const detail = `Telegram ${method} returned an invalid response (HTTP ${response.status})`;
@@ -241,7 +293,7 @@ export class TelegramBotApi implements TelegramFileApi {
 			"getUpdates",
 			{
 				timeout: TELEGRAM_POLL_SECONDS,
-				allowed_updates: ["message", "message_reaction"],
+				allowed_updates: ["message", "message_reaction", "callback_query"],
 				...(offset === undefined ? {} : { offset }),
 			},
 			undefined,
@@ -250,11 +302,17 @@ export class TelegramBotApi implements TelegramFileApi {
 		);
 	}
 
-	sendMessage(chatId: string, text: string, messageThreadId?: number): Promise<unknown> {
+	sendMessage(
+		chatId: string,
+		text: string,
+		messageThreadId?: number,
+		parseMode?: typeof TELEGRAM_PARSE_MODE,
+	): Promise<{ readonly message_id: number }> {
 		return this.call("sendMessage", {
 			chat_id: chatId,
 			text,
 			...(messageThreadId === undefined ? {} : { message_thread_id: messageThreadId }),
+			...(parseMode === undefined ? {} : { parse_mode: parseMode }),
 		});
 	}
 
@@ -267,6 +325,14 @@ export class TelegramBotApi implements TelegramFileApi {
 			chat_id: chatId,
 			message_id: Number(messageId),
 			reaction: emoji ? [{ type: "emoji", emoji }] : [],
+		});
+	}
+
+	/** Answers a callback query to stop the client spinning. */
+	answerCallbackQuery(callbackQueryId: string, text?: string): Promise<unknown> {
+		return this.call("answerCallbackQuery", {
+			callback_query_id: callbackQueryId,
+			...(text ? { text } : {}),
 		});
 	}
 
@@ -285,12 +351,51 @@ function withTimeout(timeoutMs: number, signal?: AbortSignal): AbortSignal {
 	return signal ? AbortSignal.any([signal, timeout]) : timeout;
 }
 
-export function chunkTelegramMessage(text: string): string[] {
-	if (text.length === 0) return [""];
-	const chunks: string[] = [];
-	for (let offset = 0; offset < text.length; offset += TELEGRAM_MESSAGE_LIMIT)
-		chunks.push(text.slice(offset, offset + TELEGRAM_MESSAGE_LIMIT));
-	return chunks;
+const DUPLICATE_WARNING_PREFIX = `${escapeHtml("[recovered - may be a duplicate]")} `;
+
+/**
+ * Renders a persona reply the way GJC's Telegram notifier does: Markdown becomes
+ * Telegram HTML, then the result is split without breaking a tag or entity (open
+ * tags are closed and reopened across chunks). Every chunk leaves room for the
+ * duplicate-warning prefix, so a resumed delivery can warn on whichever chunk
+ * it resends first. A reply that renders to markup with no visible text (`>`,
+ * `# `) is posted as its literal text instead of not at all.
+ */
+function telegramDeliveryChunks(text: string): string[] {
+	const max = TELEGRAM_MESSAGE_LIMIT - DUPLICATE_WARNING_PREFIX.length;
+	const html = markdownToTelegramHtml(text);
+	const markupOnly = telegramHtmlToPlainText(html).trim() === "" && text.trim() !== "";
+	// The literal fallback drops NUL just as the renderer does: it must never reach Telegram.
+	return splitTelegramHtml(markupOnly ? escapeHtml(text.replaceAll("\u0000", "")) : html, max);
+}
+
+/** The Telegram HTML messages one delivery posts, in order. */
+export function renderTelegramDelivery(text: string, duplicateWarning = false): string[] {
+	const chunks = telegramDeliveryChunks(text);
+	return duplicateWarning
+		? chunks.map((chunk, index) => (index === 0 ? DUPLICATE_WARNING_PREFIX + chunk : chunk))
+		: chunks;
+}
+
+/** Telegram's HTML parser rejects the chunk itself; resending it unformatted is safe. */
+function isEntityParseError(error: unknown): boolean {
+	return error instanceof TelegramApiError && error.status === 400 && /can't parse entities/i.test(error.message);
+}
+
+async function sendTelegramHtml(
+	bot: Pick<TelegramBotApi, "sendMessage">,
+	chatId: string,
+	html: string,
+	messageThreadId: number | undefined,
+): Promise<number> {
+	try {
+		const result = await bot.sendMessage(chatId, html, messageThreadId, TELEGRAM_PARSE_MODE);
+		return result.message_id;
+	} catch (error) {
+		if (!isEntityParseError(error)) throw error;
+		const result = await bot.sendMessage(chatId, telegramHtmlToPlainText(html), messageThreadId);
+		return result.message_id;
+	}
 }
 
 export function deliveryFailureIsAmbiguous(error: unknown): boolean {
@@ -298,26 +403,193 @@ export function deliveryFailureIsAmbiguous(error: unknown): boolean {
 	return !(error instanceof TelegramApiError);
 }
 
+/**
+ * A partly delivered reply ends ambiguous so the ledger keeps it (and warns on a
+ * replay after restart), but a retry whose next chunk Telegram refuses again
+ * gets no further: the stall that reaches this count reports definitive
+ * non-delivery, so the ledger's definitive-failure cap ends the delivery instead
+ * of retrying it for the whole freshness window. A transport failure stays
+ * ambiguous (the chunk may have landed) and is resent alone, under the
+ * duplicate warning, until the freshness window ends.
+ */
+const TELEGRAM_PARTIAL_STALL_LIMIT = 5;
+/**
+ * Longest total flood-control wait one settlement honors; a longer `retry_after`
+ * fails the attempt and leaves the wait to the ledger's retry backoff. A
+ * settlement that outlasts the gateway's 60-second ack window is replayed onto
+ * the same per-chat queue and finds its progress, so it resumes rather than
+ * reposting.
+ */
+const TELEGRAM_RETRY_AFTER_BUDGET_MS = 30_000;
+/** Bounds the in-memory progress kept for deliveries this process settled. */
+const TELEGRAM_PROGRESS_LIMIT = 256;
+
+interface TelegramChunkProgress {
+	/**
+	 * The chunks rendered on first sight; a resume never re-renders, so boundaries
+	 * cannot shift. A fully posted delivery drops them (0 of 0 sent).
+	 */
+	readonly chunks: readonly string[];
+	/** Chunks Telegram accepted, in order. `sent === chunks.length` means posted in full. */
+	sent: number;
+	/** The chunk at `sent` may have been posted (transport failure), so its resend carries the warning. */
+	uncertain: boolean;
+	/** Retries that got no further chunk accepted. */
+	stalls: number;
+	/** The first accepted chunk's reply target, retained across retries and lost confirms. */
+	platformMessageId?: string;
+}
+
+/**
+ * What this process already posted for each delivery, so a ledger retry resumes
+ * at the first chunk Telegram has not accepted instead of reposting the reply
+ * from its first chunk, and a delivery replayed after it was posted in full
+ * (a lost confirm, an ack-timeout replay) is confirmed without reposting. The
+ * gateway ledger never re-dispatches a confirmed delivery on its own, so a
+ * completed entry is only ever hit by such a replay. Memory only: after an
+ * adapter restart (or an eviction) the ledger replays the reply from its first
+ * chunk under the duplicate warning, and a definitive refusal of such a replay
+ * counts toward the ledger's definitive-failure cap.
+ */
+export class TelegramDeliveryProgress {
+	readonly #entries = new Map<string, TelegramChunkProgress>();
+
+	get(deliveryId: string): TelegramChunkProgress | undefined {
+		return this.#entries.get(deliveryId);
+	}
+
+	remember(deliveryId: string, entry: TelegramChunkProgress): void {
+		this.#entries.delete(deliveryId);
+		this.#entries.set(deliveryId, entry);
+		// Completed entries only absorb replays; unresolved ones hold a resume point,
+		// so they are evicted last.
+		for (const evictUnresolved of [false, true])
+			for (const [id, oldest] of this.#entries) {
+				if (this.#entries.size <= TELEGRAM_PROGRESS_LIMIT) return;
+				if (evictUnresolved || oldest.sent === oldest.chunks.length) this.#entries.delete(id);
+			}
+	}
+}
+
+export interface TelegramSettleOptions {
+	/** Shared across settlements so retries resume; a fresh one remembers nothing. */
+	readonly progress?: TelegramDeliveryProgress;
+	readonly sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * A flood-control refusal posted nothing, so the chunk may be resent after its
+ * wait. At least one second per wait, so a `retry_after: 0` answer cannot spin
+ * inside the wait budget.
+ */
+function floodWaitMs(error: unknown): number | undefined {
+	return error instanceof TelegramApiError && error.status === 429 && error.retryAfterSeconds !== undefined
+		? Math.max(1, error.retryAfterSeconds) * 1_000
+		: undefined;
+}
+
 export async function settleTelegramDelivery(
 	gateway: Pick<GatewayClientLike, "request">,
 	bot: Pick<TelegramBotApi, "sendMessage">,
 	state: TelegramAdapterState,
 	message: ChatMessagePayload,
+	options: TelegramSettleOptions = {},
 ): Promise<void> {
 	if (message.origin.platform !== "telegram" || !message.deliveryId) return;
 	const deliveryId = message.deliveryId;
+	const progress = options.progress ?? new TelegramDeliveryProgress();
+	const sleep = options.sleep ?? Bun.sleep;
+	const known = progress.get(deliveryId);
+	if (known && known.sent === known.chunks.length) {
+		await gateway.request("delivery.confirm", {
+			deliveryId,
+			...(known.platformMessageId === undefined ? {} : { platformMessageId: known.platformMessageId }),
+		});
+		return;
+	}
+	let chunks: readonly string[];
 	try {
-		const route = state.routeFor(message.origin);
+		chunks = known?.chunks ?? telegramDeliveryChunks(message.text);
+	} catch (error) {
+		// Nothing was sent, so a reply that cannot be rendered is definitively not
+		// delivered; the ledger's definitive-failure cap ends it.
+		await gateway.request("delivery.fail", {
+			deliveryId,
+			reason: `Telegram rendering failed: ${error instanceof Error ? error.message : String(error)}`,
+			ambiguous: false,
+		});
+		return;
+	}
+	// A known entry already knows what Telegram accepted, so the gateway's
+	// duplicate flag (raised for any ambiguous retry) does not apply to it.
+	const entry: TelegramChunkProgress = known ?? {
+		chunks,
+		sent: 0,
+		uncertain: message.duplicateWarning === true,
+		stalls: 0,
+	};
+	const startedAt = entry.sent;
+	let waitedMs = 0;
+	const route = state.routeFor(message.origin);
+	try {
 		if (!route)
 			throw new TelegramApiError(400, `No persisted Telegram reply route for ${message.origin.conversationId}`);
-		const text = message.duplicateWarning ? `[recovered - may be a duplicate] ${message.text}` : message.text;
-		for (const chunk of chunkTelegramMessage(text)) await bot.sendMessage(route.chatId, chunk, route.messageThreadId);
-		await gateway.request("delivery.confirm", { deliveryId });
+		while (entry.sent < entry.chunks.length) {
+			const chunk = entry.chunks[entry.sent] ?? "";
+			try {
+				const messageId = await sendTelegramHtml(
+					bot,
+					route.chatId,
+					entry.uncertain ? DUPLICATE_WARNING_PREFIX + chunk : chunk,
+					route.messageThreadId,
+				);
+				entry.platformMessageId ??= `${route.chatId}:${messageId}`;
+			} catch (error) {
+				const waitMs = floodWaitMs(error);
+				if (waitMs === undefined || waitedMs + waitMs > TELEGRAM_RETRY_AFTER_BUDGET_MS) throw error;
+				waitedMs += waitMs;
+				await sleep(waitMs);
+				continue;
+			}
+			entry.sent++;
+			entry.uncertain = false;
+			progress.remember(deliveryId, entry);
+		}
+		// A fully posted reply only absorbs replays: keep a chunkless marker
+		// (0 of 0 sent) instead of up to a megabyte of rendered text.
+		if (entry.chunks.length > 0)
+			progress.remember(deliveryId, {
+				chunks: [],
+				sent: 0,
+				uncertain: false,
+				stalls: 0,
+				platformMessageId: entry.platformMessageId,
+			});
+		const platformMessageId = entry.platformMessageId;
+		await gateway.request("delivery.confirm", {
+			deliveryId,
+			...(platformMessageId ? { platformMessageId } : {}),
+		});
 	} catch (error) {
+		const transport = deliveryFailureIsAmbiguous(error);
+		const posted = entry.sent === entry.chunks.length;
+		if (!posted && entry.sent > 0) {
+			// A definitive refusal only proves this attempt did not land; an earlier
+			// uncertain send of the same chunk still may have, so its label stays.
+			entry.uncertain ||= transport;
+			// Only consecutive retries that get no further count: a chunk that
+			// finally landed must not charge its stalls to the next one.
+			entry.stalls = entry.sent === startedAt ? entry.stalls + 1 : 0;
+		}
+		// A redelivery this process holds no progress for (adapter restart, evicted
+		// entry) has lost its resume point and just reposted the prefix, so a
+		// definitive refusal is counted definitive: the ledger's attempt cap then
+		// bounds such replays exactly as it bounded base's from-the-start resends.
+		const resumable = known !== undefined || message.redelivered !== true;
 		await gateway.request("delivery.fail", {
 			deliveryId,
 			reason: error instanceof Error ? error.message : String(error),
-			ambiguous: deliveryFailureIsAmbiguous(error),
+			ambiguous: transport || posted || (entry.sent > 0 && resumable && entry.stalls < TELEGRAM_PARTIAL_STALL_LIMIT),
 		});
 	}
 }
@@ -558,6 +830,7 @@ export function subscribeTelegramDeliveries(
 		Partial<Pick<TelegramBotApi, "sendPhoto" | "sendDocument">>,
 	state: TelegramAdapterState,
 	order: TelegramDeliveryOrder = new TelegramDeliveryOrder(),
+	progress: TelegramDeliveryProgress = new TelegramDeliveryProgress(),
 ): () => void {
 	return gateway.onChatMessage((message) => {
 		if (message.origin.platform !== "telegram" || !message.deliveryId) return;
@@ -568,7 +841,7 @@ export function subscribeTelegramDeliveries(
 				? settleTelegramReaction(gateway, bot, state, message)
 				: message.file
 					? settleTelegramFile(gateway, bot, state, message)
-					: settleTelegramDelivery(gateway, bot, state, message),
+					: settleTelegramDelivery(gateway, bot, state, message, { progress }),
 		);
 	});
 }
@@ -582,21 +855,79 @@ export class TelegramAdapter {
 		readonly attachments: TelegramAttachmentSaver,
 	) {}
 
-	async handleUpdate(gateway: Pick<GatewayClientLike, "request">, update: TelegramUpdate): Promise<boolean> {
-		if (!(await this.state.acceptUpdate(update.update_id))) return false;
+	async handleUpdate(
+		gateway: Pick<GatewayClientLike, "request">,
+		update: TelegramUpdate,
+		bot?: Pick<TelegramBotApi, "answerCallbackQuery">,
+	): Promise<boolean> {
+		if (!Number.isSafeInteger(update.update_id)) throw new Error("Telegram update_id must be a safe integer");
+		if (this.state.updateId !== undefined && update.update_id <= this.state.updateId) return false;
+		// An inbound callback_query: a user pressed an inline button.
+		// Answer every callback immediately by id, before routeability filtering,
+		// so unsupported or rejected callbacks do not pin the client or update cursor.
+		if (update.callback_query) {
+			// Dismissing Telegram's spinner does not confirm gateway admission.
+			if (bot) {
+				try {
+					await bot.answerCallbackQuery(update.callback_query.id);
+				} catch {
+					console.warn("Failed to acknowledge callback_query");
+				}
+			}
+			const callback = describeTelegramCallback(update.callback_query, this.botUserId);
+			if (!callback) return this.state.acceptUpdate(update.update_id);
+			const chatId =
+				callback.origin.kind === "dm"
+					? callback.origin.conversationId
+					: (callback.origin.parentId ?? callback.origin.conversationId);
+			if (this.config.chats?.[chatId]?.engagement === "open") {
+				try {
+					await gateway.request("engagement.callback", callback);
+				} catch (error) {
+					const code = terminalRejection("engagement.callback", error);
+					if (!code) throw error;
+					return this.state.rejectUpdate(update.update_id, "engagement.callback", code);
+				}
+			}
+			return this.state.acceptUpdate(update.update_id);
+		}
 		// An inbound reaction is engagement metadata, never a turn: it is reported via
 		// engagement.reaction and must never reach chat.send.
 		const reaction = describeTelegramReaction(update.message_reaction, this.botUserId);
 		if (reaction) {
-			await gateway.request("engagement.reaction", reaction);
-			return true;
+			try {
+				await gateway.request("engagement.reaction", reaction);
+			} catch (error) {
+				if (!(error instanceof ProtocolError) || error.code !== "invalid_params") throw error;
+				return this.state.rejectUpdate(update.update_id, "engagement.reaction");
+			}
+			return this.state.acceptUpdate(update.update_id);
 		}
 		const message = update.message;
-		if (!message?.from) return true;
+		if (!message?.from) return this.state.acceptUpdate(update.update_id);
 		// A photo or file has no `text`; forwarding text alone dropped it without a trace.
 		const content = message.text ?? message.caption ?? "";
 		const attachment = telegramAttachment(message);
-		if (content === "" && !attachment) return true;
+		// A forum topic's creation service message is the topic root: its message id is the
+		// topic's message_thread_id. Record it as context only, so the gateway can show it as
+		// the thread root on the topic's first turn without answering the service message.
+		if (message.forum_topic_created && content === "" && !attachment) {
+			const origin = telegramMessageOrigin(message);
+			await this.state.rememberOrigin(origin, origin.kind === "topic" ? message.message_thread_id : undefined);
+			try {
+				await gateway.request("chat.send", {
+					origin,
+					text: `Forum topic created: ${message.forum_topic_created.name}`,
+					engagement: { ...engagementForMessage(message, origin, this.botUsername, this.botUserId), contextOnly: true },
+					messageId: telegramInboundMessageId(message.chat.id, message.message_id),
+				});
+			} catch (error) {
+				if (!(error instanceof ProtocolError) || error.code !== "invalid_params") throw error;
+				return this.state.rejectUpdate(update.update_id, "chat.send");
+			}
+			return this.state.acceptUpdate(update.update_id);
+		}
+		if (content === "" && !attachment) return this.state.acceptUpdate(update.update_id);
 		const origin = telegramMessageOrigin(message);
 		await this.state.rememberOrigin(origin, origin.kind === "topic" ? message.message_thread_id : undefined);
 		const baseEngagement = engagementForMessage(message, origin, this.botUsername, this.botUserId);
@@ -604,16 +935,43 @@ export class TelegramAdapter {
 			origin.kind !== "dm" && this.config.chats?.[origin.parentId ?? origin.conversationId]?.engagement === "open"
 				? { ...baseEngagement, mentioned: true }
 				: baseEngagement;
-		const stored = attachment
-			? await this.attachments.save(attachment, String(message.chat.id), message.message_id)
-			: undefined;
-		await gateway.request("chat.send", {
-			origin,
-			text: describeInboundBody(content, attachment, stored),
-			engagement,
-			messageId: telegramInboundMessageId(message.chat.id, message.message_id),
-		});
-		return true;
+		let stored: Awaited<ReturnType<TelegramAttachmentSaver["save"]>> | undefined;
+		let images: PromptImage[] | undefined;
+		if (attachment?.kind === "image") {
+			try {
+				stored = await this.attachments.save(attachment, String(message.chat.id), message.message_id);
+				if (!stored) throw new Error("image attachment was not saved");
+				if (!("path" in stored) && stored.retryable) throw new TelegramAttachmentRetryableError();
+				const prepared = await prepareTelegramImage(stored);
+				if (prepared.images.length === 0) throw new Error("image preparation produced no images");
+				images = prepared.images;
+			} catch (error) {
+				if (error instanceof TelegramAttachmentRetryableError) throw error;
+				// Telegram has no local allowlist that proves a failure notice is authorized.
+				// Do not dispatch a text-only turn or post into a chat the gateway may reject.
+				console.error(
+					`Telegram inbound image rejected message=${telegramInboundMessageId(message.chat.id, message.message_id)}.`,
+				);
+				return this.state.acceptUpdate(update.update_id);
+			}
+		} else if (attachment) {
+			stored = await this.attachments.save(attachment, String(message.chat.id), message.message_id);
+			if (!("path" in stored) && stored.retryable) throw new TelegramAttachmentRetryableError();
+		}
+		const body = describeInboundBody(content, attachment, stored, images !== undefined);
+		try {
+			await gateway.request("chat.send", {
+				origin,
+				text: body,
+				engagement,
+				messageId: telegramInboundMessageId(message.chat.id, message.message_id),
+				...(images ? { images } : {}),
+			});
+		} catch (error) {
+			if (!(error instanceof ProtocolError) || error.code !== "invalid_params") throw error;
+			return this.state.rejectUpdate(update.update_id, "chat.send");
+		}
+		return this.state.acceptUpdate(update.update_id);
 	}
 }
 
@@ -653,6 +1011,18 @@ export interface TelegramReactionEvent {
 	readonly targetMessageId: string;
 	readonly emoji: string;
 	readonly action: "add" | "remove";
+	readonly engagement: EngagementContext;
+}
+
+/**
+ * Telegram callback_query event: a user pressed an inline button on a message.
+ * When forwarded to the gateway, it becomes engagement.callback — not a turn.
+ */
+export interface TelegramCallbackEvent {
+	readonly sourceEventId: string;
+	readonly origin: OriginRef;
+	readonly targetMessageId: string;
+	readonly data: string;
 	readonly engagement: EngagementContext;
 }
 
@@ -701,6 +1071,63 @@ export function describeTelegramReaction(
 
 function emojiReactions(reactions: readonly TelegramReactionType[]): string[] {
 	return reactions.flatMap((reaction) => (reaction.type === "emoji" && reaction.emoji ? [reaction.emoji] : []));
+}
+
+/**
+ * Describes a callback_query update: a user pressed an inline button on a message.
+ * Callback queries on messages the bot did not send are silently ignored (Telegram's
+ * own filter), and queries without data are discarded. Queries from the bot itself
+ * are ignored. Only the message path reports the callback (inline_message_id queries
+ * have no message, so they cannot be answered by adapters).
+ */
+export function describeTelegramCallback(
+	update: TelegramCallbackQuery | undefined,
+	botUserId: string,
+): TelegramCallbackEvent | undefined {
+	if (!update?.id || !update.data || !update.message) return undefined;
+	const actorId = String(update.from?.id ?? "");
+	if (!actorId || actorId === botUserId) return undefined;
+	const chat = update.message.chat;
+	const declaresTopic = update.message.is_topic_message === true;
+	const hasThread = update.message.message_thread_id !== undefined;
+	const inaccessible = !(update.message.date > 0);
+	const isGroupChat = chat.type === "group" || chat.type === "supergroup";
+	if (isGroupChat) {
+		// Topic flags must agree whenever present. An inaccessible message carries no
+		// trustworthy topic metadata, so a forum chat remains ambiguous and is rejected;
+		// ordinary groups and non-forum supergroups route by chat/message_id alone.
+		if (declaresTopic !== hasThread) return undefined;
+		if (chat.is_forum === true && (inaccessible || (!declaresTopic && !hasThread))) return undefined;
+	}
+	let origin: OriginRef;
+	try {
+		origin = telegramMessageOrigin({
+			chat,
+			from: update.from,
+			...(inaccessible
+				? {}
+				: {
+						is_topic_message: update.message.is_topic_message,
+						message_thread_id: update.message.message_thread_id,
+					}),
+		});
+	} catch {
+		return undefined;
+	}
+	const authorName = update.from?.username ?? update.from?.first_name;
+	return {
+		sourceEventId: update.id,
+		origin,
+		targetMessageId: telegramInboundMessageId(chat.id, update.message.message_id),
+		data: update.data,
+		engagement: {
+			mentioned: false,
+			group: origin.kind !== "dm",
+			authorId: actorId,
+			...(authorName ? { authorName } : {}),
+			...(chat.title ? { channelLabel: chat.title } : {}),
+		},
+	};
 }
 
 export function engagementForMessage(
@@ -755,14 +1182,21 @@ export async function startTelegramAdapter(config: LoadedTelegramAdapterConfig):
 	for (;;) {
 		try {
 			for (const update of await bot.getUpdates(state.updateId === undefined ? undefined : state.updateId + 1))
-				await adapter.handleUpdate(gateway, update);
+				await adapter.handleUpdate(gateway, update, bot);
 		} catch {
 			await Bun.sleep(1_000);
 		}
 	}
 }
 
-class ReconnectingGateway implements GatewayClientLike {
+function terminalRejection(verb: string, error: unknown): "invalid_params" | "unauthorized" | undefined {
+	if (!(error instanceof ProtocolError)) return undefined;
+	if (error.code === "invalid_params") return error.code;
+	if (verb === "engagement.callback" && error.code === "unauthorized") return error.code;
+	return undefined;
+}
+
+export class ReconnectingGateway implements GatewayClientLike {
 	#client: GajaewayClient | undefined;
 	#reconnecting = false;
 	#attempt = 0;
@@ -770,6 +1204,9 @@ class ReconnectingGateway implements GatewayClientLike {
 	// Shared across reconnects so a delivery replayed on a new connection still
 	// waits behind the conversation's in-flight settlement.
 	readonly #deliveryOrder = new TelegramDeliveryOrder();
+	// Shared across reconnects so a retry replayed on a new connection resumes
+	// after the chunks this process already posted.
+	readonly #deliveryProgress = new TelegramDeliveryProgress();
 	#handlers = new Set<(message: ChatMessagePayload) => void>();
 
 	constructor(
@@ -790,6 +1227,8 @@ class ReconnectingGateway implements GatewayClientLike {
 		try {
 			const options = {
 				clientName: "adapter-telegram",
+				adapterPlatform: "telegram",
+				requiredCapabilities: ["chat.images"],
 				onRetry: (attempt: number, delayMs: number, error: unknown) =>
 					console.warn(
 						`gateway_socket_waiting client=adapter-telegram path=${this.socketPath} attempt=${attempt} retry_in_ms=${delayMs} detail=${error instanceof Error ? error.message : String(error)}`,
@@ -801,7 +1240,13 @@ class ReconnectingGateway implements GatewayClientLike {
 			this.#client = client;
 			this.#attempt = 0;
 			this.#deliveryOff?.();
-			this.#deliveryOff = subscribeTelegramDeliveries(client, this.bot, this.state, this.#deliveryOrder);
+			this.#deliveryOff = subscribeTelegramDeliveries(
+				client,
+				this.bot,
+				this.state,
+				this.#deliveryOrder,
+				this.#deliveryProgress,
+			);
 			this.monitor(client);
 		} catch {
 			this.scheduleReconnect();
@@ -813,7 +1258,7 @@ class ReconnectingGateway implements GatewayClientLike {
 		try {
 			return await this.#client.request<T>(verb, params);
 		} catch (error) {
-			this.scheduleReconnect();
+			if (!terminalRejection(verb, error)) this.scheduleReconnect();
 			throw error;
 		}
 	}

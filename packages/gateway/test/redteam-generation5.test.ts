@@ -12,7 +12,7 @@ import {
 } from "../src/orchestrator/persona-session";
 import type { SessionSendInput, SessionSteerInput } from "../src/orchestrator/session-port";
 import { type GatewayServer, messageEditId, renderMessageEdit, startUnixServer } from "../src/server/server";
-import { Store } from "../src/store";
+import { LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { attachTestBrokerOwnership, ScriptedSessionPort, steerRefused } from "./session-port.fake";
 
 const ORIGIN = { platform: "loopback", kind: "loopback", conversationId: "generation-5" } as const;
@@ -655,6 +655,7 @@ ALTER TABLE inbound_messages ADD COLUMN accepted_at TEXT;
 ALTER TABLE inbound_messages ADD COLUMN bound_session_id TEXT;
 ALTER TABLE inbound_messages ADD COLUMN dispatched_at TEXT;
 ALTER TABLE inbound_messages ADD COLUMN terminal_delivery_id TEXT;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version > 18;
 INSERT INTO inbound_messages (message_id, origin_key, origin_ref_json, body, engagement_json, state, received_at, batch_key, batch_role, batch_epoch, batch_state, attributed_op_ref, accepted_at, bound_session_id, dispatched_at, terminal_delivery_id) VALUES
  ('ride-trigger', 'migration/ride', '{}', 'first', NULL, 'pending', '2026-09-04T00:00:00.000Z', 'batch', 'trigger', 7, 'settled', 'gw-p-ride', NULL, 'session-ride', '2026-09-04T00:00:00.001Z', NULL),
@@ -663,7 +664,7 @@ INSERT INTO inbound_messages (message_id, origin_key, origin_ref_json, body, eng
 		raw.close();
 
 		upgraded = await Store.open(path);
-		expect(upgraded.schemaVersion).toBe(38);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 		expect(upgraded.inbox.turnRows("gw-p-ride").map((row) => [row.message_id, row.turn_role, row.turn_state])).toEqual([
 			["ride-trigger", "trigger", "bound"],
 			["ride-member", "steer", "bound"],

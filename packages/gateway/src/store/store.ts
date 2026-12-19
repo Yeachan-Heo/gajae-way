@@ -1,12 +1,18 @@
 import { parseLaneJobRecord } from "@gajae-gateway/subsession";
 import { StoreCore, type StoreOpenOptions } from "./core";
 import { BindingsGroup, type BrokerAuthority } from "./groups/bindings";
-import { InboxGroup, RETENTION_BATCH_ROWS } from "./groups/inbox";
+import {
+	InboxGroup,
+	type InboxReconciliationReceipt,
+	inboxReconciliationNoticeId,
+	RETENTION_BATCH_ROWS,
+} from "./groups/inbox";
 import { JournalGroup } from "./groups/journal";
 import { MemoryGroup } from "./groups/memory";
 import { MonitorsGroup } from "./groups/monitors";
 import { OutboxGroup } from "./groups/outbox";
 import { WorkAttemptStateError, WorkGroup } from "./groups/work";
+import { WorkQueueGroup } from "./groups/work-queue";
 import { type OwnedTable, TABLE_OWNER } from "./ownership";
 import type { WriteTx } from "./tx";
 
@@ -42,6 +48,7 @@ export class Store {
 	readonly outbox: OutboxGroup;
 	readonly inbox: InboxGroup;
 	readonly work: WorkGroup;
+	readonly workQueue: WorkQueueGroup;
 	readonly monitors: MonitorsGroup;
 	readonly memory: MemoryGroup;
 	readonly journal: JournalGroup;
@@ -49,12 +56,49 @@ export class Store {
 	constructor(core: StoreCore) {
 		this.core = core;
 		this.bindings = new BindingsGroup(core);
-		this.outbox = new OutboxGroup(core);
+		this.outbox = new OutboxGroup(core, (tx, id) => {
+			const link = `held-terminal-delivery:${id}`;
+			const key = core.metaGet(link);
+			if (!key) return;
+			core.metaDelete(link);
+			const raw = core.metaGet(key);
+			if (!raw) return;
+			const receipt = JSON.parse(raw) as InboxReconciliationReceipt;
+			if (receipt.outcome === "held" && receipt.evidence.terminalDeliveryIds.includes(id))
+				this.trackHeldDeliveries(tx, key, receipt);
+		});
 		this.inbox = new InboxGroup(core);
 		this.work = new WorkGroup(core);
+		this.workQueue = new WorkQueueGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);
 		this.journal = new JournalGroup(core);
+	}
+
+	/** Persist the sealed plan with its receipt: acknowledgements can outlive the actor and inbox row. */
+	trackHeldDeliveries(tx: WriteTx, key: string, receipt: InboxReconciliationReceipt): void {
+		const pending: string[] = [];
+		for (const id of receipt.evidence.terminalDeliveryIds) {
+			const delivery = this.outbox.get(id);
+			if (!delivery || delivery.originKey !== receipt.originKey || delivery.state === "expired") return;
+			if (delivery.state !== "confirmed") pending.push(id);
+		}
+		if (pending.length) {
+			this.core.metaSet(key, JSON.stringify(receipt));
+			for (const id of pending) this.core.metaSet(`held-terminal-delivery:${id}`, key);
+			return;
+		}
+		this.core.metaSet(
+			key,
+			JSON.stringify({
+				...receipt,
+				outcome: "delivered",
+				reason: "exact_terminal_deliveries_confirmed",
+				checkedAt: new Date().toISOString(),
+				intervention: null,
+			} satisfies InboxReconciliationReceipt),
+		);
+		this.outbox.expirePending(tx, inboxReconciliationNoticeId(receipt.messageId, receipt.sourceEpoch));
 	}
 
 	static async open(path: string, options: StoreOpenOptions = {}): Promise<Store> {
@@ -112,7 +156,8 @@ export class Store {
 				if (job.jobId !== row.job_id) throw new WorkAttemptStateError();
 				if (
 					!this.bindings.isQuarantined("work", job.jobId) &&
-					(job.attempts.some((attempt) => attempt.endedAt === undefined) || !["done", "aborted"].includes(job.state))
+					(job.attempts.some((attempt) => attempt.endedAt === undefined) ||
+						!["done", "aborted", "disposed"].includes(job.state))
 				)
 					openWork++;
 			}
@@ -122,6 +167,7 @@ export class Store {
 				if (runtime?.settledAt === null) openWork++;
 			}
 			openWork += this.work.laneReportOpenCount();
+			openWork += this.workQueue.openCount();
 		} catch (error) {
 			if (!(error as Error).message.includes("no such table")) throw error;
 		}
@@ -162,6 +208,7 @@ export class Store {
 			note("monitor_events", monitors.events);
 			note("monitor_slots", monitors.slots);
 			note("deliveries", this.outbox.sweep(tx, cutoffs));
+			note("message_id_aliases", this.inbox.sweepAliases(tx, batch));
 			note("lane_reports", this.work.sweep(tx, cutoffs));
 			let journalDeleted = this.journal.sweep(tx, cutoffs);
 			const remainingBudget = batch - journalDeleted;

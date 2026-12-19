@@ -2,13 +2,14 @@ import { createHash } from "node:crypto";
 import {
 	type ChatMessagePayload,
 	isSilentOutput,
+	isWorkRefusalCause,
 	type OriginRef,
 	originKey,
+	parseOriginKey,
 	validateOriginRef,
 } from "@gajae-gateway/protocol";
 import {
 	assertValidOpRef,
-	closeAttempt,
 	type LaneJobRecord,
 	type LaneJobState,
 	type PromptStatusBody,
@@ -29,8 +30,10 @@ export type WorkAttemptDecision =
 	| "suppressed"
 	| "no_target"
 	| "wake_unaccepted"
-	| "recovery_indeterminate";
-export type WorkAttemptRequestedDecision = "report" | "suppressed" | "no_target" | "wake_unaccepted";
+	| "recovery_indeterminate"
+	/** A failed completion check re-steered the lane; this attempt owes its parent no report. */
+	| "resteered";
+export type WorkAttemptRequestedDecision = "report" | "suppressed" | "no_target" | "wake_unaccepted" | "resteered";
 
 export function workAttemptEndState(
 	reason: string,
@@ -41,7 +44,7 @@ export function workAttemptEndState(
 			? "terminal_missing_receipt"
 			: ["terminal_uncertain", "session_dead", "session_disowned", "recovery_indeterminate"].includes(reason)
 				? "terminal_uncertain"
-				: ["sdk_failed", "send_rejected"].includes(reason)
+				: ["sdk_failed", "send_rejected", "provider_transport"].includes(reason)
 					? "failed"
 					: "attempt_ended";
 }
@@ -60,6 +63,10 @@ export type WorkParent =
 			readonly triggerMessageId?: string;
 	  }
 	| { readonly kind: "lane"; readonly name: string; readonly root: WorkReportRoot | null };
+
+export type WorkAuthorizationOwner =
+	| { readonly kind: "persona"; readonly originKey: string }
+	| { readonly kind: "lane"; readonly name: string; readonly rootOriginKey: string | null };
 
 export interface WorkAttemptOutputProof {
 	readonly opRef: string;
@@ -86,6 +93,12 @@ export interface WorkAttemptOutput {
 	readonly proof: WorkAttemptOutputProof | null;
 	/** Proven original attempt-final silence survives output loss and ledger pruning. */
 	readonly knownSilence: WorkAttemptOutputProof | null;
+	/**
+	 * Set on a settled silent attempt whose internal no-text report was admitted.
+	 * The settled record clears knownSilence and uses an unavailable disposition so
+	 * older same-schema binaries can still validate and read it.
+	 */
+	readonly reportedSilence?: true;
 	/** Transport failure details for failed attempts with terminal_missing_receipt. */
 	readonly transportCause?: {
 		readonly kind: string;
@@ -102,7 +115,50 @@ export interface WorkAttemptTerminalEvidence {
 	readonly kind: "broker" | "local";
 	readonly observedAt: string;
 	readonly reasonCode: string;
+	readonly refusalCode?: string;
 	readonly status?: PromptStatusBody;
+}
+
+/** Classified SDK tokens only: never persist provider messages or diagnostics. */
+export const WORK_OUTCOME_TOKENS = {
+	kind: ["stopped", "success", "failure", "failed", "cancelled", "completed"],
+	provenance: ["client_cancel", "runtime", "broker", "receipt", "agent", "agent_end", "agent_failed", "deadline"],
+	code: ["prompt_failed", "prompt_deadline_exceeded"],
+	providerCode: [
+		"provider_down",
+		"provider_unavailable",
+		"upstream_stream_interrupted",
+		"upstream_error",
+		"transport_reset",
+		"stream_first_event_timeout",
+		"empty_response",
+		"server_is_overloaded",
+		"provider_rejected",
+		"agent_failed",
+		"internal",
+		"local_snapshot_failure",
+		"local_buffer_overflow",
+		"argument_validation",
+		"execution",
+		"io_error",
+		"skill_runtime",
+		"escaped_arguments_discarded",
+		"prompt_failed",
+		"aborted",
+		...Array.from({ length: 200 }, (_, index) => `provider_http_${400 + index}`),
+	],
+	phase: ["submission", "post_start"],
+	category: ["provider_transport", "provider_rejected", "agent_runtime", "deadline", "unknown"],
+} as const;
+
+/** Receipt availability is not an execution-end verdict or a failure cause. */
+export function unresolvedTerminalReceipt(terminal: WorkAttemptTerminalEvidence | null | undefined): boolean {
+	return (
+		terminal?.kind === "broker" &&
+		(terminal.status?.status === "failed"
+			? terminal.status.receiptState !== "present"
+			: terminal.status?.receiptState === "missing")
+	);
 }
 
 /** The caller must first validate and sanitize the correlated status. */
@@ -111,20 +167,21 @@ export function terminalEvidence(
 	observedAt: string,
 ): WorkAttemptTerminalEvidence | undefined {
 	if (status.status !== "terminal_ok" && status.status !== "failed") return undefined;
-	const reasonCode =
-		status.receiptState === "missing"
-			? "terminal_missing_receipt"
-			: status.receiptState === "unknown"
-				? "terminal_uncertain"
-				: status.status === "failed"
-					? status.error?.code === "prompt_deadline_exceeded"
-						? "prompt_deadline_exceeded"
-						: "sdk_failed"
-					: status.receiptState === "present" && status.outcome?.reason === "end_turn"
-						? "end_turn"
-						: ["cancelled", "max_tokens", "max_turn_requests", "refusal"].includes(status.outcome?.reason ?? "")
-							? status.outcome!.reason!
-							: "stopped_incomplete";
+	let reasonCode: string;
+	if (status.status === "failed") {
+		reasonCode =
+			status.error?.code === "prompt_deadline_exceeded" || status.outcome?.code === "prompt_deadline_exceeded"
+				? "prompt_deadline_exceeded"
+				: status.outcome?.category === "provider_transport"
+					? "provider_transport"
+					: "sdk_failed";
+	} else if (status.receiptState === "missing") reasonCode = "terminal_missing_receipt";
+	else if (status.receiptState === "unknown") reasonCode = "terminal_uncertain";
+	else if (status.receiptState === "present" && status.outcome?.reason === "end_turn") reasonCode = "end_turn";
+	else
+		reasonCode = ["cancelled", "max_tokens", "max_turn_requests", "refusal"].includes(status.outcome?.reason ?? "")
+			? status.outcome!.reason!
+			: "stopped_incomplete";
 	return { kind: "broker", observedAt, reasonCode, status };
 }
 
@@ -138,6 +195,16 @@ export interface WorkAttemptRuntime {
 	readonly cwd: string;
 	readonly startedAt: string;
 	readonly mode: WorkAttemptMode;
+	readonly successorOf?: {
+		readonly name: string;
+		readonly opRef: string;
+		readonly sessionId: string;
+		readonly baseSha: string;
+		readonly authorizedAt: string;
+	};
+	/** Privacy-safe identity of the original successor request; immutable with its link. */
+	readonly successorRequestFingerprint?: string;
+	readonly successor?: { readonly name: string; readonly opRef: string; readonly sessionId: string };
 	readonly sendPhase: "prepared" | "accepted" | "uncertain";
 	readonly sendEvidence: { readonly source: "receipt" | "status"; readonly observedAt: string } | null;
 	/** Turn-end proof from lifecycle or live idle reconciliation; a missing receipt alone is not proof. */
@@ -145,6 +212,7 @@ export interface WorkAttemptRuntime {
 	readonly terminal: WorkAttemptTerminalEvidence | null;
 	readonly output: WorkAttemptOutput;
 	readonly parent: WorkParent | null;
+	readonly authorizationOwner?: WorkAuthorizationOwner | null;
 	readonly reportId: string;
 	readonly wakeReportId: string | null;
 	readonly noticeHash: string | null;
@@ -155,7 +223,7 @@ export interface WorkAttemptRuntime {
 }
 
 export type WorkAttemptPatch = Partial<
-	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output">
+	Pick<WorkAttemptRuntime, "sendPhase" | "sendEvidence" | "turnEndObservedAt" | "terminal" | "output" | "successor">
 >;
 export interface WorkAttemptSettlement extends WorkAttemptPatch {
 	readonly decision: WorkAttemptRequestedDecision;
@@ -171,7 +239,7 @@ export interface WorkAttemptAdmissionPersona {
 		readonly body: string;
 		readonly receivedAt: string;
 	};
-	readonly fallbackPayload: ChatMessagePayload;
+	readonly fallbackPayload?: ChatMessagePayload;
 	readonly holdReason?: string;
 }
 
@@ -188,6 +256,13 @@ export interface WorkAttemptAdmissionLane {
 	readonly fallbackPayload: ChatMessagePayload | null;
 }
 
+const DURABLE_PERSONA_HOLD_REASONS: ReadonlySet<string> = new Set(["quarantined_turn"]);
+
+/** Holds that cannot clear without breaking immutable broker quarantine or operator recovery. */
+export function isDurablePersonaHoldReason(reason: string | undefined): boolean {
+	return reason !== undefined && DURABLE_PERSONA_HOLD_REASONS.has(reason);
+}
+
 export type WorkAttemptAdmission = WorkAttemptAdmissionPersona | WorkAttemptAdmissionLane;
 export interface WorkAttemptSettleResult {
 	readonly runtime: WorkAttemptRuntime;
@@ -198,6 +273,7 @@ export interface WorkAttemptSettleResult {
 
 export interface WorkAttemptSettleChecks {
 	readonly personaSessionExists?: boolean;
+	readonly personaSessionBound?: boolean;
 	readonly personaMessageExists?: boolean;
 	readonly laneParentAvailable?: boolean;
 }
@@ -259,6 +335,7 @@ export function workAccepted(runtime: WorkAttemptRuntime): boolean {
 const WORK_REASON_CODES = new Set([
 	"end_turn",
 	"prompt_deadline_exceeded",
+	"provider_transport",
 	"cancelled",
 	"max_tokens",
 	"max_turn_requests",
@@ -266,6 +343,7 @@ const WORK_REASON_CODES = new Set([
 	"stopped_incomplete",
 	"sdk_failed",
 	"send_rejected",
+	"send_undelivered",
 	"terminal_missing_receipt",
 	"terminal_uncertain",
 	"session_dead",
@@ -273,6 +351,7 @@ const WORK_REASON_CODES = new Set([
 	"host_lost",
 	"recovery_indeterminate",
 	"output_unavailable",
+	"operator_abandoned",
 ]);
 
 export function workAssert(condition: unknown, assertion = "work attempt payload validation"): asserts condition {
@@ -310,6 +389,17 @@ export function validateWorkParent(parent: WorkParent, mode: WorkAttemptMode): v
 	if (parent.root !== null) validateWorkRoot(parent.root);
 }
 
+function validateAuthorizationOrigin(key: unknown): void {
+	workAssert(typeof key === "string");
+	let origin: OriginRef;
+	try {
+		origin = parseOriginKey(key);
+	} catch {
+		throw new WorkAttemptStateError(undefined, "authorization origin key is canonical");
+	}
+	workAssert(["discord", "slack", "telegram", "loopback"].includes(origin.platform));
+}
+
 export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: string): void {
 	workAssert(value && typeof value === "object");
 	workAssert(workString(value.opRef));
@@ -321,12 +411,47 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(Number.isSafeInteger(value.epoch) && value.epoch >= 0);
 	workAssert(workString(value.cwd, 4096) && value.cwd.startsWith("/") && workTime(value.startedAt));
 	workAssert(["start", "run", "historical"].includes(value.mode));
+	for (const link of [value.successorOf, value.successor]) {
+		if (link === undefined) continue;
+		workAssert(link && typeof link === "object");
+		workAssert(typeof link.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(link.name));
+		workAssert(workString(link.opRef));
+		assertValidOpRef(link.opRef);
+		workAssert(
+			typeof link.sessionId === "string" && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(link.sessionId),
+		);
+		workAssert(link.opRef !== value.opRef && link.sessionId !== value.sessionId);
+		workAssert(link.name !== value.sessionKey.slice("work/task/".length));
+	}
+	if (value.successorOf !== undefined) {
+		workAssert(value.mode === "start");
+		workAssert(typeof value.successorOf.baseSha === "string" && /^[0-9a-f]{40}$/.test(value.successorOf.baseSha));
+		workAssert(workTime(value.successorOf.authorizedAt));
+	}
+	if (value.successorRequestFingerprint !== undefined) {
+		workAssert(value.successorOf !== undefined);
+		workAssert(
+			typeof value.successorRequestFingerprint === "string" && /^[0-9a-f]{64}$/.test(value.successorRequestFingerprint),
+		);
+	}
 	workAssert(["prepared", "accepted", "uncertain"].includes(value.sendPhase));
 	workAssert(Number.isSafeInteger(value.version) && value.version >= 0);
 	workAssert(value.deliveryId === workAttemptDeliveryId(instanceId, value.jobId, value.opRef));
 	workAssert(!Object.hasOwn(value, "target"));
 	workAssert(value.parent === null || (value.parent && typeof value.parent === "object"));
 	if (value.parent !== null) validateWorkParent(value.parent, value.mode);
+	const owner = value.authorizationOwner;
+	if (owner !== undefined && owner !== null) {
+		workAssert(typeof owner === "object");
+		if (owner.kind === "persona") {
+			workAssert(Object.keys(owner).length === 2);
+			validateAuthorizationOrigin(owner.originKey);
+		} else {
+			workAssert(owner.kind === "lane" && Object.keys(owner).length === 3);
+			workAssert(typeof owner.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(owner.name));
+			if (owner.rootOriginKey !== null) validateAuthorizationOrigin(owner.rootOriginKey);
+		}
+	}
 	workAssert(value.mode !== "run" || value.parent === null);
 	workAssert(value.reportId === workAttemptReportId(instanceId, value.jobId, value.opRef));
 	workAssert(value.wakeReportId === null || /^lane-report-[0-9a-f]{64}$/.test(value.wakeReportId));
@@ -341,12 +466,17 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		const terminal = value.terminal;
 		workAssert(["broker", "local"].includes(terminal.kind) && workTime(terminal.observedAt));
 		workAssert(WORK_REASON_CODES.has(terminal.reasonCode));
+		if (terminal.refusalCode !== undefined) {
+			workAssert(terminal.kind === "local" && terminal.reasonCode === "send_rejected" && terminal.status === undefined);
+			workAssert(isWorkRefusalCause(terminal.refusalCode));
+		}
 		if (terminal.kind === "broker") workAssert(terminal.status !== undefined);
 		if (terminal.status !== undefined) {
 			const status = terminal.status;
 			workAssert(["terminal_ok", "failed"].includes(status.status));
 			for (const id of [status.turnId, status.commandId, status.clientRef])
-				workAssert(id === undefined || workString(id));
+				workAssert(id === undefined || (typeof id === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(id)));
+			workAssert(status.clientRef === undefined || status.clientRef === value.opRef);
 			for (const at of [status.acceptedAt, status.startedAt, status.terminalAt])
 				workAssert(at === undefined || Number.isFinite(at));
 			workAssert(
@@ -354,12 +484,18 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 			);
 			workAssert(
 				status.error === undefined ||
-					(status.error.message === undefined && WORK_REASON_CODES.has(status.error.code ?? "")),
+					(Object.keys(status.error).every((key) => key === "code") &&
+						(status.error.code === "agent_error" || WORK_REASON_CODES.has(status.error.code ?? ""))),
 			);
 			if (status.outcome) {
 				workAssert(status.outcome.reason === undefined || WORK_REASON_CODES.has(status.outcome.reason));
-				workAssert(status.outcome.kind === undefined || workString(status.outcome.kind, 64));
-				workAssert(status.outcome.provenance === undefined || workString(status.outcome.provenance, 64));
+				workAssert(
+					Object.keys(status.outcome).every((key) => key === "reason" || Object.hasOwn(WORK_OUTCOME_TOKENS, key)),
+				);
+				for (const key of Object.keys(WORK_OUTCOME_TOKENS) as Array<keyof typeof WORK_OUTCOME_TOKENS>) {
+					const token = status.outcome[key];
+					workAssert(token === undefined || (WORK_OUTCOME_TOKENS[key] as readonly string[]).includes(token));
+				}
 			}
 		}
 	}
@@ -385,6 +521,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(Number.isSafeInteger(proof.byteLength) && proof.byteLength >= 0);
 		for (const id of [proof.turnId, proof.commandId]) workAssert(id === undefined || workString(id));
 	}
+	workAssert(output.reportedSilence === undefined || output.reportedSilence === true);
 	workAssert(output.disposition !== "available" || (output.proof !== null && output.excerpt !== null));
 	workAssert(output.disposition !== "silent" || output.knownSilence !== null);
 	workAssert(
@@ -396,6 +533,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 			"no_target",
 			"wake_unaccepted",
 			"recovery_indeterminate",
+			"resteered",
 		].includes(value.decision),
 	);
 	workAssert(value.decision === "undecided" ? value.settledAt === null : workTime(value.settledAt));
@@ -404,6 +542,8 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 		workAssert(
 			!["reported", "fallback"].includes(value.decision) || (value.parent !== null && output.knownSilence === null),
 		);
+		if (output.reportedSilence === true)
+			workAssert(value.decision === "reported" && output.disposition === "unavailable" && output.proof !== null);
 		workAssert(
 			value.decision !== "fallback" ||
 				value.parent?.kind === "persona" ||
@@ -415,6 +555,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 				(value.parent.kind === "lane" && value.parent.root === null),
 		);
 		workAssert(value.decision !== "suppressed" || output.knownSilence !== null);
+		workAssert(value.decision !== "resteered" || (value.mode === "start" && value.terminal.reasonCode === "end_turn"));
 		workAssert(
 			value.decision !== "wake_unaccepted" ||
 				(value.wakeReportId !== null && value.mode === "start" && value.terminal !== null && !workAccepted(value)),
@@ -433,7 +574,8 @@ function lateReceiptReconciled(current: WorkAttemptRuntime, next: WorkAttemptRun
 		before?.kind === "broker" &&
 		after?.kind === "broker" &&
 		before.observedAt === after.observedAt &&
-		before.status?.receiptState === "missing" &&
+		before.status !== undefined &&
+		unresolvedTerminalReceipt(before) &&
 		after.status?.receiptState === "present" &&
 		after.status.status === "terminal_ok" &&
 		after.reasonCode === terminalEvidence(after.status, after.observedAt)?.reasonCode &&
@@ -624,6 +766,37 @@ export class WorkGroup {
 		return row ? this.workAttemptGet(row.op_ref) : undefined;
 	}
 
+	/** Traverse history once via primary-key lookups, then strictly validate only the selected link. */
+	workAttemptLinkedByLane(laneKey: string, direction: "successorOf" | "successor"): WorkAttemptRuntime | undefined {
+		workAssert(direction === "successorOf" || direction === "successor");
+		const json = this.laneJobJsonByLaneKey(laneKey);
+		if (json === undefined) return undefined;
+		let record: LaneJobRecord;
+		try {
+			record = parseLaneJobRecord(json);
+		} catch {
+			throw new WorkAttemptStateError(undefined, "lane history parsing");
+		}
+		const order = direction === "successorOf" ? "ASC" : "DESC";
+		let row: { op_ref: string } | null;
+		try {
+			row = this.#db
+				.prepare(
+					`SELECT runtime.op_ref FROM json_each(?) AS history CROSS JOIN work_attempt_runtime AS runtime ON runtime.op_ref = json_extract(history.value, '$.opRef') WHERE json_type(runtime.record_json, ?) IS NOT NULL ORDER BY CAST(history.key AS INTEGER) ${order} LIMIT 1`,
+				)
+				.get(JSON.stringify(record.attempts), `$.${direction}`) as { op_ref: string } | null;
+		} catch {
+			throw new WorkAttemptStateError(undefined, "linked runtime record parsing");
+		}
+		if (!row) return undefined;
+		const runtime = this.workAttemptGet(row.op_ref);
+		workAssert(
+			runtime && runtime.laneKey === laneKey && runtime.jobId === record.jobId,
+			"linked runtime matches lane history",
+		);
+		return runtime;
+	}
+
 	workAttemptJobId(opRef: string): string | undefined {
 		return (
 			this.#db.prepare("SELECT job_id FROM work_attempt_runtime WHERE op_ref = ?").get(opRef) as {
@@ -651,6 +824,7 @@ export class WorkGroup {
 				runtime.output.nextReadAt === null,
 		);
 		workAssert(runtime.sendEvidence === null);
+		workAssert(runtime.successor === undefined, "successor is assigned only after prepare");
 		workAssert(runtime.sendPhase === (runtime.mode === "historical" ? "uncertain" : "prepared"));
 		this.#workValidateHistory(runtime, record);
 		if (runtime.wakeReportId !== null) {
@@ -666,6 +840,40 @@ export class WorkGroup {
 			workAssert(!previous?.attempts.some((attempt) => attempt.endedAt === undefined));
 			workAssert(record.attempts.length === (previous?.attempts.length ?? 0) + 1);
 			workAssert(JSON.stringify(record.attempts.slice(0, -1)) === JSON.stringify(previous?.attempts ?? []));
+		}
+		if (runtime.successorOf !== undefined) {
+			const source = this.workAttemptGet(runtime.successorOf.opRef);
+			workAssert(
+				source &&
+					source.sessionKey === `work/task/${runtime.successorOf.name}` &&
+					source.sessionId === runtime.successorOf.sessionId &&
+					source.opRef === runtime.successorOf.opRef,
+				"successor predecessor identity matches runtime",
+			);
+			workAssert(
+				source.settledAt === null &&
+					source.turnEndObservedAt === undefined &&
+					(source.terminal === null || unresolvedTerminalReceipt(source.terminal)) &&
+					source.successor === undefined &&
+					workAccepted(source),
+				"successor predecessor is accepted and execution remains open",
+			);
+			workAssert(
+				source.cwd !== runtime.cwd &&
+					source.jobId !== runtime.jobId &&
+					JSON.stringify(source.parent) === JSON.stringify(runtime.parent),
+				"successor uses a distinct checkout and job with the same parent report route",
+			);
+			workAssert(
+				this.workAttemptUpdate(tx, source.opRef, source.version, {
+					successor: {
+						name: runtime.sessionKey.slice("work/task/".length),
+						opRef: runtime.opRef,
+						sessionId: runtime.sessionId,
+					},
+				}) !== undefined,
+				"successor predecessor link is assigned atomically",
+			);
 		}
 		this.#workPutHistory(tx, runtime, record);
 		this.#db
@@ -696,7 +904,15 @@ export class WorkGroup {
 		if (!current || current.version !== expectedVersion || current.settledAt !== null) return undefined;
 		this.#assertNotQuarantined(current.jobId);
 		// Skip no-op updates where patch contains no actual field changes (only version bumps).
-		const patchedFields = ["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output"] as const;
+		const patchedFields = [
+			"sendPhase",
+			"sendEvidence",
+			"turnEndObservedAt",
+			"terminal",
+			"output",
+			"successor",
+		] as const;
+		workAssert(Object.keys(patch).every((key) => (patchedFields as readonly string[]).includes(key)));
 		const changed = patchedFields.some((field) => {
 			if (!Object.hasOwn(patch, field)) return false;
 			return JSON.stringify(current[field]) !== JSON.stringify(patch[field as keyof typeof patch]);
@@ -752,23 +968,40 @@ export class WorkGroup {
 		} else {
 			workAssert(requested !== "wake_unaccepted");
 			if (requested === "report") {
-				workAssert(admission !== undefined && draft.parent !== null && draft.output.knownSilence === null);
+				workAssert(admission !== undefined && draft.parent !== null);
+				const silent = draft.output.knownSilence !== null;
 				if (admission.kind === "persona") {
 					workAssert(draft.parent.kind === "persona");
 					workAssert(
 						admission.row.messageId === draft.reportId &&
 							admission.row.originKey === draft.parent.originKey &&
 							originKey(draft.parent.origin) === draft.parent.originKey &&
-							Buffer.byteLength(admission.row.body, "utf8") <= 2048 &&
-							admission.fallbackPayload.turnId === opRef &&
-							admission.fallbackPayload.deliveryId === draft.deliveryId &&
-							originKey(admission.fallbackPayload.origin) === draft.parent.originKey &&
-							admission.fallbackPayload.text === admission.row.body,
+							Buffer.byteLength(admission.row.body, "utf8") <= 2048,
 					);
-					const refused =
-						Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
-					decision = refused ? "fallback" : "reported";
-					if (refused) fallbackPayload = admission.fallbackPayload;
+					workAssert(silent === (admission.fallbackPayload === undefined));
+					if (admission.fallbackPayload) {
+						workAssert(
+							admission.fallbackPayload.turnId === opRef &&
+								admission.fallbackPayload.deliveryId === draft.deliveryId &&
+								admission.fallbackPayload.text === admission.row.body &&
+								originKey(admission.fallbackPayload.origin) === draft.parent.originKey,
+						);
+					}
+					const personaBound = checks.personaSessionBound ?? checks.personaSessionExists;
+					if (silent && (!personaBound || isDurablePersonaHoldReason(admission.holdReason))) {
+						// A proven-silent report has no chat route, and an unbound persona
+						// parent or immutable quarantine hold has no admissible inbound
+						// destination; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						const refused =
+							Boolean(admission.holdReason) || !checks.personaSessionExists || Boolean(checks.personaMessageExists);
+						// Keep the staged output open for the reconciliation loop to retry
+						// transient refusals without falling back to chat.
+						if (silent && refused) return undefined;
+						decision = refused ? "fallback" : "reported";
+						if (refused) fallbackPayload = admission.fallbackPayload;
+					}
 				} else {
 					workAssert(draft.parent.kind === "lane");
 					const report = admission.report;
@@ -778,7 +1011,7 @@ export class WorkGroup {
 							report.childOpRef === opRef &&
 							report.childName === draft.sessionKey.slice("work/task/".length) &&
 							Buffer.byteLength(report.body, "utf8") <= 2048 &&
-							JSON.stringify(report.root) === JSON.stringify(draft.parent.root),
+							JSON.stringify(report.root) === JSON.stringify(silent ? null : draft.parent.root),
 					);
 					if (report.root === null) workAssert(admission.fallbackPayload === null);
 					else
@@ -789,16 +1022,37 @@ export class WorkGroup {
 								originKey(admission.fallbackPayload.origin) === report.root.originKey &&
 								admission.fallbackPayload.text === report.body,
 						);
-					decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
-					if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					if (silent && !checks.laneParentAvailable) {
+						// The proven-silent parented report cannot be admitted to a finished or
+						// unavailable lane parent; settle deterministically instead of retrying forever.
+						decision = "suppressed";
+					} else {
+						decision = checks.laneParentAvailable ? "reported" : report.root ? "fallback" : "no_target";
+						if (decision === "fallback") fallbackPayload = admission.fallbackPayload!;
+					}
 				}
 			} else {
 				workAssert(admission === undefined);
+				// A re-steer owes its lane a durable marker; without it no recovery would ever report.
+				workAssert(requested !== "resteered" || record.completionCheck?.pendingResteer?.opRef === opRef);
 				decision = requested;
 			}
 		}
 
-		const next: WorkAttemptRuntime = { ...draft, decision };
+		const settledOutput =
+			decision === "reported" && draft.output.knownSilence !== null
+				? {
+						...draft.output,
+						disposition: "unavailable" as const,
+						knownSilence: null,
+						reportedSilence: true as const,
+					}
+				: draft.output;
+		const next: WorkAttemptRuntime = {
+			...draft,
+			decision,
+			...(settledOutput !== draft.output ? { output: settledOutput } : {}),
+		};
 		validateWorkRuntime(next, this.instanceId);
 		this.#workValidateHistory(next, record);
 		const previous = this.#workHistory(current);
@@ -855,11 +1109,19 @@ export class WorkGroup {
 		if (json === undefined) return false;
 		try {
 			const parent = parseLaneJobRecord(json);
+			if (parent.jobId !== jobId) return false;
+			if (parent.state === "awaiting_operator") {
+				const runtime = this.workAttemptOpenByLane(`work-${name}`);
+				if (!runtime || runtime.jobId !== jobId || runtime.sendPhase !== "accepted") return false;
+				const binding = this.#db
+					.prepare("SELECT gjc_session_id, epoch FROM sessions WHERE origin_key = ?")
+					.get(runtime.sessionKey) as { gjc_session_id: string; epoch: number } | null;
+				return binding?.gjc_session_id === runtime.sessionId && binding.epoch === runtime.epoch;
+			}
 			return (
-				parent.jobId === jobId &&
 				parent.state !== "aborted" &&
+				parent.state !== "disposed" &&
 				parent.state !== "awaiting_checks" &&
-				parent.state !== "awaiting_operator" &&
 				parent.state !== "stalled" &&
 				parent.state !== "done"
 			);
@@ -949,10 +1211,18 @@ export class WorkGroup {
 	}
 
 	#workPatched(current: WorkAttemptRuntime, patch: WorkAttemptPatch): WorkAttemptRuntime {
-		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output"]);
+		const allowed = new Set(["sendPhase", "sendEvidence", "turnEndObservedAt", "terminal", "output", "successor"]);
 		workAssert(Object.keys(patch).every((key) => allowed.has(key)));
 		const next = { ...current, ...patch, version: current.version + 1 };
 		validateWorkRuntime(next, this.instanceId);
+		workAssert(
+			current.successor === undefined ||
+				(next.successor !== undefined &&
+					current.successor.name === next.successor.name &&
+					current.successor.opRef === next.successor.opRef &&
+					current.successor.sessionId === next.successor.sessionId),
+			"successor link is immutable once assigned",
+		);
 		workAssert(current.sendPhase !== "accepted" || next.sendPhase === "accepted");
 		workAssert(current.sendPhase === "prepared" || next.sendPhase !== "prepared");
 		workAssert(current.turnEndObservedAt === undefined || next.turnEndObservedAt === current.turnEndObservedAt);

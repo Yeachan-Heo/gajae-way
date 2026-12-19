@@ -12,10 +12,22 @@ export const DEFAULT_BOT_AUDIENCE_TURNS_PER_WINDOW = 30;
 /** Bound on the retained admission ids so a long bot conversation cannot grow the meta row without limit. */
 const MAX_TRACKED_ADMISSIONS = 64;
 
+/** An admission kept refund-eligible after it rolled out of the bounded id window. */
+interface RetainedBotAdmission {
+	readonly id: string;
+	readonly at: number;
+}
+
 /** Durable per-origin state for the bot-audience admission guard. */
 export interface BotAudienceTurnState {
 	/** Ids of admitted bot turns still eligible for a refund. */
 	readonly admissions: readonly string[];
+	/**
+	 * Unanswered admissions outside the bounded rolling id window. Retained until
+	 * answered, refunded, or cleared by a human message so a delayed late-watch
+	 * refund can still decrement its own count and rate-window timestamp.
+	 */
+	readonly retainedAdmissions: readonly RetainedBotAdmission[];
 	/** Consecutive bot turns since the last human message. */
 	readonly count: number;
 	/** Admission timestamps inside the rate window; a human message does NOT clear these. */
@@ -51,7 +63,7 @@ function botAudienceStateKey(originKey: string): string {
 	return `${BOT_AUDIENCE_STATE_PREFIX}${originKey}`;
 }
 
-const EMPTY_STATE: BotAudienceTurnState = { admissions: [], count: 0, recent: [] };
+const EMPTY_STATE: BotAudienceTurnState = { admissions: [], retainedAdmissions: [], count: 0, recent: [] };
 
 /**
  * Unreadable state fails closed on the consecutive budget: a corrupt row must
@@ -59,16 +71,35 @@ const EMPTY_STATE: BotAudienceTurnState = { admissions: [], count: 0, recent: []
  * rather than 1 so every configured cap treats it as spent; the next human
  * message clears it.
  */
-const UNREADABLE_STATE: BotAudienceTurnState = { admissions: [], count: Number.MAX_SAFE_INTEGER, recent: [] };
+const UNREADABLE_STATE: BotAudienceTurnState = {
+	admissions: [],
+	retainedAdmissions: [],
+	count: Number.MAX_SAFE_INTEGER,
+	recent: [],
+};
 
 function parseState(raw: string | undefined): BotAudienceTurnState {
 	if (raw === undefined) return EMPTY_STATE;
 	try {
 		const parsed: unknown = JSON.parse(raw);
 		if (!parsed || typeof parsed !== "object") return UNREADABLE_STATE;
-		const value = parsed as { admissions?: unknown; count?: unknown; recent?: unknown };
+		const value = parsed as {
+			admissions?: unknown;
+			retainedAdmissions?: unknown;
+			count?: unknown;
+			recent?: unknown;
+		};
 		const admissions = Array.isArray(value.admissions)
 			? value.admissions.filter((entry): entry is string => typeof entry === "string")
+			: [];
+		const retainedAdmissions = Array.isArray(value.retainedAdmissions)
+			? value.retainedAdmissions.flatMap((entry): RetainedBotAdmission[] => {
+					if (!entry || typeof entry !== "object") return [];
+					const item = entry as { id?: unknown; at?: unknown };
+					return typeof item.id === "string" && typeof item.at === "number" && Number.isFinite(item.at)
+						? [{ id: item.id, at: item.at }]
+						: [];
+				})
 			: [];
 		const recent = Array.isArray(value.recent)
 			? value.recent.filter((entry): entry is number => typeof entry === "number" && Number.isFinite(entry))
@@ -77,6 +108,7 @@ function parseState(raw: string | undefined): BotAudienceTurnState {
 			return UNREADABLE_STATE;
 		return {
 			admissions: admissions.slice(-MAX_TRACKED_ADMISSIONS),
+			retainedAdmissions,
 			count: value.count,
 			recent,
 		};
@@ -131,12 +163,32 @@ export class BotAudienceTurnGuard {
 
 	recordBotAdmission(originKey: string, admissionId?: string, now = Date.now()): void {
 		const state = this.#state(originKey);
-		if (admissionId !== undefined && state.admissions.includes(admissionId)) return;
+		if (
+			admissionId !== undefined &&
+			(state.admissions.includes(admissionId) || state.retainedAdmissions.some((entry) => entry.id === admissionId))
+		)
+			return;
 		const admissions = admissionId === undefined ? state.admissions : [...state.admissions, admissionId];
+		const retainedAdmissions =
+			admissionId === undefined
+				? state.retainedAdmissions
+				: [...state.retainedAdmissions, { id: admissionId, at: now }];
 		this.#save(originKey, {
 			admissions: admissions.slice(-MAX_TRACKED_ADMISSIONS),
+			retainedAdmissions,
 			count: state.count + 1,
-			recent: [...withinWindow(state.recent, now), now].slice(-MAX_TRACKED_ADMISSIONS),
+			recent: [...withinWindow(state.recent, now), now],
+		});
+	}
+
+	/** An answered admission is no longer refund-eligible after it leaves the rolling history. */
+	acknowledgeBotAdmission(originKey: string, admissionId?: string): void {
+		if (admissionId === undefined) return;
+		const state = this.#state(originKey);
+		if (!state.retainedAdmissions.some((entry) => entry.id === admissionId)) return;
+		this.#save(originKey, {
+			...state,
+			retainedAdmissions: state.retainedAdmissions.filter((entry) => entry.id !== admissionId),
 		});
 	}
 
@@ -144,14 +196,43 @@ export class BotAudienceTurnGuard {
 	releaseUnansweredAdmission(originKey: string, admissionId?: string): void {
 		const state = this.#state(originKey);
 		if (state.count === 0) return;
-		if (admissionId !== undefined && state.admissions.length > 0 && !state.admissions.includes(admissionId)) return;
-		const admissions =
-			admissionId === undefined ? state.admissions.slice(1) : state.admissions.filter((id) => id !== admissionId);
+		const tracked = state.admissions.length > 0 || state.retainedAdmissions.length > 0;
+		const inRolling = admissionId !== undefined && state.admissions.includes(admissionId);
+		const retainedIndex =
+			admissionId === undefined ? -1 : state.retainedAdmissions.findIndex((entry) => entry.id === admissionId);
+		if (admissionId !== undefined && tracked && !inRolling && retainedIndex < 0) return;
+		let admissions: readonly string[];
+		let retainedAdmissions: readonly RetainedBotAdmission[];
+		let recent: readonly number[];
+		if (admissionId === undefined) {
+			admissions = state.admissions.slice(1);
+			retainedAdmissions = state.retainedAdmissions.slice(1);
+			recent = state.recent.slice(0, -1);
+		} else if (inRolling) {
+			admissions = state.admissions.filter((id) => id !== admissionId);
+			retainedAdmissions =
+				retainedIndex >= 0
+					? state.retainedAdmissions.filter((entry) => entry.id !== admissionId)
+					: state.retainedAdmissions;
+			// Late watches settle out of order. Both lists append in admission order
+			// but age out from the front independently, so align from the newest end.
+			const newer = state.admissions.length - 1 - state.admissions.indexOf(admissionId);
+			recent = state.recent.filter((_, index) => index !== state.recent.length - 1 - newer);
+		} else if (retainedIndex >= 0) {
+			admissions = state.admissions;
+			const removed = state.retainedAdmissions[retainedIndex];
+			retainedAdmissions = state.retainedAdmissions.filter((entry) => entry.id !== admissionId);
+			const atIndex = state.recent.lastIndexOf(removed.at);
+			recent = atIndex >= 0 ? state.recent.filter((_, index) => index !== atIndex) : state.recent;
+		} else {
+			admissions = state.admissions;
+			retainedAdmissions = state.retainedAdmissions;
+			recent = state.recent.slice(0, -1);
+		}
 		const count = Math.max(0, state.count - 1);
-		// The refunded turn produced no reply, so it also gives back its rate slot.
-		const recent = state.recent.slice(0, -1);
-		if (count === 0 && recent.length === 0) this.#delete(originKey);
-		else this.#save(originKey, { admissions, count, recent });
+		if (count === 0 && recent.length === 0 && admissions.length === 0 && retainedAdmissions.length === 0)
+			this.#delete(originKey);
+		else this.#save(originKey, { admissions, retainedAdmissions, count, recent });
 	}
 
 	/** A human message clears the consecutive budget. The runaway rate window survives it. */
@@ -162,8 +243,14 @@ export class BotAudienceTurnGuard {
 			this.#delete(originKey);
 			return;
 		}
-		if (state.count === 0 && state.admissions.length === 0 && recent.length === state.recent.length) return;
-		this.#save(originKey, { admissions: [], count: 0, recent });
+		if (
+			state.count === 0 &&
+			state.admissions.length === 0 &&
+			state.retainedAdmissions.length === 0 &&
+			recent.length === state.recent.length
+		)
+			return;
+		this.#save(originKey, { admissions: [], retainedAdmissions: [], count: 0, recent });
 	}
 
 	/**
@@ -220,6 +307,34 @@ export interface EngagementDecision {
 	readonly botAudienceAdmission: boolean;
 }
 
+/** Decision result of Slack guest policy check: drop or allow. */
+export type GuestPolicyDecision = "drop" | "allow";
+
+/**
+ * Slack guest policy. Only Slack origins carry a trust the adapter verified. A
+ * guest, or an unverified author when `failClosed` is not false, is dropped in DMs
+ * and handled per `channel` elsewhere; the owner and `allowUsers` are never
+ * dropped, and `denyUsers` always are. Defaults: dm=drop, channel=allow.
+ */
+export function checkSlackGuestPolicy(
+	engagement: EngagementContext | undefined,
+	origin: Pick<OriginRef, "platform" | "kind">,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+): GuestPolicyDecision {
+	if (origin.platform !== "slack") return "allow";
+	const authorId = engagement?.authorId;
+	if (authorId === undefined || ownerIdMatches(authorId, config, connection, origin.platform)) return "allow";
+	const policy = config.slack?.guestPolicy;
+	if (policy?.denyUsers?.includes(authorId)) return "drop";
+	if (policy?.allowUsers?.includes(authorId)) return "allow";
+	const trust = engagement?.trust;
+	const isTrustMissing = trust === undefined && policy?.failClosed !== false;
+	const guest = trust === "guest" || (trust === "unverified" && policy?.failClosed !== false) || isTrustMissing;
+	if (!guest) return "allow";
+	return origin.kind === "dm" ? (policy?.dm ?? "drop") : (policy?.channel ?? "allow");
+}
+
 export function decideEngagement(
 	origin: Pick<OriginRef, "platform" | "kind" | "conversationId" | "parentId">,
 	engagement: EngagementContext | undefined,
@@ -235,13 +350,23 @@ export function decideEngagement(
 	 */
 	threadFollowUp = false,
 	mutedThread = false,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
 ): EngagementDecision {
 	// An adapter that already knows the room moved past this message records it
 	// and asks for nothing more. Checked before every other gate, loopback
 	// included, because it is a statement about the message, not the author.
 	if (engagement?.contextOnly === true) return { engaged: false, botAudienceAdmission: false };
 	if (origin.platform === "loopback") return { engaged: true, botAudienceAdmission: false };
-	if (origin.kind === "dm") return { engaged: dmEngaged(engagement, config), botAudienceAdmission: false };
+	// Check Slack guest policy: drops block the turn entirely
+	const guestDecision = checkSlackGuestPolicy(engagement, origin, config, connection);
+	if (guestDecision === "drop") {
+		const authorId = engagement?.authorId ?? "unknown";
+		const place = `slack ${origin.kind}${origin.kind === "channel" ? ` #${origin.conversationId}` : ""}`;
+		console.info(`gateway guest-policy drop authorId=${authorId} origin=${place} reason=guest_${origin.kind}_policy`);
+		return { engaged: false, botAudienceAdmission: false };
+	}
+	if (origin.kind === "dm")
+		return { engaged: dmEngaged(engagement, config, connection, origin), botAudienceAdmission: false };
 	if (mutedThread && !threadMuteAddressed(engagement, origin, config))
 		return { engaged: false, botAudienceAdmission: false };
 	if (!engagement?.group) return { engaged: false, botAudienceAdmission: false };
@@ -250,15 +375,15 @@ export function decideEngagement(
 		policy,
 		authorIsBot: engagement.authorIsBot === true,
 		addressed: engagement.mentioned || (origin.kind === "thread" && threadFollowUp),
-		authorized: closedAuthorAuthorized(engagement.authorId, config),
+		authorized: closedAuthorAuthorized(engagement.authorId, config, connection, origin),
 	});
 }
 
 /**
  * The durable mute key of the visible thread a message belongs to, or undefined
- * when the message is not in a thread. A Slack reply under the persona's own
- * message keeps the channel session (adapter-slack `decideInbound`), so its
- * thread is named by `replyTo.messageId` (`channel:thread_ts`), which is exactly
+ * when the message is not in a thread. Older Slack adapters kept a reply under the
+ * persona's own message on the channel session, and rows recorded that way still
+ * name their thread by `replyTo.messageId` (`channel:thread_ts`), which is exactly
  * the conversation id a thread origin for that root carries.
  */
 export function threadMuteKey(
@@ -277,10 +402,11 @@ export function threadMuteKey(
  * A channel's open policy is not an explicit mention. An adapter that predates
  * `explicitMention` reports a mention only as `mentioned`, which is honoured
  * except in an `open` channel, where such an adapter sets `mentioned` on every
- * message and it says nothing about addressing. A Slack thread kept on the
- * channel session is rooted at the persona's own message, so every reply in it
- * carries `replyTo.fromSelf`: that is thread membership, not a reply, and only
- * a mention unmutes it.
+ * message and it says nothing about addressing. Slack's `replyTo` always names
+ * the thread root, so in a thread rooted at the persona's own message every reply
+ * carries `replyTo.fromSelf`: that is thread membership, not a reply, and only a
+ * mention unmutes it. The Slack adapter also sets `mentioned` on every such reply, so
+ * there the legacy fallback says nothing either and only `explicitMention` counts.
  */
 export function threadMuteAddressed(
 	engagement: EngagementContext | undefined,
@@ -291,10 +417,20 @@ export function threadMuteAddressed(
 	if (
 		engagement?.explicitMention === undefined &&
 		engagement?.mentioned === true &&
+		!slackBotRootThreadReply(engagement, origin) &&
 		resolveChannelPolicy(origin, config)?.engagement !== "open"
 	)
 		return true;
-	return origin.kind === "thread" && engagement?.replyTo?.fromSelf === true;
+	return origin.kind === "thread" && origin.platform !== "slack" && engagement?.replyTo?.fromSelf === true;
+}
+
+/**
+ * A Slack reply under the persona's own root, where `mentioned` is set by membership. It
+ * arrives on the thread origin, or on the channel origin from an older adapter (the form
+ * `threadMuteKey` still maps to its thread); `replyTo.fromSelf` marks both.
+ */
+function slackBotRootThreadReply(engagement: EngagementContext, origin: Pick<OriginRef, "platform">): boolean {
+	return origin.platform === "slack" && engagement.replyTo?.fromSelf === true;
 }
 
 /** The inbound-ledger surface the follow-up signal needs; narrowed so tests need no database. */
@@ -376,15 +512,48 @@ export function resolveChannelPolicy(
 	return undefined;
 }
 
-function closedAuthorAuthorized(authorId: string, config: GatewayConfig): boolean {
+function closedAuthorAuthorized(
+	authorId: string,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	origin?: Pick<OriginRef, "platform">,
+): boolean {
 	const allowlist = config.mentionAllowlist;
-	if (!allowlist || allowlist.length === 0) return ownerPeerId(config) === authorId;
+	if (!allowlist || allowlist.length === 0) return ownerIdMatches(authorId, config, connection, origin?.platform);
 	return allowlist.includes(authorId);
 }
 
-function ownerPeerId(config: GatewayConfig): string | undefined {
-	const owner = config.ownerTarget?.origin;
-	return owner && "peerId" in owner ? (owner as { peerId?: string }).peerId : undefined;
+/**
+ * The operator-configured owner. A DM `ownerTarget` names it by `peerId`, a non-DM one by
+ * `owner`; either is scoped to the target's platform. `null` means an ownerTarget is set
+ * without an owner, which authorises nobody (fail closed); `undefined` means no ownerTarget,
+ * so adapter-reported owners apply (#862, #901).
+ */
+export function configuredOwner(
+	config: GatewayConfig,
+): { readonly platform: string; readonly id: string } | null | undefined {
+	const target = config.ownerTarget;
+	if (target === undefined) return undefined;
+	const id = target.origin.kind === "dm" ? (target.origin as { peerId?: string }).peerId : target.owner;
+	return id === undefined ? null : { platform: target.origin.platform, id };
+}
+
+/**
+ * Whether `authorId` is the owner. An ownerTarget replaces adapter-reported owners
+ * entirely; without one, adapter owners count only on the platform that reported them.
+ * `platform` is the author's platform when known.
+ */
+export function ownerIdMatches(
+	authorId: string,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	platform?: string,
+): boolean {
+	const owner = configuredOwner(config);
+	if (owner === null) return false;
+	if (owner !== undefined) return authorId === owner.id && (platform === undefined || platform === owner.platform);
+	if (connection === undefined || platform !== connection.platformOwnerPlatform) return false;
+	return connection.platformOwnerIds?.includes(authorId) === true;
 }
 
 /**
@@ -392,13 +561,17 @@ function ownerPeerId(config: GatewayConfig): string | undefined {
  * and an absent or empty allowlist narrows to the owner rather than widening to
  * everyone. Unauthorised DMs are still recorded as unread context by the caller.
  */
-function dmEngaged(engagement: EngagementContext | undefined, config: GatewayConfig): boolean {
+function dmEngaged(
+	engagement: EngagementContext | undefined,
+	config: GatewayConfig,
+	connection?: { readonly platformOwnerIds?: readonly string[]; readonly platformOwnerPlatform?: string },
+	origin?: Pick<OriginRef, "platform">,
+): boolean {
 	const policy = config.dmPolicy ?? "allowlist";
 	if (policy === "open") return true;
 	const authorId = engagement?.authorId;
 	if (authorId === undefined) return false;
-	const ownerId = ownerPeerId(config);
-	if (ownerId !== undefined && authorId === ownerId) return true;
+	if (ownerIdMatches(authorId, config, connection, origin?.platform)) return true;
 	if (policy === "owner-only") return false;
 	const allowlist = config.mentionAllowlist;
 	if (!allowlist || allowlist.length === 0) return false;

@@ -1,9 +1,10 @@
 import { describe, expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readlink, rm, writeFile } from "node:fs/promises";
 
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import type { OpsCycleResult, OpsSloResult } from "@gajae-gateway/protocol";
+import type { OpsCycleResult, OpsSloResult, SessionListResult, WorkProgressResult } from "@gajae-gateway/protocol";
+import { ProtocolError } from "@gajae-gateway/protocol";
 import { GajaewayClient } from "@gajae-gateway/sdk";
 import pkg from "../package.json";
 
@@ -24,14 +25,20 @@ import {
 } from "../src/main";
 import { installServices, resolvePath, serviceSpecs } from "../src/services";
 
-async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
-	const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-slo-"));
+async function runOpsCli(
+	command: "slo" | "cycle",
+	results: readonly (OpsSloResult | OpsCycleResult)[],
+	args: readonly string[],
+) {
+	const home = await mkdtemp(join(tmpdir(), "gajaeway-cli-ops-"));
 	const path = join(home, "gateway.sock");
+	let connections = 0;
 	const requests: Array<{ verb: string; params: unknown }> = [];
 	const listener = Bun.listen<{ buffer: string }>({
 		unix: path,
 		socket: {
 			open(socket) {
+				connections++;
 				socket.data = { buffer: "" };
 			},
 			data(socket, data) {
@@ -46,6 +53,7 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 					else if (frame.type === "request") {
 						if (frame.verb === undefined) throw new Error("gateway request omitted verb");
 						requests.push({ verb: frame.verb, params: frame.params });
+						const result = results[Math.min(requests.length - 1, results.length - 1)];
 						socket.write(`${JSON.stringify({ v: "0.1", type: "response", id: frame.id, result })}\n`);
 					}
 					newline = socket.data.buffer.indexOf("\n");
@@ -55,7 +63,7 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 	});
 	try {
 		const child = Bun.spawn(
-			[process.execPath, join(import.meta.dir, "../src/main.ts"), "--socket", path, "ops", "slo", ...args],
+			[process.execPath, join(import.meta.dir, "../src/main.ts"), "--socket", path, "ops", command, ...args],
 			{
 				cwd: join(import.meta.dir, "../../.."),
 				stdin: "ignore",
@@ -69,36 +77,26 @@ async function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
 			new Response(child.stderr).text(),
 			child.exited,
 		]);
-		return { requests, stdout, stderr, exitCode };
+		return { requests, stdout, stderr, exitCode, connections };
 	} finally {
 		listener.stop(true);
 		await rm(home, { recursive: true, force: true });
 	}
 }
 
-async function runOpsCycleCli(result: OpsCycleResult, args: readonly string[]) {
-	const requests: Array<{ verb: string; params: unknown }> = [];
-	const lines: string[] = [];
-	const errors: string[] = [];
-	const client: GajaewayClient = Object.create(GajaewayClient.prototype);
-	client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
-		requests.push({ verb, params });
-		return result as T;
+function runOpsSloCli(result: OpsSloResult, args: readonly string[]) {
+	return runOpsCli("slo", [result], args);
+}
+
+async function runOpsCycleCli(result: OpsCycleResult | readonly OpsCycleResult[], args: readonly string[]) {
+	const results: readonly OpsCycleResult[] = Array.isArray(result) ? result : [result as OpsCycleResult];
+	if (results.length === 0) throw new Error("ops cycle CLI harness requires at least one snapshot");
+	const output = await runOpsCli("cycle", results, args);
+	return {
+		...output,
+		lines: output.stdout ? output.stdout.replace(/\n$/, "").split("\n") : [],
+		errors: output.stderr ? output.stderr.replace(/\n$/, "").split("\n") : [],
 	};
-	client.close = async () => {};
-	const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
-	const log = spyOn(console, "log").mockImplementation((line) => lines.push(String(line)));
-	const error = spyOn(console, "error").mockImplementation((line) => errors.push(String(line)));
-	const previousExit = process.exitCode;
-	try {
-		await main(["--socket", "/test/ops-cycle.sock", "ops", "cycle", ...args]);
-		return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
-	} finally {
-		connect.mockRestore();
-		log.mockRestore();
-		error.mockRestore();
-		process.exitCode = previousExit ?? 0;
-	}
 }
 
 function sampleSloResult(status: "ok" | "failed" | "insufficient" | "pending"): OpsSloResult {
@@ -209,6 +207,19 @@ describe("ops cycle paging CLI", () => {
 		expect(() => renderCycle(legacy)).toThrow("paging is unsupported by the running gateway");
 	});
 
+	test("rejects gateways without inbox reconciliation diagnostics in text and JSON modes", async () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		for (const args of [[], ["--json"]]) {
+			const output = await runOpsCycleCli(olderGatewayResult as OpsCycleResult, args);
+			expect(output.requests).toEqual([{ verb: "ops.cycle", params: {} }]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain(
+				"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+			);
+			expect(output.exitCode).toBe(1);
+		}
+	});
+
 	test("rejects malformed paging options before connecting", async () => {
 		for (const args of [
 			["--limit"],
@@ -223,6 +234,62 @@ describe("ops cycle paging CLI", () => {
 			expect(output.connections).toBe(0);
 			expect(output.requests).toEqual([]);
 			expect(output.errors[0]).toContain("usage: gajaeway ops cycle");
+		}
+	});
+});
+describe("ops cycle wait CLI", () => {
+	test("rejects a later poll missing inbox diagnostics before printing JSON", async () => {
+		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
+		const { inboxReconciliations: _, ...older } = cycleResult();
+		const output = await runOpsCycleCli([degraded, older as OpsCycleResult], ["--wait", "1", "--json"]);
+		expect(output.requests).toHaveLength(2);
+		expect(output.lines).toEqual([]);
+		expect(output.errors[0]).toContain("ops.cycle inbox reconciliation diagnostics are unsupported");
+		expect(output.exitCode).toBe(1);
+	});
+
+	test("waits through monitor settlement degradation and prints only the healthy final JSON", async () => {
+		const degraded = cycleResult({ phase: "degraded", gates: ["monitor_settlement_stuck"] });
+		const healthy = cycleResult({ generatedAt: "2026-08-26T00:00:00.500Z" });
+		const output = await runOpsCycleCli([degraded, healthy], ["--wait", "1", "--json"]);
+		expect(output.connections).toBe(1);
+		expect(output.requests).toEqual([
+			{ verb: "ops.cycle", params: {} },
+			{ verb: "ops.cycle", params: {} },
+		]);
+		expect(output.lines).toEqual([JSON.stringify(healthy)]);
+		expect(output.errors).toEqual([]);
+		expect(output.exitCode).toBe(0);
+	});
+
+	test("persistent identity and memory closure gates exit nonzero with only the final JSON", async () => {
+		const degraded = cycleResult({
+			phase: "degraded",
+			gates: ["stale_session_identity", "memory_closure_blocked"],
+			memoryClosing: true,
+		});
+		const final = cycleResult({ ...degraded, generatedAt: "2026-08-26T00:00:00.500Z" });
+		const output = await runOpsCycleCli([degraded, final], ["--wait", "1", "--json"]);
+		expect(output.connections).toBe(1);
+		expect(output.requests).toHaveLength(2);
+		for (const request of output.requests) expect(request).toEqual({ verb: "ops.cycle", params: {} });
+		expect(output.lines).toEqual([JSON.stringify(final)]);
+		expect(output.errors).toEqual([]);
+		expect(output.exitCode).toBe(1);
+	});
+
+	test("rejects zero, over-limit, and duplicate wait options before connecting", async () => {
+		for (const args of [
+			["--wait", "0", "--json"],
+			["--wait", "301", "--json"],
+			["--wait", "1", "--wait", "1", "--json"],
+		]) {
+			const output = await runOpsCycleCli(cycleResult(), args);
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.lines).toEqual([]);
+			expect(output.errors[0]).toContain("usage: gajaeway ops cycle");
+			expect(output.exitCode).not.toBe(0);
 		}
 	});
 });
@@ -702,6 +769,95 @@ describe("service installation", () => {
 		}
 	});
 
+	test("services repair installs the target release manifest's GJC pin before writing definitions, and fails when it cannot", async () => {
+		const home = await mkdtemp(join(tmpdir(), "gajaeway-services-pin-"));
+		const saved = { HOME: process.env.HOME, GAJAEWAY_HOME: process.env.GAJAEWAY_HOME };
+		const originalLog = console.log;
+		const originalError = console.error;
+		const previousExitCode = process.exitCode ?? 0;
+		try {
+			process.env.HOME = home;
+			process.env.GAJAEWAY_HOME = home;
+			console.log = () => {};
+			console.error = () => {};
+			await writeFile(join(home, "config.json"), JSON.stringify({ schemaVersion: 1 }));
+			const binDir = join(home, "bin");
+			await mkdir(binDir);
+			for (const spec of serviceSpecs()) await writeFile(join(binDir, spec.binary), "stub");
+			const releaseManifest = join(binDir, "package.json");
+			await writeFile(releaseManifest, JSON.stringify({ name: "gajaeway", gjc: { version: "0.19.3" } }));
+			const args = [
+				"services",
+				"repair",
+				"--bin-dir",
+				binDir,
+				"--platform",
+				"darwin",
+				"--launch-agents-dir",
+				join(home, "LaunchAgents"),
+			];
+			const writes: string[] = [];
+			const writeServiceFile = async (path: string): Promise<void> => {
+				writes.push(path);
+			};
+			const installs: string[] = [];
+			const gjcInstallRunner = async (command: readonly string[], cwd: string) => {
+				if (command[0] === "bun") {
+					const version = (
+						JSON.parse(await readFile(join(cwd, "package.json"), "utf8")) as {
+							dependencies: { "gajae-code": string };
+						}
+					).dependencies["gajae-code"];
+					installs.push(version);
+					await mkdir(join(cwd, "node_modules", ".bin"), { recursive: true });
+					await writeFile(join(cwd, "node_modules", ".bin", "gjc"), version);
+					return { exitCode: 0, stdout: "", stderr: "" };
+				}
+				return { exitCode: 0, stdout: `gjc/${await readFile(command[0] as string, "utf8")}`, stderr: "" };
+			};
+			await main(args, {
+				services: { loginPathRunner: async () => "/usr/bin", writeFile: writeServiceFile, gjcInstallRunner },
+			});
+			expect(installs).toEqual(["0.19.3"]);
+			expect(await readlink(join(home, "gjc", "current"))).toBe("0.19.3");
+			expect(writes).toHaveLength(serviceSpecs().length);
+
+			// A bin dir that cannot supply its own pin is refused before any definition is
+			// written: the CLI checkout's pin is not installable for a target it does not describe.
+			writes.length = 0;
+			installs.length = 0;
+			await rm(join(home, "gjc"), { recursive: true, force: true });
+			await rm(releaseManifest);
+			await main(args, {
+				services: { loginPathRunner: async () => "/usr/bin", writeFile: writeServiceFile, gjcInstallRunner },
+			});
+			expect(process.exitCode).toBe(1);
+			expect(installs).toEqual([]);
+			expect(writes).toHaveLength(0);
+
+			writes.length = 0;
+			process.exitCode = previousExitCode;
+			await writeFile(releaseManifest, JSON.stringify({ name: "gajaeway", gjc: { version: "0.19.3" } }));
+			await main(args, {
+				services: {
+					loginPathRunner: async () => "/usr/bin",
+					writeFile: writeServiceFile,
+					gjcInstallRunner: async () => ({ exitCode: 1, stdout: "", stderr: "registry unavailable" }),
+				},
+			});
+			expect(process.exitCode).toBe(1);
+			expect(writes).toHaveLength(0);
+		} finally {
+			console.log = originalLog;
+			console.error = originalError;
+			process.exitCode = previousExitCode;
+			for (const [key, value] of Object.entries(saved))
+				if (value === undefined) delete process.env[key];
+				else process.env[key] = value;
+			await rm(home, { recursive: true, force: true });
+		}
+	});
+
 	test("invalid service selection fails before any plist write", async () => {
 		const writes: string[] = [];
 		const errors: string[] = [];
@@ -749,12 +905,125 @@ describe("list flag validation", () => {
 		});
 });
 
-describe("monitor update", () => {
-	async function run(commands: string[][]) {
+describe("sessions paging is done by the gateway (#814)", () => {
+	const session = (conversationId: string): SessionListResult["sessions"][number] => ({
+		origin: { platform: "discord", kind: "channel", conversationId },
+		createdAt: "2026-11-15T00:00:00.000Z",
+		lastActivityAt: null,
+		epoch: 0,
+		bootstrap: {
+			epoch: 0,
+			pending: false,
+			appliedAt: null,
+			includedSections: [],
+			byteCount: 10,
+			truncated: false,
+			diagnostics: [],
+		},
+	});
+	async function run(args: string[], result: SessionListResult) {
 		const requests: Array<{ verb: string; params: unknown }> = [];
 		const lines: string[] = [];
 		const errors: string[] = [];
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return result as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main(["--socket", "/test/sessions.sock", "sessions", ...args]);
+			return { requests, lines, errors, connections: connect.mock.calls.length, exitCode: process.exitCode };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	test("sessions list --limit/--offset are sent to the gateway and rows keep their absolute index", async () => {
+		const output = await run(["list", "--limit", "2", "--offset", "5", "--fields", "index,origin"], {
+			total: 9,
+			offset: 5,
+			sessions: [session("c5"), session("c6")],
+		});
+		expect(output.requests).toEqual([{ verb: "session.list", params: { limit: 2, offset: 5 } }]);
+		expect(output.lines).toEqual(["INDEX  ORIGIN", "5      discord/channel/c5", "6      discord/channel/c6"]);
+		expect(output.errors).toEqual(["sessions 6-7 of 9 (next: --offset 7)"]);
+	});
+
+	test("sessions list --json keeps the gateway page envelope verbatim", async () => {
+		const result = { total: 1, offset: 0, sessions: [session("c0")] };
+		const output = await run(["list", "--json", "--limit", "5"], result);
+		expect(output.requests).toEqual([{ verb: "session.list", params: { limit: 5 } }]);
+		expect(output.lines).toEqual([JSON.stringify(result)]);
+		expect(output.errors).toEqual([]);
+	});
+
+	test("sessions list opts into paging even without flags and reports the next offset", async () => {
+		for (const args of [["list"], ["list", "--offset", "0"]]) {
+			const output = await run(args, { total: 400, offset: 0, sessions: [session("c0"), session("c1")] });
+			expect(output.requests).toEqual([{ verb: "session.list", params: { offset: 0 } }]);
+			expect(output.errors).toEqual(["sessions 1-2 of 400 (next: --offset 2)"]);
+		}
+	});
+
+	test("sessions inspect asks for exactly one row by index or by origin key", async () => {
+		const byIndex = await run(["inspect", "3"], { total: 9, offset: 3, sessions: [session("c3")] });
+		expect(byIndex.requests).toEqual([{ verb: "session.list", params: { limit: 1, offset: 3 } }]);
+		expect(byIndex.lines[0]).toBe("origin: discord/channel/c3");
+		const byKey = await run(["inspect", "discord/channel/c9"], { total: 1, offset: 0, sessions: [session("c9")] });
+		expect(byKey.requests).toEqual([{ verb: "session.list", params: { limit: 1, originKey: "discord/channel/c9" } }]);
+		const missing = await run(["inspect", "work/task/none"], { total: 0, offset: 0, sessions: [] });
+		expect(missing.errors.join(" ")).toContain("Unknown session: work/task/none");
+		expect(missing.exitCode).toBe(1);
+	});
+
+	test("inspection fails closed when the gateway ignores paging or the origin filter", async () => {
+		const legacy = { sessions: [session("first"), session("second")] } as unknown as SessionListResult;
+		for (const selector of ["1", "discord/channel/second"]) {
+			const output = await run(["inspect", selector], legacy);
+			expect(output.lines).toEqual([]);
+			expect(output.errors.join(" ")).toContain("does not support session paging");
+			expect(output.exitCode).toBe(1);
+		}
+		const wrongKey = await run(["inspect", "discord/channel/second"], {
+			total: 1,
+			offset: 0,
+			sessions: [session("first")],
+		});
+		expect(wrongKey.lines).toEqual([]);
+		expect(wrongKey.errors.join(" ")).toContain("did not honor the session inspection filter");
+		const wrongOffset = await run(["inspect", "1"], { total: 2, offset: 0, sessions: [session("first")] });
+		expect(wrongOffset.lines).toEqual([]);
+		expect(wrongOffset.errors.join(" ")).toContain("does not support session paging");
+	});
+
+	for (const args of [["list", "--limit", "0"], ["list", "--limit", "501"], ["inspect"], ["inspect", "-1"], ["bogus"]])
+		test(`sessions ${args.join(" ")} fails before connecting`, async () => {
+			const output = await run(args, { total: 0, offset: 0, sessions: [] });
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.exitCode).not.toBe(0);
+		});
+});
+
+describe("monitor update", () => {
+	async function run(commands: string[][], capabilities: readonly string[] = ["gateway.core", "monitor.publication"]) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
 			return { monitorId: "monitor-42" } as T;
@@ -804,6 +1073,32 @@ describe("monitor update", () => {
 		expect(result.connections).toBe(4);
 	});
 
+	test("sends a null contextRollTokens update over JSON to clear the threshold", async () => {
+		const result = await run([["monitor-42", "--json", '{"contextRollTokens":null}']]);
+		expect(result.requests).toEqual([
+			{ verb: "monitor.update", params: { monitorId: "monitor-42", contextRollTokens: null } },
+		]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+		expect(result.connections).toBe(1);
+	});
+
+	test("refuses an explicit publication update when the gateway lacks monitor.publication", async () => {
+		const result = await run([["monitor-42", "--json", '{"publication":{"kind":"none"}}']], ["gateway.core"]);
+		expect(result.requests).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.publication");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends an explicit publication update after capability negotiation", async () => {
+		const publication = { kind: "none" as const };
+		const result = await run([["monitor-42", "--json", JSON.stringify({ publication })]]);
+		expect(result.requests).toEqual([{ verb: "monitor.update", params: { monitorId: "monitor-42", publication } }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
 	const invalidCases: Array<[string, string[]]> = [
 		["missing id", ["--enabled", "true"]],
 		["missing patch", ["monitor-42"]],
@@ -825,6 +1120,132 @@ describe("monitor update", () => {
 		});
 });
 
+describe("monitor add coverage capability", () => {
+	async function run(capabilities: readonly string[], spec: unknown) {
+		const requests: Array<{ verb: string; params: unknown }> = [];
+		const lines: string[] = [];
+		const errors: string[] = [];
+		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
+		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
+			requests.push({ verb, params });
+			return { monitorId: "monitor-42" } as T;
+		};
+		client.close = async () => {};
+		const connect = spyOn(GajaewayClient, "connectSocketWithBackoff").mockResolvedValue(client);
+		const log = spyOn(console, "log").mockImplementation((line) => {
+			lines.push(String(line));
+		});
+		const error = spyOn(console, "error").mockImplementation((line) => {
+			errors.push(String(line));
+		});
+		const previousExit = process.exitCode;
+		try {
+			await main(["--socket", "/test/monitor-add.sock", "monitors", "add", "--json", JSON.stringify(spec)]);
+			return { requests, lines, errors, exitCode: process.exitCode, connections: connect.mock.calls.length };
+		} finally {
+			connect.mockRestore();
+			log.mockRestore();
+			error.mockRestore();
+			process.exitCode = previousExit ?? 0;
+		}
+	}
+
+	const coverageSpec = {
+		name: "coverage",
+		eventTypes: ["webhook"],
+		trigger: { kind: "webhook" },
+		continuousCoverage: true,
+	};
+
+	test("refuses continuousCoverage when the gateway did not negotiate monitor.coverage", async () => {
+		const result = await run(["gateway.core"], coverageSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.coverage");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("sends continuousCoverage after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], coverageSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: coverageSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const changeOnlySpec = {
+		name: "change-only",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		changeOnlyPolicy: true,
+	};
+
+	test("refuses changeOnlyPolicy when the gateway did not negotiate monitor.change-only", async () => {
+		const result = await run(["gateway.core", "monitor.coverage"], changeOnlySpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.change-only");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.change-only", async () => {
+		const ordinarySpec = {
+			name: "ordinary",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends changeOnlyPolicy after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.change-only"], changeOnlySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: changeOnlySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	const publicationSpec = {
+		name: "publication",
+		eventTypes: ["status.changed"],
+		trigger: { kind: "webhook", route: "" },
+		publication: { kind: "none" },
+	};
+
+	test("refuses explicit publication on a profile-1.0 base gateway lacking monitor.publication", async () => {
+		const result = await run(["gateway.core", "monitor.coverage", "monitor.change-only"], publicationSpec);
+		expect(result.requests).toEqual([]);
+		expect(result.lines).toEqual([]);
+		expect(result.errors).toHaveLength(1);
+		expect(result.errors[0]).toContain("monitor.publication");
+		expect(result.exitCode).toBe(1);
+	});
+
+	test("keeps ordinary monitor creation working without monitor.publication", async () => {
+		const ordinarySpec = {
+			name: "ordinary-publication",
+			eventTypes: ["status.changed"],
+			trigger: { kind: "webhook", route: "" },
+			channelTarget: { origin: { platform: "discord", kind: "channel", conversationId: "1493635653441945762" } },
+		};
+		const result = await run(["gateway.core"], ordinarySpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: ordinarySpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+
+	test("sends explicit publication after capability negotiation", async () => {
+		const result = await run(["gateway.core", "monitor.publication"], publicationSpec);
+		expect(result.requests).toEqual([{ verb: "monitor.add", params: publicationSpec }]);
+		expect(result.lines).toEqual(['{"monitorId":"monitor-42"}']);
+		expect(result.errors).toEqual([]);
+	});
+});
+
 function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",
@@ -840,6 +1261,8 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 		monitorEvents: [],
 		monitorFailures: [],
 		monitorAuthoringLost: [],
+		silentOrigins: [],
+		inboxReconciliations: [],
 		deliveries: { pending: 0, inflight: 0, confirmed: 0, failedAmbiguous: 0, expired: 0 },
 		inFlightInbound: 0,
 		pendingInbound: 0,
@@ -1002,6 +1425,83 @@ describe("cycle rendering", () => {
 		expect(renderCycle(cycleResult())).toContain("monitor failures: none");
 	});
 
+	test("cycle renderer lists each silent origin with its age, hold reason and blocking op-ref (#688)", () => {
+		const lines = renderCycle(
+			cycleResult({
+				gates: ["origin_silent"],
+				phase: "degraded",
+				silentOrigins: [
+					{
+						originKey: "discord/channel/1508659103637966858",
+						oldestMessageId: "m-1",
+						oldestPendingAgeMs: 41 * 60_000 + 5_000,
+						unanswered: 18,
+						blockingOpRef: "gw-p-held",
+						holdReason: "operation_state_unknown",
+					},
+					{
+						originKey: "discord/channel/queued",
+						oldestMessageId: "q-1",
+						oldestPendingAgeMs: 16 * 60_000,
+						unanswered: 1,
+						blockingOpRef: null,
+						holdReason: "dispatch_pending",
+					},
+				],
+			}),
+		);
+		expect(lines).toContain("gates: origin_silent");
+		expect(cycleExitCode(cycleResult({ gates: ["origin_silent"] }))).toBe(1);
+		expect(lines).toContain(
+			"origin silent: discord/channel/1508659103637966858 unanswered=18 oldest=41m reason=operation_state_unknown op=gw-p-held",
+		);
+		expect(lines).toContain("origin silent: discord/channel/queued unanswered=1 oldest=16m reason=dispatch_pending");
+		expect(renderCycle(cycleResult())).toContain("origin silence: none");
+		const older = { ...cycleResult(), silentOrigins: undefined } as unknown as OpsCycleResult;
+		expect(renderCycle(older)).toContain("origin silence: not reported by the running gateway");
+	});
+
+	test("cycle renderer exposes no-owner per-item intervention metadata (#935)", () => {
+		const lines = renderCycle(
+			cycleResult({
+				inboxReconciliations: [
+					{
+						messageId: "old",
+						originKey: "discord/channel/source",
+						opRef: "op-old",
+						sourceEpoch: 0,
+						checkedAt: "2026-12-01T12:00:00.000Z",
+						outcome: "held",
+						semanticCompletion: "unverified",
+						reason: "admission_unknown",
+						nextCheckAt: null,
+						intervention: "Inspect original operation; do not replay.",
+						owner: null,
+						evidence: {
+							sessionId: "session",
+							turnState: "accepted",
+							sendAttempted: true,
+							promptJournalPresent: false,
+							terminalDeliveryIds: [],
+						},
+					},
+				],
+			}),
+		);
+		expect(lines.join("\n")).toContain("message=old epoch=0 op=op-old outcome=held reason=admission_unknown");
+		expect(lines.join("\n")).toContain(
+			"owner=unconfigured semanticCompletion=unverified next=Inspect original operation; do not replay.",
+		);
+	});
+
+	test("cycle renderer explicitly rejects gateways without inbox reconciliation diagnostics", () => {
+		const { inboxReconciliations: _, ...olderGatewayResult } = cycleResult();
+		expect(() => renderCycle(olderGatewayResult as OpsCycleResult)).toThrow(
+			"ops.cycle inbox reconciliation diagnostics are unsupported by the running gateway; restart the gateway after updating it",
+		);
+		expect(() => renderCycle(cycleResult())).not.toThrow();
+	});
+
 	test("cycle renderer explicitly rejects gateways without monitor failure diagnostics", () => {
 		const olderGatewayResult = { ...cycleResult(), monitorFailures: undefined } as unknown as OpsCycleResult;
 		expect(() => renderCycle(olderGatewayResult)).toThrow(
@@ -1078,6 +1578,9 @@ describe("usage exits the process instead of blocking", () => {
 		const result = await run([]);
 		expect(result.code).toBe(USAGE_EXIT_CODE);
 		expect(result.stderr).toContain(CLI_USAGE);
+		expect(result.stderr).toContain("work status <name> [--progress [--limit N] [--json]]");
+		expect(result.stderr).toContain("ops cycle [--limit N] [--offset N] [--wait SECONDS]");
+		expect(result.stderr).toContain("[--owner ID] [--discord-app-id ID]");
 		expect(result.stdout).toBe("");
 	}, 30_000);
 
@@ -1237,6 +1740,284 @@ describe("work operator commands", () => {
 		expect(output.errors.join(" ")).toContain("--repo");
 	});
 
+	const successorBase = "1234567890abcdef1234567890abcdef12345678";
+	const successorOptions = [
+		["--successor-of", "original"],
+		["--source-op", "op-original"],
+		["--source-session", "session-original"],
+		["--acknowledge-unresolved"],
+	];
+
+	test("work start forwards explicit successor authorization with repository, immutable base, model and caller", async () => {
+		const output = await run(
+			[
+				"start",
+				"replacement",
+				"--repo",
+				".",
+				"--base",
+				successorBase,
+				...successorOptions.flat(),
+				"--preset",
+				"reliable",
+				"review",
+				"and recover",
+			],
+			{
+				started: true,
+				jobId: "job-new",
+				opRef: "op-new",
+				sessionKey: "work/task/replacement",
+				sessionId: "session-new",
+			},
+			"caller-session",
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.start",
+				params: {
+					name: "replacement",
+					text: "review and recover",
+					repo: resolve("."),
+					base: successorBase,
+					model: { preset: "reliable" },
+					callerSessionId: "caller-session",
+					successorOf: {
+						name: "original",
+						opRef: "op-original",
+						sessionId: "session-original",
+						acknowledgeUnresolved: true,
+					},
+				},
+			},
+		]);
+		expect(output.errors).toEqual([]);
+		expect(output.lines).toEqual(["started: work/task/replacement session=session-new job=job-new op=op-new"]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work start identifies an idempotent successor receipt as already started", async () => {
+		const output = await run(
+			["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+			{
+				started: true,
+				alreadyStarted: true,
+				jobId: "job-new",
+				opRef: "op-new",
+				sessionKey: "work/task/replacement",
+				sessionId: "session-new",
+			},
+		);
+		expect(output.lines).toEqual(["already started: work/task/replacement session=session-new job=job-new op=op-new"]);
+		expect(output.requests).toHaveLength(1);
+	});
+
+	for (const reasonCode of [
+		"successor_name_already_bound",
+		"successor_source_changed",
+		"successor_already_authorized",
+		"successor_repository_mismatch",
+		"successor_request_mismatch",
+		"successor_report_owner_mismatch",
+		"successor_requires_missing_execution_end",
+	]) {
+		test(`work successor displays the safe refusal reason ${reasonCode} without private detail`, async () => {
+			const output = await run(
+				["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+				new ProtocolError("invalid_params", "isolated successor refused", {
+					reasonCode,
+					diagnostic: "private diagnostic /secret/checkout",
+					successor: { name: "private-target", sessionId: "private-session" },
+				}),
+			);
+			expect(output.errors.join("\n")).toContain(reasonCode);
+			expect(output.errors.join("\n")).not.toContain("private");
+			expect(output.errors.join("\n")).not.toContain("/secret/checkout");
+			expect(output.lines).toEqual([]);
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		});
+	}
+
+	test("work successor displays the designated successor refusal without leaking the linked target", async () => {
+		const message = "successor already designated; inspect the original linked lane";
+		const output = await run(
+			["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+			new ProtocolError("invalid_params", message, {
+				reasonCode: "successor_already_authorized",
+				successor: { name: "private-target", opRef: "private-op", sessionId: "private-session" },
+			}),
+		);
+		expect(output.errors.join("\n")).toContain(message);
+		expect(output.errors.join("\n")).toContain("successor_already_authorized");
+		expect(output.errors.join("\n")).not.toContain("private");
+		expect(output.exitCode).toBe(1);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work successor displays the reviewed base mismatch without private detail", async () => {
+		const message = "successor checkout does not match the reviewed commit";
+		const output = await run(
+			["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+			new ProtocolError("invalid_params", message, {
+				reasonCode: "successor_base_mismatch",
+				diagnostic: "private diagnostic /secret/checkout",
+			}),
+		);
+		expect(output.errors.join("\n")).toContain(message);
+		expect(output.errors.join("\n")).toContain("successor_base_mismatch");
+		expect(output.errors.join("\n")).not.toContain("private");
+		expect(output.errors.join("\n")).not.toContain("/secret/checkout");
+		expect(output.lines).toEqual([]);
+		expect(output.exitCode).toBe(1);
+		expect(output.closed).toBe(true);
+	});
+
+	for (const [label, detail] of [
+		["unknown reason", { reasonCode: "private-unknown-reason", diagnostic: "private diagnostic" }],
+		["obsolete reason", { reasonCode: "successor_checkout_not_isolated", diagnostic: "private diagnostic" }],
+		["missing reason", { diagnostic: "private diagnostic" }],
+		["non-string reason", { reasonCode: { code: "successor_source_changed", secret: "private" } }],
+		["array detail", [{ reasonCode: "successor_source_changed" }, "private"]],
+		["null detail", null],
+	] as const) {
+		test(`work successor leaves ${label} opaque`, async () => {
+			const output = await run(
+				["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+				new ProtocolError("invalid_params", "isolated successor refused", detail),
+			);
+			expect(output.errors).toEqual(["isolated successor refused"]);
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		});
+	}
+
+	for (const [label, args, error] of [
+		[
+			"ordinary start",
+			["start", "fix", "task"],
+			new ProtocolError("invalid_params", "isolated successor refused", { reasonCode: "successor_source_changed" }),
+		],
+		[
+			"work run",
+			["run", "fix", "task"],
+			new ProtocolError("invalid_params", "isolated successor refused", { reasonCode: "successor_source_changed" }),
+		],
+		[
+			"different error message",
+			["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+			new ProtocolError("invalid_params", "ordinary failure", { reasonCode: "successor_source_changed" }),
+		],
+		[
+			"different error code",
+			["start", "replacement", "--repo", ".", "--base", successorBase, ...successorOptions.flat(), "review"],
+			new ProtocolError("verb_failed", "isolated successor refused", { reasonCode: "successor_source_changed" }),
+		],
+	] as const) {
+		test(`work successor reason rendering preserves unrelated ${label} errors`, async () => {
+			const output = await run([...args], error);
+			expect(output.errors).toEqual([error.message]);
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		});
+	}
+
+	for (let mask = 1; mask < 15; mask++) {
+		test(`work start rejects incomplete successor authorization ${mask} before connecting`, async () => {
+			const flags = successorOptions.filter((_, index) => mask & (1 << index)).flat();
+			const output = await run(["start", "replacement", "--repo", ".", "--base", successorBase, ...flags, "task"], {});
+			expect(output.requests).toEqual([]);
+			expect(output.connections).toBe(0);
+			expect(output.exitCode).toBe(1);
+			expect(output.errors.join(" ")).toContain("--successor-of");
+		});
+	}
+
+	for (const option of successorOptions) {
+		test(`work run rejects ${option[0]} alone before connecting`, async () => {
+			const output = await run(["run", "replacement", "--repo", ".", "--base", successorBase, ...option, "task"], {});
+			expect(output.requests).toEqual([]);
+			expect(output.connections).toBe(0);
+			expect(output.exitCode).toBe(1);
+		});
+	}
+
+	for (const option of successorOptions.slice(0, 3)) {
+		test(`work start rejects missing ${option[0]} value before connecting`, async () => {
+			const output = await run(["start", "replacement", "task", option[0]!], {});
+			expect(output.requests).toEqual([]);
+			expect(output.connections).toBe(0);
+			expect(output.exitCode).toBe(1);
+		});
+	}
+
+	for (const [label, command, name, repositoryFlags, recoveryFlags, extraFlags] of [
+		["run", "run", "replacement", ["--repo", ".", "--base", successorBase], successorOptions.flat(), []],
+		["missing repo", "start", "replacement", ["--base", successorBase], successorOptions.flat(), []],
+		["missing base", "start", "replacement", ["--repo", "."], successorOptions.flat(), []],
+		["branch base", "start", "replacement", ["--repo", ".", "--base", "dev"], successorOptions.flat(), []],
+		["abbreviated base", "start", "replacement", ["--repo", ".", "--base", "1234567"], successorOptions.flat(), []],
+		["non-hex base", "start", "replacement", ["--repo", ".", "--base", "g".repeat(40)], successorOptions.flat(), []],
+		[
+			"uppercase base",
+			"start",
+			"replacement",
+			["--repo", ".", "--base", successorBase.toUpperCase()],
+			successorOptions.flat(),
+			[],
+		],
+		[
+			"cwd",
+			"start",
+			"replacement",
+			["--repo", ".", "--base", successorBase],
+			successorOptions.flat(),
+			["--cwd", "/repo"],
+		],
+		["resume", "start", "replacement", ["--repo", ".", "--base", successorBase], successorOptions.flat(), ["--resume"]],
+		["same name", "start", "original", ["--repo", ".", "--base", successorBase], successorOptions.flat(), []],
+		[
+			"invalid source name",
+			"start",
+			"replacement",
+			["--repo", ".", "--base", successorBase],
+			["--successor-of", "bad/name", ...successorOptions.slice(1).flat()],
+			[],
+		],
+		...successorOptions.map(
+			(option) =>
+				[
+					"duplicate " + option[0],
+					"start",
+					"replacement",
+					["--repo", ".", "--base", successorBase],
+					successorOptions.flat(),
+					option,
+				] as const,
+		),
+		...successorOptions
+			.slice(0, 3)
+			.map(
+				(option, index) =>
+					[
+						"blank " + option[0],
+						"start",
+						"replacement",
+						["--repo", ".", "--base", successorBase],
+						successorOptions.flatMap((entry, entryIndex) => (entryIndex === index ? [entry[0]!, " "] : entry)),
+						[],
+					] as const,
+			),
+	] as const) {
+		test(`work successor rejects ${label} before connecting`, async () => {
+			const output = await run([command, name, ...repositoryFlags, ...recoveryFlags, ...extraFlags, "task"], {});
+			expect(output.requests).toEqual([]);
+			expect(output.connections).toBe(0);
+			expect(output.exitCode).toBe(1);
+			expect(output.errors.join(" ")).toContain("--successor-of");
+		});
+	}
+
 	for (const command of ["run", "start"]) {
 		test(`work ${command} prints held without claiming acceptance`, async () => {
 			const output = await run([command, "fix", "task"], {
@@ -1283,6 +2064,182 @@ describe("work operator commands", () => {
 		expect(output.closed).toBe(true);
 	});
 
+	const progressResult: WorkProgressResult = {
+		name: "fix",
+		jobId: "job-1",
+		state: "running",
+		sessionId: "session-1",
+		lastActivityAt: "2026-11-15T10:00:05.000Z",
+		attempt: { opRef: "op-1", startedAt: "2026-11-15T10:00:00.000Z" },
+		transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: true, skippedRows: 0 },
+		turnStartedAt: "2026-11-15T10:00:00.000Z",
+		toolInFlight: { name: "bash", intent: "Running tests", at: "2026-11-15T10:00:04.000Z", status: "running" },
+		assistantTexts: [{ at: "2026-11-15T10:00:03.000Z", text: "Parser fixed;\nrunning tests.", truncated: false }],
+		toolCalls: [
+			{ name: "edit", intent: "Fixing parser", at: "2026-11-15T10:00:02.000Z", status: "ok" },
+			{ name: "bash", intent: "Running tests", at: "2026-11-15T10:00:04.000Z", status: "running" },
+		],
+	};
+
+	test("work status --progress is the read-only work.progress verb, never status or steer", async () => {
+		const output = await run(["status", "fix", "--progress", "--limit", "3"], progressResult);
+		const operatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN ?? "";
+		expect(output.requests).toEqual([{ verb: "work.progress", params: { name: "fix", limit: 3, operatorToken } }]);
+		expect(output.lines).toEqual([
+			"lane fix: running session=session-1 attempt=op-1 started=2026-11-15T10:00:00.000Z",
+			"transcript: 9000B, read last 4000B",
+			"tool calls (oldest first):",
+			'  2026-11-15T10:00:02.000Z ok edit "Fixing parser"',
+			'  2026-11-15T10:00:04.000Z running bash "Running tests"',
+			"assistant (oldest first):",
+			"  2026-11-15T10:00:03.000Z Parser fixed; running tests.",
+			"turn started: 2026-11-15T10:00:00.000Z",
+			'now running: bash "Running tests" since 2026-11-15T10:00:04.000Z',
+		]);
+		expect(output.closed).toBe(true);
+		const json = await run(["status", "fix", "--progress", "--json"], progressResult);
+		expect(json.requests).toEqual([{ verb: "work.progress", params: { name: "fix", operatorToken } }]);
+		expect(json.lines).toEqual([JSON.stringify(progressResult)]);
+	});
+
+	test("human progress marks an unconfirmed tool call unknown instead of running", async () => {
+		const unconfirmed: WorkProgressResult = {
+			...progressResult,
+			toolInFlight: {
+				name: "bash",
+				intent: "Running tests",
+				at: "2026-11-15T10:00:04.000Z",
+				status: "unknown",
+			},
+		};
+		const output = await run(["status", "fix", "--progress"], unconfirmed);
+		expect(output.lines.at(-1)).toBe(
+			'now running: unknown (unproven) bash "Running tests" since 2026-11-15T10:00:04.000Z',
+		);
+	});
+
+	test("human progress escapes transcript terminal controls while JSON retains encoded data", async () => {
+		const malicious = {
+			...progressResult,
+			toolInFlight: null,
+			toolCalls: [{ name: "bad\x1b[2J", intent: "intent\x9b31m", at: null, status: "unknown" as const }],
+			assistantTexts: [
+				{ at: null, text: "start\x1b]0;spoof\x07\u202eend\u0080\u009f\u200d\u{e0001}\u{10000}", truncated: false },
+			],
+		};
+		const output = await run(["status", "fix", "--progress"], malicious);
+		const rendered = output.lines.join("\n");
+		for (const code of [0x1b, 0x07, 0x9b, 0x202e]) expect(rendered).not.toContain(String.fromCodePoint(code));
+		expect(rendered).toContain("bad\\u{1b}[2J");
+		expect(rendered).toContain("start\\u{1b}]0;spoof\\u{7}\\u{202e}end");
+		expect(rendered).toContain("now running: unknown (skipped transcript rows)");
+		const json = await run(["status", "fix", "--progress", "--json"], malicious);
+		const encoded = json.lines[0] ?? "";
+		expect(encoded).not.toMatch(/[\p{Cc}\p{Cf}]/u);
+		for (const escaped of [
+			"\\u001b",
+			"\\u0007",
+			"\\u009b",
+			"\\u202e",
+			"\\u0080",
+			"\\u009f",
+			"\\u200d",
+			"\\udb40\\udc01",
+		])
+			expect(encoded).toContain(escaped);
+		expect(encoded).toContain("\u{10000}");
+		expect(JSON.parse(encoded)).toEqual(malicious);
+	});
+
+	test("work status --progress names an unreadable transcript instead of inventing progress", async () => {
+		const output = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "unavailable", reason: "not_found" },
+			turnStartedAt: null,
+			toolInFlight: null,
+			assistantTexts: [],
+			toolCalls: [],
+		});
+		expect(output.lines.slice(1)).toEqual([
+			"transcript: unavailable (not_found)",
+			"turn started: -",
+			"now running: unknown (transcript unavailable)",
+		]);
+	});
+
+	test("human progress reports unknown when transcript evidence is incomplete or skipped", async () => {
+		const incomplete = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: false, skippedRows: 0 },
+			toolInFlight: null,
+			toolCalls: [],
+		});
+		expect(incomplete.lines.at(-1)).toBe("now running: unknown (transcript scan incomplete)");
+		const skipped = await run(["status", "fix", "--progress"], {
+			...progressResult,
+			transcript: { status: "ok", bytes: 9000, scannedBytes: 4000, complete: true, skippedRows: 2 },
+			toolInFlight: null,
+			toolCalls: [],
+		});
+		expect(skipped.lines.at(-1)).toBe("now running: unknown (skipped transcript rows)");
+	});
+
+	for (const args of [
+		["status", "fix", "--limit", "3"],
+		["status", "fix", "--progress", "--limit", "0"],
+		["status", "fix", "--progress", "--limit", "21"],
+		["status", "fix", "--progress", "--progress"],
+		["status", "fix", "--progress", "extra"],
+		["steer", "fix", "--progress"],
+	])
+		test(`work ${args.join(" ")} is a usage error before connecting`, async () => {
+			const output = await run(args, progressResult);
+			expect(output.connections).toBe(0);
+			expect(output.requests).toEqual([]);
+			expect(output.errors.join(" ")).toContain("status <name> [--progress [--limit N] [--json]]");
+		});
+
+	test("work dispose passes explicit decision identity and dry-run without retire", async () => {
+		const output = await run(
+			[
+				"dispose",
+				"fix",
+				"--op-ref",
+				"op-exact",
+				"--reason",
+				"superseded",
+				"--evidence",
+				"review",
+				"--key",
+				"decision-1",
+				"--dry-run",
+			],
+			{ eligible: true, dryRun: true },
+		);
+		expect(output.requests).toEqual([
+			{
+				verb: "work.dispose",
+				params: {
+					name: "fix",
+					opRef: "op-exact",
+					reason: "superseded",
+					evidence: "review",
+					key: "decision-1",
+					dryRun: true,
+				},
+			},
+		]);
+		expect(output.closed).toBe(true);
+	});
+
+	test("work dispose missing reason never connects", async () => {
+		const output = await run(
+			["dispose", "fix", "--op-ref", "op-exact", "--evidence", "review", "--key", "decision-1"],
+			{},
+		);
+		expect(output.requests).toEqual([]);
+		expect(output.errors.join(" ")).toContain("--reason");
+	});
 	test("work steer refusal is not acceptance", async () => {
 		const output = await run(["steer", "fix", "focus"], { steered: false, reason: "steer_refused:sdk_refused" });
 		expect(output.lines).toEqual(["not steered: steer_refused:sdk_refused"]);
@@ -1303,6 +2260,27 @@ describe("work operator commands", () => {
 		});
 	}
 
+	test("unknown work status warns that a disconnected start may still be admitted", async () => {
+		const output = await run(
+			["status", "fix"],
+			new ProtocolError("invalid_params", "unknown work lane", { reasonCode: "unknown_work_lane", name: "fix" }),
+		);
+		expect(output.errors).toEqual([
+			"unknown work lane; a previous start or run may still be admitted after a timeout or disconnect. Do not blindly retry, even with the same name; continue observing and reconcile the original request.",
+		]);
+		expect(output.requests).toHaveLength(1);
+		expect(output.exitCode).toBe(1);
+		expect(output.closed).toBe(true);
+	});
+
+	test("unrelated work status errors are not rewritten as unknown admission", async () => {
+		const output = await run(
+			["status", "fix"],
+			new ProtocolError("invalid_params", "other failure", { reasonCode: "other" }),
+		);
+		expect(output.errors).toEqual(["other failure"]);
+	});
+
 	for (const closed of [true, false]) {
 		test(`work retire prints a successful retirement with closed=${closed}`, async () => {
 			const output = await run(["retire", "fix"], {
@@ -1313,19 +2291,20 @@ describe("work operator commands", () => {
 			});
 			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
 			expect(output.lines).toEqual([`retired: work/task/fix session=session-1 closed=${closed}`]);
+			expect(output.exitCode ?? 0).toBe(0);
 			expect(output.closed).toBe(true);
 		});
 	}
 
-	test("work retire prints refusal without inventing a session", async () => {
-		const output = await run(["retire", "fix"], {
-			retired: false,
-			sessionKey: "work/task/fix",
-			reason: "active attempt",
+	for (const reason of ["no bound lane for that name", "active attempt"]) {
+		test(`work retire exits 1 on refusal: ${reason}`, async () => {
+			const output = await run(["retire", "fix"], { retired: false, sessionKey: "work/task/fix", reason });
+			expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+			expect(output.lines).toEqual([`not retired: ${reason}`]);
+			expect(output.closed).toBe(true);
+			expect(output.exitCode).toBe(1);
 		});
-		expect(output.lines).toEqual(["not retired: active attempt"]);
-		expect(output.closed).toBe(true);
-	});
+	}
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {
@@ -1634,19 +2613,88 @@ describe("memory async operations (#473)", () => {
 		const errors: string[] = [];
 		const originalErr = console.error;
 		console.error = (line: unknown) => errors.push(String(line));
+		let clockMs = 50_000;
+		const sleeps: number[] = [];
 		let polls = 0;
 		const client: Pick<GajaewayClient, "request"> = {
 			request: async <T>() => {
 				polls++;
-				return { status: "pending", elapsedMs: polls * 15 } as T;
+				return { status: "pending", elapsedMs: polls * 1_500 } as T;
 			},
 		};
 		try {
-			const result = await pollMemoryOp(client, "gw-ml-still-running", 20, 10);
-			expect(result.status).toBe("still_running");
-			expect(result.elapsedMs).toBeGreaterThanOrEqual(20);
-			expect(polls).toBeGreaterThan(0);
-			expect(errors.join("\n")).toContain("gajaeway memory status gw-ml-still-running");
+			const result = await pollMemoryOp(client, "gw-ml-still-running", 3_000, 1_000, {
+				now: () => clockMs,
+				sleep: async (ms) => {
+					sleeps.push(ms);
+					clockMs += ms;
+				},
+			});
+			expect(result).toEqual({ status: "still_running", elapsedMs: 4_500 });
+			expect(polls).toBe(3);
+			expect(sleeps).toEqual([1_000, 1_000, 1_000]);
+			const stderr = errors.join("\n");
+			expect(stderr).toContain("5s operation elapsed; CLI wait ended after 3s");
+			expect(stderr).toContain("gajaeway memory status gw-ml-still-running");
+		} finally {
+			console.error = originalErr;
+		}
+	});
+
+	test("memory operation polling stops exactly at its wait deadline", async () => {
+		const errors: string[] = [];
+		const originalErr = console.error;
+		console.error = (line: unknown) => errors.push(String(line));
+		try {
+			// One tick before the deadline still polls, so a result that lands there is returned.
+			let beforeMs = 0;
+			let beforePolls = 0;
+			const completesLate: Pick<GajaewayClient, "request"> = {
+				request: async <T>() => {
+					beforePolls++;
+					return (
+						beforeMs === 19
+							? { status: "completed", elapsedMs: 19, result: { ok: true } }
+							: { status: "pending", elapsedMs: beforeMs }
+					) as T;
+				},
+			};
+			const completed = await pollMemoryOp(completesLate, "gw-ml-before-deadline", 20, 19, {
+				now: () => beforeMs,
+				sleep: async (ms) => {
+					beforeMs += ms;
+				},
+			});
+			expect(completed).toEqual({ status: "completed", elapsedMs: 19, result: { ok: true } });
+			expect(beforePolls).toBe(2);
+			expect(errors).toEqual([]);
+
+			// Reaching the deadline exactly does not poll again, even if the next poll would complete.
+			let atMs = 0;
+			let atPolls = 0;
+			const atSleeps: number[] = [];
+			const completesAtDeadline: Pick<GajaewayClient, "request"> = {
+				request: async <T>() => {
+					atPolls++;
+					return (
+						atMs >= 20
+							? { status: "completed", elapsedMs: atMs, result: { ok: true } }
+							: { status: "pending", elapsedMs: 15 }
+					) as T;
+				},
+			};
+			// The first wait lands exactly on the deadline; the operation reported only 15ms so far.
+			const stillRunning = await pollMemoryOp(completesAtDeadline, "gw-ml-at-deadline", 20, 10, {
+				now: () => atMs,
+				sleep: async (ms) => {
+					atSleeps.push(ms);
+					atMs = 20;
+				},
+			});
+			expect(stillRunning).toEqual({ status: "still_running", elapsedMs: 15 });
+			expect(atPolls).toBe(1);
+			expect(atSleeps).toEqual([10]);
+			expect(errors.join("\n")).toContain("gajaeway memory status gw-ml-at-deadline");
 		} finally {
 			console.error = originalErr;
 		}

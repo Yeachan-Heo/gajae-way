@@ -20,7 +20,18 @@ export type CliResult = {
 
 export type CliRunner = (
 	args: readonly string[],
-	options?: { readonly timeoutMs?: number; readonly priority?: "interactive" | "background" },
+	options?: {
+		readonly timeoutMs?: number;
+		readonly priority?: "interactive" | "background";
+		/** Longest wait for a pool slot. When set, `timeoutMs` starts once the command holds its slot. */
+		readonly queueTimeoutMs?: number;
+		/**
+		 * Required when set: enforce while consuming stdout, failing and stopping the
+		 * child as soon as output exceeds this many bytes instead of buffering it all.
+		 * Callers still reject any returned stdout over the ceiling.
+		 */
+		readonly maxStdoutBytes?: number;
+	},
 ) => Promise<CliResult>;
 
 export type BrokerSession = {

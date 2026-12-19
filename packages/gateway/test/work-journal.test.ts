@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HISTORY_RETENTION_MS, Store } from "../src/store";
+import { HISTORY_RETENTION_MS, LATEST_SCHEMA_VERSION, Store } from "../src/store";
 import { ATTEMPT_UPDATED_SWEEP_SQL, HISTORY_SWEEP_SQL } from "../src/store/groups/journal";
 
 const OLD = "2020-01-01T00:00:00.000Z";
@@ -131,12 +131,13 @@ INSERT INTO work_attempt_runtime (op_ref, job_id, lane_key, session_id, version,
 INSERT INTO deliveries (delivery_id, turn_id, origin_key, payload_json, state, attempts, created_at, updated_at, last_error)
 	VALUES ('delivery-j', 'turn', 'loopback/dm/j', '{"text":"j"}', 'failed_ambiguous', 2, '${OLD}', '${OLD}', 'network');
 DROP TABLE work_journal;
+ALTER TABLE monitors DROP COLUMN publication_json;
 DELETE FROM schema_migrations WHERE version >= 36;
 `);
 		database.close();
 		const migrated = await Store.open(path);
 		try {
-			expect(migrated.schemaVersion).toBe(38);
+			expect(migrated.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
 			expect(events(raw, "lane_job", "lanejob-6a")).toEqual(["baseline"]);
 			expect(events(raw, "attempt", "gw-j-abababababab")).toEqual(["baseline"]);
 			expect(events(raw, "delivery", "delivery-j")).toEqual(["baseline"]);

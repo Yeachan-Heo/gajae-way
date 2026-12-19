@@ -177,8 +177,38 @@ test("issue #187: a completed exhausted turn is resumed and its authored result 
 		contextFailureRollThreshold: 1,
 	});
 	const originalRequest = state.sessionPort.request.bind(state.sessionPort);
-	state.sessionPort.request = async (input) =>
-		({
+	state.sessionPort.request = async (input) => {
+		// The stubbed request never registers its op with the scripted port, so
+		// the turn-scoped result read would have no operation at/after the turn.
+		// Set up the worker output fixture so the new turn-scoped result read
+		// (via fetchWorkerOutput) observes the same empty answer; appendAssistant
+		// journals no send, so the recovery assertions below still see exactly
+		// the original OP_REF send.
+		state.sessionPort.appendAssistant(input.sessionId, "", Date.now());
+		state.sessionPort.setWorkerOutputFixture(input.opRef, {
+			exitCode: 0,
+			stdout: JSON.stringify({
+				ok: true,
+				result: {
+					kind: "prompt",
+					clientRef: input.opRef,
+					status: "terminal_ok",
+					startedAt: Date.now(),
+					terminalAt: Date.now(),
+					outcome: { reason: "end_turn", provenance: "agent" },
+					content: {
+						version: 1,
+						type: "text",
+						text: "",
+						truncated: false,
+						byteLength: 0,
+					},
+					receiptState: "present",
+				},
+			}),
+			stderr: "",
+		});
+		return {
 			receipt: { sessionId: input.sessionId, operationRef: input.opRef } as never,
 			status: {
 				operationRef: input.opRef,
@@ -186,7 +216,8 @@ test("issue #187: a completed exhausted turn is resumed and its authored result 
 				summaryCompleted: true,
 			},
 			assistant: { text: "", pages: 1, complete: true },
-		}) satisfies SessionRequestResult;
+		} satisfies SessionRequestResult;
+	};
 	const contextFailureId = await state.pipeline.submitAwaitable(state.monitor.monitorId, "test.undeclared", {});
 	state.sessionPort.request = originalRequest;
 	expect(state.pipeline.sessionSafetyState(state.sessionOriginKey).pendingRoll).toBe(
@@ -220,7 +251,8 @@ test("issue #187: a completed exhausted turn is resumed and its authored result 
 		"authored_no_delivery",
 	]);
 	expect(state.sessionPort.sends.map((send) => send.opRef)).toEqual([OP_REF]);
-	expect(state.sessionPort.sendAttempts.map((send) => send.opRef)).toEqual([OP_REF, OP_REF]);
+	// A completed saved turn is harvested from its own result: no send is even attempted (#702).
+	expect(state.sessionPort.sendAttempts.map((send) => send.opRef)).toEqual([OP_REF]);
 	expect(state.sessionPort.binds).toHaveLength(bindCountBeforeRecovery);
 	expect(state.pipeline.sessionSafetyState(state.sessionOriginKey).pendingRoll).toBe(
 		"context_failures_native_compaction_unavailable",
@@ -548,4 +580,63 @@ test("pending pointer rewrite preserves busy proof for the same session and oper
 	expect(markerAtRequest).toBe(true);
 	expect(marker()).toBeDefined();
 	expect(state.store.core.metaGet(`monitor_authoring_turn:${second}`)).toBe(prior);
+});
+
+test("incomplete terminal-ok outcomes clear pointer during given-up recovery (reconcile path)", async () => {
+	const state = await fixture();
+	// The saved operation reports terminal_ok with an incomplete outcome.
+	// The reconciliation cleanup (given-up path) should clear the pointer when incomplete.
+	state.sessionPort.status = async (input) => ({
+		operationRef: input.opRef,
+		status: {
+			status: "terminal_ok",
+			startedAt: Date.now(),
+			commandId: "cmd-test",
+			turnId: "turn-test",
+			clientRef: input.opRef,
+			terminalAt: Date.now(),
+			receiptState: "present",
+			// Incomplete outcome: cancelled (must not be retried)
+			outcome: { reason: "cancelled" },
+		},
+		summaryCompleted: true,
+	});
+
+	// Run reconciliation: pointer should be cleared when incomplete is detected
+	await state.pipeline.reconcile();
+
+	// Verify the pointer is cleared (atomically retired on detection of incomplete)
+	expect(state.store.core.metaGet(state.pointerKey)).toBeUndefined();
+});
+
+test("reusable authoring turn rejects incomplete terminal-ok outcomes", async () => {
+	const state = await fixture();
+	// Simulate a retry scenario: status returns terminal_ok with incomplete outcome
+	let statusCalls = 0;
+	state.sessionPort.status = async (input) => {
+		statusCalls++;
+		return {
+			operationRef: input.opRef,
+			status: {
+				status: "terminal_ok",
+				startedAt: Date.now(),
+				commandId: "cmd-test",
+				turnId: "turn-test",
+				clientRef: input.opRef,
+				terminalAt: Date.now(),
+				receiptState: "present",
+				// Incomplete terminal: refusal
+				outcome: { reason: "refusal" },
+			},
+			summaryCompleted: true,
+		};
+	};
+
+	// Reconcile to trigger the reusable-turn check
+	await state.pipeline.reconcile();
+
+	// Verify status was called at least once
+	expect(statusCalls).toBeGreaterThan(0);
+	// Verify the pointer is cleared (not reused for incomplete outcomes)
+	expect(state.store.core.metaGet(state.pointerKey)).toBeUndefined();
 });

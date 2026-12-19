@@ -417,7 +417,7 @@ test("the delivery subscription uploads a file delivery and never posts its fall
 			},
 		},
 		{
-			sendMessage: async (_chatId, text) => void sent.push(text),
+			sendMessage: async (_chatId, text) => ({ message_id: sent.push(text) }),
 			setMessageReaction: async () => {},
 			sendPhoto: bot.sendPhoto.bind(bot),
 			sendDocument: bot.sendDocument.bind(bot),
@@ -468,6 +468,7 @@ function orderedSubscription(
 				events.push(`start text ${text}`);
 				await Bun.sleep(20);
 				events.push(`end text ${text}`);
+				return { message_id: 500 };
 			},
 			setMessageReaction: async () => {},
 			sendPhoto: upload,
@@ -512,7 +513,7 @@ test("one conversation's text and files settle in gateway order even when a late
 		"end b.png",
 	]);
 	expect(requests).toEqual([
-		{ verb: "delivery.confirm", params: { deliveryId: "text" } },
+		{ verb: "delivery.confirm", params: { deliveryId: "text", platformMessageId: "22:500" } },
 		{ verb: "delivery.confirm", params: { deliveryId: "a" } },
 		{ verb: "delivery.confirm", params: { deliveryId: "b" } },
 	]);

@@ -6,6 +6,8 @@ import {
 	type BrokerDiscovery,
 	brokerHealthArgs,
 	GJC_ATTACH_ONLY_ENV,
+	GjcCliOutputLimitError,
+	GjcCommandQueueTimeoutError,
 	GlobalGjcClient,
 	HEALTH_PROBE_SESSION_ID,
 	isHealthySessionList,
@@ -701,6 +703,116 @@ test("bounded CLI semaphore never exceeds four children and queued commands time
 	await Promise.all(commands);
 });
 
+test("a saturated CLI pool times out only the queued call and never marks the broker unavailable (#675)", async () => {
+	const outages: number[] = [];
+	let hold = true;
+	let active = 0;
+	const pending: Array<() => void> = [];
+	const value = client({
+		onUnavailable: (at) => outages.push(at),
+		command: async () => {
+			if (!hold) return healthy;
+			active++;
+			await new Promise<void>((resolve) => pending.push(resolve));
+			active--;
+			return healthy;
+		},
+	});
+	hold = false;
+	await value.start();
+	hold = true;
+	const commands = Array.from({ length: 4 }, () => value.cli(["sdk", "session", "list"], { timeoutMs: 500 }));
+	await eventually(() => active === 4);
+	const queued = value
+		.cli(["sdk", "request", "--op", "session.create", "--args", '{"text":"private-prompt"}'], {
+			timeoutMs: 500,
+			queueTimeoutMs: 5,
+		})
+		.catch((error: unknown) => error);
+	// Delay timer handling beyond its budget to distinguish actual waiting from the timeout setting.
+	const blockUntil = Date.now() + 40;
+	while (Date.now() < blockUntil) {}
+	const timeout = await queued;
+	expect(timeout).toBeInstanceOf(GjcCommandQueueTimeoutError);
+	if (!(timeout instanceof GjcCommandQueueTimeoutError)) throw new Error("expected queue timeout");
+	expect(timeout.timeoutMs).toBe(5);
+	expect(timeout.timeoutMs).not.toBe(500);
+	expect(timeout.queueWaitMs).toBeGreaterThanOrEqual(40);
+	expect(timeout.message).toContain("gjc command queue timed out after 5ms (local CLI pool saturated)");
+	expect(timeout.message).toContain(`queueWaitMs=${timeout.queueWaitMs}`);
+	expect(timeout.cliSubcommand).toBe("sdk request");
+	expect(timeout.operation).toBe("session.create");
+	expect(timeout.message).toContain('cliSubcommand="sdk request"');
+	expect(timeout.message).not.toContain("--args");
+	expect(timeout.message).not.toContain("private-prompt");
+	expect(timeout.message).not.toContain("--agent-dir");
+	expect(value.isAvailable).toBe(true);
+	expect(outages).toEqual([]);
+	hold = false;
+	for (const resolve of pending) resolve();
+	await Promise.all(commands);
+	await expect(value.cli(["sdk", "session", "list"], { timeoutMs: 500 })).resolves.toEqual(healthy);
+});
+
+test("the CLI pool is sized from maxPoolSize within [4, 16]", async () => {
+	for (const [requested, expected] of [
+		[1, 4],
+		[8, 8],
+		[128, 16],
+	] as const) {
+		let active = 0;
+		let maximum = 0;
+		const pending: Array<() => void> = [];
+		const value = client({
+			maxPoolSize: requested,
+			command: async () => {
+				active++;
+				maximum = Math.max(maximum, active);
+				await new Promise<void>((resolve) => pending.push(resolve));
+				active--;
+				return healthy;
+			},
+		});
+		const commands = Array.from({ length: 20 }, () => value.cli(["sdk", "session", "list"], { timeoutMs: 1_000 }));
+		await eventually(() => active === expected);
+		await Promise.resolve();
+		expect(maximum).toBe(expected);
+		while (pending.length > 0 || active > 0) {
+			for (const resolve of pending.splice(0)) resolve();
+			await Promise.resolve();
+			await new Promise((resolve) => setTimeout(resolve, 0));
+		}
+		await Promise.all(commands);
+	}
+});
+
+test("a live sessions reload grows the CLI pool and admits queued commands at once", async () => {
+	let active = 0;
+	const pending: Array<() => void> = [];
+	const value = client({
+		maxPoolSize: 4,
+		command: async () => {
+			active++;
+			await new Promise<void>((resolve) => pending.push(resolve));
+			active--;
+			return healthy;
+		},
+	});
+	const commands = Array.from({ length: 8 }, () => value.cli(["sdk", "session", "list"], { timeoutMs: 2_000 }));
+	await eventually(() => active === 4);
+	value.setMaxPoolSize(8);
+	expect(value.maxPoolSize).toBe(8);
+	// The four queued commands start without waiting for a running one to finish.
+	await eventually(() => active === 8);
+	value.setMaxPoolSize(1);
+	expect(value.maxPoolSize).toBe(4);
+	while (pending.length > 0 || active > 0) {
+		for (const resolve of pending.splice(0)) resolve();
+		await new Promise((resolve) => setTimeout(resolve, 0));
+	}
+	await Promise.all(commands);
+});
+
 test("stop rejects queued/future requests and closes only gateway spawned relays", async () => {
 	let kills = 0;
 	const spawn = (() => {
@@ -936,6 +1048,57 @@ test("session payload values equal to --json are preserved while output mode is 
 	expect(invocation).toEqual([...cursorArgs, "--json", "--agent-dir", value.agentDir]);
 	expect(() => value.cli(["sdk", "session", "list", "--json", "--json"])).toThrow("duplicate --json flags");
 	expect(() => value.cli(["sdk", "session", "list", "--", "--json"])).toThrow("option delimiters");
+});
+
+test("bounded CLI output stops the child while consuming stdout beyond the byte ceiling", async () => {
+	const chunk = new Uint8Array(1024).fill(65);
+	let pulls = 0;
+	let killed = false;
+	let finish = (_code: number) => {};
+	const exited = new Promise<number>((resolve) => {
+		finish = resolve;
+	});
+	const stdout = new ReadableStream<Uint8Array>({
+		pull(controller) {
+			pulls++;
+			controller.enqueue(chunk);
+		},
+	});
+	const spawn = (() => ({
+		exited,
+		stdout,
+		stderr: new ReadableStream(),
+		kill() {
+			killed = true;
+			finish(0);
+		},
+	})) as unknown as SpawnFn;
+	const value = client({ spawn, command: undefined });
+	await value.start();
+	try {
+		await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 4_096 })).rejects.toBeInstanceOf(
+			GjcCliOutputLimitError,
+		);
+		expect(killed).toBe(true);
+		// Reading stops at the first chunk over the ceiling instead of draining the stream.
+		expect(pulls).toBeLessThanOrEqual(6);
+	} finally {
+		await value.stop();
+	}
+});
+
+test("injected CLI runner receives the stdout ceiling and oversized returns still fail", async () => {
+	const seen: Array<{ readonly maxStdoutBytes?: number }> = [];
+	const value = client({
+		command: async (_args, options) => {
+			seen.push({ ...(options?.maxStdoutBytes === undefined ? {} : { maxStdoutBytes: options.maxStdoutBytes }) });
+			return { exitCode: 0, stdout: "A".repeat(64), stderr: "" };
+		},
+	});
+	await expect(value.cli(["sdk", "session", "list"], { maxStdoutBytes: 32 })).rejects.toBeInstanceOf(
+		GjcCliOutputLimitError,
+	);
+	expect(seen).toEqual([{ maxStdoutBytes: 32 }]);
 });
 
 test("relay stdout and stderr are decoded independently: a multibyte character split across stdout chunks survives interleaved stderr and stderr EOF", async () => {

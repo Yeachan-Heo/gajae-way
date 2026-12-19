@@ -22,6 +22,8 @@ export interface Column<T> {
 	readonly name: string;
 	/** Raw value used verbatim by `--json` projection. */
 	readonly value: (row: T, index: number) => unknown;
+	/** Optional table-only presentation; never changes JSON projection. */
+	readonly display?: (row: T, index: number) => unknown;
 }
 
 export interface ListOptions {
@@ -99,7 +101,9 @@ export function renderTable<T>(
 ): string[] {
 	if (columns.length === 0) return ["(no columns)"];
 	const header = columns.map((column) => headerLabel(column.name));
-	const body = entries.map((entry) => columns.map((column) => formatCell(column.value(entry.row, entry.index))));
+	const body = entries.map((entry) =>
+		columns.map((column) => formatCell((column.display ?? column.value)(entry.row, entry.index))),
+	);
 	if (body.length === 0) return [header.join("  "), "(none)"];
 	const widths = header.map((cell, index) =>
 		Math.max(cell.length, ...body.map((row) => (row[index] as string).length)),
@@ -158,8 +162,27 @@ export const MONITOR_COLUMNS: readonly Column<MonitorListRow>[] = [
 		},
 	},
 	{ name: "events", value: (row) => [...row.monitor.eventTypes] },
+	{
+		name: "publication",
+		value: (row) => {
+			const pub = row.monitor.publication;
+			if (!pub) return null;
+			if (pub.kind === "none") return "none";
+			if (pub.kind === "owner") return "owner";
+			if (pub.kind === "target" && pub.target) return originKey(pub.target.origin);
+			return null;
+		},
+	},
 	{ name: "target", value: (row) => (row.monitor.channelTarget ? originKey(row.monitor.channelTarget.origin) : null) },
-	{ name: "reportTo", value: (row) => (row.monitor.reportTo ? originKey(row.monitor.reportTo) : null) },
+	{
+		name: "reportTo",
+		value: (row) => (row.monitor.reportTo ? originKey(row.monitor.reportTo) : null),
+		display: ({ monitor }) => {
+			if (monitor.reportTo === undefined && monitor.channelTarget) return "review";
+			return monitor.reportTo ? originKey(monitor.reportTo) : null;
+		},
+	},
+	{ name: "contextRollTokens", value: (row) => row.monitor.contextRollTokens ?? null },
 	{ name: "enabled", value: (row) => row.monitor.enabled },
 ];
 
@@ -200,12 +223,21 @@ export function renderList<T>(
 		readonly result: unknown;
 		/** Restore the gateway array-item shape when display rows are wrapped. */
 		readonly serializeRow?: (row: T) => unknown;
+		/**
+		 * Set when the gateway already paged the rows (`session.list`): they are
+		 * shown as-is, indexed from this offset, and `--json` keeps the envelope.
+		 */
+		readonly serverPageOffset?: number;
 	},
 ): string[] {
-	const entries = pageRows(rows, options);
+	const serverPaged = envelope.serverPageOffset !== undefined;
+	const entries = serverPaged
+		? rows.map((row, index) => ({ row, index: (envelope.serverPageOffset as number) + index }))
+		: pageRows(rows, options);
 	const selected = selectColumns(columns, options.fields);
 	if (!options.json) return renderTable(selected, entries);
-	if (!options.fields && options.limit === undefined && options.offset === 0) return [JSON.stringify(envelope.result)];
+	if (!options.fields && (serverPaged || (options.limit === undefined && options.offset === 0)))
+		return [JSON.stringify(envelope.result)];
 	const projected = options.fields
 		? projectRows(selected, entries)
 		: entries.map((entry) => (envelope.serializeRow ? envelope.serializeRow(entry.row) : entry.row));
