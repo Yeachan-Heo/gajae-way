@@ -12149,3 +12149,135 @@ test("operator retire escapes control characters in worktreeKept ignored-path ex
 		await cleanup();
 	}
 });
+
+test("operator retire preserves an ignored file created during worktree removal and keeps the repository", async () => {
+	const { repoDir, bareRepo, cleanup } = await bareRepoFixture("retire-ignored-race");
+	const bin = await mkdtemp(join(tmpdir(), "retire-ignored-race-bin-"));
+	try {
+		const defaultBranch = gitTest(bareRepo, "symbolic-ref", "--short", "HEAD").stdout.trim();
+		await Bun.write(join(repoDir, ".gitignore"), "ignored/\n");
+		expect(gitTest(repoDir, "add", ".gitignore").exitCode).toBe(0);
+		expect(gitTest(repoDir, "commit", "-q", "-m", "ignore dir").exitCode).toBe(0);
+		expect(gitTest(repoDir, "push", "-q", bareRepo, `HEAD:refs/heads/${defaultBranch}`).exitCode).toBe(0);
+
+		const f = await fixture();
+		const name = "retire-ignored-race";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git not found");
+		const marker = join(bin, "raced");
+		const wrapper = join(bin, "git");
+		await Bun.write(
+			wrapper,
+			`#!/bin/sh
+if [ "$1" = "worktree" ] && [ "$2" = "remove" ]; then
+  if [ ! -f "${marker}" ]; then
+    : > "${marker}"
+    mkdir -p "${worktreePath}/ignored"
+    printf 'late ignored\\n' > "${worktreePath}/ignored/late.txt"
+  fi
+fi
+exec ${realGit} "$@"
+`,
+		);
+		Bun.spawnSync(["chmod", "+x", wrapper]);
+		const originalPath = process.env.PATH ?? "";
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			process.env.PATH = originalPath;
+		}
+		expect(retired.retired).toBe(true);
+		if (retired.retired) {
+			expect(retired.closed).toBe(true);
+			expect(retired.worktreeKept).toBeDefined();
+			expect(retired.worktreeKept).toContain("worktree cleanup failed");
+			expect(retired.worktreeKept).toContain("kept fenced worktree");
+		}
+		expect(await Bun.file(join(worktreePath, "ignored", "late.txt")).text()).toBe("late ignored\n");
+		expect(existsSync(repository)).toBe(true);
+		expect(gitTest(repository, "show-ref", "--verify", `refs/heads/${managedLaneBranchName(name)}`).exitCode).toBe(0);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
+test("operator retire keeps a detached-HEAD commit raced into the final ignored scan", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("retire-detached-race");
+	const bin = await mkdtemp(join(tmpdir(), "retire-detached-race-bin-"));
+	try {
+		const f = await fixture();
+		const name = "retire-detached-race";
+		const result = await f.manager.start({ name, text: "work", cwd: f.directory, repo: bareRepo });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		const worktreePath = job.lane.worktreePath;
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(worktreePath, "checkout", "-q", "--detach").exitCode).toBe(0);
+		f.port.complete(result.opRef, "test complete");
+		await until(() => f.db.work.workAttemptOpen().length === 0);
+
+		const realGit = Bun.which("git");
+		if (!realGit) throw new Error("git not found");
+		const first = join(bin, "first");
+		const shaFile = join(bin, "raced-sha");
+		const wrapper = join(bin, "git");
+		await Bun.write(
+			wrapper,
+			`#!/bin/sh
+ignored=0
+for arg in "$@"; do
+  if [ "$arg" = "--ignored=traditional" ]; then ignored=1; fi
+done
+if [ "$1" = "-C" ] && [ "$3" = "status" ] && [ "$ignored" = "1" ]; then
+  if [ -f "${first}" ]; then
+    worktree="$2"
+    printf 'race detached during cleanup\\n' > "$worktree/race-detached.txt"
+    ${realGit} -C "$worktree" add race-detached.txt
+    GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=test@test GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=test@test ${realGit} -C "$worktree" commit -q -m "detached commit during cleanup"
+    ${realGit} -C "$worktree" rev-parse HEAD > "${shaFile}"
+  else
+    : > "${first}"
+  fi
+fi
+exec ${realGit} "$@"
+`,
+		);
+		Bun.spawnSync(["chmod", "+x", wrapper]);
+		const originalPath = process.env.PATH ?? "";
+		let retired: Awaited<ReturnType<typeof f.lanes.retire>>;
+		try {
+			process.env.PATH = `${bin}:${originalPath}`;
+			retired = await f.lanes.retire(name, "operator");
+		} finally {
+			process.env.PATH = originalPath;
+		}
+		const racedSha = (await Bun.file(shaFile).text()).trim();
+		expect(racedSha).toMatch(/^[0-9a-f]{40,64}$/);
+		expect(retired.retired).toBe(true);
+		if (retired.retired) {
+			expect(retired.closed).toBe(true);
+			expect(retired.worktreeKept).toBeDefined();
+			expect(retired.worktreeKept).toContain("1 unlanded commit(s)");
+		}
+		expect(existsSync(repository)).toBe(true);
+		expect(gitTest(repository, "show", `${racedSha}:race-detached.txt`).stdout).toBe("race detached during cleanup\n");
+		const keptHeads = gitTest(repository, "for-each-ref", "--format=%(objectname)", "refs/retire-head/");
+		expect(keptHeads.stdout).toContain(racedSha);
+	} finally {
+		await rm(bin, { recursive: true, force: true });
+		await cleanup();
+	}
+});

@@ -1,4 +1,4 @@
-import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync } from "node:fs";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LogLevel } from "@gajae-gateway/log";
@@ -825,16 +825,8 @@ export class LaneGovernor {
 		// Re-prove the worktree holds nothing unkept right before deleting it.
 		const refusal = await preRetireWorktreeCheck(cleanup);
 		if (refusal) throw new Error(refusal);
-		// Non-forced remove refuses untracked gjc runtime state that the dirty check discounts.
-		// Delete that state only; tracked changes on the same paths stay dirty and refuse.
-		await removeGjcRuntimeState(worktreePath);
-		// Remove the worktree without --force: git refuses if it holds changes the check missed.
-		const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
 
-		if (removeResult.exitCode !== 0) {
-			const stderr = removeResult.stderr.trim() || "unknown error";
-			if (existsSync(worktreePath)) throw new Error(`git worktree remove failed: ${stderr}`);
-
+		const pruneIfUnregistered = async (stderr: string): Promise<void> => {
 			// External deletion leaves a stale administrative worktree record. Prune
 			// only after confirming the path is absent, then verify it is unregistered.
 			const pruneResult = await runGit(["worktree", "prune"], { cwd: repository });
@@ -858,45 +850,176 @@ export class LaneGovernor {
 				}
 			});
 			if (stillRegistered) throw new Error(`worktree remains registered after pruning: ${stderr}`);
-		}
+		};
 
-		// The worktree is gone; re-prove the branch tip before deleting anything.
-		const refsBeforeCheck = await nonRemoteRefs(repository);
-		const keptAfter = await unkeptLaneWork(cleanup);
-		if (keptAfter) throw new Error(keptAfter);
-		const settled = await nonRemoteRefs(repository);
-		if (!sameRefMap(refsBeforeCheck, settled))
-			throw new Error("repository refs changed during retirement; kept the lane branch");
+		let adminDir: string | undefined;
+		let quarantinedWorktree: string | undefined;
+		let quarantinedAdmin: string | undefined;
+		let capturedHead: string | undefined;
+		let headRef: string | undefined;
+		try {
+			if (existsSync(worktreePath)) {
+				const admin = await linkedWorktreeAdmin(worktreePath);
+				if (!admin.ok) throw new Error(`worktree cleanup failed: ${admin.reason}`);
+				adminDir = admin.dir;
+				if (existsSync(join(adminDir, "locked")))
+					throw new Error(
+						`worktree cleanup failed: worktree ${worktreePath} is locked; kept the worktree and repository`,
+					);
 
-		// Delete the branch only at the tip just proven saved, never by force: a comparison
-		// failure means a commit landed after the check and the branch must stay.
-		const branchName = managedLaneBranchName(name);
-		const branchRef = `refs/heads/${branchName}`;
-		const branchTip = settled.get(branchRef);
-		if (branchTip !== undefined) {
-			const branchResult = await runGit(["update-ref", "-d", branchRef, branchTip], { cwd: repository }).catch(
-				(error: unknown) => ({
-					exitCode: -1,
-					stdout: "",
-					stderr: error instanceof Error ? error.message : String(error),
-				}),
-			);
-			if (branchResult.exitCode !== 0) {
-				const stderr = branchResult.stderr.trim() || "unknown error";
-				if (removeRepository) throw new Error(`lane branch moved or could not be deleted: ${stderr}`);
-				this.#log(
-					`lane_branch_delete_failed name=${name} session=${sessionId} branch=${branchName} detail=${stderr}`,
-					"warn",
-				);
+				// Atomically move the checkout out of its public path. Writers that race past the
+				// precheck either land in the fenced tree (and are re-checked below) or recreate the
+				// original path, which is never deleted.
+				const fencedWorktree = uniqueSiblingPath(worktreePath, "retire-worktree");
+				try {
+					renameSync(worktreePath, fencedWorktree);
+				} catch (error) {
+					throw new Error(
+						`worktree cleanup failed: could not fence worktree ${worktreePath}: ${sanitizeDiagnostic(diagnostic(error))}`,
+					);
+				}
+				quarantinedWorktree = fencedWorktree;
+
+				const dirty = await dirtyCheckout(fencedWorktree, worktreePath);
+				if (dirty) throw new Error(keptWorkReason(cleanup, [dirty], true));
+				// Non-forced removal refuses untracked gjc runtime state that the dirty check discounts.
+				// Delete that state only; any other ignored file refuses while the fenced tree can still be restored.
+				await removeGjcRuntimeState(fencedWorktree, worktreePath);
+
+				// Move the linked-worktree metadata out of git's registry. This fences Git writers
+				// (including a detached-HEAD commit) before the final worktree HEAD is captured.
+				const fencedAdmin = uniqueSiblingPath(adminDir, "retire-admin");
+				try {
+					renameSync(adminDir, fencedAdmin);
+				} catch (error) {
+					throw new Error(
+						`worktree cleanup failed: could not fence worktree metadata ${adminDir}: ${sanitizeDiagnostic(diagnostic(error))}`,
+					);
+				}
+				quarantinedAdmin = fencedAdmin;
+
+				const head = await captureWorktreeHead(fencedAdmin, repository);
+				if (!head.ok) throw new Error(`worktree cleanup failed: could not capture final worktree HEAD: ${head.reason}`);
+				capturedHead = head.sha;
+				if (capturedHead !== undefined) {
+					const recorded = await createRetireHeadRef(repository, capturedHead);
+					if (!recorded.ok)
+						throw new Error(`worktree cleanup failed: could not record final worktree HEAD: ${recorded.reason}`);
+					headRef = recorded.ref;
+				}
+
+				if (existsSync(worktreePath))
+					throw new Error(
+						`worktree cleanup failed: worktree path ${worktreePath} was recreated during retirement; kept it, fenced worktree ${fencedWorktree}, and repository ${repository}`,
+					);
+
+				// Unregister using git without --force; the checkout is no longer at this path, so
+				// git only drops the already-fenced metadata and never sees ignored files here.
+				const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
+				if (removeResult.exitCode !== 0) {
+					const stderr = removeResult.stderr.trim() || "unknown error";
+					if (existsSync(worktreePath)) throw new Error(`git worktree remove failed: ${stderr}`);
+					await pruneIfUnregistered(stderr);
+				}
+				if (existsSync(worktreePath))
+					throw new Error(
+						`worktree cleanup failed: worktree path ${worktreePath} was recreated during retirement; kept it, fenced worktree ${fencedWorktree}, and repository ${repository}`,
+					);
+				rmSync(fencedWorktree, { recursive: true, force: true });
+				quarantinedWorktree = undefined;
+				if (existsSync(fencedAdmin)) rmSync(fencedAdmin, { recursive: true, force: true });
+				quarantinedAdmin = undefined;
+			} else {
+				const removeResult = await runGit(["worktree", "remove", worktreePath], { cwd: repository });
+				if (removeResult.exitCode !== 0) {
+					const stderr = removeResult.stderr.trim() || "unknown error";
+					if (existsSync(worktreePath)) throw new Error(`git worktree remove failed: ${stderr}`);
+					await pruneIfUnregistered(stderr);
+				}
 			}
+
+			// The worktree is gone; re-prove the branch tip and the captured final worktree HEAD
+			// before deleting anything.
+			const refsBeforeCheck = await nonRemoteRefs(repository);
+			const keptAfter = await unkeptLaneWork(cleanup, { inspectPath: undefined, head: capturedHead });
+			if (keptAfter) throw new Error(keptAfter);
+			const settled = await nonRemoteRefs(repository);
+			if (!sameRefMap(refsBeforeCheck, settled))
+				throw new Error("repository refs changed during retirement; kept the lane branch");
+			if (existsSync(worktreePath))
+				throw new Error(
+					`worktree cleanup failed: worktree path ${worktreePath} appeared during retirement; kept the repository`,
+				);
+
+			// Delete the branch only at the tip just proven saved, never by force: a comparison
+			// failure means a commit landed after the check and the branch must stay.
+			const branchName = managedLaneBranchName(name);
+			const branchRef = `refs/heads/${branchName}`;
+			const branchTip = settled.get(branchRef);
+			if (branchTip !== undefined) {
+				const branchResult = await runGit(["update-ref", "-d", branchRef, branchTip], { cwd: repository }).catch(
+					(error: unknown) => ({
+						exitCode: -1,
+						stdout: "",
+						stderr: error instanceof Error ? error.message : String(error),
+					}),
+				);
+				if (branchResult.exitCode !== 0) {
+					const stderr = branchResult.stderr.trim() || "unknown error";
+					if (removeRepository) throw new Error(`lane branch moved or could not be deleted: ${stderr}`);
+					this.#log(
+						`lane_branch_delete_failed name=${name} session=${sessionId} branch=${branchName} detail=${stderr}`,
+						"warn",
+					);
+				}
+			}
+			if (!removeRepository) {
+				if (headRef !== undefined && capturedHead !== undefined)
+					await deleteRetireHeadRef(repository, headRef, capturedHead);
+				return;
+			}
+			const beforeRemove = await nonRemoteRefs(repository);
+			const expected = new Map(settled);
+			expected.delete(branchRef);
+			if (!sameRefMap(beforeRemove, expected))
+				throw new Error("repository refs changed while removing the lane; kept the repository");
+			if (existsSync(worktreePath))
+				throw new Error(
+					`worktree cleanup failed: worktree path ${worktreePath} appeared during retirement; kept the repository`,
+				);
+			rmSync(repository, { recursive: true, force: true });
+		} catch (error) {
+			const notes: string[] = [];
+			if (
+				quarantinedAdmin !== undefined &&
+				existsSync(quarantinedAdmin) &&
+				adminDir !== undefined &&
+				!existsSync(adminDir)
+			) {
+				try {
+					renameSync(quarantinedAdmin, adminDir);
+				} catch (restoreError) {
+					notes.push(
+						`could not restore worktree metadata ${adminDir} from ${quarantinedAdmin}: ${sanitizeDiagnostic(diagnostic(restoreError))}`,
+					);
+				}
+			}
+			if (quarantinedWorktree !== undefined && existsSync(quarantinedWorktree)) {
+				if (existsSync(worktreePath)) {
+					notes.push(`kept fenced worktree ${quarantinedWorktree} because ${worktreePath} exists`);
+				} else {
+					try {
+						renameSync(quarantinedWorktree, worktreePath);
+					} catch (restoreError) {
+						notes.push(
+							`could not restore worktree ${worktreePath} from ${quarantinedWorktree}: ${sanitizeDiagnostic(diagnostic(restoreError))}`,
+						);
+					}
+				}
+			}
+			if (notes.length > 0) throw new Error(`${diagnostic(error)}; ${notes.join("; ")}`);
+			throw error;
 		}
-		if (!removeRepository) return;
-		const beforeRemove = await nonRemoteRefs(repository);
-		const expected = new Map(settled);
-		expected.delete(branchRef);
-		if (!sameRefMap(beforeRemove, expected))
-			throw new Error("repository refs changed while removing the lane; kept the repository");
-		rmSync(repository, { recursive: true, force: true });
 	}
 
 	/** `undefined` when no job row exists; `"corrupt"` when one exists but cannot be trusted. */
@@ -988,6 +1111,7 @@ async function checkoutHead(worktreePath: string): Promise<string | undefined> {
 	return /^[0-9a-f]{40,64}$/.test(head) ? head : undefined;
 }
 const RETIRE_PROOF_PREFIX = "refs/retire-proof/";
+const RETIRE_HEAD_PREFIX = "refs/retire-head/";
 
 /** The worktree, repository and branch names a retire cleanup would delete. */
 type LaneWorktreeCleanup = {
@@ -1000,6 +1124,117 @@ type LaneWorktreeCleanup = {
 	/** Epoch millis after which proof fetches stop; shared by every proof round of one retirement. */
 	readonly proofDeadlineAt: number;
 };
+
+function uniqueSiblingPath(target: string, label: string): string {
+	const parent = dirname(target);
+	const stem = basename(target);
+	while (true) {
+		const candidate = join(parent, `.${stem}.${label}-${crypto.randomUUID().replace(/-/g, "")}`);
+		if (!existsSync(candidate)) return candidate;
+	}
+}
+
+type LinkedWorktreeAdmin =
+	| { readonly ok: true; readonly dir: string }
+	| { readonly ok: false; readonly reason: string };
+
+/** Resolves the linked-worktree metadata directory inside the common repository, or refuses. */
+async function linkedWorktreeAdmin(worktreePath: string): Promise<LinkedWorktreeAdmin> {
+	const gitDir = await runGit(["-C", worktreePath, "rev-parse", "--absolute-git-dir"]).catch((error: unknown) => ({
+		exitCode: -1,
+		stdout: "",
+		stderr: sanitizeDiagnostic(diagnostic(error)),
+	}));
+	if (gitDir.exitCode !== 0) {
+		return {
+			ok: false,
+			reason: `git rev-parse --absolute-git-dir failed: ${sanitizeDiagnostic(gitDir.stderr.trim() || `exit ${gitDir.exitCode}`)}`,
+		};
+	}
+	const commonDir = await runGit(["-C", worktreePath, "rev-parse", "--git-common-dir"]).catch((error: unknown) => ({
+		exitCode: -1,
+		stdout: "",
+		stderr: sanitizeDiagnostic(diagnostic(error)),
+	}));
+	if (commonDir.exitCode !== 0) {
+		return {
+			ok: false,
+			reason: `git rev-parse --git-common-dir failed: ${sanitizeDiagnostic(commonDir.stderr.trim() || `exit ${commonDir.exitCode}`)}`,
+		};
+	}
+	const dir = resolve(worktreePath, stripGitNewline(gitDir.stdout));
+	const common = resolve(worktreePath, stripGitNewline(commonDir.stdout));
+	try {
+		const stat = lstatSync(dir);
+		if (!stat.isDirectory() || stat.isSymbolicLink())
+			return { ok: false, reason: `linked-worktree metadata ${dir} is not a real directory` };
+		const canonicalDir = realpathSync(dir);
+		const canonicalCommon = realpathSync(common);
+		const worktreesRoot = join(canonicalCommon, "worktrees");
+		if (canonicalDir === canonicalCommon || !pathWithin(canonicalDir, worktreesRoot) || canonicalDir === worktreesRoot)
+			return { ok: false, reason: `linked-worktree metadata ${dir} is outside the repository worktree registry` };
+		return { ok: true, dir: canonicalDir };
+	} catch (error) {
+		return { ok: false, reason: `cannot resolve linked-worktree metadata: ${sanitizeDiagnostic(diagnostic(error))}` };
+	}
+}
+
+type CapturedWorktreeHead =
+	| { readonly ok: true; readonly sha: string | undefined }
+	| { readonly ok: false; readonly reason: string };
+
+/** Reads the final worktree HEAD from fenced metadata, resolving symbolic HEAD via the common repository. */
+async function captureWorktreeHead(adminDir: string, repository: string): Promise<CapturedWorktreeHead> {
+	let raw: string;
+	try {
+		raw = readFileSync(join(adminDir, "HEAD"), "utf8").trim();
+	} catch (error) {
+		return { ok: false, reason: sanitizeDiagnostic(diagnostic(error)) };
+	}
+	if (/^[0-9a-f]{40,64}$/.test(raw)) return { ok: true, sha: raw };
+	const symbolic = /^ref:\s*(\S+)$/.exec(raw);
+	if (!symbolic?.[1]) return { ok: false, reason: `unrecognized worktree HEAD record at ${join(adminDir, "HEAD")}` };
+	const resolved = await runGit(["rev-parse", "--verify", "--quiet", `${symbolic[1]}^{commit}`], {
+		cwd: repository,
+	}).catch((error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }));
+	const sha = resolved.stdout.trim();
+	if (resolved.exitCode !== 0 || !/^[0-9a-f]{40,64}$/.test(sha))
+		return {
+			ok: false,
+			reason: `cannot resolve worktree HEAD ${symbolic[1]}: ${sanitizeDiagnostic(resolved.stderr.trim() || `exit ${resolved.exitCode}`)}`,
+		};
+	return { ok: true, sha };
+}
+
+type RetireHeadRef = { readonly ok: true; readonly ref: string } | { readonly ok: false; readonly reason: string };
+
+/** Durably captures the final worktree HEAD in a common-repository ref for post-removal proof. */
+async function createRetireHeadRef(repository: string, sha: string): Promise<RetireHeadRef> {
+	const ref = `${RETIRE_HEAD_PREFIX}${crypto.randomUUID().replace(/-/g, "")}`;
+	const created = await runGit(["update-ref", ref, sha], { cwd: repository }).catch((error: unknown) => ({
+		exitCode: -1,
+		stdout: "",
+		stderr: sanitizeDiagnostic(diagnostic(error)),
+	}));
+	if (created.exitCode !== 0)
+		return {
+			ok: false,
+			reason: sanitizeDiagnostic(created.stderr.trim() || `git update-ref exited ${created.exitCode}`),
+		};
+	return { ok: true, ref };
+}
+
+async function deleteRetireHeadRef(repository: string, ref: string, sha: string): Promise<void> {
+	const deleted = await runGit(["update-ref", "-d", ref, sha], { cwd: repository }).catch((error: unknown) => ({
+		exitCode: -1,
+		stdout: "",
+		stderr: sanitizeDiagnostic(diagnostic(error)),
+	}));
+	if (deleted.exitCode !== 0)
+		throw new Error(
+			`could not delete temporary worktree HEAD ref ${ref}: ${sanitizeDiagnostic(deleted.stderr.trim() || `git update-ref exited ${deleted.exitCode}`)}`,
+		);
+}
 
 function laneBranches(name: string, record: LaneJobRecord | undefined): string[] {
 	const branches = [managedLaneBranchName(name)];
@@ -1031,22 +1266,42 @@ async function preRetireWorktreeCheck(cleanup: LaneWorktreeCleanup): Promise<str
 	return unkeptLaneWork(cleanup);
 }
 
+type LaneWorktreeView = {
+	/** The checkout directory a check inspects, when it is still present at a fenced path. */
+	readonly inspectPath: string | undefined;
+	/** Final worktree HEAD captured in a common-repository ref before the checkout was removed. */
+	readonly head?: string;
+};
+
+function keptWorkReason(
+	cleanup: LaneWorktreeCleanup,
+	reasons: readonly string[],
+	worktreePresent = existsSync(cleanup.worktreePath),
+): string {
+	const branches = cleanup.branches.join(", ");
+	const keptAt = worktreePresent
+		? `worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${branches})`
+		: `repository ${cleanup.repository} and branch ${branches} (worktree ${cleanup.worktreePath} already removed)`;
+	return `retire keeps ${keptAt}: ${reasons.join("; ")}`;
+}
+
 /**
  * Refuses deleting a worktree that holds uncommitted changes or commits no surviving
  * source ref contains. `undefined` when deletion keeps nothing.
  */
-async function unkeptLaneWork(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
+async function unkeptLaneWork(
+	cleanup: LaneWorktreeCleanup,
+	view: LaneWorktreeView = { inspectPath: cleanup.worktreePath },
+): Promise<string | undefined> {
 	const reasons: string[] = [];
-	const dirty = await dirtyCheckout(cleanup.worktreePath);
-	if (dirty) reasons.push(dirty);
-	const unlanded = await unlandedLaneCommits(cleanup);
+	if (view.inspectPath !== undefined) {
+		const dirty = await dirtyCheckout(view.inspectPath, cleanup.worktreePath);
+		if (dirty) reasons.push(dirty);
+	}
+	const unlanded = await unlandedLaneCommits(cleanup, view);
 	if (unlanded) reasons.push(unlanded);
 	if (reasons.length === 0) return undefined;
-	const branches = cleanup.branches.join(", ");
-	const keptAt = existsSync(cleanup.worktreePath)
-		? `worktree ${cleanup.worktreePath} (repository ${cleanup.repository}, branch ${branches})`
-		: `repository ${cleanup.repository} and branch ${branches} (worktree ${cleanup.worktreePath} already removed)`;
-	return `retire keeps ${keptAt}: ${reasons.join("; ")}`;
+	return keptWorkReason(cleanup, reasons);
 }
 
 /**
@@ -1245,12 +1500,15 @@ async function deleteProofRefs(repository: string, namespace: string): Promise<v
 }
 
 /** Commits reachable from the lane's worktree or branches but from no surviving ref. */
-async function unlandedLaneCommits(cleanup: LaneWorktreeCleanup): Promise<string | undefined> {
-	const { repository, worktreePath } = cleanup;
+async function unlandedLaneCommits(
+	cleanup: LaneWorktreeCleanup,
+	view: LaneWorktreeView = { inspectPath: cleanup.worktreePath },
+): Promise<string | undefined> {
+	const { repository } = cleanup;
 	try {
 		// A missing repository is reported by cleanup itself, not as an unlanded commit.
 		if (!existsSync(repository)) return undefined;
-		const head = await checkoutHead(worktreePath);
+		const head = view.head ?? (view.inspectPath !== undefined ? await checkoutHead(view.inspectPath) : undefined);
 		if (cleanup.removeRepository) {
 			// Everything the clone keeps is a tip, so a commit parked in its local branch, tag or
 			// stash after the lane made it is still caught. Remote-tracking refs are not tips.
@@ -1279,10 +1537,10 @@ async function unlandedLaneCommits(cleanup: LaneWorktreeCleanup): Promise<string
 		const tips = new Set<string>();
 		if (head) tips.add(head);
 		const excluded = new Set(cleanup.branches);
-		if (existsSync(worktreePath)) {
-			const current = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], { cwd: worktreePath }).catch(
-				() => undefined,
-			);
+		if (view.inspectPath !== undefined && existsSync(view.inspectPath)) {
+			const current = await runGit(["symbolic-ref", "--quiet", "--short", "HEAD"], {
+				cwd: view.inspectPath,
+			}).catch(() => undefined);
 			const branch = current?.exitCode === 0 ? current.stdout.trim() : "";
 			if (branch) excluded.add(branch);
 		}
@@ -1322,7 +1580,8 @@ async function nonRemoteRefs(repository: string): Promise<Map<string, string>> {
 		if (!line) continue;
 		const [sha, ref] = line.split("\t");
 		if (!sha || !ref) continue;
-		if (ref.startsWith("refs/remotes/") || ref.startsWith(RETIRE_PROOF_PREFIX)) continue;
+		if (ref.startsWith("refs/remotes/") || ref.startsWith(RETIRE_PROOF_PREFIX) || ref.startsWith(RETIRE_HEAD_PREFIX))
+			continue;
 		refs.set(ref, sha);
 	}
 	return refs;
@@ -1386,7 +1645,7 @@ function ignoredKeptReason(cleanup: LaneWorktreeCleanup, ignored: readonly strin
  * agrees with the dirty check, which discounts exactly these paths. Any other ignored file
  * appearing after the pre-close check refuses before removal so it is never deleted.
  */
-async function removeGjcRuntimeState(worktreePath: string): Promise<void> {
+async function removeGjcRuntimeState(worktreePath: string, reportedPath = worktreePath): Promise<void> {
 	if (!existsSync(worktreePath)) return;
 	const status = await runGit([
 		"-C",
@@ -1422,7 +1681,7 @@ async function removeGjcRuntimeState(worktreePath: string): Promise<void> {
 			.join(", ");
 		const more = blocking.length > 5 ? `, and ${blocking.length - 5} more` : "";
 		throw new Error(
-			`ignored files present: ${blocking.length} ignored path(s) in worktree ${worktreePath} appeared during cleanup; kept the worktree: ${named}${more}`,
+			`ignored files present: ${blocking.length} ignored path(s) in worktree ${reportedPath} appeared during cleanup; kept the worktree: ${named}${more}`,
 		);
 	}
 }
@@ -1495,11 +1754,11 @@ async function readCheckout(repo: string): Promise<CheckoutReadout> {
  * change on such a path still is. Ignored files are not changes here; plain retire handles
  * them separately by keeping the worktree when any are present.
  */
-export async function dirtyCheckout(repo: string): Promise<string | undefined> {
+export async function dirtyCheckout(repo: string, reportedRepo = repo): Promise<string | undefined> {
 	const readout = await readCheckout(repo);
-	if (!readout.ok) return `dirty checkout check failed at ${repo}: ${sanitizeDiagnostic(readout.reason)}`;
+	if (!readout.ok) return `dirty checkout check failed at ${reportedRepo}: ${sanitizeDiagnostic(readout.reason)}`;
 	if (readout.changes.length === 0) return undefined;
-	return `dirty checkout at ${repo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
+	return `dirty checkout at ${reportedRepo}: ${readout.changes.length} tracked or untracked change(s); commit or remove them before the lane is released or abandoned`;
 }
 
 /**
