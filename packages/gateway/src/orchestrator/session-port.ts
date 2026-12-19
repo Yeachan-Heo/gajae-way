@@ -1738,6 +1738,7 @@ export class BrokerSessionPort implements SessionPort {
 		if (!resumable(existing))
 			throw new Error(`cannot resume session ${input.sessionId}: saved authority is unavailable`);
 		const launched = !existing.live;
+		let resumeConflict = false;
 		if (!existing.live) {
 			// `session.resume` is a global lifecycle op, not a session control
 			// (gjc broker/lifecycle.ts launchInput): it needs the workspace `cwd`
@@ -1801,12 +1802,16 @@ export class BrokerSessionPort implements SessionPort {
 				if (failure !== undefined) throw sanitizeSdkFailure(failure);
 				throw new Error(`session.resume did not restore live authority for ${input.sessionId}`);
 			}
-			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict")
+			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict") {
+				resumeConflict = true;
 				console.info(
 					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
 				);
+			}
 		}
-		if (launched) this.#markSessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId);
+		// A conflict means the live host came from an earlier request under this key,
+		// which may predate principal-token delivery. Do not claim the token reached it.
+		if (launched && !resumeConflict) this.#markSessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId);
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };

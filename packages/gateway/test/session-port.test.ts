@@ -1654,9 +1654,52 @@ test("가8: an idempotency conflict reconciles a host completed by a base-versio
 			return conflict;
 		},
 	});
+	database!.core.metaDelete(`session_principal_delivered:${h.target.originKey}`);
 	await expect(h.port.resume(h.target)).resolves.toEqual(h.target);
 	expect(h.resumeCalls()).toHaveLength(1);
 	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(2);
+	expect(database!.core.metaGet(`session_principal_delivered:${h.target.originKey}`)).toBeUndefined();
+});
+
+test("가8: a conflict-resumed live host is refreshed for its principal before requester-answer use", async () => {
+	const conflict = {
+		exitCode: 1,
+		stdout: JSON.stringify({
+			ok: false,
+			error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+		}),
+	};
+	let resumes = 0;
+	const h = await resumeHarness({
+		originKey: "discord/channel/resume-conflict-refresh",
+		onClose: () => {
+			h.state.live = false;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+		onResume: () => {
+			resumes++;
+			h.state.live = true;
+			if (resumes === 1) return conflict;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+	});
+	database!.core.metaDelete(`session_principal_delivered:${h.target.originKey}`);
+	await expect(h.port.resume(h.target)).resolves.toEqual(h.target);
+	expect(database!.core.metaGet(`session_principal_delivered:${h.target.originKey}`)).toBeUndefined();
+	await h.port.ensureSessionPrincipal({
+		sessionId: h.target.sessionId,
+		repo: h.target.repo,
+		originKey: h.target.originKey,
+		epoch: h.target.epoch,
+	});
+	expect(h.calls.some((args) => args.includes("session.close"))).toBe(true);
+	expect(h.resumeCalls()).toHaveLength(2);
+	const args = h.resumeCalls()[1]!;
+	const resumeInput = JSON.parse(args[args.indexOf("--json-input") + 1]!) as { env: Record<string, string> };
+	expect(typeof resumeInput.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	expect(database!.core.metaGet(`session_principal_delivered:${h.target.originKey}`)).toBe(
+		`${h.target.epoch}:${h.target.sessionId}`,
+	);
 });
 
 test("가8: bind adopts a live host after a resume idempotency conflict without rotating or replacing it", async () => {
