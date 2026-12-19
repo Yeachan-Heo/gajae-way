@@ -90,6 +90,14 @@ import { parseWorkAnswersArgs } from "./work-answers";
  * Replaces C0 control characters (0x00–0x1f) and DEL (0x7f) with a space.
  * Use this to sanitize untrusted error messages before logging to prevent control-character smuggling.
  */
+/** Replaces control characters so untrusted text prints without driving the terminal. */
+function escapeControlCharacters(value: string): string {
+	return value.replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (character) => {
+		const code = character.codePointAt(0) ?? 0;
+		return code <= 0xffff ? `\\u${code.toString(16).padStart(4, "0")}` : `\\u{${code.toString(16)}}`;
+	});
+}
+
 function stripControlCharacters(value: string): string {
 	let stripped = "";
 	for (const character of value) {
@@ -105,7 +113,11 @@ function stripControlCharacters(value: string): string {
 
 async function connectGatewaySocket(
 	path: string,
-	options: { readonly requestTimeoutMs?: number; readonly negotiationTimeoutMs?: number } = {},
+	options: {
+		readonly requestTimeoutMs?: number;
+		readonly negotiationTimeoutMs?: number;
+		readonly requiredCapabilities?: readonly string[];
+	} = {},
 ): Promise<GajaewayClient> {
 	const sessionToken = process.env.GAJAEWAY_SESSION_TOKEN?.trim();
 	return GajaewayClient.connectSocketWithBackoff(path, {
@@ -1681,9 +1693,16 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					} else if (args.length !== 0) {
 						jobsPage = parseWorkJobsArgs(args, usage);
 					}
-					const client = await connectGatewaySocket(parsed.socket);
+					const client = await connectGatewaySocket(
+						parsed.socket,
+						command === "retire" ? { requiredCapabilities: ["work.retire.preserve"] } : {},
+					);
 					try {
 						if (command === "retire") {
+							if (!client.negotiatedCapabilities.includes("work.retire.preserve"))
+								throw new Error(
+									"gateway does not support safe work retirement (missing capability work.retire.preserve); restart it on a newer build first",
+								);
 							const result = await client.request<WorkRetireResult>("work.retire", {
 								...(name !== undefined ? { name } : {}),
 								...(force ? { force } : {}),
@@ -1695,8 +1714,8 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								const forced = result.retired && result.forced ? " (forced)" : "";
 								console.log(
 									result.retired
-										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}`
-										: `not retired: ${result.reason}`,
+										? `retired: ${result.sessionKey} session=${result.sessionId} closed=${result.closed}${forced}${result.worktreeKept ? ` worktree_kept=${escapeControlCharacters(result.worktreeKept)}` : ""}`
+										: `not retired: ${escapeControlCharacters(result.reason)}`,
 								);
 								if (!result.retired) process.exitCode = 1;
 							}
