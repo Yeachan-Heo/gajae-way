@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { access, mkdir, readFile, readlink, realpath, rename, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 import {
 	acquireLease,
+	formatBrokerCredentialWarning,
 	homeLayout,
 	type Lease,
 	LeaseHeldError,
@@ -67,7 +68,13 @@ export interface RestartStep {
 	processStartedAt?: string;
 	binary?: string;
 	binaryModifiedAt?: string;
-	agentSync?: { readonly command: readonly string[]; readonly exitStatus: number; readonly error?: string };
+	agentSync?: {
+		readonly command: readonly string[];
+		readonly exitStatus: number;
+		readonly error?: string;
+		/** Operator reauthentication notice when rotating OAuth providers were filtered during migration. */
+		readonly credentialNotice?: string;
+	};
 	detail?: string;
 	/** Broker recovery state: recovered (stop + restore succeeded), recovery_required (restore failed or not attempted), or not_attempted (conditions not met). */
 	brokerRecoveryState?: "recovered" | "recovery_required" | "not_attempted";
@@ -588,6 +595,79 @@ function serviceBootstrapCommand(
 	if (spec === undefined) throw new Error(`unknown service label: ${label}`);
 	return ["launchctl", "bootstrap", `gui/${target}`, launchAgentPlistPath(spec, agentsDir)];
 }
+
+interface BrokerProvisionManifestState {
+	readonly exists: boolean;
+	readonly version?: number;
+	readonly genId?: string;
+	readonly agentDir?: string;
+	readonly source?: string;
+	readonly dataSource?: string;
+	readonly filteredProviders?: readonly string[];
+	readonly filteredProvidersNotified?: boolean;
+}
+
+async function readBrokerProvisionManifestState(path: string): Promise<BrokerProvisionManifestState> {
+	let raw: string;
+	try {
+		raw = await readFile(path, "utf8");
+	} catch (error) {
+		if ((error as NodeJS.ErrnoException).code === "ENOENT") return { exists: false };
+		return { exists: true };
+	}
+	try {
+		const parsed: unknown = JSON.parse(raw);
+		if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+			const record = parsed as {
+				version?: unknown;
+				genId?: unknown;
+				agentDir?: unknown;
+				source?: unknown;
+				dataSource?: unknown;
+				filteredProviders?: unknown;
+				filteredProvidersNotified?: unknown;
+			};
+			const filteredProviders = Array.isArray(record.filteredProviders)
+				? record.filteredProviders.filter(
+						(provider): provider is string => typeof provider === "string" && provider.length > 0,
+					)
+				: undefined;
+			return {
+				exists: true,
+				...(typeof record.version === "number" ? { version: record.version } : {}),
+				...(typeof record.genId === "string" && record.genId.length > 0 ? { genId: record.genId } : {}),
+				...(typeof record.agentDir === "string" && record.agentDir.length > 0 ? { agentDir: record.agentDir } : {}),
+				...(typeof record.source === "string" && record.source.length > 0 ? { source: record.source } : {}),
+				...(typeof record.dataSource === "string" && record.dataSource.length > 0
+					? { dataSource: record.dataSource }
+					: {}),
+				...(filteredProviders !== undefined && filteredProviders.length > 0 ? { filteredProviders } : {}),
+				...(typeof record.filteredProvidersNotified === "boolean"
+					? { filteredProvidersNotified: record.filteredProvidersNotified }
+					: {}),
+			};
+		}
+	} catch {
+		// An unreadable manifest cannot prove a filtered version 3 database exists.
+	}
+	return { exists: true };
+}
+
+async function validateBrokerProvisionPaths(
+	state: BrokerProvisionManifestState | undefined,
+): Promise<{ readonly source: string; readonly dataSource: string } | undefined> {
+	const source = state?.source;
+	const dataSource = state?.dataSource;
+	if (source === undefined || dataSource === undefined) return undefined;
+	if (!isAbsolute(source) || !isAbsolute(dataSource)) return undefined;
+	try {
+		const [sourceInfo, dataSourceInfo] = await Promise.all([stat(source), stat(dataSource)]);
+		if (!sourceInfo.isDirectory() || !dataSourceInfo.isDirectory()) return undefined;
+	} catch {
+		return undefined;
+	}
+	return { source, dataSource };
+}
 /**
  * Runs the ordered restart, verifying each service before the next command,
  * and persists the receipt after every transition. The first service that is
@@ -964,10 +1044,10 @@ async function runRestartStackWithLease(
 			continue;
 		}
 		try {
-			if (
-				step.label === "dev.gajaeway.broker" &&
-				!(await Bun.file(homeLayout(options.home).brokerProvisionManifest).exists())
-			) {
+			const brokerManifestPath = homeLayout(options.home).brokerProvisionManifest;
+			const brokerManifest =
+				step.label === "dev.gajaeway.broker" ? await readBrokerProvisionManifestState(brokerManifestPath) : undefined;
+			if (step.label === "dev.gajaeway.broker" && brokerManifest?.exists === false) {
 				step.result = "skipped";
 				step.detail = "broker agent is not provisioned";
 				await writeReceipt(options.home, receipt);
@@ -995,7 +1075,14 @@ async function runRestartStackWithLease(
 				continue;
 			}
 
-			if (step.label === "dev.gajaeway.broker" && receipt.trigger === "update") {
+			const legacyBrokerMigration = brokerManifest?.version === 2;
+			if (step.label === "dev.gajaeway.broker" && (receipt.trigger === "update" || legacyBrokerMigration)) {
+				const provisionPaths = await validateBrokerProvisionPaths(brokerManifest);
+				if ((brokerManifest?.version === 2 || brokerManifest?.version === 3) && provisionPaths === undefined) {
+					throw new Error(
+						`broker manifest version ${brokerManifest.version} is missing a valid source and dataSource; restore the manifest or run \`gajaeway setup --broker-agent --from <dir>\` before provisioning`,
+					);
+				}
 				const stopCommand = serviceStopCommand(platform, options.uid);
 				const stopStatus = await runServiceCommand(stopCommand);
 				if (stopStatus !== 0 && !(platform === "darwin" && (await probe(step.label)) === undefined))
@@ -1010,6 +1097,9 @@ async function runRestartStackWithLease(
 					"provision",
 					"--mode",
 					"update",
+					...(provisionPaths === undefined
+						? []
+						: ["--from", provisionPaths.source, "--data-source", provisionPaths.dataSource]),
 					"--lease-wait-ms",
 					"35000",
 				];
@@ -1023,12 +1113,28 @@ async function runRestartStackWithLease(
 							? { error: "broker_agent_unrecoverable" }
 							: {}),
 				};
-				if (provisionStatus === 4) {
-					delete step.command;
-					step.exitStatus = 4;
-					step.result = "failed";
-					step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
-				} else if (provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) {
+				const currentManifest = await readBrokerProvisionManifestState(brokerManifestPath);
+				const provisionedProviders = currentManifest.filteredProviders;
+				const previouslyPending =
+					brokerManifest?.filteredProviders !== undefined && brokerManifest.filteredProvidersNotified !== true;
+				if (
+					(provisionStatus === 0 || provisionStatus === 1 || provisionStatus === 3) &&
+					provisionedProviders !== undefined &&
+					provisionedProviders.length > 0 &&
+					(currentManifest.genId !== brokerManifest?.genId ||
+						currentManifest.filteredProvidersNotified !== true ||
+						previouslyPending)
+				) {
+					const notice = formatBrokerCredentialWarning(
+						provisionedProviders,
+						currentManifest.agentDir ?? homeLayout(options.home).brokerAgentDir,
+					);
+					if (notice !== undefined) {
+						step.agentSync = { ...step.agentSync, credentialNotice: notice };
+						console.warn(notice);
+					}
+				}
+				const startBroker = async (): Promise<void> => {
 					const startCommand = serviceBootstrapCommand(options, platform, step.label);
 					step.command = startCommand;
 					issuedAt = now();
@@ -1042,6 +1148,30 @@ async function runRestartStackWithLease(
 						// the flipped pin, so the pin must not roll back (#876).
 						brokerStepStartedNewBroker = true;
 						await verifyStep(step, issuedAt);
+					}
+				};
+				if (provisionStatus === 4) {
+					delete step.command;
+					step.exitStatus = 4;
+					step.result = "failed";
+					step.detail = "broker left stopped: broker_agent_unrecoverable; run gajaeway setup --broker-agent";
+				} else if (provisionStatus === 0) {
+					await startBroker();
+				} else if (provisionStatus === 1 || provisionStatus === 3) {
+					// A preflight rejection or a successful rollback leaves an intact v3
+					// generation. Start it and let the broker host validate v3 and its
+					// database. Legacy v2 must stay stopped until it is migrated.
+					if (currentManifest.version === 3) {
+						await startBroker();
+					} else {
+						delete step.command;
+						step.exitStatus = provisionStatus;
+						step.result = "failed";
+						step.detail = `broker left stopped: broker-agent provision exited with status ${provisionStatus}; ${
+							currentManifest.version === 2
+								? "legacy v2 broker database was not migrated"
+								: "previous generation is not a validated v3 broker"
+						}`;
 					}
 				} else {
 					delete step.command;
@@ -1106,6 +1236,9 @@ async function runRestartStackWithLease(
 		}
 		if (receipt.state !== "indeterminate" && step.result !== "ok" && step.result !== "skipped") {
 			receipt.state = step.result === "stale" ? "stale" : "failed";
+			const legacyBrokerAfterFailure =
+				step.label === "dev.gajaeway.broker" &&
+				(await readBrokerProvisionManifestState(homeLayout(options.home).brokerProvisionManifest)).version === 2;
 
 			// Restore the broker if it was successfully stopped but a drain-rejection occurred
 			// (from assertActive, not from superseded). Only restore if the new broker
@@ -1116,7 +1249,8 @@ async function runRestartStackWithLease(
 				brokerStopSucceeded &&
 				!brokerStepStartedNewBroker &&
 				receipt.trigger === "update" &&
-				drainRejectionError
+				drainRejectionError &&
+				!legacyBrokerAfterFailure
 			) {
 				const originalFailure = step.detail;
 				step.brokerRecoveryState = "recovery_required";
@@ -1178,6 +1312,9 @@ async function runRestartStackWithLease(
 				} else if (brokerStepStartedNewBroker) {
 					step.brokerRecoveryState = "not_attempted";
 					step.brokerRecoveryReason = "new broker was already started";
+				} else if (legacyBrokerAfterFailure) {
+					step.brokerRecoveryState = "recovery_required";
+					step.brokerRecoveryReason = "legacy v2 broker database was not migrated; broker left stopped";
 				} else if (!drainRejectionError) {
 					step.brokerRecoveryState = "not_attempted";
 					step.brokerRecoveryReason = "failure was not a drain-rejection error";
@@ -1576,6 +1713,9 @@ export function renderRestartReceipt(
 			step.processStartedAt === undefined ? undefined : `started=${step.processStartedAt}`,
 			step.binaryModifiedAt === undefined ? undefined : `binary=${step.binaryModifiedAt}`,
 			step.agentSync?.error === undefined ? undefined : `agentSync.error=${step.agentSync.error}`,
+			step.agentSync?.credentialNotice === undefined
+				? undefined
+				: `agentSync.credentialNotice: ${step.agentSync.credentialNotice}`,
 			step.brokerRecoveryState === undefined ? undefined : `recovery=${step.brokerRecoveryState}`,
 			step.brokerRecoveryReason === undefined ? undefined : `recoveryReason: ${step.brokerRecoveryReason}`,
 			step.detail,
