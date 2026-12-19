@@ -1532,6 +1532,40 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 					}
 					break;
 				}
+				if (command === "reports") {
+					const [name, action = "list", id, key, reason, evidence] = args;
+					if (
+						!name ||
+						!["list", "recover", "resolve"].includes(action) ||
+						args.length > 6 ||
+						(action === "list" ? args.length > 2 : !id) ||
+						(action === "recover" && args.length !== 3) ||
+						(action === "resolve" && (!key || !reason || !evidence))
+					)
+						throw new Error(
+							'usage: gajaeway work reports <name> [list|recover <id>|resolve <id> <key> "<reason>" "<evidence>"]',
+						);
+					const client = await connectGatewaySocket(parsed.socket);
+					try {
+						const callerSessionId = process.env.GJC_SESSION_ID?.trim();
+						const operatorToken = process.env.GAJAEWAY_PROGRESS_TOKEN?.trim();
+						console.log(
+							JSON.stringify(
+								await client.request("work.reports", {
+									name,
+									action,
+									...(id ? { id } : {}),
+									...(key ? { key, reason, evidence } : {}),
+									...(callerSessionId ? { callerSessionId } : {}),
+									...(operatorToken ? { operatorToken } : {}),
+								}),
+							),
+						);
+					} finally {
+						await client.close();
+					}
+					break;
+				}
 				if (command === "dispose") {
 					const [name, ...flags] = args;
 					const values: Record<string, string> = {};
