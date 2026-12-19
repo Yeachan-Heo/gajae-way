@@ -78,7 +78,9 @@ export function installStartupWatchdog(options: StartupWatchdogOptions): () => v
 	};
 	timer = setTimeout(() => {
 		if (disposed || Atomics.load(state, 0) !== 0) return;
-		Atomics.store(state, 0, 1);
+		// Keep control at 0 while the handler runs: the worker stays able to SIGKILL
+		// if synchronous reporting never returns. dispose() (the explicit cancel)
+		// sets 2 and terminates the worker.
 		try {
 			options.onTimeout();
 		} finally {

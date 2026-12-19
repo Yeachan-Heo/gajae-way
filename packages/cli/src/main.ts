@@ -80,6 +80,7 @@ import {
 	type InstallServicesOptions,
 	installPinnedGjcForServices,
 	installServices,
+	launchAgentBootstrapCommand,
 	type ServicePlatform,
 	servicePinManifest,
 	serviceUsage,
@@ -241,14 +242,61 @@ function parseHealthcheckArgs(args: readonly string[]): ParsedHealthcheckArgs {
 	return { dryRun, json, timeoutMs };
 }
 
-async function restartGatewayService(): Promise<void> {
-	const command =
-		process.platform === "darwin"
-			? ["launchctl", "kickstart", "-k", `gui/${process.getuid?.() ?? 0}/dev.gajaeway.gateway`]
-			: ["systemctl", "--user", "restart", "gajaeway-gateway.service"];
-	const child = Bun.spawn(command, { stdout: "inherit", stderr: "inherit" });
-	const code = await child.exited;
-	if (code !== 0) throw new Error(`${command.join(" ")} exited with status ${code}`);
+const GATEWAY_SERVICE_LABEL = "dev.gajaeway.gateway";
+
+export type GatewayServiceCommandRunner = (
+	command: readonly string[],
+	options?: { readonly silent?: boolean },
+) => Promise<number> | number;
+
+export interface RestartGatewayServiceOptions {
+	readonly platform?: NodeJS.Platform;
+	readonly uid?: number;
+	readonly env?: NodeJS.ProcessEnv;
+	readonly launchAgentsDir?: string;
+	readonly runner?: GatewayServiceCommandRunner;
+}
+
+async function runServiceCommand(
+	command: readonly string[],
+	options: { readonly silent?: boolean } = {},
+): Promise<number> {
+	const child = Bun.spawn([...command], {
+		stdout: options.silent ? "ignore" : "inherit",
+		stderr: options.silent ? "ignore" : "inherit",
+	});
+	return child.exited;
+}
+
+export async function restartGatewayService(options: RestartGatewayServiceOptions = {}): Promise<void> {
+	const platform = options.platform ?? process.platform;
+	const runner = options.runner ?? runServiceCommand;
+	if (platform !== "darwin") {
+		const command = ["systemctl", "--user", "restart", "gajaeway-gateway.service"];
+		const code = await runner(command);
+		if (code !== 0) throw new Error(`${command.join(" ")} exited with status ${code}`);
+		return;
+	}
+	const uid = options.uid ?? process.getuid?.() ?? 0;
+	const target = `gui/${uid}`;
+	const kickstart = ["launchctl", "kickstart", "-k", `${target}/${GATEWAY_SERVICE_LABEL}`];
+	const kickstartCode = await runner(kickstart);
+	if (kickstartCode === 0) return;
+	// launchctl kickstart only works for a loaded job. An installed but unloaded
+	// LaunchAgent is bootstrapped from its matching plist, matching restart-stack.
+	const probeCode = await runner(["launchctl", "print", `${target}/${GATEWAY_SERVICE_LABEL}`], { silent: true });
+	if (probeCode !== 0) {
+		const bootstrap = launchAgentBootstrapCommand({
+			label: GATEWAY_SERVICE_LABEL,
+			uid,
+			env: options.env ?? process.env,
+			...(options.launchAgentsDir === undefined ? {} : { launchAgentsDir: options.launchAgentsDir }),
+		});
+		const bootstrapCode = await runner(bootstrap);
+		if (bootstrapCode === 0) return;
+		throw new Error(`${bootstrap.join(" ")} exited with status ${bootstrapCode}`);
+	}
+	throw new Error(`${kickstart.join(" ")} exited with status ${kickstartCode}`);
 }
 
 export interface MainOptions {
@@ -1014,7 +1062,13 @@ export async function main(args = process.argv.slice(2), options: MainOptions = 
 								observeServing: !healthcheck.dryRun,
 							})
 						).ok,
-					restart: restartGatewayService,
+					restart: () =>
+						restartGatewayService({
+							env: process.env,
+							...(process.env.GAJAEWAY_LAUNCH_AGENTS_DIR === undefined
+								? {}
+								: { launchAgentsDir: process.env.GAJAEWAY_LAUNCH_AGENTS_DIR }),
+						}),
 					...(healthcheck.json ? { log: () => {} } : {}),
 				});
 				if (healthcheck.json) console.log(JSON.stringify(result));

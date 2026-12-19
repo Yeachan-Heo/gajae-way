@@ -102,6 +102,47 @@ test("fatal stop reasons are sanitized before persistence and when reading legac
 	expect(legacy?.stopReason).toContain("[redacted]");
 });
 
+test("restart history redacts absolute paths from new and existing stop reasons", async () => {
+	const dir = await tempHome();
+	recordGatewayStart(dir, {
+		bootId: "boot-path",
+		pid: 101,
+		startedAt: "2026-12-17T00:00:00.000Z",
+		now: Date.parse("2026-12-17T00:00:00.000Z"),
+	});
+	const executablePath = "/Users/alice/.gajaeway/bin/gjc";
+	expect(
+		recordGatewayStop(dir, {
+			pid: 101,
+			exitCause: "boot_failure",
+			stopReason: `spawn ${executablePath} ENOENT`,
+			now: Date.parse("2026-12-17T00:01:00.000Z"),
+		}),
+	).toBe(true);
+	expect(await readFile(gatewayRestartHistoryPath(dir), "utf8")).not.toContain(executablePath);
+	const [stored] = readGatewayRestartHistory(dir);
+	expect(stored?.stopReason).toContain("[path]");
+	expect(stored?.stopReason).not.toContain(executablePath);
+
+	await writeFile(
+		gatewayRestartHistoryPath(dir),
+		JSON.stringify([
+			{
+				bootId: "legacy-path",
+				pid: 102,
+				startedAt: "2026-12-17T00:00:00.000Z",
+				stoppedAt: "2026-12-17T00:02:00.000Z",
+				exitCause: "boot_failure",
+				stopReason: `pinned executable missing at ${executablePath}`,
+			},
+		]),
+		"utf8",
+	);
+	const [legacy] = readGatewayRestartHistory(dir);
+	expect(legacy?.stopReason).toContain("[path]");
+	expect(legacy?.stopReason).not.toContain(executablePath);
+});
+
 test("a still-running predecessor is surfaced as unclean_exit at next boot and old history is bounded", async () => {
 	const dir = await tempHome();
 	const total = GATEWAY_RESTART_HISTORY_LIMIT + 3;

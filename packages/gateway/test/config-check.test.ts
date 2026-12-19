@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import {
 	CONFIG_SCHEMA_VERSION,
 	ENGAGEMENT_GATES,
@@ -181,10 +181,11 @@ test("runtime PATH settings are validated and classified as restart-required", (
 	expect(RESTART_REQUIRED_FIELDS).toContain("runtime");
 });
 
-test("socketPath must be absolute so gateway and healthcheck share one stable path", async () => {
-	expect(() => parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" })).toThrow(
-		/socketPath must be an absolute path/,
-	);
+test("legacy relative socketPath migrates using the old daemon working-directory semantics", async () => {
+	const migrated = resolve(process.cwd(), "relative/gateway.sock");
+	expect(
+		parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }).socketPath,
+	).toBe(migrated);
 	expect(parseConfigFile({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "/tmp/gateway.sock" }).socketPath).toBe(
 		"/tmp/gateway.sock",
 	);
@@ -192,15 +193,17 @@ test("socketPath must be absolute so gateway and healthcheck share one stable pa
 		JSON.stringify({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }),
 	);
 	const result = await checkConfigFile(path);
-	expect(result.ok).toBe(false);
-	if (result.ok) return;
-	expect(result.code).toBe("config_invalid");
-	expect(result.message).toBe("socketPath must be an absolute path");
-	const dir = await mkdtemp(join(tmpdir(), "gajaeway-config-socket-override-"));
-	await expect(loadConfig({ home: dir, overrides: { socketPath: "relative/gateway.sock" } })).rejects.toMatchObject({
-		code: "config_invalid",
-		message: "socketPath must be an absolute path",
-	});
+	expect(result.ok).toBe(true);
+	const dir = await mkdtemp(join(tmpdir(), "gajaeway-config-socket-legacy-"));
+	await writeFile(
+		join(dir, "config.json"),
+		JSON.stringify({ schemaVersion: CONFIG_SCHEMA_VERSION, socketPath: "relative/gateway.sock" }),
+	);
+	const loaded = await loadConfig({ home: dir, requireFile: true });
+	expect(loaded.socketPath).toBe(migrated);
+	const overrideDir = await mkdtemp(join(tmpdir(), "gajaeway-config-socket-override-"));
+	const overridden = await loadConfig({ home: overrideDir, overrides: { socketPath: "relative/gateway.sock" } });
+	expect(overridden.socketPath).toBe(migrated);
 });
 
 test("outboundFileRoots takes absolute directories and is restart-required", () => {

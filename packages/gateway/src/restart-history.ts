@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { GatewayRestartExitCause, GatewayRestartRecord } from "@gajae-gateway/protocol";
-import { sanitizeDiagnostic } from "./orchestrator/rebind";
+import { sanitizeDiagnosticDetail } from "./orchestrator/rebind";
 
 /** Durable gateway process generation history; bounded so status reads stay O(1). */
 export const GATEWAY_RESTART_HISTORY_FILE = "gateway-restarts.json";
@@ -69,12 +69,26 @@ function removePendingExitMarker(home: string): void {
 	} catch {}
 }
 
+function sanitizeStopReason(value: string): string {
+	// `owner /restart` is the one slash-prefixed stop reason the gateway itself
+	// emits; preserve that command while path-aware sanitization redacts any
+	// absolute filesystem path (a boot failure can carry a resolved executable path).
+	const ownerRestart = /^owner \/restart(?=\s|$)/.exec(value);
+	if (ownerRestart) {
+		const prefix = ownerRestart[0];
+		const remainder = sanitizeDiagnosticDetail(
+			value.slice(prefix.length),
+			Math.max(0, STOP_REASON_MAX - prefix.length - 1),
+		);
+		if (remainder.length === 0) return prefix.slice(0, STOP_REASON_MAX);
+		return Array.from(`${prefix} ${remainder}`).slice(0, STOP_REASON_MAX).join("");
+	}
+	return sanitizeDiagnosticDetail(value, STOP_REASON_MAX);
+}
+
 function cleanReason(value: unknown): string | null {
 	if (typeof value !== "string") return null;
-	const cleaned = sanitizeDiagnostic(value)
-		.replace(/[\r\n\0]+/g, " ")
-		.trim()
-		.slice(0, STOP_REASON_MAX);
+	const cleaned = sanitizeStopReason(value);
 	return cleaned.length > 0 ? cleaned : null;
 }
 

@@ -26,6 +26,7 @@ import {
 	loadHealthcheckState,
 	runHealthcheck,
 } from "../src/healthcheck";
+import { restartGatewayService } from "../src/main";
 
 let directory = "";
 let lease: Awaited<ReturnType<typeof acquireLease>> | undefined;
@@ -650,6 +651,68 @@ test("corrupt healthcheck state refuses restarts instead of resetting the circui
 	expect(unreadable.decision.action).toBe("suppress_invalid_state");
 	expect(unreadable.restarted).toBe(false);
 	expect(restarts).toBe(0);
+});
+
+test("Darwin gateway restart bootstraps an unloaded LaunchAgent after kickstart fails", async () => {
+	const commands: Array<{ command: readonly string[]; silent?: boolean }> = [];
+	await restartGatewayService({
+		platform: "darwin",
+		uid: 501,
+		env: { HOME: "/Users/tester" },
+		runner: async (command, options) => {
+			commands.push({ command, ...(options?.silent === undefined ? {} : { silent: options.silent }) });
+			if (command[1] === "kickstart") return 113;
+			if (command[1] === "print") return 113;
+			if (command[1] === "bootstrap") return 0;
+			throw new Error(`unexpected command: ${command.join(" ")}`);
+		},
+	});
+	expect(commands).toEqual([
+		{ command: ["launchctl", "kickstart", "-k", "gui/501/dev.gajaeway.gateway"] },
+		{ command: ["launchctl", "print", "gui/501/dev.gajaeway.gateway"], silent: true },
+		{
+			command: ["launchctl", "bootstrap", "gui/501", "/Users/tester/Library/LaunchAgents/dev.gajaeway.gateway.plist"],
+		},
+	]);
+});
+
+test("Darwin gateway restart keeps the kickstart failure when the LaunchAgent is already loaded", async () => {
+	const commands: string[][] = [];
+	await expect(
+		restartGatewayService({
+			platform: "darwin",
+			uid: 501,
+			launchAgentsDir: "/tmp/custom-agents",
+			runner: async (command) => {
+				commands.push([...command]);
+				if (command[1] === "kickstart") return 113;
+				if (command[1] === "print") return 0;
+				throw new Error(`unexpected command: ${command.join(" ")}`);
+			},
+		}),
+	).rejects.toThrow("launchctl kickstart -k gui/501/dev.gajaeway.gateway exited with status 113");
+	expect(commands).toHaveLength(2);
+});
+
+test("Darwin gateway restart uses the configured LaunchAgents directory for bootstrap", async () => {
+	const commands: string[][] = [];
+	await restartGatewayService({
+		platform: "darwin",
+		uid: 501,
+		launchAgentsDir: "/tmp/custom-agents",
+		runner: async (command) => {
+			commands.push([...command]);
+			if (command[1] === "kickstart") return 113;
+			if (command[1] === "print") return 113;
+			return 0;
+		},
+	});
+	expect(commands.at(-1)).toEqual([
+		"launchctl",
+		"bootstrap",
+		"gui/501",
+		"/tmp/custom-agents/dev.gajaeway.gateway.plist",
+	]);
 });
 
 test("CLI healthcheck probes the configured managed socket when no override is given", async () => {
