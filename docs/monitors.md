@@ -133,6 +133,10 @@ The admission log occurs before propagation. Systematic state is held in the gat
 
 The stale-event reaper only handles events still owing an authoring turn: `admitted`, `batched`, `dispatched`, or `failed`, with no authored output, live lease, or saved authoring-turn pointer. It marks eligible events older than 24 hours (measured from `updated_at`) `failed_no_retry`. Authored events awaiting memory or delivery, including delivery-pending events, are not reaped. Since age is based on `updated_at`, a retry resets the stale-age window; `firedAt` remains the original event/fire time.
 
+The Router readiness deadline counts as a bind timeout even when the new session ID is already stored. Three consecutive bind timeouts on the same origin and epoch trigger replacement, subject to the pending-create limit. A local queue timeout does not count.
+
+Terminal failure escalation uses the origin and epoch captured at admission. On upgrade, legacy events with unknown epochs stay outside these counts, including after replay. Migration queues terminal failures for evaluation only when the recorded failure sessions establish a single initial-epoch origin and no later success could have interrupted the streak.
+
 Keep the entire JSON report for a batch under 16 KiB of UTF-8, including event IDs and JSON syntax. Summarize long results and link to details. The gateway reads the authoring operation's result, not the session's latest message. If the broker truncates the result, the gateway retains the operation for recovery rather than repeating completed work. A permanently truncated result cannot be delivered through that query.
 
 ## Session context: native compaction and the safety net
@@ -158,6 +162,10 @@ An operator retry after a size roll checks the tagged saved operation on its ori
 A harvested result counts only when its saved operation finished a completed turn: a `terminal_ok` transition whose canonical projection is `completed`. A refusal, max-token stop, or cancellation never delivers a partial body. With a present receipt, exhausted and given-up recovery retire these incomplete pointers unless they are size-rolled. Size-rolled pointers stay held even on operator retry because the original turn may already have performed side effects. Missing or unknown receipts always hold the pointer. A raw `failed` report with a missing receipt (including `prompt_deadline_exceeded`) also remains unresolved: neither normal retry nor given-up recovery may forget its operation identity and send another prompt without correlated terminal or definitive no-send evidence. A later completed receipt can still recover the original result. Late-result recovery examines one given-up operation per reconcile sweep, advancing a durable cursor that wraps when it passes the last candidate; coalesced siblings sharing a saved pointer count as one candidate, and restart resumes from the persisted position. Unrelated open work waits behind at most that one status probe, not the entire historical backlog.
 
 The missing/unknown receipt hold also applies to coded failures such as `agent_error`. A replacement session is not execution-end proof for the saved operation. With broker authority established, a retry after rebinding may replace a failed operation if every original batch member has durable no-send evidence matching the original session and operation. An exact authority-scoped busy refusal also proves non-admission. After retry exhaustion, that refusal retires the saved pointer without granting a new retry. Without correlated terminal or definitive no-send evidence, the pointer stays available for late receipt recovery.
+
+For a single scheduled cron event already in retry, reconciliation checks its saved operation at the next scheduled slot, even during backoff. If still unresolved, the event becomes `failed_no_retry` with `authoring_turn_unresolved` and the gateway logs the monitor and event IDs. Late-result recovery can still harvest that operation, never resend it. Accepted or in-flight operations retain overlap protection. Manual events, shared batches and operator resets keep their ordinary retry rules.
+
+On first upgrade, outstanding saved turns that could have been reset by an older gateway keep their remaining retry budget. Older gateways did not record resets separately from ordinary retries. Scheduled expiry requires an atomically linked slot claim (schema 12 or later) and never expires a saved pointer marked `manualCron`; unlinked legacy slots do not establish scheduled provenance, so a manual test cannot acquire the deadline by copying a payload.
 
 With `contextRollTokens` set, an answered fresh authoring turn whose observed session context is at or above the current threshold arms `context_budget`. The next fresh dispatch rechecks the current monitor configuration and persisted arm against the live epoch before starting a new session epoch seeded with the monitor digest described below. Clearing the threshold or raising it above the latest observed count disarms the roll, including for a dispatch already queued behind another turn. This is not a hard limit: context is sampled after the turn only when the field is set, and a stale reading can still cause a roll immediately after native compaction reduced the actual context. Harvesting an already accepted turn never samples context or arms a size roll; unavailable context usage leaves the answered turn successful without arming one. `lastContextTokens` is an internal diagnostic, cleared on roll, not an operator API projection. The field is unset by default, preserving native compaction and existing failure-recovery behavior. Lower carried context reduces cost per call, but loses in-session memory beyond the digest. A monitor whose procedure keeps state only in its session should persist that state on disk before opting in.
 
@@ -393,8 +401,9 @@ as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
 admissions, schema 51 fences older binaries that predate native coverage
-checkpoints, and schema 54 fences older binaries that cannot honor
-`operator_cancelled` receipts; rollback requires restoring the corresponding pre-upgrade database.
+checkpoints, schema 54 fences older binaries that cannot honor
+`operator_cancelled` receipts, and schema 57 fences older binaries that do not record
+operator-retry provenance; rollback requires restoring the corresponding pre-upgrade database.
 
 The socket RPC `monitor.coverage.resolve` accepts `monitorId`, `claimId`,
 `from`, `to`, and an `evidence` reference. It journals `actor=socket-peer`, rejects

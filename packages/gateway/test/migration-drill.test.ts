@@ -725,6 +725,77 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
+test("migrations 46, 47, and 56 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const initial = await Store.open(path);
+		initial.close();
+		// Start below the monitor migrations without the monitor additions.
+		const torn = new Database(path);
+		torn.exec(
+			"DROP INDEX broker_operations_pending_session_create_scope; DROP INDEX monitor_events_origin_epoch_recent; ALTER TABLE monitor_events DROP COLUMN escalation_epoch; ALTER TABLE monitor_events DROP COLUMN session_origin_key; DELETE FROM schema_migrations WHERE version >= 46;",
+		);
+		torn.exec(`
+			INSERT INTO monitor_events(event_id,monitor_id,event_type,payload_json,fired_at,stage,updated_at) VALUES
+				('open','m','tick','{}','1','failed','1'),
+				('unknown','m','tick','{}','2','contract_unmet','2'),
+				('known','m','tick','{}','3','failed_no_retry','3'),
+				('rolled','m','tick','{}','4','failed_no_retry','4');
+			INSERT INTO broker_owned_bindings(authority_key,session_id,origin_key,epoch,repo,created_at) VALUES
+				('a','first','monitor/eventtype/tick/parent=m',0,'repo','1'),
+				('a','later','monitor/eventtype/tick/parent=m',1,'repo','4');
+			INSERT INTO monitor_failures(event_id,code,detail,failed_at,session_id) VALUES
+				('known','failure','','3','first'), ('rolled','failure','','4','later');
+		`);
+		torn.close();
+
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(upgraded.monitors.eventGet("open")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("unknown")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("rolled")?.escalation_epoch).toBeNull();
+		expect(upgraded.monitors.eventGet("known")).toMatchObject({
+			session_origin_key: "monitor/eventtype/tick/parent=m",
+			escalation_epoch: 0,
+		});
+		expect(upgraded.monitors.pendingExpiredEscalations()).toEqual(["known"]);
+		upgraded.monitors.clearExpiredEscalation("known");
+		upgraded.close();
+		const raw = new Database(path);
+		const monitorEventColumns = raw
+			.query<{ name: string }, []>("PRAGMA table_info(monitor_events)")
+			.all()
+			.map((column) => column.name);
+		const index = raw
+			.query<{ name: string }, []>(
+				"SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('monitor_events_origin_epoch_recent', 'broker_operations_pending_session_create_scope')",
+			)
+			.all();
+		// Force a replay with both columns and indexes already present.
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 46");
+		raw.close();
+		expect(monitorEventColumns).toContain("session_origin_key");
+		expect(monitorEventColumns).toContain("escalation_epoch");
+		expect(index).toHaveLength(2);
+
+		const reopened = await Store.open(path);
+		expect(reopened.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(reopened.monitors.pendingExpiredEscalations()).toEqual([]);
+		reopened.close();
+		const versions = new Database(path, { readonly: true });
+		const recorded = versions
+			.query<{ version: number }, []>(
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57) ORDER BY version",
+			)
+			.all();
+		versions.close();
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 57 }]);
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
 test("a publication-only schema-47 database upgrades through the merged change-only schema", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v47-collision-"));
 	const path = join(directory, "gateway.db");
@@ -758,6 +829,71 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 				{ name: "monitor_delivery_facts" },
 				{ name: "monitor_fact_reservations" },
 			]);
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 56", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v55-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"DROP INDEX recall_snippets_dedupe_key; ALTER TABLE recall_snippets DROP COLUMN dedupe_key; DELETE FROM schema_migrations WHERE version >= 56;",
+			);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT 1 FROM pragma_table_info('recall_snippets') WHERE name = 'dedupe_key'").get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'").get(),
+			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a dev-56 database upgrades to schema 60 with lane report owner_json and no synthetic 58 row", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec("ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56;");
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(LATEST_SCHEMA_VERSION).toBe(60);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			expect(
+				after.query("SELECT 1 FROM pragma_table_info('lane_reports') WHERE name = 'owner_json'").get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
+			).toEqual([[56], [57], [59], [60]]);
 		} finally {
 			after.close();
 		}

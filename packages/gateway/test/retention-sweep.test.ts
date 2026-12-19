@@ -60,6 +60,37 @@ test("retention deletes old terminal inbound rows and keeps pending, recent and 
 	});
 });
 
+test("retention prunes lane-report source pointers once their report is no longer pending", async () => {
+	await withDb((database, raw) => {
+		const key = originKey(LOOPBACK_ORIGIN);
+		for (const id of ["old-done", "old-pending", "recent-done"]) {
+			database.transaction((tx) =>
+				database.inbox.enqueue(tx, {
+					messageId: id,
+					originKey: key,
+					originRefJson: JSON.stringify(LOOPBACK_ORIGIN),
+					body: id,
+					receivedAt: id.startsWith("recent") ? RECENT : OLD,
+					source: "lane_report",
+				}),
+			);
+		}
+		database.transaction((tx) => {
+			for (const id of ["old-done", "old-pending", "recent-done", "orphan"])
+				database.work.recordLaneReportSource(tx, id, "job-1");
+		});
+		raw.exec("UPDATE inbound_messages SET state = 'done' WHERE message_id IN ('old-done','recent-done')");
+
+		const result = database.sweep(NOW);
+
+		expect(result.deleted.inbound_messages).toBe(1);
+		expect(result.deleted.lane_report_sources).toBe(3);
+		expect(
+			raw.query<{ key: string }, []>("SELECT key FROM meta WHERE key LIKE 'lane-report-source:%' ORDER BY key").all(),
+		).toEqual([{ key: "lane-report-source:old-pending" }]);
+	});
+});
+
 test("retention drops settled monitor events with their outputs and failures, keeps open ones", async () => {
 	await withDb((database, raw) => {
 		database.transaction((tx) => {
