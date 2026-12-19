@@ -9199,3 +9199,53 @@ test("a stored live session verifies its principal before dispatch and holds whi
 	port.complete(port.sends[1]!.opRef, "second answer");
 	await eventually(() => manager!.state(KEY) === "idle", "second turn did not settle");
 });
+
+test("a recovered legacy active turn holds steering until its principal can be refreshed", async () => {
+	class LegacyActivePort extends ScriptedSessionPort {
+		refusePrincipal = true;
+
+		override async ensureSessionPrincipal(
+			input: Parameters<ScriptedSessionPort["ensureSessionPrincipal"]>[0],
+		): Promise<void> {
+			this.principalChecks.push(input);
+			if (this.refusePrincipal) throw new Error("live host is busy and cannot refresh its principal");
+		}
+	}
+	const port = new LegacyActivePort();
+	const logs: string[] = [];
+	await harness(port, {}, (line) => logs.push(line));
+	enqueue("legacy-first", "first");
+	await manager!.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 1, "first turn did not start");
+	const first = port.sends[0]!;
+	enqueue("legacy-follow-up", "follow up while active");
+	await manager!.stop();
+	database!.close();
+	database = await Store.open(join(home, "gateway.db"));
+	registerFixtureBindings(port);
+	manager = new PersonaSessionManager({
+		database,
+		port,
+		instanceId: "instance-test",
+		repo: join(home, "workspace"),
+		log: (line) => logs.push(line),
+		onTurnStart: ({ trigger, turn }) => {
+			latestOpRef = turn.opRef;
+			return { text: trigger.body };
+		},
+	});
+	await manager.recover();
+	await eventually(() => manager!.state(KEY) === "turn-running", "active legacy turn was not recovered");
+	await manager.notifyInbound(KEY);
+	expect(port.steers).toHaveLength(0);
+	expect(database!.inbox.pendingOldest(KEY)?.message_id).toBe("legacy-follow-up");
+	expect(port.principalChecks.some((check) => check.sessionId === first.sessionId)).toBe(true);
+	expect(logs.some((line) => line.startsWith("steer_principal_hold "))).toBe(true);
+	port.refusePrincipal = false;
+	port.complete(first.opRef, "first answer");
+	await manager.tick(KEY);
+	await manager.notifyInbound(KEY);
+	await eventually(() => port.sends.length === 2, "follow-up was not dispatched after principal refresh");
+	expect(port.steers).toHaveLength(0);
+	expect(port.sends[1]!.text).toContain("follow up while active");
+});

@@ -327,6 +327,40 @@ test("refused worker report fallback stays private while its requester answer is
 	expect(f.answers().answers[0].state).toBe("delivered");
 });
 
+test("a pruned but unsettled work link still suppresses worker fallback while its parent is held", async () => {
+	const f = await fixture();
+	const started = await f.start();
+	if (!started.started) throw new Error("not started");
+	const runtime = required(f.db.work.workAttemptGet(started.opRef));
+	for (let i = 0; i < MAX_ANSWER_WORK_LINKS; i++)
+		f.db.transaction((tx) =>
+			f.db.answers.admit(
+				tx,
+				"request-1",
+				key,
+				started.jobId,
+				`extra-op-${String(i).padStart(3, "0")}`,
+				runtime.startedAt,
+			),
+		);
+	expect(required(f.db.answers.get("request-1")).work.some((link) => link.opRef === started.opRef)).toBe(false);
+	f.db.transaction((tx) => {
+		f.db.inbox.enqueue(tx, {
+			messageId: runtime.reportId,
+			originKey: key,
+			originRefJson: JSON.stringify(origin),
+			body: "occupied report id",
+		});
+	});
+	f.port.complete(started.opRef, "pruned attempt prose must stay private");
+	await settled(f, started.opRef);
+	const settledRuntime = required(f.db.work.workAttemptGet(started.opRef));
+	expect(settledRuntime.decision).toBe("fallback");
+	expect(f.sent).toHaveLength(0);
+	expect(f.db.outbox.rows()).toHaveLength(0);
+	expect(f.answers().answers[0]).toMatchObject({ state: "open", deliveryId: null });
+});
+
 test("confirmed same-route worker fallback lacks coordinator provenance", async () => {
 	const f = await fixture();
 	await f.start();

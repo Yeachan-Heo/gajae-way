@@ -60,6 +60,7 @@ const AUTHORITY_CENSUS_TABLES = [
 	"work_queue_limit",
 	"lane_reports",
 	"requester_answers",
+	"requester_answer_links",
 	"broker_owned_bindings",
 	"broker_tail_cursors",
 	"broker_retired_sessions",

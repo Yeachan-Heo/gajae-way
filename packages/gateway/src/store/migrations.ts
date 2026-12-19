@@ -1390,6 +1390,12 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				CREATE INDEX IF NOT EXISTS requester_answers_due ON requester_answers(state, next_check_at, request_id);
 				CREATE INDEX IF NOT EXISTS requester_answers_origin ON requester_answers(origin_key, created_at, request_id);
 				CREATE INDEX IF NOT EXISTS requester_answers_delivery ON requester_answers(delivery_id);
+				CREATE TABLE IF NOT EXISTS requester_answer_links (
+					request_id TEXT NOT NULL,
+					op_ref TEXT NOT NULL,
+					PRIMARY KEY(request_id, op_ref)
+				);
+				CREATE INDEX IF NOT EXISTS requester_answer_links_op ON requester_answer_links(op_ref);
 			`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")

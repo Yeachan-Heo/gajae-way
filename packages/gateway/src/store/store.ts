@@ -70,8 +70,8 @@ export class Store {
 				this.trackHeldDeliveries(tx, key, receipt);
 		});
 		this.inbox = new InboxGroup(core);
-		this.work = new WorkGroup(core);
 		this.answers = new AnswersGroup(core);
+		this.work = new WorkGroup(core, (tx, opRef) => this.answers.settleWorkLink(tx, opRef));
 		this.workQueue = new WorkQueueGroup(core);
 		this.monitors = new MonitorsGroup(core);
 		this.memory = new MemoryGroup(core);

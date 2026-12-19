@@ -42,6 +42,13 @@ export function sessionPrincipalToken(store: Store, originKey: string, epoch: nu
  * Verify a hello-presented credential against the current durable binding.
  * Unknown, malformed, stale-epoch, or unbound tokens authenticate nothing.
  */
+/** Exact-value redaction index for the session credentials currently bound to active conversations. */
+export function activeSessionPrincipalTokens(store: Store): string[] {
+	return store.bindings
+		.sessionPrincipalBindings()
+		.map(({ originKey, epoch }) => sessionPrincipalToken(store, originKey, epoch));
+}
+
 export function verifySessionPrincipalToken(store: Store, token: unknown): SessionPrincipal | undefined {
 	if (typeof token !== "string" || token.length === 0 || token.length > MAX_SESSION_PRINCIPAL_TOKEN_CHARS)
 		return undefined;

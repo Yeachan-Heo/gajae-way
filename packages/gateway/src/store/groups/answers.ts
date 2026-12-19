@@ -145,6 +145,7 @@ export class AnswersGroup {
 		const route = this.validateRequest(requestId, owner);
 		const existing = this.get(requestId);
 		if (existing) {
+			this.#linkWork(tx, requestId, opRef);
 			if (!existing.work.some((link) => link.opRef === opRef))
 				this.put(tx, {
 					...existing,
@@ -170,6 +171,18 @@ export class AnswersGroup {
 			deliveredAt: null,
 			acknowledgedAt: null,
 		});
+		this.#linkWork(tx, requestId, opRef);
+	}
+
+	/** Fallback-suppression membership survives bounded work-history pruning until the attempt settles. */
+	#linkWork(tx: WriteTx, requestId: string, opRef: string): void {
+		this.#db
+			.prepare("INSERT OR IGNORE INTO requester_answer_links(request_id, op_ref) VALUES (?, ?)")
+			.run(tx, requestId, opRef);
+	}
+
+	settleWorkLink(tx: WriteTx, opRef: string): void {
+		this.#db.prepare("DELETE FROM requester_answer_links WHERE op_ref = ?").run(tx, opRef);
 	}
 
 	put(tx: WriteTx, row: RequesterAnswer): void {
@@ -188,6 +201,8 @@ export class AnswersGroup {
 				bounded.deliveryId,
 				JSON.stringify(bounded),
 			);
+		if (bounded.state !== "open")
+			this.#db.prepare("DELETE FROM requester_answer_links WHERE request_id = ?").run(tx, bounded.requestId);
 	}
 
 	correlate(tx: WriteTx, owner: string, requestIds: readonly string[], deliveryId: string, at: string): void {

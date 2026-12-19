@@ -134,7 +134,11 @@ import {
 	sanitizeDiagnosticDetail,
 } from "../orchestrator/rebind";
 import type { SessionPort } from "../orchestrator/session-port";
-import { type SessionPrincipal, verifySessionPrincipalToken } from "../orchestrator/session-principal";
+import {
+	activeSessionPrincipalTokens,
+	type SessionPrincipal,
+	verifySessionPrincipalToken,
+} from "../orchestrator/session-principal";
 import { SweepLimiter } from "../orchestrator/sweep-limiter";
 import {
 	deterministicHeldPostDeliveryId,
@@ -1144,7 +1148,10 @@ function createRuntime(options: GatewayServerOptions): Runtime {
 	const inbound = new Map<string, InboundContext>();
 	const secretGuard =
 		options.secretGuard ??
-		new SecretGuard(secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home));
+		new SecretGuard({
+			...secretSourcesFromEnv(process.env, options.broker?.agentDir, options.config.home),
+			dynamicValues: () => activeSessionPrincipalTokens(options.database),
+		});
 	const delivery = new DeliveryService(options.database, (text) =>
 		redactContextText(secretGuard, text, "delivery_context"),
 	);
@@ -2237,7 +2244,7 @@ async function handleRequest(
 			if (typeof id !== "string") throw new ProtocolError("invalid_params", "unknown deliveryId");
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack.
 			const delivery = options.database.outbox.get(id);
-			assertRequesterAnswerDestination(runtime, connection, delivery, { allowReceiptConfirm: true });
+			assertRequesterAnswerDestination(runtime, connection, delivery, { allowReceipt: true });
 			const batchEvents = delivery ? options.database.monitors.eventsByBatch(delivery.turnId) : [];
 			const hasFailedMonitorEvent = batchEvents.some(
 				({ stage }) => stage === "failed" || stage === "failed_no_retry" || stage === "contract_unmet",
@@ -2302,7 +2309,7 @@ async function handleRequest(
 			// unknown -> invalid_params; already-terminal -> idempotent no-op ack (the
 			// adapter may be retrying a stale outcome).
 			const pendingDelivery = runtime.delivery.get(params.deliveryId);
-			assertRequesterAnswerDestination(runtime, connection, pendingDelivery);
+			assertRequesterAnswerDestination(runtime, connection, pendingDelivery, { allowReceipt: true });
 			const batchEvents = pendingDelivery ? options.database.monitors.eventsByBatch(pendingDelivery.turnId) : [];
 			const failOutcome = runtime.delivery.fail(params.deliveryId, params.ambiguous, params.reason);
 			if (failOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
@@ -5721,15 +5728,16 @@ function broadcastDelivery(runtime: Runtime, payload: ChatMessagePayload): void 
 
 /**
  * Linked requester answers settle only through the connection their delivery was routed to.
- * After a destination disconnect or gateway restart the in-memory routing map is gone;
- * a receipt-only confirmation may come back from the same authenticated logical adapter
- * (the connection that declared the delivery origin's platform), without replaying it.
+ * After a destination disconnect, gateway restart, or a late link of an ordinary broadcast
+ * the in-memory routing map is gone; a receipt-only confirmation or failure may come back
+ * from the same authenticated logical adapter (the connection that declared the delivery
+ * origin's platform), without replaying it.
  */
 function assertRequesterAnswerDestination(
 	runtime: Runtime,
 	connection: Connection,
 	delivery: { readonly deliveryId: string; readonly state: string; readonly originKey: string } | undefined,
-	options: { readonly allowReceiptConfirm?: boolean } = {},
+	options: { readonly allowReceipt?: boolean } = {},
 ): void {
 	if (!delivery || delivery.state === "confirmed" || delivery.state === "expired") return;
 	if (!runtime.outbox.isRequesterAnswer(delivery.deliveryId)) return;
@@ -5738,10 +5746,7 @@ function assertRequesterAnswerDestination(
 		if (destination === connection) return;
 		throw new ProtocolError("unauthorized", "requester answer delivery belongs to another destination");
 	}
-	if (
-		options.allowReceiptConfirm === true &&
-		(delivery.state === "inflight" || delivery.state === "failed_ambiguous")
-	) {
+	if (options.allowReceipt === true && (delivery.state === "inflight" || delivery.state === "failed_ambiguous")) {
 		let platform: string | undefined;
 		try {
 			platform = parseOriginKey(delivery.originKey).platform;

@@ -636,6 +636,8 @@ export interface BrokerSessionPortOptions {
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** Broker incarnation counter; a sweep read that straddles a change is rejected as unknown. */
 	readonly brokerGeneration?: () => number;
+	/** Called after a host is launched or resumed with the current principal credential. */
+	readonly onSessionPrincipalDelivered?: () => void;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -752,11 +754,13 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
+	readonly #onSessionPrincipalDelivered?: () => void;
 
 	constructor(options: BrokerSessionPortOptions) {
 		this.#gatewayHome = options.gatewayHome;
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
+		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
 			this.#database.bindings.assertAuthority(this.#authority);
@@ -840,6 +844,7 @@ export class BrokerSessionPort implements SessionPort {
 
 	#markSessionPrincipalDelivered(originKey: string, epoch: number, sessionId: string): void {
 		this.#database.core.metaSet(sessionPrincipalDeliveredMetaKey(originKey), `${epoch}:${sessionId}`);
+		this.#onSessionPrincipalDelivered?.();
 	}
 
 	hasPendingSessionCreate(input: { readonly originKey: string; readonly epoch: number }): boolean {

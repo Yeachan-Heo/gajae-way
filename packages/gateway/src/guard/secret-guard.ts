@@ -78,6 +78,8 @@ export interface SecretSources {
 	readonly env: Readonly<Record<string, string | undefined>>;
 	/** gjc agent.db: the live, refreshed subscription credentials. */
 	readonly gjcDatabase?: string;
+	/** Re-evaluated on every refresh so lifecycle removals drop stale values. */
+	readonly dynamicValues?: () => Iterable<string>;
 }
 
 /**
@@ -155,6 +157,11 @@ export class SecretGuard {
 	get knownSecrets(): number {
 		this.#refresh();
 		return this.#known;
+	}
+
+	/** Force the next redaction to re-read sources, e.g. after a session credential is issued or rotated. */
+	refreshSecrets(): void {
+		this.#loadedAt = Number.NEGATIVE_INFINITY;
 	}
 
 	redact(text: string): Redaction {
@@ -753,6 +760,9 @@ export function collectSecretValues(sources: SecretSources): Set<string> {
 		} catch {
 			// No agent.db yet, or no auth table: nothing to index.
 		}
+	}
+	if (sources.dynamicValues) {
+		for (const value of sources.dynamicValues()) add(value);
 	}
 	return values;
 }

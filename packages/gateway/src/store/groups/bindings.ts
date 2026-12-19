@@ -125,6 +125,15 @@ export class BindingsGroup {
 		return row ? { sessionId: row.gjc_session_id, epoch: row.epoch } : undefined;
 	}
 
+	/** Current bound session identities whose launch credential is still valid. */
+	sessionPrincipalBindings(): Array<{ readonly originKey: string; readonly epoch: number }> {
+		return (
+			this.#db
+				.prepare("SELECT origin_key, epoch FROM sessions WHERE gjc_session_id <> '' ORDER BY origin_key")
+				.all() as Array<{ origin_key: string; epoch: number }>
+		).map((row) => ({ originKey: row.origin_key, epoch: row.epoch }));
+	}
+
 	getOriginByKey(originKey: string): Record<string, unknown> | undefined {
 		const row = this.#db.prepare("SELECT origin_ref_json FROM sessions WHERE origin_key = ?").get(originKey) as {
 			origin_ref_json: string | null;

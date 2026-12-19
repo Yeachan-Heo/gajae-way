@@ -682,11 +682,13 @@ export class WorkGroup {
 	readonly #core: StoreCore;
 	readonly #db: GroupDb;
 	readonly #journal: JournalGroup;
+	readonly #settleRequesterAnswerLink?: (tx: WriteTx, opRef: string) => void;
 
-	constructor(core: StoreCore) {
+	constructor(core: StoreCore, settleRequesterAnswerLink?: (tx: WriteTx, opRef: string) => void) {
 		this.#core = core;
 		this.#db = core.groupDb("work");
 		this.#journal = new JournalGroup(core);
+		this.#settleRequesterAnswerLink = settleRequesterAnswerLink;
 	}
 
 	get instanceId(): string {
@@ -940,7 +942,7 @@ export class WorkGroup {
 		return (
 			this.#db
 				.prepare(
-					"SELECT 1 FROM requester_answers a, json_each(a.record_json, '$.work') link WHERE a.state = 'open' AND json_extract(link.value, '$.opRef') = ? LIMIT 1",
+					"SELECT 1 FROM requester_answer_links l JOIN requester_answers a ON a.request_id = l.request_id WHERE a.state = 'open' AND l.op_ref = ? LIMIT 1",
 				)
 				.get(opRef) !== null
 		);
@@ -1071,6 +1073,7 @@ export class WorkGroup {
 		workAssert(record.attempts.length === previous.attempts.length);
 		workAssert(JSON.stringify(record.attempts.slice(0, -1)) === JSON.stringify(previous.attempts.slice(0, -1)));
 		if (!this.#workCas(tx, current, next)) return undefined;
+		this.#settleRequesterAnswerLink?.(tx, opRef);
 		this.#journal.record(tx, "attempt", opRef, "attempt_settled");
 		this.#workPutHistory(tx, next, record);
 		if (next.wakeReportId !== null && workAccepted(next)) this.#consumeWakeReport(tx, next);

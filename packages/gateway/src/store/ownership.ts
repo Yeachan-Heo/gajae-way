@@ -38,6 +38,7 @@ export const TABLE_OWNER = {
 	work_attempt_runtime: "work",
 	lane_reports: "work",
 	requester_answers: "answers",
+	requester_answer_links: "answers",
 	work_queue: "work-queue",
 	work_queue_limit: "work-queue",
 	monitors: "monitors",

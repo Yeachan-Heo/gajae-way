@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { originKey } from "@gajae-gateway/protocol";
 import type { GatewayConfig } from "../src/config";
 import { SecretGuard } from "../src/guard/secret-guard";
-import { sessionPrincipalToken } from "../src/orchestrator/session-principal";
+import { activeSessionPrincipalTokens, sessionPrincipalToken } from "../src/orchestrator/session-principal";
 import { type GatewayServer, startUnixServer } from "../src/server/server";
 import { Store } from "../src/store";
 import { eventually, wire } from "./fixtures/work-lane-server";
@@ -90,7 +90,7 @@ async function adapter(
 	return { frames, request, close: () => socket.end(), closed };
 }
 
-async function answerServerFixture() {
+async function answerServerFixture(options: { readonly deliverySweepIntervalMs?: number } = {}) {
 	home = await mkdtemp(join(tmpdir(), "requester-answer-server-"));
 	const workspace = join(home, "workspace");
 	await mkdir(workspace);
@@ -137,7 +137,15 @@ async function answerServerFixture() {
 		database: db,
 		sessionPort: port,
 		onStop: () => db.close(),
-		secretGuard: new SecretGuard({ files: [], envNames: ["TEST_KEY"], env: { TEST_KEY: secret } }),
+		...(options.deliverySweepIntervalMs === undefined
+			? {}
+			: { deliverySweepIntervalMs: options.deliverySweepIntervalMs }),
+		secretGuard: new SecretGuard({
+			files: [],
+			envNames: ["TEST_KEY"],
+			env: { TEST_KEY: secret },
+			dynamicValues: () => activeSessionPrincipalTokens(db),
+		}),
 	});
 	const token = sessionPrincipalToken(db, key, 0);
 	return { config, db, port, workspace, origin, key, requestId, callerSessionId, secret, token };
@@ -404,6 +412,107 @@ test("diagnostic-only and non-recipient connections cannot divert, confirm, or f
 		expect(db.answers.get(requestId)?.state).toBe("delivered");
 	} finally {
 		for (const connection of adapters) connection.close();
+		client.close();
+	}
+}, 30_000);
+
+test("requester answer delivery redacts an echoed session-principal bearer", async () => {
+	const f = await answerServerFixture();
+	const { config, db, workspace, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const destination = await adapter(config.socketPath, "slack");
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const answer = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			callerSessionId,
+			text: `echoing ${token} in chat`,
+		});
+		expect(answer.error).toBeUndefined();
+		const id = answer.result.answers[0].deliveryId;
+		const output = await eventually(
+			() => destination.frames.find((frame) => frame.event === "chat.message" && frame.payload.deliveryId === id),
+			Boolean,
+			"requester answer delivery with token echo",
+		);
+		expect(output.payload.text).toBe("echoing [REDACTED:known_secret] in chat");
+		expect(output.payload.text).not.toContain(token);
+		expect(JSON.stringify(destination.frames)).not.toContain(token);
+		expect(db.outbox.get(id)?.state).toBe("inflight");
+	} finally {
+		destination.close();
+		client.close();
+	}
+}, 30_000);
+
+test("a late-linked ordinary coordinator delivery accepts an adapter failure receipt", async () => {
+	const f = await answerServerFixture({ deliverySweepIntervalMs: 20 });
+	const { config, db, workspace, origin, key, requestId, callerSessionId, token } = f;
+	const client = await wire(config.socketPath, { sessionToken: token });
+	const destination = await adapter(config.socketPath, "slack");
+	try {
+		const start = await client.request("work.start", {
+			name: "review",
+			text: "Review",
+			cwd: workspace,
+			requestId,
+			callerSessionId,
+		});
+		expect(start.error).toBeUndefined();
+		const deliveryId = "ordinary-coordinator-delivery";
+		const threadOrigin = {
+			platform: "slack" as const,
+			kind: "thread" as const,
+			conversationId: requestId,
+			parentId: origin.conversationId,
+		};
+		db.transaction((tx) =>
+			db.outbox.enqueue(tx, {
+				deliveryId,
+				turnId: deliveryId,
+				originKey: originKey(threadOrigin),
+				coordinatorOriginKey: key,
+				payloadJson: JSON.stringify({
+					origin: threadOrigin,
+					text: "Ordinary coordinator reply",
+					turnId: deliveryId,
+					deliveryId,
+				}),
+			}),
+		);
+		await eventually(
+			() =>
+				destination.frames.find((frame) => frame.event === "chat.message" && frame.payload.deliveryId === deliveryId),
+			Boolean,
+			"ordinary coordinator delivery broadcast",
+		);
+		expect(db.outbox.get(deliveryId)?.state).toBe("inflight");
+		const correlated = await client.request("work.answers", {
+			action: "resolve",
+			requestIds: [requestId],
+			deliveryId,
+			callerSessionId,
+		});
+		expect(correlated.error).toBeUndefined();
+		expect(db.answers.get(requestId)?.deliveryId).toBe(deliveryId);
+		const failed = await destination.request("delivery.fail", {
+			deliveryId,
+			ambiguous: true,
+			reason: "late-linked coordinator post failed",
+		});
+		expect(failed.type).toBe("response");
+		expect(failed.result).toEqual({ recorded: true });
+		expect(db.outbox.get(deliveryId)?.state).toBe("failed_ambiguous");
+	} finally {
+		destination.close();
 		client.close();
 	}
 }, 30_000);
