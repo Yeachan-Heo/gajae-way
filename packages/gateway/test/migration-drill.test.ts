@@ -786,11 +786,11 @@ test("migrations 46, 47, and 56 are idempotent when a partially upgraded databas
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 59) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 57) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 59 }]);
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 57 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -870,7 +870,7 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 	}
 });
 
-test("a dev-56 database upgrades to schema 60 with lane report owner_json and no synthetic 57/58 rows", async () => {
+test("a dev-56 database upgrades to schema 60 with lane report owner_json and no synthetic 58 row", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-owner-json-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -893,7 +893,7 @@ test("a dev-56 database upgrades to schema 60 with lane report owner_json and no
 			).toBeTruthy();
 			expect(
 				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
-			).toEqual([[56], [59], [60]]);
+			).toEqual([[56], [57], [59], [60]]);
 		} finally {
 			after.close();
 		}

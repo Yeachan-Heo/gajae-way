@@ -123,6 +123,7 @@ test("RT-SLACK-22 check reaction token delivers on Slack and is refused on Teleg
 		text: "check",
 		engagement,
 	});
+	// Check for absent reactions only once the Telegram turn has finished.
 	await eventually(() => f.database.inbox.messageRow("2", "telegram/channel/C2")?.turn_state === "done");
 	expect(f.turns).toHaveLength(2);
 	expect(

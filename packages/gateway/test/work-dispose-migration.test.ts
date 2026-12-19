@@ -7,8 +7,9 @@ test("v44 disposition upgrade preserves lane rows and journal sequence with clos
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
-		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
+		CREATE TABLE broker_quarantine (kind TEXT, subject_id TEXT);
 		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
 		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
 		CREATE TABLE monitors (monitor_id TEXT PRIMARY KEY);
@@ -119,6 +120,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			assertNotQuarantined: () => {},
 		});
 	const schema54Support = `CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
 		CREATE TABLE monitor_events (event_id TEXT PRIMARY KEY, monitor_id TEXT NOT NULL, event_type TEXT NOT NULL, fired_at TEXT NOT NULL, stage TEXT NOT NULL, updated_at TEXT NOT NULL);
 		CREATE TABLE monitor_failures (event_id TEXT, session_id TEXT);
 		CREATE TABLE broker_owned_bindings (session_id TEXT, origin_key TEXT, epoch INTEGER);
@@ -152,6 +154,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[54],
 			[55],
 			[56],
+			[57],
 			[59],
 			[60],
 		]);
@@ -172,16 +175,18 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [59], [60]]);
+		).toEqual([[55], [56], [57], [59], [60]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to schema 59 with lane report owner persistence without synthetic 57/58 rows", () => {
+test("a dev-56 database upgrades to schema 60 with lane report owner persistence without a synthetic 58 row", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+		CREATE TABLE monitor_slots (monitor_id TEXT NOT NULL, slot_at TEXT NOT NULL, event_id TEXT, PRIMARY KEY (monitor_id, slot_at));
 		CREATE TABLE lane_reports (
 			report_id TEXT PRIMARY KEY, parent_name TEXT NOT NULL, child_name TEXT NOT NULL,
 			child_op_ref TEXT NOT NULL, body TEXT NOT NULL, root_json TEXT, state TEXT NOT NULL,
@@ -200,7 +205,12 @@ test("a dev-56 database upgrades to schema 59 with lane report owner persistence
 		expect(db.query("SELECT report_id, owner_json FROM lane_reports").all()).toEqual([
 			{ report_id: `lane-report-${"a".repeat(64)}`, owner_json: null },
 		]);
-		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([[56], [59], [60]]);
+		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
+			[56],
+			[57],
+			[59],
+			[60],
+		]);
 	} finally {
 		db.close();
 	}

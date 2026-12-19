@@ -79,20 +79,20 @@ test("connectSocketWithBackoff retries until a late Unix socket appears", async 
 
 test("connectSocketWithBackoff doubles delays and respects the maximum cap", async () => {
 	const { path } = await temporarySocket();
+	const controller = new AbortController();
 	const retries: number[] = [];
 	await expect(
 		GajaewayClient.connectSocketWithBackoff(path, {
 			initialMs: 5,
 			maxMs: 12,
-			deadlineMs: 55,
-			onRetry: (_attempt, delayMs) => retries.push(delayMs),
+			signal: controller.signal,
+			onRetry: (_attempt, delayMs) => {
+				retries.push(delayMs);
+				if (retries.length === 4) controller.abort();
+			},
 		}),
-	).rejects.toBeInstanceOf(Error);
-	expect(retries.length).toBeGreaterThan(2);
-	expect(retries[0]).toBe(5);
-	expect(retries[1]).toBe(10);
-	expect(retries[2]).toBe(12);
-	expect(retries.slice(2).every((delayMs) => delayMs <= 12)).toBe(true);
+	).rejects.toThrow("client connection aborted");
+	expect(retries).toEqual([5, 10, 12, 12]);
 });
 
 test("connectSocketWithBackoff rejects with the last error when its deadline expires", async () => {
