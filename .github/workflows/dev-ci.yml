@@ -1,10 +1,13 @@
 name: Dev CI
+run-name: ${{ github.event_name == 'pull_request' && github.base_ref != 'dev' && 'Dev CI - advisory stack snapshot' || 'Dev CI' }}
 
 on:
   push:
     branches: [dev]
   pull_request:
-    branches: [dev]
+    # Any base except main (ci.yml): upper layers of a native stack target the
+    # lower layer's branch and are validated against dev (resolve-effective-base).
+    branches-ignore: [main]
     types: [opened, edited, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
@@ -16,9 +19,76 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Resolve the effective base for stacked PRs. For native PRs (base.ref == dev),
+  # the effective base is the event base. For stacked PRs (base.ref != dev), the
+  # effective base is the current dev tip, and the PR must contain it (cumulative
+  # integration validation). Downstream jobs use effective_base_sha instead of
+  # the event base.
+  resolve-effective-base:
+    name: Resolve effective base for stacked PRs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      effective_base_sha: ${{ steps.resolve.outputs.effective_base_sha }}
+    env:
+      EVENT_NAME: ${{ github.event_name }}
+      PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+      PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Resolve effective base
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            exit 0
+          fi
+          if [ "$PR_BASE_REF" = "dev" ]; then
+            echo "effective_base_sha=$PR_BASE_SHA" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Native stacked PR: a stack merges every layer into dev, so validate this
+          # layer's cumulative diff against the current dev tip, which its head must contain.
+          git init -q .
+          git remote add origin "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git"
+          git -c protocol.version=2 fetch -q --no-tags --filter=blob:none origin "refs/heads/dev:refs/remotes/origin/dev" "${PR_HEAD_SHA}" "${PR_BASE_SHA}"
+          dev_sha="$(git rev-parse --verify refs/remotes/origin/dev^{commit})"
+          if git merge-base --is-ancestor "$dev_sha" "$PR_HEAD_SHA"; then
+            :
+          else
+            status=$?
+            if [ "$status" -eq 1 ]; then
+              echo "::error::Stacked PR head ${PR_HEAD_SHA} does not contain current dev ${dev_sha}; rebase the stack onto dev."
+            else
+              echo "::error::Could not compare stacked PR head ${PR_HEAD_SHA} with dev ${dev_sha} (merge-base exit ${status})."
+            fi
+            exit 1
+          fi
+          # dev is only the comparison base; the PR merges into its target branch, so
+          # the head must also contain the target tip or target-only commits would
+          # reach the merge unvalidated.
+          if git merge-base --is-ancestor "$PR_BASE_SHA" "$PR_HEAD_SHA"; then
+            :
+          else
+            status=$?
+            if [ "$status" -eq 1 ]; then
+              echo "::error::Stacked PR head ${PR_HEAD_SHA} does not contain target ${PR_BASE_REF} at ${PR_BASE_SHA}; rebase this layer onto its target."
+            else
+              echo "::error::Could not compare stacked PR head ${PR_HEAD_SHA} with target ${PR_BASE_SHA} (merge-base exit ${status})."
+            fi
+            exit 1
+          fi
+          echo "effective_base_sha=$dev_sha" >> "$GITHUB_OUTPUT"
+
   test:
     name: ${{ matrix.platform }}-${{ matrix.arch }}
+    needs: [resolve-effective-base]
     runs-on: ${{ matrix.os }}
+    env:
+      GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || github.event.before }}
     strategy:
       fail-fast: false
       matrix:
@@ -47,7 +117,10 @@ jobs:
 
   docker-image:
     name: docker-image
+    needs: [resolve-effective-base]
     runs-on: ubuntu-24.04
+    env:
+      GITHUB_BASE_SHA: ${{ (github.event_name == 'pull_request' && needs.resolve-effective-base.outputs.effective_base_sha) || github.event.before }}
     steps:
       - uses: actions/checkout@v4
       - uses: oven-sh/setup-bun@v2
@@ -62,3 +135,39 @@ jobs:
         run: docker compose --profile setup run --rm --no-deps -T setup gajaeway setup --status
       - name: Exercise enabled commons lookup in the runtime image
         run: docker compose --profile setup run --rm --no-deps -T -v "$PWD:/workspace:ro" -w /workspace --entrypoint bun setup test ./packages/gateway/test/work-lane.test.ts --test-name-pattern 'work.start appends commons candidates'
+
+  # Only this context authorizes dev integration. Stack contexts are immutable
+  # snapshot evidence, not freshness or merge-readiness signals. Never reuse the
+  # dev gate name for stack snapshots: for base=dev PRs this job is the required
+  # 'Dev integration gate' check.
+  integration-gate:
+    name: ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev') && 'Dev integration gate' || 'Advisory stack snapshot' }}
+    if: ${{ always() && github.event_name == 'pull_request' }}
+    needs: [resolve-effective-base, test, docker-image]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require successful exact-candidate validation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test '${{ needs.resolve-effective-base.result }}' = success
+          test '${{ needs.test.result }}' = success
+          test '${{ needs.docker-image.result }}' = success
+      - name: Record validation snapshot
+        env:
+          DEV_SHA: ${{ needs.resolve-effective-base.outputs.effective_base_sha }}
+          TARGET_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_REF: ${{ github.base_ref }}
+        shell: bash
+        run: |
+          {
+            echo '## Dev CI validation snapshot'
+            printf 'Validated head: `%s`\n\nDev snapshot: `%s`\n\nEvent target: `%s`\n\n' "$HEAD_SHA" "$DEV_SHA" "$TARGET_SHA"
+            if [ "$TARGET_REF" != dev ]; then
+              echo 'Advisory stack snapshot only: not a current-dev guarantee or merge-readiness signal.'
+              echo 'Dev or target advances do not refresh this result; old head/target evidence does not transfer.'
+            fi
+            echo 'Integration into dev requires the Dev integration gate for the exact candidate and owner-enforced up-to-date-with-dev rules across every allowed integration path.'
+          } >> "$GITHUB_STEP_SUMMARY"
