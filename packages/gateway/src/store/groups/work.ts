@@ -351,6 +351,7 @@ export function collectKnownLaneReportSources(
 		if (job.jobId !== row.jobId) continue;
 		for (const event of job.holdEvents ?? []) sources.set(event.id, row.jobId);
 		for (const id of job.holdReportIds ?? []) sources.set(id, row.jobId);
+		for (const report of job.retainedReports ?? []) sources.set(report.id, row.jobId);
 		for (const attempt of job.attempts)
 			sources.set(workAttemptReportId(instanceId, row.jobId, attempt.opRef), row.jobId);
 	}

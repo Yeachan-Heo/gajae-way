@@ -411,7 +411,7 @@ function persistedReportOriginRefJson(
 		return undefined;
 	}
 	if (originKey(route) !== originKey(expectedRoute)) return undefined;
-	return JSON.stringify(expectedRoute);
+	return JSON.stringify(route);
 }
 function mergeRetainedReports(
 	...groups: readonly (readonly RetainedLaneReportRecord[] | undefined)[]
@@ -2340,6 +2340,62 @@ export class WorkLaneManager {
 			(owner?.kind === "persona"
 				? owner.originKey === caller
 				: owner?.kind === "lane" && owner.rootOriginKey !== null && owner.rootOriginKey === caller);
+		const recoveryDestination = (
+			report: RetainedLaneReportRecord,
+			owner: Extract<WorkAuthorizationOwner, { kind: "persona" }>,
+		): { readonly originRefJson: string; readonly origin: OriginRef } | undefined => {
+			let target: OriginRef;
+			try {
+				target = parseOriginKey(owner.originKey);
+			} catch {
+				return undefined;
+			}
+			if (!PERSONA_PARENT_PLATFORMS.includes(target.platform)) return undefined;
+			const persistedRoute =
+				report.originRefJson === undefined
+					? undefined
+					: persistedReportOriginRefJson(owner.originKey, target, report.originRefJson);
+			if (report.originRefJson !== undefined && persistedRoute === undefined) return undefined;
+			const runtime = this.#attemptByOpRef(report.opRef);
+			const matchingParent =
+				runtime &&
+				sameAuthorizationOwner(runtimeAuthorizationOwner(runtime), owner) &&
+				runtime.parent?.kind === "persona" &&
+				runtime.parent.originKey === owner.originKey
+					? runtime.parent
+					: null;
+			const targetJson = JSON.stringify(target);
+			let originRefJson: string;
+			if (matchingParent)
+				originRefJson = resolveLaneReportOrigin(matchingParent, JSON.stringify(matchingParent.origin));
+			else if (persistedRoute !== undefined) originRefJson = persistedRoute;
+			else {
+				let storedJson: string | undefined;
+				const stored = this.#db.bindings.getOriginByKey(owner.originKey);
+				if (stored) {
+					try {
+						const admitted = validateOriginRef(stored as unknown as OriginRef);
+						if (originKey(admitted) === owner.originKey) storedJson = JSON.stringify(admitted);
+					} catch {
+						/* Unreadable stored metadata cannot establish a private destination. */
+					}
+				}
+				originRefJson = storedJson ?? targetJson;
+			}
+			try {
+				const origin = validateOriginRef(JSON.parse(originRefJson) as OriginRef);
+				return { originRefJson, origin };
+			} catch {
+				return undefined;
+			}
+		};
+		const isPrivateRecoveryDestination = (
+			report: RetainedLaneReportRecord,
+			owner: Extract<WorkAuthorizationOwner, { kind: "persona" }>,
+		): boolean => {
+			const destination = recoveryDestination(report, owner);
+			return destination !== undefined && isPrivatePersonaDestination(destination.origin);
+		};
 		let effects: ChecksReportEffects = {};
 		const result = this.#db.transaction((tx) => {
 			this.#live();
@@ -2410,7 +2466,8 @@ export class WorkLaneManager {
 				const index = reports.findIndex((report) => report.id === input.id);
 				const report = reports[index];
 				if (!report) invalid("id");
-				if (!authorized(report.owner)) throw new ProtocolError("unauthorized", "verified report owner required");
+				if ((action === "recover" && !caller) || !authorized(report.owner))
+					throw new ProtocolError("unauthorized", "verified report owner required");
 				const actor = caller ?? "local-operator";
 				if (action === "resolve") {
 					for (const field of ["key", "reason", "evidence"])
@@ -2454,33 +2511,20 @@ export class WorkLaneManager {
 								!this.#db.bindings.getSessionRecord(owner.originKey)
 							)
 								invalid("original owner unavailable");
-							const persistedRoute =
-								report.originRefJson === undefined
-									? undefined
-									: persistedReportOriginRefJson(owner.originKey, target, report.originRefJson);
-							if (report.originRefJson !== undefined && persistedRoute === undefined)
-								invalid("report destination mismatch");
-							const runtime = this.#attemptByOpRef(report.opRef);
-							const matchingParent =
-								runtime &&
-								sameAuthorizationOwner(runtimeAuthorizationOwner(runtime), owner) &&
-								runtime.parent?.kind === "persona" &&
-								runtime.parent.originKey === owner.originKey
-									? runtime.parent
-									: null;
-							const targetJson = JSON.stringify(target);
-							let originRefJson = matchingParent ? resolveLaneReportOrigin(matchingParent, targetJson) : targetJson;
-							if (originRefJson === targetJson && persistedRoute !== undefined) originRefJson = persistedRoute;
+							const destination = recoveryDestination(report, owner);
+							if (!destination) invalid("report destination mismatch");
+							if (!isPrivatePersonaDestination(destination.origin)) invalid("report destination not private");
 							workAssert(
 								this.#db.inbox.enqueue(tx, {
 									messageId: report.id,
 									originKey: owner.originKey,
-									originRefJson,
+									originRefJson: destination.originRefJson,
 									body: report.body,
 									receivedAt: this.#at(),
 									source: "lane_report",
 								}),
 							);
+							this.#db.work.recordLaneReportSource(tx, report.id, job.jobId);
 						} else if (owner?.kind === "lane") {
 							const parent = this.#latestRuntime(owner.name);
 							const parentOwner = parent ? runtimeAuthorizationOwner(parent) : null;
@@ -2502,6 +2546,7 @@ export class WorkLaneManager {
 									childOpRef: report.opRef,
 									body: report.body,
 									root: null,
+									owner,
 								},
 								this.#at(),
 							);
@@ -2544,7 +2589,10 @@ export class WorkLaneManager {
 						actions:
 							report.state !== "retained"
 								? []
-								: job.state !== "disposed" && (report.owner?.kind === "persona" || report.owner?.rootOriginKey)
+								: job.state !== "disposed" &&
+										(report.owner?.kind === "persona"
+											? isPrivateRecoveryDestination(report, report.owner)
+											: Boolean(report.owner?.rootOriginKey))
 									? ["recover", "resolve"]
 									: ["resolve"],
 					})),

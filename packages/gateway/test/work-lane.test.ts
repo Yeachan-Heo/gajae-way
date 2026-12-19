@@ -101,7 +101,7 @@ test("#937 retains missing-owner hold across restart and admits once only to res
 	expect((await f.manager.reports({ name: "a" })).reports[0]!.id).toBe(before.reports[0]!.id);
 	const id = before.reports[0]!.id;
 	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
-		code: "invalid_params",
+		code: "unauthorized",
 	});
 	const session = crypto.randomUUID();
 	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), session));
@@ -110,7 +110,7 @@ test("#937 retains missing-owner hold across restart and admits once only to res
 	);
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 	await f.restart();
-	await f.manager.reports({ name: "a", action: "recover", id });
+	await f.manager.reports({ name: "a", action: "recover", id, callerSessionId: session });
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 	expect(f.db.outbox.rows()).toHaveLength(0);
 });
@@ -134,6 +134,9 @@ test("#937 unknown and changed callers cannot inspect or recover; resolution is 
 	await expect(f.manager.reports({ name: "a", callerSessionId: other })).rejects.toMatchObject({
 		code: "unauthorized",
 	});
+	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
+		code: "unauthorized",
+	});
 	const request = {
 		name: "a",
 		action: "resolve",
@@ -153,7 +156,11 @@ test("#937 unknown and changed callers cannot inspect or recover; resolution is 
 		evidence: request.evidence,
 		priorState: "retained",
 	});
-	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
+	const restored = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), restored));
+	await expect(
+		f.manager.reports({ name: "a", action: "recover", id, callerSessionId: restored }),
+	).rejects.toMatchObject({
 		code: "invalid_params",
 	});
 	expect(f.db.outbox.rows()).toHaveLength(0);
@@ -188,10 +195,11 @@ test("#937 required parent lost at settlement retains private output durably; re
 		reopened.close();
 	}
 	await f.restart();
-	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const restored = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), restored));
 	const results = await Promise.allSettled([
 		f.manager.reports({ name: "a", action: "resolve", id, key: "closed", reason: "verified", evidence: "receipt" }),
-		f.manager.reports({ name: "a", action: "recover", id }),
+		f.manager.reports({ name: "a", action: "recover", id, callerSessionId: restored }),
 	]);
 	expect(results.map((result) => result.status)).toEqual(["fulfilled", "rejected"]);
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
@@ -222,10 +230,13 @@ test("#937 nested undeliverable with no valid root remains discoverable and cann
 	expect(view.reports[0]).toMatchObject({ reason: "unavailable_root", actions: ["resolve"] });
 	expect(JSON.stringify(view)).not.toContain("PRIVATE");
 	f.setOwnerTarget(origin);
-	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const restored = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), restored));
 	await f.restart();
-	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toMatchObject({
-		code: "invalid_params",
+	await expect(
+		f.manager.reports({ name: "a", action: "recover", id, callerSessionId: restored }),
+	).rejects.toMatchObject({
+		code: "unauthorized",
 	});
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(0);
 	expect(f.db.outbox.rows()).toHaveLength(0);
@@ -339,16 +350,21 @@ test("#937 private recovery rollback leaves a recoverable item and disposition r
 	await expect(f.manager.reports({ name: "a", action: "resolve", id, key: "x", reason: "done" })).rejects.toMatchObject(
 		{ code: "invalid_params" },
 	);
-	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID()));
+	const restored = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), restored));
 	const enqueue = f.db.inbox.enqueue.bind(f.db.inbox);
 	f.db.inbox.enqueue = () => {
 		throw new Error("injected admission failure");
 	};
-	await expect(f.manager.reports({ name: "a", action: "recover", id })).rejects.toThrow("injected admission failure");
+	await expect(f.manager.reports({ name: "a", action: "recover", id, callerSessionId: restored })).rejects.toThrow(
+		"injected admission failure",
+	);
 	expect(f.job().retainedReports![0]!.state).toBe("retained");
+	expect(f.db.work.laneReportSourceJobId(id)).toBeUndefined();
 	f.db.inbox.enqueue = enqueue;
-	await f.manager.reports({ name: "a", action: "recover", id });
+	await f.manager.reports({ name: "a", action: "recover", id, callerSessionId: restored });
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
+	expect(f.db.work.laneReportSourceJobId(id)).toBe(f.job().jobId);
 	await expect(
 		f.manager.reports({ name: "a", action: "resolve", id, key: "x", reason: "done", evidence: "receipt" }),
 	).rejects.toMatchObject({ code: "invalid_params" });
@@ -470,7 +486,7 @@ for (const route of [
 	});
 }
 
-test("#945 channel-root owner recovery routes the retained report to its captured Slack trigger thread", async () => {
+test("#945 channel-root recovery keeps a non-private Slack trigger destination retained", async () => {
 	const slackOrigin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C945" };
 	const triggerMessageId = "C945:1700000000.000945";
 	const f = await fixture({ ownerTarget: () => slackOrigin, pollMs: 1 });
@@ -505,24 +521,29 @@ test("#945 channel-root owner recovery routes the retained report to its capture
 			}),
 		},
 	]);
-	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(slackOrigin), crypto.randomUUID()));
-	await f.manager.reports({ name: "a", action: "recover", id });
-	expect(f.db.inbox.pendingCount(originKey(slackOrigin))).toBe(1);
-	expect(JSON.parse(f.db.inbox.pendingOldest(originKey(slackOrigin))!.origin_ref_json)).toEqual({
-		platform: "slack",
-		kind: "thread",
-		conversationId: triggerMessageId,
-		parentId: slackOrigin.conversationId,
+	const restored = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(slackOrigin), restored));
+	expect((await f.manager.reports({ name: "a" })).reports[0]).toMatchObject({
+		id,
+		state: "retained",
+		actions: ["resolve"],
 	});
+	await expect(
+		f.manager.reports({ name: "a", action: "recover", id, callerSessionId: restored }),
+	).rejects.toMatchObject({ code: "invalid_params" });
+	expect(f.db.inbox.pendingCount(originKey(slackOrigin))).toBe(0);
+	expect((await f.manager.reports({ name: "a" })).reports[0]).toMatchObject({ id, state: "retained" });
+	await f.manager.reports({ name: "a", action: "resolve", id, key: "closed", reason: "reviewed", evidence: "receipt" });
+	expect(f.db.inbox.pendingCount(originKey(slackOrigin))).toBe(0);
 });
 
-test("#945 recovery uses the persisted trigger route without runtime provenance and rejects alternate destinations", async () => {
-	const slackOrigin: OriginRef = { platform: "slack", kind: "channel", conversationId: "C945" };
+test("#945 recovery uses a persisted private route without runtime provenance and rejects alternate destinations", async () => {
 	const thread: OriginRef = {
-		platform: "slack",
+		platform: "discord",
 		kind: "thread",
-		conversationId: "C945:1700000000.000945",
-		parentId: "C945",
+		conversationId: "handoff:persisted-route",
+		parentId: "123",
+		threadVisibility: "private",
 	};
 	const f = await fixture({ pollMs: 1 });
 	const name = "persisted-route";
@@ -536,31 +557,28 @@ test("#945 recovery uses the persisted trigger route without runtime provenance 
 		opRef: `hold-${"0".repeat(64)}`,
 		at: new Date().toISOString(),
 		body: "private route report",
-		owner: { kind: "persona" as const, originKey: originKey(slackOrigin) },
+		owner: { kind: "persona" as const, originKey: originKey(thread) },
 		reason: "missing_parent" as const,
 		state: "retained" as const,
 		originRefJson: JSON.stringify(thread),
 	};
 	const job = { ...record, state: "awaiting_operator" as const, retainedReports: [report] };
+	const restored = crypto.randomUUID();
 	f.db.transaction((tx) => {
-		f.db.bindings.bind(tx, originKey(slackOrigin), crypto.randomUUID());
+		f.db.bindings.bind(tx, originKey(thread), restored);
 		f.db.work.putLaneJob(tx, {
 			...job,
 			laneKey: laneJobIdentity(name).laneKey,
 			json: JSON.stringify(job),
 		});
 	});
-	await f.manager.reports({ name, action: "recover", id: report.id });
-	expect(JSON.parse(f.db.inbox.pendingOldest(originKey(slackOrigin))!.origin_ref_json)).toEqual(thread);
+	await f.manager.reports({ name, action: "recover", id: report.id, callerSessionId: restored });
+	expect(JSON.parse(f.db.inbox.pendingOldest(originKey(thread))!.origin_ref_json)).toEqual(thread);
+	expect(f.db.work.laneReportSourceJobId(report.id)).toBe(laneJobIdentity(name).jobId);
 	const alternate = {
 		...report,
 		id: `lane-report-${"d".repeat(64)}`,
-		originRefJson: JSON.stringify({
-			platform: "slack",
-			kind: "thread",
-			conversationId: "COTHER:1700000000.000945",
-			parentId: "COTHER",
-		}),
+		originRefJson: JSON.stringify({ ...thread, threadVisibility: "public" as const }),
 	};
 	const alternateJob = { ...job, retainedReports: [alternate] };
 	f.db.transaction((tx) =>
@@ -570,10 +588,12 @@ test("#945 recovery uses the persisted trigger route without runtime provenance 
 			json: JSON.stringify(alternateJob),
 		}),
 	);
-	await expect(f.manager.reports({ name, action: "recover", id: alternate.id })).rejects.toMatchObject({
+	await expect(
+		f.manager.reports({ name, action: "recover", id: alternate.id, callerSessionId: restored }),
+	).rejects.toMatchObject({
 		code: "invalid_params",
 	});
-	expect(f.db.inbox.pendingCount(originKey(slackOrigin))).toBe(1);
+	expect(f.db.inbox.pendingCount(originKey(thread))).toBe(1);
 });
 
 test("#934 recovery backfills a v3 open hold before silent settlement exactly once", async () => {
@@ -624,6 +644,45 @@ test("#934 recovery backfills a v3 open hold before silent settlement exactly on
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(2);
 	expect(f.port.sends).toHaveLength(1);
 	expect(f.db.outbox.rows()).toHaveLength(0);
+});
+
+test("#945 recovered nested reports persist the captured lane owner fence", async () => {
+	const f = await fixture({ allowNested: () => true, ownerTarget: () => origin, pollMs: 1 });
+	await laneRepo(f.directory, "fix/recovered-owner-fence", false);
+	await started(f, "parent");
+	const name = "recovered-child";
+	const record = createLaneJobRecord({
+		jobId: laneJobIdentity(name).jobId,
+		branch: "work/recovered-child",
+		worktreePath: f.directory,
+	});
+	const owner = { kind: "lane" as const, name: "parent", rootOriginKey: originKey(origin) };
+	const report = {
+		id: `lane-report-${"a".repeat(64)}`,
+		opRef: `hold-${"0".repeat(64)}`,
+		at: new Date().toISOString(),
+		body: "private recovered nested report",
+		owner,
+		reason: "unavailable_root" as const,
+		state: "retained" as const,
+	};
+	const job = { ...record, state: "awaiting_operator" as const, retainedReports: [report] };
+	f.db.transaction((tx) =>
+		f.db.work.putLaneJob(tx, {
+			...job,
+			laneKey: laneJobIdentity(name).laneKey,
+			json: JSON.stringify(job),
+		}),
+	);
+	const restored = crypto.randomUUID();
+	f.db.transaction((tx) => f.db.bindings.bind(tx, originKey(origin), restored));
+	await f.manager.reports({ name, action: "recover", id: report.id, callerSessionId: restored });
+	const recovered = f.db.work.laneReportsByParent("parent").filter((row) => row.child_name === name);
+	expect(recovered).toHaveLength(1);
+	expect(JSON.parse(recovered[0]!.owner_json!)).toEqual(owner);
+	expect(recovered[0]).toMatchObject({ child_name: name, child_op_ref: report.opRef, body: report.body });
+	await f.restart();
+	expect(JSON.parse(f.db.work.laneReportGet(recovered[0]!.report_id)!.owner_json!)).toEqual(owner);
 });
 
 test("#945 same-attempt hold refresh updates retained no-target receipt before recovery", async () => {
@@ -678,7 +737,7 @@ test("#945 same-attempt hold refresh updates retained no-target receipt before r
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(1);
 	expect(f.db.inbox.pendingOldest(originKey(origin))!.body).toContain("lane ended with no text");
 	expect(f.db.inbox.messageExists(initial.id)).toBe(false);
-	await f.manager.reports({ name: "a", action: "recover", id: initial.id });
+	await f.manager.reports({ name: "a", action: "recover", id: initial.id, callerSessionId: ownerSession });
 	expect(f.db.inbox.pendingCount(originKey(origin))).toBe(2);
 	expect(f.db.inbox.messageExists(initial.id)).toBe(true);
 });
@@ -1195,6 +1254,50 @@ test("#942 recovery backfills a provable legacy attempt report source", async ()
 	expect(f.db.work.laneReportSourceJobId(reportId)).toBe(f.job().jobId);
 	expect(f.db.inbox.messageRow(reportId, ownerKey)).toMatchObject({ state: "pending" });
 	expect(f.db.bindings.isQuarantined("inbound", reportId)).toBe(false);
+});
+
+test("#945 recovery reconstructs source provenance for persisted retained reports", async () => {
+	const f = await fixture({ ownerTarget: () => origin, pollMs: 1 });
+	const ownerKey = originKey(origin);
+	f.db.transaction((tx) => f.db.bindings.bind(tx, ownerKey, crypto.randomUUID()));
+	await started(f);
+	const job = f.job();
+	const reportId = `lane-report-${"a".repeat(64)}`;
+	const report = {
+		id: reportId,
+		opRef: `hold-${"0".repeat(64)}`,
+		at: new Date().toISOString(),
+		body: "aged recovered report",
+		owner: { kind: "persona" as const, originKey: ownerKey },
+		reason: "missing_parent" as const,
+		state: "admitted" as const,
+		disposition: {
+			key: `recover:${reportId}`,
+			opRef: `hold-${"0".repeat(64)}`,
+			actor: ownerKey,
+			reason: "original authorized route restored",
+			evidence: "private inbox admission committed",
+			at: new Date().toISOString(),
+			priorState: "retained" as const,
+		},
+	};
+	f.db.transaction((tx) => {
+		const next = { ...job, retainedReports: [report] };
+		f.db.work.putLaneJob(tx, { ...next, laneKey: laneJobIdentity("a").laneKey, json: JSON.stringify(next) });
+		f.db.inbox.enqueue(tx, {
+			messageId: reportId,
+			originKey: ownerKey,
+			originRefJson: JSON.stringify(origin),
+			body: "aged recovered report",
+			receivedAt: new Date().toISOString(),
+			source: "lane_report",
+		});
+	});
+	expect(f.db.work.laneReportSourceJobId(reportId)).toBeUndefined();
+	await f.restart();
+	expect(f.db.work.laneReportSourceJobId(reportId)).toBe(job.jobId);
+	expect(f.db.bindings.isQuarantined("inbound", reportId)).toBe(false);
+	expect(f.db.inbox.messageRow(reportId, ownerKey)).toMatchObject({ state: "pending" });
 });
 
 test("#934 dispose fences a hold report bound before send intent and rechecks at pre-send", async () => {
@@ -1967,8 +2070,9 @@ test("#937 disposed lanes and rootless reports permit resolution only, preservin
 		owner,
 		opRef,
 	}));
+	const restored = crypto.randomUUID();
 	f.db.transaction((tx) => {
-		f.db.bindings.bind(tx, originKey(origin), crypto.randomUUID());
+		f.db.bindings.bind(tx, originKey(origin), restored);
 		f.db.work.putLaneJob(tx, {
 			...record,
 			laneKey: laneJobIdentity(name).laneKey,
@@ -1980,7 +2084,9 @@ test("#937 disposed lanes and rootless reports permit resolution only, preservin
 	const { disposition } = await f.manager.dispose(f.params);
 	expect(await actions()).toEqual([["resolve"], ["resolve"]]);
 	const id = retainedReports[0]!.id;
-	await expect(f.manager.reports({ name, id, action: "recover" })).rejects.toMatchObject({ code: "invalid_params" });
+	await expect(f.manager.reports({ name, id, action: "recover", callerSessionId: restored })).rejects.toMatchObject({
+		code: "invalid_params",
+	});
 	await f.manager.reports({ name, id, action: "resolve", key: "report", reason: "reviewed", evidence: opRef });
 	expect(f.job(name).disposition).toEqual(disposition);
 	expect(f.job(name).retainedReports![0]!.disposition?.key).toBe("report");
