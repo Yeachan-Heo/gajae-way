@@ -1535,13 +1535,12 @@ export class BrokerSessionPort implements SessionPort {
 			const host = await this.#inspectHost(input);
 			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
 			if ((await processCommand(host.pid)).outcome !== "gone") return false;
-			const bindingStartedAt = binding.createdAt === undefined ? undefined : Date.parse(binding.createdAt);
-			return await hostWritersContained(
-				host.pid,
-				scope,
-				[binding.repo, ...(input.paths ?? [])],
-				Number.isFinite(bindingStartedAt) ? bindingStartedAt : undefined,
+			const bindingStartedAt = this.#database.bindings.ownedBindingCreatedAt(
+				input.sessionId,
+				input.repo,
+				this.#authority,
 			);
+			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])], bindingStartedAt);
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
