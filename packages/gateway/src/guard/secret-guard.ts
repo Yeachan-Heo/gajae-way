@@ -762,7 +762,11 @@ export function collectSecretValues(sources: SecretSources): Set<string> {
 		}
 	}
 	if (sources.dynamicValues) {
-		for (const value of sources.dynamicValues()) add(value);
+		try {
+			for (const value of sources.dynamicValues()) add(value);
+		} catch {
+			// A closed or unavailable backing store must not break outbound redaction.
+		}
 	}
 	return values;
 }

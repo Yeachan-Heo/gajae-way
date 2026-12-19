@@ -368,6 +368,20 @@ describe("frames", () => {
 		}
 	});
 
+	test("closed dynamic source does not break redaction", async () => {
+		const directory = tempDir("secret-guard-closed-dynamic-");
+		const store = await Store.open(join(directory, "gateway.db"));
+		const key = "discord/channel/closed-dynamic";
+		store.transaction((tx) => store.bindings.bind(tx, key, "session-a"));
+		const token = sessionPrincipalToken(store, key, 0);
+		const g = guard({ env: { OG_API_KEY: fake.opaque }, dynamicValues: () => activeSessionPrincipalTokens(store) });
+		expect(g.redact(`token ${token}`).text).toBe("token [REDACTED:known_secret]");
+		store.close();
+		g.refreshSecrets();
+		expect(() => g.redact(`token ${token} and key ${fake.opaque}`)).not.toThrow();
+		expect(g.redact(`key ${fake.opaque}`).text).toBe("key [REDACTED:known_secret]");
+	});
+
 	test("chat.message text and voiceText are redacted and the log names kinds and counts only", () => {
 		const logs: string[] = [];
 		const g = guard({ env: { OG_API_KEY: fake.opaque } }, logs);
