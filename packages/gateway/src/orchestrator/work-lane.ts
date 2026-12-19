@@ -1,5 +1,5 @@
 import { execSync } from "node:child_process";
-import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import {
@@ -17,6 +17,7 @@ import {
 	validateOriginRef,
 	WORK_PROGRESS_DEFAULT_LIMIT,
 	WORK_PROGRESS_MAX_LIMIT,
+	type WorkAnswersResult,
 	type WorkDirective,
 	type WorkDirectiveResult,
 	type WorkDisposeResult,
@@ -57,6 +58,7 @@ import {
 import type { GjcModelSelection, WorkCommonsConfig } from "../config";
 import { buildDeliveryPayload } from "../delivery/delivery";
 import { BrokerAuthorityError, type Store } from "../store";
+import { ANSWER_CHECK_MS } from "../store/groups/answers";
 import {
 	isDurablePersonaHoldReason,
 	type LaneReportRow,
@@ -96,6 +98,7 @@ import {
 } from "./lane-governor";
 import { sanitizeDiagnostic } from "./rebind";
 import { isSessionUnavailable, type SessionLiveness, type SessionPort } from "./session-port";
+import type { SessionPrincipal } from "./session-principal";
 import { SweepLimiter } from "./sweep-limiter";
 import { isRelayTransportFailure, RelayClosedError, RelayPayloadTooLargeError, type TailHandle } from "./tail-runner";
 import { readTranscriptTail } from "./transcript-tail";
@@ -375,7 +378,7 @@ function sameAuthorizationOwner(
 }
 function successorRequestFingerprint(input: WorkInput): string {
 	return createHash("sha256")
-		.update(JSON.stringify([input.text, input.model ?? null]))
+		.update(JSON.stringify([input.text, input.model ?? null, ...(input.requestId ? [input.requestId] : [])]))
 		.digest("hex");
 }
 function hasDefinitiveTerminal(runtime: WorkAttemptRuntime): boolean {
@@ -505,6 +508,7 @@ interface WorkInput {
 	resume: boolean;
 	model?: GjcModelSelection;
 	callerSessionId?: string;
+	requestId?: string;
 	successorOf?: { name: string; opRef: string; sessionId: string; acknowledgeUnresolved: true };
 }
 interface StartContext {
@@ -658,8 +662,14 @@ export class WorkLaneManager {
 		);
 	}
 
-	#prepareAttempt(runtime: WorkAttemptRuntime, record: LaneJobRecord): void {
+	#prepareAttempt(runtime: WorkAttemptRuntime, record: LaneJobRecord, requestId?: string): void {
 		this.#db.transaction((tx) => {
+			if (requestId) {
+				const owner = runtime.authorizationOwner;
+				if (owner?.kind !== "persona")
+					throw new ProtocolError("unauthorized", "request requires its conversation owner");
+				this.#db.answers.admit(tx, requestId, owner.originKey, runtime.jobId, runtime.opRef, runtime.startedAt);
+			}
 			const binding = this.#db.bindings.getSessionRecord(runtime.sessionKey);
 			const bindingMatches = binding?.sessionId === runtime.sessionId && binding.epoch === runtime.epoch;
 			this.#db.work.workAttemptPrepare(tx, runtime, record, runtime.mode === "historical" || bindingMatches);
@@ -1483,6 +1493,7 @@ export class WorkLaneManager {
 								input,
 								"start",
 								undefined,
+								undefined,
 								{ kind: "persona", originKey: key, origin: parentOrigin },
 								queuedOpRef,
 							);
@@ -1521,16 +1532,16 @@ export class WorkLaneManager {
 			if (this.#queueDrain === drain) this.#queueDrain = undefined;
 		}
 	}
-	async start(params: unknown): Promise<WorkStartResult> {
-		return this.#start(parseInput(params), "start");
+	async start(params: unknown, principal?: SessionPrincipal): Promise<WorkStartResult> {
+		return this.#start(parseInput(params), "start", undefined, principal);
 	}
-	async run(params: unknown, owner: object, signal?: AbortSignal) {
+	async run(params: unknown, owner: object, signal?: AbortSignal, principal?: SessionPrincipal) {
 		const call: RunCall = { owner, active: true };
 		const abort = () => this.#releaseRunCall(call);
 		signal?.addEventListener("abort", abort, { once: true });
 		if (signal?.aborted) abort();
 		try {
-			const started = await this.#start(parseInput(params), "run", call);
+			const started = await this.#start(parseInput(params), "run", call, principal);
 			if (!started.started) {
 				const { started: _, ...held } = started;
 				return held;
@@ -1556,12 +1567,21 @@ export class WorkLaneManager {
 		input: WorkInput,
 		mode: "start" | "run",
 		runCall?: RunCall,
+		principal?: SessionPrincipal,
 		queueParent?: WorkParent,
 		queuedOpRef?: string,
 	): Promise<WorkStartResult> {
 		this.#live();
+		let callerInput = input;
+		if (input.requestId) {
+			if (mode !== "start") invalid("requestId");
+			const owner = this.#answerOwner(input.callerSessionId, principal);
+			this.#db.answers.validateRequest(input.requestId, owner);
+			if (principal && input.callerSessionId !== principal.sessionId)
+				callerInput = { ...input, callerSessionId: principal.sessionId };
+		}
 		if (input.successorOf && mode !== "start") invalid("successorOf");
-		const caller = queueParent ?? this.#resolveCaller(input, mode);
+		const caller = queueParent ?? this.#resolveCaller(callerInput, mode);
 		const parent = mode === "start" ? caller : null;
 		const context: StartContext = {
 			parent,
@@ -2066,7 +2086,7 @@ export class WorkLaneManager {
 					pendingResteer: { ...job.completionCheck.pendingResteer, prompt: input.text },
 				},
 			};
-		this.#prepareAttempt(runtime, job);
+		this.#prepareAttempt(runtime, job, input.requestId);
 
 		if (context.runCall?.active && !this.#detachedOwners.has(context.runCall.owner)) {
 			context.runCall.opRef = opRef;
@@ -4885,6 +4905,179 @@ export class WorkLaneManager {
 		}
 	}
 
+	#answerOwner(callerSessionId: unknown, principal: SessionPrincipal | undefined): string {
+		if (!principal)
+			throw new ProtocolError("unauthorized", "requester answers require an authenticated session connection");
+		const current = this.#db.bindings.getSessionRecord(principal.originKey);
+		if (
+			!current ||
+			!current.sessionId ||
+			current.sessionId !== principal.sessionId ||
+			current.epoch !== principal.epoch
+		)
+			throw new ProtocolError("unauthorized", "authenticated session principal is no longer bound");
+		let platform: string;
+		try {
+			platform = parseOriginKey(principal.originKey).platform;
+		} catch {
+			throw new ProtocolError("unauthorized", "requester answers require a valid conversation session principal");
+		}
+		if (!PERSONA_PARENT_PLATFORMS.includes(platform))
+			throw new ProtocolError("unauthorized", "requester answers require a bound conversation caller");
+		if (callerSessionId !== undefined) {
+			if (typeof callerSessionId !== "string" || callerSessionId !== principal.sessionId)
+				throw new ProtocolError("unauthorized", "caller session does not match authenticated conversation");
+		}
+		return principal.originKey;
+	}
+
+	answers(params: unknown, principal?: SessionPrincipal): WorkAnswersResult {
+		this.#live();
+		if (!params || typeof params !== "object" || Array.isArray(params)) invalid("params");
+		const input = params as Record<string, unknown>;
+		for (const field of Object.keys(input))
+			if (!["action", "callerSessionId", "requestIds", "deliveryId", "text", "offset"].includes(field)) invalid(field);
+		const owner = this.#answerOwner(input.callerSessionId, principal);
+		const offset = input.offset ?? 0;
+		if (typeof offset !== "number" || !Number.isSafeInteger(offset) || offset < 0) invalid("offset");
+		if (input.action !== "list" && input.action !== "resolve") invalid("action");
+		if (
+			input.action === "list" &&
+			(input.text !== undefined || input.deliveryId !== undefined || input.requestIds !== undefined)
+		)
+			invalid("action");
+		let outbound: ChatMessagePayload | undefined;
+		this.#db.transaction((tx) => {
+			if (input.action === "resolve") {
+				if (
+					!Array.isArray(input.requestIds) ||
+					input.requestIds.length < 1 ||
+					input.requestIds.length > 100 ||
+					input.requestIds.some((id) => typeof id !== "string" || !id || id.length > 512)
+				)
+					invalid("requestIds");
+				const requestIds = [...new Set(input.requestIds as string[])].sort();
+				let deliveryId = input.deliveryId;
+				if (input.text !== undefined) {
+					if (
+						deliveryId !== undefined ||
+						typeof input.text !== "string" ||
+						!input.text.trim() ||
+						input.text.length > 16000 ||
+						isSilentOutput(input.text)
+					)
+						invalid("text");
+					const first = this.#db.answers.get(requestIds[0]);
+					if (!first || first.originKey !== owner)
+						throw new ProtocolError("unauthorized", "request is not owned by caller");
+					// Preserve retry identity across restarts without publishing a guessable hash of unredacted text.
+					const keyName = "requester-answer-hmac-key";
+					let key = this.#db.core.metaGet(keyName);
+					if (!key) {
+						key = randomBytes(32).toString("hex");
+						this.#db.core.metaSet(keyName, key);
+					}
+					const answerId = `requester-answer-${createHmac("sha256", key)
+						.update(JSON.stringify([owner, requestIds, input.text]))
+						.digest("hex")}`;
+					deliveryId = answerId;
+					// A retry only reconciles its durable receipt, including after receipt retention.
+					if (
+						!requestIds.every((id) => {
+							const answer = this.#db.answers.get(id);
+							return answer?.deliveryId === answerId && answer.state === "delivered";
+						})
+					) {
+						const answerOrigin = validateOriginRef(JSON.parse(first.originRefJson));
+						const payload = buildDeliveryPayload(
+							answerId,
+							answerOrigin,
+							input.text,
+							answerId,
+							answerOrigin.platform === "slack" && answerOrigin.kind === "thread"
+								? answerOrigin.conversationId
+								: undefined,
+						);
+						if (!payload) invalid("text");
+						if (
+							this.#db.outbox.enqueue(tx, {
+								deliveryId: answerId,
+								turnId: answerId,
+								originKey: first.answerOriginKey,
+								coordinatorOriginKey: owner,
+								payloadJson: JSON.stringify(payload),
+							})
+						)
+							outbound = payload;
+					}
+				}
+				if (typeof deliveryId !== "string" || !deliveryId || deliveryId.length > 512) invalid("deliveryId");
+				this.#db.answers.correlate(tx, owner, requestIds, deliveryId, this.#at());
+			}
+			this.#db.answers.reconcileConfirmed(tx);
+		});
+		// Existing server delivery callback uses the ordinary guarded connection writer and adapter chunking.
+		if (outbound) this.#options.deliverFallback?.(outbound);
+		return { answers: this.#db.answers.list(owner, offset) };
+	}
+
+	#recoverAnswers(): void {
+		const notify = new Set<string>();
+		const at = this.#at();
+		this.#db.transaction((tx) => {
+			this.#db.answers.reconcileConfirmed(tx);
+			for (const row of this.#db.answers.due(at)) {
+				const available =
+					Boolean(this.#db.bindings.getSessionRecord(row.originKey)?.sessionId) &&
+					!this.#db.inbox.hasQuarantinedNonterminalTurn(row.originKey) &&
+					!this.#db.answers.quarantined(row.requestId);
+				const previousId =
+					row.recoverySequence > 0
+						? this.#db.answers.nudgeId({ ...row, recoverySequence: row.recoverySequence - 1 })
+						: undefined;
+				// A still-pending private nudge owns this cycle; do not grow the inbox on each poll.
+				const pending = previousId && this.#db.inbox.messagePending(previousId);
+				const blocked = !available || Boolean(this.#options.personaHold?.(row.originKey));
+				const nextAction = row.deliveryId
+					? "reconcile_delivery"
+					: blocked
+						? "restore_owner"
+						: "retrieve_result_or_blocker";
+				const runtimes = row.work.map((link) => this.#db.work.workAttemptGet(link.opRef));
+				const latestProgress =
+					runtimes
+						.flatMap((runtime) => (runtime ? [runtime.settledAt ?? runtime.startedAt] : []))
+						.sort()
+						.at(-1) ?? row.lastProgressAt;
+				let recoverySequence = row.recoverySequence;
+				if (!blocked && !pending) {
+					const messageId = this.#db.answers.nudgeId(row);
+					const body = `[Requester answer still owed: ${JSON.stringify(row.requestId)}]\nPrivate coordinator recovery, not a public worker report. ${row.deliveryId ? `Reconcile delivery ${JSON.stringify(row.deliveryId)}; do not resend an ambiguous answer.` : "Retrieve the existing delegated result, or provide a concise blocker to the original requester. Do not rerun work or bypass holds."}\nWork references: ${row.work.map((link) => `${link.jobId}/${link.opRef}`).join(", ")}\nUse work answers resolve to correlate the verified answer delivery. Inbox consumption and unrelated replies do not resolve this request.`;
+					this.#db.inbox.enqueue(tx, {
+						messageId,
+						originKey: row.originKey,
+						originRefJson: row.originRefJson,
+						body,
+						receivedAt: at,
+						source: "lane_report",
+					});
+					recoverySequence++;
+					notify.add(row.originKey);
+				}
+				this.#db.answers.put(tx, {
+					...row,
+					lastProgressAt: latestProgress,
+					lastRecoveryAt: at,
+					nextCheckAt: new Date(this.#now() + ANSWER_CHECK_MS).toISOString(),
+					recoverySequence,
+					blocker: blocked ? "no_target" : row.deliveryId ? "delivery_unconfirmed" : "answer_unverified",
+					nextAction,
+				});
+			}
+		});
+		for (const owner of notify) this.#options.notifyPersona?.(owner);
+	}
+
 	/** Registers recovery work, never waits for a worker's terminal transition. */
 	recover(): Promise<void> {
 		if (this.#stopped) return Promise.resolve();
@@ -4949,6 +5142,7 @@ export class WorkLaneManager {
 		await this.#options.lanes.recoverFenceJournals();
 		if (this.#stopped) return;
 		this.#db.reconcileLaneReportSources();
+		this.#recoverAnswers();
 		for (const row of this.#db.work.laneJobRows()) {
 			if (this.#stopped) return;
 			if (!row.lane_key.startsWith("work-")) continue;
@@ -5448,7 +5642,18 @@ function laneWakeOpRef(parentName: string, reportId: string, claimSeq: number): 
 	return `gw-work-${slug}-lr-${laneReportClaimHash(reportId, claimSeq).slice(0, 24)}`;
 }
 function parseInput(params: unknown): WorkInput {
-	const inputFields = ["name", "text", "cwd", "repo", "base", "resume", "model", "callerSessionId", "successorOf"];
+	const inputFields = [
+		"name",
+		"text",
+		"cwd",
+		"repo",
+		"base",
+		"resume",
+		"model",
+		"callerSessionId",
+		"successorOf",
+		"requestId",
+	];
 	const input = params as Record<string, unknown>;
 	if (input && typeof input === "object" && !Array.isArray(input))
 		for (const field of Object.keys(input)) if (!inputFields.includes(field)) invalid(field);
@@ -5527,6 +5732,11 @@ function parseInput(params: unknown): WorkInput {
 		else invalid("model");
 	}
 	let callerSessionId: string | undefined;
+	if (
+		input.requestId !== undefined &&
+		(typeof input.requestId !== "string" || !input.requestId.trim() || input.requestId.length > 512)
+	)
+		invalid("requestId");
 	if (input.callerSessionId !== undefined) {
 		if (typeof input.callerSessionId !== "string" || !/^[A-Za-z0-9-]{1,128}$/.test(input.callerSessionId))
 			invalid("callerSessionId");
@@ -5541,6 +5751,7 @@ function parseInput(params: unknown): WorkInput {
 		resume: input.resume === true,
 		model,
 		...(callerSessionId === undefined ? {} : { callerSessionId }),
+		...(input.requestId === undefined ? {} : { requestId: input.requestId as string }),
 		...(successorOf ? { successorOf } : {}),
 	};
 }

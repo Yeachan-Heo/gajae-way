@@ -36,8 +36,10 @@ import {
 } from "../src/orchestrator/tail-runner";
 import { BrokerAuthorityError, Store } from "../src/store";
 import {
+	answerCloseAuthorityLookup,
 	attachTestBrokerOwnership,
 	createOwnedSessionFixture,
+	fakeCloseAuthority,
 	initializeTestBrokerAuthority,
 	noRelay,
 	ScriptedSessionPort,
@@ -92,7 +94,8 @@ afterEach(async () => {
 	home = "";
 });
 
-async function brokerPortFixture(cli: CliRunner, instanceId = "session-port-rebind") {
+async function brokerPortFixture(rawCli: CliRunner, instanceId = "session-port-rebind") {
+	const cli: CliRunner = async (args) => answerCloseAuthorityLookup(args) ?? (await rawCli(args));
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-rebind-"));
 	const store = await Store.open(join(home, "gateway.db"));
 	database = store;
@@ -1356,6 +1359,8 @@ test("structured nonzero session failures survive normalization at the global li
 		authority,
 		database,
 		cli: async (args) => {
+			const listed = answerCloseAuthorityLookup(args);
+			if (listed) return listed;
 			calls.push([...args]);
 			return { exitCode: 1, stdout: JSON.stringify(publicFailure), stderr: "" };
 		},
@@ -1379,6 +1384,7 @@ test("structured nonzero session failures survive normalization at the global li
 async function resumeHarness(options: {
 	originKey?: string;
 	onResume: (args: string[]) => { exitCode: number; stdout: string };
+	onClose?: (args: string[]) => { exitCode: number; stdout: string };
 	transcript?: boolean;
 }) {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
@@ -1397,6 +1403,8 @@ async function resumeHarness(options: {
 	}
 	const calls: string[][] = [];
 	const run: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		calls.push([...args]);
 		if (args.includes("inspect"))
 			return {
@@ -1415,6 +1423,10 @@ async function resumeHarness(options: {
 				}),
 				stderr: "",
 			};
+		if (args.includes("session.close")) {
+			if (!options.onClose) throw new Error(`unexpected command ${args.join(" ")}`);
+			return { ...options.onClose([...args]), stderr: "" };
+		}
 		if (args.includes("session.resume")) return { ...options.onResume([...args]), stderr: "" };
 		throw new Error(`unexpected command ${args.join(" ")}`);
 	};
@@ -1448,6 +1460,7 @@ function assertLaneLaunch(args: string[]) {
 	expect(input.unsetEnv).toEqual(expect.arrayContaining(["GH_TOKEN", "GITHUB_TOKEN"]));
 	expect(input.env.GH_CONFIG_DIR.startsWith(join(home, "lane-gh") + "/")).toBe(true);
 	expect(input.env[WORK_LANE_SCOPE_ENV]).toMatch(/^[0-9a-f]{64}$/);
+	expect(typeof input.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
 	const result = Bun.spawnSync(["/bin/sh", "-c", "gh pr merge --help"], { env: input.env });
 	expect(result.exitCode).not.toBe(0);
 	expect(result.stderr.toString()).toMatch(/merge/i);
@@ -1465,9 +1478,83 @@ test("work and persona launches on the same SDK port use distinct host environme
 	const creates = calls.filter((args) => args.includes("session.create"));
 	expect(creates).toHaveLength(2);
 	assertLaneLaunch(creates[0]!);
+	const lane = JSON.parse(creates[0]![creates[0]!.indexOf("--json-input") + 1]!);
 	const persona = JSON.parse(creates[1]![creates[1]!.indexOf("--json-input") + 1]!);
-	expect(persona.env).toBeUndefined();
-	expect(persona.unsetEnv).toBeUndefined();
+	expect(persona.env.GH_CONFIG_DIR).toBeUndefined();
+	expect(typeof persona.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	expect(persona.env.GAJAEWAY_SESSION_TOKEN).not.toBe(lane.env.GAJAEWAY_SESSION_TOKEN);
+	expect(persona.unsetEnv).toEqual([]);
+});
+
+test("reusing a pre-feature live host refreshes its principal credential via idle close and resume", async () => {
+	const h = await resumeHarness({
+		originKey: "discord/channel/c",
+		onClose: () => {
+			h.state.live = false;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+		onResume: () => {
+			h.state.live = true;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+	});
+	h.state.live = true;
+	// Simulate a host created by a pre-feature gateway that never injected the principal token.
+	database!.core.metaSet(`session_principal_delivered:${h.target.originKey}`, "0:pre-feature");
+	const target = { originKey: h.target.originKey, epoch: h.target.epoch, repo: h.repo };
+	const binding = await h.port.bind(target);
+	expect(binding.sessionId).toBe("saved-1");
+	expect(h.calls.some((args) => args.includes("session.close"))).toBe(true);
+	expect(h.resumeCalls()).toHaveLength(1);
+	const args = h.resumeCalls()[0]!;
+	const resumeInput = JSON.parse(args[args.indexOf("--json-input") + 1]!) as { env: Record<string, string> };
+	expect(typeof resumeInput.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	const before = h.calls.length;
+	await h.port.bind(target);
+	expect(h.calls.slice(before).some((call) => call.includes("session.close") || call.includes("session.resume"))).toBe(
+		false,
+	);
+});
+
+test("refusing to idle-close a pre-feature live host holds principal refresh instead of reusing it", async () => {
+	const busyRefusal = JSON.stringify({
+		schema: "gjc.command-error",
+		version: 1,
+		ok: false,
+		command: ["sdk", "session", "raw", "global"],
+		error: {
+			code: "busy",
+			category: "runtime",
+			message: "session is busy",
+			retryability: "yes",
+			outcomeCertainty: "not-applied",
+			references: [],
+		},
+		complete: true,
+	});
+	const h = await resumeHarness({
+		originKey: "discord/channel/principal-busy",
+		onClose: () => ({ exitCode: 1, stdout: busyRefusal }),
+		onResume: () => {
+			h.state.live = true;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+	});
+	h.state.live = true;
+	database!.core.metaSet(`session_principal_delivered:${h.target.originKey}`, "0:pre-feature");
+	const input = {
+		sessionId: h.target.sessionId,
+		repo: h.target.repo,
+		originKey: h.target.originKey,
+		epoch: h.target.epoch,
+	};
+	await expect(h.port.ensureSessionPrincipal(input)).rejects.toThrow(/principal refresh was refused/);
+	expect(h.resumeCalls()).toHaveLength(0);
+	expect(h.state.live).toBe(true);
+	await expect(
+		h.port.bind({ originKey: h.target.originKey, epoch: h.target.epoch, repo: h.target.repo }),
+	).rejects.toThrow(/principal refresh was refused/);
+	expect(h.resumeCalls()).toHaveLength(0);
 });
 
 test("resuming a saved work host reapplies its lane environment", async () => {
@@ -1527,12 +1614,18 @@ test("가8: resume is the global lifecycle op with the saved transcript, the bin
 		"gw-resume-saved-1-3-darwin:1790891855:142007",
 	]);
 	expect(args[8]).toBe("--json-input");
-	expect(JSON.parse(args[9]!)).toEqual({
+	const resumeInput = JSON.parse(args[9]!) as Record<string, unknown> & {
+		env: Record<string, string>;
+		unsetEnv: string[];
+	};
+	expect(resumeInput).toMatchObject({
 		sessionId: "saved-1",
 		sessionPath: h.transcript,
 		cwd: h.repo,
 		readinessTimeoutMs: 60_000,
 	});
+	expect(typeof resumeInput.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	expect(resumeInput.unsetEnv).toEqual([]);
 	expect(args).not.toContain("control");
 
 	// That host closes too: the next resume is a new attempt under a new key.
@@ -1570,9 +1663,52 @@ test("가8: an idempotency conflict reconciles a host completed by a base-versio
 			return conflict;
 		},
 	});
+	database!.core.metaDelete(`session_principal_delivered:${h.target.originKey}`);
 	await expect(h.port.resume(h.target)).resolves.toEqual(h.target);
 	expect(h.resumeCalls()).toHaveLength(1);
 	expect(h.calls.filter((args) => args.includes("inspect"))).toHaveLength(2);
+	expect(database!.core.metaGet(`session_principal_delivered:${h.target.originKey}`)).toBeUndefined();
+});
+
+test("가8: a conflict-resumed live host is refreshed for its principal before requester-answer use", async () => {
+	const conflict = {
+		exitCode: 1,
+		stdout: JSON.stringify({
+			ok: false,
+			error: { code: "idempotency_conflict", message: "idempotency key was used with a different request" },
+		}),
+	};
+	let resumes = 0;
+	const h = await resumeHarness({
+		originKey: "discord/channel/resume-conflict-refresh",
+		onClose: () => {
+			h.state.live = false;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+		onResume: () => {
+			resumes++;
+			h.state.live = true;
+			if (resumes === 1) return conflict;
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }) };
+		},
+	});
+	database!.core.metaDelete(`session_principal_delivered:${h.target.originKey}`);
+	await expect(h.port.resume(h.target)).resolves.toEqual(h.target);
+	expect(database!.core.metaGet(`session_principal_delivered:${h.target.originKey}`)).toBeUndefined();
+	await h.port.ensureSessionPrincipal({
+		sessionId: h.target.sessionId,
+		repo: h.target.repo,
+		originKey: h.target.originKey,
+		epoch: h.target.epoch,
+	});
+	expect(h.calls.some((args) => args.includes("session.close"))).toBe(true);
+	expect(h.resumeCalls()).toHaveLength(2);
+	const args = h.resumeCalls()[1]!;
+	const resumeInput = JSON.parse(args[args.indexOf("--json-input") + 1]!) as { env: Record<string, string> };
+	expect(typeof resumeInput.env.GAJAEWAY_SESSION_TOKEN).toBe("string");
+	expect(database!.core.metaGet(`session_principal_delivered:${h.target.originKey}`)).toBe(
+		`${h.target.epoch}:${h.target.sessionId}`,
+	);
 });
 
 test("가8: bind adopts a live host after a resume idempotency conflict without rotating or replacing it", async () => {
@@ -2027,6 +2163,8 @@ test("close uses the global lifecycle route: the per-session control route prohi
 	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
 	const calls: string[][] = [];
 	const run: CliRunner = async (args) => {
+		const listed = answerCloseAuthorityLookup(args);
+		if (listed) return listed;
 		calls.push([...args]);
 		if (args.includes("session.close") && args.includes("control"))
 			return {
@@ -2062,7 +2200,10 @@ test("close uses the global lifecycle route: the per-session control route prohi
 	expect(args.slice(0, 4)).toEqual(["sdk", "session", "raw", "global"]);
 	expect(args).toContain("session.close");
 	expect(args[args.indexOf("--idempotency-key") + 1]).toMatch(/^gw-close-[0-9a-f-]{36}$/);
-	expect(JSON.parse(args[args.indexOf("--json-input") + 1]!)).toEqual({ sessionId: "sdk-1" });
+	expect(JSON.parse(args[args.indexOf("--json-input") + 1]!)).toEqual({
+		sessionId: "sdk-1",
+		...fakeCloseAuthority("sdk-1"),
+	});
 });
 
 test("foreign live and saved sessions and wrong-repo owned UUIDs never reach any SDK surface", async () => {
@@ -4036,4 +4177,58 @@ test("a permanent refusal while replaying an ambiguous create keeps its original
 		sessionId: "replayed-session",
 	});
 	expect(new Set(createKeys)).toEqual(new Set([original]));
+});
+
+test("brokerPortFixture resolves close authority for bind cleanup requests", async () => {
+	const originKey = "discord/dm/fixture-close-authority";
+	const oldSessionId = "fixture-old-session";
+	const nextSessionId = "fixture-next-session";
+	const closeInputs: Array<Record<string, unknown>> = [];
+	let creates = 0;
+	const run: CliRunner = async (args) => {
+		if (args.includes("session.create")) {
+			creates++;
+			return createSuccess(creates === 1 ? oldSessionId : nextSessionId);
+		}
+		if (args.includes("session.close")) {
+			closeInputs.push(JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as Record<string, unknown>);
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+		}
+		if (args.includes("inspect"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						session: { sessionId: args.at(-1), live: true, deleted: false, locator: { cwd: "/tmp/workspace" } },
+					},
+				}),
+				stderr: "",
+			};
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const { port, repo, database } = await brokerPortFixture(run);
+	const input = { originKey, epoch: 0, repo };
+	await expect(port.bind(input)).resolves.toMatchObject({ sessionId: oldSessionId, epoch: 0 });
+
+	const authority = database.inspectBrokerAuthority().authority;
+	if (!authority) throw new Error("broker authority was not initialized");
+	const scope = JSON.stringify([originKey, 0]);
+	const prior = database.bindings.brokerOperation(authority, "session.create", scope);
+	if (prior) {
+		database.transaction((tx) =>
+			database.bindings.releaseBrokerOperation(tx, authority, "session.create", scope, prior.operationRef),
+		);
+	}
+	database.transaction((tx) => {
+		database.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-fixture-close-authority",
+			requestJson: JSON.stringify({ cwd: repo, readinessTimeoutMs: 60_000, modelId: "replacement-model" }),
+		});
+	});
+
+	await expect(port.bind(input)).resolves.toMatchObject({ sessionId: nextSessionId, epoch: 1 });
+	expect(closeInputs).toContainEqual({ sessionId: oldSessionId, ...fakeCloseAuthority(oldSessionId) });
 });
