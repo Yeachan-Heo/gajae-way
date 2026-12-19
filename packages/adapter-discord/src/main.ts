@@ -69,6 +69,7 @@ import {
 	type RecoveryDeadLetterDigest,
 	type RecoveryFailureClass,
 	RecoveryGate,
+	recordAcknowledged,
 	recordAttempt,
 	recordDeadLetter,
 	recoverConversation,
@@ -126,6 +127,8 @@ const DISCORD_MESSAGE_LIMIT = 2_000;
 const TYPING_REFRESH_MS = 7_000;
 // Hard ceiling above the gateway's 300s gjc turn timeout: a lost turn must not type forever.
 const TYPING_MAX_MS = 330_000;
+/** Bound on the in-process exactly-once thread lifecycle cache. */
+const THREAD_ORIGIN_CACHE_LIMIT = 10_000;
 const REQUIRED_INTENTS = [
 	GatewayIntentBits.Guilds,
 	GatewayIntentBits.GuildMessages,
@@ -382,15 +385,15 @@ export async function maybeCreateThreadOnMention(
 	// Only thread channel mentions: not DMs, not already in a thread, and bot must be mentioned.
 	if (origin.kind !== "channel" || !engagement.mentioned) return origin;
 	if (!(policy?.threadOnMention ?? defaultThreadOnMention)) return origin;
+	const carrier = message as unknown as {
+		startThread?: (options: { name: string; autoArchiveDuration: number }) => Promise<{ id: string }>;
+	};
+	if (typeof carrier.startThread !== "function") return origin;
 
 	try {
 		const name = deriveThreadName(message.content);
 		// discord.js: startThread() creates a thread on this message.
-		const thread = await (
-			message as unknown as {
-				startThread(options: { name: string; autoArchiveDuration: number }): Promise<{ id: string }>;
-			}
-		).startThread({
+		const thread = await carrier.startThread({
 			name: name ?? THREAD_NAME_FALLBACK,
 			autoArchiveDuration: 1440, // 24 hours
 		});
@@ -1448,7 +1451,6 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 	// The gateway serializes turns per origin, but it serializes them in arrival
 	// order, so the ordering has to be preserved here, before it hands them over.
 	const ingress = new OrderedIngress();
-	const unnamedThreads = new UnnamedThreads();
 	discord.on("messageCreate", (message) => {
 		const engagement = decideInbound(message, discord.user, config.channels);
 		if (!engagement) return;
@@ -1457,11 +1459,11 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		// forwarding content alone dropped the message without a trace.
 		const rendered = describeInboundBody(message);
 		if (rendered === "") return;
-		let origin = discordMessageOrigin(message);
-		const messageChannelId = origin.conversationId;
+		const initialOrigin = discordMessageOrigin(message);
+		const messageChannelId = initialOrigin.conversationId;
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
-		ingress.run(origin.conversationId, async () => {
+		ingress.run(initialOrigin.conversationId, async () => {
 			try {
 				await gateway.requestPrepared(
 					message.id as string,
@@ -1469,15 +1471,7 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 						const preparedImages = await prepareImages(message);
 						// Do not create a thread for an image that cannot be sent.
 						// Auto-create thread on mention in channel (Hermes-like contract).
-						void nameThreadFromMessage(message, origin, unnamedThreads);
-						origin = await maybeCreateThreadOnMention(
-							message,
-							engagement,
-							origin,
-							config.channels?.[origin.conversationId],
-							unnamedThreads,
-							config.threadOnMention,
-						);
+						const origin = await gateway.prepareThreadOrigin(message, engagement, initialOrigin);
 						// A voice message carries no text at all, so without a transcript the
 						// history shows a url and nothing about what was said. Doing this in the
 						// runtime rather than the persona is a standing owner instruction.
@@ -1821,6 +1815,9 @@ export class ReconnectingGateway {
 	readonly #inbound = new RecoveryGate();
 	/** Includes image preparation, which must not be repeated for the same inbound id. */
 	readonly #pendingPrepared = new Map<string, Promise<RecoveredSendResult>>();
+	/** Exactly-once thread create/rename result per inbound id across live and recovery. */
+	readonly #threadOrigins = new Map<string, Promise<OriginRef>>();
+	readonly #unnamedThreads = new UnnamedThreads();
 	#cursors: RecoveryCursorState | undefined;
 	#cursorLoads: Promise<void> | undefined;
 	#cursorFault: string | undefined;
@@ -2168,7 +2165,8 @@ export class ReconnectingGateway {
 									failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
 									summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
 								};
-							return this.requestRecovered(message.id, origin, text, engagement, preparedImages?.images);
+							const replyOrigin = await this.prepareThreadOrigin(message, engagement, origin);
+							return this.requestRecovered(message.id, replyOrigin, text, engagement, preparedImages?.images);
 						});
 					} catch (error) {
 						imageFailure =
@@ -2416,6 +2414,18 @@ export class ReconnectingGateway {
 		);
 	}
 
+	/**
+	 * Records a gateway-acknowledged message id durably so restart recovery can skip its
+	 * preparation. This is separate from the recovery watermark: a live ack is not evidence
+	 * that the older messages behind it were backfilled.
+	 */
+	private markAcknowledged(messageId: string): void {
+		const current = this.#cursors;
+		if (!current) return;
+		const next = recordAcknowledged(current, messageId);
+		if (next !== current) this.persist(next);
+	}
+
 	/** Serialized, fire-and-forget cursor-store write; a failed persist only widens the gap. */
 	private persist(next: RecoveryCursorState): void {
 		this.#cursors = next;
@@ -2567,6 +2577,41 @@ export class ReconnectingGateway {
 	}
 
 	/**
+	 * Runs the channel-mention thread lifecycle once per message id, shared by live and
+	 * recovery paths. A retry or duplicate reuses the first result instead of creating or
+	 * renaming a second thread.
+	 */
+	async prepareThreadOrigin(
+		message: DiscordInboundMessage,
+		engagement: EngagementContext,
+		origin: OriginRef,
+	): Promise<OriginRef> {
+		const existing = this.#threadOrigins.get(message.id);
+		if (existing) return existing;
+		const preparation = (async () => {
+			void nameThreadFromMessage(message, origin, this.#unnamedThreads);
+			return maybeCreateThreadOnMention(
+				message,
+				engagement,
+				origin,
+				this.config.channels?.[origin.conversationId],
+				this.#unnamedThreads,
+				this.config.threadOnMention,
+			);
+		})();
+		this.#threadOrigins.set(message.id, preparation);
+		if (this.#threadOrigins.size > THREAD_ORIGIN_CACHE_LIMIT) {
+			this.#threadOrigins.delete(this.#threadOrigins.keys().next().value as string);
+		}
+		try {
+			return await preparation;
+		} catch (error) {
+			if (this.#threadOrigins.get(message.id) === preparation) this.#threadOrigins.delete(message.id);
+			throw error;
+		}
+	}
+
+	/**
 	 * Inbound send whose image preparation is covered by the duplicate check.
 	 * Preparation shares the adapter's per-minute image budget, so paying for it
 	 * for an id that is already acknowledged (or in flight) starves genuinely new
@@ -2578,6 +2623,7 @@ export class ReconnectingGateway {
 		send: () => Promise<RecoveredSendResult>,
 		retryFailedPreparation = false,
 	): Promise<RecoveredSendResult> {
+		await this.ensureCursors();
 		const pendingPrepared = this.#pendingPrepared.get(messageId);
 		if (pendingPrepared) {
 			try {
@@ -2601,7 +2647,8 @@ export class ReconnectingGateway {
 				return this.requestPrepared(messageId, send);
 			}
 		}
-		if (this.#inbound.acked(messageId)) return { verdict: "duplicate" };
+		if (this.#inbound.acked(messageId) || this.#cursors?.acknowledged[messageId] !== undefined)
+			return { verdict: "duplicate" };
 		const attempt = send();
 		this.#pendingPrepared.set(messageId, attempt);
 		try {
@@ -2662,8 +2709,8 @@ export class ReconnectingGateway {
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
+		await this.ensureCursors();
 		if (origin.platform === "discord" && origin.kind === "dm") {
-			await this.ensureCursors();
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
 		let result: { engaged?: boolean; turnId?: string | null } | undefined;
@@ -2715,12 +2762,14 @@ export class ReconnectingGateway {
 			}
 		});
 		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
-		if (verdict === "acked")
+		if (verdict === "acked") {
+			this.markAcknowledged(messageId);
 			return {
 				verdict,
 				...(result?.engaged !== undefined ? { engaged: result.engaged } : {}),
 				...(result?.turnId !== undefined ? { turnId: result.turnId } : {}),
 			};
+		}
 		return { verdict, failure, summary };
 	}
 
@@ -2741,6 +2790,7 @@ export class ReconnectingGateway {
 		engagement: EngagementContext,
 		images?: readonly PromptImage[],
 	): Promise<RecoveredSendResult> {
+		await this.ensureCursors();
 		let failure: RecoveryFailureClass | undefined;
 		let summary: string | undefined;
 		let response: { engaged?: boolean; turnId?: string | null } | undefined;
@@ -2767,12 +2817,14 @@ export class ReconnectingGateway {
 				return "unavailable";
 			}
 		});
-		if (verdict === "acked")
+		if (verdict === "acked") {
+			this.markAcknowledged(messageId);
 			return {
 				verdict,
 				...(response?.engaged ? { engaged: true } : {}),
 				...(response?.turnId !== undefined ? { turnId: response.turnId } : {}),
 			};
+		}
 		if (verdict === "duplicate") return { verdict };
 		return {
 			verdict,
