@@ -5,33 +5,64 @@ function read(path: string) {
 	return readFileSync(new URL(`../${path}`, import.meta.url), "utf8");
 }
 
+type Job = {
+	needs?: string[];
+	env?: Record<string, string>;
+	"runs-on"?: string;
+	if?: string;
+	steps: { with?: { "bun-version": string } }[];
+};
+
 function workflow(name: string) {
 	return Bun.YAML.parse(read(`.github/workflows/${name}.yml`)) as {
-		on: Record<string, { branches: string[] }>;
-		jobs: { test: { steps: { with?: { "bun-version": string } }[] } };
+		on: Record<string, { branches?: string[]; "branches-ignore"?: string[] }>;
+		jobs: Record<string, Job>;
 	};
 }
 
 const main = workflow("ci");
 const dev = workflow("dev-ci");
 
+function withoutStackWiring(job: Job) {
+	const { needs: _needs, env: _env, ...gate } = job;
+	return gate;
+}
+
 test("each branch has a single push and PR matrix", () => {
 	expect(existsSync(new URL("../.github/workflows/build.yml", import.meta.url))).toBe(false);
-	for (const event of ["push", "pull_request"]) {
-		expect(main.on[event]?.branches).toEqual(["main"]);
-		expect(dev.on[event]?.branches).toEqual(["dev"]);
-	}
+	expect(main.on.push?.branches).toEqual(["main"]);
+	expect(main.on.pull_request?.branches).toEqual(["main"]);
+	expect(dev.on.push?.branches).toEqual(["dev"]);
+	// Stacked PRs target another feature branch; only main is excluded (ci.yml).
+	expect(dev.on.pull_request?.["branches-ignore"]).toEqual(["main"]);
 });
 
 test("dev and main use identical runners and gates", () => {
-	expect(dev.jobs).toEqual(main.jobs);
+	expect(dev.jobs.test).toBeDefined();
+	expect(dev.jobs["docker-image"]).toBeDefined();
+	expect(withoutStackWiring(dev.jobs.test)).toEqual(main.jobs.test);
+	expect(withoutStackWiring(dev.jobs["docker-image"])).toEqual(main.jobs["docker-image"]);
+});
+
+test("dev CI resolves stacked PRs against dev and exposes a stable integration gate", () => {
+	expect(dev.jobs.test.needs).toEqual(["resolve-effective-base"]);
+	expect(dev.jobs["docker-image"].needs).toEqual(["resolve-effective-base"]);
+	expect(dev.jobs["resolve-effective-base"]).toBeDefined();
+	const gate = dev.jobs["integration-gate"];
+	expect(gate).toBeDefined();
+	expect(gate.needs).toEqual(["resolve-effective-base", "test", "docker-image"]);
+	// Title/body-only edits must not skip the required gate: a skipped required
+	// job is reported as success even when dependency validation failed.
+	expect(gate.if).toContain("always()");
+	expect(gate.if).not.toContain("edited");
+	expect(gate.if).not.toContain("changes");
 });
 
 test("local CI reads the repository Bun pin from an active workflow", () => {
 	const script = read("scripts/ci-local.sh");
 	const name = script.match(/expected_bun=.*\.github\/workflows\/([\w-]+)\.yml/)?.[1];
 	if (!name) throw new Error("Missing local workflow pin source");
-	const steps = workflow(name).jobs.test.steps;
+	const steps = workflow(name).jobs.test?.steps ?? [];
 	const pin = steps.find((step) => step.with?.["bun-version"])?.with?.["bun-version"];
 	expect(`bun@${pin}`).toBe(JSON.parse(read("package.json")).packageManager);
 });
