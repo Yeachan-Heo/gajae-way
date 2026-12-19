@@ -1462,48 +1462,48 @@ export async function startDiscordAdapter(config: LoadedDiscordAdapterConfig): P
 		const receivedAt =
 			typeof message.createdTimestamp === "number" ? new Date(message.createdTimestamp).toISOString() : undefined;
 		ingress.run(origin.conversationId, async () => {
-			let preparedImages: { readonly images: PromptImage[] };
 			try {
-				preparedImages = await prepareImages(message);
+				await gateway.requestPrepared(
+					message.id as string,
+					async () => {
+						const preparedImages = await prepareImages(message);
+						// Do not create a thread for an image that cannot be sent.
+						// Auto-create thread on mention in channel (Hermes-like contract).
+						void nameThreadFromMessage(message, origin, unnamedThreads);
+						origin = await maybeCreateThreadOnMention(
+							message,
+							engagement,
+							origin,
+							config.channels?.[origin.conversationId],
+							unnamedThreads,
+							config.threadOnMention,
+						);
+						// A voice message carries no text at all, so without a transcript the
+						// history shows a url and nothing about what was said. Doing this in the
+						// runtime rather than the persona is a standing owner instruction.
+						const body = withTranscript(rendered, await transcribeIfVoice(message, config.voice));
+						// The modality of the question decides the modality of the answer: a
+						// spoken message is answered in voice and text both, without the
+						// persona having to ask for it.
+						const spoken = firstVoiceMessage(message) !== undefined;
+						return gateway.requestInboundResult(
+							message.id as string,
+							origin,
+							body,
+							engagement,
+							receivedAt,
+							spoken,
+							messageChannelId,
+							preparedImages.images,
+						);
+					},
+					true,
+				);
 			} catch {
 				// The shared helper sanitizes its failure; omit its details here as a
 				// final guard against a signed CDN URL reaching logs. No text fallback.
 				console.error(`Discord image preparation failed message=${message.id}; no chat.send was issued.`);
-				return;
 			}
-			// Do not create a thread for an image that cannot be sent.
-			// Auto-create thread on mention in channel (Hermes-like contract).
-			void nameThreadFromMessage(message, origin, unnamedThreads);
-			origin = await maybeCreateThreadOnMention(
-				message,
-				engagement,
-				origin,
-				config.channels?.[origin.conversationId],
-				unnamedThreads,
-				config.threadOnMention,
-			);
-			// A voice message carries no text at all, so without a transcript the
-			// history shows a url and nothing about what was said. Doing this in the
-			// runtime rather than the persona is a standing owner instruction.
-			const body = withTranscript(rendered, await transcribeIfVoice(message, config.voice));
-			// The modality of the question decides the modality of the answer: a
-			// spoken message is answered in voice and text both, without the
-			// persona having to ask for it.
-			const spoken = firstVoiceMessage(message) !== undefined;
-			if (preparedImages.images.length === 0) {
-				gateway.sendInbound(message.id as string, origin, body, engagement, receivedAt, spoken, messageChannelId);
-				return;
-			}
-			await gateway.requestInbound(
-				message.id as string,
-				origin,
-				body,
-				engagement,
-				receivedAt,
-				spoken,
-				messageChannelId,
-				preparedImages.images,
-			);
 		});
 	});
 	// An edit is an update of a message the persona may already have read, not a
@@ -1819,6 +1819,8 @@ export class ReconnectingGateway {
 	#deliveryOff: (() => void) | undefined;
 	#progressOff: (() => void) | undefined;
 	readonly #inbound = new RecoveryGate();
+	/** Includes image preparation, which must not be repeated for the same inbound id. */
+	readonly #pendingPrepared = new Map<string, Promise<RecoveredSendResult>>();
 	#cursors: RecoveryCursorState | undefined;
 	#cursorLoads: Promise<void> | undefined;
 	#cursorFault: string | undefined;
@@ -2152,27 +2154,34 @@ export class ReconnectingGateway {
 				let failure: RecoveryFailureClass = "write-path-unknown";
 				let summary = "unclassified chat.send failure";
 				for (let attempt = 1; attempt <= RECOVERY_MAX_ATTEMPTS; attempt++) {
-					if (!preparationDone && imageFailure?.disposition !== "terminal") {
-						try {
-							preparedImages = await this.prepareImages(message);
-							imageFailure = undefined;
-							preparationDone = true;
-						} catch (error) {
-							imageFailure =
-								error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
-							console.error(
-								`Discord recovery image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
-							);
-						}
-					}
-					const result = imageFailure
-						? {
-								verdict: "unavailable" as const,
-								failure:
-									imageFailure.disposition === "terminal" ? ("terminal-message" as const) : ("retryable" as const),
-								summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+					let result: RecoveredSendResult;
+					try {
+						result = await this.requestPrepared(message.id, async () => {
+							if (!preparationDone && imageFailure?.disposition !== "terminal") {
+								preparedImages = await this.prepareImages(message);
+								imageFailure = undefined;
+								preparationDone = true;
 							}
-						: await this.requestRecovered(message.id, origin, text, engagement, preparedImages?.images);
+							if (imageFailure)
+								return {
+									verdict: "unavailable",
+									failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
+									summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+								};
+							return this.requestRecovered(message.id, origin, text, engagement, preparedImages?.images);
+						});
+					} catch (error) {
+						imageFailure =
+							error instanceof DiscordImagePreparationError ? error : new DiscordImagePreparationError("retryable");
+						console.error(
+							`Discord recovery image preparation ${imageFailure.disposition} failure message=${message.id}; no text-only send will be attempted.`,
+						);
+						result = {
+							verdict: "unavailable",
+							failure: imageFailure.disposition === "terminal" ? "terminal-message" : "retryable",
+							summary: imageFailure.disposition === "terminal" ? "image input rejected" : "image download failed",
+						};
+					}
 					if (result.verdict !== "unavailable") {
 						this.forgetAttempts(message.id);
 						return result.verdict;
@@ -2557,6 +2566,51 @@ export class ReconnectingGateway {
 		return result.choices;
 	}
 
+	/**
+	 * Inbound send whose image preparation is covered by the duplicate check.
+	 * Preparation shares the adapter's per-minute image budget, so paying for it
+	 * for an id that is already acknowledged (or in flight) starves genuinely new
+	 * images behind work whose only outcome can be "duplicate". The dedupe must
+	 * therefore happen before `send` runs, never inside it.
+	 */
+	async requestPrepared(
+		messageId: string,
+		send: () => Promise<RecoveredSendResult>,
+		retryFailedPreparation = false,
+	): Promise<RecoveredSendResult> {
+		const pendingPrepared = this.#pendingPrepared.get(messageId);
+		if (pendingPrepared) {
+			try {
+				const shared = await pendingPrepared;
+				return shared.verdict === "unavailable" ? shared : { verdict: "duplicate" };
+			} catch (error) {
+				if (this.#pendingPrepared.get(messageId) === pendingPrepared) this.#pendingPrepared.delete(messageId);
+				if (!retryFailedPreparation) throw error;
+				return this.requestPrepared(messageId, send);
+			}
+		}
+		const pendingSend = this.#inbound.pending(messageId);
+		if (pendingSend) {
+			try {
+				const shared = await pendingSend;
+				return shared === "unavailable"
+					? { verdict: "unavailable", failure: "write-path-unknown", summary: "joined an in-flight send" }
+					: { verdict: "duplicate" };
+			} catch (error) {
+				if (!retryFailedPreparation) throw error;
+				return this.requestPrepared(messageId, send);
+			}
+		}
+		if (this.#inbound.acked(messageId)) return { verdict: "duplicate" };
+		const attempt = send();
+		this.#pendingPrepared.set(messageId, attempt);
+		try {
+			return await attempt;
+		} finally {
+			if (this.#pendingPrepared.get(messageId) === attempt) this.#pendingPrepared.delete(messageId);
+		}
+	}
+
 	/** Like sendInbound but reports the gateway's engagement decision to the caller. */
 	async requestInbound(
 		messageId: string,
@@ -2574,15 +2628,55 @@ export class ReconnectingGateway {
 		messageChannelId?: string,
 		images?: readonly PromptImage[],
 	): Promise<{ engaged?: boolean; turnId?: string | null } | undefined> {
+		const sent = await this.requestInboundResult(
+			messageId,
+			origin,
+			text,
+			engagement,
+			receivedAt,
+			voice,
+			messageChannelId,
+			images,
+		);
+		if (sent.verdict !== "acked") return undefined;
+		return {
+			...(sent.engaged !== undefined ? { engaged: sent.engaged } : {}),
+			...(sent.turnId !== undefined ? { turnId: sent.turnId } : {}),
+		};
+	}
+
+	/** Live chat.send with the recovery-facing verdict, used inside requestPrepared. */
+	async requestInboundResult(
+		messageId: string,
+		origin: OriginRef,
+		text: string,
+		engagement: EngagementContext,
+		receivedAt?: string,
+		/** The message was spoken, so the reply is owed in both modalities. */
+		voice?: boolean,
+		/**
+		 * Channel the message itself lives in, when it differs from the reply
+		 * conversation: a channel mention that opened a thread is answered in the
+		 * thread, but its presence markers belong on the message in the parent.
+		 */
+		messageChannelId?: string,
+		images?: readonly PromptImage[],
+	): Promise<RecoveredSendResult> {
 		if (origin.platform === "discord" && origin.kind === "dm") {
 			await this.ensureCursors();
 			if (this.#cursors) this.persist(rememberKnownDm(this.#cursors, origin.conversationId, Date.now()));
 		}
 		let result: { engaged?: boolean; turnId?: string | null } | undefined;
+		let own = false;
+		let failure: RecoveryFailureClass = "write-path-unknown";
+		let summary = "unclassified chat.send failure";
 		const verdict = await this.#inbound.join(messageId, async () => {
+			own = true;
 			const client = this.#client;
 			if (!client) {
 				this.scheduleReconnect();
+				failure = "retryable";
+				summary = "gateway link not connected";
 				return "unavailable";
 			}
 			try {
@@ -2615,10 +2709,19 @@ export class ReconnectingGateway {
 					`Discord chat.send failed message=${messageId} channel=${origin.conversationId}: ${summarizeRecoveryFailure(error)}; left for recovery.`,
 				);
 				this.scheduleReconnect();
+				failure = classifyRecoveryFailure(error);
+				summary = summarizeRecoveryFailure(error);
 				return "unavailable";
 			}
 		});
-		return verdict === "acked" ? result : undefined;
+		if (verdict === "duplicate" || (verdict === "acked" && !own)) return { verdict: "duplicate" };
+		if (verdict === "acked")
+			return {
+				verdict,
+				...(result?.engaged !== undefined ? { engaged: result.engaged } : {}),
+				...(result?.turnId !== undefined ? { turnId: result.turnId } : {}),
+			};
+		return { verdict, failure, summary };
 	}
 
 	/**

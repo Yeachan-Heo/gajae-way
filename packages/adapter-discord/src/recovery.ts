@@ -160,6 +160,11 @@ export class RecoveryGate {
 		return this.#acked.has(messageId);
 	}
 
+	/** The in-flight attempt for this id, or undefined; lets callers join before extra work. */
+	pending(messageId: string): Promise<RecoveryGateResult> | undefined {
+		return this.#pending.get(messageId);
+	}
+
 	/** Bounded memory: forget acked ids beyond the limit (least-recently added first). */
 	forgetBeyond(limit: number): void {
 		while (this.#acked.size > limit) this.#acked.delete(this.#acked.values().next().value as string);

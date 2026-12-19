@@ -2,7 +2,12 @@ import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DiscordImagePreparationError, type prepareDiscordImages } from "../src/attachments";
+import { ImagePreparationBudget } from "@gajae-gateway/images";
+import {
+	createDiscordImagePreparer,
+	DiscordImagePreparationError,
+	type prepareDiscordImages,
+} from "../src/attachments";
 import type { DiscordInboundMessage } from "../src/main";
 import { decideInbound, describeMessageEdit, LruSet, monitorFailureDecision, ReconnectingGateway } from "../src/main";
 import {
@@ -1172,6 +1177,183 @@ test("transient image download failures keep recovery retryable without dispatch
 	expect(state.deadLetters).toEqual([]);
 	expect(state.recoveredThrough["channel-1"]).toBe(priorWatermark);
 	expect(gateway.recoveryRetryPending).toBe(true);
+});
+
+test("recovery advances past a live-delivered image without preparing it again", async () => {
+	const cursorPath = join(home, "image-live-duplicate", "recovery-cursor.json");
+	const budget = new ImagePreparationBudget();
+	let downloads = 0;
+	let prepares = 0;
+	const basePreparer = createDiscordImagePreparer(budget);
+	const ports = {
+		download: async () => {
+			downloads++;
+			return Uint8Array.of(1);
+		},
+		prepare: async () => ({ images: [{ data: "AQ==", mimeType: "image/jpeg" as const }] }),
+	};
+	const prepareImages = (inbound: Parameters<typeof basePreparer>[0]) => {
+		prepares++;
+		return basePreparer(inbound, ports);
+	};
+	const inbound = message(snowflakeFromTimestamp(Date.now() - 60_000), {
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo" }],
+	});
+	const sends: string[] = [];
+	const gateway = wiredGateway(
+		fakeChannel([inbound]),
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") sends.push((params as { messageId: string }).messageId);
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		prepareImages,
+	);
+	// Live ingress prepares under the shared budget and records the id as acked.
+	const live = await gateway.requestPrepared(
+		inbound.id,
+		async () => {
+			const prepared = await prepareImages(inbound);
+			return gateway.requestRecovered(
+				inbound.id,
+				channelOrigin,
+				inbound.content,
+				{ mentioned: true } as never,
+				prepared.images,
+			);
+		},
+		true,
+	);
+	expect(live.verdict).toBe("acked");
+	expect(prepares).toBe(1);
+	expect(downloads).toBe(1);
+	// Recovery re-walks the same id from the bootstrap window: the duplicate check
+	// runs before preparing, so no second download or budget slot is spent.
+	await gateway.recoverMissedMessages();
+	expect(prepares).toBe(1);
+	expect(downloads).toBe(1);
+	expect(sends).toEqual([inbound.id]);
+	expect((await loadRecoveryCursors(cursorPath)).recoveredThrough["channel-1"]).toBe(inbound.id);
+});
+
+test("recovery skips preparing acked image ids so the shared budget still admits new images", async () => {
+	const cursorPath = join(home, "image-budget-duplicates", "recovery-cursor.json");
+	const budget = new ImagePreparationBudget();
+	let downloads = 0;
+	let prepares = 0;
+	const basePreparer = createDiscordImagePreparer(budget);
+	const ports = {
+		download: async () => {
+			downloads++;
+			return Uint8Array.of(1);
+		},
+		prepare: async () => ({ images: [{ data: "AQ==", mimeType: "image/jpeg" as const }] }),
+	};
+	const prepareImages = (inbound: Parameters<typeof basePreparer>[0]) => {
+		prepares++;
+		return basePreparer(inbound, ports);
+	};
+	const base = Date.now() - 60 * 60 * 1000;
+	const acked = Array.from({ length: 8 }, (_, index) =>
+		message(snowflakeFromTimestamp(base + index * 1_000), {
+			attachments: [{ name: "photo.png", contentType: "image/png", url: `https://cdn.discordapp.com/old-${index}` }],
+		}),
+	);
+	const fresh = message(snowflakeFromTimestamp(base + 9_000), {
+		attachments: [{ name: "new.png", contentType: "image/png", url: "https://cdn.discordapp.com/new" }],
+	});
+	const sends: string[] = [];
+	const gateway = wiredGateway(
+		fakeChannel([...acked, fresh]),
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") sends.push((params as { messageId: string }).messageId);
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		prepareImages,
+	);
+	// Eight ids already acknowledged before this recovery pass would fill every
+	// per-minute budget slot if recovery prepared them again.
+	for (const item of acked)
+		await gateway.requestRecovered(item.id, channelOrigin, item.content, { mentioned: true } as never);
+	sends.length = 0;
+	await gateway.recoverMissedMessages();
+	expect(prepares).toBe(1);
+	expect(downloads).toBe(1);
+	expect(sends).toEqual([fresh.id]);
+	expect((await loadRecoveryCursors(cursorPath)).recoveredThrough["channel-1"]).toBe(fresh.id);
+});
+
+test("live and recovery share one in-flight image preparation for the same id", async () => {
+	const cursorPath = join(home, "image-shared-preparation", "recovery-cursor.json");
+	let release!: () => void;
+	const held = new Promise<void>((resolve) => {
+		release = resolve;
+	});
+	let started!: () => void;
+	const downloading = new Promise<void>((resolve) => {
+		started = resolve;
+	});
+	let prepares = 0;
+	const prepareImages: typeof prepareDiscordImages = async () => {
+		prepares++;
+		started();
+		await held;
+		return { images: [{ data: "AQ==", mimeType: "image/jpeg" }] };
+	};
+	const inbound = message(snowflakeFromTimestamp(Date.now() - 60_000), {
+		attachments: [{ name: "photo.png", contentType: "image/png", url: "https://cdn.discordapp.com/photo" }],
+	});
+	const sends: string[] = [];
+	const gateway = wiredGateway(
+		fakeChannel([inbound]),
+		{
+			request: async (verb, params) => {
+				if (verb === "chat.send") sends.push((params as { messageId: string }).messageId);
+				return { engaged: false };
+			},
+		},
+		cursorPath,
+		undefined,
+		() => bot,
+		prepareImages,
+	);
+	try {
+		const recovery = gateway.recoverMissedMessages();
+		await downloading;
+		const live = gateway.requestPrepared(
+			inbound.id,
+			async () => {
+				const prepared = await prepareImages(inbound);
+				return gateway.requestRecovered(
+					inbound.id,
+					channelOrigin,
+					inbound.content,
+					{ mentioned: true } as never,
+					prepared.images,
+				);
+			},
+			true,
+		);
+		expect(prepares).toBe(1);
+		expect(sends).toEqual([]);
+		release();
+		expect((await live).verdict).toBe("duplicate");
+		await recovery;
+		expect(prepares).toBe(1);
+		expect(sends).toEqual([inbound.id]);
+		expect((await loadRecoveryCursors(cursorPath)).recoveredThrough["channel-1"]).toBe(inbound.id);
+	} finally {
+		release();
+	}
 });
 
 test("a recovered image is forwarded without an extra chat post", async () => {
