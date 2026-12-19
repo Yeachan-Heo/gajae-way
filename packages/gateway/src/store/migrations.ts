@@ -9,7 +9,7 @@ export type MigrationStatement<T> = Omit<ReturnType<Database["query"]>, "all" | 
 	all(...params: SQLQueryBindings[]): T[];
 	get(...params: SQLQueryBindings[]): T | null;
 };
-export const LATEST_SCHEMA_VERSION = 56;
+export const LATEST_SCHEMA_VERSION = 61;
 
 export interface MigrationHost {
 	readonly database: {
@@ -1262,22 +1262,6 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			);
 			if (!columns.has("session_origin_key"))
 				host.database.execute("ALTER TABLE monitor_events ADD COLUMN session_origin_key TEXT");
-			// Operator retry starts a fresh dispatch budget. Track its generation on the
-			// event and stamp each failure row with the generation it consumed, so
-			// upgrade compensation never attributes a pre-retry shutdown row to the
-			// current budget. Legacy failure rows remain NULL (unknown provenance).
-			if (!columns.has("retry_budget_generation"))
-				host.database.execute(
-					"ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0",
-				);
-			const failureColumns = new Set(
-				host.database
-					.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
-					.all()
-					.map((row) => row.name),
-			);
-			if (!failureColumns.has("retry_budget_generation"))
-				host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
 			host.database.execute(
 				"CREATE INDEX IF NOT EXISTS broker_operations_pending_session_create_scope ON broker_operations(scope) WHERE operation = 'session.create' AND state = 'pending'",
 			);
@@ -1319,6 +1303,35 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 			host.database
 				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
 				.run(56, new Date().toISOString());
+		});
+	}
+	if (current < 61) {
+		host.withTransaction(() => {
+			const columns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_events)")
+					.all()
+					.map((row) => row.name),
+			);
+			// Operator retry starts a fresh dispatch budget. Track its generation on the
+			// event and stamp each failure row with the generation it consumed, so
+			// upgrade compensation never attributes a pre-retry shutdown row to the
+			// current budget. Legacy failure rows remain NULL (unknown provenance).
+			if (!columns.has("retry_budget_generation"))
+				host.database.execute(
+					"ALTER TABLE monitor_events ADD COLUMN retry_budget_generation INTEGER NOT NULL DEFAULT 0",
+				);
+			const failureColumns = new Set(
+				host.database
+					.statement<{ name: string }>("PRAGMA table_info(monitor_failures)")
+					.all()
+					.map((row) => row.name),
+			);
+			if (!failureColumns.has("retry_budget_generation"))
+				host.database.execute("ALTER TABLE monitor_failures ADD COLUMN retry_budget_generation INTEGER");
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(61, new Date().toISOString());
 		});
 	}
 }

@@ -725,7 +725,7 @@ test("a database that recorded migration 25 before the AGENTS.md columns were ad
 	}
 });
 
-test("migrations 46, 47, and 56 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
+test("migrations 46, 47, 56, and 61 are idempotent when a partially upgraded database already has their columns and index (PR #781)", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-migration-monitor-epoch-partial-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -786,11 +786,11 @@ test("migrations 46, 47, and 56 are idempotent when a partially upgraded databas
 		const versions = new Database(path, { readonly: true });
 		const recorded = versions
 			.query<{ version: number }, []>(
-				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56) ORDER BY version",
+				"SELECT version FROM schema_migrations WHERE version IN (46, 47, 55, 56, 61) ORDER BY version",
 			)
 			.all();
 		versions.close();
-		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }]);
+		expect(recorded).toEqual([{ version: 46 }, { version: 47 }, { version: 55 }, { version: 56 }, { version: 61 }]);
 	} finally {
 		await rm(directory, { recursive: true, force: true });
 	}
@@ -837,7 +837,7 @@ test("a publication-only schema-47 database upgrades through the merged change-o
 	}
 });
 
-test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 56", async () => {
+test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema 61", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v55-collision-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -862,6 +862,44 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 			expect(
 				after.query("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'recall_snippets_dedupe_key'").get(),
 			).toBeTruthy();
+		} finally {
+			after.close();
+		}
+	} finally {
+		await rm(directory, { recursive: true, force: true });
+	}
+});
+
+test("a dev schema-56 database upgrades to schema 61 and gains retry budget generation columns", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-collision-"));
+	const path = join(directory, "gateway.db");
+	try {
+		const fresh = await Store.open(path);
+		fresh.close();
+		const raw = new Database(path);
+		try {
+			raw.exec(
+				"ALTER TABLE monitor_events DROP COLUMN retry_budget_generation; ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation; DELETE FROM schema_migrations WHERE version > 56;",
+			);
+			expect(raw.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations").get()?.v).toBe(56);
+		} finally {
+			raw.close();
+		}
+		const upgraded = await Store.open(path);
+		expect(upgraded.schemaVersion).toBe(61);
+		upgraded.close();
+		const after = new Database(path, { readonly: true });
+		try {
+			for (const table of ["monitor_events", "monitor_failures"]) {
+				expect(
+					after.query(`SELECT 1 FROM pragma_table_info('${table}') WHERE name = 'retry_budget_generation'`).get(),
+				).toBeTruthy();
+			}
+			expect(
+				after
+					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version")
+					.all(),
+			).toEqual([{ version: 56 }, { version: 61 }]);
 		} finally {
 			after.close();
 		}

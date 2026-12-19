@@ -156,6 +156,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[54],
 			[55],
 			[56],
+			[61],
 		]);
 	} finally {
 		missing.close();
@@ -173,8 +174,8 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			{ id: 1, origin_key: "origin", origin_ref_json: "{}", text: "kept", at: "now", dedupe_key: null },
 		]);
 		expect(
-			existing.query("SELECT version FROM schema_migrations WHERE version IN (55, 56) ORDER BY version").values(),
-		).toEqual([[55], [56]]);
+			existing.query("SELECT version FROM schema_migrations WHERE version IN (55, 56, 61) ORDER BY version").values(),
+		).toEqual([[55], [56], [61]]);
 	} finally {
 		existing.close();
 	}
