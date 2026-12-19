@@ -4,7 +4,12 @@ import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from "no
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type CliRunner, GjcCliError } from "@gajae-gateway/subsession";
-import { GjcCommandQueueTimeoutError, isBrokerUnavailable, isCliQueueTimeout } from "../src/orchestrator/broker";
+import {
+	GjcCliUnavailableError,
+	GjcCommandQueueTimeoutError,
+	isBrokerUnavailable,
+	isCliQueueTimeout,
+} from "../src/orchestrator/broker";
 import { isDefinitiveSteerRejection } from "../src/orchestrator/persona-session";
 import {
 	BrokerSessionPort,
@@ -18,6 +23,7 @@ import {
 	SessionBusyStalledError,
 	SessionContractError,
 	SessionCreateHeldError,
+	SessionReadinessTimeoutError,
 	SessionRequestTimeoutError,
 } from "../src/orchestrator/session-port";
 import {
@@ -87,19 +93,357 @@ afterEach(async () => {
 
 async function brokerPortFixture(cli: CliRunner, instanceId = "session-port-rebind") {
 	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-rebind-"));
-	database = await Store.open(join(home, "gateway.db"));
+	const store = await Store.open(join(home, "gateway.db"));
+	database = store;
 	const agentDir = join(home, "agent");
-	const authority = initializeTestBrokerAuthority(database, agentDir);
+	const authority = initializeTestBrokerAuthority(store, agentDir);
 	const repo = join(home, "workspace");
 	const port = new BrokerSessionPort({
 		gatewayHome: home,
 		authority,
-		database,
+		database: store,
 		cli,
 		tailRunner: new TailRunner({ stream: noRelay, repo }),
 		sleep: async () => {},
 	});
-	return { port, repo, database, agentDir };
+	return { port, repo, database: store, agentDir, authority };
+}
+
+for (const state of ["not_live", "session_unavailable"] as const) {
+	test(`session indexing deadline returns a typed readiness timeout for ${state} and retains its pending create`, async () => {
+		let clock = 0;
+		let creates = 0;
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) {
+				creates++;
+				return createSuccess("cold-session");
+			}
+			if (args.includes("inspect"))
+				return state === "session_unavailable"
+					? createFailure(state, "not indexed")
+					: {
+							exitCode: 0,
+							stdout: JSON.stringify({ ok: true, result: { session: { sessionId: "cold-session", live: false } } }),
+							stderr: "",
+						};
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const { database, repo, authority } = await brokerPortFixture(run);
+		const port = new BrokerSessionPort({
+			database,
+			authority,
+			cli: run,
+			tailRunner: new TailRunner({ stream: noRelay, repo }),
+			now: () => clock,
+			sleep: async () => {
+				clock += 60_000;
+			},
+		});
+		const input = { originKey: "readiness-deadline", epoch: 0, repo };
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const error = await port.bind(input).catch((error: unknown) => error);
+			expect(error).toBeInstanceOf(SessionReadinessTimeoutError);
+			expect(error).toMatchObject({ name: "SessionReadinessTimeoutError", sessionId: "cold-session", lastCode: state });
+			expect(port.hasPendingSessionCreate(input)).toBe(true);
+			expect(database.bindings.getSessionRecord(input.originKey)).toEqual({ sessionId: "cold-session", epoch: 0 });
+		}
+		expect(creates).toBe(1);
+		expect(clock).toBe(120_000);
+	});
+}
+
+for (const failure of [
+	new GjcCliUnavailableError("broker unavailable"),
+	new GjcCommandQueueTimeoutError(100),
+	new BrokerAuthorityError("unowned_session"),
+]) {
+	test(`session indexing preserves ${failure.constructor.name} instead of reporting a readiness deadline`, async () => {
+		const run: CliRunner = async (args) => {
+			if (args.includes("session.create")) return createSuccess("cold-session");
+			if (args.includes("inspect")) throw failure;
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		};
+		const { port, repo } = await brokerPortFixture(run);
+		const input = { originKey: "readiness-exclusion", epoch: 0, repo };
+		const error = await port.bind(input).catch((error: unknown) => error);
+		expect(error).toBe(failure);
+		expect(error).not.toBeInstanceOf(SessionReadinessTimeoutError);
+		expect(port.hasPendingSessionCreate(input)).toBe(true);
+	});
+}
+
+test("pending session.create observation is scoped to its origin and epoch", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-pending-session-create-"));
+	const store = await Store.open(join(home, "gateway.db"));
+	database = store;
+	const agentDir = join(home, "agent");
+	const authority = initializeTestBrokerAuthority(store, agentDir);
+	const repo = join(home, "workspace");
+	const port = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async () => {
+			throw new Error("the journal query must not invoke the broker CLI");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	const originKey = "discord/dm/pending-create";
+	const scope = JSON.stringify([originKey, 7]);
+	store.transaction((tx) =>
+		store.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-test-pending-create",
+			requestJson: JSON.stringify({ cwd: repo }),
+		}),
+	);
+
+	expect(port.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(true);
+	expect(port.hasPendingSessionCreate({ originKey, epoch: 8 })).toBe(false);
+	expect(port.hasPendingSessionCreate({ originKey: `${originKey}-other`, epoch: 7 })).toBe(false);
+	const createdAt = store.bindings.pendingSessionCreateCreatedAt(authority, scope);
+	if (createdAt === undefined) throw new Error("pending create timestamp was not recorded");
+	const readinessExpiredPort = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async () => {
+			throw new Error("the readiness query must not invoke the broker CLI");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => createdAt + 60_001,
+	});
+	const readinessBudgetPort = new BrokerSessionPort({
+		database: store,
+		authority,
+		cli: async () => {
+			throw new Error("the readiness query must not invoke the broker CLI");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+		now: () => createdAt + 60_000,
+	});
+	expect(readinessExpiredPort.pendingSessionCreateExceededReadiness({ originKey, epoch: 7 })).toBe(true);
+	expect(readinessBudgetPort.pendingSessionCreateExceededReadiness({ originKey, epoch: 7 })).toBe(false);
+});
+
+test("pending session.create observation excludes retained intents from a previous authority", async () => {
+	const { port, repo, database, authority } = await brokerPortFixture(async () => {
+		throw new Error("the journal query must not invoke the broker CLI");
+	});
+	const originKey = "discord/dm/pending-create-authority";
+	const scope = JSON.stringify([originKey, 7]);
+	database.transaction((tx) =>
+		database.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-old-authority-create",
+			requestJson: JSON.stringify({ cwd: repo }),
+		}),
+	);
+	expect(port.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(true);
+	const targetAuthority = { ...authority, identity: "replacement-authority" };
+	database.transaction((tx) =>
+		database.bindings.cutoverBrokerAuthority(tx, {
+			expectedAuthority: authority,
+			targetAuthority,
+			evidence: "pending create observation regression",
+		}),
+	);
+	const activePort = new BrokerSessionPort({
+		database,
+		authority: targetAuthority,
+		cli: async () => {
+			throw new Error("the journal query must not invoke the broker CLI");
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	expect(database.bindings.brokerOperation(authority, "session.create", scope)).toMatchObject({ state: "pending" });
+	expect(database.bindings.hasPendingSessionCreate(scope)).toBe(false);
+	expect(activePort.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(false);
+	expect(() => port.hasPendingSessionCreate({ originKey, epoch: 7 })).toThrow(BrokerAuthorityError);
+	database.transaction((tx) =>
+		database.bindings.beginBrokerOperation(tx, targetAuthority, {
+			operation: "session.create",
+			scope,
+			operationRef: "gw-active-authority-create",
+			requestJson: JSON.stringify({ cwd: repo }),
+		}),
+	);
+	expect(database.bindings.hasPendingSessionCreate(scope)).toBe(true);
+	expect(activePort.hasPendingSessionCreate({ originKey, epoch: 7 })).toBe(true);
+});
+
+test("retired-create reconciliation queries pending scopes instead of scanning every prior epoch", async () => {
+	const originKey = "discord/dm/bounded-retired-create-reconciliation";
+	const epoch = 1_000;
+	const sessionId = "fresh-bounded-reconciliation-session";
+	const { port, repo, database } = await brokerPortFixture(async (args) => {
+		if (args.includes("session.create")) return createSuccess(sessionId);
+		if (args.includes("inspect"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: { session: { sessionId, live: true, deleted: false, locator: { cwd: repo } } },
+				}),
+				stderr: "",
+			};
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	});
+	database.transaction((tx) => {
+		for (let priorEpoch = 0; priorEpoch < epoch; priorEpoch++) database.bindings.rotateEpoch(tx, originKey);
+	});
+	const brokerOperation = database.bindings.brokerOperation.bind(database.bindings);
+	let operationLookups = 0;
+	database.bindings.brokerOperation = (authority, operation, scope) => {
+		operationLookups++;
+		return brokerOperation(authority, operation, scope);
+	};
+
+	await expect(port.bind({ originKey, epoch, repo })).resolves.toMatchObject({ sessionId, epoch });
+	expect(operationLookups).toBeLessThan(8);
+});
+
+test("binding a fresh epoch replays and retires an orphaned pending create", async () => {
+	const originKey = "discord/dm/retired-pending-create";
+	const oldScope = JSON.stringify([originKey, 0]);
+	const oldOperationRef = "gw-retired-pending-create";
+	const oldSessionId = "orphaned-old-session";
+	const freshSessionId = "fresh-epoch-session";
+	const createKeys: string[] = [];
+	const closedSessionIds: string[] = [];
+	const run: CliRunner = async (args) => {
+		if (args.includes("session.create")) {
+			const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
+			createKeys.push(key);
+			return createSuccess(key === oldOperationRef ? oldSessionId : freshSessionId);
+		}
+		if (args.includes("session.close")) {
+			const request = JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}") as { sessionId?: string };
+			if (request.sessionId) closedSessionIds.push(request.sessionId);
+			return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+		}
+		if (args.includes("inspect"))
+			return {
+				exitCode: 0,
+				stdout: JSON.stringify({
+					ok: true,
+					result: {
+						session: { sessionId: args.at(-1), live: true, deleted: false, locator: { cwd: "/tmp/workspace" } },
+					},
+				}),
+				stderr: "",
+			};
+		throw new Error(`unexpected command ${args.join(" ")}`);
+	};
+	const { port, repo, database, authority } = await brokerPortFixture(run);
+	database.transaction((tx) => {
+		database.bindings.beginBrokerOperation(tx, authority, {
+			operation: "session.create",
+			scope: oldScope,
+			operationRef: oldOperationRef,
+			requestJson: JSON.stringify({ cwd: repo }),
+		});
+		database.bindings.rotateEpoch(tx, originKey);
+	});
+
+	await expect(port.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+		sessionId: freshSessionId,
+		epoch: 1,
+	});
+	for (
+		let attempt = 0;
+		attempt < 100 && database.bindings.brokerOperation(authority, "session.create", oldScope);
+		attempt++
+	)
+		await Bun.sleep(10);
+
+	expect(createKeys).toContain(oldOperationRef);
+	expect(closedSessionIds).toContain(oldSessionId);
+	expect(database.bindings.brokerOperation(authority, "session.create", oldScope)).toBeUndefined();
+	expect(database.bindings.getSessionRecord(originKey)).toMatchObject({ sessionId: freshSessionId, epoch: 1 });
+});
+
+for (const scenario of [
+	{ name: "poisoned public key", code: "operation_failed", referencesKey: true, release: true },
+	{ name: "poisoned internal key", code: "terminal_uncertain", release: true },
+	{ name: "rejected model", code: "operation_failed", message: 'Model "missing/provider" not found', release: true },
+	{ name: "ambiguous failure", code: "operation_failed", release: false },
+	{ name: "different key", code: "operation_failed", referencesKey: false, release: false },
+	{ name: "legacy history", code: "operation_failed", referencesKey: true, legacy: true, release: false },
+	{ name: "replayed permanent refusal", code: "usage", certainty: "not-applied", release: false },
+] as const) {
+	test(`retired create replay preserves intent safety for ${scenario.name}`, async () => {
+		const originKey = `discord/dm/retired-${scenario.name}`;
+		const scope = JSON.stringify([originKey, 0]);
+		const operationRef = "gw-retired-replay-safety";
+		const createKeys: string[] = [];
+		const closedSessionIds: string[] = [];
+		const { port, repo, database, authority } = await brokerPortFixture(async (args) => {
+			if (args.includes("session.create")) {
+				const key = args[args.indexOf("--idempotency-key") + 1] ?? "";
+				createKeys.push(key);
+				if (key !== operationRef) return createSuccess("fresh-replay-safety-session");
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: false,
+						error: {
+							code: scenario.code,
+							message: "message" in scenario ? scenario.message : "create rejected",
+							outcomeCertainty: "certainty" in scenario ? scenario.certainty : "unknown",
+							retryability: "no",
+							references:
+								"referencesKey" in scenario
+									? [{ kind: "idempotencyKey", value: scenario.referencesKey ? operationRef : "another-key" }]
+									: [],
+						},
+						diagnostics: "legacy" in scenario ? [{ code: "lifecycle_legacy_history_ambiguous" }] : [],
+					}),
+					stderr: "",
+				};
+			}
+			if (args.includes("inspect"))
+				return {
+					exitCode: 0,
+					stdout: JSON.stringify({
+						ok: true,
+						result: { session: { live: true, deleted: false, locator: { cwd: repo } } },
+					}),
+					stderr: "",
+				};
+			if (args.includes("session.close")) {
+				closedSessionIds.push(JSON.parse(args[args.indexOf("--json-input") + 1] ?? "{}").sessionId);
+				return { exitCode: 0, stdout: JSON.stringify({ ok: true, result: {} }), stderr: "" };
+			}
+			throw new Error(`unexpected command ${args.join(" ")}`);
+		});
+		database.transaction((tx) => {
+			database.bindings.beginBrokerOperation(tx, authority, {
+				operation: "session.create",
+				scope,
+				operationRef,
+				requestJson: JSON.stringify({ cwd: repo }),
+			});
+			database.bindings.rotateEpoch(tx, originKey);
+		});
+
+		await expect(port.bind({ originKey, epoch: 1, repo })).resolves.toMatchObject({
+			sessionId: "fresh-replay-safety-session",
+			epoch: 1,
+		});
+		// Reconciliation runs in the bind finalizer; let its asynchronous replay settle.
+		for (let attempt = 0; attempt < 100 && !createKeys.includes(operationRef); attempt++) await Bun.sleep(10);
+		await Bun.sleep(10);
+		expect(createKeys.filter((key) => key === operationRef)).toHaveLength(1);
+		const pending = database.bindings.brokerOperation(authority, "session.create", scope);
+		if (scenario.release) expect(pending).toBeUndefined();
+		else expect(pending).toMatchObject({ operationRef, state: "pending" });
+		expect(closedSessionIds).toEqual([]);
+		expect(database.bindings.getSessionRecord(originKey)).toMatchObject({
+			sessionId: "fresh-replay-safety-session",
+			epoch: 1,
+		});
+	});
 }
 
 function createFailure(code: string, message: string) {
@@ -967,6 +1311,31 @@ test("generic inspect errors preserve saved authority and do not trigger a repla
 	});
 	expect(calls).toHaveLength(1);
 	expect(database.bindings.getSessionRecord("generic-inspect-error")).toMatchObject({ sessionId: "saved-1", epoch: 0 });
+});
+
+test("queue congestion during saved-session inspection cannot fabricate a ready binding", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-inspect-queue-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	const repo = join(home, "workspace");
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "saved-1",
+		repo,
+		originKey: "inspect-queue",
+		epoch: 0,
+	});
+	const port = new BrokerSessionPort({
+		authority,
+		database,
+		cli: async () => {
+			throw new GjcCommandQueueTimeoutError(30);
+		},
+		tailRunner: new TailRunner({ stream: noRelay, repo }),
+	});
+	await expect(port.bind({ originKey: "inspect-queue", epoch: 0, repo })).rejects.toBeInstanceOf(
+		GjcCommandQueueTimeoutError,
+	);
+	expect(database.bindings.getSessionRecord("inspect-queue")).toEqual({ sessionId: "saved-1", epoch: 0 });
 });
 
 test("structured nonzero session failures survive normalization at the global lifecycle route", async () => {
@@ -2056,6 +2425,53 @@ test("a relay that dies before the steer reply is ambiguity, never a definitive 
 	expect(failure).toBeInstanceOf(Error);
 	expect((failure as { details?: { refused?: boolean } }).details?.refused).toBeUndefined();
 	expect(isDefinitiveSteerRejection(failure)).toBe(false);
+});
+
+test("steer runs its local fence after attachment and writes nothing when fenced", async () => {
+	home = await mkdtemp(join(tmpdir(), "gajaeway-session-port-"));
+	database = await Store.open(join(home, "gateway.db"));
+	const authority = initializeTestBrokerAuthority(database, join(home, "agent"));
+	await createOwnedSessionFixture(database, authority, {
+		sessionId: "sdk-1",
+		repo: "/tmp/repo",
+		originKey: "steer-fence",
+		epoch: 0,
+	});
+	const relay = scriptedRelay(() => ({ ok: true, result: { accepted: true } }));
+	const port = new BrokerSessionPort({
+		database,
+		authority,
+		cli: async () => {
+			throw new Error("steer must not spawn a CLI");
+		},
+		tailRunner: new TailRunner({ stream: relay.spawn, repo: join(home, "workspace") }),
+	});
+	const events: string[] = [];
+	const attach = port.attachTail.bind(port);
+	port.attachTail = async (input) => {
+		const handle = await attach(input);
+		events.push("attached");
+		return handle;
+	};
+	let failure: unknown;
+	try {
+		await port.steer({
+			sessionId: "sdk-1",
+			repo: "/tmp/repo",
+			text: "input",
+			clientRef: "expected-ref",
+			beforeWrite: () => {
+				events.push("beforeWrite");
+				throw new Error("fenced");
+			},
+		});
+	} catch (error) {
+		failure = error;
+	}
+	expect(failure).toBeInstanceOf(Error);
+	expect((failure as Error).message).toBe("fenced");
+	expect(events).toEqual(["attached", "beforeWrite"]);
+	expect(relay.requests).toEqual([]);
 });
 
 test("send distinguishes an explicit model refusal from a transport error with the same code", async () => {

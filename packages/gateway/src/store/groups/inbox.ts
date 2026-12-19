@@ -1074,6 +1074,21 @@ export class InboxGroup {
 		);
 	}
 
+	/** Pending lane-report rows whose trigger has not been sent and is not quarantined. */
+	pendingUnsubmittedLaneReportIds(): readonly string[] {
+		return (
+			this.#db
+				.prepare(
+					`SELECT i.message_id FROM inbound_messages i
+					WHERE i.source = 'lane_report' AND i.state = 'pending'
+						AND (i.turn_state IS NULL OR (i.turn_state = 'bound' AND i.send_attempted_at IS NULL))
+						AND NOT EXISTS (SELECT 1 FROM broker_quarantine q WHERE q.kind = 'inbound' AND q.subject_id = i.message_id)
+					ORDER BY i.rowid`,
+				)
+				.all() as Array<{ message_id: string }>
+		).map((row) => row.message_id);
+	}
+
 	/**
 	 * Lane-report rows still eligible for disposal cancellation: unbound rows and
 	 * bound triggers whose send intent was never stamped.

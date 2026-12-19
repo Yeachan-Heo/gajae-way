@@ -1614,6 +1614,56 @@ describe("work attempt durable transactions", () => {
 		}
 	});
 
+	test("disposed wake source settles undeliverable without public fallback", async () => {
+		const f = await fixture();
+		const linkedId = seedLinkedWakeReport(f, {
+			originKey: originKey(LOOPBACK_ORIGIN),
+			origin: LOOPBACK_ORIGIN,
+		});
+		const childJobId = `lanejob-${Buffer.from("child", "utf8").toString("hex")}`;
+		const childRecord = {
+			...createLaneJobRecord({
+				jobId: childJobId,
+				branch: "main",
+				worktreePath: "/child",
+				now: () => new Date(START),
+			}),
+			state: "disposed" as const,
+		};
+		f.database.transaction((tx) =>
+			f.database.work.putLaneJob(tx, {
+				...childRecord,
+				laneKey: "work-child",
+				json: JSON.stringify(childRecord),
+			}),
+		);
+		const runtime = { ...f.runtime, wakeReportId: linkedId };
+		f.database.transaction((tx) => prepareAttempt(f.database, tx, runtime, f.record));
+		const closed = closeAttempt({
+			record: f.record,
+			opRef: runtime.opRef,
+			endState: "failed",
+			errorCode: "send_rejected",
+			endedAt: END,
+		});
+		const result = f.database.transaction((tx) =>
+			settleAttempt(f.database, tx, runtime.opRef, 0, closed, {
+				terminal: { kind: "local", observedAt: END, reasonCode: "send_rejected" },
+				output: { ...runtime.output, disposition: "unavailable" },
+				decision: "wake_unaccepted",
+				settledAt: END,
+			}),
+		);
+		expect(result?.runtime.decision).toBe("wake_unaccepted");
+		expect(result?.childFallback).toBeUndefined();
+		expect(f.database.work.laneReportGet(linkedId)).toMatchObject({
+			state: "undeliverable",
+			claim_kind: null,
+			claim_ref: null,
+		});
+		expect(f.database.outbox.rows()).toHaveLength(0);
+	});
+
 	test("accepted wake consumes its child and reports normally to its inherited persona", async () => {
 		const f = await fixture();
 		const root = { originKey: originKey(LOOPBACK_ORIGIN), origin: LOOPBACK_ORIGIN };

@@ -2237,6 +2237,7 @@ async function handleRequest(
 				(text) => redactContextText(runtime.secretGuard, text, "delivery_context"),
 			);
 			if (confirmOutcome === "unknown") throw new ProtocolError("invalid_params", "unknown deliveryId");
+			if (delivery) runtime.monitors.deliveryConfirmed(delivery.turnId);
 			if (runtime.delivery.get(id)?.state === "confirmed") runtime.restartTerminalDeliveryIds.delete(id);
 			if (confirmOutcome === "transitioned") {
 				runtime.readiness.recordSuccess("delivery");
@@ -5779,16 +5780,17 @@ function reportDeliveryExpired(
 		const current = database.outbox.get(expired.deliveryId);
 		if (current?.state !== "expired") return undefined;
 		const hasMonitorEvents = database.monitors.eventsByBatch(current.turnId).length > 0;
-		database.monitors.eventsFailExpiredDelivery(
+		const eventIds = database.monitors.eventsFailExpiredDelivery(
 			tx,
 			current.turnId,
 			current.deliveryId,
 			current.attempts,
 			safeDiagnosticField(reason),
 		);
-		return { current, hasMonitorEvents };
+		return { current, hasMonitorEvents, eventIds };
 	});
 	if (!expiration) return;
+	runtime.monitors.deliveryExpired(expiration.eventIds);
 	if (!readinessFailureRecorded) {
 		const code = expiration.current.lastError ?? "delivery_expired";
 		runtime.readiness.recordFailure({

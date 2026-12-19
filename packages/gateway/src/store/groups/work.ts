@@ -253,6 +253,8 @@ export interface WorkAttemptAdmissionLane {
 		readonly childOpRef: string;
 		readonly body: string;
 		readonly root: WorkReportRoot | null;
+		/** Captured effective owner for a private nested hold report; absent on ordinary reports. */
+		readonly owner?: WorkAuthorizationOwner | null;
 	};
 	readonly fallbackPayload: ChatMessagePayload | null;
 }
@@ -287,6 +289,7 @@ export interface LaneReportRow {
 	readonly child_op_ref: string;
 	readonly body: string;
 	readonly root_json: string | null;
+	readonly owner_json: string | null;
 	readonly state: LaneReportState;
 	readonly claim_kind: "steer" | "wake" | null;
 	readonly claim_ref: string | null;
@@ -327,6 +330,32 @@ export function workAttemptReportId(instanceId: string, jobId: string, opRef: st
 		hash.update(length).update(value, "utf8");
 	}
 	return `lane-report-${hash.digest("hex")}`;
+}
+
+/** Known inbox lane-report -> source job links derivable from durable job and attempt records. */
+export function collectKnownLaneReportSources(
+	instanceId: string,
+	input: {
+		readonly jobs: readonly { readonly jobId: string; readonly recordJson: string }[];
+		readonly attempts: readonly { readonly jobId: string; readonly opRef: string }[];
+	},
+): ReadonlyMap<string, string> {
+	const sources = new Map<string, string>();
+	for (const row of input.jobs) {
+		let job: LaneJobRecord;
+		try {
+			job = parseLaneJobRecord(row.recordJson);
+		} catch {
+			continue;
+		}
+		if (job.jobId !== row.jobId) continue;
+		for (const event of job.holdEvents ?? []) sources.set(event.id, row.jobId);
+		for (const id of job.holdReportIds ?? []) sources.set(id, row.jobId);
+		for (const attempt of job.attempts)
+			sources.set(workAttemptReportId(instanceId, row.jobId, attempt.opRef), row.jobId);
+	}
+	for (const row of input.attempts) sources.set(workAttemptReportId(instanceId, row.jobId, row.opRef), row.jobId);
+	return sources;
 }
 
 export function workAccepted(runtime: WorkAttemptRuntime): boolean {
@@ -401,6 +430,34 @@ function validateAuthorizationOrigin(key: unknown): void {
 	workAssert(["discord", "slack", "telegram", "loopback"].includes(origin.platform));
 }
 
+function validateWorkAuthorizationOwner(owner: unknown): asserts owner is WorkAuthorizationOwner {
+	workAssert(typeof owner === "object" && owner !== null && !Array.isArray(owner));
+	const candidate = owner as {
+		readonly kind?: unknown;
+		readonly originKey?: unknown;
+		readonly name?: unknown;
+		readonly rootOriginKey?: unknown;
+	};
+	if (candidate.kind === "persona") {
+		workAssert(Object.keys(owner).length === 2);
+		validateAuthorizationOrigin(candidate.originKey);
+	} else {
+		workAssert(candidate.kind === "lane" && Object.keys(owner).length === 3);
+		workAssert(typeof candidate.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(candidate.name));
+		if (candidate.rootOriginKey !== null) validateAuthorizationOrigin(candidate.rootOriginKey);
+	}
+}
+
+function sameWorkAuthorizationOwner(
+	left: WorkAuthorizationOwner | null,
+	right: WorkAuthorizationOwner | null,
+): boolean {
+	if (left === null || right === null) return left === right;
+	if (left.kind !== right.kind) return false;
+	if (left.kind === "persona") return right.kind === "persona" && left.originKey === right.originKey;
+	return right.kind === "lane" && left.name === right.name && left.rootOriginKey === right.rootOriginKey;
+}
+
 export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: string): void {
 	workAssert(value && typeof value === "object");
 	workAssert(workString(value.opRef));
@@ -442,17 +499,7 @@ export function validateWorkRuntime(value: WorkAttemptRuntime, instanceId: strin
 	workAssert(value.parent === null || (value.parent && typeof value.parent === "object"));
 	if (value.parent !== null) validateWorkParent(value.parent, value.mode);
 	const owner = value.authorizationOwner;
-	if (owner !== undefined && owner !== null) {
-		workAssert(typeof owner === "object");
-		if (owner.kind === "persona") {
-			workAssert(Object.keys(owner).length === 2);
-			validateAuthorizationOrigin(owner.originKey);
-		} else {
-			workAssert(owner.kind === "lane" && Object.keys(owner).length === 3);
-			workAssert(typeof owner.name === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(owner.name));
-			if (owner.rootOriginKey !== null) validateAuthorizationOrigin(owner.rootOriginKey);
-		}
-	}
+	if (owner !== undefined && owner !== null) validateWorkAuthorizationOwner(owner);
 	workAssert(value.mode !== "run" || value.parent === null);
 	workAssert(value.reportId === workAttemptReportId(instanceId, value.jobId, value.opRef));
 	workAssert(value.wakeReportId === null || /^lane-report-[0-9a-f]{64}$/.test(value.wakeReportId));
@@ -621,6 +668,14 @@ export function retainedReportOriginRefJson(
 	return originRefJson === admissionOriginRefJson ? undefined : originRefJson;
 }
 
+/** Parses a validated lane report's persisted captured owner, when present. */
+export function laneReportOwner(row: LaneReportRow): WorkAuthorizationOwner | null {
+	if (row.owner_json === null) return null;
+	const owner: unknown = JSON.parse(row.owner_json);
+	validateWorkAuthorizationOwner(owner);
+	return owner;
+}
+
 /** Resolve Slack channel roots to trigger threads; Discord reports keep their admitted origin. */
 export function resolveLaneReportOrigin(parent: WorkParent | null, admissionOriginRefJson: string): string {
 	if (parent?.kind !== "persona" || !parent.triggerMessageId) return admissionOriginRefJson;
@@ -663,6 +718,7 @@ function validateLaneReportRow(row: LaneReportRow): void {
 	workAssert(row.state === "consumed" ? workString(row.consumed_op_ref, 128) : row.consumed_op_ref === null);
 	workAssert(workTime(row.created_at) && workTime(row.updated_at));
 	laneReportRoot(row);
+	laneReportOwner(row);
 }
 
 export interface WorkAttemptDbRow {
@@ -1204,7 +1260,11 @@ export class WorkGroup {
 		let clearClaim = false;
 		let childFallback: ChatMessagePayload | undefined;
 		let requeuedParent: string | undefined;
-		if (!definitiveRefusal) {
+		if (this.laneReportChildDisposed(row.child_name)) {
+			// A disposed source must never fall back to a public root or requeue.
+			state = "undeliverable";
+			clearClaim = true;
+		} else if (!definitiveRefusal) {
 			state = "held";
 			holdReason = "wake_acceptance_uncertain";
 		} else if (!isHeld) {
@@ -1596,9 +1656,11 @@ export class WorkGroup {
 
 	#putLaneReport(tx: WriteTx, report: WorkAttemptAdmissionLane["report"], createdAt: string): void {
 		if (this.#assertLaneReportMatches(report)) return;
+		const owner = report.owner ?? null;
+		if (owner !== null) validateWorkAuthorizationOwner(owner);
 		this.#db
 			.prepare(
-				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
+				"INSERT INTO lane_reports (report_id, parent_name, child_name, child_op_ref, body, root_json, owner_json, state, claim_kind, claim_ref, claim_target_op_ref, claim_seq, hold_reason, consumed_op_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', NULL, NULL, NULL, 0, NULL, NULL, ?, ?)",
 			)
 			.run(
 				tx,
@@ -1608,6 +1670,7 @@ export class WorkGroup {
 				report.childOpRef,
 				report.body,
 				report.root === null ? null : JSON.stringify(report.root),
+				owner === null ? null : JSON.stringify(owner),
 				createdAt,
 				createdAt,
 			);
@@ -1617,11 +1680,15 @@ export class WorkGroup {
 		const existing = this.#laneReportGetInside(report.reportId);
 		if (!existing) return false;
 		const root = laneReportRoot(existing);
+		const owner = laneReportOwner(existing);
+		const reportOwner = report.owner ?? null;
+		if (reportOwner !== null) validateWorkAuthorizationOwner(reportOwner);
 		workAssert(
 			existing.parent_name === report.parentName &&
 				existing.child_name === report.childName &&
 				existing.child_op_ref === report.childOpRef &&
-				(root === null ? report.root === null : report.root !== null && root.originKey === report.root.originKey),
+				(root === null ? report.root === null : report.root !== null && root.originKey === report.root.originKey) &&
+				sameWorkAuthorizationOwner(owner, reportOwner),
 		);
 		return true;
 	}
@@ -1642,10 +1709,62 @@ export class WorkGroup {
 		this.#core.metaSet(`lane-report-source:${reportId}`, jobId);
 	}
 
+	/** True only when the id has the WorkLaneManager report identity shape. */
+	isWorkLaneReportId(reportId: string): boolean {
+		return /^lane-report-[0-9a-f]{64}$/.test(reportId);
+	}
+
+	laneReportSourceJobId(reportId: string): string | undefined {
+		return this.#core.metaGet(`lane-report-source:${reportId}`);
+	}
+
+	/** Inbox report ids whose recorded source job is `jobId`. */
+	laneReportIdsForJob(jobId: string): readonly string[] {
+		const prefix = "lane-report-source:";
+		return (
+			this.#db
+				.prepare("SELECT key FROM meta WHERE key >= ? AND key < ? AND value = ? ORDER BY key")
+				.all(prefix, `${prefix}\uffff`, jobId) as Array<{ key: string }>
+		).map((row) => row.key.slice(prefix.length));
+	}
+
+	/** Reconstruct legacy report provenance from durable job and attempt records. */
+	knownLaneReportSources(): ReadonlyMap<string, string> {
+		const jobs = this.#db.prepare("SELECT job_id, record_json FROM lane_jobs").all() as Array<{
+			job_id: string;
+			record_json: string;
+		}>;
+		const attempts = this.#db.prepare("SELECT job_id, op_ref FROM work_attempt_runtime").all() as Array<{
+			job_id: string;
+			op_ref: string;
+		}>;
+		return collectKnownLaneReportSources(this.instanceId, {
+			jobs: jobs.map((row) => ({ jobId: row.job_id, recordJson: row.record_json })),
+			attempts: attempts.map((row) => ({ jobId: row.job_id, opRef: row.op_ref })),
+		});
+	}
+
+	laneJobSourceState(jobId: string): "live" | "disposed" | "missing" {
+		const row = this.#db.prepare("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId) as {
+			state: string;
+		} | null;
+		if (!row) return "missing";
+		return row.state === "disposed" ? "disposed" : "live";
+	}
+
 	/** True only when this report's source lane is durably disposed. */
 	laneReportSourceDisposed(reportId: string): boolean {
-		const jobId = this.#core.metaGet(`lane-report-source:${reportId}`);
+		const jobId = this.laneReportSourceJobId(reportId);
 		if (jobId === undefined) return false;
+		return this.#laneJobDisposed(jobId);
+	}
+
+	/** True only when the child lane that produced a lane_reports row is durably disposed. */
+	laneReportChildDisposed(childName: string): boolean {
+		return this.#laneJobDisposed(laneJobDatabaseId(childName));
+	}
+
+	#laneJobDisposed(jobId: string): boolean {
 		const row = this.#db.prepare("SELECT state FROM lane_jobs WHERE job_id = ?").get(jobId) as {
 			state: string;
 		} | null;
@@ -1664,11 +1783,23 @@ export class WorkGroup {
 	}
 
 	laneReportsByParent(parentName: string): readonly LaneReportRow[] {
-		return (
+		return this.#laneReportRows(
 			this.#db
 				.prepare("SELECT * FROM lane_reports WHERE parent_name = ? ORDER BY created_at, rowid")
-				.all(parentName) as LaneReportRow[]
-		).map((row) => {
+				.all(parentName) as LaneReportRow[],
+		);
+	}
+
+	laneReportsByChild(childName: string): readonly LaneReportRow[] {
+		return this.#laneReportRows(
+			this.#db
+				.prepare("SELECT * FROM lane_reports WHERE child_name = ? ORDER BY created_at, rowid")
+				.all(childName) as LaneReportRow[],
+		);
+	}
+
+	#laneReportRows(rows: readonly LaneReportRow[]): readonly LaneReportRow[] {
+		return rows.map((row) => {
 			try {
 				validateLaneReportRow(row);
 				return row;
@@ -1806,6 +1937,31 @@ export class WorkGroup {
 					"UPDATE lane_reports SET state = 'undeliverable', updated_at = ? WHERE report_id = ? AND state = 'pending' AND claim_seq = ?",
 				)
 				.run(tx, new Date().toISOString(), reportId, current.claim_seq).changes === 1
+		);
+	}
+
+	/**
+	 * Invalidate an unsent report after source disposal: pending rows, claimed or
+	 * held steer rows (no durable send marker), and wake rows with no attempt yet.
+	 * A wake claim whose attempt already exists must settle through its attempt.
+	 */
+	laneReportInvalidateUnsent(tx: WriteTx, reportId: string): boolean {
+		const current = this.#laneReportGetInside(reportId);
+		if (!current || ["consumed", "fallback", "undeliverable"].includes(current.state)) return false;
+		let eligible = current.state === "pending";
+		if ((current.state === "claimed" || current.state === "held") && current.claim_kind === "steer") eligible = true;
+		else if ((current.state === "claimed" || current.state === "held") && current.claim_kind === "wake") {
+			eligible =
+				current.claim_ref !== null &&
+				this.#db.prepare("SELECT 1 FROM work_attempt_runtime WHERE op_ref = ?").get(current.claim_ref) === null;
+		}
+		if (!eligible) return false;
+		return (
+			this.#db
+				.prepare(
+					"UPDATE lane_reports SET state = 'undeliverable', updated_at = ? WHERE report_id = ? AND state = ? AND claim_seq = ?",
+				)
+				.run(tx, new Date().toISOString(), reportId, current.state, current.claim_seq).changes === 1
 		);
 	}
 }
