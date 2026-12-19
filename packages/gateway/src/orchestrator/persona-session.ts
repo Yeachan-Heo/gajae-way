@@ -184,6 +184,9 @@ const MAX_PRESET_FAILURE_ATTEMPTS = 3;
 
 class SendTurnNoLongerBoundError extends Error {}
 
+/** The steer row or its source lane was fenced before the transport write. */
+class SteerEffectFencedError extends Error {}
+
 /** The pre-send compaction may still be running on the host; the send must wait for evidence it is over. */
 class CompactionUnresolvedError extends Error {
 	constructor(
@@ -3437,6 +3440,7 @@ class OriginActor {
 
 	async recover(): Promise<void> {
 		this.#recoveryScanned = true;
+		this.#manager.database.reconcileLaneReportSources();
 		await this.#replayPendingAutonomousCompletion();
 		await this.#emitEscalationNotices();
 		await this.#emitCompactionNotices();
@@ -5114,7 +5118,7 @@ class OriginActor {
 					// The exact frame is already validated; persist intent and context before it can land.
 					if (
 						!this.#manager.database.transaction((tx) =>
-							this.#manager.database.inbox.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
+							this.#manager.database.markSendAttempted(tx, opRef, [...(lifecycle.contextMessageIds ?? [])]),
 						)
 					)
 						throw new SendTurnNoLongerBoundError();
@@ -5293,9 +5297,11 @@ class OriginActor {
 					repo: this.#manager.repo,
 					text: laneSteerText(held),
 					clientRef,
+					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, opRef) } : {}),
 				});
 				await this.#finalizeSteerAcceptance(held, epoch, opRef, undefined);
 			} catch (error) {
+				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error))
 					this.#manager.database.transaction((tx) =>
 						this.#manager.database.inbox.steerRefused(tx, held.message_id, opRef),
@@ -5600,6 +5606,19 @@ class OriginActor {
 	 * stop: the outcome is still unknown (row held, durably attributed to this
 	 * turn) or the session refused and is being recovered.
 	 */
+	#steerBeforeWrite(row: InboundMessageRow, opRef: string): () => void {
+		return () => {
+			const allowed = this.#manager.database.transaction((tx) =>
+				this.#manager.database.markSteerSendAttempted(tx, {
+					messageId: row.message_id,
+					originKey: this.originKey,
+					opRef,
+				}),
+			);
+			if (!allowed) throw new SteerEffectFencedError();
+		};
+	}
+
 	async #steerRow(current: BoundTurn, row: InboundMessageRow): Promise<boolean> {
 		// turn.steer is text-only; uncertain persisted image data stays queued as well.
 		if (hasPersistedImages(row.images_json)) return false;
@@ -5651,6 +5670,7 @@ class OriginActor {
 				repo: this.#manager.repo,
 				text: laneSteerText(row, current.lifecycle),
 				clientRef,
+				...(row.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(row, current.turn.opRef) } : {}),
 				...(current.tail ? { relay: current.tail } : {}),
 			};
 			let outcome: "accepted" | "refused" | "ambiguous" = "accepted";
@@ -5669,6 +5689,13 @@ class OriginActor {
 					outcome = "accepted";
 					break;
 				} catch (error) {
+					if (error instanceof SteerEffectFencedError) {
+						this.#manager.log(
+							`steer_fenced origin=${this.originKey} message=${row.message_id} opRef=${current.turn.opRef} reason=pre_write_fence`,
+							"warn",
+						);
+						return false;
+					}
 					failure = error;
 					if (isDefinitiveSteerRejection(error)) {
 						outcome = "refused";
@@ -7895,9 +7922,11 @@ class OriginActor {
 					repo: this.#manager.repo,
 					text: laneSteerText(held, bound.lifecycle),
 					clientRef,
+					...(held.source === "lane_report" ? { beforeWrite: this.#steerBeforeWrite(held, bound.turn.opRef) } : {}),
 				});
 				await this.#finalizeSteerAcceptance(held, bound.epoch, bound.turn.opRef, bound);
 			} catch (error) {
+				if (error instanceof SteerEffectFencedError) continue;
 				if (isDefinitiveSteerRejection(error)) {
 					// Never reached the turn: an ordinary pending message for the next one.
 					this.#manager.database.transaction((tx) =>

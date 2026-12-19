@@ -877,7 +877,7 @@ test("a monitor-only schema-55 database heals recall dedupe on upgrade to schema
 	}
 });
 
-test("a dev schema-56 database upgrades to schema 61 and gains retry budget generation columns", async () => {
+test("a dev schema-56 database upgrades to schema 61 with retry budget generation columns and lane report owner_json and no synthetic 58 row", async () => {
 	const directory = await mkdtemp(join(tmpdir(), "gajaeway-v56-collision-"));
 	const path = join(directory, "gateway.db");
 	try {
@@ -886,14 +886,15 @@ test("a dev schema-56 database upgrades to schema 61 and gains retry budget gene
 		const raw = new Database(path);
 		try {
 			raw.exec(
-				"ALTER TABLE monitor_events DROP COLUMN retry_budget_generation; ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation; DELETE FROM schema_migrations WHERE version > 56;",
+				"ALTER TABLE monitor_events DROP COLUMN retry_budget_generation; ALTER TABLE monitor_failures DROP COLUMN retry_budget_generation; ALTER TABLE lane_reports DROP COLUMN owner_json; DELETE FROM schema_migrations WHERE version > 56;",
 			);
 			expect(raw.query<{ v: number }, []>("SELECT MAX(version) AS v FROM schema_migrations").get()?.v).toBe(56);
 		} finally {
 			raw.close();
 		}
 		const upgraded = await Store.open(path);
-		expect(upgraded.schemaVersion).toBe(61);
+		expect(upgraded.schemaVersion).toBe(LATEST_SCHEMA_VERSION);
+		expect(LATEST_SCHEMA_VERSION).toBe(61);
 		upgraded.close();
 		const after = new Database(path, { readonly: true });
 		try {
@@ -903,10 +904,11 @@ test("a dev schema-56 database upgrades to schema 61 and gains retry budget gene
 				).toBeTruthy();
 			}
 			expect(
-				after
-					.query<{ version: number }, []>("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version")
-					.all(),
-			).toEqual([{ version: 56 }, { version: 57 }, { version: 61 }]);
+				after.query("SELECT 1 FROM pragma_table_info('lane_reports') WHERE name = 'owner_json'").get(),
+			).toBeTruthy();
+			expect(
+				after.query("SELECT version FROM schema_migrations WHERE version >= 56 ORDER BY version").values(),
+			).toEqual([[56], [57], [59], [60], [61]]);
 		} finally {
 			after.close();
 		}

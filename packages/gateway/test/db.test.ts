@@ -371,7 +371,7 @@ test("schema 57 is a marker-only fence for operator-retry provenance", async () 
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 55").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 57").get()).toEqual({ present: 1 });
 		expect(raw.query("SELECT 1 AS present FROM schema_migrations WHERE version = 56").get()).toEqual({ present: 1 });
-		raw.exec("DELETE FROM schema_migrations WHERE version = 57");
+		raw.exec("DELETE FROM schema_migrations WHERE version >= 57");
 		raw.close();
 		const upgraded = await Store.open(path);
 		try {
@@ -602,7 +602,7 @@ test("schema 57 commit is atomic with the retry-provenance backfill fence from d
 		try {
 			expect(
 				migrated.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-			).toEqual([[55], [56], [57], [61]]);
+			).toEqual([[55], [56], [57], [59], [60], [61]]);
 		} finally {
 			migrated.close();
 		}

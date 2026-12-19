@@ -605,6 +605,14 @@ export class BindingsGroup {
 			.run(tx, "work", jobId, "recovery-auto-quarantine");
 	}
 
+	quarantineUnprovenLaneReport(tx: WriteTx, messageId: string): void {
+		this.#db
+			.prepare(
+				"INSERT INTO broker_quarantine(kind, subject_id, cutover_id) VALUES (?, ?, ?) ON CONFLICT(kind, subject_id) DO NOTHING",
+			)
+			.run(tx, "inbound", messageId, "lane-report-source-reconcile");
+	}
+
 	hasCutoverTarget(authority: BrokerAuthority): boolean {
 		return (
 			this.#db

@@ -383,6 +383,8 @@ export interface SessionSteerInput {
 	readonly text: string;
 	readonly clientRef: string;
 	readonly relay?: TailHandle;
+	/** Durable local fence invoked synchronously after attachment/readiness and before the steer write. */
+	readonly beforeWrite?: () => void;
 }
 
 export interface WorkerOutputInput {
@@ -2058,7 +2060,11 @@ export class BrokerSessionPort implements SessionPort {
 		let response: RelayResponse;
 		try {
 			this.#database.bindings.assertAuthority(this.#authority);
-			response = await relay.control("turn.steer", { text: input.text, clientRef: input.clientRef });
+			response = await relay.control(
+				"turn.steer",
+				{ text: input.text, clientRef: input.clientRef },
+				input.beforeWrite ? { beforeWrite: input.beforeWrite } : undefined,
+			);
 			this.#database.bindings.assertAuthority(this.#authority);
 		} finally {
 			if (!input.relay) await relay.close();
