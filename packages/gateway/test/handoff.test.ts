@@ -127,7 +127,7 @@ function delivered(client: Client, conversationId: string): string[] {
 }
 
 test("a handoff from A to B runs exactly one turn in B, answered in B, and A gets only a pointer", async () => {
-	const { client, turns } = await gateway({
+	const { client, turns, database } = await gateway({
 		[KEY_A]: () => "[HANDOFF:gajae-way-dev]\nGateway tail stalls on reconnect; please triage the relay.",
 		[KEY_B]: () => "Triaging the relay stall here.",
 	});
@@ -148,6 +148,10 @@ test("a handoff from A to B runs exactly one turn in B, answered in B, and A get
 	expect(relayed).toContain("tail 끊기는 거");
 
 	expect(delivered(client, "chan-b")).toEqual(["Triaging the relay stall here."]);
+	// Both the terminal pointer and ordinary reply belong to the session that produced them.
+	for (const key of [KEY_A, KEY_B]) {
+		expect(database.outbox.rows().find((row) => row.origin_key === key)?.coordinator_origin_key).toBe(key);
+	}
 	const pointer = delivered(client, "chan-a");
 	expect(pointer).toHaveLength(1);
 	expect(pointer[0]).toContain("이동됨");

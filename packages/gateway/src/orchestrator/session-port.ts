@@ -53,6 +53,7 @@ import {
 	parseObserverSnapshot,
 } from "./observer-snapshot";
 import { isRebindableCode, sanitizeDiagnostic } from "./rebind";
+import { SESSION_PRINCIPAL_ENV, sessionPrincipalToken } from "./session-principal";
 import { currentSweep, inSweep, SWEEP_READ_TIMEOUT_MS, sweepControl, sweepHandOn } from "./sweep-limiter";
 import {
 	isRelayTransportFailure,
@@ -217,6 +218,12 @@ export interface SessionPort {
 	failedTransportCause?(input: FailedTurnEvidenceInput): Promise<FailedTransportCause | undefined>;
 	/** Restores a saved, non-deleted session through `session.resume`; it never creates a replacement. */
 	resume(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<SessionBinding>;
+	/**
+	 * Verifies the hosted session received the current origin/epoch principal
+	 * credential, refreshing a pre-feature live host through idle close and
+	 * resume. Throws while the host cannot be safely refreshed so dispatch holds.
+	 */
+	ensureSessionPrincipal?(input: { sessionId: string; repo: string; originKey: string; epoch: number }): Promise<void>;
 	send(input: SessionSendInput): Promise<SendReceipt>;
 	steer(input: SessionSteerInput): Promise<void>;
 	setModel(input: {
@@ -631,6 +638,8 @@ export interface BrokerSessionPortOptions {
 	readonly sleep?: (ms: number) => Promise<void>;
 	/** Broker incarnation counter; a sweep read that straddles a change is rejected as unknown. */
 	readonly brokerGeneration?: () => number;
+	/** Called after a host is launched or resumed with the current principal credential. */
+	readonly onSessionPrincipalDelivered?: () => void;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -669,6 +678,9 @@ export const CREATE_HOLD_MAX_MS = 6 * 60 * 60_000;
 
 function createHoldMetaKey(originKey: string): string {
 	return `create_hold:${originKey}`;
+}
+function sessionPrincipalDeliveredMetaKey(originKey: string): string {
+	return `session_principal_delivered:${originKey}`;
 }
 
 /** `session.create` was not sent: the origin's poisoned-create budget is spent and its hold has not expired. */
@@ -744,11 +756,13 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #retiredCreateReconciliations = new Map<string, Promise<void>>();
 	readonly #signaledHosts = new Map<string, SignaledHost>();
 	readonly #authority: BrokerAuthority;
+	readonly #onSessionPrincipalDelivered?: () => void;
 
 	constructor(options: BrokerSessionPortOptions) {
 		this.#gatewayHome = options.gatewayHome;
 		this.#database = options.database;
 		this.#authority = { ...options.authority };
+		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
 			this.#database.bindings.assertAuthority(this.#authority);
@@ -826,6 +840,15 @@ export class BrokerSessionPort implements SessionPort {
 		return pending;
 	}
 
+	#sessionPrincipalDelivered(originKey: string, epoch: number, sessionId: string): boolean {
+		return this.#database.core.metaGet(sessionPrincipalDeliveredMetaKey(originKey)) === `${epoch}:${sessionId}`;
+	}
+
+	#markSessionPrincipalDelivered(originKey: string, epoch: number, sessionId: string): void {
+		this.#database.core.metaSet(sessionPrincipalDeliveredMetaKey(originKey), `${epoch}:${sessionId}`);
+		this.#onSessionPrincipalDelivered?.();
+	}
+
 	hasPendingSessionCreate(input: { readonly originKey: string; readonly epoch: number }): boolean {
 		this.#database.bindings.assertAuthority(this.#authority);
 		return this.#database.bindings.hasPendingSessionCreate(JSON.stringify([input.originKey, input.epoch]));
@@ -887,11 +910,20 @@ export class BrokerSessionPort implements SessionPort {
 	}
 
 	// GJC applies these fields to the hosted process, not the shared SDK client or relay.
-	#launchEnvironment(originKey: string) {
+	#launchEnvironment(originKey: string, epoch: number) {
 		const prefix = "work/task/";
-		if (!originKey.startsWith(prefix)) return undefined;
-		if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
-		return installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		let lane: ReturnType<typeof installLaneGuard> | undefined;
+		if (originKey.startsWith(prefix)) {
+			if (!this.#gatewayHome) throw new Error("work session requires gateway home for lane tools");
+			lane = installLaneGuard(this.#gatewayHome, originKey.slice(prefix.length));
+		}
+		return {
+			env: {
+				...(lane?.env ?? {}),
+				[SESSION_PRINCIPAL_ENV]: sessionPrincipalToken(this.#database, originKey, epoch),
+			},
+			unsetEnv: lane?.unsetEnv ?? [],
+		};
 	}
 
 	async #bind(input: SessionBindInput): Promise<SessionBinding> {
@@ -918,7 +950,7 @@ export class BrokerSessionPort implements SessionPort {
 				this.#assertOwned({ sessionId: existing.sessionId, repo: createdRepo });
 				if (
 					pendingCreate.requestJson !==
-					sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey))
+					sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey, input.epoch))
 				) {
 					assertControlAllowed("session.close", { operatorApproval: true });
 					try {
@@ -941,6 +973,7 @@ export class BrokerSessionPort implements SessionPort {
 					const { thinking } = splitThinkingSuffix(input.model);
 					if (thinking) await this.#setThinking(this.#cliTransport(existing.sessionId), thinking);
 				}
+				this.#markSessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId);
 				this.#releaseOperation(pendingCreate);
 				this.#resetCreateRotations(input.originKey);
 				return {
@@ -954,6 +987,7 @@ export class BrokerSessionPort implements SessionPort {
 			this.#assertOwned({ sessionId: existing.sessionId, repo: input.repo });
 			// Only owned bindings may be inspected, resumed, or replaced.
 			let indexed = true;
+			let principalRefreshAttempted = false;
 			try {
 				// Judge the raw envelope: a persisted id is reusable if live, and
 				// resumable if it still has saved authority. Monitor authoring reaches
@@ -973,8 +1007,18 @@ export class BrokerSessionPort implements SessionPort {
 				if (envelope.ok === false) indexed = !isSessionGoneCode(envelope.error?.code);
 				// A previous gateway may have resumed this host and crashed before
 				// invalidating the prior incarnation's close intent.
-				if (envelope.ok === true && envelope.result?.session?.live === true)
+				if (envelope.ok === true && envelope.result?.session?.live === true) {
 					this.#releaseCloseOperation(existing.sessionId);
+					if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, existing.sessionId)) {
+						principalRefreshAttempted = true;
+						return await this.#refreshLiveSessionPrincipal({
+							sessionId: existing.sessionId,
+							repo: input.repo,
+							originKey: input.originKey,
+							epoch: input.epoch,
+						});
+					}
+				}
 				if (envelope.ok === true && envelope.result?.session?.live === false) {
 					if (envelope.result.session.deleted !== true) {
 						try {
@@ -1003,6 +1047,7 @@ export class BrokerSessionPort implements SessionPort {
 				// longer retryable. Surface it so the caller can wait for readiness.
 				if (error instanceof BrokerAuthorityError || isCliQueueTimeout(error) || isBrokerUnavailable(error))
 					throw error;
+				if (principalRefreshAttempted) throw error;
 				// Any other inspect failure (unparsable output, process timeout) keeps the binding.
 				indexed = true;
 			}
@@ -1028,7 +1073,11 @@ export class BrokerSessionPort implements SessionPort {
 		// completes leaves the intent pending; retries replay an ambiguous create
 		// or wait on its durably recorded binding. Release it only after the
 		// binding is ready, so a later bind never inherits an unfinished create.
-		const requestJson = sessionCreateInput(input.repo, input.model, this.#launchEnvironment(input.originKey));
+		const requestJson = sessionCreateInput(
+			input.repo,
+			input.model,
+			this.#launchEnvironment(input.originKey, input.epoch),
+		);
 		let intent = this.#beginOperation(
 			"session.create",
 			createScope(input),
@@ -1146,6 +1195,7 @@ export class BrokerSessionPort implements SessionPort {
 			const { thinking } = splitThinkingSuffix(input.model);
 			if (thinking) await this.#setThinking(this.#cliTransport(sessionId), thinking);
 		}
+		this.#markSessionPrincipalDelivered(input.originKey, input.epoch, sessionId);
 		this.#releaseOperation(intent);
 		this.#resetCreateRotations(input.originKey);
 		return {
@@ -1687,6 +1737,8 @@ export class BrokerSessionPort implements SessionPort {
 		const existing = await this.#readLiveness(input);
 		if (!resumable(existing))
 			throw new Error(`cannot resume session ${input.sessionId}: saved authority is unavailable`);
+		const launched = !existing.live;
+		let resumeConflict = false;
 		if (!existing.live) {
 			// `session.resume` is a global lifecycle op, not a session control
 			// (gjc broker/lifecycle.ts launchInput): it needs the workspace `cwd`
@@ -1717,7 +1769,7 @@ export class BrokerSessionPort implements SessionPort {
 							sessionId: input.sessionId,
 							sessionPath,
 							cwd: input.repo,
-							...this.#launchEnvironment(input.originKey),
+							...this.#launchEnvironment(input.originKey, input.epoch),
 							readinessTimeoutMs: SESSION_CREATE_READINESS_MS,
 						}),
 					]),
@@ -1750,14 +1802,77 @@ export class BrokerSessionPort implements SessionPort {
 				if (failure !== undefined) throw sanitizeSdkFailure(failure);
 				throw new Error(`session.resume did not restore live authority for ${input.sessionId}`);
 			}
-			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict")
+			if (failure !== undefined && sdkErrorCode(failure) === "idempotency_conflict") {
+				resumeConflict = true;
 				console.info(
 					`session_resume_conflict_reconciled origin=${input.originKey} epoch=${input.epoch} session=${input.sessionId} live=true`,
 				);
+			}
 		}
+		// A conflict means the live host came from an earlier request under this key,
+		// which may predate principal-token delivery. Do not claim the token reached it.
+		if (launched && !resumeConflict) this.#markSessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId);
 		this.#resetCreateRotations(input.originKey);
 		this.#releaseCloseOperation(input.sessionId);
 		return { sessionId: input.sessionId, originKey: input.originKey, epoch: input.epoch, repo: input.repo };
+	}
+
+	async ensureSessionPrincipal(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}): Promise<void> {
+		if (inSweep()) return await sweepControl(() => this.ensureSessionPrincipal(input));
+		this.#assertOwned(input);
+		if (this.#sessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId)) return;
+		const existing = await this.#readLiveness(input);
+		if (
+			existing.disowned ||
+			existing.deleted === true ||
+			(existing.workspace !== undefined && existing.workspace !== input.repo)
+		)
+			throw new Error(`cannot refresh session ${input.sessionId}: saved authority is unavailable`);
+		if (existing.live === true) {
+			await this.#refreshLiveSessionPrincipal(input);
+			return;
+		}
+		if (existing.live === false) {
+			await this.resume(input);
+			if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId))
+				throw new Error(`session ${input.sessionId} resume did not deliver its principal credential`);
+			return;
+		}
+		throw new Error(`cannot verify session ${input.sessionId} principal delivery: host liveness is unknown`);
+	}
+
+	/**
+	 * A pre-feature live host cannot receive the credential without a new launch:
+	 * close it only while idle, then resume it with the current launch environment.
+	 */
+	async #refreshLiveSessionPrincipal(input: {
+		sessionId: string;
+		repo: string;
+		originKey: string;
+		epoch: number;
+	}): Promise<SessionBinding> {
+		let closed = false;
+		try {
+			await this.#closeSessionOperation(input.sessionId, true);
+			closed = true;
+		} catch (error) {
+			if (error instanceof BrokerAuthorityError) throw error;
+			// An idle-fenced busy refusal leaves the live host intact; hold until it can refresh.
+			if (!isRefusedOutcome(error)) throw error;
+		}
+		if (!closed)
+			throw new Error(
+				`session ${input.sessionId} principal refresh was refused by the live host; holding until it is idle`,
+			);
+		const binding = await this.resume(input);
+		if (!this.#sessionPrincipalDelivered(input.originKey, input.epoch, input.sessionId))
+			throw new Error(`session ${input.sessionId} resume did not deliver its principal credential`);
+		return binding;
 	}
 
 	async send(input: SessionSendInput, observe: RequestObservation = observeWithoutDeadline): Promise<SendReceipt> {

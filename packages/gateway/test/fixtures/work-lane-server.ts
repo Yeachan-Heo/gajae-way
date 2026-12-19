@@ -392,7 +392,7 @@ export async function eventually<T>(
 	throw new Error(`timed out: ${label}`);
 }
 
-export async function wire(socketPath: string) {
+export async function wire(socketPath: string, options: { readonly sessionToken?: string } = {}) {
 	const frames: any[] = [];
 	let buffered = Buffer.alloc(0);
 	const socket = await Bun.connect({
@@ -414,7 +414,11 @@ export async function wire(socketPath: string) {
 	send({
 		v: "0.1",
 		type: "hello",
-		payload: { supportedVersions: ["0.1"], adapter: { platform: "discord" } },
+		payload: {
+			supportedVersions: ["0.1"],
+			adapter: { platform: "discord" },
+			...(options.sessionToken ? { sessionToken: options.sessionToken } : {}),
+		},
 	});
 	await eventually(
 		() => frames,
