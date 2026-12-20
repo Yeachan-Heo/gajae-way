@@ -210,16 +210,116 @@ async function runAgyBrokerHost(config: GatewayConfig): Promise<number> {
 	);
 }
 
-async function watchAgyServerLiveness(
+/** Upper bound for one `agy server status` probe; a wedged server must not stall the watchdog counter. */
+export const AGY_STATUS_PROBE_TIMEOUT_MS = 15_000;
+/** How long a timed-out or aborted status probe gets to exit on SIGTERM before SIGKILL. */
+export const AGY_STATUS_PROBE_REAP_MS = 2_000;
+
+/** Test seams; production uses the constants above. */
+export type AgyServerLivenessOptions = {
+	readonly intervalMs?: number;
+	readonly startupGraceMs?: number;
+	readonly maxConsecutiveFailures?: number;
+	readonly probeTimeoutMs?: number;
+	readonly probeReapMs?: number;
+};
+
+type AgyStatusProbe =
+	| { readonly state: "answered"; readonly exitCode: number; readonly stdout: string; readonly stderr: string }
+	| { readonly state: "timeout" }
+	| { readonly state: "aborted" };
+
+/**
+ * Runs one `agy server status` probe under a hard deadline. A server that stops
+ * answering cannot leave this promise pending: the deadline or an abort kills
+ * and reaps the probe, handing control back to the failure counter.
+ */
+async function probeAgyServerStatus(
+	exe: string,
+	env: NodeJS.ProcessEnv,
+	cwd: string,
+	timeoutMs: number,
+	reapMs: number,
+	signal: AbortSignal,
+): Promise<AgyStatusProbe> {
+	const child = Bun.spawn([exe, "server", "status"], {
+		cwd,
+		env,
+		stdin: "ignore",
+		stdout: "pipe",
+		stderr: "pipe",
+	});
+	const answered = Promise.all([
+		child.exited.then(
+			(exitCode) => exitCode,
+			() => -1,
+		),
+		new Response(child.stdout).text().catch(() => ""),
+		new Response(child.stderr).text().catch(() => ""),
+	]).then(([exitCode, stdout, stderr]) => ({ exitCode, stdout, stderr }));
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let interrupt: (state: "timeout" | "aborted") => void = () => {};
+	const interrupted = new Promise<"timeout" | "aborted">((resolve) => {
+		interrupt = resolve;
+		timer = setTimeout(() => resolve("timeout"), timeoutMs);
+	});
+	const onAbort = () => interrupt("aborted");
+	if (signal.aborted) onAbort();
+	else signal.addEventListener("abort", onAbort, { once: true });
+	try {
+		const outcome = await Promise.race([answered, interrupted]);
+		if (typeof outcome === "string") {
+			await terminateStatusProbe(child, reapMs);
+			return { state: outcome };
+		}
+		return { state: "answered", ...outcome };
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+		signal.removeEventListener("abort", onAbort);
+	}
+}
+
+async function terminateStatusProbe(child: Bun.Subprocess, reapMs: number): Promise<void> {
+	const exited = child.exited.then(
+		() => true,
+		() => true,
+	);
+	for (const signal of ["SIGTERM", "SIGKILL"] as const) {
+		try {
+			child.kill(signal);
+		} catch {
+			// Already exited; the bounded wait below observes it.
+		}
+		if (await exitWithin(exited, reapMs)) return;
+	}
+	console.error(`agy_server_status_probe_reap_failed pid=${child.pid}`);
+}
+
+async function exitWithin(exited: Promise<boolean>, timeoutMs: number): Promise<boolean> {
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	const deadline = new Promise<boolean>((resolve) => {
+		timer = setTimeout(() => resolve(false), timeoutMs);
+	});
+	try {
+		return await Promise.race([exited, deadline]);
+	} finally {
+		if (timer !== undefined) clearTimeout(timer);
+	}
+}
+
+export async function watchAgyServerLiveness(
 	exe: string,
 	env: NodeJS.ProcessEnv,
 	cwd: string,
 	childPid: number,
 	signal: AbortSignal,
+	options: AgyServerLivenessOptions = {},
 ): Promise<string | undefined> {
-	const startupGraceMs = 30_000;
-	const intervalMs = 10_000;
-	const maxConsecutiveFailures = 3;
+	const startupGraceMs = options.startupGraceMs ?? 30_000;
+	const intervalMs = options.intervalMs ?? 10_000;
+	const maxConsecutiveFailures = options.maxConsecutiveFailures ?? 3;
+	const probeTimeoutMs = options.probeTimeoutMs ?? AGY_STATUS_PROBE_TIMEOUT_MS;
+	const probeReapMs = options.probeReapMs ?? AGY_STATUS_PROBE_REAP_MS;
 	const startedAt = Date.now();
 	let failures = 0;
 
@@ -228,13 +328,17 @@ async function watchAgyServerLiveness(
 		if (signal.aborted) return undefined;
 		if (Date.now() - startedAt < startupGraceMs) continue;
 		try {
-			const child = Bun.spawn([exe, "server", "status"], { cwd, env, stdout: "pipe", stderr: "pipe" });
-			const [exitCode, stdout, stderr] = await Promise.all([
-				child.exited,
-				new Response(child.stdout).text(),
-				new Response(child.stderr).text(),
-			]);
-			const status = parseAgyServerStatus(exitCode, stdout, stderr);
+			const probe = await probeAgyServerStatus(exe, env, cwd, probeTimeoutMs, probeReapMs, signal);
+			// Abort owns the probe's fate: it has already been killed and reaped.
+			if (probe.state === "aborted") return undefined;
+			if (probe.state === "timeout") {
+				failures += 1;
+				if (failures >= maxConsecutiveFailures) {
+					return `agy_server_status_timeout pid=${childPid} consecutive=${failures} probeTimeoutMs=${probeTimeoutMs}`;
+				}
+				continue;
+			}
+			const status = parseAgyServerStatus(probe.exitCode, probe.stdout, probe.stderr);
 			if (status.active) {
 				failures = 0;
 				continue;
