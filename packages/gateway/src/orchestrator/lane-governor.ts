@@ -44,11 +44,12 @@ import {
 } from "../config";
 import type { Store } from "../store";
 import {
-	credentialFreeIntegrationUrl,
 	integrationProofUrl,
 	isGitRemoteUrl,
 	isScpLikeGitUrl,
+	isSshIntegrationUrl,
 	killGroup,
+	remoteIntegrationUrl,
 	runGit,
 	stripGitNewline,
 } from "./git-command";
@@ -1812,7 +1813,7 @@ export class LaneGovernor {
 			// the trusted gateway agent socket, known_hosts, and ~/.ssh/config.
 			// Worker-controlled Git config stays isolated (/dev/null) and the scratch
 			// cwd remains the proof repository.
-			const sshOrigin = /^ssh:\/\//i.test(origin) || /^[^/@:\s]+@[^/:\s]+:.+/.test(origin);
+			const sshOrigin = isSshIntegrationUrl(origin);
 			const fetchEnv: Record<string, string | undefined> = { ...env };
 			if (/^https?:\/\//i.test(origin)) {
 				if (process.env.HOME !== undefined) fetchEnv.HOME = process.env.HOME;
@@ -3519,20 +3520,6 @@ async function worktreeFilterOverrides(
 		overrides.push("-c", `${driver}.clean=`, "-c", `${driver}.process=`, "-c", `${driver}.required=false`);
 	}
 	return overrides;
-}
-
-/** Only a persisted remote URL (never a local checkout path) is merge-proof provenance. */
-function remoteIntegrationUrl(value: string): string | undefined {
-	if (isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")) return undefined;
-	const cleaned = credentialFreeIntegrationUrl(value);
-	if (cleaned === undefined) return undefined;
-	try {
-		const url = new URL(cleaned);
-		if (url.protocol === "file:" || !url.hostname) return undefined;
-		return cleaned;
-	} catch {
-		return /^[^/@:\s]+@[^/:\s]+:.+/.test(cleaned) ? cleaned : undefined;
-	}
 }
 
 function branchRefLockPath(repositoryPath: string, branch: string): string {

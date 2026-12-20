@@ -6086,6 +6086,36 @@ test("issue #480: repo URL creates a cwd-independent worktree with the bound pus
 	}
 });
 
+test("work.start persists a username-free scp remote as integration provenance", async () => {
+	const { bareRepo, cleanup } = await bareRepoFixture("scp-remote-provenance");
+	const gitHome = await mkdtemp(join(tmpdir(), "scp-remote-gitconfig-"));
+	const configPath = join(gitHome, "gitconfig");
+	const original = process.env.GIT_CONFIG_GLOBAL;
+	try {
+		// A scp-like remote has no host the URL parser recognizes, but it is a
+		// supported remote: persistence must record it exactly like a scheme URL.
+		const remoteUrl = "vcs.example:project.git";
+		const configured = Bun.spawnSync(["git", "config", "--file", configPath, `url.${bareRepo}.insteadOf`, remoteUrl]);
+		expect(configured.exitCode).toBe(0);
+		process.env.GIT_CONFIG_GLOBAL = configPath;
+		const f = await fixture();
+		const name = "scp-remote-provenance";
+		const result = await f.manager.start({ name, text: "work", repo: remoteUrl });
+		if (!result.started) throw new Error("work did not start");
+		const job = f.job(name);
+		expect(job.lane.repository).toBe(remoteUrl);
+		expect(job.integrationUrl).toBe(remoteUrl);
+		const repository = job.lane.repositoryPath;
+		if (!repository) throw new Error("managed repository missing");
+		expect(gitTest(repository, "remote", "get-url", "origin").stdout.trim()).toBe(remoteUrl);
+	} finally {
+		if (original === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+		else process.env.GIT_CONFIG_GLOBAL = original;
+		await rm(gitHome, { recursive: true, force: true });
+		await cleanup();
+	}
+});
+
 test("remote clones are asynchronous, preserve repo_clone_failed, and clean up managed paths", async () => {
 	const requestReceived = deferred<void>();
 	const server = createServer((socket) => {

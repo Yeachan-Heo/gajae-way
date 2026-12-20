@@ -32,12 +32,16 @@ export interface GitCommandOptions {
 /** Trusted, credential-free repository URL or absolute local path for integration proof. */
 export function credentialFreeIntegrationUrl(value: string): string | undefined {
 	if (isAbsolute(value)) return value;
+	// scp-like remotes carry no password and at most a username, and URL parsing
+	// misreads `host:path` as a scheme with an empty host, so the shared parser
+	// decides this form instead.
+	if (isScpLikeGitUrl(value)) return value;
 	try {
 		const url = new URL(value);
 		if (url.password || (url.protocol !== "ssh:" && url.username) || url.search || url.hash) return undefined;
 		return value;
 	} catch {
-		return /^[^/@:\s]+@[^/:\s]+:.+/.test(value) ? value : undefined;
+		return undefined;
 	}
 }
 
@@ -97,8 +101,9 @@ async function isBareLocalRepository(path: string, timeoutMs: number): Promise<"
 
 /**
  * Validates a persisted integration URL for landing proof. Remote URLs must be
- * credential-free with a host; local paths (including file: URLs) are accepted
- * only when they name a bare repository.
+ * credential-free; scp-like remotes are accepted with or without a username.
+ * Local paths (including file: URLs) are accepted only when they name a bare
+ * repository.
  */
 export async function integrationProofUrl(
 	value: string,
@@ -115,12 +120,35 @@ export async function integrationProofUrl(
 		// anything present must still be a bare repository.
 		return state === "missing" && options.allowMissingLocal === true ? cleaned : undefined;
 	}
+	if (isScpLikeGitUrl(cleaned)) return cleaned;
 	try {
-		if (!new URL(cleaned).hostname) return undefined;
+		return new URL(cleaned).hostname ? cleaned : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
+/**
+ * Only a persisted remote URL (never a local checkout path) is merge-proof
+ * provenance. scp-like remotes are remote URLs with or without a username.
+ */
+export function remoteIntegrationUrl(value: string): string | undefined {
+	if (isAbsolute(value) || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith("\\\\")) return undefined;
+	const cleaned = credentialFreeIntegrationUrl(value);
+	if (cleaned === undefined) return undefined;
+	if (isScpLikeGitUrl(cleaned)) return cleaned;
+	try {
+		const url = new URL(cleaned);
+		if (url.protocol === "file:" || !url.hostname) return undefined;
 		return cleaned;
 	} catch {
-		return /^[^/@:\s]+@[^/:\s]+:.+/.test(cleaned) ? cleaned : undefined;
+		return undefined;
 	}
+}
+
+/** True for the SSH transports that may use the trusted gateway SSH config and agent. */
+export function isSshIntegrationUrl(value: string): boolean {
+	return /^ssh:\/\//i.test(value) || isScpLikeGitUrl(value);
 }
 
 /**
