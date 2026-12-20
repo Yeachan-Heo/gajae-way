@@ -3,6 +3,7 @@ import { join } from "node:path";
 import {
 	type AgentDiskView,
 	CATCH_ALL_EVENT_ORIGIN,
+	type CycleGateObservation,
 	type CycleGateReason,
 	type CyclePhase,
 	type CycleSessionView,
@@ -34,10 +35,13 @@ import { DEFAULT_SLO_DAYS, evaluateSlo } from "./slo";
 /**
  * Operator runtime-cycle projection (ops.cycle).
  *
- * A pure, read-only derivation over the gateway's durable single-writer state:
+ * A pure derivation over the gateway's durable single-writer state:
  * sessions/epochs, the durable inbound queue, the delivery ledger, memory
- * intents, and monitor events. It performs no writes and mutates no runtime
- * object; the SQLite rows and the ledger remain the only authority.
+ * intents, and monitor events. The pure projection mutates no runtime object;
+ * the projector adds only bounded per-gate sampled first-observed timestamps
+ * so `gateObservations` can survive restarts. These are sample-run ages, not
+ * proof of continuous downtime between observations. The SQLite rows and
+ * ledger remain the only authority.
  *
  * Fail-closed rules:
  * - A session row whose bound gjc session id is empty (mid-rebind after /new,
@@ -91,6 +95,82 @@ export const MONITOR_FAILURE_DIAGNOSTIC_LIMIT = 5;
  */
 export const AGENT_DISK_MIN_FREE_RATIO = 0.1;
 export const AGENT_DISK_MIN_FREE_BYTES = 5 * 1024 ** 3;
+
+/**
+ * Durable sampled first-observed timestamp per currently-active gate. Bounded
+ * by the finite CycleGateReason set: entries are overwritten when corrupt or
+ * missing and deleted as soon as a sample finds the gate clear (or the key is
+ * otherwise unrecognized). Samples do not prove continuity between observations.
+ */
+export const CYCLE_GATE_SINCE_META_PREFIX = "cycle_gate_since:";
+const CYCLE_GATE_SINCE_META_END = `${CYCLE_GATE_SINCE_META_PREFIX}\uffff`;
+/**
+ * Longest observation gap after which a stored gate episode is treated as
+ * unverified: an unobserved clear and reactivation cannot be ruled out, so
+ * the episode restarts instead of over-reporting continuous downtime.
+ * Defaults to two periodic reconcile ticks.
+ */
+export const DEFAULT_GATE_OBSERVATION_MAX_GAP_MS = 2 * 60_000;
+
+interface GateEpisode {
+	readonly since: string;
+	readonly observedAt: string;
+}
+
+function gateSinceMetaKey(gate: CycleGateReason): string {
+	return `${CYCLE_GATE_SINCE_META_PREFIX}${gate}`;
+}
+
+/** Parse a stored first-seen timestamp; missing, malformed or future values reset to now. */
+function parseStoredGateSinceMs(raw: string, nowMs: number): number | null {
+	const trimmed = raw.trim();
+	if (trimmed === "") return null;
+	const ms = Date.parse(trimmed);
+	if (!Number.isFinite(ms) || ms < 0 || !Number.isFinite(nowMs) || ms > nowMs) return null;
+	return ms;
+}
+
+function parseStoredGateEpisode(raw: string, nowMs: number): GateEpisode | null {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(raw);
+	} catch {
+		return null;
+	}
+	if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+	const { since, observedAt } = parsed as { since?: unknown; observedAt?: unknown };
+	if (typeof since !== "string" || typeof observedAt !== "string") return null;
+	const sinceMs = parseStoredGateSinceMs(since, nowMs);
+	const observedAtMs = parseStoredGateSinceMs(observedAt, nowMs);
+	if (sinceMs === null || observedAtMs === null || observedAtMs < sinceMs) return null;
+	return { since: new Date(sinceMs).toISOString(), observedAt: new Date(observedAtMs).toISOString() };
+}
+
+function gateSinceTimestamps(episodes: ReadonlyMap<string, GateEpisode>): ReadonlyMap<string, string> {
+	const timestamps = new Map<string, string>();
+	for (const [gate, episode] of episodes) timestamps.set(gate, episode.since);
+	return timestamps;
+}
+
+function buildGateObservations(
+	gates: readonly CycleGateReason[],
+	gateSince: ReadonlyMap<string, string> | undefined,
+	generatedAt: string,
+): CycleGateObservation[] {
+	const nowMs = Date.parse(generatedAt);
+	return gates.map((gate) => {
+		const raw = gateSince?.get(gate);
+		const sinceMs = raw === undefined ? null : parseStoredGateSinceMs(raw, nowMs);
+		if (sinceMs === null || !Number.isFinite(nowMs))
+			return { gate, observedSince: generatedAt, sampledAgeMs: 0, basis: "sampled" };
+		return {
+			gate,
+			observedSince: new Date(sinceMs).toISOString(),
+			sampledAgeMs: Math.max(0, nowMs - sinceMs),
+			basis: "sampled",
+		};
+	});
+}
 
 /** Filesystem headroom for the agent directory; a failed probe reports null bytes, never a guess. */
 export function observeAgentDisk(path: string): AgentDiskView {
@@ -199,6 +279,8 @@ export interface RuntimeCycleSources {
 	readonly brokerExitRecord: unknown;
 	readonly brokerAgent: BrokerAgentDrift | null;
 	readonly slo: OpsSloResult;
+	/** Valid persisted sampled first-observed timestamps keyed by gate reason. */
+	readonly gateSince?: ReadonlyMap<string, string>;
 }
 
 /** Budget the actual envelope, including the client's escaped correlation id. */
@@ -229,6 +311,7 @@ export class RuntimeCycleProjector {
 	readonly #gjcVersion: () => string | undefined;
 	readonly #brokerRespawnChurn: () => boolean;
 	readonly #home: string | undefined;
+	readonly #maxObservationGapMs: number;
 
 	constructor(
 		database: Store,
@@ -240,6 +323,7 @@ export class RuntimeCycleProjector {
 			readonly memoryRoot?: string;
 			readonly gjcVersion?: () => string | undefined;
 			readonly brokerRespawnChurn?: () => boolean;
+			readonly maxObservationGapMs?: number;
 		} = {},
 	) {
 		this.#database = database;
@@ -250,20 +334,88 @@ export class RuntimeCycleProjector {
 		this.#memoryRoot = options.memoryRoot;
 		this.#gjcVersion = options.gjcVersion ?? (() => undefined);
 		this.#brokerRespawnChurn = options.brokerRespawnChurn ?? (() => false);
+		this.#maxObservationGapMs = Math.max(1, options.maxObservationGapMs ?? DEFAULT_GATE_OBSERVATION_MAX_GAP_MS);
 	}
 
-	/** Snapshots durable state and projects the runtime cycle. Read-only; no writes. */
+	/**
+	 * Snapshots durable state and projects the runtime cycle. The projection is
+	 * derived, but it persists only the bounded per-gate observation timestamps
+	 * used for `gateObservations`; it never changes gate or phase logic. Ancillary
+	 * persistence failures are surfaced on the result instead of aborting it.
+	 */
 	project(now = new Date(), pagination: OpsCycleParams = {}): OpsCycleResult {
-		const sources = this.#sources(now.getTime());
-		return projectRuntimeCycle(sources, now.toISOString(), pagination);
+		const nowMs = now.getTime();
+		const generatedAt = now.toISOString();
+		const stored = this.#storedGateSince(nowMs);
+		const sources = this.#sources(nowMs, gateSinceTimestamps(stored.valid));
+		const result = projectRuntimeCycle(sources, generatedAt, pagination);
+		const persistenceError = this.#recordGateSince(result.gates, stored, generatedAt);
+		return persistenceError === undefined ? result : { ...result, gateObservationPersistenceError: persistenceError };
 	}
 
-	#sources(nowMs: number): RuntimeCycleSources {
+	/**
+	 * Observes gate episodes without producing an ops.cycle response. The
+	 * server runs this on its periodic reconcile sweep so clears and reactivations
+	 * are recorded independently of on-demand ops.cycle reads.
+	 */
+	observeGateEpisodes(now = new Date()): string | undefined {
+		const nowMs = now.getTime();
+		const generatedAt = now.toISOString();
+		const stored = this.#storedGateSince(nowMs);
+		const sources = this.#sources(nowMs, gateSinceTimestamps(stored.valid), true);
+		const { gates } = projectRuntimeCycle(sources, generatedAt);
+		return this.#recordGateSince(gates, stored, generatedAt);
+	}
+
+	#storedGateSince(nowMs: number): {
+		readonly keys: readonly string[];
+		readonly valid: ReadonlyMap<string, GateEpisode>;
+	} {
+		const keys = this.#database.core.metaKeysInRange(CYCLE_GATE_SINCE_META_PREFIX, CYCLE_GATE_SINCE_META_END);
+		const valid = new Map<string, GateEpisode>();
+		for (const key of keys) {
+			const raw = this.#database.core.metaGet(key);
+			if (raw === undefined) continue;
+			const episode = parseStoredGateEpisode(raw, nowMs);
+			if (episode === null) continue;
+			// Without a recent observation, an unobserved clear and reactivation
+			// cannot be ruled out; restart the sampled run instead of extending it.
+			// Even a short gap is only sampled: the public result labels that basis.
+			if (nowMs - Date.parse(episode.observedAt) > this.#maxObservationGapMs) continue;
+			valid.set(key.slice(CYCLE_GATE_SINCE_META_PREFIX.length), episode);
+		}
+		return { keys, valid };
+	}
+
+	#recordGateSince(
+		gates: readonly CycleGateReason[],
+		stored: { readonly keys: readonly string[]; readonly valid: ReadonlyMap<string, GateEpisode> },
+		generatedAt: string,
+	): string | undefined {
+		try {
+			const active = new Set<string>(gates);
+			for (const gate of gates) {
+				const episode: GateEpisode = { since: stored.valid.get(gate)?.since ?? generatedAt, observedAt: generatedAt };
+				this.#database.core.metaSet(gateSinceMetaKey(gate), JSON.stringify(episode));
+			}
+			for (const key of stored.keys) {
+				if (!active.has(key.slice(CYCLE_GATE_SINCE_META_PREFIX.length))) this.#database.core.metaDelete(key);
+			}
+		} catch (error) {
+			const detail = sanitizeDiagnosticDetail(error instanceof Error ? error.message : String(error), 200).trim();
+			return detail === "" ? "gate duration persistence failed" : detail;
+		}
+		return undefined;
+	}
+
+	#sources(nowMs: number, gateSince: ReadonlyMap<string, string>, gatesOnly = false): RuntimeCycleSources {
 		const sessions = this.#database.bindings.sessionIdentityRows();
 		const inbound = this.#database.inbox.stateCounts();
 		const pendingRows = this.#database.inbox.pendingByOrigin();
-		const pendingByOrigin = new Map(pendingRows.map((r) => [r.origin_key, r.n]));
-		const inFlightInbound = pendingRows.reduce((sum, row) => sum + row.active, 0);
+		const pendingByOrigin = gatesOnly
+			? new Map<string, number>()
+			: new Map(pendingRows.map((r) => [r.origin_key, r.n]));
+		const inFlightInbound = gatesOnly ? 0 : pendingRows.reduce((sum, row) => sum + row.active, 0);
 		// Starvation is per origin: an unbound row waiting behind that origin's
 		// running turn is queued, not starved; only an origin with nothing in
 		// flight and an old unbound row is stuck.
@@ -272,22 +424,26 @@ export class RuntimeCycleProjector {
 			const age = nowMs - Date.parse(row.oldest_unbound_received_at);
 			return Number.isFinite(age) && (oldest === null || age > oldest) ? age : oldest;
 		}, null);
-		const contextByOrigin = this.#database.inbox.contextDiagnosticsByOrigin();
+		const contextByOrigin = gatesOnly ? new Map() : this.#database.inbox.contextDiagnosticsByOrigin();
 		const deliveries = this.#database.outbox.stateCounts();
-		const unsettled = new Map(
-			this.#database.outbox.unsettledByOrigin(nowMs).map((r) => [r.origin_key, { n: r.n, oldestMs: r.oldest_ms }]),
-		);
+		const unsettled = gatesOnly
+			? new Map()
+			: new Map(
+					this.#database.outbox.unsettledByOrigin(nowMs).map((r) => [r.origin_key, { n: r.n, oldestMs: r.oldest_ms }]),
+				);
 		const memory = this.#database.memory.intentCounts();
 		const monitors = this.#database.monitors.eventStageCounts();
-		const monitorFailures = this.#database.monitors.recentFailures(MONITOR_FAILURE_DIAGNOSTIC_LIMIT).map((row) => ({
-			eventId: row.event_id,
-			monitorId: row.monitor_id,
-			eventType: row.event_type,
-			stage: row.stage,
-			failedAt: row.failed_at,
-			code: row.code,
-			detail: sanitizeDiagnosticDetail(row.detail, 500),
-		}));
+		const monitorFailures = gatesOnly
+			? []
+			: this.#database.monitors.recentFailures(MONITOR_FAILURE_DIAGNOSTIC_LIMIT).map((row) => ({
+					eventId: row.event_id,
+					monitorId: row.monitor_id,
+					eventType: row.event_type,
+					stage: row.stage,
+					failedAt: row.failed_at,
+					code: row.code,
+					detail: sanitizeDiagnosticDetail(row.detail, 500),
+				}));
 		const inboundMap = new Map(inbound.map((r) => [r.state, r.n]));
 		const unknownInbound = inbound.map((r) => r.state).filter((state) => !KNOWN_INBOUND_STATES.has(state));
 		const unknownDeliveries = deliveries.map((r) => r.state).filter((state) => !KNOWN_DELIVERY_STATES.has(state));
@@ -309,12 +465,14 @@ export class RuntimeCycleProjector {
 				new Date(nowMs - MONITOR_AUTHORING_LOSS_WINDOW_MS).toISOString(),
 			),
 			silentOrigins: findSilentOrigins(this.#database, nowMs),
-			inboxReconciliations: this.#database.inbox.reconciliationReceipts(),
+			inboxReconciliations: gatesOnly ? [] : this.#database.inbox.reconciliationReceipts(),
 			inboundPendingByOrigin: pendingByOrigin,
 			oldestStarvedPendingMs,
 			contextByOrigin,
-			contextDiff: this.#database.inbox.contextDiagnostics(),
-			memoryClosing: this.#memory.queueDepth > 0,
+			contextDiff: gatesOnly
+				? { unread: 0, expired: 0, truncated: 0, omittedOldestAt: null, omittedNewestAt: null, floorAt: null }
+				: this.#database.inbox.contextDiagnostics(),
+			memoryClosing: gatesOnly ? false : this.#memory.queueDepth > 0,
 			instanceId: this.#database.instanceId,
 			activeLanes: this.#database.bindings.workLaneRows().length,
 			maxLanes: this.#maxLanes,
@@ -335,7 +493,10 @@ export class RuntimeCycleProjector {
 				this.#home === undefined || this.#agentDir === undefined
 					? null
 					: readBrokerAgentDrift({ home: this.#home, agentDir: this.#agentDir }),
-			slo: evaluateSlo(this.#database.core, DEFAULT_SLO_DAYS, new Date(nowMs)),
+			slo: gatesOnly
+				? { days: [], windows: [], ok: false }
+				: evaluateSlo(this.#database.core, DEFAULT_SLO_DAYS, new Date(nowMs)),
+			gateSince,
 		};
 	}
 
@@ -501,9 +662,11 @@ export function projectRuntimeCycle(
 		memoryClosing,
 	});
 
+	const gateList = [...gates];
 	return {
 		phase,
-		gates: [...gates],
+		gates: gateList,
+		gateObservations: buildGateObservations(gateList, sources.gateSince, generatedAt),
 		generatedAt,
 		instanceId: sources.instanceId,
 		memoryClosing,
