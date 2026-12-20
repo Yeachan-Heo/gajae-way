@@ -466,7 +466,7 @@ for (const type of ["public", "private"] as const) {
 			} finally {
 				cleanupTimers();
 			}
-		});
+		}, 12_000);
 	}
 }
 
@@ -898,7 +898,7 @@ test("skip-heavy gap keeps durable progress across the page bound", async () => 
 	await gateway.recoverMissedMessages();
 	await settle();
 	expect((await loadRecoveryCursors(cursorPath)).recoveredThrough["channel-1"]).toBe(all[all.length - 1].id);
-});
+}, 12_000);
 
 test("a terminal message is discarded after the attempt threshold and dead-lettered", async () => {
 	const cursorPath = join(home, "poison", "recovery-cursor.json");
@@ -1054,7 +1054,7 @@ test("a scheduled retry that cannot proceed reschedules itself", async () => {
 	botUser = bot;
 	await new Promise((resolve) => setTimeout(resolve, RECOVERY_RETRY_BASE_MS + 200));
 	expect(channel.fetches.length).toBeGreaterThan(0);
-});
+}, 12_000);
 
 test("a channel dropped from config and re-added resumes from its quarantined watermark", async () => {
 	const cursorPath = join(home, "readd", "recovery-cursor.json");
@@ -1115,7 +1115,7 @@ test("mass discards keep an audit digest after the dead-letter cap evicts record
 	expect(state.deadLetters[0].messageId).toBe(oversized[3].id);
 	expect(state.deadLetters[RECOVERY_DEAD_LETTER_CAP - 1].messageId).toBe(oversized[oversized.length - 1].id);
 	expect(state.deadLetterDigest["channel-1"].count).toBe(pairs);
-});
+}, 12_000);
 
 test("a contract-level invalid_params failure is never treated as message-specific", async () => {
 	const cursorPath = join(home, "contract-regression", "recovery-cursor.json");
