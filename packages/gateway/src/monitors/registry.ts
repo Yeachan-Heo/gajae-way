@@ -209,6 +209,12 @@ function parseReportToProvenance(raw: string | undefined): ReportToProvenance | 
 	return raw === "follow" || raw === "null" ? raw : undefined;
 }
 
+/** Durable intent to rotate every bound session of a monitor before its next dispatch. */
+export const MONITOR_PENDING_SESSION_RESET_PREFIX = "monitor_pending_session_reset:";
+export function monitorPendingSessionResetKey(monitorId: string): string {
+	return `${MONITOR_PENDING_SESSION_RESET_PREFIX}${monitorId}`;
+}
+
 const BURST_POLICIES = new Set(["coalesce", "dedupe", "serialize", "drop"]);
 const OVERLAP_POLICIES = new Set(["queue", "skip"]);
 const SERVICE_TIERS = new Set(["none", "auto", "default", "flex", "scale", "priority", "openai-only", "claude-only"]);
@@ -426,7 +432,14 @@ export class MonitorRegistry {
 			return undefined;
 		}
 	}
-	update(params: MonitorUpdateParams): MonitorRecord | undefined {
+	update(
+		params: MonitorUpdateParams,
+		options: {
+			readonly pendingSessionReset?: boolean;
+			/** Runs inside the update transaction, after all mutations and before commit. */
+			readonly beforeCommit?: (updated: MonitorRecord) => void;
+		} = {},
+	): MonitorRecord | undefined {
 		if (!params || typeof params !== "object" || typeof params.monitorId !== "string" || !params.monitorId)
 			throw new Error("monitorId is required");
 		const { monitorId, schedule, ...patch } = params;
@@ -622,6 +635,9 @@ export class MonitorRegistry {
 				);
 			if (watcherStatesChanged)
 				this.#database.core.metaSet(monitorWatcherMetaKey(current.monitorId), JSON.stringify(nextWatcherStates));
+			if (options.pendingSessionReset)
+				this.#database.core.metaSet(monitorPendingSessionResetKey(current.monitorId), "true");
+			options.beforeCommit?.(updated);
 			return updated;
 		});
 	}
@@ -643,6 +659,7 @@ export class MonitorRegistry {
 			this.#database.core.metaDelete(monitorWatcherMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorCoverageSourcesMetaKey(monitorId));
 			this.#database.core.metaDelete(monitorReportToProvenanceMetaKey(monitorId));
+			this.#database.core.metaDelete(monitorPendingSessionResetKey(monitorId));
 			// Roll intents expire with the monitor; retired hosts remain owned until safely closed.
 			for (const prefix of ["monitor_context_budget_arm:", "monitor_roll_handoff:"]) {
 				for (const key of this.#database.core.metaKeysInRange(prefix, `${prefix}\uffff`)) {

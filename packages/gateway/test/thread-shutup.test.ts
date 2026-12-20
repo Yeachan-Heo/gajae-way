@@ -412,7 +412,7 @@ test("SHUTUP mutes the Slack thread of the message steered into the turn, not th
 
 test("a [SHUTUP] answer recovered from a failed turn still mutes the thread", async () => {
 	const f = await fixture("mention-open", new Error("Agent run failed after execution started."));
-	f.port.fetchAssistantSince = async () => ({ text: "[SHUTUP]", pages: 1, complete: true });
+	f.port.fetchAssistantSince = async () => ({ text: "[SHUTUP]", pages: 1, complete: true, stopReason: "stop" });
 	const error = spyOn(console, "error").mockImplementation(() => {});
 	try {
 		await send(f.client, "recovered-trigger", THREAD, threadMention);
