@@ -330,6 +330,45 @@ test("broker-unavailable CLI and relay refusals share the SLO recorder callback"
 	expect(() => value.openStream("owned-session")).toThrow("broker_unavailable");
 	expect(timestamps).toHaveLength(2);
 });
+test("create and resume send the exact journal payload on stdin, never in process arguments", async () => {
+	const calls: Array<{ cmd: string[]; stdin: Uint8Array }> = [];
+	const spawn = ((options: (typeof calls)[number]) => {
+		calls.push(options);
+		return {
+			exited: Promise.resolve(0),
+			stdout: new Blob([healthy.stdout]).stream(),
+			stderr: new Blob([]).stream(),
+			kill() {},
+		};
+	}) as unknown as SpawnFn;
+	const broker = client({ agentDir: await directory(), spawn, command: undefined });
+	const json = JSON.stringify({ cwd: "/tmp/작업", env: { GAJAEWAY_SESSION_TOKEN: "dummy" }, unsetEnv: [] });
+	await broker.start();
+	try {
+		for (const operation of ["session.create", "session.resume"]) {
+			await broker.cli([
+				"sdk",
+				"session",
+				"raw",
+				"global",
+				"--op",
+				operation,
+				"--idempotency-key",
+				"key",
+				"--json-input",
+				json,
+			]);
+			const call = calls.at(-1);
+			expect(call?.cmd).toContain("--json-input-stdin");
+			expect(call?.cmd).not.toContain("--json-input");
+			expect(call?.cmd.join(" ")).not.toContain("dummy");
+			expect(new TextDecoder().decode(call?.stdin)).toBe(json);
+		}
+	} finally {
+		await broker.stop();
+	}
+});
+
 test("symlink profile aliases share canonical authority, CLI and relay environment without config writes", async () => {
 	const root = await directory();
 	const profile = join(root, "user-agent");
