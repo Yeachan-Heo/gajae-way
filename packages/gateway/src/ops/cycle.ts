@@ -435,6 +435,9 @@ export class RuntimeCycleProjector {
 					this.#database.outbox.unsettledByOrigin(nowMs).map((r) => [r.origin_key, { n: r.n, oldestMs: r.oldest_ms }]),
 				);
 		const memory = this.#database.memory.intentCounts();
+		// A present index.lock while the closure queue is actively running belongs to
+		// the gateway's own git command, not a stale lock blocking closure.
+		const memoryGitIndexLock = this.#memory.queueDepth > 0 ? null : observeMemoryGitIndexLock(this.#memoryRoot, nowMs);
 		const monitors = this.#database.monitors.eventStageCounts();
 		const monitorFailures = gatesOnly
 			? []
@@ -461,7 +464,7 @@ export class RuntimeCycleProjector {
 			unknownDeliveryStates: unknownDeliveries,
 			unsettledByOrigin: unsettled,
 			memoryIntents: new Map(memory.map((r) => [r.state, r.n])),
-			memoryGitIndexLock: observeMemoryGitIndexLock(this.#memoryRoot, nowMs),
+			memoryGitIndexLock,
 			monitorStages: new Map(monitors.map((r) => [r.stage, r.n])),
 			monitorFailures,
 			monitorAuthoringLost: this.#database.monitors.authoringLossStreaks(
