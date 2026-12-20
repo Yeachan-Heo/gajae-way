@@ -44,6 +44,7 @@ test("v44 legacy fixture without lane_reports or work_attempt_runtime migrates s
 			{ version: 57 },
 			{ version: 59 },
 			{ version: 60 },
+			{ version: 61 },
 			{ version: 62 },
 			{ version: 63 },
 			{ version: 64 },
@@ -216,6 +217,7 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 			[57],
 			[59],
 			[60],
+			[61],
 			[62],
 			[63],
 			[64],
@@ -238,13 +240,13 @@ test("v55 creates a missing recall table and adds dedupe_key to an existing one"
 		]);
 		expect(
 			existing.query("SELECT version FROM schema_migrations WHERE version >= 55 ORDER BY version").values(),
-		).toEqual([[55], [56], [57], [59], [60], [62], [63], [64], [65]]);
+		).toEqual([[55], [56], [57], [59], [60], [61], [62], [63], [64], [65]]);
 	} finally {
 		existing.close();
 	}
 });
 
-test("a dev-56 database upgrades to the latest schema with lane report owner persistence without synthetic 58 or 61 rows", () => {
+test("a dev-56 database upgrades to the latest schema with lane report owner persistence without synthetic 58 rows", () => {
 	const db = new Database(":memory:");
 	try {
 		db.exec(`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT);
@@ -273,6 +275,7 @@ test("a dev-56 database upgrades to the latest schema with lane report owner per
 			[57],
 			[59],
 			[60],
+			[61],
 			[62],
 			[63],
 			[64],
@@ -346,6 +349,7 @@ test("v60 reconciles legacy pending work-lane reports against disposed-source pr
 		expect(db.query("SELECT version FROM schema_migrations ORDER BY version").values()).toEqual([
 			[59],
 			[60],
+			[61],
 			[62],
 			[63],
 			[64],
@@ -375,6 +379,7 @@ test("a dev-60 database upgrades to the latest schema with requester answers and
 			[57],
 			[59],
 			[60],
+			[61],
 			[62],
 			[63],
 			[64],

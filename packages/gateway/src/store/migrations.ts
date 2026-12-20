@@ -462,7 +462,6 @@ function ensureMonitorFirstAttemptBindObservations(host: MigrationHost): void {
 		);
 	`);
 }
-
 /** Late-answer recall dedupe schema; idempotent so the merged v55 collision heals too. */
 function ensureRecallDedupeSchema(host: MigrationHost): void {
 	// Minimal fixtures can reach v55 without the v3 recall table. Production
@@ -1857,7 +1856,15 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 				.run(60, new Date().toISOString());
 		});
 	}
-	// 58 and 61 are reserved by other schema changes; no synthetic marker rows.
+	if (current < 61) {
+		host.withTransaction(() => {
+			ensureMonitorRetryBudgetSchema(host);
+			host.database
+				.statement("INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)")
+				.run(61, new Date().toISOString());
+		});
+	}
+	// 58 is reserved by another schema change; no synthetic marker rows.
 	if (current < 62) {
 		// Requester-answer obligations and authored delivery provenance. Never infer
 		// authorship from the destination or backfill old receipts. Databases at dev
@@ -1903,8 +1910,11 @@ CREATE INDEX monitor_events_monitor ON monitor_events(monitor_id, fired_at);`);
 		});
 	}
 	if (current < 64) {
-		// Retry-budget provenance reserved as schema 64 (#999). Databases advancing
-		// past 64 must apply it before schema 65 can stamp the high-water mark.
+		// Retry-budget provenance as schema 64 (#999); databases already at schema
+		// 63 never entered the v61 block, so the retry-budget columns and legacy
+		// failure attribution must be applied here. The migration is idempotent
+		// for databases that already ran v61 or v63. Databases advancing past 64
+		// must apply it before schema 65 can stamp the high-water mark.
 		host.withTransaction(() => {
 			ensureMonitorRetryBudgetSchema(host);
 			host.database

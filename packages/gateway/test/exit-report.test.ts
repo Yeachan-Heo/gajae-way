@@ -74,6 +74,25 @@ test("a boot failure reports through the same single line", () => {
 	expect(lines).toEqual(["gateway_exit cause=boot_failure code=1 detail=config unreadable\n"]);
 });
 
+test("a report callback sees the first cause once and cannot suppress the exit line", () => {
+	const target = new FakeTarget();
+	const lines: string[] = [];
+	const seen: Array<{ cause: string; detail: unknown; code?: number }> = [];
+	installExitReporter({
+		target,
+		writer: (line) => lines.push(line),
+		exit: () => {},
+		onReport: (cause, detail, code) => {
+			seen.push({ cause, detail, ...(code === undefined ? {} : { code }) });
+			throw new Error("history disk full");
+		},
+	});
+	target.emit("unhandledRejection", new Error("socket closed"));
+	target.emit("exit", 1);
+	expect(seen).toEqual([{ cause: "unhandled_rejection", detail: new Error("socket closed"), code: 1 }]);
+	expect(lines).toEqual(["gateway_exit cause=unhandled_rejection code=1 detail=socket closed\n"]);
+});
+
 test("an empty detail is named instead of leaving the field blank", () => {
 	expect(renderExitReport("unexpected_exit", "", 1)).toBe(
 		"gateway_exit cause=unexpected_exit code=1 detail=no_detail\n",
