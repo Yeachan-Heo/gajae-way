@@ -393,10 +393,15 @@ failure references, remaining ranges and recovery claims in `monitor.inspect.cov
 On startup and each reconciliation sweep, a terminal successful event for the
 same monitor and event type subtracts only its explicitly declared range. Partial
 coverage splits the remainder. A successful unrelated poll, elapsed time and
-`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` success is not a
-failure and creates no gap; a bounded poll without a delivery target must
-persist a nonempty, non-silent note to count as coverage evidence. A silent or
-blank result neither closes an existing gap nor opens a new one.
+`[SILENT]` alone do not resolve a gap. A routine `[SILENT]` or blank success is
+not a failure and creates no gap; a bounded poll without a delivery target must
+persist a nonempty, non-silent note to count as coverage evidence. Reconciling
+a terminal silent or blank `authored_no_delivery` result waives its own pending
+interval as routine success without evidence: it removes that entry from
+pending (including entries persisted before upgrade), so `monitor.inspect`
+shows no obligation for it and `monitor.remove` is not blocked by it. A silent
+or blank result never closes an existing gap, and a gap already materialized
+before upgrade remains an obligation until resolved with evidence.
 No recovery action or external side effect is replayed by coverage accounting.
 
 Previously reconciled successes also count against later gaps of the same type.
@@ -411,7 +416,8 @@ does not erase already admitted obligations; disabled and non-continuous monitor
 do not acquire new obligations. History and claims remain after resolution.
 
 Removal is blocked until pending work succeeds or its gaps are resolved with
-evidence. Disable intake first. For large ledgers pass `coverage.nextOffset`
+evidence, except pending intervals waived by routine silent or blank success as
+described above. Disable intake first. For large ledgers pass `coverage.nextOffset`
 as `coverageOffset` to `monitor.inspect` until absent; concatenate pending and
 claims, and concatenate remaining ranges and claims by gap event ID across pages.
 Pages are live, not snapshots. Schema 46 fences older binaries that cannot track
