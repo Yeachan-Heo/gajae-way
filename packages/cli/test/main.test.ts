@@ -1250,6 +1250,7 @@ function cycleResult(overrides: Partial<OpsCycleResult> = {}): OpsCycleResult {
 	return {
 		phase: "idle",
 		gates: [],
+		gateObservations: [],
 		generatedAt: "2026-08-26T00:00:00.000Z",
 		instanceId: "inst-1",
 		memoryClosing: false,
@@ -1316,6 +1317,43 @@ describe("cycle rendering", () => {
 			cycleResult({ phase: "degraded", gates: ["stale_session_identity", "memory_closure_blocked"] }),
 		).join("\n");
 		expect(lines).toContain("gates: stale_session_identity, memory_closure_blocked");
+	});
+	test("active gates render sampled observed-since age, never continuous degraded duration", () => {
+		const lines = renderCycle(
+			cycleResult({
+				phase: "degraded",
+				gates: ["memory_closure_blocked"],
+				gateObservations: [
+					{
+						gate: "memory_closure_blocked",
+						observedSince: "2026-08-25T23:00:00.000Z",
+						sampledAgeMs: 3_600_000,
+						basis: "sampled",
+					},
+				],
+			}),
+		);
+		expect(lines).toContain(
+			"gate memory_closure_blocked: observedSince 2026-08-25T23:00:00.000Z sampledAgeMs=3600000 (sampled age, not continuous degraded duration)",
+		);
+		expect(lines.join("\n")).not.toContain("durationMs=");
+	});
+	test("active gates render when an older gateway omits gateObservations", () => {
+		const { gateObservations, ...older } = cycleResult({ phase: "degraded", gates: ["memory_closure_blocked"] });
+		expect(gateObservations).toEqual([]);
+		const lines = renderCycle(older);
+		expect(lines).toContain("gates: memory_closure_blocked");
+		expect(lines.join("\n")).not.toContain("sampledAgeMs=");
+	});
+	test("gate observation persistence failures render as a bounded diagnostic", () => {
+		const lines = renderCycle(
+			cycleResult({
+				phase: "degraded",
+				gates: ["memory_closure_blocked"],
+				gateObservationPersistenceError: "SQLITE_FULL: database or disk is full",
+			}),
+		);
+		expect(lines).toContain("gate observation persistence error: SQLITE_FULL: database or disk is full");
 	});
 	test("memory git index lock renders its path and age", () => {
 		const path = "/memory/.git/index.lock";
@@ -1592,7 +1630,12 @@ describe("usage exits the process instead of blocking", () => {
 });
 
 describe("work operator commands", () => {
-	async function run(args: string[], result: unknown, sessionId?: string) {
+	async function run(
+		args: string[],
+		result: unknown,
+		sessionId?: string,
+		capabilities: readonly string[] = ["work.retire.preserve"],
+	) {
 		const previousSessionId = process.env.GJC_SESSION_ID;
 		if (sessionId === undefined) delete process.env.GJC_SESSION_ID;
 		else process.env.GJC_SESSION_ID = sessionId;
@@ -1601,6 +1644,7 @@ describe("work operator commands", () => {
 		const errors: string[] = [];
 		let closed = false;
 		const client: GajaewayClient = Object.create(GajaewayClient.prototype);
+		client.negotiatedCapabilities = capabilities;
 		client.request = async <T>(verb: string, params?: unknown): Promise<T> => {
 			requests.push({ verb, params });
 			if (result instanceof Error) throw result;
@@ -2305,6 +2349,50 @@ describe("work operator commands", () => {
 			expect(output.exitCode).toBe(1);
 		});
 	}
+
+	test("work retire requires the preservation capability before sending requests", async () => {
+		for (const args of [
+			["retire", "fix"],
+			["retire", "fix", "--force"],
+			["retire", "--all-dead"],
+		]) {
+			const output = await run(args, { retired: true }, undefined, []);
+			expect(output.requests).toEqual([]);
+			expect(output.errors.join(" ")).toContain("work.retire.preserve");
+			expect(output.exitCode).toBe(1);
+			expect(output.closed).toBe(true);
+		}
+	});
+
+	test("work retire requests the preservation capability at negotiation", async () => {
+		const output = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+		});
+		expect(output.connectOptions).toMatchObject({ requiredCapabilities: ["work.retire.preserve"] });
+		expect(output.requests).toEqual([{ verb: "work.retire", params: { name: "fix" } }]);
+	});
+
+	test("work retire escapes control characters in worktree_kept and refusal lines", async () => {
+		const kept = await run(["retire", "fix"], {
+			retired: true,
+			sessionKey: "work/task/fix",
+			sessionId: "session-1",
+			closed: true,
+			worktreeKept: "ignored files present: \u001b[31mspoof\u001b[0m",
+		});
+		expect(kept.lines).toEqual([
+			"retired: work/task/fix session=session-1 closed=true worktree_kept=ignored files present: \\u001b[31mspoof\\u001b[0m",
+		]);
+		const refused = await run(["retire", "fix"], {
+			retired: false,
+			sessionKey: "work/task/fix",
+			reason: "retire keeps worktree: \u001b[2Jspoof",
+		});
+		expect(refused.lines).toEqual(["not retired: retire keeps worktree: \\u001b[2Jspoof"]);
+	});
 
 	test("work jobs renders bound and unbound lanes", async () => {
 		const output = await run(["jobs"], {

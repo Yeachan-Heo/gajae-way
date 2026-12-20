@@ -12,6 +12,7 @@ export {
 	type ChatSendResult,
 	type ConfigReloadResult,
 	type ConversationContextDiagnostics,
+	type CycleGateObservation,
 	type CycleGateReason,
 	type CyclePhase,
 	type CycleSessionView,
