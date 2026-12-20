@@ -4557,7 +4557,11 @@ function repositoryGitArgs(handle: RepositoryHandle, args: readonly string[]): s
 async function runRepositoryGit(
 	handle: RepositoryHandle,
 	args: readonly string[],
-	options: { readonly timeoutMs?: number; readonly input?: string } = {},
+	options: {
+		readonly timeoutMs?: number;
+		readonly input?: string;
+		readonly env?: Record<string, string | undefined>;
+	} = {},
 ) {
 	// Repository config is worker-controlled in a lane, so every ref-writing proof
 	// command must override its hooks, fsmonitor, and attributes explicitly, and
@@ -4565,13 +4569,14 @@ async function runRepositoryGit(
 	const overrides =
 		handle.isolated === true ? ISOLATED_GIT_CONFIG.flatMap(([key, value]) => ["-c", `${key}=${value}`]) : [];
 	const env =
-		handle.isolated === true
+		options.env ??
+		(handle.isolated === true
 			? {
 					...process.env,
 					GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh",
 					GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
 				}
-			: undefined;
+			: undefined);
 	const runOptions = { cwd: handle.cwd, ...options, ...(env === undefined ? {} : { env }) };
 	if (handle.gitDir !== undefined) return await runGit([...overrides, ...repositoryGitArgs(handle, args)], runOptions);
 	return await runGit([...overrides, ...args], runOptions);
@@ -4953,74 +4958,113 @@ async function selfReferentialSurvivor(
 }
 
 /**
- * Commits reachable in `repository` at `shas`, minus every commit reachable from a ref of a
- * surviving source. For a managed clone the tool fetches those sources' refs into a temporary
- * namespace, so nothing inside the clone that cleanup deletes can prove a commit saved. An
- * unreachable source is an error rather than an empty proof.
+ * Fetches every surviving source's refs into the gateway-owned scratch proof
+ * repository and returns the commits they publish. The inspected repository is
+ * never written to: its config (hooks, proxy commands, credential helpers) and
+ * refs belong to the worker, so the proof uses its own config and reads the
+ * inspected objects only as alternates.
  */
 async function fetchProofShas(
 	handle: RepositoryHandle,
 	survivors: readonly ProofSource[],
 	deadlineAt: number,
+	envFor: (origin: string) => Record<string, string | undefined>,
 ): Promise<{ readonly shas: string[]; readonly errors: string[]; readonly survived: number }> {
 	if (survivors.length === 0) return { shas: [], errors: ["no origin remote to verify against"], survived: 0 };
 	const namespace = `${RETIRE_PROOF_PREFIX}${crypto.randomUUID().replace(/-/g, "")}/`;
 	const shas = new Set<string>();
 	const errors: string[] = [];
 	let survived = 0;
-	try {
-		for (const [index, { url, label }] of survivors.entries()) {
-			const remaining = deadlineAt - Date.now();
-			if (remaining <= 0) {
-				errors.push(`${label}: proof time budget exhausted before this origin could be checked`);
-				continue;
-			}
-			const base = `${namespace}${index}/`;
-			const refspecs = isGitRemoteUrl(url)
-				? [`+refs/heads/*:${base}heads/*`, `+refs/tags/*:${base}tags/*`]
-				: [`+refs/*:${base}*`];
-			const fetched = await runRepositoryGit(
-				handle,
-				["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs],
-				{ timeoutMs: remaining },
-			).catch((error: unknown) => ({ exitCode: -1, failure: error }));
-			// Fetch stderr can echo the raw URL and its credentials; reasons carry only the label.
-			if (fetched.exitCode !== 0) {
-				const timedOut =
-					"failure" in fetched &&
-					fetched.failure instanceof ProtocolError &&
-					(fetched.failure.detail as { reasonCode?: string } | undefined)?.reasonCode === "git_command_timeout";
-				errors.push(
-					`${label}: ${timedOut ? `git fetch timed out after ${remaining}ms` : `git fetch exited ${fetched.exitCode}`}`,
-				);
-				continue;
-			}
-			survived++;
+	for (const [index, { url, label }] of survivors.entries()) {
+		const remaining = deadlineAt - Date.now();
+		if (remaining <= 0) {
+			errors.push(`${label}: proof time budget exhausted before this origin could be checked`);
+			continue;
 		}
-		const listed = await runRepositoryGit(handle, ["for-each-ref", "--format=%(objectname)", namespace]);
-		if (listed.exitCode !== 0) errors.push(`git for-each-ref exited ${listed.exitCode}: ${listed.stderr.trim()}`);
-		else {
-			for (const line of listed.stdout.split(/\r?\n/)) {
-				const sha = line.trim();
-				if (/^[0-9a-f]{40,64}$/.test(sha)) shas.add(sha);
-			}
+		const base = `${namespace}${index}/`;
+		const refspecs = isGitRemoteUrl(url)
+			? [`+refs/heads/*:${base}heads/*`, `+refs/tags/*:${base}tags/*`]
+			: [`+refs/*:${base}*`];
+		const fetched = await runRepositoryGit(
+			handle,
+			["fetch", "--no-tags", "--no-write-fetch-head", "--", url, ...refspecs],
+			{ timeoutMs: remaining, env: envFor(url) },
+		).catch((error: unknown) => ({ exitCode: -1, failure: error }));
+		// Fetch stderr can echo the raw URL and its credentials; reasons carry only the label.
+		if (fetched.exitCode !== 0) {
+			const timedOut =
+				"failure" in fetched &&
+				fetched.failure instanceof ProtocolError &&
+				(fetched.failure.detail as { reasonCode?: string } | undefined)?.reasonCode === "git_command_timeout";
+			errors.push(
+				`${label}: ${timedOut ? `git fetch timed out after ${remaining}ms` : `git fetch exited ${fetched.exitCode}`}`,
+			);
+			continue;
 		}
-	} finally {
-		await deleteProofRefs(handle, namespace);
+		survived++;
+	}
+	const listed = await runRepositoryGit(handle, ["for-each-ref", "--format=%(objectname)", namespace], {
+		env: envFor(""),
+	});
+	if (listed.exitCode !== 0) errors.push(`git for-each-ref exited ${listed.exitCode}: ${listed.stderr.trim()}`);
+	else {
+		for (const line of listed.stdout.split(/\r?\n/)) {
+			const sha = line.trim();
+			if (/^[0-9a-f]{40,64}$/.test(sha)) shas.add(sha);
+		}
 	}
 	return { shas: [...shas], errors, survived };
 }
 
-async function deleteProofRefs(handle: RepositoryHandle, namespace: string): Promise<void> {
-	const listed = await runRepositoryGit(handle, ["for-each-ref", "--format=%(refname)", namespace]).catch(
-		() => undefined,
+/** Isolated config for the scratch proof repository, with the inspected objects readable. */
+function proofScratchEnv(scratch: string, objects: string): Record<string, string | undefined> {
+	return {
+		...isolatedGitEnv(scratch),
+		GIT_ALTERNATE_OBJECT_DIRECTORIES: objects,
+		GIT_ALLOW_PROTOCOL: "file:git:http:https:ssh",
+		GIT_SSH_COMMAND: "ssh -o BatchMode=yes",
+	};
+}
+
+/** Trusted transport auth only; the inspected repository's own config is never loaded. */
+function proofFetchEnv(base: Record<string, string | undefined>, origin: string): Record<string, string | undefined> {
+	const env = { ...base };
+	if (/^https?:\/\//i.test(origin)) {
+		if (process.env.HOME !== undefined) env.HOME = process.env.HOME;
+		if (process.env.XDG_CONFIG_HOME !== undefined) env.XDG_CONFIG_HOME = process.env.XDG_CONFIG_HOME;
+		if (process.env.GIT_CONFIG_GLOBAL !== undefined) env.GIT_CONFIG_GLOBAL = process.env.GIT_CONFIG_GLOBAL;
+		else delete env.GIT_CONFIG_GLOBAL;
+	} else if (isSshIntegrationUrl(origin)) {
+		if (process.env.HOME !== undefined) env.HOME = process.env.HOME;
+		if (process.env.SSH_AUTH_SOCK !== undefined) env.SSH_AUTH_SOCK = process.env.SSH_AUTH_SOCK;
+		if (process.env.SSH_AGENT_PID !== undefined) env.SSH_AGENT_PID = process.env.SSH_AGENT_PID;
+	}
+	return env;
+}
+
+/** Object directory of the inspected repository, read without writing to it. */
+async function inspectedObjectDirectory(handle: RepositoryHandle): Promise<string | undefined> {
+	const listed = await runRepositoryGit(handle, ["rev-parse", "--git-path", "objects"]).catch(() => undefined);
+	if (listed?.exitCode !== 0) return undefined;
+	const path = stripGitNewline(listed.stdout).trim();
+	return path.length === 0 ? undefined : resolve(handle.cwd, path);
+}
+
+/**
+ * Every commit reachable from a reflog entry, including commits a reset or a
+ * detached checkout displaced. Removing a nested Git directory deletes those
+ * reflogs along with their only objects, so they count as tips that must
+ * survive elsewhere.
+ */
+async function reflogTips(handle: RepositoryHandle): Promise<{ readonly shas: string[] } | { readonly error: string }> {
+	const listed = await runRepositoryGit(handle, ["rev-list", "--walk-reflogs", "--all", "--format=%H"]).catch(
+		(error: unknown) => ({ exitCode: -1, stdout: "", stderr: sanitizeDiagnostic(diagnostic(error)) }),
 	);
-	if (listed?.exitCode !== 0) return;
-	const refs = listed.stdout.split(/\r?\n/).filter(Boolean);
-	if (refs.length === 0) return;
-	await runRepositoryGit(handle, ["update-ref", "--stdin"], {
-		input: `${refs.map((ref) => `delete ${ref}`).join("\n")}\n`,
-	}).catch(() => undefined);
+	if (listed.exitCode !== 0)
+		return { error: `git reflog listing exited ${listed.exitCode}: ${sanitizeDiagnostic(listed.stderr.trim())}` };
+	const shas = new Set<string>();
+	for (const match of listed.stdout.matchAll(/\b[0-9a-f]{40,64}\b/g)) shas.add(match[0]);
+	return { shas: [...shas] };
 }
 
 async function unlandedRepositoryCommits(
@@ -5030,30 +5074,50 @@ async function unlandedRepositoryCommits(
 	survivors: readonly ProofSource[],
 	extraTips: readonly string[] = [],
 ): Promise<string | undefined> {
-	// Everything the clone keeps is a tip, so a commit parked in its local branch, tag or
-	// stash after the lane made it is still caught. Remote-tracking refs are not tips.
+	// Everything the clone keeps is a tip, so a commit parked in its local branch, tag,
+	// stash or reflog after the lane made it is still caught. Remote-tracking refs are
+	// not tips.
 	const tips = new Set<string>();
 	if (head) tips.add(head);
 	for (const sha of extraTips) tips.add(sha);
 	for (const sha of (await nonRemoteRefs(handle)).values()) tips.add(sha);
+	const reflog = await reflogTips(handle);
+	if ("error" in reflog) return `cannot verify that lane commits exist in a surviving repository: ${reflog.error}`;
+	for (const sha of reflog.shas) tips.add(sha);
 	if (tips.size === 0) return undefined;
 	const selfReference = await selfReferentialSurvivor(handle, survivors, cleanup);
 	if (selfReference) return `cannot verify that lane commits exist in a surviving repository: ${selfReference}`;
-	const proof = await fetchProofShas(handle, survivors, cleanup.proofDeadlineAt);
-	if (proof.survived === 0)
-		return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
-	const input = `${[...tips, ...proof.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
-	const listed = await runRepositoryGit(handle, ["rev-list", "--stdin"], { input });
-	if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
-	const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
-	if (commits.length === 0) return undefined;
-	const named = commits
-		.slice(0, 10)
-		.map((sha) => sha.slice(0, 12))
-		.join(", ");
-	const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
-	const unchecked = proof.errors.length > 0 ? `; could not check ${proof.errors.join("; ")}` : "";
-	return `${commits.length} unlanded commit(s) not reachable from any surviving source repository or origin: ${named}${more}${unchecked}`;
+	const objects = await inspectedObjectDirectory(handle);
+	if (objects === undefined)
+		return "cannot verify that lane commits exist in a surviving repository: inspected object store is unreadable";
+	const scratch = await mkdtemp(join(tmpdir(), "gajaeway-lane-proof-"));
+	try {
+		const baseEnv = proofScratchEnv(scratch, objects);
+		// A gateway-owned repository keeps worker hooks, proxy commands, credential
+		// helpers, and refs out of the proof entirely.
+		const init = await runGit(["init", "--bare", "--template="], { cwd: scratch, env: baseEnv });
+		if (init.exitCode !== 0)
+			return `cannot verify that lane commits exist in a surviving repository: proof repository could not be initialized`;
+		const proof = await fetchProofShas({ cwd: scratch }, survivors, cleanup.proofDeadlineAt, (origin) =>
+			proofFetchEnv(baseEnv, origin),
+		);
+		if (proof.survived === 0)
+			return `cannot verify that lane commits exist in a surviving repository: ${proof.errors.join("; ")}`;
+		const input = `${[...tips, ...proof.shas.map((sha) => `^${sha}`)].join("\n")}\n`;
+		const listed = await runGit(["rev-list", "--stdin"], { cwd: scratch, env: baseEnv, input });
+		if (listed.exitCode !== 0) throw new Error(listed.stderr.trim() || `git rev-list exited ${listed.exitCode}`);
+		const commits = listed.stdout.split(/\r?\n/).filter(Boolean);
+		if (commits.length === 0) return undefined;
+		const named = commits
+			.slice(0, 10)
+			.map((sha) => sha.slice(0, 12))
+			.join(", ");
+		const more = commits.length > 10 ? `, and ${commits.length - 10} more` : "";
+		const unchecked = proof.errors.length > 0 ? `; could not check ${proof.errors.join("; ")}` : "";
+		return `${commits.length} unlanded commit(s) not reachable from any surviving source repository or origin: ${named}${more}${unchecked}`;
+	} finally {
+		await rm(scratch, { recursive: true, force: true });
+	}
 }
 
 /** Commits reachable from the lane's worktree or branches but from no surviving ref. */

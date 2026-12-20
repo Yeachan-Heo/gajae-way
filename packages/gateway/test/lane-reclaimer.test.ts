@@ -2994,6 +2994,71 @@ test("nested-history proof never executes worker-configured Git hooks", async ()
 	}
 });
 
+test("nested-history proof never executes a worker-configured git proxy", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-gitproxy-isolation";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		const subGitDir = git(["rev-parse", "--absolute-git-dir"], subPath).trim();
+		const marker = join(f.directory, "proxy-ran");
+		const proxy = join(f.directory, "worker-proxy");
+		await writeFile(proxy, `#!/bin/sh\necho \"$@\" >> '${marker}'\nexit 1\n`);
+		await chmod(proxy, 0o755);
+		// The worker owns the nested repository config: a git:// proof fetch must
+		// not execute its core.gitProxy command with gateway privileges.
+		git(["--git-dir", subGitDir, "config", "core.gitProxy", proxy]);
+		git(["--git-dir", subGitDir, "remote", "set-url", "origin", "git://gajaeway.invalid/project.git"]);
+		// Isolate this proof from the host's own url.*.insteadOf rewrites so the
+		// git:// transport (and any proxy command) is actually exercised.
+		const previousGlobal = process.env.GIT_CONFIG_GLOBAL;
+		const globalConfig = join(f.directory, "empty-gitconfig");
+		await writeFile(globalConfig, "");
+		process.env.GIT_CONFIG_GLOBAL = globalConfig;
+		try {
+			persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+			expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+			expect(existsSync(marker)).toBe(false);
+			expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+			expect(existsSync(paths.worktreePath)).toBe(true);
+		} finally {
+			if (previousGlobal === undefined) delete process.env.GIT_CONFIG_GLOBAL;
+			else process.env.GIT_CONFIG_GLOBAL = previousGlobal;
+		}
+	} finally {
+		await f.close();
+	}
+});
+
+test("reflog-only submodule commits block reclamation", async () => {
+	const f = await fixture();
+	try {
+		const name = "submodule-reflog-only";
+		const paths = await managedWorktree(f, name);
+		const subPath = await addInitializedSubmodule(f, paths, name);
+		const recorded = git(["rev-parse", "HEAD"], subPath).trim();
+		// Commit on a detached HEAD, then return to the recorded gitlink commit so
+		// nothing but the HEAD reflog still names the unpublished commit.
+		git(["checkout", "-q", "--detach", recorded], subPath);
+		await writeFile(join(subPath, "reflog-only.txt"), "reflog only\n");
+		git(["add", "reflog-only.txt"], subPath);
+		git(["commit", "-q", "-m", "unpublished detached commit"], subPath);
+		const reflogOnly = git(["rev-parse", "HEAD"], subPath).trim();
+		git(["checkout", "-q", "--detach", recorded], subPath);
+		expect(git(["status", "--porcelain"], subPath).trim()).toBe("");
+		expect(git(["for-each-ref", "--format=%(objectname)"], subPath).split(/\r?\n/).includes(reflogOnly)).toBe(false);
+		persistJob(f.database, name, paths, "done", NOW - DAY - 1);
+		expect(await f.governor.reclaimTerminalWorktrees(NOW)).toBe(0);
+		expect(savedJob(f.database, name).reclaimedAt).toBeUndefined();
+		expect(existsSync(paths.worktreePath)).toBe(true);
+		expect(
+			f.logs.some((line) => line.startsWith(`lane_reclaim_skipped name=${name} reason=nested_repository_history`)),
+		).toBe(true);
+	} finally {
+		await f.close();
+	}
+});
+
 test("restart finalization retains a quarantined worktree until its host is positively excluded", async () => {
 	const f = await fixture();
 	try {
