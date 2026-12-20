@@ -1981,6 +1981,8 @@ test("authoring failures split across exactly three axes, and only context evide
 		"JSON Parse error: Unexpected identifier",
 		"authoring response omits event abc",
 		"authoring response duplicates event abc",
+		"authoring response factKey is invalid",
+		"authoring response revision is invalid",
 	])
 		expect(classifyAuthoringFailure(new Error(message))).toBe("protocol");
 	for (const message of [

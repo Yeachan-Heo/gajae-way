@@ -325,6 +325,116 @@ test("an unparseable authoring response with an incomplete committed-file scan h
 	}
 });
 
+async function malformedChangeOnlyMetadataFixture(
+	label: string,
+	metadata: { readonly factKey?: unknown; readonly revision?: unknown },
+) {
+	const directory = await mkdtemp(join(tmpdir(), `gajaeway-monitor-${label}-`));
+	const repo = join(directory, "workspace");
+	const eventDir = join(repo, "memory", "events", "2026", "12");
+	await mkdir(eventDir, { recursive: true });
+	const database = await Store.open(join(directory, "gateway.db"));
+	const registry = new MonitorRegistry(database);
+	const monitor = registry.add({
+		name: `sns-research-${label}`,
+		trigger: { kind: "cron", schedule: "30 3 * * *", timezone: "UTC" },
+		eventTypes: ["sns.research"],
+		changeOnlyPolicy: true,
+		burstPolicy: "serialize",
+	});
+	let responds = 0;
+	let sideEffectWrites = 0;
+	const sessionPort = sessionPortFromScript({
+		bind: async () => ({ sessionId: "event-session" }),
+		respond: async (_sessionId, text) => {
+			responds++;
+			const events = JSON.parse(text.match(/\[.*\]$/s)![0]) as Array<{ eventId: string }>;
+			for (const { eventId } of events) {
+				sideEffectWrites++;
+				await writeFile(
+					join(eventDir, `sns-research-${eventId.slice(0, 8)}-20261220T0330-event.json`),
+					JSON.stringify({ eventId, outcome: "committed" }),
+				);
+			}
+			return JSON.stringify(
+				events.map(({ eventId }) => ({
+					eventId,
+					note: "updated fact",
+					...metadata,
+				})),
+			);
+		},
+	});
+	const pipeline = new MonitorPropagator({
+		database,
+		registry,
+		sessionPort,
+		repo,
+		memory: { enqueueExistingId() {} } as never,
+		delivery: new DeliveryService(database),
+		emit: () => {},
+	});
+	return {
+		database,
+		pipeline,
+		submit: () => pipeline.submitAwaitable(monitor.monitorId, "sns.research", {}),
+		responds: () => responds,
+		sideEffectWrites: () => sideEffectWrites,
+		cleanup: async () => {
+			await pipeline.drain();
+			database.close();
+			await rm(directory, { recursive: true, force: true });
+		},
+	};
+}
+
+for (const [label, metadata] of [
+	["factkey", { factKey: "invalid fact key", revision: "v1" }],
+	["revision", { factKey: "repo/pr/1017", revision: "invalid revision" }],
+] as const) {
+	test(`malformed change-only ${label} metadata after the event file committed settles terminally without replay`, async () => {
+		const fixture = await malformedChangeOnlyMetadataFixture(label, metadata);
+		try {
+			const eventId = await fixture.submit();
+			const eventFile = `memory/events/2026/12/sns-research-${eventId.slice(0, 8)}-20261220T0330-event.json`;
+			expect(fixture.database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+			expect(fixture.database.monitors.eventSettlement(eventId)).toEqual({
+				outcome: "committed_envelope_unreadable",
+				committed: true,
+				idempotencyKey: `monitor-event:${eventId}`,
+				eventFile,
+				protocolReason: "protocol_off_contract",
+				detectedAt: expect.any(String),
+			});
+			const failure = fixture.database.monitors.failure(eventId);
+			expect(failure?.code).toBe("authoring_response_invalid_committed");
+			expect(failure?.detail).toContain(`monitor-event:${eventId}`);
+			expect(failure?.protocol_reason).toBe("protocol_off_contract");
+			expect(fixture.database.core.metaGet(`monitor_authoring_turn:${eventId}`)).toBeUndefined();
+
+			expect(fixture.pipeline.retry(eventId)).toEqual({
+				eventId,
+				done: false,
+				reason: "side_effects_committed",
+			});
+			await fixture.pipeline.reconcile();
+			expect(fixture.responds()).toBe(1);
+			expect(fixture.sideEffectWrites()).toBe(1);
+			expect(fixture.database.monitors.eventGet(eventId)?.stage).toBe("failed_no_retry");
+			expect(fixture.database.monitors.eventSettlement(eventId)).toEqual({
+				outcome: "committed_envelope_unreadable",
+				committed: true,
+				idempotencyKey: `monitor-event:${eventId}`,
+				eventFile,
+				protocolReason: "protocol_off_contract",
+				detectedAt: expect.any(String),
+			});
+		} finally {
+			await fixture.cleanup();
+		}
+	});
+}
+
 async function interruptedProtocolFailureFixture(stage: "dispatched" | "failed", committed = true) {
 	const directory = await mkdtemp(join(tmpdir(), `gajaeway-monitor-interrupted-${stage}-`));
 	const repo = join(directory, "workspace");

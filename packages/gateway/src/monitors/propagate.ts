@@ -2639,8 +2639,8 @@ export class MonitorPropagator {
 						);
 						throw new Error("authoring response is empty");
 					}
-					protocolValidationActive = true;
 					for (const row of fenced) this.#emitStage(row, "dispatched");
+					protocolValidationActive = true;
 					const authored = parseAuthoredArray(response) as Array<{
 						eventId?: unknown;
 						note?: unknown;
@@ -2942,12 +2942,13 @@ export class MonitorPropagator {
 				} catch (error) {
 					// Public-safe structured evidence only: a stable phase code and event ids.
 					// The raw error body can carry secrets and is never persisted or logged.
-					const failureClass =
-						error instanceof LastAssistantUnreadableError ||
-						error instanceof AuthoringResultUnavailableError ||
-						error instanceof TranscriptIncompleteError ||
-						sessionRequestStep(error) === "last_assistant" ||
-						(isRelayTransportFailure(error) && sessionRequestStep(error) === undefined)
+					const failureClass: AuthoringFailureClass = protocolValidationActive
+						? "protocol"
+						: error instanceof LastAssistantUnreadableError ||
+								error instanceof AuthoringResultUnavailableError ||
+								error instanceof TranscriptIncompleteError ||
+								sessionRequestStep(error) === "last_assistant" ||
+								(isRelayTransportFailure(error) && sessionRequestStep(error) === undefined)
 							? "executor"
 							: classifyAuthoringFailure(error);
 					const protocolFailure =
