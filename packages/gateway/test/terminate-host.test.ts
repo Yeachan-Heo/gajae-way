@@ -5,7 +5,9 @@ import { join } from "node:path";
 import type { CliRunner } from "@gajae-gateway/subsession";
 import {
 	BrokerSessionPort,
+	type ProcessTableRow,
 	parseRunningJobs,
+	readProcessRows,
 	WORK_LANE_SCOPE_ENV,
 	workLaneScopeToken,
 } from "../src/orchestrator/session-port";
@@ -27,6 +29,7 @@ async function harness(
 	sessionFields: Record<string, unknown> = {},
 	inspectExitCode = 0,
 	originKeyFor?: (sessionId: string) => string | undefined,
+	processRows?: () => Promise<readonly ProcessTableRow[] | undefined>,
 ) {
 	const home = await mkdtemp(join(tmpdir(), "gajaeway-terminate-"));
 	const database = await Store.open(join(home, "gateway.db"));
@@ -65,6 +68,7 @@ async function harness(
 		cli: run,
 		tailRunner: new TailRunner({ stream: noRelay, repo }),
 		sleep: async () => {},
+		...(processRows === undefined ? {} : { processRows }),
 	});
 	// The port refuses any session it does not own (#assertOwned): register the
 	// ids these tests will name, exactly as bind() would have.
@@ -522,6 +526,19 @@ async function waitPidFile(path: string): Promise<number> {
 	return 0;
 }
 
+/**
+ * Host runners can carry ambient same-UID non-dumpable processes (for example
+ * systemd's `(sd-pam)`). Fail-closed writer scans correctly flag any
+ * uninspectable process, so these integration tests restrict the process table
+ * to processes created during the test while production still scans all rows.
+ */
+async function newProcessRowSource(): Promise<() => Promise<readonly ProcessTableRow[] | undefined>> {
+	const baseline = await readProcessRows();
+	if (baseline === undefined) throw new Error("process table unavailable");
+	const baselinePids = new Set(baseline.map((row) => row.pid));
+	return async () => (await readProcessRows())?.filter((row) => !baselinePids.has(row.pid));
+}
+
 async function waitPidGone(pid: number): Promise<boolean> {
 	const deadline = Date.now() + 3_000;
 	while (Date.now() < deadline) {
@@ -538,6 +555,7 @@ test("hostWritersExcluded sees detached reparented descendants by scope and work
 	const envBin = Bun.which("env");
 	const sleepBin = Bun.which("sleep");
 	if (!setsid || !envBin || !sleepBin) return; // macOS has no setsid; Linux CI covers this case.
+	const processRows = await newProcessRowSource();
 	for (const mode of ["scope", "cwd"] as const) {
 		const sessionId = mode === "scope" ? "s-9" : "s-10";
 		const originKey = `work/task/detached-${mode}`;
@@ -551,6 +569,7 @@ test("hostWritersExcluded sees detached reparented descendants by scope and work
 			{},
 			0,
 			(id) => (id === sessionId ? originKey : undefined),
+			processRows,
 		);
 		try {
 			await mkdir(h.repo, { recursive: true });
@@ -598,6 +617,7 @@ test("hostWritersExcluded refuses inaccessible procfs rather than assuming no wr
 	if (process.platform !== "linux") return;
 	const sessionId = "s-9";
 	const originKey = "work/task/non-dumpable-writer";
+	const processRows = await newProcessRowSource();
 	const dead = Bun.spawn(["/bin/sh", "-c", "exit 0"]);
 	await dead.exited;
 	const h = await harness(
@@ -608,6 +628,7 @@ test("hostWritersExcluded refuses inaccessible procfs rather than assuming no wr
 		{},
 		0,
 		(id) => (id === sessionId ? originKey : undefined),
+		processRows,
 	);
 	let childPid = 0;
 	try {

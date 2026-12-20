@@ -34,9 +34,21 @@ const NOW = Date.parse("2026-11-17T12:00:00.000Z");
 const SESSION_ID = "0f1e2d3c-4b5a-4678-8796-a5b4c3d2e1f0";
 const DAY = 24 * 60 * 60_000;
 
+/** Test-only git environment: host CI runners have no committer identity and may sign commits. */
+const TEST_GIT_ENV = {
+	...process.env,
+	GIT_AUTHOR_NAME: "Lane Reclaimer Test",
+	GIT_AUTHOR_EMAIL: "lane-reclaimer@example.test",
+	GIT_COMMITTER_NAME: "Lane Reclaimer Test",
+	GIT_COMMITTER_EMAIL: "lane-reclaimer@example.test",
+	GIT_CONFIG_GLOBAL: "/dev/null",
+	GIT_CONFIG_NOSYSTEM: "1",
+};
+
 function git(args: readonly string[], cwd?: string): string {
 	const result = Bun.spawnSync(["git", ...args], {
 		...(cwd === undefined ? {} : { cwd }),
+		env: TEST_GIT_ENV,
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -121,6 +133,7 @@ async function rebaseMergeLaneToBase(paths: Awaited<ReturnType<typeof managedWor
 function gitAllow(args: readonly string[], cwd?: string): { exitCode: number; stdout: string; stderr: string } {
 	const result = Bun.spawnSync(["git", ...args], {
 		...(cwd === undefined ? {} : { cwd }),
+		env: TEST_GIT_ENV,
 		stdout: "pipe",
 		stderr: "pipe",
 	});
@@ -2868,5 +2881,18 @@ test("restart finalization never restores dirty quarantined bytes after Git remo
 		expect(f.logs).toContain(`lane_reclaim_skipped name=${name} reason=dirty`);
 	} finally {
 		await f.close();
+	}
+});
+
+test("lane-reclaimer git fixture supplies committer identity without repository configuration", async () => {
+	const directory = await mkdtemp(join(tmpdir(), "gajaeway-git-identity-"));
+	try {
+		git(["init", "--initial-branch=main"], directory);
+		await writeFile(join(directory, "fixture.txt"), "fixture\n");
+		git(["add", "fixture.txt"], directory);
+		git(["commit", "-m", "fixture commit"], directory);
+		expect(git(["log", "-1", "--format=%s"], directory).trim()).toBe("fixture commit");
+	} finally {
+		await rm(directory, { recursive: true, force: true });
 	}
 });

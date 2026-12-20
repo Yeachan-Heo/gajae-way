@@ -683,6 +683,8 @@ export interface BrokerSessionPortOptions {
 	readonly onSessionPrincipalDelivered?: () => void;
 	/** Per-session OS containment boundary; defaults to this process's cgroup v2 delegation. */
 	readonly sessionCgroups?: SessionCgroupManager;
+	/** Test seam: overrides the OS process table scan used to verify writer exclusion. */
+	readonly processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
 }
 
 const DEFAULT_REQUEST_WAIT_MS = 30 * 60_000;
@@ -802,6 +804,7 @@ export class BrokerSessionPort implements SessionPort {
 	readonly #fixedSessionCgroups?: SessionCgroupManager;
 	#discoveredSessionCgroups?: Promise<SessionCgroupManager | undefined>;
 	readonly #onSessionPrincipalDelivered?: () => void;
+	readonly #processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
 
 	constructor(options: BrokerSessionPortOptions) {
 		this.#gatewayHome = options.gatewayHome;
@@ -809,6 +812,7 @@ export class BrokerSessionPort implements SessionPort {
 		this.#authority = { ...options.authority };
 		this.#onSessionPrincipalDelivered = options.onSessionPrincipalDelivered;
 		this.#fixedSessionCgroups = options.sessionCgroups;
+		this.#processRows = options.processRows;
 		this.#database.bindings.assertAuthority(this.#authority);
 		const run: CliRunner = async (args, commandOptions) => {
 			this.#database.bindings.assertAuthority(this.#authority);
@@ -1688,7 +1692,9 @@ export class BrokerSessionPort implements SessionPort {
 			const host = await this.#inspectHost(input);
 			if (!host.ok || !host.succeeded || !host.exclusive || host.pid === undefined) return false;
 			if ((await processCommand(host.pid)).outcome !== "gone") return false;
-			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])]);
+			return await hostWritersContained(host.pid, scope, [binding.repo, ...(input.paths ?? [])], {
+				...(this.#processRows === undefined ? {} : { processRows: this.#processRows }),
+			});
 		} catch (error) {
 			if (error instanceof BrokerAuthorityError) throw error;
 			return false;
@@ -3633,11 +3639,12 @@ export interface ProcessTableRow {
  */
 export interface HostWriterScanOptions {
 	readonly rows?: readonly ProcessTableRow[];
+	readonly processRows?: () => Promise<readonly ProcessTableRow[] | undefined>;
 	readonly scopeState?: (pid: number, scopeToken: string) => Promise<ProcessCheckState>;
 	readonly pathState?: (pid: number, pathPrefixes: readonly string[]) => Promise<ProcessCheckState>;
 }
 
-async function readProcessRows(): Promise<ProcessTableRow[] | undefined> {
+export async function readProcessRows(): Promise<ProcessTableRow[] | undefined> {
 	const args =
 		process.platform === "darwin"
 			? ["ps", "-axo", "pid=,ppid=,pgid=,uid=,stat="]
@@ -3677,7 +3684,7 @@ export async function hostWritersContained(
 	options: HostWriterScanOptions = {},
 ): Promise<boolean> {
 	try {
-		const rows = options.rows ?? (await readProcessRows());
+		const rows = options.rows ?? (await (options.processRows ?? readProcessRows)());
 		if (rows === undefined) return false;
 		const ownUid = typeof process.getuid === "function" ? process.getuid() : undefined;
 		const pathPrefixes = protectedPathPrefixes(protectedPaths);
